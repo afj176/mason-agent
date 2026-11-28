@@ -408,7 +408,8 @@ std::vector<DerivedResult> verify(const DerivedPlan& plan, const Workspace& work
             if (failed != result.steps.end()) {
                 const int clicks = check.kind == "browser_click" ? clicks_for(check) : 1;
                 if (check.kind == "browser_click" && failed == result.steps.begin()) detail = "“" + check.expected + "” is already shown before the click.";
-                else if (clicks > 1) detail = "Clicked “" + check.target + "” " + std::to_string(clicks) + " times, then " + failed->action + ": " + failed->detail;
+                else if (clicks > 1 && failed->action == "expect_text") detail = "Clicked '" + check.target + "' " + std::to_string(clicks) + " times. The page never displayed '" + check.expected + "'.";
+                else if (clicks > 1) detail = "Clicked '" + check.target + "' " + std::to_string(clicks) + " times: " + failed->action + ": " + failed->detail;
                 else detail = failed->action + ": " + failed->detail;
             } else if (!result.errors.empty()) {
                 detail = "The page raised: " + result.errors.front();

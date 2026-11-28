@@ -22,6 +22,9 @@ struct DeclaredAbilities {
     /// What the Hugging Face model card says, saved when Mason downloaded the file.
     std::string pipeline_tag;
     std::vector<std::string> card_tags;
+    /// The Hugging Face repository id or the model's own name, so card tags that only name the maker or the model
+    /// family ("google", "gemma") are not shown as abilities.
+    std::string identity;
     /// Who declared the abilities: "llama.cpp", "ollama", "lmstudio", "file", or empty when nothing was declared.
     std::string source;
     /// The model reads images: declared by its server, or through a companion file beside it.
@@ -76,9 +79,11 @@ std::optional<std::pair<std::string, std::vector<std::string>>> cached_card(cons
 /// asks Hugging Face. A repository that could not be read is remembered too, so it is not asked again.
 void fetch_cards(const std::vector<LocalModel>& models, const fs::path& home = data_home(), const std::function<json(const std::string&)>& fetch = nullptr);
 /// Up to `limit` tags that say what a model is for, in words ("OCR", "documents"), skipping format, licence, region and base-model tags.
-std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit = 3);
+std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit = 3, const std::string& identity = "");
 /// The card declares a specialty that is not coding or chat (OCR, speech, embeddings): such a model is not counted as ready for coding.
 std::string card_specialty(const DeclaredAbilities& declared);
+/// What a model is for in a list row: its card's specialty when it has one ("OCR · reads images"), else the file's own role label.
+std::string role_label(const LocalModel& model, const DeclaredAbilities& declared);
 
 /// "262K", "1M": a context size in thousands of tokens.
 std::string context_words(int64_t tokens);

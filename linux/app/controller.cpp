@@ -1239,6 +1239,13 @@ void Controller::refresh_models(bool start_last_if_needed) {
             abilities::fetch_cards(files);
         } catch (const std::exception&) {
         }
+        // Headers (and their chat templates) are read here, off the main loop; the panels then read the cached results.
+        for (const LocalModel& model : files) {
+            try {
+                abilities::known(model);
+            } catch (const std::exception&) {
+            }
+        }
         // Metadata only: headers are read, never the weights.
         std::map<std::string, MemoryProfile> read;
         for (const LocalModel& model : files) read[model.path] = read_profile(model);

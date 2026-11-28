@@ -4759,6 +4759,18 @@ static void test_model_abilities_and_records() {
         std::ofstream(file, std::ios::binary) << header;
         const DeclaredAbilities read = abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home);
         CHECK(read.source == "file" && read.tool_calls == true && !read.reasons && read.context_train == 131072 && read.parameters == 8030261248LL);
+        // Read once per path, size and time: a changed file is read again.
+        CHECK(abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home).parameters == 8030261248LL);
+        {
+            std::string changed = header;
+            const std::string from = "llama.context_length";
+            const size_t at = changed.find(from) + from.size() + 4;
+            const uint32_t smaller = 65536;
+            changed.replace(at, 4, reinterpret_cast<const char*>(&smaller), 4);
+            std::ofstream(file, std::ios::binary) << changed << "x";
+            CHECK(abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home).context_train == 65536);
+            std::ofstream(file, std::ios::binary) << header;
+        }
         CHECK(abilities::chips(read)[0].source == "Declared by the model file" && abilities::chips(read)[0].chips == (std::vector<std::string>{"Calls tools", "Up to 131K context", "8B parameters"}));
     }
     // Nothing declared says so; other servers declare their own way.
@@ -4774,7 +4786,16 @@ static void test_model_abilities_and_records() {
     card.pipeline_tag = "image-to-text";
     card.card_tags = {"ocr", "gguf"};
     CHECK(abilities::chips(card).back().chips == (std::vector<std::string>{"Card: Image to text, OCR"}) && abilities::chips(card).back().source == "Declared by its model card");
-    CHECK(abilities::card_specialty(card) == "Image to text");
+    CHECK(abilities::card_specialty(card) == "OCR");  // a tag naming the specialty says more than the broad task
+    // The maker and the model family are not abilities; with nothing else left there is no Card chip.
+    CHECK(abilities::meaningful_tags("", {"gemma", "google", "vision", "gemma3"}, 3, "google/gemma-3-4b-it-GGUF") == (std::vector<std::string>{"Vision"}));
+    CHECK(abilities::meaningful_tags("", {"qwen", "qwen2"}, 3, "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF").empty());
+    CHECK(abilities::meaningful_tags("", {"ocr"}, 3, "someone/OCRia-1-GGUF") == (std::vector<std::string>{"OCR"}));
+    DeclaredAbilities family;
+    family.identity = "google/gemma-3-4b-it";
+    family.card_tags = {"google", "gemma"};
+    family.tool_calls = true;
+    CHECK(abilities::chips(family).size() == 1 && abilities::chips(family)[0].chips == (std::vector<std::string>{"Calls tools"}));
 
     // B2: a job is "Not declared", "Declared · not tried yet", or the record, never "not tried yet" once there is one.
     std::vector<records::JobState> jobs = records::jobs(qwen, nullptr);
@@ -4894,11 +4915,12 @@ static void test_model_abilities_and_records() {
         abilities::fetch_cards({ocr}, cache.home, fetch);
         CHECK(asked == 1);  // once, then from model-cards.json
         const DeclaredAbilities ocr_declared = abilities::from_files(ocr, cache.home);
-        CHECK(abilities::chips(ocr_declared).back().chips == (std::vector<std::string>{"Card: Image to text, OCR, documents"}) && abilities::card_specialty(ocr_declared) == "Image to text");
+        CHECK(abilities::chips(ocr_declared).back().chips == (std::vector<std::string>{"Card: Image to text, OCR, documents"}) && abilities::card_specialty(ocr_declared) == "OCR");
+        CHECK(abilities::role_label(ocr, ocr_declared) == "OCR · reads images");
         // Not counted as ready for coding: listed under its specialty instead.
         const std::vector<records::Readiness> ready = records::readiness({ocr}, cache.home);
         CHECK(ready[0].best.empty() && ready[0].missing == "No model on this computer can run the agent");
-        CHECK(records::specialties({ocr}, cache.home) == (std::vector<std::string>{"OCRia-1-Q4_K_M · Card: Image to text"}));
+        CHECK(records::specialties({ocr}, cache.home) == (std::vector<std::string>{"OCRia-1-Q4_K_M · Card: OCR"}));
         // A repository that could not be read is remembered, and not asked again.
         int failed = 0;
         const LocalModel other{"x", (cache.project / "hub" / "models--a--b" / "x.gguf").string(), 0, "Hugging Face cache"};
@@ -5025,7 +5047,7 @@ static void test_click_counts() {
     plan.checks[0].feature = "click Add and the count shows 5";
     box.write("index.html", "<!doctype html><button onclick=\"document.getElementById('c').textContent='1'\">Add</button><p>Count: <span id=c>0</span></p>");
     results = derived::verify(plan, workspace);
-    CHECK(results.size() == 1 && results[0].state == "failed" && starts_with(results[0].detail, "Clicked “Add” 5 times"));
+    CHECK(results.size() == 1 && results[0].state == "failed" && results[0].detail == "Clicked 'Add' 5 times. The page never displayed '5'.");
 }
 
 /// A8: after every check of a page passes, a model that reads images looks at it, and a "no" goes back once.

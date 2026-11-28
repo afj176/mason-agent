@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -128,6 +129,7 @@ DeclaredAbilities parse_hub(const json& entry) {
     DeclaredAbilities declared;
     if (!entry.is_object()) return declared;
     declared.source = "hub";
+    declared.identity = entry.value("id", entry.value("modelId", ""));
     declared.pipeline_tag = entry.value("pipeline_tag", "");
     for (const json& tag : entry.value("tags", json::array())) {
         if (tag.is_string()) declared.card_tags.push_back(tag.get<std::string>());
@@ -383,7 +385,33 @@ void fetch_cards(const std::vector<LocalModel>& models, const fs::path& home, co
     write_file_atomic(path, latest.dump(1));
 }
 
-std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit) {
+std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit, const std::string& identity) {
+    // The maker and the model family are names, not abilities: a tag equal to the owner, or one that a word of the
+    // id starts with and that word goes on only with a version ("qwen" in "qwen2"), is left out.
+    const std::string lowered = to_lower(identity);
+    const std::string owner = lowered.find('/') == std::string::npos ? "" : lowered.substr(0, lowered.find('/'));
+    std::vector<std::string> words_of_id;
+    {
+        std::string current;
+        for (char c : lowered) {
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '.') current += c;
+            else if (!current.empty()) { words_of_id.push_back(current); current.clear(); }
+        }
+        if (!current.empty()) words_of_id.push_back(current);
+    }
+    const auto names_the_model = [&](const std::string& tag) {
+        if (!owner.empty() && tag == owner) return true;
+        // "gemma3" is the family "gemma" with a version, as much as "gemma-3" is.
+        std::string base = tag;
+        while (!base.empty() && (std::isdigit(static_cast<unsigned char>(base.back())) || base.back() == '.' || base.back() == '-')) base.pop_back();
+        if (base.empty()) return false;
+        for (const std::string& word : words_of_id) {
+            if (!starts_with(word, base)) continue;
+            const std::string rest = word.substr(base.size());
+            if (rest.find_first_not_of("0123456789.") == std::string::npos) return true;
+        }
+        return false;
+    };
     static const std::set<std::string> skipped = {"gguf", "transformers", "conversational", "endpoints_compatible", "imatrix", "quantized", "en", "safetensors", "text-generation",
                                                   "text-generation-inference", "autotrain_compatible", "llama-cpp", "gguf-my-repo", "region:us", "region:eu", "chat", "unsloth", "mlx"};
     static const std::map<std::string, std::string> words = {{"ocr", "OCR"}, {"image-text-to-text", "Images and text"}, {"image-to-text", "Image to text"},
@@ -398,6 +426,7 @@ std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const 
         if (starts_with(tag, "license:") || starts_with(tag, "region:") || starts_with(tag, "base_model:") || starts_with(tag, "dataset:") || starts_with(tag, "arxiv:") ||
             starts_with(tag, "doi:") || tag.find(':') != std::string::npos || tag.size() == 2) return;  // two letters are a language code
         const auto known = words.find(tag);
+        if (known == words.end() && names_the_model(tag)) return;
         std::string shown = known != words.end() ? known->second : replace_all(tag, "-", " ");
         if (std::find(picked.begin(), picked.end(), shown) == picked.end()) picked.push_back(shown);
     };
@@ -410,16 +439,38 @@ std::string card_specialty(const DeclaredAbilities& declared) {
     static const std::map<std::string, std::string> specialties = {{"ocr", "OCR"}, {"automatic-speech-recognition", "Speech recognition"}, {"text-to-speech", "Speech"},
                                                                    {"feature-extraction", "Embeddings"}, {"sentence-similarity", "Embeddings"}, {"text-ranking", "Reranking"},
                                                                    {"image-to-text", "Image to text"}, {"translation", "Translation"}};
-    const auto found = specialties.find(to_lower(declared.pipeline_tag));
-    if (found != specialties.end()) return found->second;
+    // A tag that names the specialty ("ocr") says more than the broad task ("image-to-text").
     for (const std::string& tag : declared.card_tags) {
         const auto special = specialties.find(to_lower(tag));
         if (special != specialties.end()) return special->second;
     }
+    const auto found = specialties.find(to_lower(declared.pipeline_tag));
+    if (found != specialties.end()) return found->second;
     return "";
 }
 
-DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
+std::string role_label(const LocalModel& model, const DeclaredAbilities& declared) {
+    const std::string specialty = card_specialty(declared);
+    if (specialty.empty()) return model.role_label();
+    return specialty + (declared.reads_images() ? " \u00b7 reads images" : "");
+}
+
+namespace {
+/// What the file itself declares, read once per path, size and modification time: reading a header is slow on a big
+/// model folder, so a list redrawn on the app's main loop never reads one twice.
+DeclaredAbilities header_reading(const LocalModel& model) {
+    static std::mutex lock;
+    static std::map<std::string, std::pair<std::string, DeclaredAbilities>> cache;
+    std::error_code failure;
+    const fs::path path(model.path);
+    const auto size = fs::is_regular_file(path, failure) ? fs::file_size(path, failure) : 0;
+    const auto changed = fs::last_write_time(path, failure);
+    const std::string stamp = std::to_string(size) + "|" + std::to_string(failure ? 0 : changed.time_since_epoch().count());
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        const auto found = cache.find(model.path);
+        if (found != cache.end() && found->second.first == stamp) return found->second.second;
+    }
     DeclaredAbilities declared;
     if (!model.transformers) {
         const MemoryProfile profile = read_gguf_profile(model.path);
@@ -434,13 +485,22 @@ DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
         if (profile.context_declared) declared.context_train = profile.max_context;
         if (!profile.architecture.empty()) declared.source = "file";
     }
+    std::lock_guard<std::mutex> guard(lock);
+    cache[model.path] = {stamp, declared};
+    return declared;
+}
+}  // namespace
+
+DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
+    DeclaredAbilities declared = header_reading(model);
+    declared.identity = model.repository().empty() ? model.name : model.repository() + " " + model.name;
     declared.companion = model.role() == "vision" && !model.projector().empty();
     std::optional<std::pair<std::string, std::vector<std::string>>> card = card_of(model.path, home);
     if (!card) card = cached_card(model.repository(), home);
     if (card) {
         declared.pipeline_tag = card->first;
         declared.card_tags = card->second;
-        if (declared.pipeline_tag == "image-text-to-text" && !declared.vision) declared.vision = true;
+        if ((declared.pipeline_tag == "image-text-to-text" || declared.pipeline_tag == "image-to-text") && !declared.vision) declared.vision = true;
     }
     return declared;
 }
@@ -454,6 +514,7 @@ DeclaredAbilities known(const LocalModel& model, const fs::path& home) {
         server->companion = files.companion;
         server->pipeline_tag = files.pipeline_tag;
         server->card_tags = files.card_tags;
+        server->identity = files.identity;
         if (server->architecture.empty()) server->architecture = files.architecture;
         if (server->parameters == 0) server->parameters = files.parameters;
         if (server->context_train == 0) server->context_train = files.context_train;
@@ -499,7 +560,7 @@ std::vector<AbilityGroup> chips(const DeclaredAbilities& declared) {
     if (declared.context_train > 0) main.chips.push_back("Up to " + context_words(declared.context_train) + " context");
     if (declared.parameters > 0) main.chips.push_back(parameter_words(declared.parameters) + " parameters");
     if (!main.chips.empty()) groups.push_back(main);
-    const std::vector<std::string> card = meaningful_tags(declared.pipeline_tag, declared.card_tags);
+    const std::vector<std::string> card = meaningful_tags(declared.pipeline_tag, declared.card_tags, 3, declared.identity);
     if (!card.empty()) groups.push_back({source_label("card"), {"Card: " + join(card, ", ")}});
     if (groups.empty()) groups.push_back({"Not declared", {"Not declared"}});
     return groups;

@@ -1415,6 +1415,12 @@ private:
         return term::dim;
     }
 
+    /// What a row says the model is for: its card's specialty when it has one ("ocr · reads images"), else its role.
+    std::string use_of(const LocalModel& model) {
+        const DeclaredAbilities declared = abilities::known(model, store_.home());
+        return abilities::card_specialty(declared).empty() ? agent_use(model) : to_lower(abilities::role_label(model, declared));
+    }
+
     static std::string agent_use(const LocalModel& model) {
         const std::string role = model.role();
         if (role == "vision") return "coding + companion";
@@ -1455,7 +1461,7 @@ private:
         const std::string name = term::pad(term::clip(model.name, static_cast<int>(name_width)), name_width);
         const std::string shown_name = highlighted && term::styled ? paint(term::inverse, name) : model.startable() ? paint(term::bold, name) : name;
         return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.bytes)), 9) + "  " +
-               term::pad(agent_use(model), 18) + marks + std::string(mark_room, ' ') + paint(term::dim, fit.note) + (running ? paint(term::green, "  ● running here") : "");
+               term::pad(use_of(model), 18) + marks + std::string(mark_room, ' ') + paint(term::dim, fit.note) + (running ? paint(term::green, "  ● running here") : "");
     }
 
     /// What one model declares, the jobs it can take, its record here, and what each context size did.

@@ -118,7 +118,10 @@ void ModelsPage::read_gpu() {
 }
 
 std::string ModelsPage::local_subtitle(const LocalModel& model) const {
-    std::string text = model.verdict() + (model.role() == "vision" ? " · + companion file" : "") + "\n" + byte_text(model.bytes) + " · " + model.source;
+    // A card that declares a specialty names it first ("OCR · reads images"); the header reading is cached by the scan.
+    const DeclaredAbilities declared = abilities::known(model);
+    const std::string specialty = abilities::card_specialty(declared).empty() ? "" : abilities::role_label(model, declared) + " \u00b7 ";
+    std::string text = specialty + model.verdict() + (model.role() == "vision" ? " · + companion file" : "") + "\n" + byte_text(model.bytes) + " · " + model.source;
     if (model.role() == "projector" || !memory_.usable()) return text;
     // A model that is starting or running is already in the free memory reading, so its fit is not judged against it.
     if (controller_.starting_path == model.path) return text + " · starting";
