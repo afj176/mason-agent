@@ -119,7 +119,7 @@ struct ModelsView: View {
     /// Per job, the best model here by its record, then by what it declares, and what is missing.
     var readiness: some View {
         Section2(title: "Agent readiness", note: "The best model on this Mac for each job, by how it has done here, then by what it declares.") {
-            ForEach(AgentReadiness.rows(model.localModels), id: \.job) { row in
+            ForEach(model.readiness, id: \.job) { row in
                 HStack {
                     Text(row.job).frame(width: 130, alignment: .leading)
                     if let best = row.best {
@@ -171,7 +171,8 @@ struct ModelsView: View {
                     Button { opened = item } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.name).fontWeight(item.startable ? .medium : .regular)
-                        Text(item.verdict + (item.role == .vision ? " · + companion file" : "")).font(.caption).foregroundStyle(.secondary)
+                        // The card's specialty, when it declares one, says what the model is for ("OCR · reads images").
+                        Text(ModelAbilities.roleLabel(item, declared: model.fileDeclarations[item.path]) + (item.role == .vision ? " · + companion file" : "")).font(.caption).foregroundStyle(.secondary)
                         Text("\(item.size) · \(item.source)" + (item.startable && !MemoryFit.fits(weights: item.bytes) ? " · larger than the memory available" : ""))
                             .font(.caption).foregroundStyle(item.startable && !MemoryFit.fits(weights: item.bytes) ? Brand.caution : Color.secondary)
                     }

@@ -106,6 +106,9 @@ final class AppModel: ObservableObject {
     @Published var localModels: [LocalModel] = []
     /// Memory metadata for each startable model, read on every scan, for the Ladder panel.
     @Published var memoryProfiles: [String: ModelMemoryProfile] = [:]
+    /// What each model file declares and the readiness rows, worked out off the main thread when the models are scanned.
+    @Published var fileDeclarations: [String: DeclaredAbilities] = [:]
+    @Published var readiness: [ReadinessRow] = []
     /// The model being started and how far it has got.
     @Published var startingPath: String?
     @Published var startStage: ModelStartStage?
@@ -632,7 +635,17 @@ final class AppModel: ObservableObject {
         servers = found; localModels = files; memoryProfiles = profiles; runtimePath = LlamaRuntime.find()
         // Cards of models in the Hugging Face cache are fetched once, so they show what they are for.
         let home = dataHome
-        Task.detached { await HubCards.refresh(files, home: home); await MainActor.run { self.localModels = self.localModels } }
+        // Headers (with their chat templates) and cards are read off the main thread, never while drawing the window.
+        Task.detached {
+            func work() -> ([String: DeclaredAbilities], [ReadinessRow]) {
+                (Dictionary(files.map { ($0.path, ModelAbilities.fromFile($0, home: home)) }, uniquingKeysWith: { first, _ in first }), AgentReadiness.rows(files, home: home))
+            }
+            let first = work()
+            await MainActor.run { self.fileDeclarations = first.0; self.readiness = first.1 }
+            await HubCards.refresh(files, home: home)
+            let carded = work()
+            await MainActor.run { self.fileDeclarations = carded.0; self.readiness = carded.1 }
+        }
         if let current = endpoint, found.contains(where: { $0.endpoint == current }) { return }
         if let last = Preferences.load().lastEndpoint, found.contains(where: { $0.endpoint == last }) { endpoint = last; endpointName = last.model; return }
         if let first = found.first { use(first.endpoint, name: "\(first.endpoint.model) (\(first.name))"); return }

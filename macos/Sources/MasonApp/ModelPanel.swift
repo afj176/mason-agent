@@ -26,7 +26,8 @@ struct ModelPanel: View {
     private var recordKey: String { ModelRecords.key(file: item.path) }
     private var record: ModelRecord? { ModelRecords.record(recordKey) }
     private var serverDeclared: DeclaredAbilities? { ModelAbilities.cached(recordKey).flatMap { $0.source == "file" ? nil : $0 } }
-    private var fileDeclared: DeclaredAbilities { ModelAbilities.fromFile(item) }
+    /// Worked out when the models were scanned; reading one file here is the fallback, and is cached by file.
+    private var fileDeclared: DeclaredAbilities { model.fileDeclarations[item.path] ?? ModelAbilities.fromFile(item) }
     /// The agent's size: 32K when it fits, else the largest of 16K or more that fits.
     private var agentSize: Int? { ContextAdvice.suggest(steps, profile: profile, memory: reading, record: record) }
 

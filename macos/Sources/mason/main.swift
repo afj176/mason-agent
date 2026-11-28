@@ -1172,6 +1172,12 @@ final class CLI {
     }
 
     /// What the agent does with a model, in the list's words.
+    func agentUse(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
+        // A card that declares a specialty says what the model is for: "OCR · reads images".
+        if let specialty = ModelAbilities.specialty(declared) { return specialty + (ModelAbilities.readsImages(server: nil, file: declared) ? " · reads images" : "") }
+        return agentUse(model)
+    }
+
     func agentUse(_ model: LocalModel) -> String {
         switch model.role {
         case .coding: return "coding"
@@ -1182,16 +1188,17 @@ final class CLI {
     }
 
     func listModels(companions: Bool = false) async throws {
-        let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?) in
+        let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?, declared: [String: DeclaredAbilities]) in
             // A vision companion file is shown with its model ("+ companion file"); /models all lists it on its own too.
             let models = ModelLibrary.scan().filter { companions || $0.role != .projector }
             progress("Reading model metadata")
             let profiles = models.prefix(40).map { $0.role == .projector ? ModelMemoryProfile(weightBytes: Double($0.bytes), kvBytesPerToken: 0, workspaceBytes: 0, maxContext: 4096) : ModelMemory.read($0) }
-            return (models, profiles, LlamaRuntime.find().flatMap { LlamaRuntime.build(at: $0) })
+            let home = DataHome.url
+            await HubCards.refresh(models, home: home)
+            let declared = Dictionary(models.prefix(40).map { ($0.path, ModelAbilities.fromFile($0, home: home)) }, uniquingKeysWith: { first, _ in first })
+            return (models, profiles, LlamaRuntime.find().flatMap { LlamaRuntime.build(at: $0) }, declared)
         }
         listed = found.models
-        // Cards of models in the Hugging Face cache are fetched once and kept, so OCR models and the like say so.
-        await HubCards.refresh(listed, home: home)
         guard !listed.isEmpty else {
             Term.line(Term.paint(Term.dim, "  No model files were found on this Mac."))
             Term.line(Term.paint(Term.dim, "  /models setup suggests one that fits and downloads it · /models search TEXT looks on Hugging Face."))
@@ -1211,7 +1218,7 @@ final class CLI {
             let running = server?.model.path == model.path && server?.isRunning == true
             let summary = running ? FitSummary(marks: [("●", .likelyFits)], note: "running here") : ModelMemory.summary(found.profiles[index], memory: memory, role: model.role)
             let number = String(index + 1).leftPad(4), name = Term.clip(model.name, nameWidth).padding(toLength: nameWidth, withPad: " ", startingAt: 0)
-            let size = model.size.leftPad(9), use = agentUse(model).padding(toLength: 18, withPad: " ", startingAt: 0)
+            let size = model.size.leftPad(9), use = Term.clip(agentUse(model, declared: found.declared[model.path]), 18).padding(toLength: 18, withPad: " ", startingAt: 0)
             let gap = String(repeating: " ", count: max(2, 7 - summary.marks.count))
             let lead = number + "  " + name + size + "  " + use
             let note = Term.clip(summary.note, max(8, Term.width - 1 - lead.count - summary.marks.count - gap.count))

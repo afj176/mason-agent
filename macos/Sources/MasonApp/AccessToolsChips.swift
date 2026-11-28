@@ -346,7 +346,10 @@ struct ImageAdviceView: View {
             name = endpoint.model; reads = await ModelAbilities.declared(for: client, home: home)?.vision == true
         } else { return }
         problem = ModelJobs.needsImages(model: name, readsImages: reads)
-        if problem != nil { choices = ModelAbilities.imageModels(model.localModels, home: home).map { ImageChoice(model: $0.model, record: $0.record) } }
+        guard problem != nil else { return }
+        // Reading every model's header is file work: it is done off the main thread.
+        let models = model.localModels
+        choices = await Task.detached { ModelAbilities.imageModels(models, home: home).map { ImageChoice(model: $0.model, record: $0.record) } }.value
     }
 }
 

@@ -27,6 +27,9 @@ public struct DeclaredAbilities: Codable, Equatable {
     /// From the Hugging Face card saved when Mason downloaded the model.
     public var cardTask: String?
     public var cardTags: [String]?
+    /// The model's repository (org/name) and file name, so card tags that only repeat them are left out.
+    public var repository: String?
+    public var modelName: String?
     public init(source: String) { self.source = source }
 }
 
@@ -68,6 +71,7 @@ public enum ModelAbilities {
                 declared.reasoning = said.reasoning
             }
         }
+        declared.repository = object["id"] as? String
         if let task = object["pipeline_tag"] as? String {
             declared.cardTask = task
             if ["image-text-to-text", "video-text-to-text", "any-to-any"].contains(task) { declared.vision = true }
@@ -82,7 +86,7 @@ public enum ModelAbilities {
     public static func hubGroup(_ declared: DeclaredAbilities) -> AbilityGroup {
         var chips = chips(declared).filter { $0 != notDeclared }
         // The architecture tag (qwen35, llama) says how it is built, not what it is for.
-        let tags = meaningfulTags((declared.cardTags ?? []).filter { $0.lowercased() != declared.architecture?.lowercased() }, task: declared.cardTask)
+        let tags = meaningfulTags(declared)
         if !tags.isEmpty { chips.append("Card: " + tags.joined(separator: ", ")) }
         return AbilityGroup(source: byHub, chips: chips.isEmpty ? [notDeclared] : chips)
     }
@@ -166,17 +170,9 @@ public enum ModelAbilities {
     /// What a model's files declare before it is started: its GGUF header, a companion vision file beside it, and the
     /// Hugging Face card saved when Mason downloaded it.
     public static func fromFile(_ model: LocalModel, home: URL = DataHome.url) -> DeclaredAbilities {
-        var declared = DeclaredAbilities(source: "file")
-        let profile = ModelMemory.read(model)
-        if !profile.architecture.isEmpty { declared.architecture = profile.architecture }
-        if profile.contextDeclared { declared.contextTrain = profile.maxContext }
-        if let count = profile.parameterCount, count > 0 { declared.parameters = Int64(count) }
-        // The template says whether the model takes tools and reasons, before it is ever started.
-        if let text = profile.chatTemplate {
-            let said = template(text)
-            declared.toolCalls = said.tools
-            declared.reasoning = said.reasoning
-        }
+        var declared = header(model)
+        declared.repository = model.repository
+        declared.modelName = model.name
         if !model.transformers {
             let folder = URL(fileURLWithPath: model.path).deletingLastPathComponent()
             let siblings = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
@@ -190,6 +186,42 @@ public enum ModelAbilities {
             declared.cardTags = card.tags
         }
         return declared
+    }
+
+    /// What a model file's header declares, read once per file: a file is read again only when its size or
+    /// modification time changes. Reading a header can take a while for large files, so callers keep it off the main thread.
+    static func header(_ model: LocalModel) -> DeclaredAbilities {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: model.path).resolvingSymlinksInPath().path)
+        let stamp = "\(model.path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        headerLock.lock()
+        if let known = headers[stamp] { headerLock.unlock(); return known }
+        headerLock.unlock()
+        var declared = DeclaredAbilities(source: "file")
+        let profile = ModelMemory.read(model)
+        if !profile.architecture.isEmpty { declared.architecture = profile.architecture }
+        if profile.contextDeclared { declared.contextTrain = profile.maxContext }
+        if let count = profile.parameterCount, count > 0 { declared.parameters = Int64(count) }
+        // The template says whether the model takes tools and reasons, before it is ever started.
+        if let text = profile.chatTemplate {
+            let said = template(text)
+            declared.toolCalls = said.tools
+            declared.reasoning = said.reasoning
+        }
+        headerLock.lock(); headers[stamp] = declared; headerLock.unlock()
+        return declared
+    }
+    static let headerLock = NSLock()
+    static var headers: [String: DeclaredAbilities] = [:]
+    /// How many file headers are cached, for tests.
+    static var headerCount: Int { headerLock.lock(); defer { headerLock.unlock() }; return headers.count }
+
+    /// What a model is for, as a list row says it: the card's specialty when it declares one ("OCR · reads images"),
+    /// otherwise the model's own role.
+    public static func roleLabel(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
+        if let specialty = specialty(declared) {
+            return specialty + (readsImages(server: nil, file: declared) ? " · reads images" : "")
+        }
+        return model.verdict
     }
 
     // MARK: the cache
@@ -257,6 +289,29 @@ public enum ModelAbilities {
 
     /// Up to three tags from a card that say what the model is for: OCR, documents. Format, language, licence,
     /// region and base-model tags are left out.
+    /// The meaningful card tags of a declaration: not the architecture, the org, or a name the model's id already says.
+    public static func meaningfulTags(_ declared: DeclaredAbilities) -> [String] {
+        let tags = (declared.cardTags ?? []).filter { tag in
+            let lower = tag.lowercased()
+            return lower != declared.architecture?.lowercased() && !namedBy(lower, repository: declared.repository, name: declared.modelName)
+        }
+        return meaningfulTags(tags, task: declared.cardTask)
+    }
+
+    /// True when a tag only repeats who made the model or what it is called: the org ("google"), or a word of the
+    /// model's id or file name, alone or followed by a version number ("gemma" in gemma-3-4b, "qwen" in Qwen2.5).
+    static func namedBy(_ tag: String, repository: String?, name: String?) -> Bool {
+        if let org = repository?.split(separator: "/").first, org.lowercased() == tag { return true }
+        let words = [repository, name].compactMap { $0?.lowercased() }.flatMap { $0.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "." }) }
+        // Either way round: "qwen" names Qwen2.5, and "gemma3" names gemma-3.
+        func versioned(_ long: Substring, of short: Substring) -> Bool {
+            guard !short.isEmpty, short.first?.isLetter == true, long.hasPrefix(short) else { return false }
+            return long.dropFirst(short.count).allSatisfy { $0.isNumber || $0 == "." }
+        }
+        let wanted = Substring(tag)
+        return words.contains { versioned($0, of: wanted) || versioned(wanted, of: $0) }
+    }
+
     public static func meaningfulTags(_ tags: [String], task: String?) -> [String] {
         var kept: [String] = []
         for tag in tags {
@@ -276,7 +331,7 @@ public enum ModelAbilities {
         var chips: [String] = []
         if let task = declared.cardTask, ["image-text-to-text", "image-to-text", "visual-question-answering", "any-to-any"].contains(task) { chips.append("Reads images") }
         // The architecture tag (qwen35, llama) says how it is built, not what it is for.
-        let tags = meaningfulTags((declared.cardTags ?? []).filter { $0.lowercased() != declared.architecture?.lowercased() }, task: declared.cardTask)
+        let tags = meaningfulTags(declared)
         if !tags.isEmpty { chips.append("Card: " + tags.joined(separator: ", ")) }
         return chips
     }
