@@ -14,7 +14,10 @@ using Mason.Code;
 internal sealed partial class Interactive
 {
     readonly string host;
-    readonly CodeWorkspace scope;
+    /// <summary>Where the current session works: the project, or a background run's worktree once it is continued.</summary>
+    CodeWorkspace scope;
+    /// <summary>The project this terminal was opened in; background runs and new sessions belong to it.</summary>
+    readonly CodeWorkspace projectScope;
     readonly CodeStore store;
     readonly Queue<(CodeApproval Request, TaskCompletionSource<bool> Answer)> approvals = new();
     CodeSession session;
@@ -24,7 +27,9 @@ internal sealed partial class Interactive
     int interrupts;
     readonly Stopwatch warned = new();
 
-    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; this.store = store; this.session = session; }
+    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; }
+    /// <summary>Makes another session current; a background run's session works in its worktree.</summary>
+    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; }
 
     public static string DataHome() => Environment.GetEnvironmentVariable("MASON_DATA_HOME") ??
         (File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.flag")) ? Path.Combine(AppContext.BaseDirectory, "data")
@@ -110,6 +115,7 @@ internal sealed partial class Interactive
         if (profile == null) await FirstRun();
         while (true)
         {
+            BackgroundNews();
             var input = await ReadInput();
             if (input == null) { Term.Line(); return 0; }
             if (input.Length == 0) continue;
@@ -314,6 +320,7 @@ internal sealed partial class Interactive
 
     async Task Send(string input)
     {
+        if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
@@ -377,7 +384,7 @@ internal sealed partial class Interactive
         if (live.Length > 0) { live = live.ReplaceLineEndings(" ").Trim(); return live.Length > room ? "…" + live[^(room - 1)..] : live; }
         try
         {
-            if (session.Activities.LastOrDefault(a => a.State == "Running") is { } active) return Term.Clip(Label(active) + " " + Subject(active), room);
+            if (session.Activities.LastOrDefault(a => a.State == "Running") is { } active) return Term.Clip(HelperDoing(session, active) ?? Label(active) + " " + Subject(active), room);
         }
         catch (InvalidOperationException) { /* The engine appended an activity while this thread was reading the list. */ }
         return Term.Clip(progress.Length > 0 ? progress : session.Detail.Length > 0 && session.State == "Running" ? session.Detail : "Thinking", room);
@@ -398,22 +405,28 @@ internal sealed partial class Interactive
             try { activity = session.Activities[shown]; } catch (ArgumentOutOfRangeException) { return; }
             if (activity.State is "Pending" or "Running") return;
             shown++;
-            Show(activity);
+            Show(session, activity);
         }
     }
-    static void Show(CodeActivity activity)
+    static void Show(CodeSession owner, CodeActivity activity)
     {
-        string mark = activity.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
-        string label = Label(activity), subject = Subject(activity);
-        string note = activity.State switch { "Completed" or "Failed" => "", "Skipped" => "  skipped · repeated", var other => "  " + other.ToLowerInvariant() };
-        if (activity.Authorization.Contains("rule", StringComparison.OrdinalIgnoreCase)) note += "  " + activity.Authorization.ToLowerInvariant();
-        Term.Line($"  {mark} {Term.Paint(Term.Bold, label)} {Term.Clip(subject, Math.Max(10, Term.Width - label.Length - note.Length - 8))}{Term.Paint(Term.Dim, note)}");
+        if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
+        ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
         if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
         var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
         int limit = activity.State == "Failed" ? 10 : 6;
         if (lines.Length > limit) Term.Line(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
         foreach (var line in lines.TakeLast(limit)) Term.Line(Term.Paint(Term.Dim, "    │ " + Term.Clip(line, Term.Width - 8)));
+    }
+    static void ShowHeadline(CodeActivity activity)
+    {
+        string mark = activity.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
+        string label = Label(activity), subject = Subject(activity);
+        string note = activity.State switch { "Completed" or "Failed" => "", "Skipped" => "  skipped · repeated", var other => "  " + other.ToLowerInvariant() };
+        if (activity.Authorization.Contains("rule", StringComparison.OrdinalIgnoreCase)) note += "  " + activity.Authorization.ToLowerInvariant();
+        if (activity.Tool == "delegate_task") { label = "helper"; subject = CodeScenes.Argument(activity, "task")?.ReplaceLineEndings(" ") ?? ""; }
+        Term.Line($"  {mark} {Term.Paint(Term.Bold, label)} {Term.Clip(subject, Math.Max(10, Term.Width - label.Length - note.Length - 8))}{Term.Paint(Term.Dim, note)}");
     }
 
     void Outcome(int firstActivity, int turnsBefore, TimeSpan elapsed, Exception? failure)
@@ -534,7 +547,7 @@ internal sealed partial class Interactive
                 if (session.Turns.Count > 0 || session.Activities.Count > 0)
                 {
                     var previous = session;
-                    session = Fresh(store, scope.Root, store.Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList());
+                    Switch(Fresh(store, projectScope.Root, store.Sessions.Where(s => s.Workspace.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase)).ToList()));
                     session.Permission = previous.Permission; session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
                     store.Save(session);
                 }
@@ -632,7 +645,10 @@ internal sealed partial class Interactive
             case "/schedule" or "/schedules": await Schedule(rest); return true;
             case "/generation": Generation(rest); return true;
             case "/roles" or "/role": await Roles(rest); return true;
+            // /task start is the same background start as /bg: its own worktree by default.
+            case "/task" or "/tasks" when rest.TrimStart().StartsWith("start ", StringComparison.OrdinalIgnoreCase): await StartBackground(new LocalTasks(host), rest.TrimStart()[6..].Trim()); return true;
             case "/task" or "/tasks": TaskCommand(rest); return true;
+            case "/bg" or "/background": await Background(rest); return true;
             case "/experiment" or "/experiments": await Experiment(rest); return true;
             case "/milestone" or "/milestones": await Milestone(rest); return true;
             case "/deliver": await Deliver(rest); return true;
@@ -711,19 +727,22 @@ internal sealed partial class Interactive
 
     void Resume(string rest)
     {
-        var mine = store.Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) && (s.Turns.Count > 0 || s == session)).OrderByDescending(s => s.Updated).Take(20).ToList();
+        // Background runs of this project are listed too, and can be continued once they have ended.
+        SyncBackground();
+        var mine = store.Sessions.Where(s => CodeStore.Home(s).Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase) && (s.Turns.Count > 0 || s == session)).OrderByDescending(s => s.Updated).Take(20).ToList();
         if (rest.Length == 0)
         {
             Term.Line();
             for (int i = 0; i < mine.Count; i++)
                 Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(mine[i] == session ? Term.Paint(Term.Bold, Term.Clip(mine[i].Title, 60)) : Term.Clip(mine[i].Title, 60))}" +
-                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i] == session ? "  ← current" : "")));
+                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (mine[i] == session ? "  ← current" : "")));
             Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER."));
             return;
         }
         if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use a number from the /resume list.");
-        session = mine[number - 1];
-        Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName()));
+        Switch(mine[number - 1]);
+        Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName() + (session.Workspace != projectScope.Root ? "  ·  works in " + session.Workspace : "")));
+        if (BackgroundLive(session)) Term.Line(Term.Paint(Term.Dim, "  It is still running in the background; send messages once it is done. /bg open watches it."));
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)
         {
             Term.Line();

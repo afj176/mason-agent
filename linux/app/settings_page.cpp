@@ -278,7 +278,8 @@ void SettingsPage::refresh() {
             const Workspace project(workspace);
             trials = experiments::list(project, home);
             draft = delivery::current(project, home);
-            tasks = background::all(&project, home);
+            const Workspace owner(background::project_of(project.root(), home));
+            tasks = background::all(&owner, home);
             if (tasks.size() > 12) tasks.resize(12);
         } catch (const std::exception&) {
         }
@@ -297,7 +298,8 @@ void SettingsPage::refresh() {
     for (const Skill& skill : skill_list) print += skill.name + skill.source + skill.state() + skill.description + "|";
     for (const Experiment& trial : trials) print += trial.name + "|";
     print += draft ? draft->id + draft->url + "|" : "nodraft|";
-    for (const auto& [task, status] : tasks) print += task.id + status.state + (status.approval ? status.approval->id : "") + "|";
+    background_shown_ = background_print(tasks, home);
+    print += background_shown_;
     for (const Definition& item : agents) print += item.name + "|";
     for (const Definition& item : commands) print += item.name + "|";
     for (const McpServer& server : servers) print += server.name + server.transport() + (server.enabled ? "1" : "0") + join(server.tools, ",") + "|";
@@ -707,25 +709,173 @@ void SettingsPage::refresh() {
     entry_row(delivery_group, "Review against a branch", "main", "Review", [run](const std::string& text) { run("/deliver", "review " + text); });
     entry_row(delivery_group, "Draft a pull request", "main  all  Fix the cart total    (or hunk ids separated by commas)", "Draft", [run](const std::string& text) { run("/deliver", "draft " + text); });
 
-    // ---- background tasks ----
-    AdwPreferencesGroup* task_group = group(content_, "Background tasks", "Requests that keep running after you close Mason. Outside Auto, a task waits here before each edit and command.");
+    // ---- background runs ----
+    AdwPreferencesGroup* task_group = group(content_, "Background", std::string(background::kExplainer) + " Runs keep going after you close Mason; approvals they need wait here.");
     task_group_ = GTK_WIDGET(task_group);
-    if (tasks.empty()) row(task_group, "No background tasks", "Start one below. It uses the model that is running now and this session's permission.");
+    if (tasks.empty()) row(task_group, "No background runs", "Start one with Run in the background beside Run here (Ctrl+Shift+Enter), or below.");
     for (const auto& [task, status] : tasks) {
         const std::string id = task.id;
-        std::string detail = status.state + (status.detail.empty() ? "" : " (" + status.detail + ")");
-        if (status.approval) detail += "\nWaiting on: " + status.approval->title;
-        AdwActionRow* line = row(task_group, utf8_length(task.prompt) > 70 ? utf8_prefix(task.prompt, 70) + "…" : task.prompt, detail);
-        if (status.approval) {
-            button(line, "Allow", [run, id] { run("/task", "allow " + id); });
-            button(line, "Deny", [run, id] { run("/task", "deny " + id); });
+        const bool gone = background::discarded(id, home);
+        const std::string tone = status.state == background::kDone ? "done" : status.state == background::kNeedsOk ? "recheck" : status.state == background::kFailed ? "danger"
+                               : status.active() ? "ready" : "blocked";
+        auto state_pill = [&](const std::string& text) {
+            auto* label = Gtk::make_managed<Gtk::Label>(text);
+            label->add_css_class("state-pill");
+            label->add_css_class("state-" + tone);
+            label->set_valign(Gtk::Align::CENTER);
+            return GTK_WIDGET(label->gobj());
+        };
+        if (status.state == background::kDone && task.isolated() && !gone && !status.files.empty()) {
+            // The Done card: where it worked and what Mason caught, each changed file to tick, and what to do with them.
+            GtkWidget* card = adw_expander_row_new();
+            adw_preferences_row_set_title(ADW_PREFERENCES_ROW(card), Glib::Markup::escape_text(task.title()).c_str());
+            adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(card), Glib::Markup::escape_text(background::done_line(task, status)).c_str());
+            adw_expander_row_add_prefix(ADW_EXPANDER_ROW(card), state_pill(background::kDone));
+            const std::vector<std::string> done = background::applied(id, home);
+            auto apply_button = Gtk::make_managed<Gtk::Button>();
+            std::set<std::string>& unticked = unticked_[id];
+            auto count = [this, id, files = status.files, apply_button] {
+                const std::set<std::string>& off = unticked_[id];
+                int chosen = 0;
+                for (const ChangedFile& file : files) chosen += off.count(file.path) ? 0 : 1;
+                apply_button->set_label("Apply " + std::to_string(chosen) + (chosen == 1 ? " file" : " files"));
+                apply_button->set_sensitive(chosen > 0);
+            };
+            for (const ChangedFile& file : status.files) {
+                GtkWidget* line = adw_action_row_new();
+                adw_preferences_row_set_title(ADW_PREFERENCES_ROW(line), Glib::Markup::escape_text(file.path).c_str());
+                const bool was_applied = std::find(done.begin(), done.end(), file.path) != done.end();
+                const std::string counts = "+" + std::to_string(file.added) + " \u2212" + std::to_string(file.removed) + " · " + std::to_string(file.hunks) + (file.hunks == 1 ? " hunk" : " hunks") + (was_applied ? " · applied" : "");
+                adw_action_row_set_subtitle(ADW_ACTION_ROW(line), counts.c_str());
+                auto* tick = Gtk::make_managed<Gtk::CheckButton>();
+                tick->set_active(!unticked.count(file.path));
+                tick->set_valign(Gtk::Align::CENTER);
+                gtk_accessible_update_property(GTK_ACCESSIBLE(tick->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Apply " + file.path).c_str(), -1);
+                tick->signal_toggled().connect([this, id, path = file.path, tick, count] {
+                    if (tick->get_active()) unticked_[id].erase(path);
+                    else unticked_[id].insert(path);
+                    count();
+                });
+                adw_action_row_add_prefix(ADW_ACTION_ROW(line), GTK_WIDGET(tick->gobj()));
+                adw_action_row_set_activatable_widget(ADW_ACTION_ROW(line), GTK_WIDGET(tick->gobj()));
+                adw_expander_row_add_row(ADW_EXPANDER_ROW(card), line);
+            }
+            GtkWidget* actions = adw_action_row_new();
+            adw_preferences_row_set_title(ADW_PREFERENCES_ROW(actions), Glib::Markup::escape_text("Branch " + task.branch).c_str());
+            apply_button->set_valign(Gtk::Align::CENTER);
+            apply_button->add_css_class("suggested-action");
+            apply_button->signal_clicked().connect([this, id, files = status.files] {
+                std::vector<std::string> chosen;
+                for (const ChangedFile& file : files) {
+                    if (!unticked_[id].count(file.path)) chosen.push_back(file.path);
+                }
+                if (!chosen.empty()) controller_.background_apply(id, chosen);
+            });
+            count();
+            auto* open = Gtk::make_managed<Gtk::Button>("Open the run");
+            open->set_valign(Gtk::Align::CENTER);
+            open->signal_clicked().connect([this, id] { controller_.open_background(id); });
+            auto* drop = Gtk::make_managed<Gtk::Button>("Discard");
+            drop->set_valign(Gtk::Align::CENTER);
+            drop->add_css_class("destructive-action");
+            drop->signal_clicked().connect([this, id, title = task.title(), branch = task.branch, place = task.run_in] { confirm_discard(id, title, branch, place); });
+            adw_action_row_add_suffix(ADW_ACTION_ROW(actions), GTK_WIDGET(apply_button->gobj()));
+            adw_action_row_add_suffix(ADW_ACTION_ROW(actions), GTK_WIDGET(open->gobj()));
+            adw_action_row_add_suffix(ADW_ACTION_ROW(actions), GTK_WIDGET(drop->gobj()));
+            adw_expander_row_add_row(ADW_EXPANDER_ROW(card), actions);
+            // A card stays open across rebuilds, and the one a notification was about opens by itself.
+            if (controller_.background_focus == id || expanded_.count(id)) adw_expander_row_set_expanded(ADW_EXPANDER_ROW(card), true);
+            auto* remembered = new std::pair<SettingsPage*, std::string>(this, id);
+            auto toggled = +[](GObject* row, GParamSpec*, gpointer data) {
+                auto* pair = static_cast<std::pair<SettingsPage*, std::string>*>(data);
+                if (adw_expander_row_get_expanded(ADW_EXPANDER_ROW(row))) pair->first->expanded_.insert(pair->second);
+                else pair->first->expanded_.erase(pair->second);
+            };
+            auto forget = +[](gpointer data, GClosure*) { delete static_cast<std::pair<SettingsPage*, std::string>*>(data); };
+            g_signal_connect_data(card, "notify::expanded", G_CALLBACK(toggled), remembered, forget, GConnectFlags(0));
+            adw_preferences_group_add(task_group, card);
+            continue;
         }
-        button(line, "Show", [run, id] { run("/task", "show " + id); });
-        if (status.active()) button(line, "Stop", [run, id] { run("/task", "cancel " + id); });
+        std::string detail = background::state_line(task, status);
+        if (status.state == background::kDone || status.state == background::kStopped || status.state == background::kFailed) detail += "\n" + background::done_line(task, status);
+        if (gone) detail += "\nDiscarded";
+        else if (task.isolated()) detail += "\nIn worktree " + task.branch;
+        else detail += "\n" + std::string(background::kNoGitWarning);
+        AdwActionRow* line = row(task_group, task.title(), detail);
+        const std::string pill_text = status.state == background::kRunning ? std::string(background::kRunning) : status.state;
+        adw_action_row_add_prefix(line, state_pill(pill_text));
+        if (status.approval) {
+            button(line, "Allow", [this, id] { controller_.background_answer(id, true); });
+            button(line, "Deny", [this, id] { controller_.background_answer(id, false); });
+        }
+        if (!status.session.empty()) button(line, "Open the run", [this, id] { controller_.open_background(id); });
+        if (status.active()) button(line, "Stop", [this, id] { controller_.background_stop(id); });
+        else if (!gone) button(line, "Discard", [this, id, title = task.title(), branch = task.branch, place = task.run_in] { confirm_discard(id, title, branch, place); });
     }
-    entry_row(task_group, "Start a background task", "What to do", "Start", [run](const std::string& text) { run("/task", "start " + text); });
-    AdwActionRow* refresh_row = row(task_group, "Tasks run on their own", "This list is read when the page is opened.");
-    button(refresh_row, "Refresh", [this] { shown_.clear(); refresh(); });
+    entry_row(task_group, "Run in the background", "What to do", "Start", [this](const std::string& text) { controller_.run_in_background(text); });
+}
+
+std::string SettingsPage::background_print(const std::vector<std::pair<BackgroundTask, TaskStatus>>& tasks, const fs::path& home) const {
+    std::string print;
+    for (const auto& [task, status] : tasks) {
+        print += task.id + status.state + status.detail + std::to_string(status.step) + "." + std::to_string(status.caught) + "." + std::to_string(status.checks_passed) + "/" + std::to_string(status.checks_total) +
+                 (status.approval ? status.approval->id : "") + std::to_string(status.files.size()) + (background::discarded(task.id, home) ? "d" : "") +
+                 std::to_string(background::applied(task.id, home).size()) + "|";
+    }
+    return print + controller_.background_focus;
+}
+
+void SettingsPage::refresh_background() {
+    if (!get_mapped()) return;
+    const Session* session = controller_.session();
+    const fs::path home = controller_.home();
+    if (!session || home.empty()) return;
+    std::vector<std::pair<BackgroundTask, TaskStatus>> tasks;
+    try {
+        const Workspace project(background::project_of(session->workspace, home));
+        tasks = background::all(&project, home);
+        if (tasks.size() > 12) tasks.resize(12);
+    } catch (const std::exception&) {
+        return;
+    }
+    if (background_print(tasks, home) == background_shown_) return;
+    // Someone typing in one of the page's boxes keeps their text: the list catches up once they leave it.
+    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(gobj()))) {
+        GtkWidget* focus = gtk_root_get_focus(root);
+        if (focus && GTK_IS_EDITABLE(focus) && gtk_widget_is_ancestor(focus, GTK_WIDGET(gobj()))) return;
+    }
+    shown_.clear();
+    refresh();
+}
+
+void SettingsPage::confirm_discard(const std::string& id, const std::string& title, const std::string& branch, const std::string& place) {
+    const std::string heading = "Discard " + title + "?";
+    const std::string body = branch.empty() ? "It worked in the project folder, so its changes stay. Only its entry in this list is removed."
+                                            : "This removes its worktree " + place + " and the branch " + branch + ", and any changes you have not applied.";
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* pair = static_cast<std::pair<SettingsPage*, std::string>*>(data);
+        if (response && std::string(response) == "discard") pair->first->controller_.background_discard(pair->second);
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<std::pair<SettingsPage*, std::string>*>(data); };
+    auto* request = new std::pair<SettingsPage*, std::string>(this, id);
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(heading.c_str(), body.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Keep it");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "discard", "Discard");
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "discard", ADW_RESPONSE_DESTRUCTIVE);
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(gobj()));
+#else
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(gobj()));
+    GtkWidget* dialog = adw_message_dialog_new(root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : nullptr, heading.c_str(), body.c_str());
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Keep it");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "discard", "Discard");
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "discard", ADW_RESPONSE_DESTRUCTIVE);
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
 }
 
 void SettingsPage::open_file(const std::string& path, bool folder) {

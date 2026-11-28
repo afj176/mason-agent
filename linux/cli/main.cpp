@@ -24,6 +24,8 @@
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
+#include "gpu_lock.hpp"
+#include "helpers.hpp"
 #include "roles.hpp"
 #include "bundles.hpp"
 #include "models.hpp"
@@ -103,6 +105,37 @@ struct RunFeed {
     const ApprovalRequest* asking = nullptr;
     std::optional<bool> answer;
     bool done = false;
+    /// A helper's live line while it works, and the lines to print for what it finished.
+    std::string helper_live;
+    std::vector<std::string> helper_lines;
+    std::map<std::string, size_t> helper_printed;
+    std::map<std::string, size_t> helper_caught;
+
+    void helper(const Activity& activity) {
+        const std::optional<helpers::Card> card = helpers::Card::from_text(activity.helper);
+        if (!card) return;
+        size_t& printed = helper_printed[activity.id];
+        if (printed == 0 && card->rows.empty() && card->running) helper_lines.push_back("  " + helpers::live_line(*card));
+        // Each step the helper finished, indented under it, in order.
+        while (printed < card->rows.size() && card->rows[printed].state != "running") {
+            const helpers::Row& row = card->rows[printed++];
+            const std::string mark = row.state == "completed" ? "\u2713" : row.state == "denied" ? "\u2298" : row.state == "skipped" ? "\u21bb" : "\u2717";
+            std::string line = "      " + mark + " " + label_of(row.tool) + " " + replace_all(row.subject, "\n", " ");
+            if (row.added || row.removed) line += "  +" + std::to_string(row.added) + " \u2212" + std::to_string(row.removed);
+            helper_lines.push_back(line);
+        }
+        size_t& caught_seen = helper_caught[activity.id];
+        while (caught_seen < card->caught.size()) helper_lines.push_back("      \u26e8 Mason caught: " + caught::label(card->caught[caught_seen++].kind));
+        if (card->running) helper_live = helpers::live_line(*card);
+        else {
+            helper_live.clear();
+            if (card->report && printed != static_cast<size_t>(-1)) {
+                helper_lines.push_back("  " + helpers::live_line(*card));
+                helper_lines.push_back("    " + helpers::closing(*card));
+                printed = static_cast<size_t>(-1);
+            }
+        }
+    }
 
     void push(const AgentEvent& event) {
         std::lock_guard<std::mutex> guard(lock);
@@ -114,6 +147,7 @@ struct RunFeed {
             case AgentEvent::Kind::FollowUp: started.push_back(event.text); live.clear(); break;
             case AgentEvent::Kind::Caught: caught.push_back(event.caught); break;
             case AgentEvent::Kind::Progress: progress = event.progress; break;
+            case AgentEvent::Kind::Helper: helper(event.activity); break;
         }
     }
     /// Follow-ups that have begun since the last look, so the terminal can say so.
@@ -134,6 +168,7 @@ struct RunFeed {
     }
     std::string doing() {
         std::lock_guard<std::mutex> guard(lock);
+        if (!helper_live.empty()) return helper_live;
         if (!live.empty()) return replace_all(live, "\n", " ");
         return !running.empty() ? running : !note.empty() ? note : "Thinking";
     }
@@ -180,7 +215,9 @@ public:
             std::thread([home = store_.home()] { updates::check(home, false, std::time(nullptr)); }).detach();
         }
         if (!endpoint) first_run();
+        announce_background();
         while (true) {
+            announce_background();
             const std::optional<std::string> input = read_request();
             if (!input) { term::line(); return; }
             if (input->empty()) continue;
@@ -308,6 +345,100 @@ private:
         return result.get();
     }
 
+    // ---- background runs ---------------------------------------------------------------------------------------
+
+    background::Watcher watcher_;
+
+    /// Says which background runs finished or need an OK since the last prompt, once each.
+    void announce_background() {
+        try {
+            watcher_.poll(store_.home(), [&](const std::string& id, const std::string& title, const std::string& body) {
+                const auto mine = background::all(&workspace_, store_.home());
+                size_t number = 0;
+                for (size_t i = 0; i < mine.size(); i++) {
+                    if (mine[i].first.id == id) number = i + 1;
+                }
+                const std::string n = std::to_string(number);
+                if (ends_with(title, " needs your OK")) {
+                    // Named for the run that asks, which is not this session, with the way to answer or go to it.
+                    const std::string run = title.substr(0, title.size() - std::string(" needs your OK").size());
+                    term::line("  " + paint(term::accent, "\u25cf Approval for " + run + ": " + body) +
+                               paint(term::dim, number == 0 ? "  (another project)" : "  /bg allow " + n + " · /bg deny " + n + " · /bg open " + n + " goes to it"));
+                    return;
+                }
+                term::line("  " + paint(term::accent, "\u25cf " + title) + paint(term::dim, "  " + body + (number == 0 ? "" : "  /bg apply " + n)));
+            });
+        } catch (const std::exception&) {
+        }
+    }
+
+    Permission run_permission() const { return session_.ask_only ? Permission::ReadOnly : session_.permission; }
+
+    /// /bg: the list, the numbered actions, and starting a run. Choices the engine leaves to the user are asked here.
+    void background_command(const std::string& rest) {
+        const std::vector<std::string> words = split(trim(rest), ' ', false);
+        const std::string verb = words.empty() ? "" : to_lower(words[0]);
+        auto say = [&](const std::string& text) {
+            for (const std::string& line : split(text, '\n')) term::line("  " + line);
+        };
+        auto run = [&](const std::string& arguments) { return background::bg_command(arguments, workspace_, endpoint, run_permission(), background::own_program(), store_.home()); };
+        const bool numbered = words.size() >= 2 && words[1].find_first_not_of("0123456789") == std::string::npos;
+        if (verb == "apply" && numbered && words.size() == 2) {
+            say(run(rest));
+            if (!term::interactive) return;
+            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
+            if (state.active() || !chosen.isolated() || background::discarded(chosen.id, store_.home())) return;
+            term::write("  Apply which? " + paint(term::accent, "all") + ", numbers like 1,3, or Enter to leave them in the worktree  › ");
+            const std::string answer = trim(read_line().value_or(""));
+            if (answer.empty()) { term::line(paint(term::dim, "  Left in the worktree. /bg apply " + words[1] + " shows them again.")); return; }
+            say(run("apply " + words[1] + " " + answer));
+            return;
+        }
+        if (verb == "open" && numbered && words.size() == 2) {
+            say(run(rest));
+            const auto [chosen, state] = background::numbered(words[1], workspace_, store_.home());
+            if (state.active() || state.session.empty()) return;
+            // A finished run's session can be continued here, in its worktree.
+            if (!term::interactive) { term::line(paint(term::dim, "  /resume lists its session; continuing it works in the run's worktree.")); return; }
+            term::write("  Continue this run here? [y/N] ");
+            const std::string answer = to_lower(trim(read_line().value_or("")));
+            if (answer != "y" && answer != "yes") return;
+            const std::optional<Session> found = store_.reload(state.session);
+            if (!found) throw Error("This run's session could not be read.");
+            session_ = *found;
+            term::line("  Continuing " + paint(term::bold, session_.title) + paint(term::dim, chosen.isolated() ? "  ·  in worktree " + chosen.branch + "; /bg apply " + words[1] + " brings its changes here" : ""));
+            return;
+        }
+        if (verb == "discard" && numbered && words.size() == 2) {
+            const std::string asked = run(rest);
+            if (!starts_with(asked, "Discard ")) { say(asked); return; }
+            say(asked.substr(0, asked.find(" /bg discard")));
+            if (!term::interactive) { term::line(paint(term::dim, "  Not discarded: there is no terminal to ask. /bg discard " + words[1] + " confirm does it.")); return; }
+            term::write("  Discard it? [y/N] ");
+            const std::string answer = to_lower(trim(read_line().value_or("")));
+            if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept it.")); return; }
+            say(run("discard " + words[1] + " confirm"));
+            return;
+        }
+        try {
+            say(run(rest));
+        } catch (const background::NotARepository&) {
+            // Asked once per project: initialise Git so the run gets its own copy, or run in the project folder.
+            if (!term::interactive) {
+                say(run("--here " + rest));
+                return;
+            }
+            term::line("  This project is not a Git repository, so a background run cannot work in its own copy.");
+            term::write("  " + paint(term::accent, "y") + " initialise one   " + paint(term::accent, "n") + " run in this folder  › ");
+            const std::string answer = to_lower(trim(read_line().value_or("")));
+            if (answer == "y" || answer == "yes") say(run("--init " + rest));
+            else {
+                background::remember_here(workspace_, store_.home());
+                say(run("--here " + rest));
+            }
+        }
+    }
+
     // ---- running a request -------------------------------------------------------------------------------------
 
     void send(const std::string& input) {
@@ -343,15 +474,21 @@ private:
             std::vector<Activity> finished;
             std::vector<std::string> begun;
             std::vector<Caught> caught_now;
+            std::vector<std::string> helper_now;
             const ApprovalRequest* asking = nullptr;
             bool done;
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
+                helper_now.swap(feed.helper_lines);
                 finished.swap(feed.finished);
                 caught_now.swap(feed.caught);
                 begun.swap(feed.started);
                 if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
+            }
+            for (const std::string& line : helper_now) {
+                term::set_status("");
+                term::line(paint(starts_with(line, "      ") ? term::dim : term::accent, term::clip(line, std::max(20, term::width() - 2))));
             }
             for (const Activity& activity : finished) show(activity);
             // What Mason caught is its own line, in the accent colour with a shield.
@@ -421,6 +558,7 @@ private:
     }
 
     void show(const Activity& activity) {
+        if (activity.tool == "delegate_task" && !activity.helper.empty()) return;
         const std::string mark = activity.state == "completed" ? paint(term::green, "✓") : activity.state == "failed" ? paint(term::red, "✗")
                                : activity.state == "denied" ? paint(term::yellow, "⊘") : activity.state == "skipped" ? paint(term::yellow, "↻") : paint(term::dim, "·");
         const std::string label = label_of(activity.tool);
@@ -663,6 +801,9 @@ private:
                 term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (current ? paint(term::bold, term::clip(mine[i].title, 60)) : term::clip(mine[i].title, 60)) +
                            paint(term::dim, "  ·  " + mine[i].state + (current ? "  ← current" : "")));
             }
+            if (std::any_of(mine.begin(), mine.end(), [&](const Session& item) { return item.workspace != workspace_.root(); })) {
+                term::line(paint(term::dim, "  A Background: session works in its run's worktree; continuing it changes the worktree, and /bg apply brings the changes here."));
+            }
             term::line(paint(term::dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."));
             return true;
         }
@@ -750,13 +891,7 @@ private:
                     if (to_lower(item.name) == wanted) found = item;
                 }
                 if (!found) throw Error("No schedule named " + wanted + ". /schedule lists them.");
-                term::line(paint(term::dim, "  Running " + found->name + " now, unattended: approvals are declined…"));
-                schedules::run(*found, store_.home(), store_);
-                std::string outcome = "finished";
-                for (const Schedule& item : schedules::load(store_.home())) {
-                    if (item.id == found->id) outcome = item.last_outcome;
-                }
-                term::line("  " + outcome + paint(term::dim, "  ·  /resume shows its session"));
+                term::line("  " + found->name + ": " + schedules::start(*found, store_.home(), background::own_program()));
             } else {
                 for (const std::string& line : split(schedules::command(rest, store_.home(), workspace_.root(), endpoint), '\n')) term::line("  " + line);
             }
@@ -819,6 +954,10 @@ private:
                 return true;
             }
             for (const std::string& line : split(roles::command(rest, store_.home()), '\n')) term::line("  " + line);
+            return true;
+        }
+        if (name == "/bg") {
+            background_command(rest);
             return true;
         }
         if (name == "/task" || name == "/tasks") {
@@ -1005,7 +1144,9 @@ private:
             {"/tools add [skill|connector|extension|language]", "Add a skill, connector (MCP), extension or language support"},
             {"/update [on|off]", "Check for a newer Mason release now, or switch the daily check"},
             {"/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"},
-            {"/task", "Run a request in the background; it keeps going after you close Mason (see /task help)"},
+            {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
+            {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
+            {"/task", "Background runs by id, for scripts and older habits (see /task help)"},
             {"/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"},
             {"/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"},
             {"/review changes", "Have the model read what this session changed and pin what it finds as comments"},
@@ -2410,7 +2551,7 @@ const char* const kUsage =
     "  Chat with the model, not tied to a project: the same saved chats as Mason Agent's Chat. It can read the web,\n"
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
     "mason --run-due\n"
-    "  Runs the scheduled requests that are due, unattended, and exits. For cron or a systemd timer; the app does this itself while open.\n"
+    "  Starts the scheduled requests that are due as background runs, and exits. For cron or a systemd timer; the app does this itself while open.\n"
     "mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]\n"
     "  Lists the theme families, or chooses one or the light/dark mode for the CLI and Mason Agent.\n";
 
@@ -2455,6 +2596,7 @@ int main(int argc, char** argv) {
             sigaction(SIGTERM, &ending, nullptr);
             sigaction(SIGHUP, &ending, nullptr);
             std::signal(SIGPIPE, SIG_IGN);
+            gpu_lock::configure(data_home(), false);
             ChatStore store;
             ChatCli chat(store);
             if (!url.empty()) {
@@ -2502,11 +2644,7 @@ int main(int argc, char** argv) {
             const std::vector<Schedule> due = schedules::due(schedules::load(store.home()));
             if (due.empty()) std::cout << "No schedule is due.\n";
             for (const Schedule& schedule : due) {
-                std::cout << "Running " << schedule.name << " in " << schedule.workspace << "…" << std::endl;
-                schedules::run(schedule, store.home(), store);
-                for (const Schedule& item : schedules::load(store.home())) {
-                    if (item.id == schedule.id) std::cout << "  " << item.last_outcome << std::endl;
-                }
+                std::cout << schedule.name << " in " << schedule.workspace << ": " << schedules::start(schedule, store.home(), background::own_program()) << std::endl;
             }
             return 0;
         }
@@ -2529,6 +2667,8 @@ int main(int argc, char** argv) {
         sigaction(SIGHUP, &ending, nullptr);
         std::signal(SIGPIPE, SIG_IGN);
 
+        // Requests from this terminal take their turn on the GPU ahead of background runs.
+        gpu_lock::configure(store.home(), false);
         Cli cli(store, workspace, *session);
         if (permission) cli.set_permission(*permission);
         if (!endpoint_url.empty()) {

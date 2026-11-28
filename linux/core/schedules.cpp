@@ -1,4 +1,5 @@
 #include "schedules.hpp"
+#include "background.hpp"
 
 #include <algorithm>
 #include <set>
@@ -197,6 +198,34 @@ std::optional<Session> run(const Schedule& schedule, const fs::path& home, Sessi
         break;
     }
     return result;
+}
+
+std::string start(const Schedule& schedule, const fs::path& home, const std::string& program) {
+    std::string outcome, task;
+    try {
+        const Workspace workspace(schedule.workspace);
+        background::StartOptions options;
+        options.schedule = schedule.id;
+        options.here = !background::has_repository(workspace);
+        task = background::start(program, workspace, schedule.prompt, schedule.endpoint, schedule.automatic ? Permission::Auto : Permission::ReadOnly, home, options);
+        outcome = "Started in the background" + std::string(options.here ? " (" + std::string(background::kNoGitWarning) + ")" : "") + ". /bg lists it.";
+    } catch (const std::exception& error) {
+        outcome = error.what();
+    }
+    // Another run or an edit may have changed the file meanwhile, so only this schedule's record is updated.
+    std::vector<Schedule> all = load(home);
+    for (Schedule& item : all) {
+        if (item.id != schedule.id) continue;
+        item.last_run = std::time(nullptr);
+        item.last_session = task;
+        item.last_outcome = utf8_prefix(outcome, 300);
+        try {
+            save(all, home);
+        } catch (const std::exception&) {
+        }
+        break;
+    }
+    return outcome;
 }
 
 std::string command(const std::string& arguments, const fs::path& home, const std::string& workspace, const std::optional<ModelEndpoint>& endpoint, std::time_t now) {

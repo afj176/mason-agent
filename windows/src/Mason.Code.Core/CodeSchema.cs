@@ -65,6 +65,7 @@ public static class CodeSchema
         "read_file"=>"Read the exact UTF-8 file, applicable repository instructions and current byte SHA-256. Use this fresh hash for edits or replacement.",
         "search_next"=>"Continue the preceding search with its returned cursor, including later files and matches.",
         "git_status"=>"Request full Git index and working-tree status, including pre-existing changes.",
+        "delegate_task"=>"Hand one focused task to a helper: the same model with a fresh context that sees only the task, the files it may change (1–12, it may read any file) and the project's notes. It works up to 16 steps with this run's permissions, may edit only those files, and returns a JSON report: done, summary, files_changed, checks, caught, steps. Give check to say how to verify (a page or a command). A helper cannot start helpers.",
         "delegate_readonly"=>"Delegate one question over 1–8 named workspace files to a separate read-only model context. Returns line-grounded findings. The worker cannot edit, run commands or delegate.",
         "read_lines"=>"Read a range of 1 to 200 numbered lines from a workspace UTF-8 file, including large files.",
         "open_file"=>"Open a workspace file in the user's viewer and return its contents/hash. Opening a file does not change it or prove tests passed.",
@@ -129,6 +130,7 @@ public static class CodeSchema
         tools.Add(Tool("git_status",Fields()));
         tools.Add(Tool("repository_map",Fields(("query",Text()))));
         tools.Add(Tool("semantic_search",Fields(("query",Text()),("path",existingDirectory))));
+        tools.Add(Tool("delegate_task",new{type="object",properties=new Dictionary<string,object>{["task"]=new{type="string",minLength=1,maxLength=2000},["files"]=new{type="array",minItems=1,maxItems=12,items=Text()},["check"]=new{type="string",maxLength=500}},required=new[]{"task","files"},additionalProperties=false}));
         tools.Add(Tool("delegate_readonly",Fields(("question",Text()),("paths",new{type="array",minItems=1,maxItems=8,items=Text()}))));
         tools.Add(Tool("read_lines",Fields(("path",Text()),("start",integer),("count",new{type="integer",minimum=1,maximum=200}))));
         tools.Add(Tool("enable_tools",Fields(("group",new{type="string",@enum=new[]{"code","workflows","jobs","browser","mcp","docs","web"}}))));

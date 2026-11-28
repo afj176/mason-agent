@@ -15,7 +15,8 @@ internal sealed partial class Interactive
         ("/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"),
         ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
         ("/reasoning LEVEL", "How much the model thinks for this session: off, low, medium, high or default"),
-        ("/task", "Run a request in the background; it keeps going after you close Mason (see /task help)"),
+        ("/bg REQUEST", "Run a request in the background in its own worktree; /bg lists runs, then allow, open, apply, discard or stop one (see /bg help)"),
+        ("/task", "Background tasks by id, including terminals (see /task help)"),
         ("/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"),
         ("/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"),
         ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),
@@ -107,7 +108,7 @@ internal sealed partial class Interactive
         if (!store.Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
         if (current)
         {
-            session = Fresh(store, scope.Root, store.Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList());
+            Switch(Fresh(store, projectScope.Root, store.Sessions.Where(s => s.Workspace.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase)).ToList()));
             session.Model = profile?.Id ?? session.Model; store.Save(session);
         }
         Term.Line(Term.Paint(Term.Green, "  ✓ Deleted ") + doomed.Title + (current ? Term.Paint(Term.Dim, "  ·  continuing in a new session") : ""));
@@ -156,7 +157,7 @@ internal sealed partial class Interactive
         var name = rest.Trim().Trim('"');
         var file = Path.GetFullPath(name.StartsWith("~\\") || name.StartsWith("~/") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), name[2..]) : name);
         if (!File.Exists(file)) throw new ArgumentException(file + " could not be read.");
-        session = CodeSessionTransfer.Import(store, File.ReadAllText(file), scope.Root);
+        Switch(CodeSessionTransfer.Import(store, File.ReadAllText(file), projectScope.Root));
         Term.Line("  " + session.Detail + Term.Paint(Term.Dim, $"  ·  {session.Turns.Count(t => t.Role == "user")} requests"));
     }
 
@@ -168,9 +169,9 @@ internal sealed partial class Interactive
         {
             var name = rest[4..].Trim();
             var found = CodeSchedules.Load(host).FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? throw new ArgumentException("No schedule named " + name + ". /schedule lists them.");
-            Term.Line(Term.Paint(Term.Dim, "  Starting " + found.Name + " now as a background task…"));
+            Term.Line(Term.Paint(Term.Dim, "  Starting " + found.Name + " now as a background run…"));
             var outcome = CodeSchedules.Start(host, found, OwnProgram, BindSchedule(host));
-            Term.Line("  " + outcome.Outcome + Term.Paint(Term.Dim, outcome.Task is { } id ? "  ·  /task show " + id.ToString("N")[..8] + " follows it" : ""));
+            Term.Line("  " + outcome.Outcome + Term.Paint(Term.Dim, outcome.Task is { } ? "  ·  /bg lists it" : ""));
             return;
         }
         if (rest.Trim().Equals("help", StringComparison.OrdinalIgnoreCase)) { Lines(CodeSchedules.Usage + "\nUse /schedule run NAME to start one now."); return; }

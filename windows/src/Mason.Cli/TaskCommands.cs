@@ -3,6 +3,15 @@ using Mason.Code;
 
 internal static class TaskCommands
 {
+    /// <summary>Whether the model server answers at all (B7): a short GET of its model list.</summary>
+    static async Task<bool> Answers(string endpoint,CancellationToken ct)
+    {
+        try{
+            using var http=new HttpClient(new SocketsHttpHandler{UseProxy=false,AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(3)};
+            using var reply=await http.GetAsync(new Uri(LocalAiClient.ValidateEndpoint(endpoint),"v1/models"),ct);
+            return (int)reply.StatusCode<500;
+        }catch(Exception e) when(e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested){return false;}
+    }
     public static async Task<int> Run(string action, Dictionary<string,string> args, bool auto, Action<string,object> emit, CancellationToken ct)
     {
         string Get(string key) => args.GetValueOrDefault(key) ?? throw new ArgumentException("--"+key+" is required.");
@@ -17,9 +26,11 @@ internal static class TaskCommands
         if(action=="task-start") {
             string exe=Path.Combine(AppContext.BaseDirectory,"mason.exe");
             string prompt=args.ContainsKey("prompt-file") ? File.ReadAllText(Get("prompt-file")) : Get("prompt");
-            var id=tasks.Start(exe,Get("workspace"),prompt,LocalAiClient.ValidateEndpoint(Get("endpoint")).AbsoluteUri,Get("model"),
-                auto?CodePermission.Auto:CodePermission.ReviewEdits);
-            emit("task.started",new{id}); return 0;
+            // B2: a background run works in its own worktree unless --same-folder (or the folder has no Git).
+            var place=await CodeBackground.Prepare(Get("workspace"),home,prompt,args.ContainsKey("same-folder"),ct);
+            var id=tasks.Start(exe,place.Workspace,prompt,LocalAiClient.ValidateEndpoint(Get("endpoint")).AbsoluteUri,Get("model"),
+                auto?CodePermission.Auto:CodePermission.ReviewEdits,place:place);
+            emit("task.started",new{id,workspace=place.Workspace,branch=place.Branch,warning=place.Warning}); return 0;
         }
         if(action=="task-list") {emit("tasks",tasks.All(new CodeWorkspace(Get("workspace")).Root).Select(id=>new{id,status=tasks.Status(id)}));return 0;}
         Guid task=Guid.Parse(Get("id"));
@@ -36,18 +47,13 @@ internal static class TaskCommands
         using var lease=await tasks.Claim(task,ct);
         using var stop=CancellationTokenSource.CreateLinkedTokenSource(ct);
         var monitor=tasks.WatchCancellation(task,stop);
-        var state=tasks.Status(task);
-        void Update(string phase,string detail,TaskDecision? decision=null) {
-            state=state with {State=phase,Detail=detail,Decision=decision};
-            tasks.Update(task,state);
-            tasks.Event(task,phase,new{detail,request=decision?.Id});
-        }
+        var worker=new BackgroundWorker(tasks,task);
         var runtimes=new List<IDisposable>();
         try {
             var spec=tasks.Spec(task);
             if(spec.Terminal!=null){
-                Update("Running","Terminal · "+spec.Terminal.Executable);
-                var result=await tasks.Terminal(task,spec,stop.Token);Update(result.ExitCode==0 && !result.Truncated?"Completed":"Failed","Terminal exit "+result.ExitCode);
+                worker.Phase("Running","Terminal · "+spec.Terminal.Executable);
+                var result=await tasks.Terminal(task,spec,stop.Token);worker.Phase(result.ExitCode==0 && !result.Truncated?"Completed":"Failed","Terminal exit "+result.ExitCode);
                 return result.ExitCode==0 && !result.Truncated?0:2;
             }
             var options=spec.Models;
@@ -56,9 +62,8 @@ internal static class TaskCommands
             foreach(var id in new[]{main.Lifetime,options?.Reviewer?.Lifetime,options?.Visual?.Lifetime}.OfType<Guid>().Distinct())
                 runtimes.Add(OwnedModelProcess.RetainForTask(id));
             using var store=new CodeStore(tasks.Journal(task),home);
-            var session=store.New(spec.Workspace); session.Permission=spec.Permission; session.Mode=spec.Permission==CodePermission.ReadOnly?"ask":"build";
-            state=state with {Session=session.Id};
-            Update("Running","Model "+spec.Model);
+            // B3: the run is a session titled "Background: …", listed under its project and compared with where it started.
+            var session=worker.Begin(store,spec);
             CodeLocalModel Connect(TaskModelConnection binding)
             {
                 string key="";
@@ -71,33 +76,25 @@ internal static class TaskCommands
                 return new(new AiEndpointProfile{Endpoint=LocalAiClient.ValidateEndpoint(binding.Endpoint).AbsoluteUri,Model=binding.Model,ManagedCapability=AiCapability.Chat},key,options?.Reasoning??"default",_=>{});
             }
             var model=Connect(main);
-            int emitted=0;
-            void Progress() {
-                while(emitted<session.Activities.Count && session.Activities[emitted].State is not ("Pending" or "Running")) {
-                    var a=session.Activities[emitted++];
-                    tasks.Event(task,"tool.result",new{a.Id,a.Tool,a.State,result=a.Result[..Math.Min(800,a.Result.Length)]});
-                }
-            }
-            async Task<bool> Approve(CodeApproval approval,CancellationToken token) {
-                var decision=new TaskDecision(Guid.NewGuid(),approval);
-                Update("Waiting for approval",approval.Description,decision);
-                bool answer=await tasks.AwaitDecision(task,decision.Id,token);
-                Update("Running",answer?"Approved once":"Declined");
-                return answer;
+            // B7: a model that is not answering may be starting or in use: wait for it, never start or stop one.
+            if(!await Answers(main.Endpoint,stop.Token)){
+                worker.WaitingFor(spec.Model);
+                while(!await Answers(main.Endpoint,stop.Token))await Task.Delay(3000,stop.Token);
+                worker.WaitingFor(null);
             }
             var roles=new RoleModels(model,options?.Reviewer is {} review?Connect(review):model,
                 options?.Visual is {} visual?Connect(visual):model,home,
                 traceDirectory:options?.Trace==true?Path.Combine(home,"model-decisions",session.Id.ToString("N")):null,
-                inspectBrowserFrames:options?.Visual!=null,roleLimit:options?.RoleLimit??64);
+                inspectBrowserFrames:options?.Visual!=null,roleLimit:options?.RoleLimit??64,
+                background:true,waitingForGpu:worker.GpuWaiting);
             int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
             AiEndpointProfile Profile(TaskModelConnection binding)=>new(){Endpoint=binding.Endpoint,Model=binding.Model};
-            try{await new CodeEngine(store,roles,Approve,Progress).Run(session,spec.Prompt,stop.Token);}
+            try{await worker.Run(store,roles,spec.Prompt,stop.Token,spec.Model);}
             catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
-            finally{Progress();ModelAbilities.RecordRun(session,Profile(main),firstActivity,runStarted,failure:runFailure,dataRoot:home,visualProfile:options?.Visual is {} seen?Profile(seen):null);}
-            Update(stop.IsCancellationRequested?"Stopped":session.State,session.Detail);
+            finally{ModelAbilities.RecordRun(session,Profile(main),firstActivity,runStarted,failure:runFailure,dataRoot:home,visualProfile:options?.Visual is {} seen?Profile(seen):null);}
             return session.State=="Completed"?0:2;
-        } catch(OperationCanceledException) when(stop.IsCancellationRequested) {Update("Stopped","Task cancelled.");return 2;}
-        catch(Exception e) {Update("Failed",e.Message); return 1;}
+        } catch(OperationCanceledException) when(stop.IsCancellationRequested) {worker.Phase("Stopped","Task cancelled.");return 2;}
+        catch(Exception e) {worker.Fail(e.Message); return 1;}
         finally {foreach(var runtime in runtimes)runtime.Dispose();stop.Cancel();await monitor;}
     }
 }

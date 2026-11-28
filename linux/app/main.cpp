@@ -3,11 +3,14 @@
 #include <gtkmm.h>
 
 #include "controller.hpp"
+#include "gpu_lock.hpp"
 #include "window.hpp"
 
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
+    // The app's requests take their turn on the GPU ahead of background runs.
+    mason::gpu_lock::configure(mason::data_home(), false);
     auto application = Gtk::Application::create("site.masonagent.MasonAgent");
     std::unique_ptr<mason::app::Controller> controller;
     std::unique_ptr<mason::app::MainWindow> window;

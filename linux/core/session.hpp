@@ -39,6 +39,8 @@ struct Activity {
     std::string image = "";
     /// For a visual check: the verdict (yes, no, unsure, or empty when no model looked) and the record key of the model that judged.
     std::string verdict = "", judge = "";
+    /// For delegate_task: the helper's card as JSON (helpers::Card), updated while the helper works.
+    std::string helper = "";
 };
 
 /// Something Mason caught and dealt with during a run: a repaired reply, a stopped loop, a corrected path.
@@ -216,6 +218,11 @@ struct Session {
     std::string id = new_id();
     std::string title = "New session";
     std::string workspace;
+    /// The project this session is listed under when it works somewhere else: a background run works in its own
+    /// worktree, and belongs to the project it was copied from. Empty when that is the workspace itself.
+    std::string project = "";
+    /// The project the session list shows this session under.
+    const std::string& listed_under() const { return project.empty() ? workspace : project; }
     Permission permission = Permission::ReviewEdits;
     bool ask_only = false;
     /// This session's internet choice: "default" (web tools ask, commands offline), "ask", "off", or empty to follow the computer's setting.
@@ -267,17 +274,24 @@ Session session_from_json(const json& value);
 class SessionStore {
 public:
     explicit SessionStore(fs::path home = data_home());
+    /// A store that keeps its sessions in memory only, for a helper's private conversation. It reads nothing from disk.
+    static std::unique_ptr<SessionStore> in_memory(fs::path home);
+    /// Reads one session from disk again (another process may have written it), or adds it when it is new here.
+    std::optional<Session> reload(const std::string& id);
     const fs::path& home() const { return home_; }
     const fs::path& folder() const { return folder_; }
     /// Newest first.
     const std::vector<Session>& sessions() const { return sessions_; }
+    /// The sessions listed under a project: those working in it, and background runs copied from it.
     std::vector<Session> sessions_in(const std::string& workspace) const;
     Session create(const std::string& workspace, Permission permission = Permission::ReviewEdits);
     void save(Session& session);
     void remove(const std::string& id);
 
 private:
+    SessionStore(fs::path home, bool persist);
     fs::path home_, folder_;
+    bool persist_ = true;
     std::vector<Session> sessions_;
     /// The app saves from the engine thread and the main thread; saving, creating and removing take this lock.
     mutable std::mutex lock_;

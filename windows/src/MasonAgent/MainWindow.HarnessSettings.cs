@@ -224,6 +224,7 @@ public sealed partial class MainWindow
             SettingsGroup("Tools"), Muted("Switch a tool off and Mason will not use it in this project.", 12), toolsHost,
             mcpHeading, Row(IconButton("\uE710", "Add server", async (_, _) => { await ShowAddTools(scope.Root, AddToolsSection.Connectors); RenderMcp(); }, true)), mcpHost,
             SettingsGroup("Internet"), internetHost,
+            SettingsGroup("Background runs"), SettingsCard("\uE8F1", "Background", "Runs working in their own worktree for this project: their state, what they need from you, and their Done cards to apply.", Button("Open the Background list", (_, _) => openBackgroundList?.Invoke())),
             SettingsGroup("Scheduled runs"), Row(IconButton("\uE710", "Schedule a run", async (_, _) => await AddSchedule(), true)), schedulesHost,
             SettingsGroup("Project policy"), policyForm,
             SettingsGroup("Language servers"), languagesNote, languagesHost,

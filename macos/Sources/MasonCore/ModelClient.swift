@@ -160,8 +160,11 @@ public final class OpenAIClient: ChatModel {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let stream = EventStream(onText: onText)
-        return try await stream.run(request)
+        // One GPU: the request waits for its turn and holds it only while it runs.
+        return try await GpuLock.withTurn {
+            let stream = EventStream(onText: onText)
+            return try await stream.run(request)
+        }
     }
 
     /// Model IDs the server lists, or nil when nothing answers there.

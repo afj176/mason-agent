@@ -5,6 +5,8 @@
 #include "controller.hpp"
 #include "roles.hpp"
 #include "background.hpp"
+#include "gpu_lock.hpp"
+#include "helpers.hpp"
 #include "bundles.hpp"
 #include "delivery.hpp"
 #include "derived.hpp"
@@ -105,7 +107,7 @@ const Session* Controller::session() const {
 std::vector<std::string> Controller::projects() const {
     std::vector<std::string> seen;
     for (const Session& item : sessions_) {
-        if (std::find(seen.begin(), seen.end(), item.workspace) == seen.end()) seen.push_back(item.workspace);
+        if (std::find(seen.begin(), seen.end(), item.listed_under()) == seen.end()) seen.push_back(item.listed_under());
     }
     return seen;
 }
@@ -540,7 +542,8 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         return;
     }
     const std::string receipt = derived::passed_receipt(*current);
-    std::thread([this, alive, name, rest, folder, home, target, automatic, receipt] {
+    const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
+    std::thread([this, alive, name, rest, folder, home, target, automatic, receipt, permission] {
         std::string said, request;
         try {
             const Workspace workspace(folder);
@@ -553,6 +556,8 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
                 // The mason command line tool beside this program is what runs a background task.
                 const fs::path program = fs::path(background::own_program()).parent_path() / "mason";
                 said = background::command(rest, workspace, target, automatic, program.string(), home);
+            } else if (name == "/bg") {
+                said = background::bg_command(rest, workspace, target, permission, mason_program(), home);
             } else if (name == "/roles" || name == "/role") said = roles::command(rest, home);
             else if (name == "/policy") said = policies::command(rest, workspace, home);
             else if (name == "/bundle" || name == "/bundles") said = bundles::command(rest, home);
@@ -602,6 +607,15 @@ void Controller::send(const std::string& text) {
         // Commands that act on the project or on Mason itself, shared with the command line.
         const size_t space = input.find(' ');
         const std::string word = lowered.substr(0, space);
+        if (word == "/bg") {
+            const std::string rest = space == std::string::npos ? "" : trim(input.substr(space));
+            // "/bg REQUEST" is the same as Run in the background; the rest (list, allow, apply…) is the shared command.
+            const std::vector<std::string> parts = split(rest, ' ', false);
+            static const std::set<std::string> verbs = {"", "list", "help", "allow", "deny", "open", "apply", "discard", "stop"};
+            if (!parts.empty() && !verbs.count(to_lower(parts[0])) && to_lower(parts[0]) != "--here" && to_lower(parts[0]) != "--init") run_in_background(rest);
+            else host_command(word, rest);
+            return;
+        }
         static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
     }
@@ -610,8 +624,19 @@ void Controller::send(const std::string& text) {
         notice.emit("No model is running. Open Models to start one, or start your own local server.");
         return;
     }
+    // A background run's session can be continued here once it has finished, not while its worker still writes it.
+    try {
+        for (const auto& [run, state] : background::all(nullptr, store_->home())) {
+            if (state.session == current->id && state.active()) {
+                notice.emit("This run is still going in the background. Watch it here, or stop it first in Settings › Background.");
+                return;
+            }
+        }
+    } catch (const std::exception&) {
+    }
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
+    running_session = current->id;
     live_text.clear();
     live_status = "Thinking";
     live_activities.clear();
@@ -667,6 +692,14 @@ void Controller::send(const std::string& text) {
                             case AgentEvent::Kind::Status: live_status = event.text; break;
                             case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); break;
                             case AgentEvent::Kind::Progress: live_progress = event.progress; break;
+                            case AgentEvent::Kind::Helper: {
+                                // The helper's card is on its delegate_task call; its live step shows in the status.
+                                for (Activity& item : live_activities) {
+                                    if (item.id == event.activity.id) item = event.activity;
+                                }
+                                if (const auto card = helpers::Card::from_text(event.activity.helper); card && card->running) live_status = helpers::title(*card) + " · step " + std::to_string(std::max(1, card->step));
+                                break;
+                            }
                             case AgentEvent::Kind::FollowUp: {
                                 // The previous request is finished: show it as it ended, and the follow-up as the request now running.
                                 Session shown = *event.session;
@@ -732,6 +765,17 @@ void Controller::run_queued() {
     send("/queue");
 }
 
+std::string Controller::running_title() const {
+    for (const Session& item : sessions_) {
+        if (item.id == running_session) return utf8_length(item.title) > 40 ? utf8_prefix(item.title, 39) + "…" : item.title;
+    }
+    return "the running request";
+}
+
+void Controller::go_to_running() {
+    if (!running_session.empty()) select(running_session);
+}
+
 void Controller::stop() {
     if (run_cancel_) run_cancel_->store(true);
     if (approval) answer(false);
@@ -740,7 +784,13 @@ void Controller::stop() {
 void Controller::answer(bool allow, const std::string& always_prefix) {
     if (!approval) return;
     if (allow && !always_prefix.empty() && store_) {
-        if (const Session* current = session()) {
+        // The rule is for the project of the session that asked, which need not be the one in view.
+        const Session* current = nullptr;
+        for (const Session& item : sessions_) {
+            if (item.id == running_session) current = &item;
+        }
+        if (!current) current = session();
+        if (current) {
             try {
                 ApprovalRules(store_->home(), current->workspace).add(approval->tool, always_prefix);
             } catch (const std::exception& error) {
@@ -967,6 +1017,7 @@ void Controller::compact() {
     if (!endpoint) { notice.emit("Compaction needs a running model. Open Models to start one."); return; }
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
+    running_session = current->id;
     live_text.clear();
     live_status = "Compacting the conversation";
     live_activities.clear();
@@ -1094,14 +1145,12 @@ void Controller::run_due_schedules(const std::string& only) {
     schedule_cancel_ = make_cancel();
     const CancelToken cancel = schedule_cancel_;
     const std::shared_ptr<bool> alive = alive_;
-    schedule_thread_ = std::thread([this, chosen, cancel, alive] {
+    const std::string program = mason_program();
+    schedule_thread_ = std::thread([this, chosen, cancel, alive, program] {
         for (const Schedule& schedule : chosen) {
             if (is_cancelled(cancel)) break;
-            schedules::run(schedule, store_->home(), *store_, nullptr, cancel);
-            std::string outcome = "finished";
-            for (const Schedule& item : schedules::load(store_->home())) {
-                if (item.id == schedule.id) outcome = item.last_outcome;
-            }
+            // A due schedule starts a background run, the same way Run in the background does.
+            const std::string outcome = schedules::start(schedule, store_->home(), program);
             if (!*alive) return;
             const std::string name = schedule.name;
             post([this, name, outcome] {
@@ -1113,6 +1162,164 @@ void Controller::run_due_schedules(const std::string& only) {
         if (!*alive) return;
         post([this] { schedules_running_ = false; });
     });
+}
+
+std::string Controller::mason_program() const { return (fs::path(background::own_program()).parent_path() / "mason").string(); }
+
+void Controller::run_in_background(const std::string& text, const std::string& git) {
+    const Session* current = session();
+    const std::string input = trim(text);
+    if (!current || !store_ || input.empty()) return;
+    if (!endpoint) {
+        notice.emit("No model is running. Open Models to start one, or start your own local server.");
+        return;
+    }
+    const fs::path home = store_->home();
+    std::string answer = git;
+    try {
+        const Workspace workspace(current->workspace);
+        if (answer.empty() && !background::has_repository(workspace)) {
+            // Asked once per project: the answer "run in this folder" is remembered.
+            if (!background::runs_here(workspace, home)) {
+                git_question.emit(input);
+                return;
+            }
+            answer = "here";
+        }
+        if (git == "here") background::remember_here(workspace, home);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+        return;
+    }
+    const std::string folder = current->workspace, program = mason_program();
+    const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
+    const ModelEndpoint target = *endpoint;
+    const std::shared_ptr<bool> alive = alive_;
+    notice.emit("Starting in the background: copying the project into its own worktree");
+    std::thread([this, alive, input, answer, folder, program, permission, target, home] {
+        std::string said;
+        try {
+            said = background::start_command(input, answer, Workspace(folder), target, permission, program, home);
+        } catch (const std::exception& error) {
+            said = error.what();
+        }
+        if (!*alive) return;
+        post([this, said] {
+            notice.emit(said);
+            changed.emit();
+        });
+    }).detach();
+}
+
+void Controller::background_answer(const std::string& id, bool allow) {
+    if (!store_) return;
+    try {
+        const TaskStatus state = background::status(id, store_->home());
+        if (!state.approval) throw Error("This run is not waiting for your OK.");
+        background::decide(id, state.approval->id, allow, store_->home());
+        notice.emit((allow ? "Allowed: " : "Denied: ") + state.approval->title);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
+}
+
+void Controller::background_apply(const std::string& id, const std::vector<std::string>& paths) {
+    if (!store_) return;
+    const fs::path home = store_->home();
+    const std::shared_ptr<bool> alive = alive_;
+    std::thread([this, alive, id, paths, home] {
+        std::string said;
+        try {
+            const std::vector<std::string> done = background::apply(id, paths, home);
+            said = "Applied " + std::to_string(done.size()) + (done.size() == 1 ? " file" : " files") + " to this project: " + join(done, ", ") + ".";
+        } catch (const std::exception& error) {
+            said = error.what();
+        }
+        if (!*alive) return;
+        post([this, said] {
+            notice.emit(said);
+            changed.emit();
+        });
+    }).detach();
+}
+
+void Controller::background_discard(const std::string& id) {
+    if (!store_) return;
+    try {
+        const auto found = background::task(id, store_->home());
+        background::discard(id, store_->home());
+        if (found) notice.emit(found->isolated() ? "Discarded " + found->title() + ": removed its worktree and the branch " + found->branch + "." : "Removed " + found->title() + " from the list.");
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
+}
+
+void Controller::background_stop(const std::string& id) {
+    if (!store_) return;
+    try {
+        background::cancel(id, store_->home());
+        if (const auto found = background::task(id, store_->home())) notice.emit("Asked " + found->title() + " to stop.");
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
+}
+
+void Controller::open_background(const std::string& id) {
+    if (!store_) return;
+    try {
+        const TaskStatus state = background::status(id, store_->home());
+        if (state.session.empty()) throw Error("This run has no session yet. It appears once its worker starts.");
+        const std::optional<Session> found = store_->reload(state.session);
+        if (!found) throw Error("This run's session could not be read.");
+        replace(*found);
+        selection = found->id;
+        changed.emit();
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+}
+
+void Controller::poll_background() {
+    if (!store_) return;
+    try {
+        std::vector<std::pair<BackgroundTask, TaskStatus>> waiting;
+        for (const auto& item : background::all(nullptr, store_->home())) {
+            if (item.second.state == background::kNeedsOk && item.second.approval) waiting.push_back(item);
+        }
+        std::string before, after;
+        for (const auto& item : background_waiting) before += item.second.approval->id;
+        for (const auto& item : waiting) after += item.second.approval->id;
+        background_waiting = waiting;
+        if (before != after) changed.emit();
+        background_watcher_.poll(store_->home(), [this](const std::string& id, const std::string& title, const std::string& body) {
+            background_focus = id;
+            background_notification.emit(id, title, body);
+        });
+    } catch (const std::exception&) {
+    }
+    // Each background run is a session of its own, written by its worker: a new one joins the session list.
+    bool added = false;
+    try {
+        for (const auto& [run, state] : background::all(nullptr, store_->home())) {
+            if (state.session.empty() || std::any_of(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == state.session; })) continue;
+            if (const std::optional<Session> fresh = store_->reload(state.session)) {
+                replace(*fresh);
+                added = true;
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    if (added) changed.emit();
+    // While a background run's session is open here, it is read again to watch it live.
+    const Session* current = session();
+    if (running || !current || !starts_with(current->title, "Background: ")) return;
+    if (const std::optional<Session> fresh = store_->reload(current->id); fresh && fresh->updated != current->updated) {
+        replace(*fresh);
+        changed.emit();
+    }
 }
 
 void Controller::discover_mcp(const std::string& name) {

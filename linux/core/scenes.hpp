@@ -6,7 +6,8 @@
 namespace mason::scenes {
 
 /// What kind of work a run of tool calls was, which picks how Moments shows it.
-enum class Kind { Read, Edit, Command, Page, Other };
+/// A helper (delegate_task) is a scene of its own: one card, never grouped with the next.
+enum class Kind { Read, Edit, Command, Page, Helper, Other };
 
 /// Consecutive calls of one kind. `first` is the index of the first call in the session's activities.
 struct Scene {

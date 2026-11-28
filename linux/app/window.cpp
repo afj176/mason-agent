@@ -196,7 +196,14 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gtk_accessible_update_property(GTK_ACCESSIBLE(draft_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Request", -1);
     auto keys = Gtk::EventControllerKey::create();
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType state) {
-        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && (state & Gdk::ModifierType::CONTROL_MASK) == Gdk::ModifierType::CONTROL_MASK) {
+        const bool control = (state & Gdk::ModifierType::CONTROL_MASK) == Gdk::ModifierType::CONTROL_MASK;
+        const bool shift = (state & Gdk::ModifierType::SHIFT_MASK) == Gdk::ModifierType::SHIFT_MASK;
+        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && control && shift) {
+            // Ctrl+Shift+Enter runs the request in the background, even while another runs here.
+            background_.activate();
+            return true;
+        }
+        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && control) {
             if (controller_.running) queue_.activate();
             else send_.activate();
             return true;
@@ -214,8 +221,23 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
 
     send_.set_label("");
     send_.set_icon_name("go-up-symbolic");
-    send_.set_tooltip_text("Send (Ctrl+Enter)");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(send_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Send", -1);
+    send_.set_tooltip_text("Run here (Ctrl+Enter)");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(send_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Run here", -1);
+    // The second action: the same request as a background run in its own worktree.
+    background_.set_tooltip_text(std::string("Run in the background (Ctrl+Shift+Enter). ") + background::kExplainer);
+    background_.add_css_class("pill");
+    background_.signal_clicked().connect([this] {
+        const std::string text = draft_.get_buffer()->get_text();
+        if (trim(text).empty()) return;
+        draft_.get_buffer()->set_text("");
+        if (notes_open()) open_notes(false);
+        controller_.run_in_background(text);
+    });
+    background_hint_.set_text(background::kExplainer);
+    background_hint_.add_css_class("composer-hint");
+    background_hint_.set_xalign(1);
+    background_hint_.set_wrap(true);
+    controller_.git_question.connect([this](const std::string& text) { ask_git(text); });
     send_.add_css_class("suggested-action");
     send_.add_css_class("send-round");
     send_.signal_clicked().connect([this] {
@@ -283,6 +305,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     controls->append(queue_);
     controls->append(run_queued_);
     controls->append(stop_);
+    controls->append(background_);
     controls->append(send_);
     auto* composer_card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_card->add_css_class("composer-card");
@@ -302,6 +325,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_card->append(comments_);
     composer_card->append(*draft_overlay);
     composer_card->append(*controls);
+    composer_card->append(background_hint_);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 900);
     adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer_card->gobj()));
@@ -545,6 +569,31 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         g_application_send_notification(application, nullptr, notification);
         g_object_unref(notification);
     });
+    // A background run that finished or needs an OK: a toast when the window is in use, else a system notification
+    // that opens the run's card in Settings › Background.
+    application.add_action("show-background", [this] {
+        present();
+        adw_view_stack_set_visible_child_name(stack_, "settings");
+        settings_.show_section("background");
+    });
+    controller_.background_notification.connect([this](const std::string&, const std::string& title, const std::string& body) {
+        if (gtk_window_is_active(GTK_WINDOW(window_))) {
+            controller_.notice.emit(title + ". " + body);
+            return;
+        }
+        GApplication* application = g_application_get_default();
+        if (!application) return;
+        GNotification* notification = g_notification_new(title.c_str());
+        g_notification_set_body(notification, (utf8_length(body) > 180 ? utf8_prefix(body, 180) + "…" : body).c_str());
+        g_notification_set_default_action(notification, "app.show-background");
+        g_application_send_notification(application, "mason-background", notification);
+        g_object_unref(notification);
+    });
+    background_timer_ = Glib::signal_timeout().connect_seconds([this] {
+        controller_.poll_background();
+        settings_.refresh_background();
+        return true;
+    }, 1);
     controller_.draft_suggested.connect([this](const std::string& text) { draft_.get_buffer()->set_text(text); draft_.grab_focus(); });
     controller_.add_tools_requested.connect([this](const std::string& section) { show_add_tools(section); });
     // Ctrl+K opens the search box from anywhere in the window.
@@ -599,6 +648,37 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
 
 void MainWindow::present() { gtk_window_present(GTK_WINDOW(window_)); }
 
+void MainWindow::ask_git(const std::string& text) {
+    const std::string body = "This project is not a Git repository, so a background run cannot work in its own copy. Initialise one (an empty first commit; your files are left as they are), or run it in the project folder, where it edits your files directly.";
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* pair = static_cast<std::pair<MainWindow*, std::string>*>(data);
+        const std::string chosen = response ? response : "cancel";
+        if (chosen == "init" || chosen == "here") pair->first->controller_.run_in_background(pair->second, chosen);
+        else pair->first->draft_.get_buffer()->set_text(pair->second);
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<std::pair<MainWindow*, std::string>*>(data); };
+    auto* request = new std::pair<MainWindow*, std::string>(this, text);
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new("No Git repository", body.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "here", "Run in this folder");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "init", "Initialise");
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "init", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(window_));
+#else
+    GtkWidget* dialog = adw_message_dialog_new(GTK_WINDOW(window_), "No Git repository", body.c_str());
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Cancel");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "here", "Run in this folder");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "init", "Initialise");
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "init", ADW_RESPONSE_SUGGESTED);
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
+}
+
 void MainWindow::refresh_chips(bool force) {
     const Session* session = controller_.session();
     const std::string project = session ? session->workspace : "";
@@ -611,7 +691,8 @@ void MainWindow::refresh_chips(bool force) {
         try {
             const Workspace workspace(project);
             pull_request = delivery::pull_request(delivery::current(workspace, controller_.home()));
-            active = background::active_count(background::all(&workspace, controller_.home()));
+            const Workspace owner(background::project_of(workspace.root(), controller_.home()));
+            active = background::active_count(background::all(&owner, controller_.home()));
         } catch (const std::exception&) {
         }
     }
@@ -790,7 +871,7 @@ void MainWindow::refresh_sidebar() {
         header_row->set_tooltip_text(project);
         sidebar_.append(*header_row);
         for (const Session& item : controller_.sessions()) {
-            if (item.workspace != project) continue;
+            if (item.listed_under() != project) continue;
             auto* text = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 1);
             auto* title = Gtk::make_managed<Gtk::Label>(item.title);
             title->set_xalign(0);
@@ -1110,13 +1191,23 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     card->set_margin_end(16);
     card->set_margin_top(8);
     card->set_margin_bottom(4);
-    auto* heading = Gtk::make_managed<Gtk::Label>("Review " + tool);
+    // When the request that asks is not the session in view, the card names it and can go to it.
+    const Session* viewed = controller_.session();
+    const bool elsewhere = !controller_.running_session.empty() && (!viewed || viewed->id != controller_.running_session);
+    auto* heading = Gtk::make_managed<Gtk::Label>(elsewhere ? "Approval for " + controller_.running_title() + " · Review " + tool : "Review " + tool);
     heading->set_xalign(0);
     heading->set_hexpand(true);
+    heading->set_wrap(true);
     heading->add_css_class("heading");
     auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
     top->append(*pose_picture(pose::approval, 70, "waiting for your decision"));
     top->append(*heading);
+    if (elsewhere) {
+        auto* go = Gtk::make_managed<Gtk::Button>("Go to it");
+        go->set_valign(Gtk::Align::CENTER);
+        go->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.go_to_running(); }); });
+        top->append(*go);
+    }
     card->append(*top);
     auto* title = text_label(utf8_prefix(request.title, 1200));
     title->add_css_class("monospace");
@@ -1179,6 +1270,47 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     return card;
 }
 
+Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, const TaskStatus& status, bool in_view) {
+    auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    card->add_css_class("approval-card");
+    card->set_margin_start(16);
+    card->set_margin_end(16);
+    card->set_margin_top(8);
+    card->set_margin_bottom(4);
+    const TaskApproval& asked = *status.approval;
+    auto* heading = Gtk::make_managed<Gtk::Label>(in_view ? "Review " + label_of(asked.tool) : "Approval for " + task.title() + " · Review " + label_of(asked.tool));
+    heading->set_xalign(0);
+    heading->set_wrap(true);
+    heading->add_css_class("heading");
+    card->append(*heading);
+    auto* title = text_label(utf8_prefix(asked.title, 600));
+    title->add_css_class("monospace");
+    card->append(*title);
+    if (!asked.detail.empty()) {
+        auto* detail = dim_label(utf8_prefix(asked.detail, 600));
+        detail->set_wrap(true);
+        detail->set_xalign(0);
+        detail->add_css_class("caption");
+        card->append(*detail);
+    }
+    auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    const std::string id = task.id;
+    auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
+    allow->add_css_class("suggested-action");
+    allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
+    auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
+    deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
+    buttons->append(*allow);
+    buttons->append(*deny);
+    if (!in_view) {
+        auto* go = Gtk::make_managed<Gtk::Button>("Go to it");
+        go->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.open_background(id); }); });
+        buttons->append(*go);
+    }
+    card->append(*buttons);
+    return card;
+}
+
 void MainWindow::refresh_transcript() {
     const Session* session = controller_.session();
     std::string fingerprint;
@@ -1187,7 +1319,8 @@ void MainWindow::refresh_transcript() {
                       (session->ending ? "|end:" + session->ending->code + ":" + std::to_string(session->ending->kept) : "");
         for (const Turn& turn : session->turns) fingerprint += turn.undone ? "u" : "-";
         for (const Activity& activity : controller_.live_activities) fingerprint += activity.id + activity.state;
-        if (controller_.approval) fingerprint += "|ask:" + controller_.approval->title;
+        if (controller_.approval) fingerprint += "|ask:" + controller_.approval->title + controller_.running_session;
+        for (const auto& item : controller_.background_waiting) fingerprint += "|bg:" + item.second.approval->id;
         if (!session->suggested_note.empty()) fingerprint += "|note:" + session->suggested_note + (notes_.size() >= project_notes::kLimit ? "full" : "");
     }
     if (fingerprint != transcript_shown_) {
@@ -1198,7 +1331,7 @@ void MainWindow::refresh_transcript() {
         if (session) {
             for (size_t i = 0; i < session->turns.size(); i++) {
                 const bool last = i + 1 == session->turns.size();
-                const bool live = controller_.running && last;
+                const bool live = controller_.running && last && session->id == controller_.running_session;
                 std::vector<Activity> activities;
                 if (live) activities = controller_.live_activities;
                 else {
@@ -1228,6 +1361,12 @@ void MainWindow::refresh_transcript() {
             // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
             if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) transcript_.append(*suggestion_widget(session->suggested_note));
             if (controller_.approval) approval_slot_.append(*approval_widget(*controller_.approval));
+            // A background run that needs an OK shows here too, named for the run when another session is in view.
+            size_t shown = 0;
+            for (const auto& [task, status] : controller_.background_waiting) {
+                if (++shown > 2) break;
+                approval_slot_.append(*background_approval_widget(task, status, status.session == session->id));
+            }
         }
         // After the new widgets are laid out, show the newest part of the conversation.
         Glib::signal_idle().connect_once([this] {
@@ -1295,8 +1434,17 @@ void MainWindow::refresh_composer() {
     window_button_.set_label(session && session->desktop ? session->desktop->app : "Window");
     window_button_.set_sensitive(!controller_.running);
     stop_.set_visible(controller_.running);
+    // Stop says what it stops when the running request is not the session in view.
+    {
+        const bool elsewhere = controller_.running && (!session || session->id != controller_.running_session);
+        stop_.set_label(elsewhere ? "Stop " + controller_.running_title() : "Stop");
+        stop_.set_tooltip_text(elsewhere ? "Stop the request running in " + controller_.running_title() : "Stop the running request");
+    }
     send_.set_visible(!controller_.running);
     send_.set_sensitive(has_text || has_comments);
+    // A background run does not wait for the one here, so it can start while one runs.
+    background_.set_sensitive(has_text && controller_.endpoint.has_value());
+    background_hint_.set_visible(has_text);
     queue_.set_visible(controller_.running);
     steer_.set_visible(controller_.running);
     queue_.set_sensitive(can_follow_up);
@@ -1756,7 +1904,7 @@ void MainWindow::open_palette_item(const PaletteItem& item) {
         // The project's latest session, or a new one when it has none.
         std::string latest;
         for (const Session& each : controller_.sessions()) {
-            if (each.workspace == item.value) { latest = each.id; break; }
+            if (each.listed_under() == item.value) { latest = each.id; break; }
         }
         if (latest.empty()) controller_.new_session(item.value);
         else controller_.select(latest);

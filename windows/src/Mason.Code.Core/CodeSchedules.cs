@@ -81,8 +81,11 @@ public static class CodeSchedules
         {
             var main = bind(schedule);
             var permission = schedule.Auto ? CodePermission.Auto : CodePermission.ReadOnly;
-            task = new LocalTasks(root).Start(program, schedule.Workspace, schedule.Prompt, main.Endpoint, main.Model, permission, main.Lifetime,
-                models: new TaskModelOptions(main, null, null, "default", 64, false));
+            // B6: the same path as any background run: its own worktree when it can edit, with the schedule's permission.
+            // A read-only run changes nothing, so it reads the project folder itself.
+            var place = CodeBackground.Prepare(schedule.Workspace, root, schedule.Prompt, sameFolder: permission == CodePermission.ReadOnly, CancellationToken.None).GetAwaiter().GetResult();
+            task = new LocalTasks(root).Start(program, place.Workspace, schedule.Prompt, main.Endpoint, main.Model, permission, main.Lifetime,
+                models: new TaskModelOptions(main, null, null, "default", 64, false), place: place, schedule: schedule.Name, connection: schedule.Connection);
             outcome = "started";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { outcome = "skipped: " + e.Message; }

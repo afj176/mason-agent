@@ -41,6 +41,7 @@ public enum ToolCatalogue {
         tool("semantic_search", "code", "Finds code by meaning with the embeddings server"),
         tool("git_status", "code", "Shows the Git branch and changed files"),
         tool("delegate_readonly", "code", "Asks a separate read-only context about a few files"),
+        tool("delegate_task", "code", "Hands one task to a helper that may change only the files it names", changes: true),
         tool("read_documentation", "docs", "Looks things up in the project's and bundles' documentation"),
         tool("read_skill", "workflows", "Reads a skill's instructions"),
         tool("run_workflow", "workflows", "Runs one of the project's named workflows", changes: true),

@@ -1,4 +1,5 @@
 #include "script.hpp"
+#include "gpu_lock.hpp"
 
 #include "agent.hpp"
 #include "background.hpp"
@@ -32,7 +33,7 @@ const char* const kUsage =
     "mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics\n"
     "mason git-status --workspace PATH\n"
     "mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH\n"
-    "mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto]\n"
+    "mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here]\n"
     "mason task-list [--workspace PATH]\n"
     "mason task-show --id TASK_ID\n"
     "mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID\n"
@@ -45,7 +46,8 @@ const char* const kUsage =
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
     "  compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.\n"
     "  serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.\n"
-    "  A task runs in the background and keeps going after this command returns. Without --auto it waits for\n"
+    "  A task runs in the background and keeps going after this command returns, in its own worktree on a mason/ branch\n"
+    "  (--here runs it in the project folder, as does a project without Git). Without --auto it waits for\n"
     "  task-allow before each edit and command; task-show prints the approval it is waiting on.\n";
 
 int run(const std::vector<std::string>& arguments, const std::function<void(const std::string&)>& write, ChatModel* model, const CancelToken& cancel) {
@@ -56,9 +58,10 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (arguments.empty() || !names().count(arguments[0])) throw Error("Unknown operation.");
         const std::string& operation = arguments[0];
         std::map<std::string, std::string> values;
-        bool automatic = false;
+        bool automatic = false, here = false;
         for (size_t i = 1; i < arguments.size(); i++) {
             if (arguments[i] == "--auto") { automatic = true; continue; }
+            if (arguments[i] == "--here") { here = true; continue; }
             if (arguments[i].rfind("--", 0) != 0 || i + 1 >= arguments.size() || values.count(arguments[i].substr(2))) throw Error("Expected unique --option value pairs.");
             values[arguments[i].substr(2)] = arguments[i + 1];
             i++;
@@ -86,6 +89,8 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             const fs::path home = values.count("task-home") ? fs::path(values["task-home"]) : data_home();
             if (operation == "task-run") {
                 background::detach();
+                // Every model request of this run takes its turn on the GPU, after any foreground request waiting.
+                gpu_lock::configure(home, true);
                 return background::work(get("id"), home, model);
             }
             if (operation == "task-start") {
@@ -100,13 +105,20 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                     prompt = get("prompt");
                 }
                 const ModelEndpoint endpoint{validated_endpoint(get("endpoint")), get("model"), ""};
-                event("task.started", {{"id", background::start(background::own_program(), Workspace(get("workspace")), prompt, endpoint, automatic, home)}});
+                const Workspace project(get("workspace"));
+                background::StartOptions options;
+                // A run works in its own worktree; --here, or a project without Git, runs it in the project folder.
+                options.here = here || !background::has_repository(project);
+                if (options.here && !here) event("task.warning", {{"message", background::kNoGitWarning}});
+                const std::string id = background::start(background::own_program(), project, prompt, endpoint, automatic ? Permission::Auto : Permission::ReviewEdits, home, options);
+                const auto made = background::task(id, home);
+                event("task.started", {{"id", id}, {"worktree", made && made->isolated() ? made->run_in : ""}, {"branch", made ? made->branch : ""}});
             } else if (operation == "task-list") {
                 std::optional<Workspace> only;
                 if (values.count("workspace")) only.emplace(values["workspace"]);
                 json tasks = json::array();
                 for (const auto& [task, status] : background::all(only ? &*only : nullptr, home)) {
-                    tasks.push_back({{"id", task.id}, {"workspace", task.workspace}, {"prompt", task.prompt}, {"state", status.state}, {"detail", status.detail}});
+                    tasks.push_back({{"id", task.id}, {"workspace", task.workspace}, {"prompt", task.prompt}, {"state", status.state}, {"detail", status.detail}, {"worktree", task.isolated() ? task.run_in : ""}, {"branch", task.branch}});
                 }
                 event("tasks", {{"tasks", tasks}});
             } else if (operation == "task-show") {

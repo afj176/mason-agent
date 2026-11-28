@@ -10,7 +10,7 @@ namespace mason::scenes {
 
 namespace {
 
-const std::set<std::string> kRead = {"read_file", "open_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map",
+const std::set<std::string> kRead = {"delegate_readonly", "read_file", "open_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "repository_map",
                                      "inspect_symbol", "navigate_code", "read_documentation", "read_skill", "git_status", "mcp_read", "mcp_resources"};
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
@@ -109,6 +109,7 @@ Kind kind_of(const std::string& tool) {
     if (kEdit.count(tool)) return Kind::Edit;
     if (kCommand.count(tool)) return Kind::Command;
     if (kPage.count(tool)) return Kind::Page;
+    if (tool == "delegate_task") return Kind::Helper;
     return Kind::Other;
 }
 
@@ -121,7 +122,7 @@ std::vector<Scene> group(const std::vector<Activity>& activities, const std::vec
     std::vector<Scene> scenes;
     for (size_t i = 0; i < activities.size(); i++) {
         const Kind kind = kind_of(activities[i].tool);
-        if (!scenes.empty() && scenes.back().kind == kind && scenes.back().count < kMaxSceneLength && !starts.count(i)) scenes.back().count++;
+        if (!scenes.empty() && scenes.back().kind == kind && kind != Kind::Helper && scenes.back().count < kMaxSceneLength && !starts.count(i)) scenes.back().count++;
         else scenes.push_back({kind, i, 1});
     }
     return scenes;
@@ -192,6 +193,7 @@ std::string label(const Scene& scene, const std::vector<Activity>& activities) {
             return "Ran " + clip(line, 48);
         }
         case Kind::Page: return items.size() == 1 ? "Checked the page" : "Checked the page " + std::to_string(items.size()) + " times";
+        case Kind::Helper: return "Helper · " + clip(trim(replace_all(items[0]->subject, "\n", " ")), 60);
         case Kind::Other: break;
     }
     return items.size() == 1 ? replace_all(items[0]->tool, "_", " ") : std::to_string(items.size()) + " other steps";

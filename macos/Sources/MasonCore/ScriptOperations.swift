@@ -75,7 +75,7 @@ public enum ScriptOperations {
         mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics
         mason git-status --workspace PATH
         mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH
-        mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto]
+        mason task-start --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--here]
         mason task-list [--workspace PATH]
         mason task-show --id TASK_ID
         mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID
@@ -88,8 +88,9 @@ public enum ScriptOperations {
           browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.
           compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.
           serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.
-          A task runs in the background and keeps going after this command returns. Without --auto it waits for
-          task-allow before each edit and command; task-show prints the approval it is waiting on.
+          A task runs in the background and keeps going after this command returns, in its own Git worktree (branch
+          mason/NAME) unless --here or the project is not a Git repository. Without --auto it waits for task-allow before
+          each edit and command; task-show prints the approval it is waiting on.
         """
 
     /// `model` replaces the endpoint in tests. `write` receives each line.
@@ -104,6 +105,7 @@ public enum ScriptOperations {
             while index < arguments.count {
                 let name = arguments[index]; index += 1
                 if name == "--auto" { auto = true; continue }
+                if name == "--here" { values["here"] = "1"; continue }
                 guard name.hasPrefix("--"), index < arguments.count, values[String(name.dropFirst(2))] == nil else { throw MasonError("Expected unique --option value pairs.") }
                 values[String(name.dropFirst(2))] = arguments[index]; index += 1
             }
@@ -126,10 +128,17 @@ public enum ScriptOperations {
                 case "task-start":
                     let prompt = try values["prompt-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? get("prompt")
                     let endpoint = ModelEndpoint(url: try ModelEndpoint.validated(try get("endpoint")).absoluteString, model: try get("model"))
-                    event("task.started", ["id": try BackgroundTasks.start(program: ownProgram, workspace: try Workspace(path: try get("workspace")), prompt: prompt, endpoint: endpoint, auto: auto, home: home)])
+                    let workspace = try Workspace(path: try get("workspace"))
+                    // In its own worktree unless --here, or when the project is not a Git repository (said in "warning").
+                    let isolation: BackgroundTasks.Isolation = values["here"] == nil && BackgroundTasks.isRepository(workspace) ? .worktree : .sameFolder
+                    let task = try await BackgroundTasks.start(program: ownProgram, workspace: workspace, prompt: prompt, endpoint: endpoint, permission: auto ? .auto : .reviewEdits, isolation: isolation, home: home)
+                    var data: [String: Any] = ["id": task.id, "folder": task.folder]
+                    if let branch = task.branch { data["branch"] = branch }
+                    if let warning = task.warning { data["warning"] = warning }
+                    event("task.started", data)
                 case "task-list":
                     let found = BackgroundTasks.all(workspace: try values["workspace"].map { try Workspace(path: $0) }, home: home)
-                    event("tasks", ["tasks": found.map { ["id": $0.task.id, "workspace": $0.task.workspace, "prompt": $0.task.prompt, "state": $0.status.state, "detail": $0.status.detail] }])
+                    event("tasks", ["tasks": found.map { ["id": $0.task.id, "workspace": $0.task.workspace, "prompt": $0.task.prompt, "state": BackgroundTasks.pill($0.status), "detail": $0.status.detail, "branch": $0.task.branch ?? ""] }])
                 case "task-show":
                     let id = try get("id"), state = try BackgroundTasks.status(id, home: home)
                     var data: [String: Any] = ["id": id, "state": state.state, "detail": state.detail, "session": state.session ?? "",

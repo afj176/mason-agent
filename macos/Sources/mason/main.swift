@@ -36,8 +36,11 @@ final class RunFeed: @unchecked Sendable {
         case .status(let text): note = text
         case .followUp(_, let text): started.append(text); live = ""
         case .caught(let entry): caught.append(entry)
+        case .helper(let activity): helper = activity.helper.map(HelperWords.line) ?? ""
         }
     }
+    /// The helper's line while one works: "↳ helper · Fix the total · cart.js only · running step 3".
+    private var helper = ""
     /// What Mason caught so far in this request, for the status line and the feed.
     var caught: [Caught] = []
     func takeCaught() -> [Caught] { lock.lock(); defer { fresh = caught.count; lock.unlock() }; return Array(caught.dropFirst(fresh)) }
@@ -51,6 +54,7 @@ final class RunFeed: @unchecked Sendable {
     func takeFinished() -> [Activity] { lock.lock(); defer { finished = []; lock.unlock() }; return finished }
     var doing: String {
         lock.lock(); defer { lock.unlock() }
+        if running.hasPrefix("delegate task"), !helper.isEmpty { return helper }
         if !live.isEmpty { return live.replacingOccurrences(of: "\n", with: " ") }
         return !running.isEmpty ? running : !note.isEmpty ? note : "Thinking"
     }
@@ -82,7 +86,7 @@ final class CLI {
           already running, restarts the one you used last, or helps you choose or download one.
           New sessions ask before each edit and command (--review).
         mason --run-due
-          Runs the scheduled requests that are due, unattended, and exits. For launchd or cron; the app does this itself while open.
+          Starts the scheduled requests that are due as background runs, and exits. For launchd or cron; the app does this itself while open.
         mason chat [--resume]
           A conversation with the running model, shared with the app's Chat. It can read the web, your skills and your
           MCP servers, asking first; it cannot read your files or run commands. --resume continues the latest chat.
@@ -115,13 +119,14 @@ final class CLI {
         do {
             if flags.contains("run-due") {
                 // For a system timer (launchd, cron): run whatever is due, say what happened, and leave.
-                let home = DataHome.url, store = try SessionStore()
+                // Each due schedule starts as a background run, which keeps going after this command returns.
+                let home = DataHome.url
                 let due = Schedules.due(Schedules.load(home: home))
                 if due.isEmpty { print("No schedule is due.") }
                 for schedule in due {
-                    print("Running \(schedule.name) in \(schedule.workspace)…")
-                    await Schedules.run(schedule, home: home, store: store)
-                    print("  " + (Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "finished"))
+                    print("Starting \(schedule.name) in \(schedule.workspace)…")
+                    await Schedules.run(schedule, home: home, program: ScriptOperations.ownProgram)
+                    print("  " + (Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "started"))
                 }
                 return 0
             }
@@ -134,7 +139,7 @@ final class CLI {
                 guard let latest = mine.first(where: { !$0.turns.isEmpty }) else { throw MasonError("No saved session to resume in this folder.") }
                 session = latest
             } else {
-                session = try mine.first(where: { $0.turns.isEmpty }) ?? store.create(workspace: workspace.root.path)
+                session = try mine.first(where: { $0.turns.isEmpty && $0.background == nil }) ?? store.create(workspace: workspace.root.path)
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let chosen = ["auto": Permission.auto, "edits": .workspaceEdits, "review": .reviewEdits, "read-only": .readOnly].first(where: { flags.contains($0.key) })?.value { cli.setPermission(chosen) }
@@ -276,6 +281,7 @@ final class CLI {
         var text = ""
         while true {
             Term.line()
+            if text.isEmpty { showBackgroundNotices() }
             if text.isEmpty, let footer = modelStatusLine() { Term.line(footer) }
             if text.isEmpty, !session.turns.isEmpty, case let strip = LiveStrip.parts(session), !strip.isEmpty { Term.line("  " + Term.paint(Term.dim, strip.joined(separator: " · "))) }
             let seed = text.isEmpty ? typeAhead : ""
@@ -286,6 +292,64 @@ final class CLI {
             if line.hasSuffix("\\") { text += line.dropLast() + "\n"; continue }
             return (text + line).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+    }
+
+    // MARK: background runs
+
+    /// A background run has the permission this session has; a read-only session's run only reads.
+    var backgroundPermission: Permission { session.askOnly ? .readOnly : session.permission }
+    /// What the background runs said since the last prompt: "Background: Fix the form is done".
+    let backgroundNotices = Box<[String]>([])
+    lazy var backgroundWatch = BackgroundWatch { [backgroundNotices] _, title, body in backgroundNotices.value.append(title + "  ·  " + body) }
+
+    /// Before each prompt: the runs of this project that became Done or need an OK.
+    func showBackgroundNotices() {
+        backgroundWatch.poll(BackgroundTasks.all(workspace: workspace, home: home))
+        let said = backgroundNotices.value
+        backgroundNotices.value = []
+        for line in said { Term.line("  " + Term.paint(Term.accent, "◆ ") + Term.clip(line, max(20, Term.width - 12)) + Term.paint(Term.dim, "  ·  /bg")) }
+    }
+
+    /// /bg: starts a run in its own worktree, lists runs and acts on one by number. It asks before making a folder a
+    /// Git repository, before applying files, and before discarding a run.
+    func background(_ rest: String) async throws {
+        let words = rest.split(separator: " ").map(String.init)
+        let verb = words.first?.lowercased() ?? ""
+        var line = rest
+        func ask(_ question: String) -> String {
+            Term.write("  " + question + "  › ")
+            return (readLine() ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        func say(_ text: String) { for row in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + row) } }
+        func run(_ text: String) async throws -> String {
+            try await BackgroundTasks.command(text, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home)
+        }
+        let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
+        if !verbs.contains(verb), !BackgroundTasks.isRepository(workspace) {
+            say(BackgroundTasks.notGitQuestion)
+            guard Term.interactive else { say("/bg init REQUEST makes it one; /bg here REQUEST runs in this folder."); return }
+            let answer = ask(Term.paint(Term.accent, "y") + " make it one (git init and a first commit of everything here)   " + Term.paint(Term.accent, "h") + " run in this folder   " + Term.paint(Term.dim, "Enter cancels"))
+            if answer == "y" || answer == "yes" { line = "init " + rest }
+            else if answer == "h" || answer == "here" { line = "here " + rest }
+            else { say("Not started."); return }
+        }
+        if verb == "apply", words.count == 2, Term.interactive {
+            let listing = try await run(rest)
+            say(listing)
+            guard listing.contains("Apply all with") else { return }
+            let answer = ask("Apply which files? " + Term.paint(Term.dim, "Enter for all, numbers like 1 3, n to cancel"))
+            if answer == "n" || answer == "no" { say("Nothing applied."); return }
+            line = "apply \(words[1]) " + (answer.isEmpty ? "all" : answer)
+        }
+        if verb == "discard", words.count == 2, Term.interactive {
+            let warning = try await run(rest)
+            say(warning)
+            guard warning.contains(" yes to do it") else { return }
+            let answer = ask(Term.paint(Term.accent, "y") + " discard   " + Term.paint(Term.dim, "Enter keeps it"))
+            guard answer == "y" || answer == "yes" else { say("Kept."); return }
+            line = "discard \(words[1]) yes"
+        }
+        say(try await run(line))
     }
 
     // MARK: running a request
@@ -404,6 +468,17 @@ final class CLI {
         case .denied: mark = Term.paint(Term.yellow, "⊘")
         case .running: mark = Term.paint(Term.dim, "·")
         case .skipped: mark = Term.paint(Term.yellow, "↻")
+        }
+        if activity.tool == "delegate_task", let trace = activity.helper {
+            Term.line("  \(mark) " + Term.paint(Term.accent, Term.clip(HelperWords.line(trace), max(20, Term.width - 6))))
+            Term.line(Term.paint(Term.dim, "      " + Term.clip(HelperWords.subtitle(trace), max(20, Term.width - 8))))
+            for row in trace.steps.suffix(12) {
+                Term.line(Term.paint(row.state == .completed ? Term.dim : Term.yellow, "      · " + Term.clip(HelperWords.row(row), max(20, Term.width - 10))))
+            }
+            for kind in trace.caught { Term.line("      " + Term.paint(Term.accent, "◈ " + CaughtKinds.label(kind))) }
+            for check in trace.checks { Term.line("      " + Term.paint(check.passed ? Term.green : Term.red, (check.passed ? "✓ " : "✗ ") + Term.clip(check.what, max(20, Term.width - 12)))) }
+            Term.line(Term.paint(Term.dim, "    " + Term.clip(HelperWords.closing(trace), max(20, Term.width - 6))))
+            return
         }
         let label = Activity.label(activity.tool)
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : ""
@@ -607,7 +682,10 @@ final class CLI {
             Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
             if !rest.isEmpty { await send(rest) }
         case "/resume", "/sessions":
-            let mine = store.sessions(in: workspace.root.path).filter { !$0.turns.isEmpty || $0.id == session.id }.prefix(20).map { $0 }
+            // Background runs' sessions were saved by their workers: read them, and list them under this project.
+            let runs = BackgroundTasks.all(workspace: workspace, home: home)
+            for run in runs { if let id = run.status.session.flatMap(UUID.init(uuidString:)) { store.reload(id) } }
+            let mine = store.sessions.filter { $0.listedProject == workspace.root.path }.filter { !$0.turns.isEmpty || $0.id == session.id }.prefix(20).map { $0 }
             let words = rest.split(separator: " ").map(String.init)
             if words.first?.lowercased() == "delete" {
                 guard words.count == 2, let number = Int(words[1]), number >= 1, number <= mine.count else { throw MasonError("Use /sessions delete NUMBER. /sessions lists them.") }
@@ -626,6 +704,9 @@ final class CLI {
                     Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
                 }
             } else if let number = Int(rest), number >= 1, number <= mine.count {
+                if let id = mine[number - 1].background, let run = runs.first(where: { $0.task.id == id }), run.status.active {
+                    throw MasonError("That background run is still working. /bg open shows what it has done; continue it when it is done.")
+                }
                 session = mine[number - 1]
                 Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
@@ -725,9 +806,8 @@ final class CLI {
             if rest.lowercased().hasPrefix("run ") {
                 let name = rest.dropFirst(4).trimmingCharacters(in: .whitespaces)
                 guard let found = Schedules.load(home: home).first(where: { $0.name.lowercased() == name.lowercased() }) else { throw MasonError("No schedule named \(name). /schedule lists them.") }
-                Term.line(Term.paint(Term.dim, "  Running \(found.name) now, unattended: approvals are declined…"))
-                await Schedules.run(found, home: home, store: store)
-                Term.line("  " + (Schedules.load(home: home).first { $0.id == found.id }?.lastOutcome ?? "finished") + Term.paint(Term.dim, "  ·  /resume shows its session"))
+                await Schedules.run(found, home: home, program: ScriptOperations.ownProgram)
+                Term.line("  " + (Schedules.load(home: home).first { $0.id == found.id }?.lastOutcome ?? "started") + Term.paint(Term.dim, "  ·  /bg follows it"))
             } else {
                 for line in try Schedules.command(rest, home: home, workspace: workspace.root.path, endpoint: endpoint).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             }
@@ -796,7 +876,9 @@ final class CLI {
                 if declared?.vision == false { try await adviseImages(name: chosen.model, readsImages: false) }
             }
         case "/task", "/tasks":
-            for line in try BackgroundTasks.command(rest, workspace: workspace, endpoint: endpoint, auto: session.permission == .auto && !session.askOnly, program: ScriptOperations.ownProgram).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            for line in try await BackgroundTasks.taskCommand(rest, workspace: workspace, endpoint: endpoint, permission: backgroundPermission, program: ScriptOperations.ownProgram, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+        case "/bg":
+            try await background(rest)
         case "/deliver":
             let said = try await Delivery.command(rest, workspace: workspace, receipt: session.passedReceipt)
             for line in said.text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -916,7 +998,9 @@ final class CLI {
             ("/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"),
             ("/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"),
             ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
-            ("/task", "Run a request in the background; it keeps going after you close Mason (see /task help)"),
+            ("/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree); you review and apply its changes when it's done"),
+            ("/bg", "The background runs of this project; allow, deny, open, apply, discard or stop one by its number (see /bg help)"),
+            ("/task", "The same background runs by id, for scripts and habits (see /task help)"),
             ("/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"),
             ("/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"),
             ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),

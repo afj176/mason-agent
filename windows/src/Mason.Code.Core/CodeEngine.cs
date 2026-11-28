@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Mason.Code;
 
 /// <summary>One bounded, sequential agent loop. Tool intents are persisted before any side effect.</summary>
-public sealed class CodeEngine(CodeStore store, ICodeModel model,
+public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     Func<CodeApproval, CancellationToken, Task<bool>> approve, Action changed,Action<Exception>? diagnostic=null)
 {
     static string S(JsonElement a, string key) => a.GetProperty(key).GetString() ?? throw new ArgumentException(key + " must be text.");
@@ -51,7 +51,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 using var turn=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                 activeTurn=turn;
                 int turnsBefore=session.Turns.Count;
-                var before=Snapshot(session);
+                var before=session.EditScope==null?Snapshot(session):null;
                 try{
                     try{await RunTurn(session,next?.Text??input,turn.Token,next,next?.Review ?? review);}
                     catch(OperationCanceledException) when(turn.IsCancellationRequested && !cancellation.IsCancellationRequested){session.State="Stopped";store.Save(session);}
@@ -185,7 +185,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
             CodeAcceptancePlan? acceptance = null;
             int acceptanceAttempts = 0;
             bool? browserApproved = null;
-            if (session.Mode == "build")
+            // A helper works to the parent's request; its own check is in its task, so it plans no acceptance checks of its own.
+            if (session.Mode == "build" && session.EditScope == null)
             {
                 session.Detail = "Defining acceptance checks for the request"; changed();
                 var previousTurn = newTask?null:session.Turns.Take(session.Turns.Count - 1).LastOrDefault(t => t.Acceptance != null);
@@ -276,6 +277,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     changed();
                 }
                 var system = WorkspacePrompt(session, listing, instructions, available, conflictedFiles);
+                if (session.EditScope is { } helperFiles) system = system with { Content = system.Content + "\n" + CodeHelpers.SystemNote(helperFiles) };
                 if(conflictContext!=null && available.Contains("replace_file")){
                     system=system with{PageRepair=conflictContext};
                     conflictContext=null;
@@ -529,6 +531,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     refreshInventory = result.ChangedFile != null || result.CreatedDirectory || action.Tool is "run_command" or "run_shell";
                     activity.State = result.Failed ? "Failed" : "Completed"; activity.Result = result.Content;
                     if(result.ChangedFile!=null)await RunHooks("afterEdit");
+                    if (result.HelperChanged is { Length: > 0 } helped) { changedFiles.UnionWith(helped); delivered = true; refreshInventory = true; }
                     if (result.ChangedFile is { } path) {
                         changedFiles.Add(path);
                         if(action.Tool=="create_file")createdFiles.Add(path);
@@ -1208,6 +1211,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a,"query","path");
                 var semantic=CodeSemanticIndex.Provider?.Invoke()??throw new InvalidOperationException("No code search model is connected. Use repository_map or search_text instead.");
                 return new(JsonSerializer.Serialize(await CodeSemanticIndex.Search(scope,semantic,S(a,"query"),S(a,"path"),10,ct),JsonSerializerOptions.Web));
+            case "delegate_task":
+                if (session.EditScope != null || session.HelperParent != null) throw new UnauthorizedAccessException("Helpers cannot start helpers.");
+                if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need a Build run that can edit files.");
+                if (!services.Enabled.Contains(tool)) throw new InvalidOperationException("Load helpers first with enable_tools group code.");
+                return await Delegate(scope, session, a, activity, ct);
             case "delegate_readonly":
                 CodeProtocol.Exact(a,"question","paths");
                 if(model is not ICodeInvestigator worker || ++services.WorkerCalls>4)throw new InvalidOperationException("Read-only worker unavailable or the four-assignment run budget was reached.");
@@ -1226,6 +1234,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a, "path");
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Ask/read-only mode does not allow directory creation.");
                 var folder = scope.Relative(scope.ResolveAgentCreate(S(a, "path"), directory: true));
+                if (session.EditScope is { } helperScope && folder != "." && !helperScope.Any(f => f.StartsWith(folder.Replace('\\', '/').TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
+                    throw new UnauthorizedAccessException(CodeHelpers.Refusal(helperScope));
                 // The open project folder always exists. Say so plainly and point at the next real step, so a small model
                 // does not read "already exists" as an unfinished step and ask again. Nothing to review, nothing to create.
                 if (folder == ".")
@@ -1245,6 +1255,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 var replacements = tool == "apply_edits" ? a.GetProperty("edits").EnumerateArray().Select(e => { CodeProtocol.Exact(e, "old_text", "new_text"); return new CodeReplacement(S(e, "old_text"), S(e, "new_text")); }).ToArray() : tool == "edit_file" ? new[] { new CodeReplacement(S(a, "old_text"), S(a, "new_text")) } : [];
                 var requestedPath = S(a, "path");
                 string path = scope.Relative(editing ? scope.Resolve(requestedPath) : scope.ResolveAgentCreate(requestedPath, directory: false));
+                if (session.EditScope is { } allowedFiles && !allowedFiles.Contains(path.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException(CodeHelpers.Refusal(allowedFiles));
                 foreach (var text in tool is "create_file" or "replace_file" ? [S(a, "content")] : replacements.Select(r => r.NewText))
                     if (CodeProtocol.EscapedTwice(path, text)) throw new InvalidDataException(CodeProtocol.EscapedTwiceMessage);
                 var projectTests=session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance?.ProjectTests.Values;

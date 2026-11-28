@@ -45,6 +45,11 @@ std::vector<Schedule> due(const std::vector<Schedule>& schedules, std::time_t no
 /// sandboxed commands; otherwise the run is read-only. The schedule's last run and outcome are saved.
 /// Returns the session, or nothing when the run was skipped. `model` replaces the schedule's endpoint in tests.
 std::optional<Session> run(const Schedule& schedule, const fs::path& home, SessionStore& store, ChatModel* model = nullptr, const CancelToken& cancel = nullptr);
+/// Starts one schedule now as a background run, the same way /bg does: in its own worktree (or the project folder when
+/// it has no Git repository), with the schedule's permission (Auto, otherwise read-only). Its approvals reach the
+/// user like any background run's. The schedule's last run and outcome are saved. Returns the outcome words.
+/// `program` is the mason program that runs the worker.
+std::string start(const Schedule& schedule, const fs::path& home, const std::string& program);
 /// The /schedule command, shared by the command line and the app: everything except "run". Returns what to tell the user.
 /// `workspace` and `endpoint` are where a new schedule will work and which model it will use.
 std::string command(const std::string& arguments, const fs::path& home, const std::string& workspace, const std::optional<ModelEndpoint>& endpoint, std::time_t now = std::time(nullptr));

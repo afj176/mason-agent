@@ -60,6 +60,9 @@ if(args.Length==2 && args[0]=="--access-tools-checks"){
 if(args.Length==2 && args[0]=="--skills-tools-checks"){
     await SkillsToolsWebChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
+if(args.Length==2 && args[0]=="--agents-checks"){
+    await AgentsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
+}
 if(args.Length==2 && args[0]=="--extension-checks"){
     await HarnessExtensionChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
@@ -559,6 +562,7 @@ try
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);
     await CliCommandChecks.Run(root, Check);
+    await AgentsChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);
     if (OperatingSystem.IsWindows()) await HarnessRecoveryChecks.CheckNamedTests(root,Check);
     await CodingCompactionChecks.Run(root, workspace, Check);

@@ -94,13 +94,13 @@ struct SurfaceHeader: View {
 
     var body: some View {
         let scenes = ActivityScenes.group(calls)
-        let openedTitle = MomentDetail.title(pick: model.activityPick, session: session, calls: calls, scenes: scenes, running: model.running)
+        let openedTitle = MomentDetail.title(pick: model.activityPick, session: session, calls: calls, scenes: scenes, running: model.runningHere)
         let made = Moments.madeSoFar(calls, from: ActivityScenes.requestStart(session), changes: ActivityScenes.sessionChanges(session))
         HStack(spacing: 10) {
             if onFeed {
                 HStack(spacing: 6) {
                     Text("Moments").font(.headline).foregroundStyle(Brand.ink)
-                    if model.running {
+                    if model.runningHere {
                         ScenePill(text: "● Live", color: Brand.accent).accessibilityLabel("Live: the run is going")
                     }
                 }
@@ -206,10 +206,10 @@ struct MomentsFeed: View {
 
     var body: some View {
         if calls.isEmpty {
-            MomentsEmpty(running: model.running)
+            MomentsEmpty(running: model.runningHere)
         } else {
             let scenes = ActivityScenes.group(calls)
-            let ledger = (session.caught ?? []) + (model.running ? model.liveCaught.filter { entry in !(session.caught ?? []).contains { $0.id == entry.id } } : [])
+            let ledger = (session.caught ?? []) + (model.runningHere ? model.liveCaught.filter { entry in !(session.caught ?? []).contains { $0.id == entry.id } } : [])
             let items = Array(Moments.feed(scenes: scenes, requests: Moments.requests(session.turns, activityCount: calls.count),
                                            caught: Moments.caughtMoments(ledger, activities: calls)).prefix(Moments.feedLimit))
             let rows: [(id: String, item: MomentItem)] = items.enumerated().map { offset, item in
@@ -218,10 +218,10 @@ struct MomentsFeed: View {
                 return ("a\(offset)", item)
             }
             let changes = ActivityScenes.sessionChanges(session)
-            let newest = model.running ? scenes.last?.key : nil
+            let newest = model.runningHere ? scenes.last?.key : nil
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if !model.running, session.ending != nil { EndMoment(session: session) }
+                    if !model.runningHere, session.ending != nil { EndMoment(session: session) }
                     ForEach(rows, id: \.id) { row in
                         switch row.item {
                         case .asked(let text): AskedLine(text: text)
@@ -293,7 +293,9 @@ struct SceneMoments: View {
         let edits: [EditPick] = scene.kind == .edit
             ? Moments.editPaths(scene, calls).compactMap { path in Moments.lastCall(scene, calls, path: path).map { EditPick(path: path, call: $0) } }
             : []
-        if !edits.isEmpty {
+        if steps.count == 1, steps[0].tool == "delegate_task", let trace = steps[0].helper {
+            HelperMoment(trace: trace, when: when, newest: newest)
+        } else if !edits.isEmpty {
             VStack(spacing: 10) {
                 ForEach(edits) { pick in
                     EditMoment(call: pick.call, path: pick.path, change: ActivityScenes.change(for: pick.path, in: changes), when: when, newest: newest)
@@ -542,6 +544,64 @@ struct PageMoment: View {
     }
 }
 
+/// A helper started with delegate_task: one collapsible card with an accent edge, what it was given, its own compact
+/// rows (reads, edits with +/−, what Mason caught, checks), the live step while it works, and the report it sent back.
+struct HelperMoment: View {
+    let trace: HelperTrace
+    let when: String
+    let newest: Bool
+    @State private var open = true
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Rectangle().fill(Brand.accent).frame(width: 3)
+            VStack(alignment: .leading, spacing: 6) {
+                Button { open.toggle() } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "arrow.triangle.branch").foregroundStyle(Brand.accent).accessibilityHidden(true)
+                        Text(HelperWords.title(trace)).fontWeight(.semibold).foregroundStyle(Brand.ink).lineLimit(1)
+                        Spacer(minLength: 0)
+                        if trace.running { ProgressView().controlSize(.small) }
+                        Text(when).font(.caption).foregroundStyle(Brand.muted).fixedSize()
+                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(Brand.muted).accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(open ? "Hide the helper's steps" : "Show the helper's steps")
+                Text(HelperWords.subtitle(trace)).font(.caption).foregroundStyle(Brand.muted).lineLimit(2)
+                if open {
+                    ForEach(Array(trace.steps.enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 8) {
+                            Circle().fill(step.state == .completed ? Brand.muted.opacity(0.6) : Brand.critical).frame(width: 5, height: 5)
+                            Text(HelperWords.row(step)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
+                        }
+                        .font(.callout)
+                    }
+                    ForEach(Array(trace.caught.enumerated()), id: \.offset) { _, kind in
+                        Label("Mason caught · " + CaughtKinds.label(kind), systemImage: "shield.lefthalf.filled").font(.callout).foregroundStyle(Brand.accent)
+                    }
+                    ForEach(Array(trace.checks.enumerated()), id: \.offset) { _, check in
+                        Label(check.what, systemImage: check.passed ? "checkmark.circle" : "xmark.circle")
+                            .font(.callout).foregroundStyle(check.passed ? Brand.success : Brand.critical).lineLimit(1)
+                    }
+                    if trace.running { Text("Running step \(trace.steps.count + 1)").font(.caption).foregroundStyle(Brand.muted) }
+                }
+                if !trace.running {
+                    Text(HelperWords.closing(trace)).font(.callout).foregroundStyle(Brand.ink).lineLimit(open ? 8 : 2).textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(newest ? Brand.accent : Brand.seam, lineWidth: newest ? 1.5 : 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(HelperWords.title(trace) + ", " + when)
+    }
+}
+
 /// A reading or other step, as one quiet line that opens it.
 struct QuietMoment: View {
     let label: String
@@ -704,7 +764,7 @@ struct MomentDetail: View {
 
     var body: some View {
         let scenes = ActivityScenes.group(calls)
-        let isEnd = model.activityPick == ActivityScenes.endKey && !model.running && session.ending != nil
+        let isEnd = model.activityPick == ActivityScenes.endKey && !model.runningHere && session.ending != nil
         let found = isEnd ? nil : Moments.opened(model.activityPick, activities: calls, scenes: scenes)
         if !isEnd, found == nil {
             VStack(alignment: .leading, spacing: 10) {
@@ -718,7 +778,7 @@ struct MomentDetail: View {
         } else {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text(Self.title(pick: model.activityPick, session: session, calls: calls, scenes: scenes, running: model.running) ?? "")
+                    Text(Self.title(pick: model.activityPick, session: session, calls: calls, scenes: scenes, running: model.runningHere) ?? "")
                         .fontWeight(.semibold).foregroundStyle(Brand.ink)
                         .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 0)
@@ -728,7 +788,7 @@ struct MomentDetail: View {
                             Button(newer == 1 ? "1 new moment" : "\(newer) new moments") { model.panel = "moments" }
                                 .controlSize(.small)
                                 .help("Back to the feed, where the newer moments are")
-                        } else if model.running {
+                        } else if model.runningHere {
                             ScenePill(text: "● Live", color: Brand.accent)
                         }
                         Toggle("Raw", isOn: $model.activityRaw)

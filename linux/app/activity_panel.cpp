@@ -4,6 +4,7 @@
 // a diff for edits, a summary-first terminal for commands, a map for reads, the page for checks, and a receipt for
 // the end of a run. Every fact the inline rows show (state, subject, result, skipped repeats) is under Step details or Raw.
 // The panel's header (refresh_surface) carries "Moments" or the way back to it, and the shelf.
+#include "helpers.hpp"
 #include "window.hpp"
 
 #include "scenes.hpp"
@@ -696,6 +697,74 @@ Gtk::Widget* caught_moment(const Caught& entry) {
     return box;
 }
 
+/// A helper (delegate_task): one collapsible card with the helper's own steps, what Mason caught, its checks, and
+/// the report it sent back. While it works, the card shows its live step.
+Gtk::Widget* helper_moment(const Activity& call, bool newest) {
+    auto* box = moment_card(newest);
+    box->add_css_class("helper-moment");
+    const std::optional<helpers::Card> found = helpers::Card::from_text(call.helper);
+    helpers::Card card;
+    if (found) card = *found;
+    else {
+        card.task = call.subject;
+        card.running = call.state == "running";
+    }
+    const bool done = card.report && card.report->done;
+    Gtk::Label* state = card.running ? pill("Step " + std::to_string(std::max(1, card.step)), "ready") : done ? pill("Done", "done") : pill(card.report ? "Stopped" : state_words(call.state), card.report ? "recheck" : state_tone(call.state));
+    box->append(*moment_title("\u21b3", "accent", helpers::title(card), {state}));
+    auto* subtitle = dim_label(helpers::subtitle(card));
+    subtitle->set_wrap(true);
+    subtitle->set_xalign(0);
+    box->append(*subtitle);
+    auto* steps = column(4);
+    const size_t first = card.rows.size() > 14 ? card.rows.size() - 14 : 0;
+    if (first > 0) steps->append(*dim_label(std::to_string(first) + " earlier steps"));
+    for (size_t i = first; i < card.rows.size(); i++) {
+        const helpers::Row& row_data = card.rows[i];
+        auto* line = row(8);
+        line->add_css_class("helper-row");
+        auto* dot = Gtk::make_managed<Gtk::Box>();
+        dot->add_css_class("moment-dot");
+        if (row_data.state == "failed" || row_data.state == "denied") dot->add_css_class("moment-dot-failed");
+        dot->set_valign(Gtk::Align::CENTER);
+        line->append(*dot);
+        auto* what = Gtk::make_managed<Gtk::Label>(capitalized(replace_all(row_data.tool, "_", " ")) + " " + clip(replace_all(row_data.subject, "\n", " "), 60));
+        what->set_xalign(0);
+        what->set_hexpand(true);
+        what->set_ellipsize(Pango::EllipsizeMode::END);
+        line->append(*what);
+        if (row_data.added || row_data.removed) {
+            line->append(*pill("+" + std::to_string(row_data.added), "done"));
+            line->append(*pill("\u2212" + std::to_string(row_data.removed), "danger"));
+        }
+        if (row_data.state == "running") line->append(*pill("Now", "ready"));
+        steps->append(*line);
+    }
+    for (const Caught& entry : card.caught) {
+        auto* line = dim_label("\u26e8 Mason caught: " + caught::label(entry.kind));
+        line->add_css_class("caught-strip");
+        line->set_xalign(0);
+        steps->append(*line);
+    }
+    for (const helpers::Check& check : card.checks) {
+        auto* line = dim_label(std::string(check.passed ? "\u2713 " : "\u2717 ") + clip(check.what, 80));
+        line->set_xalign(0);
+        steps->append(*line);
+    }
+    auto* expander = Gtk::make_managed<Gtk::Expander>(card.rows.size() == 1 ? "1 step" : std::to_string(card.rows.size()) + " steps");
+    expander->set_child(*steps);
+    expander->set_expanded(card.running);
+    box->append(*expander);
+    if (const std::string closing = helpers::closing(card); !closing.empty()) {
+        auto* report = Gtk::make_managed<Gtk::Label>(closing);
+        report->set_wrap(true);
+        report->set_xalign(0);
+        box->append(*report);
+    }
+    gtk_accessible_update_property(GTK_ACCESSIBLE(box->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (helpers::title(card) + ". " + helpers::subtitle(card)).c_str(), -1);
+    return box;
+}
+
 /// Reading, searching and other steps: one quiet line that opens the set.
 Gtk::Widget* quiet_moment(const std::vector<Activity>& activities, const Scene& scene, const Opener& open) {
     const std::vector<Activity> calls(activities.begin() + static_cast<std::ptrdiff_t>(scene.first), activities.begin() + static_cast<std::ptrdiff_t>(scene.last() + 1));
@@ -767,6 +836,9 @@ void scene_moments(const Session& session, const std::vector<FileChange>& change
         }
         case Kind::Command: feed.append(*command_moment(activities, scene, newest, open)); break;
         case Kind::Page: feed.append(*page_moment(activities, scene, newest, open)); break;
+        case Kind::Helper:
+            for (size_t i = scene.first; i <= scene.last(); i++) feed.append(*helper_moment(activities[i], newest));
+            break;
         default: feed.append(*quiet_moment(activities, scene, open)); break;
     }
 }
@@ -994,7 +1066,7 @@ void MainWindow::refresh_activity() {
     const bool published = pr_chip_.get_visible();
     std::string fingerprint = "moments|" + (session ? session->id : "") + (running ? "|run|" : "|idle|") + (activity_raw_ ? "raw|" : "") + (published ? "pr|" : "") + activity_scene_ + "|" +
                               (session && session->ending ? session->ending->code : "") + "|";
-    for (const Activity& activity : activities) fingerprint += activity.id.substr(0, 8) + activity.state + std::to_string(activity.result.size()) + ",";
+    for (const Activity& activity : activities) fingerprint += activity.id.substr(0, 8) + activity.state + std::to_string(activity.result.size()) + "." + std::to_string(activity.helper.size()) + ",";
     if (session) {
         for (const Turn& turn : session->turns) fingerprint += turn.id.substr(0, 6) + (turn.undone ? "u" : "-") + std::to_string(turn.changes.size()) + std::to_string(turn.request.size());
         fingerprint += "|caught" + std::to_string(session->caught.size() + (running ? controller_.live_caught.size() : 0));
@@ -1106,6 +1178,9 @@ void MainWindow::refresh_activity() {
                 case Kind::Command: command_lens(activities, scene, *body); break;
                 case Kind::Read: read_lens(activities, scene, *body); break;
                 case Kind::Page: page_lens(activities, scene, *body, open); break;
+                case Kind::Helper:
+                    for (size_t i = scene.first; i <= scene.last(); i++) body->append(*helper_moment(activities[i], false));
+                    break;
                 case Kind::Other:
                     for (size_t i = scene.first; i <= scene.last(); i++) body->append(*call_card(activities[i], false));
                     break;

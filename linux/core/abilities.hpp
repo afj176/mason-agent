@@ -128,6 +128,8 @@ struct ModelRecord {
     struct Coding { int runs = 0, completed = 0, needs_verification = 0, stopped = 0, failed = 0; } coding;
     struct Visual { int looks = 0, yes = 0, no = 0, unsure = 0; } visual;
     struct ComputerUse { int steps = 0, worked = 0; } computer_use;
+    /// Tasks the model took as a helper of another run (delegate_task), and how many it finished.
+    struct Helper { int runs = 0, done = 0; } helper;
     std::map<std::string, ToolTally> tools;  ///< by family: read, search, edit, command, page, desktop, web, other
     std::map<std::string, int> caught;        ///< by ledger kind
     std::map<int, ContextRecord> contexts;    ///< by context size in tokens
@@ -158,6 +160,9 @@ std::string tool_family(const std::string& tool);
 ModelRecord from_turn(const Session& session, size_t turn, int window, const std::string& name, std::map<std::string, ModelRecord>* judges = nullptr);
 /// Records the latest request of the session for the model with this key.
 void record_run(const fs::path& home, const std::string& key, const std::string& name, const Session& session, int window);
+/// Records a helper's task (the helper session's only request) under the job "helper": one run, done or not, and its
+/// tools and what Mason caught added to the model's totals. It is not counted as a coding run.
+void record_helper(const fs::path& home, const std::string& key, const std::string& name, const Session& helper, bool done);
 /// Records a server start at a context size: whether it started, why not, and the memory it took when known.
 void record_start(const fs::path& home, const std::string& key, const std::string& name, int context, bool started, const std::string& error, std::optional<double> memory_gib);
 

@@ -12,7 +12,9 @@ struct SessionView: View {
                 VStack(spacing: 0) {
                     Transcript(session: session)
                     // The approval card has its own pose, so the status pose steps aside while it shows.
-                    if let pending = model.approval { ApprovalCard(pending: pending) } else { StatusPose(session: session) }
+                    if let pending = model.approval { ApprovalCard(pending: pending) }
+                    else if let run = model.backgroundRun(of: session), let asked = run.status.approval { BackgroundApprovalCard(task: run.task, approval: asked) }
+                    else { StatusPose(session: session) }
                     Composer(session: session)
                 }
                 .frame(minWidth: 420)
@@ -35,7 +37,7 @@ struct Transcript: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 24) {
                     ForEach(Array(session.turns.enumerated()), id: \.element.id) { index, turn in
-                        TurnView(turn: turn, activities: activities(for: index), live: model.running && index == session.turns.count - 1)
+                        TurnView(turn: turn, activities: activities(for: index), live: model.runningHere && index == session.turns.count - 1)
                     }
                     if session.turns.isEmpty {
                         VStack(spacing: 14) {
@@ -47,7 +49,7 @@ struct Transcript: View {
                         .padding(.top, 56)
                     }
                     // An ending with a card under its turn (a loop, a limit, the model server) says it there instead.
-                    if !model.running, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? "") {
+                    if !model.runningHere, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? "") {
                         // A failed request's pose is in the status above the composer.
                         Label(session.detail, systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Color.secondary)
@@ -68,7 +70,7 @@ struct Transcript: View {
 
     /// Activities recorded for a finished turn; for the turn in progress, the ones reported live.
     func activities(for index: Int) -> [Activity] {
-        if model.running, index == session.turns.count - 1 { return model.liveActivities }
+        if model.runningHere, index == session.turns.count - 1 { return model.liveActivities }
         let start = session.turns[index].firstActivity
         let end = index + 1 < session.turns.count ? session.turns[index + 1].firstActivity : session.activities.count
         guard start <= end, end <= session.activities.count else { return [] }
@@ -326,6 +328,14 @@ struct ApprovalCard: View {
                 PoseImage(pose: .awaitingApproval, height: 70)
                 Label("Review \(tool)", systemImage: "hand.raised.fill").font(.headline)
             }
+            // Asked by a request in another session: say which, and offer to go there before answering.
+            if !model.runningHere, let other = model.runningTitle {
+                HStack {
+                    Text("Approval for " + other).font(.callout).fontWeight(.semibold).foregroundStyle(Brand.caution).lineLimit(1)
+                    Spacer()
+                    Button("Go to it") { model.goToRunning() }
+                }
+            }
             Text(pending.request.title).font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(6)
             if !pending.request.detail.isEmpty {
                 ScrollView {
@@ -415,13 +425,13 @@ struct Composer: View {
                 SessionStatusChips(session: session)
                 Spacer()
                 // With Moments open the request box is narrow: the hint goes when it no longer fits, rather than wrapping a letter per line.
-                if !model.running {
+                if !model.runningHere {
                     ViewThatFits(in: .horizontal) {
                         Text("⌘Return to send").font(.caption).foregroundStyle(Brand.muted).lineLimit(1).fixedSize()
                         Color.clear.frame(width: 0, height: 0)
                     }
                 }
-                if model.running {
+                if model.runningHere {
                     if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.caption).foregroundStyle(.secondary) }
                     let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     Button { model.followUp(steer: true) } label: { Label("Steer", systemImage: "arrow.uturn.right") }
@@ -436,6 +446,10 @@ struct Composer: View {
                         Button { model.runQueued() } label: { Label("Run \(waiting.count) Queued", systemImage: "play") }
                             .help("Run the messages that were waiting when the last request stopped")
                     }
+                    // The second action: the request goes to a background run in its own copy of the project.
+                    Button { model.sendBackground() } label: { Label("Run in the background", systemImage: "arrow.triangle.branch").lineLimit(1) }
+                        .disabled(nothingToSend || model.draft.hasPrefix("/"))
+                        .help(BackgroundTasks.explainer + " (⇧⌘Return)")
                     Button { model.send() } label: {
                         Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)).foregroundStyle(Brand.onAccent)
                             .frame(width: 34, height: 34).background(Brand.accent, in: Circle())
@@ -443,9 +457,13 @@ struct Composer: View {
                     .buttonStyle(.plain)
                     .disabled(nothingToSend)
                     .opacity(nothingToSend ? 0.45 : 1)
-                    .accessibilityLabel("Send")
-                    .help("Send (⌘Return)")
+                    .accessibilityLabel("Run here")
+                    .help("Run here (⌘Return)")
                 }
+            }
+            if !model.runningHere, !nothingToSend, !model.draft.hasPrefix("/") {
+                Text(BackgroundTasks.explainer).font(.caption).foregroundStyle(Brand.muted).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .padding(12)
@@ -466,12 +484,14 @@ struct Composer: View {
 }
 
 /// Beside the session's controls: "Pull request" while the project's delivery has an open pull request, and
-/// "N background" while background tasks run for the project. Each opens Settings, where the Project tab has them.
+/// "N background" while background runs work for the project. The pull request chip opens Settings; the background
+/// chip opens the Background list, the same as Settings, Project, Background.
 struct SessionStatusChips: View {
     @EnvironmentObject var model: AppModel
     let session: Session
     @State private var pullRequest: String?
     @State private var background = 0
+    @State private var showBackground = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
 
@@ -483,16 +503,23 @@ struct SessionStatusChips: View {
                     .help("Opens Settings, where the Project tab shows the pull request (\(pullRequest)) and its checks")
             }
             if let label = SessionChips.backgroundLabel(background) {
-                SettingsLink { Label(label, systemImage: "gearshape.2").lineLimit(1) }
+                // The same Background list as Settings, Project, opened here.
+                Button { showBackground = true } label: { Label(label, systemImage: "arrow.triangle.branch").lineLimit(1) }
                     .buttonStyle(.plain).chip()
-                    .help("Opens Settings, where the Project tab lists this project's background tasks")
+                    .help("This project's background runs")
+                    .popover(isPresented: $showBackground, arrowEdge: .bottom) {
+                        Form { BackgroundSection() }
+                            .formStyle(.grouped)
+                            .frame(width: 560, height: 420)
+                            .environmentObject(model)
+                    }
             }
         }
         .task(id: session.workspace) {
             // Both live in files other processes write, so they are read again every few seconds.
             while !Task.isCancelled {
                 refresh()
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(2))
             }
         }
     }
@@ -500,7 +527,9 @@ struct SessionStatusChips: View {
     func refresh() {
         guard let workspace = try? Workspace(path: session.workspace) else { pullRequest = nil; background = 0; return }
         pullRequest = SessionChips.pullRequest(Delivery.current(workspace, home: home))
-        background = SessionChips.activeTasks(BackgroundTasks.all(workspace: workspace, home: home).map { $0.status })
+        // Background runs belong to the project, also when this session is one of their worktrees.
+        let project = (try? Workspace(path: session.listedProject)) ?? workspace
+        background = SessionChips.activeTasks(BackgroundTasks.all(workspace: project, home: home).map { $0.status })
     }
 }
 
@@ -514,7 +543,7 @@ struct ChangesView: View {
 
     var body: some View {
         // The session's calls, with the ones the running request has reported so far.
-        let calls = model.running ? session.activities + model.liveActivities : session.activities
+        let calls = model.runningHere ? session.activities + model.liveActivities : session.activities
         VStack(spacing: 0) {
             SurfaceHeader(session: session, calls: calls)
             Divider()

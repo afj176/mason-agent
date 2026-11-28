@@ -1,8 +1,8 @@
 import Foundation
 
-/// A request Mason starts by itself at set times. Schedules live in `schedules.json` in Mason's data folder, never
-/// in a project. The app checks them while it is open, and `mason --run-due` runs whatever is due from a terminal
-/// or a system timer. A run missed while nothing was checking starts once at the next check, never repeatedly.
+/// A request Mason starts by itself at set times, as a background run. Schedules live in `schedules.json` in Mason's
+/// data folder, never in a project. The app checks them while it is open, and `mason --run-due` starts whatever is due
+/// from a terminal or a system timer. A run missed while nothing was checking starts once at the next check, never repeatedly.
 public struct Schedule: Codable, Identifiable, Equatable {
     public enum Cadence: String, Codable, CaseIterable { case hourly, daily, weekdays, weekly }
 
@@ -94,37 +94,31 @@ public enum Schedules {
         schedules.filter { $0.enabled && $0.next(after: max($0.lastRun ?? $0.created, $0.created), calendar: calendar) <= now }
     }
 
-    /// Runs one schedule now as its own session, with nobody to ask: every approval is declined. Auto runs edits and
-    /// sandboxed commands; otherwise the run is read-only. The schedule's last run and outcome are saved.
+    /// Starts one schedule now as a background run, through the same path as /bg: in its own worktree when the
+    /// project is a Git repository, otherwise in the project folder. It has the schedule's permission: Auto runs edits
+    /// and sandboxed commands; otherwise the run is read-only. Returns the run's id, or nil when it could not start.
+    /// The schedule's last run and outcome are saved. `launch` replaces starting a worker process in tests.
     @discardableResult
-    public static func run(_ schedule: Schedule, home: URL, store: SessionStore, model: ChatModel? = nil, emit: @escaping (AgentEvent) -> Void = { _ in }) async -> Session? {
+    public static func run(_ schedule: Schedule, home: URL, program: String, launch: ((BackgroundTask) throws -> Void)? = nil) async -> String? {
         var outcome = ""
-        var result: Session?
+        var started: String?
         do {
-            let chosen: ChatModel
-            if let model { chosen = model } else {
-                guard let listed = await OpenAIClient.models(at: schedule.endpoint.url), listed.contains(schedule.endpoint.model) else {
-                    throw MasonError("Skipped: \(schedule.endpoint.model) was not answering at \(schedule.endpoint.url).")
-                }
-                chosen = try OpenAIClient(schedule.endpoint)
-            }
             let workspace = try Workspace(path: schedule.workspace)
-            var session = try store.create(workspace: workspace.root.path, permission: schedule.auto ? .auto : .readOnly)
-            session.title = "Scheduled: \(schedule.name)"
-            session.askOnly = !schedule.auto
-            await Agent(store: store, model: chosen, approve: { _ in false }, emit: emit).run(&session, request: schedule.prompt)
-            outcome = session.state + (session.detail.isEmpty ? "" : ": " + session.detail)
-            result = session
+            let isolation: BackgroundTasks.Isolation = BackgroundTasks.isRepository(workspace) ? .worktree : .sameFolder
+            let task = try await BackgroundTasks.start(program: program, workspace: workspace, prompt: schedule.prompt, endpoint: schedule.endpoint,
+                                                       permission: schedule.auto ? .auto : .readOnly, isolation: isolation, schedule: schedule.name, home: home, launch: launch)
+            started = task.id
+            outcome = "Started in the background" + (task.branch.map { " on " + $0 } ?? (task.warning.map { ". " + $0 } ?? ""))
         } catch {
             outcome = (error as? MasonError)?.description ?? error.localizedDescription
         }
         // Another run or an edit may have changed the file meanwhile, so only this schedule's record is updated.
         var all = load(home: home)
         if let index = all.firstIndex(where: { $0.id == schedule.id }) {
-            all[index].lastRun = Date(); all[index].lastSession = result?.id; all[index].lastOutcome = String(outcome.prefix(300))
+            all[index].lastRun = Date(); all[index].lastSession = nil; all[index].lastOutcome = String(outcome.prefix(300))
             try? save(all, home: home)
         }
-        return result
+        return started
     }
 
     // MARK: the /schedule command, shared by the command line and the app
@@ -175,7 +169,7 @@ public enum Schedules {
             schedule.created = now
             schedules.append(schedule)
             try save(schedules, home: home)
-            return "Scheduled \(schedule.name): \(schedule.summary.lowercased()), \(auto ? "in Auto (edits and sandboxed commands)" : "read-only"), with \(endpoint.model). It runs while the Mason app is open, or when mason --run-due is run."
+            return "Scheduled \(schedule.name): \(schedule.summary.lowercased()), \(auto ? "in Auto (edits and sandboxed commands)" : "read-only"), with \(endpoint.model). It starts as a background run while the Mason app is open, or when mason --run-due is run."
         case "on", "off":
             let at = try index(words.dropFirst().first)
             schedules[at].enabled = words[0].lowercased() == "on"

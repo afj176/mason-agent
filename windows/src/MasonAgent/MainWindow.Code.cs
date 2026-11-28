@@ -63,7 +63,10 @@ public sealed partial class MainWindow
         CodeWorkspaceView View() => session?.WorkspaceView == CodeWorkspaceView.Review ? CodeWorkspaceView.Review : CodeWorkspaceView.Workbench;
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
-        Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!;
+        Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
+        TextBlock backgroundCaption = null!;
+        // B3: a background run's session is watched here while its worker runs; it takes messages once it has ended.
+        bool BackgroundLive(CodeSession? s) => s is { BackgroundTask: not null, BackgroundSettled: false };
         ContentControl surfaceHome = null!; StackPanel surfaceShelf = null!;
         Button websiteShortcut=null!;
         FrameworkElement composer = null!, sessionHeader = null!;
@@ -181,6 +184,9 @@ public sealed partial class MainWindow
         toolsChip.Flyout = toolsFlyout;
         // Answers to the request box's commands (/access, /tools, /network…), shown above the message until dismissed.
         var commandText = new TextBlock { FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
+        // A background run waiting for an OK while another session is in view: named, with Review and Go to it.
+        var backgroundAsk = new InfoBar { IsClosable = true, IsOpen = false, Severity = InfoBarSeverity.Warning };
+        Guid? backgroundAskFor = null;
         var commandNotice = new InfoBar { IsClosable = true, IsOpen = false, Severity = InfoBarSeverity.Informational, Content = new ScrollViewer { Content = commandText, MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 10) } };
         AutomationProperties.SetName(commandNotice, "Command result");
         CodeSession? fileRefreshOwner = null; int fileRefreshRevision = -1, fileRefreshSequence = 0;
@@ -234,6 +240,18 @@ public sealed partial class MainWindow
         spinner = BrandControl(new ProgressRing { Width = 15, Height = 15, Visibility = Visibility.Collapsed });
         stop = Button("Stop", (_, _) => codeOperation?.Cancel()); stop.Visibility = Visibility.Collapsed;
         send = ChatIcon("Send coding message", "\uE724", async (_, _) => await Send()); send.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; BrandAccent(send);
+        ToolTipService.SetToolTip(send, "Run here · Enter");
+        // B1: the second action. The request runs in its own worktree in the background; the caption says so.
+        runBackground = Button("Run in the background", async (_, _) => await SendBackground());
+        runBackground.Content = Row(new FontIcon { Glyph = "\uE8F1", FontSize = 13 }, new TextBlock { Text = "Run in the background", FontSize = 12 });
+        runBackground.Padding = new Thickness(10, 6, 10, 6);
+        AutomationProperties.SetName(runBackground, "Run in the background"); ToolTipService.SetToolTip(runBackground, "Run in the background · Ctrl+Shift+Enter · right-click to run in the project folder");
+        // B2: a same-folder run stays possible, as an option.
+        var sameFolderItem = new MenuFlyoutItem { Text = "Run in the background in the project folder", Icon = new FontIcon { Glyph = "\uE8B7" } };
+        sameFolderItem.Click += async (_, _) => await SendBackground(sameFolder: true);
+        runBackground.ContextFlyout = new MenuFlyout { Items = { sameFolderItem } };
+        backgroundCaption = CodeNote(CodeBackground.Caption, 11); backgroundCaption.HorizontalAlignment = HorizontalAlignment.Right; backgroundCaption.TextAlignment = TextAlignment.Right;
+        backgroundCaption.TextWrapping = TextWrapping.Wrap; backgroundCaption.IsTextSelectionEnabled = false;
         tabs = InterfaceTabs.Apply(new TabView { IsAddTabButtonVisible = false, TabWidthMode = TabViewWidthMode.SizeToContent, CanDragTabs = false, CanReorderTabs = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch }, TabPresentation.Document);
         pinned = ChipToggle(new ToggleButton { Content = new FontIcon { Glyph = "\uE718", FontSize = 15 }, Padding = new Thickness(8) }); AutomationProperties.SetName(pinned, "Pin current viewer tab"); ToolTipService.SetToolTip(pinned, "Keep the agent from switching the selected viewer tab");
         pinned.Click += (_, _) => { if (session != null) { session.ViewerPinned = pinned.IsChecked == true; Save(); } };
@@ -332,17 +350,17 @@ public sealed partial class MainWindow
             // Folded cells share the width; on one line each control keeps its natural size.
             profiles.MaxWidth = folded ? double.PositiveInfinity : 210; accessChip.MaxWidth = folded ? double.PositiveInfinity : 260;
         }
-        var composerHint = CodeNote("Enter to send · Shift+Enter for a new line", 11);
+        var composerHint = CodeNote("Enter to send · Ctrl+Shift+Enter in the background · Shift+Enter for a new line", 11);
         composerHint.IsTextSelectionEnabled = false; composerHint.VerticalAlignment = VerticalAlignment.Center;
         composerHint.MaxLines = 1; composerHint.TextTrimming = TextTrimming.CharacterEllipsis;
         followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
         followUpButtons.Visibility=Visibility.Collapsed;
         // C2: the live strip beside the context counter: problems Mason caught, checks passing and speed.
         liveStrip = new TextBlock { Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
-        var composerFooter = Toolbar(composerHint, Row(liveStrip, contextLink), Row(followUpButtons,send));
+        var composerFooter = Toolbar(composerHint, Row(liveStrip, contextLink), Row(followUpButtons, runBackground, send));
         reviewButton.HorizontalAlignment = HorizontalAlignment.Left;
         reviewButton.Visibility = Visibility.Collapsed;
-        var composerBody = Stack(commandNotice, references, reviewButton, draft, composerTools, composerFooter);
+        var composerBody = Stack(backgroundAsk, commandNotice, references, reviewButton, draft, composerTools, composerFooter, backgroundCaption);
         composerBody.Spacing = 8;
         // The composer floats above the transcript, with the window's shared soft shadow beneath it.
         var composerSurface = Fluent.Float(ChatSurface(composerBody, new Thickness(12, 8, 10, 10)), 24);
@@ -801,7 +819,9 @@ public sealed partial class MainWindow
         draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
         draft.KeyDown += async (_, e) =>
         {
-            if (e.Key == VirtualKey.Enter && !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) { e.Handled = true; await Send(); }
+            bool Down(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (e.Key == VirtualKey.Enter && Down(VirtualKey.Control) && Down(VirtualKey.Shift)) { e.Handled = true; await SendBackground(); return; }
+            if (e.Key == VirtualKey.Enter && !Down(VirtualKey.Shift)) { e.Handled = true; await Send(); }
         };
         tabs.SelectionChanged += (_, _) => { if (!updating && session != null && tabs.SelectedItem is TabViewItem selected && selected.Tag is CodeTab tab) { session.SelectedTab = tab.Key; Save(); } RenderSurfaceHeader(); RefreshOutput(); };
         tabs.TabCloseRequested += (_, e) =>
@@ -820,6 +840,69 @@ public sealed partial class MainWindow
             catch (Exception error) { state.Text = error.Message; }
         }
         viewerChanged = () => { Arrange(); RenderTranscript(); };
+        // B3/B5: background runs join the session list and are watched live; a notification opens the Background panel.
+        var mirroredStates = new Dictionary<Guid, string>();
+        WatchBackground(store, changed =>
+        {
+            bool list = false;
+            foreach (var mirrored in changed)
+            {
+                if (!mirroredStates.TryGetValue(mirrored.Id, out var before) || before != mirrored.State || mirrored.BackgroundSettled) list = true;
+                mirroredStates[mirrored.Id] = mirrored.State;
+            }
+            if (list) RenderProjects();
+            if (session != null && changed.Contains(session)) RefreshRun();
+            if (session != null) RefreshSessionChips(session);
+            ShowBackgroundAsk();
+            Enable();
+        });
+        // The run asking is named, so an OK is never given to the wrong request; Go to it opens that run.
+        void ShowBackgroundAsk()
+        {
+            try
+            {
+                var tasks = new LocalTasks(Store.Root);
+                var asking = tasks.Everything().Select(id => (Id: id, Status: tasks.Status(id))).Where(r => CodeBackground.State(r.Status) == CodeBackground.NeedsOk && r.Status.Decision != null)
+                    .Where(r => session == null || session.Id != r.Status.Session).OrderBy(r => r.Status.Started).FirstOrDefault();
+                if (asking.Status == null) { backgroundAsk.IsOpen = false; backgroundAskFor = null; return; }
+                if (backgroundAskFor == asking.Status.Decision!.Id && backgroundAsk.IsOpen) return;
+                backgroundAskFor = asking.Status.Decision.Id;
+                var spec = tasks.Spec(asking.Id); var id = asking.Id; var pending = asking.Status.Decision;
+                backgroundAsk.Title = "Approval for " + spec.Name;
+                backgroundAsk.Message = pending.Approval.Description.ReplaceLineEndings(" ");
+                var message = CodeNote("");
+                backgroundAsk.ActionButton = null;
+                backgroundAsk.Content = Row(
+                    Button("Review", async (_, _) => await ReviewBackground(tasks, id, pending, message, () => { backgroundAsk.IsOpen = false; }), true),
+                    Button("Go to it", (_, _) => { backgroundAsk.IsOpen = false; openBackgroundRun?.Invoke(id); }),
+                    message);
+                backgroundAsk.IsOpen = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
+        }
+        openBackgroundList = () => OpenTab("tasks", "", true);
+        openRunBeside = run =>
+        {
+            if (session == null) return;
+            var tab = new CodeTab { Kind = "run", Target = run.Id.ToString(), DisplayTitle = run.Title };
+            if (!CodePanels.Open(session, tab, true)) { state.Text = "Close a viewer tab before opening more than 12."; return; }
+            forcedPanel = "viewer"; RenderTabs(); Arrange(); Save();
+        };
+        openBackgroundRun = id =>
+        {
+            Navigate("Code");
+            backgroundFocus = id;
+            try
+            {
+                var tasks = new LocalTasks(Store.Root); var home = tasks.Spec(id).Home;
+                if (session == null || !CodeStore.Home(session).Equals(home, StringComparison.OrdinalIgnoreCase))
+                    if (codeOperation == null && store.ProjectForWorkspace(home) is { } owner) SelectProject(owner);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException) { }
+            if (session == null) return;
+            OpenTab("tasks", "", true);
+            if (viewerEntries.TryGetValue("tasks:", out var shown)) shown.Refresh?.Invoke();
+        };
         Select(session);
         Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); };
         return page;
@@ -1200,11 +1283,17 @@ public sealed partial class MainWindow
         {
             bool wide = page.ActualWidth >= 900;
             deliveryChip.Visibility = owner.Delivery?.Url != null && wide ? Visibility.Visible : Visibility.Collapsed;
-            int running = 0;
-            try { var tasks = new LocalTasks(Store.Root); running = tasks.All(owner.Workspace).Count(id => tasks.Status(id).Active); }
+            // B4: the chip opens the Background panel; it shows while the project has background runs.
+            int running = 0, waiting = 0, all = 0;
+            try
+            {
+                var tasks = new LocalTasks(Store.Root); var runs = CodeBackground.List(tasks, CodeStore.Home(owner)); all = runs.Length;
+                foreach (var id in runs) { var word = CodeBackground.State(tasks.Status(id)); if (word == CodeBackground.NeedsOk) waiting++; else if (word is CodeBackground.Running or CodeBackground.WaitingForGpu) running++; }
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
-            tasksChip.Content = running + " background"; tasksChip.Visibility = running > 0 && wide ? Visibility.Visible : Visibility.Collapsed;
-            ToolTipService.SetToolTip(tasksChip, running == 1 ? "1 background task running" : running + " background tasks running");
+            tasksChip.Content = waiting > 0 ? waiting + " needs your OK" : running > 0 ? running + " background" : "Background";
+            tasksChip.Visibility = all > 0 && wide ? Visibility.Visible : Visibility.Collapsed;
+            ToolTipService.SetToolTip(tasksChip, (running == 1 ? "1 background run running" : running + " background runs running") + (waiting > 0 ? " · " + waiting + " need your OK" : ""));
         }
         IEnumerable<TitleHit> WorkspaceSearch()
         {
@@ -1624,10 +1713,14 @@ public sealed partial class MainWindow
             activityButton.Visibility = session?.Activities.Count > 0 || session?.State is "Running" or "Awaiting review" ? Visibility.Visible : Visibility.Collapsed;
             ToolTipService.SetToolTip(contextLink, workspaceReady ? ContextCaption(session) : "Open a workspace folder to start a session.");
             bool canGuide=liveEngine!=null && session==liveOwner;
-            draft.IsEnabled = session != null && (ready||canGuide); send.IsEnabled = session != null && ready;
+            bool watching = BackgroundLive(session);
+            draft.IsEnabled = session != null && (ready||canGuide) && !watching; send.IsEnabled = session != null && ready && !watching;
+            runBackground.IsEnabled = session != null && !canGuide && !watching && session.Mode == "build";
+            runBackground.Visibility = backgroundCaption.Visibility = session != null && !canGuide && !watching && session.Mode == "build" ? Visibility.Visible : Visibility.Collapsed;
             followUpButtons.Visibility=canGuide?Visibility.Visible:Visibility.Collapsed;
-            draft.PlaceholderText=canGuide?"Steer this run or queue a follow-up…":session?.PendingInput.Count>0?"Type /queue to resume pending messages…":"Describe a change, ask about the repo, or @ a file…";
+            draft.PlaceholderText=watching?"This run is working in the background. Watch it here; continue it once it is done.":canGuide?"Steer this run or queue a follow-up…":session?.PendingInput.Count>0?"Type /queue to resume pending messages…":"Describe a change, ask about the repo, or @ a file…";
             send.Visibility = ready ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
+            stop.Content = liveOwner != null && liveOwner != session ? "Stop " + liveOwner.Title : "Stop";
             spinner.Visibility = ready ? Visibility.Collapsed : Visibility.Visible; spinner.IsActive = !ready;
         }
         void ContextLabel()
@@ -1658,6 +1751,8 @@ public sealed partial class MainWindow
                 "Failed" or "Blocked" => TaskbarStatus.Kind.Failed, _ => TaskbarStatus.Kind.None
             };
             TaskbarStatus.Show(window, kind);
+            // A background run says it is done through its own notification (B5), not this one.
+            if (current.BackgroundTask != null) { codeReflectedState = current.State; return; }
             if (codeReflectedState == "Running" && endingLook != null && current.Ending!.Code != CodeRunEnding.Stopped)
                 Notifications.Show(current.Ending.Code == CodeRunEnding.Done ? "Mason finished" : "Mason · " + endingLook.Headline,
                     current.Title + " · " + (current.Ending.KeptText is { } kept ? kept + " · " : "") + current.Detail, window,
@@ -1687,7 +1782,9 @@ public sealed partial class MainWindow
             if (View() == CodeWorkspaceView.Review) SelectView(CodeWorkspaceView.Workbench);
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); pendingApproval = completion;
             using var registration = cancellation.Register(() => completion.TrySetCanceled(cancellation));
-            var owner = session;
+            var owner = liveOwner ?? session;
+            // Elsewhere: another session, or a background run's Moments open in the viewer beside this run.
+            bool elsewhere = owner != null && (owner != session || session?.SelectedTab?.StartsWith("run:", StringComparison.Ordinal) == true && session.ViewerVisible);
             var detail = CodeScroll(Stack(new TextBlock { Text = request.Description, Style = Token("MasonBodyStrong") }, CodeNote(request.Detail))); detail.MaxHeight = 190;
             var toolName = request.Tool.Replace('_', ' ');
             var allow = IconButton("\uE73E", "Allow once", (_, _) => completion.TrySetResult(true), true);
@@ -1723,7 +1820,7 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(allow, "Allow " + toolName + " once"); AutomationProperties.SetName(decline, "Decline " + toolName);
             var icon = MascotImage(PoseApproval, 70, "waiting for your decision");
             var heading = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
-            heading.Children.Add(new TextBlock { Text = "Review " + toolName, Style = Token("MasonBodyLargeStrong") });
+            heading.Children.Add(new TextBlock { Text = elsewhere ? "Approval for " + owner!.Title : "Review " + toolName, Style = Token("MasonBodyLargeStrong") });
             heading.Children.Add(new TextBlock { Text = "Mason is waiting for your decision", Style = Token("MasonCaptionSecondary") });
             var approvalHead = Row(icon, heading); approvalHead.Spacing = 14; var approvalBody = Stack(approvalHead, detail);
             if (request.Jpeg != null)
@@ -1735,6 +1832,7 @@ public sealed partial class MainWindow
                 approvalBody.Children.Add(new Image { Source = bitmap, MaxHeight = 200, Stretch = Stretch.Uniform });
             }
             approvalBody.Children.Add(Row(allow, always, decline));
+            if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
             approvalHost.Content = approvalCard; FadeIn(approvalCard);
             var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -1765,8 +1863,46 @@ public sealed partial class MainWindow
                 liveEngine.SendWhileRunning(session,draft.Text,steer,includeReview: true);draft.Text="";RenderReferences();state.Text=steer?"Steering the current run":"Follow-up queued";
             }catch(Exception error){state.Text=error.Message;}
         }
+        // B1: the request runs in the background, in its own worktree, through the task worker. A folder without Git asks once.
+        async Task SendBackground(bool sameFolder = false)
+        {
+            if (session == null) { state.Text = "Open a workspace folder first."; return; }
+            if (BackgroundLive(session) || dialogOpen) return;
+            if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model from Models & endpoints."; return; }
+            string input = draft.Text.Trim(); if (input.Length == 0) return;
+            var owner = session; var home = CodeStore.Home(owner);
+            try
+            {
+                var permission = owner.Mode == "ask" ? CodePermission.ReadOnly : owner.Permission;
+                sameFolder |= permission == CodePermission.ReadOnly || CodeBackground.RunsInFolder(Store.Root, home);
+                if (!sameFolder && !await Task.Run(() => CodeBackground.IsRepository(home, CancellationToken.None)))
+                {
+                    dialogOpen = true;
+                    var ask = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Run in the background", Content = CodeNote(CodeBackground.NoGitQuestion, 14),
+                        PrimaryButtonText = "Initialise Git", SecondaryButtonText = "Run in the project folder", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
+                    var answer = await ask.ShowAsync(); dialogOpen = false;
+                    if (answer == ContentDialogResult.Primary) { state.Text = "Initialising Git…"; await Task.Run(() => CodeBackground.InitRepository(home, CancellationToken.None)); }
+                    else if (answer == ContentDialogResult.Secondary) { CodeBackground.RememberRunsInFolder(Store.Root, home); sameFolder = true; }
+                    else return;
+                }
+                state.Text = sameFolder ? "Starting in the background…" : "Copying the project into a worktree…";
+                runBackground.IsEnabled = false;
+                var place = await Task.Run(() => CodeBackground.Prepare(home, Store.Root, input, sameFolder, CancellationToken.None));
+                var models = BackgroundModels(owner, profile.Id);
+                new LocalTasks(Store.Root).Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), place.Workspace, input, models.Main.Endpoint, models.Main.Model, permission, models.Main.Lifetime,
+                    models: models, place: place, connection: profile.Id);
+                if (owner == session) { updating = true; draft.Text = ""; updating = false; }
+                owner.Draft = ""; Save();
+                state.Text = CodeBackground.Title(input) + (place.Branch != null ? " · in worktree " + place.Branch : " · " + (place.Warning ?? "in the project folder"));
+                RefreshSessionChips(owner);
+                if (owner == session) OpenTab("tasks", "", true);
+            }
+            catch (Exception error) { state.Text = error.Message; }
+            finally { dialogOpen = false; Enable(); }
+        }
         async Task Send()
         {
+            if (BackgroundLive(session)) { state.Text = "This run is working in the background. Watch it here; continue it once it is done."; return; }
             if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (session == null) { state.Text = "Open a workspace folder first."; return; }

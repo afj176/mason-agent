@@ -7,9 +7,20 @@ public sealed record TerminalLaunch(string Executable,string[] Arguments,string 
 public sealed record TerminalLine(string? Text);
 public sealed record TaskModelConnection(string Endpoint,string Model,string ProtectedKey,Guid? Lifetime);
 public sealed record TaskModelOptions(TaskModelConnection Main,TaskModelConnection? Reviewer,TaskModelConnection? Visual,string Reasoning,int RoleLimit,bool Trace);
-public sealed record LocalTaskSpec(Guid Id, string Workspace, string Prompt, string Endpoint, string Model, CodePermission Permission, Guid? ModelLifetime = null, TerminalLaunch? Terminal = null, TaskModelOptions? Models = null);
+/// <param name="Project">B2: the project the run belongs to when <paramref name="Workspace"/> is its worktree.</param>
+/// <param name="Branch">The worktree's branch (mason/SLUG), or null for a run in the project folder.</param>
+/// <param name="Origin">The snapshot the worktree started from, which its changes are compared with.</param>
+/// <param name="Warning">Said with the run when it edits the project folder directly.</param>
+public sealed record LocalTaskSpec(Guid Id, string Workspace, string Prompt, string Endpoint, string Model, CodePermission Permission, Guid? ModelLifetime = null, TerminalLaunch? Terminal = null, TaskModelOptions? Models = null,
+    string? Project = null, string? Branch = null, ExperimentOrigin? Origin = null, string? Title = null, string? Warning = null, string? Schedule = null, Guid? Connection = null)
+{
+    /// <summary>The project folder this run is listed under.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public string Home => Project ?? Workspace;
+    [System.Text.Json.Serialization.JsonIgnore] public string Name => Title ?? CodeBackground.Title(Prompt);
+}
 public sealed record TaskDecision(Guid Id, CodeApproval Approval);
-public sealed record LocalTaskStatus(string State, string Detail, int Pid, long Started, Guid? Session = null, TaskDecision? Decision = null)
+public sealed record LocalTaskStatus(string State, string Detail, int Pid, long Started, Guid? Session = null, TaskDecision? Decision = null,
+    int Step = 0, int Caught = 0, int ChecksPassed = 0, int ChecksTotal = 0, int Files = 0, string? Ending = null, bool GpuWait = false, string? WaitingFor = null)
 {
     public bool Active => State is "Starting" or "Running" or "Waiting for approval";
 }
@@ -72,11 +83,16 @@ public sealed class LocalTasks
         return result with {State="Interrupted", Detail="The worker exited. Its journal is retained. Tools were not replayed.", Decision=null};
     }
     public void Update(Guid id, LocalTaskStatus status) => Write(Path.Combine(Folder(id),"status.json"),status,true);
-    public IEnumerable<Guid> All(string workspace) => Directory.Exists(root) ? Directory.EnumerateDirectories(root)
+    public IEnumerable<Guid> All(string workspace) => Everything().Where(id => { var spec = Spec(id); return string.Equals(spec.Home,workspace,StringComparison.OrdinalIgnoreCase) || string.Equals(spec.Workspace,workspace,StringComparison.OrdinalIgnoreCase); }).ToArray();
+    /// <summary>Every task in the profile that has a status, except the ones the user discarded.</summary>
+    public IEnumerable<Guid> Everything() => Directory.Exists(root) ? Directory.EnumerateDirectories(root)
         .Select(Path.GetFileName).Where(x => Guid.TryParseExact(x,"N",out _)).Select(x => Guid.Parse(x!))
-        .Where(id => File.Exists(Path.Combine(Folder(id),"status.json")) && string.Equals(Spec(id).Workspace,workspace,StringComparison.OrdinalIgnoreCase)).ToArray() : [];
+        .Where(id => File.Exists(Path.Combine(Folder(id),"status.json")) && File.Exists(Path.Combine(Folder(id),"request.json")) && !File.Exists(Path.Combine(Folder(id),"hidden.json"))).ToArray() : [];
+    /// <summary>Leaves a finished task out of every list (after Discard). Its records stay on disk.</summary>
+    public void Hide(Guid id) { if (Status(id).Active) throw new InvalidOperationException("Stop the run before discarding it."); Write(Path.Combine(Folder(id),"hidden.json"),true,true); }
 
-    public Guid Start(string executable, string workspace, string prompt, string endpoint, string model, CodePermission permission, Guid? modelLifetime = null, TerminalLaunch? terminal = null, TaskModelOptions? models = null)
+    public Guid Start(string executable, string workspace, string prompt, string endpoint, string model, CodePermission permission, Guid? modelLifetime = null, TerminalLaunch? terminal = null, TaskModelOptions? models = null,
+        BackgroundPlace? place = null, string? schedule = null, Guid? connection = null)
     {
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable)) throw new FileNotFoundException("The installed mason CLI is required.",executable);
         var scope = new CodeWorkspace(workspace);
@@ -86,7 +102,8 @@ public sealed class LocalTasks
         if(terminal!=null){if(permission!=CodePermission.Auto || terminal.Arguments.Length>40 || terminal.Arguments.Any(a=>a.Length>4000))throw new ArgumentException("A terminal requires Auto and bounded arguments.");scope.Resolve(terminal.Directory,true);}
         var id = Guid.NewGuid();
         Directory.CreateDirectory(Folder(id));
-        Write(Path.Combine(Folder(id),"request.json"),new LocalTaskSpec(id,scope.Root,prompt,endpoint,model,permission,modelLifetime,terminal,models),false);
+        Write(Path.Combine(Folder(id),"request.json"),new LocalTaskSpec(id,scope.Root,prompt,endpoint,model,permission,modelLifetime,terminal,models,
+            place?.Project,place?.Branch,place?.Origin,CodeBackground.Title(prompt),place?.Warning,schedule,connection),false);
         string[] arguments=["task-worker","--id",id.ToString(),"--task-home",Path.GetDirectoryName(root)!];
         // Publish the initial identity before releasing the worker to claim the request.
         using var launch = new FileStream(Path.Combine(Folder(id),"launch.lock"),FileMode.CreateNew,FileAccess.Write,FileShare.None);
@@ -95,6 +112,17 @@ public sealed class LocalTasks
             Update(id,new("Starting","Opening journal",child.Id,child.StartTime.ToUniversalTime().Ticks));
             return id;
         } catch (Exception e) { Update(id,new("Failed",e.Message,0,0)); throw; }
+    }
+    /// <summary>Records a run's request with a "Starting" status and no worker process, for a worker that runs in this
+    /// process (the checks drive <see cref="BackgroundWorker"/> this way).</summary>
+    public Guid Register(string workspace, string prompt, string model, CodePermission permission, BackgroundPlace? place = null)
+    {
+        var scope = new CodeWorkspace(workspace);
+        var id = Guid.NewGuid();
+        Directory.CreateDirectory(Folder(id));
+        Write(Path.Combine(Folder(id),"request.json"),new LocalTaskSpec(id,scope.Root,prompt,"http://127.0.0.1:1/",model,permission,Project:place?.Project,Branch:place?.Branch,Origin:place?.Origin,Title:CodeBackground.Title(prompt),Warning:place?.Warning),false);
+        Update(id,new("Starting","Opening journal",0,DateTime.UtcNow.Ticks));
+        return id;
     }
     public async Task<FileStream> Claim(Guid id, CancellationToken token)
     {

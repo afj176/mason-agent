@@ -1,4 +1,5 @@
 #include "roles.hpp"
+#include "gpu_lock.hpp"
 
 #include <chrono>
 
@@ -164,9 +165,13 @@ json compare(const fs::path& trace, ChatModel& model, const CancelToken& cancel)
 }
 
 std::optional<ModelEndpoint> endpoint_of(ChatModel& model) {
-    if (const auto* client = dynamic_cast<OpenAIClient*>(&model)) return client->endpoint();
-    if (auto* role = dynamic_cast<RoleModel*>(&model)) {
-        if (const auto* client = dynamic_cast<OpenAIClient*>(&role->base())) return client->endpoint();
+    ChatModel* inner = &model;
+    // A model that takes turns on the GPU, or plays a role, is still the same server underneath.
+    for (int depth = 0; depth < 4; depth++) {
+        if (const auto* client = dynamic_cast<OpenAIClient*>(inner)) return client->endpoint();
+        if (auto* role = dynamic_cast<RoleModel*>(inner)) inner = &role->base();
+        else if (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
+        else break;
     }
     return std::nullopt;
 }

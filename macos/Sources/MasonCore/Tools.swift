@@ -395,7 +395,7 @@ extension Agent {
             ToolSpec(name: "read_lines", description: "Read up to 200 numbered lines of a text file from a starting line. Use it for large files instead of read_file.",
                      parameters: schema(["path": text, "start": ["type": "integer", "minimum": 1], "count": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["path", "start", "count"])),
             ToolSpec(name: "git_status", description: "Show the Git branch and which files are changed, staged or untracked.", parameters: schema([:], required: [])),
-            ToolSpec(name: "delegate_readonly", description: "Ask one question about 1 to 8 named files in a separate context that can only read them. Returns findings with line numbers. Use it to keep long files out of this conversation.",
+            ToolSpec(name: "delegate_readonly", description: "Ask one question about 1 to 8 named files in a separate context that can only read them. Returns findings, each citing a line and quoting it; Mason checks every quote against the file. Up to 4 times per request. Use it to keep long files out of this conversation.",
                      parameters: schema(["question": text, "paths": ["type": "array", "items": text, "minItems": 1, "maxItems": 8]], required: ["question", "paths"])),
         ]
         tools.append(ToolSpec(name: "repository_map", description: "An outline of the project: its source files with their sizes and the functions, classes and types each defines. Use it to find where things live before reading files. Or give query, an identifier or a qualified name such as Cart.total, to get where that name is defined, imported, called and tested, ranked, as labelled text matches. Use an empty query for the outline.",
@@ -418,6 +418,10 @@ extension Agent {
         }
         let readOnly = session.askOnly || session.permission == .readOnly
         if !readOnly {
+            tools.append(ToolSpec(name: "delegate_task", description: "Hand one well-described task to a helper: the same model in a fresh context that sees only the task, the files it may change (with their current content) and the project's notes. It may read any file but change only the files you list, with the same permissions as this run. It runs up to \(HelperWords.stepLimit) steps and returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a self-contained change so this conversation stays short.",
+                                  parameters: schema(["task": ["type": "string", "minLength": 1, "maxLength": 2000, "description": "What to do and what done looks like."] as [String: Any],
+                                                      "files": ["type": "array", "items": text, "minItems": 1, "maxItems": HelperWords.fileLimit, "description": "Project paths the helper may change."] as [String: Any],
+                                                      "check": ["type": "string", "maxLength": 500, "description": "Optional: how to verify, such as a page or a command."] as [String: Any]], required: ["task", "files"])))
             tools.append(ToolSpec(name: "apply_edits", description: "Make several exact replacements in one existing file at once. Each old_text must match exactly once. Nothing is written unless every edit applies.",
                                   parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
             tools.append(ToolSpec(name: "start_job", description: "Start a long-running shell command (a server, a watcher, a long test run) and return at once with a job id. Read it with poll_job. Jobs stop when the request ends.",
@@ -572,22 +576,25 @@ extension Agent {
             return (result.exitCode == 0 ? .completed : .failed, result.output.isEmpty ? "Nothing to report." : result.output)
 
         case "delegate_readonly":
-            guard let question = text("question"), !question.trimmingCharacters(in: .whitespaces).isEmpty, let paths = arguments["paths"] as? [String], (1...8).contains(paths.count) else {
-                throw MasonError("delegate_readonly needs a question and 1 to 8 paths.")
+            guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), (1...2000).contains(question.count),
+                  let paths = arguments["paths"] as? [String], (1...8).contains(paths.count) else {
+                throw MasonError("delegate_readonly needs a question of up to 2,000 characters and 1 to 8 paths.")
             }
-            var files = ""
+            readonlyAsked += 1
+            guard readonlyAsked <= Agent.readonlyBudget else { throw MasonError("The read-only helper was already asked \(Agent.readonlyBudget) times in this request. Read the files yourself.") }
+            var assigned: [(path: String, text: String)] = []
             for path in paths {
-                let numbered = try workspace.read(path).split(separator: "\n", omittingEmptySubsequences: false).enumerated().map { "\($0.offset + 1)\t\($0.element)" }.joined(separator: "\n")
-                files += "File \(path):\n" + (numbered.count > 60_000 ? String(numbered.prefix(60_000)) + "\n[File clipped.]" : numbered) + "\n\n"
+                let relative = Agent.scopePath(path, workspace: workspace)
+                if assigned.contains(where: { $0.path == relative }) { continue }
+                assigned.append((relative, try workspace.read(relative)))
             }
-            emit(.status("Asking about \(paths.count) file\(paths.count == 1 ? "" : "s")"))
-            let ask = [
-                ChatMessage(role: "system", content: "You answer one question about the files you are given. You cannot edit, run or read anything else. Cite findings as path:line. Say so when the files do not answer the question."),
-                ChatMessage(role: "user", content: files + "Question: " + question),
-            ]
-            let reply = try await model.complete(messages: ask, tools: []) { _ in }
-            let answer = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return answer.isEmpty ? (.failed, "The separate context returned nothing.") : (.completed, answer)
+            emit(.status("Asking about \(assigned.count) file\(assigned.count == 1 ? "" : "s")"))
+            // The reviewer role reads when the user chose one; otherwise the model doing the work.
+            let reader: ChatModel = reviewer ?? (Roles.load(home: home).reviewer != nil ? Roles.reviewer(main: model, workspace: workspace, home: home) : model)
+            let findings = try await ReadonlyHelper.ask(question, files: assigned, model: reader)
+            // The files must still say what the helper read.
+            for file in assigned where (try? workspace.read(file.path)) != file.text { throw MasonError("\(file.path) changed while the helper read it. Ask again.") }
+            return (.completed, ReadonlyHelper.report(findings))
 
         case "apply_edits":
             if readOnly { throw MasonError("This session is read-only. Tell the user what you would change instead.") }
@@ -683,7 +690,7 @@ extension Agent {
 extension Agent {
     /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start.
     static let toolGroups: [(name: String, summary: String, tools: [String])] = [
-        ("code", "the repository map, a language server's answer about one position, full Git status, and a read-only helper", ["repository_map", "inspect_symbol", "git_status", "delegate_readonly"]),
+        ("code", "the repository map, a language server's answer about one position, full Git status, a read-only helper, and a helper that changes named files", ["repository_map", "inspect_symbol", "git_status", "delegate_readonly", "delegate_task"]),
         ("docs", "installed documentation", ["read_documentation"]),
         ("workflows", "the project's named workflows and skills", ["read_skill", "run_workflow"]),
         ("jobs", "background programs and terminals", ["start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"]),

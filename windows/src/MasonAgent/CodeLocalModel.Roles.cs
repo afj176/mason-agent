@@ -6,7 +6,8 @@ namespace Mason;
 
 /// <summary>Roles make model proposals. The engine retains the workspace, permission and completion checks.</summary>
 public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel reviewer, CodeLocalModel visual,
-    string profileRoot, Action<string>? progress = null, string? traceDirectory = null, bool inspectBrowserFrames = false,Func<CodeLocalModel,CancellationToken,Task>? prepare = null,int roleLimit=64) :
+    string profileRoot, Action<string>? progress = null, string? traceDirectory = null, bool inspectBrowserFrames = false,Func<CodeLocalModel,CancellationToken,Task>? prepare = null,int roleLimit=64,
+    bool background = false, Action<bool>? waitingForGpu = null) :
     ICodeContextModel, ICodeAcceptancePlanner, ICodeCatalogPlanner, ICodeBrowserOperator, ICodeChangeReviewer, IReviewPrediction,
     ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer, ICodeVisualJudge
 {
@@ -27,15 +28,9 @@ public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel review
     public string VisualModel => visual.ModelIdentity;
     async Task<T> Invoke<T>(string role,CodeLocalModel model,Func<Task<T>> work,CancellationToken ct)
     {
-        var file=Path.Combine(profileRoot,"inference","gpu0.lock"); Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        FileStream handle;
+        // B7: one request at a time on the GPU across the app, the CLI and background runs; the foreground goes first.
         progress?.Invoke("Waiting for "+role+" · "+model.ModelIdentity);
-        while(true) {
-            ct.ThrowIfCancellationRequested();
-            try {handle=new FileStream(file,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);break;}
-            catch(IOException e) when((e.HResult&65535) is 32 or 33){await Task.Delay(100,ct);}
-        }
-        using(handle) {
+        using(await CodeGpuTurns.Take(profileRoot,background,waiting=>{if(waiting)progress?.Invoke(CodeGpuTurns.Waiting);waitingForGpu?.Invoke(waiting);},ct)) {
             var prior=LocalAiClient.TraceSink.Value;
             try {
                 if(prepare!=null)await prepare(model,ct);

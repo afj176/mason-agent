@@ -26,7 +26,8 @@ try{
             mason symbol --workspace PATH --path FILE --line N --column N --mode definitions|references|diagnostics
             mason worktree --workspace PATH --destination NEW_PATH --branch NEW_BRANCH
             mason map --workspace PATH --query SYMBOL
-            mason task-start --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--auto]
+            mason task-start --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--auto] [--same-folder]
+            task-start works in its own worktree (branch mason/NAME) unless --same-folder; a folder without Git runs in place.
             mason compare-decision --trace FILE --endpoint LOOPBACK --model ID
             exec accepts --review-model ID --review-endpoint LOOPBACK --visual-model ID --visual-endpoint LOOPBACK and --trace-dir LOCAL_FOLDER.
             mason terminal-start --workspace PATH --executable PROGRAM --arguments JSON_ARRAY [--directory RELATIVE_PATH]
@@ -43,6 +44,7 @@ try{
     var values=new Dictionary<string,string>(StringComparer.Ordinal);bool auto=false;
     for(int i=1;i<args.Length;i++){
         if(args[i]=="--auto"){auto=true;continue;}
+        if(args[i]=="--same-folder"){values["same-folder"]="1";continue;}
         if(!args[i].StartsWith("--")||i+1>=args.Length||!values.TryAdd(args[i][2..],args[++i]))throw new ArgumentException("Expected unique --option value pairs.");
     }
     string Get(string name)=>values.TryGetValue(name,out var value)?value:throw new ArgumentException("--"+name+" is required.");

@@ -93,17 +93,55 @@ public enum Experiments {
         let root = realPath(workspace.root.path)
         guard !load(home: home).contains(where: { $0.parent == root && $0.name.lowercased() == name.lowercased() }) else { throw MasonError("This project already has an experiment named \(name).") }
         guard FileManager.default.fileExists(atPath: root + "/.git") else { throw MasonError("Experiments need a Git repository, and this project is not one.") }
-        let head = try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let tree = try await snapshot(workspace)
-        guard try await snapshot(workspace) == tree, try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines) == head else {
-            throw MasonError("The project changed while the experiment was being captured. Try again.")
-        }
-        let revision = try await git(workspace, ["commit-tree", tree, "-p", head, "-m", "Mason experiment starting state"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let revision = try await capture(workspace)
         let destination = URL(fileURLWithPath: root).deletingLastPathComponent().appendingPathComponent(URL(fileURLWithPath: root).lastPathComponent + "-" + name).path
         let path = try await createWorktree(workspace, destination: destination, branch: "mason/" + name, revision: revision)
         let experiment = Experiment(name: name, parent: root, path: path, branch: "mason/" + name, revision: revision, created: Date())
         try save(load(home: home) + [experiment], home: home)
         return experiment
+    }
+
+    /// A commit of the project exactly as it stands, uncommitted and untracked files included, made without touching
+    /// the user's branch, index or files. Experiments and background runs start their worktrees from it.
+    public static func capture(_ workspace: Workspace, message: String = "Mason experiment starting state") async throws -> String {
+        let head = try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tree = try await snapshot(workspace)
+        guard try await snapshot(workspace) == tree, try await git(workspace, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines) == head else {
+            throw MasonError("The project changed while it was being captured. Try again.")
+        }
+        return try await git(workspace, ["commit-tree", tree, "-p", head, "-m", message]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Applies every change the experiment made to one file, in one piece, to the project it came from. Git checks
+    /// that it fits first; nothing is changed when it does not.
+    /// `tree` is the worktree's state when the caller already took it.
+    public static func applyFile(_ experiment: Experiment, path: String, tree given: String? = nil) async throws {
+        let fork = try Workspace(path: experiment.path)
+        guard !path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw MasonError("Name a file inside the worktree.") }
+        let tree: String
+        if let given { tree = given } else { tree = try await snapshot(fork) }
+        let diff = try await fileDiff(fork, revision: experiment.revision, tree: tree, path: path)
+        guard !diff.isEmpty else { throw MasonError("\(path) has no changes to apply.") }
+        let patch = FileManager.default.temporaryDirectory.appendingPathComponent("mason-patch-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: patch) }
+        try Data(diff.utf8).write(to: patch)
+        let parent = try Workspace(path: experiment.parent)
+        do { _ = try await git(parent, ["apply", "--check", "--whitespace=nowarn", patch.path]) }
+        catch { throw MasonError("\(path) changed in the project since, so its changes do not fit and nothing was changed.") }
+        _ = try await git(parent, ["apply", "--whitespace=nowarn", patch.path])
+    }
+
+    /// One file's whole diff between two trees.
+    static func fileDiff(_ fork: Workspace, revision: String, tree: String, path: String) async throws -> String {
+        try await git(fork, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", revision, tree, "--", path])
+    }
+
+    /// The worktree's state now and the files changed in it since the experiment began, read once for several uses.
+    static func changedNow(_ experiment: Experiment) async throws -> (tree: String, paths: [String]) {
+        let fork = try Workspace(path: experiment.path)
+        let tree = try await snapshot(fork)
+        let paths = try await git(fork, ["diff", "--no-renames", "--name-only", experiment.revision, tree, "--"]).split(separator: "\n").map(String.init)
+        return (tree, paths)
     }
 
     /// The files the experiment has changed since it began.

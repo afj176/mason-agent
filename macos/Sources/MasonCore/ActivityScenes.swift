@@ -95,7 +95,8 @@ public enum ActivityScenes {
         var scenes: [ActivityScene] = []
         for (index, activity) in activities.enumerated() {
             let sort = kind(of: activity.tool)
-            if let last = scenes.last, last.kind == sort, last.count < maxSceneLength {
+            // A helper is one card of its own, never grouped with the calls around it.
+            if let last = scenes.last, last.kind == sort, last.count < maxSceneLength, activity.tool != "delegate_task", activities[last.last].tool != "delegate_task" {
                 scenes[scenes.count - 1] = ActivityScene(kind: sort, first: last.first, count: last.count + 1)
             } else {
                 scenes.append(ActivityScene(kind: sort, first: index, count: 1))

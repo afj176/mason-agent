@@ -34,7 +34,8 @@ struct RunProgress {
 };
 
 struct AgentEvent {
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress } kind;
+    /// Helper: a helper (delegate_task) moved on; `activity` is the parent's delegate_task call with its card updated.
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
@@ -143,6 +144,10 @@ public:
     static constexpr int kRepairLimit = 2;
     /// The name of the workflow in mason.workflows.json that Mason runs to verify a request.
     static constexpr const char* kVerifyWorkflow = "verify";
+    /// How many questions delegate_readonly answers in one request.
+    static constexpr int kReadOnlyBudget = 4;
+    /// Set on a helper's own engine: 1. A helper is never offered delegate_task, so helpers do not start helpers.
+    int depth() const { return depth_; }
     /// Runs a request, then any follow-ups sent while it ran. "/queue" resumes follow-ups left from an earlier stop.
     /// A queued follow-up runs only after a request that completed; a steering one runs whatever happened.
     /// The session is saved after every step, so an interruption loses nothing that already happened.
@@ -174,6 +179,18 @@ private:
     /// After the model's answer: when the request changed files and the project has a verify workflow, the receipt.
     std::optional<Verification> verify(const Workspace& workspace, const Session& session, const std::optional<CommandResult>& baseline, int repairs, const CancelToken& cancel);
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
+    /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
+    /// returns its report. `activity` is the call's own activity, whose card is updated as the helper works.
+    std::string run_helper(const json& arguments, const Workspace& workspace, Session& session, Activity& activity, size_t slot, const CancelToken& cancel);
+    /// delegate_readonly: one question about named files, answered in a separate context with checked citations.
+    std::string ask_readonly(const json& arguments, const Workspace& workspace, const CancelToken& cancel);
+    int depth_ = 0;
+    /// A helper's files: the only ones it may edit. Empty for a run that is not a helper.
+    std::vector<std::string> scope_;
+    /// A helper's system prompt, in place of the usual one.
+    std::string helper_prompt_;
+    /// delegate_readonly questions asked in the request in progress.
+    int readonly_asked_ = 0;
     /// The tools for this request: the built-in ones, the extra ones that fit the session and the project, and the
     /// MCP tools when a server is registered.
     std::vector<ToolSpec> offered_tools(const Session& session, const Workspace& workspace) const;

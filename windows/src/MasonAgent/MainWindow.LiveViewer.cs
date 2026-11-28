@@ -65,7 +65,8 @@ public sealed partial class MainWindow
             var activities = session.Activities;
             bool running = session.State is "Running" or "Awaiting review";
             var next = string.Join('|', activities.Select(a => a.Id.ToString("N")[..8] + a.State + a.Result.Length)) + "#" + session.State + session.Ending?.Code + session.Turns.Count +
-                model.Location + model.ViewMode + session.Milestones.Length + "#" + string.Join(',', session.Changes.Select(c => (c.AfterHash.Length > 6 ? c.AfterHash[..6] : c.AfterHash) + c.Restored));
+                model.Location + model.ViewMode + session.Milestones.Length + "#" + string.Join(',', session.Changes.Select(c => (c.AfterHash.Length > 6 ? c.AfterHash[..6] : c.AfterHash) + c.Restored)) +
+                "#" + string.Join(',', session.Helpers.Select(h => h.Activities.Count + h.State + h.Step + (h.Report != null)));
             if (revision == next && host.Content != null) return;
             revision = next;
             if (!themeHooked) { themeHooked = true; host.ActualThemeChanged += (_, _) => { revision = ""; entry.Refresh?.Invoke(); }; }
@@ -121,6 +122,7 @@ public sealed partial class MainWindow
                             case CodeSceneKind.Command: CommandLens(session, scene, body); break;
                             case CodeSceneKind.Read: ReadLens(session, scene, body); break;
                             case CodeSceneKind.Page: PageLens(session, scene, body, open); break;
+                            case CodeSceneKind.Helper: foreach (int i in Indices(scene)) if (HelperFor(session, session.Activities[i]) is { } helper) body.Children.Add(HelperRows(helper, dark)); break;
                             default: foreach (int i in Indices(scene)) body.Children.Add(ActivityCard(session, i, false)); break;
                         }
                         if (scene.Kind != CodeSceneKind.Other)
@@ -212,8 +214,11 @@ public sealed partial class MainWindow
         foreach (var (position, text) in requests) timeline.Add((position, 0, () => [AskedMoment(text)]));
         // "Mason caught" entries sit just above the step they were about (or the last step before them).
         CodeCaught[] caught; try { caught = session.Caught.ToArray(); } catch (ArgumentException) { caught = []; }
+        // A helper's own catches are drawn inside its card, not again in the feed.
+        var helperCalls = activities.Where(a => a.Tool == "delegate_task").Select(a => a.Id).ToHashSet();
         foreach (var entry in caught)
         {
+            if (entry.ActivityId is { } about && helperCalls.Contains(about)) continue;
             int position = entry.ActivityId is { } id ? activities.FindIndex(a => a.Id == id) : -1;
             if (position < 0) position = activities.FindLastIndex(a => a.At <= entry.At);
             var shown = entry; timeline.Add((Math.Max(0, position), 2, () => new[] { CaughtMoment(shown, Ago(shown.At), dark) }));
@@ -240,6 +245,9 @@ public sealed partial class MainWindow
                 break;
             case CodeSceneKind.Command: yield return CommandMoment(session, scene, calls, when, newest, dark, () => openScene(calls[^1])); break;
             case CodeSceneKind.Page: yield return PageMoment(session, scene, calls, when, newest, open, () => openScene(calls[^1])); break;
+            case CodeSceneKind.Helper:
+                foreach (var call in calls) yield return HelperMoment(session, call, when, newest, dark, () => openScene(call));
+                break;
             default:
                 var label = CodeScenes.Label(scene, session.Activities);
                 if (label.Length > 0) label = char.ToUpperInvariant(label[0]) + label[1..];
@@ -248,6 +256,83 @@ public sealed partial class MainWindow
                 yield return QuietMoment(label, detail, when, failed, () => openScene(calls[^1]));
                 break;
         }
+    }
+
+    static CodeHelperRun? HelperFor(CodeSession session, CodeActivity call)
+    {
+        try { return session.Helpers.LastOrDefault(h => h.ActivityId == call.Id); } catch (InvalidOperationException) { return null; }
+    }
+
+    /// <summary>H2: a helper is one collapsible card with an accent left border: what it was asked, the model and its fresh
+    /// context, the files it may edit, then its own rows and what it reported back to the main run.</summary>
+    static FrameworkElement HelperMoment(CodeSession session, CodeActivity call, string when, bool newest, bool dark, Action openDetail)
+    {
+        var helper = HelperFor(session, call);
+        var task = helper?.Headline ?? (CodeScenes.Argument(call, "task") ?? "helper").ReplaceLineEndings(" ");
+        bool running = helper?.Running ?? call.State is "Running" or "Pending";
+        var card = new StackPanel { Spacing = 6 };
+        card.Children.Add(MomentTitle("⑂", Tone.Accent, "Helper · " + task, when, dark,
+            running ? Pill("● Live", Tone.Accent) : helper?.Report is { } done ? Pill(done.Done ? "Done" : "Stopped", done.Done ? Tone.Good : Tone.Warn) : null));
+        if (helper != null)
+        {
+            var who = (helper.Model.Length > 0 ? helper.Model : "Same model") + " · fresh context " + ModelDeclaration.Tokens(helper.ContextTokens) +
+                " · may edit " + string.Join(", ", helper.Files) + " · same permissions as this run";
+            var subtitle = Muted(who, 12); subtitle.TextWrapping = TextWrapping.Wrap; subtitle.MaxLines = 2;
+            card.Children.Add(subtitle);
+            if (running)
+            {
+                var step = Muted("Running step " + Math.Min(helper.StepLimit, helper.Step + 1) + " of " + helper.StepLimit +
+                    (helper.Activities.LastOrDefault() is { } latest ? " · " + latest.Tool.Replace('_', ' ') + (CodeScenes.PathOf(latest) is { } path ? " " + path : "") : ""), 12);
+                card.Children.Add(step);
+            }
+            card.Children.Add(new Expander { Header = helper.Activities.Count == 1 ? "1 step" : helper.Activities.Count + " steps", Content = HelperRows(helper, dark),
+                IsExpanded = running, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
+            if (helper.Report is { } report)
+            {
+                var said = Muted("Report sent back to the main run: " + (report.Summary.Length > 0 ? report.Summary : "no summary") + (report.Done ? "" : " · stopped: " + report.StoppedBecause), 12.5);
+                said.TextWrapping = TextWrapping.Wrap; said.MaxLines = 4;
+                card.Children.Add(said);
+            }
+        }
+        card.Children.Add(Row(CodeLink("Details", (_, _) => openDetail())));
+        var view = MomentCard(card, newest);
+        view.BorderBrush = ModelTones.InkBrush(Tone.Accent, dark);
+        view.BorderThickness = new Thickness(3, newest ? 1.5 : 1, newest ? 1.5 : 1, newest ? 1.5 : 1);
+        AutomationProperties.SetName(view, "Helper: " + task + ", " + when);
+        return view;
+    }
+
+    /// <summary>The helper's own compact rows: reads, edits with +/−, Mason caught and checks.</summary>
+    static FrameworkElement HelperRows(CodeHelperRun helper, bool dark)
+    {
+        var rows = new StackPanel { Spacing = 4 };
+        foreach (var step in helper.Activities.ToArray())
+        {
+            var kind = CodeScenes.KindOf(step.Tool);
+            var path = CodeScenes.PathOf(step);
+            string words = kind switch
+            {
+                CodeSceneKind.Read => (step.Tool is "list_files" or "search_text" or "search_next" or "semantic_search" ? "Searched " : "Read ") + (path ?? CodeScenes.Argument(step, "query") ?? ""),
+                CodeSceneKind.Edit => (step.Tool == "create_file" ? "Created " : "Changed ") + (path ?? ""),
+                CodeSceneKind.Command => "Ran " + CodeActivityText.Command(step),
+                CodeSceneKind.Page => "Checked " + (path ?? "the page"),
+                _ => step.Tool.Replace('_', ' ')
+            };
+            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            var label = Text(words.Length > 90 ? words[..89] + "…" : words, 12.5); label.TextTrimming = TextTrimming.CharacterEllipsis; label.MaxLines = 1;
+            line.Children.Add(new TextBlock { Text = CodeScenes.Failed(step) ? "✕" : step.State == "Completed" ? "✓" : "·", FontSize = 12, Foreground = ModelTones.InkBrush(CodeScenes.Failed(step) ? Tone.Bad : Tone.Good, dark) });
+            line.Children.Add(label);
+            if (kind == CodeSceneKind.Edit && step.State == "Completed" && path != null && helper.Changed.FirstOrDefault(f => f.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) is { } changed)
+            { line.Children.Add(Pill("+" + changed.Added, Tone.Good)); if (changed.Removed > 0) line.Children.Add(Pill("−" + changed.Removed, Tone.Bad)); }
+            if (step.State == "Denied") line.Children.Add(Pill(StateWords(step.State), Tone.Bad));
+            rows.Children.Add(line);
+            if (step.State == "Denied" && step.Result.Length > 0) { var why = Muted(step.Result, 12); why.TextWrapping = TextWrapping.Wrap; why.MaxLines = 2; rows.Children.Add(why); }
+        }
+        foreach (var entry in helper.Caught.ToArray()) rows.Children.Add(CaughtMoment(entry, Ago(entry.At), dark));
+        foreach (var check in helper.Report?.Checks ?? CodeHelpers.Checks(helper.Activities.ToArray()))
+            rows.Children.Add(Row(Pill(check.Passed ? "check passed" : "check failed", check.Passed ? Tone.Good : Tone.Bad), Muted(check.What, 12)));
+        if (rows.Children.Count == 0) rows.Children.Add(Muted("Starting with a fresh context…", 12));
+        return rows;
     }
 
     static Border MomentCard(UIElement content, bool newest)

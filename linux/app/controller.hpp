@@ -19,6 +19,7 @@
 #include "planning.hpp"
 #include "models.hpp"
 #include "model_memory.hpp"
+#include "background.hpp"
 
 namespace mason::app {
 
@@ -64,6 +65,12 @@ public:
 
     // ---- running a request ----
     bool running = false;
+    /// The session the running request belongs to, which need not be the one in view.
+    std::string running_session;
+    /// Its title, for "Approval for <title>" and "Stop <title>" when another session is in view.
+    std::string running_title() const;
+    /// Shows the session the running request belongs to.
+    void go_to_running();
     std::string live_text, live_status;
     std::vector<Activity> live_activities;
     /// Where the running request stands, for the strip beside the context counter, and what Mason caught so far.
@@ -113,6 +120,29 @@ public:
     void run_due_schedules(const std::string& only = "");
     /// A system notification for something that happened while the window was in the background.
     sigc::signal<void(const std::string& title, const std::string& body)> notification;
+
+    // ---- background runs ----
+    /// Starts a request as a background run, in its own worktree. `git` answers what a project without Git asks:
+    /// "" asks (through git_question), "init" initialises a repository, "here" runs in the project folder.
+    void run_in_background(const std::string& text, const std::string& git = "");
+    /// The project has no Git repository and the user has not chosen yet: the window asks, then runs it again with the answer.
+    sigc::signal<void(const std::string& text)> git_question;
+    void background_answer(const std::string& id, bool allow);
+    void background_apply(const std::string& id, const std::vector<std::string>& paths);
+    void background_discard(const std::string& id);
+    void background_stop(const std::string& id);
+    /// Shows a background run's session, read again from disk, in the normal Moments feed.
+    void open_background(const std::string& id);
+    /// Every second: says when a run is done or needs an OK, and reads the open background session again.
+    void poll_background();
+    /// A background run is done or needs an OK: (run id, "<title> is done", what it did).
+    sigc::signal<void(const std::string& id, const std::string& title, const std::string& body)> background_notification;
+    /// The background run a notification was last about, so clicking it opens that run's card.
+    std::string background_focus;
+    /// Background runs waiting for the user's OK now, read every second.
+    std::vector<std::pair<BackgroundTask, TaskStatus>> background_waiting;
+    /// The mason program beside this app, which runs a background worker.
+    std::string mason_program() const;
 
     // ---- comments and milestones ----
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.
@@ -246,6 +276,7 @@ private:
     std::optional<bool> approval_answer_;
     std::optional<ChatAnswer> chat_answer_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    background::Watcher background_watcher_;
 };
 
 }  // namespace mason::app

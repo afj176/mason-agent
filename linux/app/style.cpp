@@ -182,6 +182,8 @@ const char* const kWidgets = R"css(
 .moment-card .changed-link { min-height: 0; padding: 2px 6px; }
 .end-moment { padding: 14px 16px; }
 .caught-moment { border-left: 3px solid @accent_bg_color; }
+.helper-moment { border-left: 3px solid @accent_bg_color; }
+.helper-row { font-size: 12px; }
 .caught-strip { color: @accent_color; }
 .end-title { font-size: 1.05em; }
 .moment-title { font-size: 1.0em; }
