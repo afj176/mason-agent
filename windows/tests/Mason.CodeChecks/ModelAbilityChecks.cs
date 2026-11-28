@@ -233,6 +233,31 @@ static class ModelAbilityChecks
               && ModelDeclaration.Specialty(ocrCard.PipelineTag, ocrCard.CardTags) == "OCR" && ocrCard.ReadsImages,
             "the cache model's card is fetched once and kept: OCRia-1 shows Card: OCR, documents and is an OCR specialty, not counted as ready for coding");
 
+        // ---- startup freeze, Agent use, vendor tags -------------------------------------------------------------------------------
+        var cachedFile = Path.Combine(root, "abilities-cache.gguf");
+        File.WriteAllBytes(cachedFile, new byte[64]);
+        var cacheHome = Path.Combine(root, "abilities-cache-home");
+        int opened = 0;
+        ModelDeclaration? ReadOnce(string path) { opened++; using var _ = File.OpenRead(path); return ModelDeclaration.FromFiles("qwen2", 32768, null, false, "{% if tools %}{% endif %}"); }
+        var first = ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
+        var again = ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
+        ModelFileDeclarations.ForgetMemory();
+        var afterRestart = ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
+        check(opened == 1 && first?.ToolCalls == true && again == first && afterRestart?.ToolCalls == true && afterRestart.TrainContext == 32768,
+            "a model file's declaration is read once per file version: the second call and the next launch use the cache, not the file");
+        File.AppendAllText(cachedFile, "changed");
+        ModelFileDeclarations.Get(cacheHome, cachedFile, ReadOnce);
+        check(opened == 2, "a changed file (size or time) is read again");
+        check(ModelDeclaration.UseLabel("Coding agent · vision", "OCR", true) == "OCR · reads images" && ModelDeclaration.UseLabel("Coding agent · vision", null, true) == "Coding agent · vision"
+              && ModelDeclaration.UseLabel("Coding agent", "Speech recognition", false) == "Speech recognition",
+            "the Agent use column follows the card's specialty, like the readiness rail: OCRia-1 reads \"OCR · reads images\"");
+        string[] gemmaTags = ["gguf", "gemma", "google", "gemma4", "unsloth", "base_model:google/gemma-4-26B-A4B-it", "base_model:quantized:google/gemma-4-26B-A4B-it", "image-text-to-text", "license:gemma"];
+        check(!ModelDeclaration.MeaningfulTags("image-text-to-text", gemmaTags, "unsloth/gemma-4-26B-A4B-it-GGUF").Any()
+              && ModelDeclaration.FromCard("image-text-to-text", gemmaTags, "unsloth/gemma-4-26B-A4B-it-GGUF").Chips().All(c => !c.StartsWith("Card:")),
+            "vendor and model-family tags (google, gemma) are not abilities; with nothing meaningful left there is no Card chip");
+        check(ModelDeclaration.MeaningfulTags("image-text-to-text", ["ocr", "documents", "qwen", "base_model:Qwen/Qwen2.5-VL-7B-Instruct"], "OCRia/OCRia-1-GGUF").SequenceEqual(["ocr", "documents"]),
+            "a family name from the base model (qwen) is skipped, while OCR stays though the model is called OCRia");
+
         // ---- C2 words ---------------------------------------------------------------------------------------------------------
         check(CodeRunStrip.CaughtLine([CodeCaught.Loop, CodeCaught.ScriptError, CodeCaught.Loop]) == "Mason caught 3: 2 loops stopped, 1 JavaScript error" && CodeRunStrip.CaughtLine([]) == null,
             "the end of a run says \"Mason caught 3: 2 loops stopped, 1 JavaScript error\", and nothing when nothing was caught");

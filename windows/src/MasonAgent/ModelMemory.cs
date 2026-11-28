@@ -84,12 +84,12 @@ public static class ModelMemory
 
     static ModelMemoryProfile ReadGguf(string file,CancellationToken ct)
     {
-        using var input=File.OpenRead(file);using var reader=new BinaryReader(input,Encoding.UTF8);
+        using var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,1<<16);using var reader=new BinaryReader(input,Encoding.UTF8);long length=input.Length;
         if(reader.ReadUInt32()!=0x46554747 || reader.ReadUInt32() is not (2 or 3))throw new InvalidDataException();
         var tensors=reader.ReadUInt64();var count=reader.ReadUInt64();if(tensors==0 || tensors>200_000 || count>100_000)throw new InvalidDataException();
         var values=new Dictionary<string,object>();
-        void Bound(){ct.ThrowIfCancellationRequested();if(input.Position>HeaderLimit || input.Position>input.Length)throw new InvalidDataException();}
-        string Text(bool keep){Bound();var size=reader.ReadUInt64();if(size>(ulong)Math.Min(HeaderLimit,input.Length-input.Position))throw new InvalidDataException();if(keep&&size<=1024)return Encoding.UTF8.GetString(reader.ReadBytes((int)size));input.Seek((long)size,SeekOrigin.Current);Bound();return "";}
+        void Bound(){ct.ThrowIfCancellationRequested();if(input.Position>HeaderLimit || input.Position>length)throw new InvalidDataException();}
+        string Text(bool keep){Bound();var size=reader.ReadUInt64();if(size>(ulong)Math.Min(HeaderLimit,length-input.Position))throw new InvalidDataException();if(keep&&size<=1024)return Encoding.UTF8.GetString(reader.ReadBytes((int)size));input.Seek((long)size,SeekOrigin.Current);Bound();return "";}
         object? Value(uint type,bool keep)
         {
             Bound();if(type==8)return Text(keep);

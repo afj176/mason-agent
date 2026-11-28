@@ -30,22 +30,23 @@ public static class ModelAbilities
     public static string KeyFor(LocalModel model) => ModelRecords.Key(model.Path, "", "");
 
     /// <summary>The declaration groups for a local file, server first.</summary>
-    public static (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Describe(LocalModel model, bool template = true)
+    public static (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Describe(LocalModel model)
     {
         var server = ModelDeclarations.Find(Store.Root, KeyFor(model));
         ModelDeclaration? file = null, card = null;
         if (model.Format == "GGUF" && File.Exists(model.Path))
         {
-            var header = GgufHeader.TryRead(model.Path, template);
+            // The header (with its chat template) is read once per file version; never call this on the UI thread.
+            var header = ModelFileDeclarations.Get(Store.Root, model.Path, path => GgufHeader.TryRead(path, template: true) is { } h ? ModelDeclaration.FromFiles(h.Architecture, h.ContextLength, h.Parameters, false, h.ChatTemplate) : null);
             bool companion = false;
             try { companion = model.Task == "Chat" && ModelServing.Projector(model.Path) != null; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            if (header != null || companion) file = ModelDeclaration.FromFiles(header?.Architecture ?? model.Architecture, header?.ContextLength, header?.Parameters, companion, header?.ChatTemplate);
+            if (header != null || companion) file = (header ?? ModelDeclaration.FromFiles(model.Architecture, null, null, false)) with { CompanionVision = companion };
         }
         // The card: saved with a Mason download, else fetched once for the repository (Hugging Face cache folder or an older download).
         var download = ModelDownloadFolders.Owner(ModelDownloadFolders.Completed(Store.Root), model.Path);
-        if (download is { } d && (d.PipelineTag.Length > 0 || d.Tags.Length > 0)) card = ModelDeclaration.FromCard(d.PipelineTag, d.Tags);
+        if (download is { } d && (d.PipelineTag.Length > 0 || d.Tags.Length > 0)) card = ModelDeclaration.FromCard(d.PipelineTag, d.Tags, d.Repository);
         else if ((download?.Repository ?? ModelCards.RepoFromPath(model.Path)) is { } repo && ModelCards.Find(Store.Root, repo) is { } fetched)
-            card = ModelDeclaration.FromCard(fetched.PipelineTag, fetched.Tags);
+            card = ModelDeclaration.FromCard(fetched.PipelineTag, fetched.Tags, repo);
         var groups = new List<AbilityGroup>();
         // Once the server answered it confirms the file: its answer replaces the template reading where they differ.
         if (server != null && Chips(ModelDeclaration.Merge(server, file)!) is { Length: > 0 } s) groups.Add(new(ModelDeclaration.SourceLabel(server.Source), s));
@@ -134,7 +135,7 @@ public static class ModelAbilities
         var profiles = connections.Where(p => p.ForChat).ToArray();
         var files = locals.Where(m => m.Task == "Chat" && m.Launchable && m.Role != AgentRole.Projector).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         var candidates = profiles.Select(p => (p.DisplayName, KeyFor(p), ReadsImages(p) == true, false))
-            .Concat(files.Select(m => (ModelNames.FromFile(Path.GetFileName(m.Path)), KeyFor(m), Describe(m, template: false).Merged?.ReadsImages == true, true))).ToList();
+            .Concat(files.Select(m => (ModelNames.FromFile(Path.GetFileName(m.Path)), KeyFor(m), Describe(m).Merged?.ReadsImages == true, true))).ToList();
         return ModelRecords.ImageChoices(candidates, records, job)
             .Select(c => (c, c.Index < profiles.Length ? profiles[c.Index] : null, c.Index >= profiles.Length ? files[c.Index - profiles.Length] : null)).ToArray();
     }

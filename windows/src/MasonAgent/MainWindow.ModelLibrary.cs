@@ -169,8 +169,30 @@ public sealed partial class MainWindow
         });
         var verdictPanel=Stack(verdictTitle,verdictDetail,verdictAction);
         // What the model declares, the jobs it can take and its record here (B1, B2, B4).
+        // What each model declares, read off the UI thread (headers, cards, the record) and kept until the next scan or start.
+        var describedCache=new Dictionary<string,(AbilityGroup[] Groups,ModelDeclaration? Merged,string? Specialty)>(StringComparer.OrdinalIgnoreCase);
+        var describedRecords=new Dictionary<string,ModelRecord>(StringComparer.OrdinalIgnoreCase);
         var abilitiesHost=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,HorizontalAlignment=HorizontalAlignment.Stretch};
         var sizeNote=Muted("",12);sizeNote.TextWrapping=TextWrapping.Wrap;
+        bool describing=false;int describeGeneration=0;
+        (AbilityGroup[] Groups,ModelDeclaration? Merged,string? Specialty)? Described(LocalModel m)=>describedCache.TryGetValue(m.Path,out var about)?about:null;
+        // Reads every chat model's declaration in the background, then redraws the rows, the rail and the detail.
+        void DescribeAll()
+        {
+            if(describing)return;
+            var pending=discovered.Where(m=>m.Task=="Chat"&&m.Launchable&&!describedCache.ContainsKey(m.Path)).ToArray();
+            if(pending.Length==0)return;
+            describing=true;int generation=describeGeneration;
+            _=Task.Run(()=>(About:pending.Select(m=>(m.Path,Value:ModelAbilities.Describe(m))).ToArray(),Records:ModelRecords.Load(Store.Root).Models)).ContinueWith(done=>DispatcherQueue.TryEnqueue(()=>
+            {
+                describing=false;
+                if(generation!=describeGeneration){DescribeAll();return;}
+                if(done.Status!=TaskStatus.RanToCompletion)return;
+                foreach(var (path,value) in done.Result.About)describedCache[path]=value;
+                describedRecords.Clear();foreach(var (key,record) in done.Result.Records)describedRecords[key]=record;
+                Render();Selection();
+            }));
+        }
         var draftChoice=new ComboBox{Header="Draft model · faster agent turns",HorizontalAlignment=HorizontalAlignment.Stretch};
         var adapterChoice=new ComboBox{Header="Adapter · fine-tuned behaviour",HorizontalAlignment=HorizontalAlignment.Stretch};
         LocalModel?[] draftOptions=[],adapterOptions=[];
@@ -260,7 +282,8 @@ public sealed partial class MainWindow
             LibraryEntry.Dark=root.ActualTheme==ElementTheme.Dark;
             var projectorFolders=discovered.Where(x=>x.Role==AgentRole.Projector).Select(x=>Path.GetDirectoryName(x.Path)??"").ToHashSet(StringComparer.OrdinalIgnoreCase);
             bool Companion(LocalModel x){if(x.Format!="GGUF"||x.Task!="Chat"||!projectorFolders.Contains(Path.GetDirectoryName(x.Path)??""))return false;try{return ModelServing.Projector(x.Path)!=null;}catch(Exception e) when(e is IOException or UnauthorizedAccessException){return false;}}
-            var cards=found.Select(x=>Status(new ModelLibraryCard(x,State(x)){Verdict=VerdictText(x),Companion=Companion(x)})).ToArray();
+            // The Agent use column follows the same rule as the readiness rail: a card that declares a non-coding specialty wins.
+            var cards=found.Select(x=>Status(new ModelLibraryCard(x,State(x)){Verdict=VerdictText(x),Companion=Companion(x),Specialty=Described(x)?.Specialty,ReadsImages=Described(x)?.Merged?.ReadsImages==true})).ToArray();
             foreach(var card in cards)card.Fit=CardFit(card.Model);
             var endpoints=Store.Read<List<AiEndpointProfile>>("ai-connections.json")??[];
             AiCapability[] wanted=roles.Length==0?[]:roles.Select(r=>r switch{AgentRole.Implementer or AgentRole.Vision=>AiCapability.Chat,AgentRole.CodeSearch=>AiCapability.Embeddings,AgentRole.Reranker=>AiCapability.Reranking,_=>AiCapability.Models}).Distinct().ToArray();
@@ -322,7 +345,7 @@ public sealed partial class MainWindow
             suggestionRow.Visibility=Visibility.Collapsed;
             if(model==null || !model.Launchable)return;
             var profile=memoryProfiles.GetValueOrDefault(model.Path);
-            var record=chat?ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(model)):null;
+            var record=chat?describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(model)):null;
             // While it starts, the model is already taking GPU memory, so free memory is no longer a fair test of its fit.
             bool starting=startupModel!=null&&startupModel.Path.Equals(model.Path,StringComparison.OrdinalIgnoreCase);
             bool live=starting||modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning);
@@ -395,8 +418,20 @@ public sealed partial class MainWindow
             viewHub.Button.Visibility=repository!=null?Visibility.Visible:Visibility.Collapsed;
             deleteModel.Button.IsEnabled=m!=null&&!live&&aiOperation==null;deleteModel.Note.Text=m?.Size??"";
             footerFacts.Text=m==null?"":string.Join(" · ",new[]{m.Architecture,m.Format=="GGUF"?"llama.cpp "+runtimeFacts.BuildLabel:""}.Where(x=>x.Length>0));
-            if(m!=null&&m.Task=="Chat"){var described=ModelAbilities.Describe(m);abilitiesHost.Content=AbilitiesView(described.Groups,described.Merged,described.Specialty,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(m)));}
-            else if(connection!=null&&connection.ForChat){var described=ModelAbilities.Describe(connection);abilitiesHost.Content=AbilitiesView(described.Groups,described.Merged,null,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(connection)));}
+            // Declarations are read off the UI thread; until they arrive the panel says so.
+            if(m!=null&&m.Task=="Chat")
+            {
+                if(Described(m) is {} described)abilitiesHost.Content=AbilitiesView(described.Groups,described.Merged,described.Specialty,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)));
+                else{abilitiesHost.Content=Muted("Reading what it declares…",12);DescribeAll();}
+            }
+            else if(connection!=null&&connection.ForChat)
+            {
+                abilitiesHost.Content=Muted("Reading what it declares…",12);var asked=connection;
+                _=Task.Run(()=>(About:ModelAbilities.Describe(asked),Record:ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(asked)))).ContinueWith(done=>DispatcherQueue.TryEnqueue(()=>
+                {
+                    if(done.Status==TaskStatus.RanToCompletion&&(list.SelectedItem as LibraryEntry)?.Connection?.Id==asked.Id)abilitiesHost.Content=AbilitiesView(done.Result.About.Groups,done.Result.About.Merged,null,done.Result.Record);
+                }));
+            }
             else abilitiesHost.Content=null;
             abilitiesHost.Visibility=abilitiesHost.Content==null?Visibility.Collapsed:Visibility.Visible;
             if(shownVerdict!=null&&m!=null)
@@ -437,7 +472,7 @@ public sealed partial class MainWindow
             {
                 var roots=(common.IsOn ? ModelDiscovery.CommonLocations() : []).Concat(settings.Locations).Concat(CompletedDownloads().Select(j=>new ModelLocation("Downloaded · "+j.Repository,j.Folder))).DistinctBy(x=>x.Path,StringComparer.OrdinalIgnoreCase).ToArray();
                 var result=await Task.Run(()=>ModelDiscovery.Scan(roots,ct.Token));
-                result=result with{Models=result.Models.Select(DownloadIdentity).ToArray()};
+                var downloadsNow=CompletedDownloads();result=result with{Models=result.Models.Select(m=>DownloadIdentity(m,downloadsNow)).ToArray()};
                 var profiles=await Task.Run(()=>result.Models.Where(x=>x.Launchable).ToDictionary(x=>x.Path,x=>ModelMemory.Read(x,ct.Token),StringComparer.OrdinalIgnoreCase),ct.Token);
                 refreshDeclarations?.Invoke();memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();
                 // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept, so their
@@ -466,9 +501,9 @@ public sealed partial class MainWindow
             catch(Exception e){activity.Severity=InfoBarSeverity.Error;activity.Message="Discovery needs attention: "+e.Message;}
             finally{scan=null;scanProgress.Visibility=Visibility.Collapsed;if(cancelScan!=null)cancelScan.Visibility=Visibility.Collapsed;if(scanSkeleton.Visibility==Visibility.Visible){scanSkeleton.Visibility=Visibility.Collapsed;Render();}}
         }
-        LocalModel DownloadIdentity(LocalModel model)
+        LocalModel DownloadIdentity(LocalModel model,DownloadedFolder[]? downloads=null)
         {
-            var job=ModelDownloadFolders.Owner(CompletedDownloads(),model.Path);
+            var job=ModelDownloadFolders.Owner(downloads??CompletedDownloads(),model.Path);
             // One clean name from the file ("gemma-4-26B-A4B-it · UD-Q4_K_M"); the repository id is the subtitle.
             return job==null?model:model with{Name=job.Format=="GGUF"||model.Path.EndsWith(".gguf",StringComparison.OrdinalIgnoreCase)?ModelNames.FromFile(Path.GetFileName(model.Path)):job.Repository.Split('/').Last(),Source=job.Repository};
         }
@@ -553,7 +588,7 @@ public sealed partial class MainWindow
             search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;Render();
             list.SelectedItem=(list.ItemsSource as IEnumerable<LibraryEntry>)?.FirstOrDefault(e=>e.File?.Model.Path.Equals(m.Path,StringComparison.OrdinalIgnoreCase)==true);
             if(list.SelectedItem==null)return null;
-            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(m)));
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)));
             ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;
             return (await StartSelected())?.Profile;
         };
@@ -568,7 +603,7 @@ public sealed partial class MainWindow
         applyRecommendation=Button("Use suggested",(_,_)=>
         {
             var model=Chosen();if(model==null || aiOperation!=null)return;
-            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(model.Path),gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(model)));
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(model.Path),gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(model)));
             ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;UpdateFit();
         });
         applyRecommendation.VerticalAlignment=VerticalAlignment.Center;
@@ -629,7 +664,7 @@ public sealed partial class MainWindow
         list.SelectionChanged+=(_,_)=>{
             if(aiOperation!=null||(list.SelectedItem as LibraryEntry)?.File?.Model is not {} chosen||chosen.Task!="Chat"||chosen.Path==fittedFor)return;
             if(memoryProfiles.GetValueOrDefault(chosen.Path) is not {} profile)return;
-            var suggested=ModelMemory.Recommend(profile,gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(chosen)));fittedFor=chosen.Path;
+            var suggested=ModelMemory.Recommend(profile,gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(chosen)));fittedFor=chosen.Path;
             device.SelectedIndex=suggested.Gpu?0:1;ladder.Select(suggested.Context,false);
         };
         list.SelectionChanged+=(_,_)=>Selection();search.TextChanged+=(_,_)=>Render();task.SelectionChanged+=(_,_)=>Render();sort.SelectionChanged+=(_,_)=>Render();resourceKind.SelectionChanged+=(_,_)=>Render();
@@ -761,7 +796,7 @@ public sealed partial class MainWindow
             if(!registeredDownloads.TryGetValue(job.Id,out var models))
             {
                 var inventory=await Task.Run(()=>ModelDiscovery.Scan(new ModelLocation[] { new("Downloaded · "+job.Repository,job.Folder) },CancellationToken.None));
-                models=inventory.Models.Select(DownloadIdentity).ToArray();
+                var downloadsNow=CompletedDownloads();models=inventory.Models.Select(m=>DownloadIdentity(m,downloadsNow)).ToArray();
                 if(models.Length==0)models=[new(job.Name,job.Folder,"Downloaded · "+job.Repository,job.Format,"Inventory only",job.Total,"Files verified. This bundle is not recognized by a local serving adapter; inspect the model card and files.")];
                 registeredDownloads[job.Id]=models;
                 foreach(var m in models.Where(m=>m.Launchable))memoryProfiles[m.Path]=await Task.Run(()=>ModelMemory.Read(m,CancellationToken.None));
@@ -946,13 +981,7 @@ public sealed partial class MainWindow
             var button = new Button { Content = grid, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), CornerRadius = new CornerRadius(RadiusSmall) };
             button.Click += (_, _) => go(); Accessible(button, label + " · " + detail); return button;
         }
-        var describedCache = new Dictionary<string, (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)>(StringComparer.OrdinalIgnoreCase);
-        (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Described(LocalModel m)
-        {
-            if (!describedCache.TryGetValue(m.Path, out var about)) describedCache[m.Path] = about = ModelAbilities.Describe(m);
-            return about;
-        }
-        refreshDeclarations = describedCache.Clear;
+        refreshDeclarations = () => { describedCache.Clear(); describeGeneration++; };
         void Filter(int index) { ShowView(0); task.SelectedIndex = index; }
         void Find(int index) { ShowView(3); discoverRole?.Invoke(index); }
         void UpdateShell()
@@ -974,11 +1003,12 @@ public sealed partial class MainWindow
             var chatConnection = endpoints.FirstOrDefault(p => p.ManagedCapability == null && p.Checks.Any(c => c.Capability == AiCapability.Chat && c.State == "Passed"));
             // Readiness per job: the best model by its record here, then by what it declares. A model whose card says it is
             // for something else (OCR, speech) is not counted as ready for coding; it is listed under that job instead.
-            var records = ModelRecords.Load(Store.Root).Models;
-            var chatModels = discovered.Where(m => m.Task == "Chat" && m.Launchable).Select(m => (Model: m, About: Described(m), Record: records.GetValueOrDefault(ModelAbilities.KeyFor(m)))).ToArray();
-            var codingModels = chatModels.Where(x => x.About.Specialty == null).ToArray();
-            var imageModels = chatModels.Where(x => x.About.Merged?.ReadsImages == true).ToArray();
-            var specialties = chatModels.Where(x => x.About.Specialty != null).GroupBy(x => x.About.Specialty!).ToArray();
+            DescribeAll();
+            var chatModels = discovered.Where(m => m.Task == "Chat" && m.Launchable).Select(m => (Model: m, About: Described(m), Record: describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)))).ToArray();
+            bool reading = chatModels.Any(x => x.About == null);
+            var codingModels = chatModels.Where(x => x.About?.Specialty == null).ToArray();
+            var imageModels = chatModels.Where(x => x.About?.Merged?.ReadsImages == true).ToArray();
+            var specialties = chatModels.Where(x => x.About?.Specialty != null).GroupBy(x => x.About!.Value.Specialty!).ToArray();
             var bestCoding = codingModels.Where(x => x.Record is { Jobs.Coding.Runs: > 0 }).OrderByDescending(x => x.Record!.Jobs.Coding.Completed / (double)x.Record.Jobs.Coding.Runs).ThenByDescending(x => x.Record!.Jobs.Coding.Runs).FirstOrDefault();
             var bestVisual = imageModels.Where(x => x.Record is { Jobs.Visual.Looks: > 0 }).OrderByDescending(x => x.Record!.Jobs.Visual.Looks).FirstOrDefault();
             int coding = codingModels.Length, vision = imageModels.Length;
@@ -993,7 +1023,7 @@ public sealed partial class MainWindow
             readiness.Children.Add(ReadinessRow(visionRunning != null ? Tone.Good : vision > 0 ? Tone.Accent : Tone.Neutral, "Visual checks",
                 visionRunning != null ? "Running · " + Name(visionRunning.Model)
                     : bestVisual.Model != null ? $"Best here · {Name(bestVisual.Model)} · looked at {bestVisual.Record!.Jobs.Visual.Looks} pages"
-                    : vision > 0 ? $"{vision} {(vision == 1 ? "model reads" : "models read")} images · not tried yet" : "No model that reads images",
+                    : vision > 0 ? $"{vision} {(vision == 1 ? "model reads" : "models read")} images · not tried yet" : reading ? "Reading what each model declares…" : "No model that reads images",
                 () => { if (vision > 0) Filter(2); else Find(2); }));
             foreach (var group in specialties)
                 readiness.Children.Add(ReadinessRow(Tone.Neutral, group.Key, $"{group.Count()} {(group.Count() == 1 ? "model" : "models")} · its card says so · not counted for coding", () => Filter(0)));

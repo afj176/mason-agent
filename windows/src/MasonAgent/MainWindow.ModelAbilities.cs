@@ -104,11 +104,17 @@ public sealed partial class MainWindow
     async Task<bool> ExplainImages(AiEndpointProfile? looking, string job, Action<AiEndpointProfile> use)
     {
         if (looking == null) return false;
-        var reads = ModelAbilities.ReadsImages(looking);
+        // Headers, cards and records are read off the UI thread.
+        var locals = libraryModels?.Invoke() ?? [];
+        var (reads, options) = await Task.Run(() =>
+        {
+            var declared = ModelAbilities.ReadsImages(looking);
+            if (declared == true) return (declared, Array.Empty<(ImageChoice Choice, AiEndpointProfile? Profile, LocalModel? Model)>());
+            List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { saved = []; }
+            var lookingKey = ModelAbilities.KeyFor(looking);
+            return (declared, ModelAbilities.ImageModels(saved.Where(p => p.Id != looking.Id), locals, job).Where(o => o.Choice.Key != lookingKey).ToArray());
+        });
         if (reads == true) return false;
-        List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { saved = []; }
-        var lookingKey = ModelAbilities.KeyFor(looking);
-        var options = ModelAbilities.ImageModels(saved.Where(p => p.Id != looking.Id), libraryModels?.Invoke() ?? [], job).Where(o => o.Choice.Key != lookingKey).ToArray();
         var body = new StackPanel { Spacing = 10, MaxWidth = 460 };
         var why = Text(ModelAbilities.NoImagesLine(looking.DisplayName, reads), 14); why.TextWrapping = TextWrapping.Wrap; body.Children.Add(why);
         var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "This model doesn't read images", CloseButtonText = "Keep the current model" };

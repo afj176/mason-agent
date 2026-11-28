@@ -219,15 +219,15 @@ public sealed record ModelDeclaration
         bool audio = pipeline == "audio-text-to-text" || pipeline == "any-to-any" && tags.Any(x => x.Contains("audio", StringComparison.OrdinalIgnoreCase));
         return new()
         {
-            Source = "hub", PipelineTag = pipeline, CardTags = MeaningfulTags(pipeline, tags).ToArray(), Architecture = Text(gguf, "architecture"),
+            Source = "hub", PipelineTag = pipeline, CardTags = MeaningfulTags(pipeline, tags, Text(entry, "id")).ToArray(), Architecture = Text(gguf, "architecture"),
             Parameters = parameters, TrainContext = gguf.ValueKind == JsonValueKind.Object ? Number(gguf, "context_length") : null,
             ToolCalls = tools, Thinks = thinks, Vision = images ? true : null, Audio = audio ? true : null
         };
     }
     public static ModelDeclaration FromHub(string json) { using var doc = JsonDocument.Parse(json); return FromHub(doc.RootElement); }
 
-    public static ModelDeclaration FromCard(string pipelineTag, IEnumerable<string> tags) =>
-        new() { Source = "card", PipelineTag = pipelineTag ?? "", CardTags = MeaningfulTags(pipelineTag ?? "", tags ?? []).ToArray() };
+    public static ModelDeclaration FromCard(string pipelineTag, IEnumerable<string> tags, string? repo = null) =>
+        new() { Source = "card", PipelineTag = pipelineTag ?? "", CardTags = MeaningfulTags(pipelineTag ?? "", tags ?? [], repo).ToArray() };
 
     static readonly HashSet<string> FormatTags = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -243,12 +243,23 @@ public sealed record ModelDeclaration
 
     /// <summary>Up to three card tags that say something about the model: format, licence, region, base model, dataset,
     /// paper and language tags are skipped.</summary>
-    public static IEnumerable<string> MeaningfulTags(string pipelineTag, IEnumerable<string> tags) => tags
-        .Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim())
+    public static IEnumerable<string> MeaningfulTags(string pipelineTag, IEnumerable<string> tags, string? repo = null)
+    {
+        var all = (tags ?? []).Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).ToArray();
+        // Vendor and model-family names are not abilities: the org and the name of the repository and of its base models.
+        var ids = all.Where(t => t.StartsWith("base_model:", StringComparison.OrdinalIgnoreCase)).Select(t => t[(t.LastIndexOf(':') + 1)..]).Append(repo ?? "").Where(id => id.Length > 0).ToArray();
+        string Flat(string text) => new(text.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        var orgs = ids.Where(id => id.Contains('/')).Select(id => Flat(id[..id.IndexOf('/')])).ToHashSet();
+        // Name words: "gemma-4-26B-A4B-it" gives gemma, 4, 26, b, a, 4, b, it; "Qwen3.6" gives qwen, 3, 6. "ocr" is not a word of "OCRia-1".
+        var words = ids.SelectMany(id => System.Text.RegularExpressions.Regex.Matches(id[(id.IndexOf('/') + 1)..].ToLowerInvariant(), "[a-z]+|[0-9]+").Select(m => m.Value)).ToHashSet();
+        bool Vendor(string t) { var flat = Flat(t); return flat.Length > 0 && (orgs.Contains(flat) || words.Contains(flat)); }
+        return Filtered(pipelineTag, all).Where(t => !Vendor(t)).Take(3);
+    }
+    static IEnumerable<string> Filtered(string pipelineTag, IEnumerable<string> tags) => tags
         .Where(t => !t.Contains(':') && !FormatTags.Contains(t) && !PipelineNames.Contains(t) && !t.Equals(pipelineTag, StringComparison.OrdinalIgnoreCase))
         .Where(t => !(t.Length == 2 && t.All(char.IsLower)))   // en, de, zh: language codes
         .Where(t => !t.Any(char.IsDigit))                       // model family and version tags: qwen3_5, llama-3, 4-bit
-        .Distinct(StringComparer.OrdinalIgnoreCase).Take(3);
+        .Distinct(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>"Card: OCR, documents", or null when the card has no meaningful tags.</summary>
     public static string? CardLine(IEnumerable<string> tags)
@@ -258,6 +269,10 @@ public sealed record ModelDeclaration
     }
 
     /// <summary>A job the card says the model is for that is not coding (OCR, speech), or null.</summary>
+    /// <summary>The "Agent use" label: a declared non-coding specialty wins over the role ("OCR · reads images").</summary>
+    public static string UseLabel(string roleLabel, string? specialty, bool readsImages) =>
+        specialty == null ? roleLabel : specialty + (readsImages ? " · reads images" : "");
+
     public static string? Specialty(string pipelineTag, IEnumerable<string> tags)
     {
         foreach (var tag in tags)
@@ -426,4 +441,54 @@ public static class ModelNames
         var match = System.Text.RegularExpressions.Regex.Match(stem, @"^(?<model>.+?)[-.](?<quant>(?:UD-)?(?:I?Q\d[A-Za-z0-9_]*|BF16|F16|F32|MXFP4[A-Za-z0-9_]*))$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success ? match.Groups["model"].Value + " · " + match.Groups["quant"].Value : stem;
     }
+}
+
+/// <summary>What a model file declares (GGUF header, chat template, companion file), read once per file version: the
+/// key is path, size and last write time, kept in memory and in model-file-declarations.json, so a launch never
+/// re-reads every header. A changed file is read again.</summary>
+public static class ModelFileDeclarations
+{
+    public const string FileName = "model-file-declarations.json";
+    static readonly JsonSerializerOptions Options = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ModelDeclaration?> Memory = new(StringComparer.OrdinalIgnoreCase);
+    static readonly object Gate = new();
+    static Dictionary<string, ModelDeclaration>? disk; static string? diskRoot;
+    /// <summary>How many times a file was actually read (for checks).</summary>
+    public static int Reads;
+
+    public static string? Version(string path)
+    {
+        try { var info = new FileInfo(path); return info.Exists ? $"{info.FullName.ToLowerInvariant()}|{info.Length}|{info.LastWriteTimeUtc.Ticks}" : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    /// <summary>The cached declaration for this version of the file, or <paramref name="read"/>'s answer, stored.</summary>
+    public static ModelDeclaration? Get(string dataRoot, string path, Func<string, ModelDeclaration?> read)
+    {
+        if (Version(path) is not { } key) return null;
+        if (Memory.TryGetValue(key, out var known)) return known;
+        lock (Gate)
+        {
+            if (diskRoot != dataRoot) { disk = null; diskRoot = dataRoot; }
+            if (disk == null)
+                try { var file = Path.Combine(dataRoot, FileName); disk = File.Exists(file) ? JsonSerializer.Deserialize<Dictionary<string, ModelDeclaration>>(File.ReadAllText(file), Options) ?? [] : []; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { disk = []; }
+            if (disk.TryGetValue(key, out var saved)) { Memory[key] = saved; return saved; }
+        }
+        Interlocked.Increment(ref Reads);
+        var declared = read(path);
+        Memory[key] = declared;
+        if (declared != null)
+            lock (Gate)
+                try
+                {
+                    disk![key] = declared;
+                    foreach (var stale in disk.Keys.Where(k => k.StartsWith(key[..(key.IndexOf('|') + 1)], StringComparison.Ordinal) && k != key).ToArray()) disk.Remove(stale);
+                    ModelRecords.WithFileLock(dataRoot, FileName, () => ModelRecords.WriteAtomic(Path.Combine(dataRoot, FileName), JsonSerializer.Serialize(disk, Options)));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return declared;
+    }
+    /// <summary>Forgets the in-memory copy (checks use this to prove the disk cache is read).</summary>
+    public static void ForgetMemory() { Memory.Clear(); lock (Gate) disk = null; }
 }

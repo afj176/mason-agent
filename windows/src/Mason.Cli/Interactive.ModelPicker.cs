@@ -88,6 +88,9 @@ internal sealed partial class Interactive
         var columns = shown.Select(m => FitColumn(m, reading)).ToArray();
         // A vision companion file is shown under its model, not as a row of its own (/models all lists it).
         var companions = shown.Select(m => m.Format == "GGUF" && m.Task == "Chat" && Companion(m)).ToArray();
+        // Agent use follows the card: a model whose card declares a non-coding specialty reads "OCR · reads images".
+        var uses = await Task.Run(() => shown.Select(m => m.Task == "Chat" && m.Launchable && ModelAbilities.Describe(m) is { Specialty: { } specialty } about
+            ? ModelDeclaration.UseLabel("", specialty, about.Merged?.ReadsImages == true) : AgentUse(m)).ToArray());
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, $" · llama.cpp {facts.BuildLabel} · ") + MemoryLine(reading.Sample));
         Term.Line();
@@ -100,7 +103,7 @@ internal sealed partial class Interactive
                 bool running = served is { Owner.IsRunning: true } && served.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase);
                 string name = Term.Clip(model.Name, 28).PadRight(28);
                 string marker = i == selected ? Term.Paint(Term.Accent + Term.Bold, "›") : " ";
-                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {AgentUse(model).PadRight(16)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
+                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {Term.Clip(uses[i], 16).PadRight(16)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
                          (running ? Term.Paint(Term.Green, "● running here") : Term.Paint(Term.Dim, note)) + (companions[i] ? Term.Paint(Term.Dim, " · + companion file") : ""));
             }
             if (local.Length > shown.Length) rows.Add(Term.Paint(Term.Dim, $"       … and {local.Length - shown.Length} more files"));

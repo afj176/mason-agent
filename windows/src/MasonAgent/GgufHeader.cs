@@ -15,7 +15,7 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
     {
         try
         {
-            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
             return Read(input, template);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or EndOfStreamException or ArgumentException or OverflowException) { return null; }
@@ -25,15 +25,17 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
     public static GgufHeader Read(Stream input, bool template = false)
     {
         using var reader = new BinaryReader(input, Encoding.UTF8, leaveOpen: true);
+        // The length is read once: asking a FileStream for it is a system call, and the tokenizer arrays hold 100,000s of strings.
+        long length = input.Length;
         if (reader.ReadUInt32() != 0x46554747 || reader.ReadUInt32() is not (2 or 3)) throw new InvalidDataException("Not a GGUF v2/v3 file.");
         reader.ReadUInt64(); var count = reader.ReadUInt64();
         if (count > 100_000) throw new InvalidDataException("Too many GGUF metadata entries.");
         var values = new Dictionary<string, object>(StringComparer.Ordinal);
-        void Bound() { if (input.Position > HeaderLimit || input.Position > input.Length) throw new InvalidDataException("GGUF metadata exceeds the supported size."); }
+        void Bound() { if (input.Position > HeaderLimit || input.Position > length) throw new InvalidDataException("GGUF metadata exceeds the supported size."); }
         string Text(bool keep, int limit = 1024)
         {
             Bound(); var size = reader.ReadUInt64();
-            if (size > (ulong)Math.Min(HeaderLimit, input.Length - input.Position)) throw new InvalidDataException("Invalid GGUF string.");
+            if (size > (ulong)Math.Min(HeaderLimit, length - input.Position)) throw new InvalidDataException("Invalid GGUF string.");
             if (keep && size <= (ulong)limit) return Encoding.UTF8.GetString(reader.ReadBytes((int)size));
             input.Seek((long)size, SeekOrigin.Current); Bound(); return "";
         }
