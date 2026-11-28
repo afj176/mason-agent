@@ -66,6 +66,9 @@ public:
     bool running = false;
     std::string live_text, live_status;
     std::vector<Activity> live_activities;
+    /// Where the running request stands, for the strip beside the context counter, and what Mason caught so far.
+    RunProgress live_progress;
+    std::vector<Caught> live_caught;
     std::optional<ApprovalRequest> approval;
     void send(const std::string& text);
     void stop();

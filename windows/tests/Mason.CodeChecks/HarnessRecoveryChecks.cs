@@ -47,7 +47,8 @@ static class HarnessRecoveryChecks
             {
                 check(messages[^1].Content.Contains("Use a relative workspace path") && !messages[^1].Content.Contains("already declined"),
                     "absolute path denial supplies recovery guidance instead of inventing a user decline");
-                return Tool("create_directory", new { path = project });
+                // The project's own absolute path is now read as '.', so the second wrong attempt is another folder outside it.
+                return Tool("create_directory", new { path = Path.Combine(area, "another-project") });
             },
             _ => throw new Exception("Invalid paths should stop after the correction attempt."));
         await new CodeEngine(store, invalid, (_, _) => throw new Exception("Invalid path reached review"), () => { }).Run(session, "Continue the site.", default);
@@ -140,10 +141,9 @@ static class HarnessRecoveryChecks
         var repairSchema = CodeSchema.Action(true, available: new HashSet<string> { "create_file" }, rootIsOnlyDirectory: true, compactNewFile: true);
         var fields = repairSchema.GetProperty("properties").GetProperty("tool").GetProperty("anyOf")[0].GetProperty("properties")
             .GetProperty("arguments").GetProperty("properties");
-        var pattern = fields.GetProperty("path").GetProperty("pattern").GetString()!;
-        check(fields.GetProperty("content").GetProperty("maxLength").GetInt32() == 2400 &&
-            System.Text.RegularExpressions.Regex.IsMatch("./store.html", pattern) && !System.Text.RegularExpressions.Regex.IsMatch("food-bear/index.html", pattern),
-            "response repair constrains new-file size and only offers reachable parents");
+        // create_file now creates missing parent folders, so a nested path is reachable and the path is not pattern-limited.
+        check(fields.GetProperty("content").GetProperty("maxLength").GetInt32() == 2400 && !fields.GetProperty("path").TryGetProperty("pattern", out _),
+            "response repair constrains new-file size and offers nested paths, whose parents are created");
 
         var narrow = store.New(project);
         narrow.Permission = CodePermission.WorkspaceEdits;
@@ -287,8 +287,9 @@ static class HarnessRecoveryChecks
         using var envelope = JsonDocument.Parse(messages[^1].Content);
         var receipt = envelope.RootElement;
         check(receipt.GetProperty("state").GetString() == "Completed", $"list_files {requested} completed in the selected workspace");
-        using var result = JsonDocument.Parse(receipt.GetProperty("result").GetString()!);
-        var listing = result.RootElement;
+        // The receipt carries the tool's JSON result as an object, so it is escaped once.
+        var listing = receipt.GetProperty("result");
+        check(listing.ValueKind == JsonValueKind.Object, $"the list_files {requested} receipt carries its result as a JSON object");
         check(listing.GetProperty("requested_path").GetString() == requested && listing.GetProperty("path").GetString() == "." &&
             listing.GetProperty("Files").GetArrayLength() == 0 && !listing.GetProperty("Truncated").GetBoolean(),
             $"the receipt preserves {requested} and records the actual empty root listing");

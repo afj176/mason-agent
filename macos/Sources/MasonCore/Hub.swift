@@ -161,6 +161,8 @@ public struct HubModel: Equatable {
     public let tags: [String]
     public let task: String
     public let gated: Bool
+    /// What the Hugging Face entry declares (parameters, context, template, task), when the search returned it.
+    public var declared: DeclaredAbilities? = nil
     public var isGGUF: Bool { tags.contains("gguf") }
     /// What the agent could do with this repository. Shown for every result.
     public var verdict: String {
@@ -191,6 +193,11 @@ public struct HubRepository: Equatable {
     public let license: String
     public let gated: Bool
     public let builds: [HubBuild]
+    /// What the Hugging Face card says the model is for: its pipeline tag and tags.
+    public var task: String = ""
+    public var tags: [String] = []
+    /// What the Hugging Face entry declares before anything is downloaded.
+    public var declared: DeclaredAbilities? = nil
 
     /// Best quality first; the first single-file build that fits the memory budget.
     public func suggested(budget: Int64 = MemoryFit.budgetBytes) -> HubBuild? {
@@ -218,11 +225,14 @@ public enum Hub {
     public static func search(_ query: String) async throws -> [HubModel] {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty, text.count <= 200, let encoded = text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { throw MasonError("Search for 1–200 characters.") }
-        guard let list = try await get("models?search=\(encoded)&sort=downloads&direction=-1&limit=40") as? [[String: Any]] else { return [] }
+        // With expand the API returns only the fields named, so every field the list uses is named.
+        let fields = ["downloads", "likes", "tags", "pipeline_tag", "gated", "gguf"].map { "expand%5B%5D=" + $0 }.joined(separator: "&")
+        guard let list = try await get("models?search=\(encoded)&sort=downloads&direction=-1&limit=40&" + fields) as? [[String: Any]] else { return [] }
         let models = list.compactMap { item -> HubModel? in
             guard let id = item["id"] as? String ?? item["modelId"] as? String else { return nil }
             let gated: Bool = { if let flag = item["gated"] as? Bool { return flag }; return item["gated"] is String }()
-            return HubModel(id: id, downloads: item["downloads"] as? Int ?? 0, likes: item["likes"] as? Int ?? 0, tags: item["tags"] as? [String] ?? [], task: item["pipeline_tag"] as? String ?? "", gated: gated)
+            return HubModel(id: id, downloads: item["downloads"] as? Int ?? 0, likes: item["likes"] as? Int ?? 0, tags: item["tags"] as? [String] ?? [], task: item["pipeline_tag"] as? String ?? "", gated: gated,
+                            declared: ModelAbilities.parseHub(item))
         }
         return models.filter(\.isGGUF) + models.filter { !$0.isGGUF }
     }
@@ -240,7 +250,13 @@ public enum Hub {
         }.sorted { $0.bytes < $1.bytes }
         let card = info["cardData"] as? [String: Any]
         let gated: Bool = { if let flag = info["gated"] as? Bool { return flag }; return info["gated"] is String }()
-        return HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: builds)
+        // The gguf summary (parameters, context, chat template) comes from the same entry, expanded; without it the rest still stands.
+        let expanded = (try? await get("models/\(try checked(id))?expand%5B%5D=gguf&expand%5B%5D=pipeline_tag&expand%5B%5D=tags")) as? [String: Any]
+        var merged = expanded ?? [:]
+        if merged["pipeline_tag"] == nil { merged["pipeline_tag"] = info["pipeline_tag"] }
+        if merged["tags"] == nil { merged["tags"] = info["tags"] }
+        return HubRepository(id: id, revision: revision, license: card?["license"] as? String ?? "", gated: gated, builds: builds,
+                             task: info["pipeline_tag"] as? String ?? "", tags: info["tags"] as? [String] ?? [], declared: ModelAbilities.parseHub(merged))
     }
 
     /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
@@ -248,7 +264,10 @@ public enum Hub {
         let folder = ModelLibrary.downloadFolder.appendingPathComponent(repository.id.replacingOccurrences(of: "/", with: "--"))
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = folder.appendingPathComponent(URL(fileURLWithPath: build.file).lastPathComponent)
-        if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes { return target }
+        if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes {
+            DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
+            return target
+        }
         let partial = target.appendingPathExtension("partial")
         let path = build.file.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
         guard let url = URL(string: "https://huggingface.co/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
@@ -258,6 +277,8 @@ public enum Hub {
         } catch { try? FileManager.default.removeItem(at: partial); throw error }
         try? FileManager.default.removeItem(at: target)
         try FileManager.default.moveItem(at: partial, to: target)
+        // What the card says the model is for, kept for the model's detail and readiness.
+        DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
         return target
     }
 

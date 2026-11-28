@@ -45,6 +45,8 @@ struct ModelReply {
     std::vector<ToolCall> tool_calls;
     int prompt_tokens = 0;
     std::string finish_reason;
+    /// Generation speed the server reported for this reply, or 0 when it did not.
+    double tokens_per_second = 0;
 };
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.

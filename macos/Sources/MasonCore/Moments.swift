@@ -5,6 +5,8 @@ public enum MomentItem: Equatable {
     /// "You asked: …", placed just before the first moment of that request.
     case asked(String)
     case scene(ActivityScene)
+    /// Something Mason caught and set right, shown as its own moment.
+    case caught(Caught)
 }
 
 /// Something the latest run made, for the side panel's shelf: a file it created or changed, or a page it checked.
@@ -54,13 +56,15 @@ public enum Moments {
 
     /// The feed, newest first: each scene, and each request's line just below its own first moment (so above the
     /// moments of the request before it). A request that has not reached a step yet sits on top.
-    public static func feed(scenes: [ActivityScene], requests: [(position: Int, text: String)]) -> [MomentItem] {
+    public static func feed(scenes: [ActivityScene], requests: [(position: Int, text: String)], caught: [(position: Int, entry: Caught)] = []) -> [MomentItem] {
         // (position, order, sequence): scenes sort above a request line at the same position, later items first.
         var timeline: [(position: Int, order: Int, sequence: Int, item: MomentItem)] = []
         for (offset, request) in requests.enumerated() where !request.text.isEmpty {
             timeline.append((request.position, 0, offset, .asked(request.text)))
         }
         for (offset, scene) in scenes.enumerated() { timeline.append((scene.first, 1, offset, .scene(scene))) }
+        // A caught moment sits above the step it is about: its position is the step after it.
+        for (offset, found) in caught.enumerated() { timeline.append((max(0, found.position - 1), 2, offset, .caught(found.entry))) }
         timeline.sort { a, b in
             if a.position != b.position { return a.position > b.position }
             if a.order != b.order { return a.order > b.order }
@@ -140,6 +144,20 @@ public enum Moments {
         if commands > 0 { facts.append(commands == 1 ? "1 command" : "\(commands) commands") }
         facts.append(calls.count == 1 ? "1 step" : "\(calls.count) steps")
         return facts
+    }
+
+    /// "3 of 4 checks passed", or what a request that stopped first says; nil when the request had no checks.
+    public static func endChecks(_ session: Session) -> String? {
+        guard let checks = session.turns.last?.checks, !checks.results.isEmpty else { return nil }
+        if checks.waiting == true { return checks.summary }
+        let ran = checks.results.filter { $0.state != "notRun" }
+        guard !ran.isEmpty else { return checks.summary }
+        return "\(ran.filter { $0.state == "passed" }.count) of \(checks.results.count) checks passed"
+    }
+
+    /// The caught moments for a feed: the session's ledger, placed among its calls.
+    public static func caughtMoments(_ entries: [Caught], activities: [Activity]) -> [(position: Int, entry: Caught)] {
+        entries.map { (CaughtKinds.position($0, activities: activities), $0) }
     }
 
     // MARK: Made so far

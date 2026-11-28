@@ -45,7 +45,7 @@ public sealed partial class MainWindow
             capabilityRows.Children.Clear();
             foreach(var capability in Shown()){
                 var observation=selected?.Checks.LastOrDefault(c=>c.Capability==capability);
-                var row=SurfaceCard(Toolbar(Text(capability.ToString(),12),Badge(observation?.State??"Not checked"),Text(observation?.At.LocalDateTime.ToString("g")??"—",11)));row.Padding=new Thickness(10,7,10,7);ToolTipService.SetToolTip(row,observation==null?"No result yet":observation.At.LocalDateTime.ToString("g")+" · "+observation.Detail);capabilityRows.Children.Add(row);
+                var row=SurfaceCard(Toolbar(Text(capability.ToString(),12),Badge(observation==null?"Not checked":AiCheck.Label(observation.State)),Text(observation?.At.LocalDateTime.ToString("g")??"—",11)));row.Padding=new Thickness(10,7,10,7);ToolTipService.SetToolTip(row,observation==null?"No result yet":observation.At.LocalDateTime.ToString("g")+" · "+observation.Detail);capabilityRows.Children.Add(row);
             }
             if (!readable) { report.Text="AI settings could not be read. The existing file is preserved. Repair ai-connections.json before saving."; return; }
             var ready=selected?.Checks.Where(x=>x.State=="Passed" && x.Capability!=AiCapability.Models).Select(x=>Purpose(x.Capability)).ToArray() ?? [];
@@ -53,7 +53,7 @@ public sealed partial class MainWindow
             report.Text=(ready.Length>0 ? "Ready for: "+string.Join("; ",ready) : "Nothing verified yet. Test & save runs the checks for the use you chose.")+"\n\n"+
                 string.Join("\n\n",Shown().Select(c=> {
                     var r=selected?.Checks.LastOrDefault(x=>x.Capability==c);
-                    var state=r?.State switch { "Passed"=>"Works", "Unavailable"=>"Not offered by this server", null=>"Not checked", _=>"Needs attention: "+r.State };
+                    var state=r?.State switch { "Passed"=>"Server answered", "Unavailable"=>"Not offered by this server", null=>"Not checked", _=>"Needs attention: "+r.State };
                     return $"{c}: {state}\n{Purpose(c)}"+(r==null ? "" : $"\nChecked {r.At.ToLocalTime():g}\n{r.Detail}");
                 }));
         }
@@ -110,6 +110,7 @@ public sealed partial class MainWindow
                 using var client=new LocalAiClient(); var result=await client.Check(p,capability,aiSessionKeys.GetValueOrDefault(p.Id,""),cancellation.Token);
                 var updated=p with { Checks=p.Checks.Where(x=>x.Capability!=capability).Append(result).ToList() };
                 var next=saved.Select(x=>x.Id==p.Id ? updated : x).ToList(); Store.Write("ai-connections.json",next); saved=next; Refresh(updated); ShowChecks(); NotifyProfiles();
+                if(result.State=="Passed"&&capability==AiCapability.Chat)_=ModelAbilities.RememberDeclaration(updated);
                 return result;
             } catch(OperationCanceledException) { report.Text="Check cancelled. Previous results are kept. The server may still be finishing the request."; return null; }
             catch(Exception e) { report.Text="The check couldn't complete: "+e.Message; return null; }

@@ -243,7 +243,7 @@ try
     Check(initial.Bom && initial.Content.Contains("\r\n") && initial.Sha256.Length == 64, "UTF8 BOM, line endings and byte hash");
     Reject(() => scope.Read("../outside.txt"), "path traversal");
     Reject(() => scope.Resolve("..\\outside.txt"), "Windows path traversal");
-    Reject(() => scope.Resolve(Path.Combine(workspace, "README.md")), "absolute path");
+    Reject(() => scope.Resolve(Path.Combine(root, "README.md")), "absolute path outside the workspace");
     Reject(() => scope.Resolve("README.md:stream"), "alternate data stream");
     Reject(() => scope.Resolve("README.md."), "ambiguous trailing dot");
     Reject(() => scope.Resolve("NUL.txt"), "Windows device path");
@@ -554,6 +554,8 @@ try
     }
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
+    ModelAbilityChecks.Run(root, Check);
+    await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);
     await CliCommandChecks.Run(root, Check);

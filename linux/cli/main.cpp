@@ -32,6 +32,8 @@
 #include "access.hpp"
 #include "updates.hpp"
 #include "chat.hpp"
+#include "abilities.hpp"
+#include "scenes.hpp"
 #include "terminal.hpp"
 
 using namespace mason;
@@ -95,6 +97,8 @@ struct RunFeed {
     std::mutex lock;
     std::condition_variable answered;
     std::vector<Activity> finished;
+    std::vector<Caught> caught;
+    RunProgress progress;
     std::string live, running, note;
     const ApprovalRequest* asking = nullptr;
     std::optional<bool> answer;
@@ -108,6 +112,8 @@ struct RunFeed {
             case AgentEvent::Kind::ActivityFinished: finished.push_back(event.activity); running.clear(); break;
             case AgentEvent::Kind::Status: note = event.text; break;
             case AgentEvent::Kind::FollowUp: started.push_back(event.text); live.clear(); break;
+            case AgentEvent::Kind::Caught: caught.push_back(event.caught); break;
+            case AgentEvent::Kind::Progress: progress = event.progress; break;
         }
     }
     /// Follow-ups that have begun since the last look, so the terminal can say so.
@@ -120,6 +126,11 @@ struct RunFeed {
         answered.wait(guard, [&] { return answer.has_value(); });
         asking = nullptr;
         return *answer;
+    }
+    /// The live strip: "Mason caught 2 · 1 of 3 checks pass · 41.2 tok/s · 8.1K / 32K".
+    std::string strip() {
+        std::lock_guard<std::mutex> guard(lock);
+        return join(progress.strip(), " \u00b7 ");
     }
     std::string doing() {
         std::lock_guard<std::mutex> guard(lock);
@@ -331,16 +342,23 @@ private:
         while (true) {
             std::vector<Activity> finished;
             std::vector<std::string> begun;
+            std::vector<Caught> caught_now;
             const ApprovalRequest* asking = nullptr;
             bool done;
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
                 finished.swap(feed.finished);
+                caught_now.swap(feed.caught);
                 begun.swap(feed.started);
                 if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
             }
             for (const Activity& activity : finished) show(activity);
+            // What Mason caught is its own line, in the accent colour with a shield.
+            for (const Caught& entry : caught_now) {
+                term::set_status("");
+                term::line("  " + paint(term::accent, "\u26e8 Mason caught: " + caught::label(entry.kind)) + paint(term::dim, entry.detail.empty() ? "" : "  " + term::clip(replace_all(entry.detail, "\n", " "), std::max(10, term::width() - 40))));
+            }
             for (const std::string& text : begun) {
                 term::set_status("");
                 term::line();
@@ -384,11 +402,12 @@ private:
             }
             if (cancel->load() && !stopping) { stopping = true; term::line(paint(term::dim, "  Stopping…")); }
             const std::string doing = feed.doing();
-            const int room = std::max(20, term::width() - 36);
+            const std::string strip = feed.strip();
+            const int room = std::max(20, term::width() - 36 - static_cast<int>(utf8_length(strip)));
             const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
             if (typed.empty()) {
                 term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + (static_cast<int>(utf8_length(doing)) > room ? "…" + utf8_suffix(doing, static_cast<size_t>(room - 1)) : doing) +
-                                 "  ·  " + std::to_string(seconds) + "s  ·  Esc to stop · type to queue");
+                                 "  ·  " + std::to_string(seconds) + "s" + (strip.empty() ? "" : "  ·  " + paint(term::accent, strip)) + "  ·  Esc to stop · type to queue");
             } else {
                 term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
                                  utf8_suffix(typed, static_cast<size_t>(std::max(10, term::width() - 50))));
@@ -449,6 +468,7 @@ private:
         char elapsed[32];
         if (seconds < 90) std::snprintf(elapsed, sizeof elapsed, "%ds", static_cast<int>(seconds));
         else std::snprintf(elapsed, sizeof elapsed, "%.1f min", seconds / 60);
+        if (turn && !turn->checks && turn->planned_checks > 0) term::line("  " + paint(term::yellow, "\u00b7 " + scenes::checks_line(*turn)));
         if (turn && turn->checks) {
             // What Mason found when it ran the checks it worked out from the request.
             const DerivedReceipt& receipt = *turn->checks;
@@ -484,6 +504,11 @@ private:
         if (!session_.pending_input.empty()) facts += "  ·  " + std::to_string(session_.pending_input.size()) + " queued, /queue runs them";
         if (look && session_.ending->code != "done" && session_.ending->kept > 0) facts += "  ·  " + std::to_string(session_.ending->kept) + (session_.ending->kept == 1 ? " file kept" : " files kept");
         term::line("  " + state + paint(term::dim, "  ·  " + facts));
+        // What Mason caught during the request, by kind, and the steps a stopped loop would have used.
+        if (turn && !turn->caught.empty()) {
+            term::line("  " + paint(term::accent, "\u26e8 " + caught::outcome(turn->caught)) +
+                       (turn->steps_saved > 0 ? paint(term::dim, "  ·  " + std::to_string(turn->steps_saved) + (turn->steps_saved == 1 ? " step saved" : " steps saved")) : ""));
+        }
         if (look) {
             // What the ending means, dim and wrapped under the outcome line; a model loop explains itself.
             const std::string& code = session_.ending->code;
@@ -785,6 +810,14 @@ private:
             return true;
         }
         if (name == "/roles" || name == "/role") {
+            // "/roles visual" alone: whether the model in use reads images, and the models here that do.
+            if (to_lower(trim(rest)) == "visual") {
+                const ModelRoles chosen = roles::load(store_.home());
+                term::line("  visual    " + (chosen.visual ? chosen.visual->model + " at " + chosen.visual->url : std::string("the model doing the work")));
+                if (!chosen.visual) advise_images("visual");
+                term::line(paint(term::dim, "  /roles visual URL MODEL uses another running model for pictures."));
+                return true;
+            }
             for (const std::string& line : split(roles::command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }
@@ -914,6 +947,9 @@ private:
                 const bool heading = !line.empty() && line[0] != ' ' && !starts_with(line, "/");
                 term::line("  " + (heading ? paint(term::bold, line) : starts_with(line, "/") || starts_with(line, "  ○") ? paint(term::dim, line) : line));
             }
+            // Checking pages by sight and operating windows need a model that reads images.
+            const std::vector<std::string> words = split(to_lower(trim(rest)), ' ', false);
+            if (words.size() >= 2 && words[0] == "on" && (words[1] == "browser" || words[1] == "desktop")) advise_images(words[1] == "desktop" ? "computerUse" : "visual");
             return true;
         }
         if (name == "/update" || name == "/updates") {
@@ -987,6 +1023,8 @@ private:
             {"/model [number]", "List running model servers, or switch to one"},
             {"/models", "List the models on this computer and what each is for"},
             {"/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"},
+            {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
+            {"/models all", "The list with vision companion files as rows of their own"},
             {"/models stop", "Stop the model this session started"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
@@ -1265,6 +1303,35 @@ private:
         Preferences preferences = Preferences::load();
         preferences.last_endpoint = chosen;
         preferences.save();
+        // What the server declares about the model, kept for /models info and the checks that need images.
+        abilities::read_server(chosen, store_.home());
+    }
+
+    /// When the model in use does not read images: says so, lists the models here that do with their record for
+    /// `job`, and starts the one chosen by number.
+    void advise_images(const std::string& job) {
+        if (!endpoint) return;
+        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*endpoint), store_.home());
+        if (!declared) declared = abilities::read_server(*endpoint, store_.home());
+        const std::string warning = records::image_warning(endpoint_name, *declared);
+        if (warning.empty()) return;
+        term::line();
+        for (const std::string& line : term::wrap(warning, std::max(30, term::width() - 6))) term::line("  " + paint(term::yellow, line));
+        if (listed_.empty()) listed_ = scan_models();
+        const std::vector<records::ImageCandidate> candidates = records::image_models(listed_, job, store_.home());
+        if (candidates.empty()) {
+            term::line(paint(term::dim, "  No model on this computer declares image input. /models search finds one to download."));
+            return;
+        }
+        term::line(paint(term::dim, "  Models here that read images:"));
+        for (size_t i = 0; i < candidates.size() && i < 9; i++) {
+            term::line("  " + paint(term::accent, std::to_string(i + 1)) + "  " + candidates[i].model.name + paint(term::dim, "  ·  " + candidates[i].state));
+        }
+        if (!term::interactive) return;
+        term::write("  " + paint(term::dim, "Number to use it, Enter to keep the current model") + "  › ");
+        const std::string answer = trim(read_line().value_or(""));
+        const int number = std::atoi(answer.c_str());
+        if (number >= 1 && static_cast<size_t>(number) <= std::min<size_t>(candidates.size(), 9) && std::to_string(number) == answer) start(candidates[static_cast<size_t>(number) - 1].model);
     }
 
     /// A model that is already answering: the one used last, else the first local server found.
@@ -1300,6 +1367,8 @@ private:
         const size_t space = rest.find(' ');
         const std::string verb = to_lower(rest.substr(0, space)), argument = space == std::string::npos ? "" : trim(rest.substr(space + 1));
         if (verb.empty() || verb == "list") list_models();
+        else if (verb == "all") list_models(true);
+        else if (verb == "info") model_info(argument);
         else if (verb == "start") start_named(argument);
         else if (verb == "python") {
             if (!argument.empty()) {
@@ -1348,7 +1417,7 @@ private:
 
     static std::string agent_use(const LocalModel& model) {
         const std::string role = model.role();
-        if (role == "vision") return "coding · vision";
+        if (role == "vision") return "coding + companion";
         if (role == "projector") return "projector";
         if (role == "embeddings" || role == "reranker") return "code search";
         return "coding";
@@ -1389,7 +1458,55 @@ private:
                term::pad(agent_use(model), 18) + marks + std::string(mark_room, ' ') + paint(term::dim, fit.note) + (running ? paint(term::green, "  ● running here") : "");
     }
 
-    void list_models() {
+    /// What one model declares, the jobs it can take, its record here, and what each context size did.
+    void model_info(const std::string& argument) {
+        if (listed_.empty()) listed_ = scan_models();
+        const int number = std::atoi(argument.c_str());
+        const LocalModel* found = nullptr;
+        if (number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size()) found = &listed_[static_cast<size_t>(number) - 1];
+        for (const LocalModel& model : listed_) {
+            if (!found && !argument.empty() && to_lower(model.name) == to_lower(argument)) found = &model;
+        }
+        if (!found) throw Error("Use /models info NUMBER from /models.");
+        const LocalModel model = *found;
+        const DeclaredAbilities declared = abilities::known(model, store_.home());
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
+        term::line();
+        term::line("  " + paint(term::bold, model.name));
+        for (const AbilityGroup& group : abilities::chips(declared)) {
+            term::line("  " + paint(term::dim, group.source == "Not declared" ? "Abilities" : group.source) + "  " + join(group.chips, " \u00b7 "));
+        }
+        if (model.role() == "vision" && !model.projector().empty()) term::line(paint(term::dim, "  + companion file " + fs::path(model.projector()).filename().string()));
+        term::line();
+        for (const records::JobState& job : records::jobs(declared, record ? &*record : nullptr)) {
+            term::line("  " + term::pad(job.job, 16) + (job.possible ? job.state : paint(term::dim, job.state)));
+        }
+        term::line();
+        term::line("  " + paint(record && record->coding.runs > 0 ? term::bold : term::dim, records::track_heading(record ? &*record : nullptr)));
+        if (record && record->coding.runs > 0) {
+            for (const records::TrackRow& row : records::track(*record)) {
+                std::string bar;
+                if (row.share) {
+                    const int filled = static_cast<int>(std::lround(*row.share * 20));
+                    for (int i = 0; i < 20; i++) bar += i < filled ? "\u2588" : "\u2591";
+                    bar = paint(term::accent, bar) + "  ";
+                }
+                term::line("  " + term::pad(row.label, 22) + bar + paint(term::dim, row.value));
+            }
+        }
+        const MemoryProfile& profile = profile_of(model);
+        if (model.startable()) {
+            term::line();
+            term::line("  " + paint(term::dim, "Context"));
+            for (int step : ladder_steps(profile)) {
+                const FitAssessment fit = assess(profile, memory_, step);
+                const std::string estimate = memory_.usable() && fit.estimated ? "about " + gib_text(fit.low_gib) + "\u2013" + gib_text(fit.high_gib) + " GiB estimated" : "";
+                term::line("  " + term::pad(context_label(step), 6) + paint(term::dim, records::context_note(step, record ? &*record : nullptr, estimate)));
+            }
+        }
+    }
+
+    void list_models(bool companions = false) {
         struct Found {
             std::vector<LocalModel> models;
             std::map<std::string, MemoryProfile> profiles;
@@ -1410,6 +1527,13 @@ private:
         listed_ = std::move(found.models);
         profiles_ = std::move(found.profiles);
         memory_ = found.memory;
+        // Vision companion files are shown with their model, not as rows of their own, unless asked for.
+        size_t hidden = 0;
+        if (!companions) {
+            const size_t before = listed_.size();
+            listed_.erase(std::remove_if(listed_.begin(), listed_.end(), [](const LocalModel& model) { return model.role() == "projector"; }), listed_.end());
+            hidden = before - listed_.size();
+        }
         if (listed_.empty()) {
             term::line(paint(term::dim, "  No model files were found on this computer."));
             term::line(paint(term::dim, "  /models setup suggests one that fits and downloads it · /models search TEXT looks on Hugging Face."));
@@ -1424,8 +1548,9 @@ private:
         for (size_t i = 0; i < shown; i++) name_width = std::max(name_width, std::min<size_t>(utf8_length(listed_[i].name) + 1, 40));
         term::line(paint(term::dim, "   #  " + term::pad("Model", name_width) + term::right_align("Size", 9) + "  " + term::pad("Agent use", 18) + "GPU fit"));
         for (size_t i = 0; i < shown; i++) term::line(model_row(i, name_width, false));
-        const int after = listed_.size() > shown ? 3 : 2;  // lines below the last row
+        const int after = (listed_.size() > shown ? 3 : 2) + (hidden > 0 ? 1 : 0);  // lines below the last row
         if (listed_.size() > shown) term::line(paint(term::dim, "      … and " + std::to_string(listed_.size() - shown) + " more files"));
+        if (hidden > 0) term::line(paint(term::dim, "      " + std::to_string(hidden) + (hidden == 1 ? " companion file" : " companion files") + " shown with their model · /models all lists them too"));
         term::line();
         const bool choose = term::interactive && static_cast<int>(shown) + after + 2 < term::height();
         term::line(choose ? paint(term::dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 16k" + paint(term::dim, " to skip the picker")
@@ -1495,8 +1620,15 @@ private:
             memory += cell(gib_cell, tone);
             fits += cell(mark, tone);
         }
-        lines.insert(lines.end(), {labels, memory, fits, ""});
+        lines.insert(lines.end(), {labels, memory, fits});
         const FitAssessment fit = assess(profile, memory_, steps.empty() ? 2048 : steps[chosen]);
+        if (!steps.empty()) {
+            // What happened at this size before, else a real estimate for it, else that it is measured when started.
+            const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
+            const std::string estimate = memory_.usable() && fit.estimated ? "about " + gib_text(fit.low_gib) + "\u2013" + gib_text(fit.high_gib) + " GiB estimated" : "";
+            lines.push_back("  " + paint(term::dim, term::pad("Here", 9) + context_label(steps[chosen]) + " \u00b7 " + records::context_note(steps[chosen], record ? &*record : nullptr, estimate)));
+        }
+        lines.push_back("");
         if (cpu) {
             lines.push_back("  " + term::pad("CPU", 9) + paint(term::dim, "runs from system RAM · not checked here"));
         } else if (!memory_.usable()) {
@@ -1547,9 +1679,12 @@ private:
             return;
         }
         const std::vector<int> steps = ladder_steps(profile);
+        // The agent needs 16K: 32K when it fits, else the largest size of at least 16K that fits.
+        const int agent = records::suggest_context(steps, [&](int tokens) { return assess(profile, memory_, tokens).fit == Fit::Likely; });
+        const int wanted = agent > 0 && suggestion.gpu ? agent : suggestion.context;
         size_t chosen = 0;
         for (size_t i = 0; i < steps.size(); i++) {
-            if (std::abs(steps[i] - suggestion.context) < std::abs(steps[chosen] - suggestion.context)) chosen = i;
+            if (std::abs(steps[i] - wanted) < std::abs(steps[chosen] - wanted)) chosen = i;
         }
         bool cpu = cpu_asked || !suggestion.gpu, explain = false;
         int drawn = 0;
@@ -1763,6 +1898,9 @@ private:
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(found_[i].id, 60)) +
                        paint(term::dim, "  " + std::to_string(found_[i].downloads) + " downloads" + (found_[i].gated ? " · access terms" : "")));
             term::line(paint(term::dim, "      " + found_[i].verdict()));
+            // What the Hugging Face entry declares, before anything is downloaded.
+            for (const std::string& line : abilities::chip_lines(abilities::parse_hub(found_[i].entry.is_object() ? found_[i].entry : json{{"pipeline_tag", found_[i].task}, {"tags", found_[i].tags}})))
+                term::line(paint(term::dim, "      " + line));
         }
         if (results.size() > found_.size()) term::line(paint(term::dim, "      … " + std::to_string(results.size() - found_.size()) + " more results. Narrow the search to see them."));
         term::line(paint(term::dim, "  See the builds of one with /models download NUMBER."));
@@ -1781,6 +1919,9 @@ private:
             term::line();
             term::line("  " + paint(term::bold, repository.id) + paint(term::dim, "  license " + (repository.license.empty() ? "not stated" : repository.license) + (repository.gated ? " · access terms apply" : "") +
                        " · " + byte_text(memory_budget_bytes()) + " of " + memory_budget_source() + " available for a model"));
+            if (!repository.entry.is_null()) {
+                for (const std::string& line : abilities::chip_lines(abilities::parse_hub(repository.entry))) term::line("  " + paint(term::dim, line));
+            }
             for (size_t i = 0; i < repository.builds.size() && i < 40; i++) {
                 const HubBuild& build = repository.builds[i];
                 const std::string fit = build.is_projector() ? paint(term::dim, "vision companion file")

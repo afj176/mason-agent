@@ -408,7 +408,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             // Normalize only the envelope. Arguments remain exact and pass the original duplicate-field, hash, path and permission checks.
             var action=CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message=text.ToString(),tool=call==null?null:new { name=call.Name,arguments } }));
             if(text.Length>0)onMessage(text.ToString());
-            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary };
+            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall };
         }
         catch(Exception error)when(error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         {throw new CodeResponseException("Invalid native coding action: "+error.Message,text+"\n"+string.Join("\n",result.ToolCalls.Select(t=>t.Arguments)));}

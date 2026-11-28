@@ -35,7 +35,33 @@ struct Activity {
     std::string tool, subject;
     std::string state = "running";  ///< running, completed, failed, denied or skipped (a repeat Mason did not run)
     std::string result;
+    /// A picture that goes with the activity: the screenshot a visual check looked at.
+    std::string image = "";
+    /// For a visual check: the verdict (yes, no, unsure, or empty when no model looked) and the record key of the model that judged.
+    std::string verdict = "", judge = "";
 };
+
+/// Something Mason caught and dealt with during a run: a repaired reply, a stopped loop, a corrected path.
+/// `kind` is one of the ledger kinds (caught::kinds()); `activity_id` names the activity it came with, when there is one.
+struct Caught {
+    std::string kind;
+    std::string activity_id = "";
+    std::string at = now_iso();
+    std::string detail = "";
+};
+
+namespace caught {
+/// Every ledger kind, in the order the outcome lists them.
+const std::vector<std::string>& kinds();
+/// The short label a person reads for one entry: "Stopped a loop".
+std::string label(const std::string& kind);
+/// The count with its words: (2, "loop") → "2 loops stopped".
+std::string counted(const std::string& kind, int count);
+/// "Mason caught 3: 2 loops stopped, 1 JavaScript error", or empty when nothing was caught.
+std::string outcome(const std::vector<Caught>& entries);
+/// How many entries of each kind, in kinds() order, leaving out kinds with none.
+std::vector<std::pair<std::string, int>> breakdown(const std::vector<Caught>& entries);
+}  // namespace caught
 
 /// The model kept asking for the same tool call and got the same result each time, so Mason did not run the last one
 /// and stopped the request there. Cleared when the next request starts.
@@ -129,6 +155,8 @@ struct DerivedReceipt {
     std::vector<DerivedResult> results;
     std::vector<std::string> unverified;  ///< Requirements Mason had no way to check.
     int repairs = 0;                      ///< How many times the model was handed a failed check to fix.
+    /// Requirements a model that reads images looked at on the page and agreed with, so they count as checked "by looking".
+    std::vector<std::string> looked = {};
 };
 
 struct Turn {
@@ -141,6 +169,14 @@ struct Turn {
     std::optional<Verification> verification;
     /// Set in Auto when Mason worked out checks from the request and ran them itself.
     std::optional<DerivedReceipt> checks;
+    /// How many checks Mason planned for this request; set before the work starts, so an ending can say they never ran.
+    int planned_checks = 0;
+    /// What Mason caught during this request.
+    std::vector<Caught> caught;
+    /// Steps a stopped loop would have used up to the step limit; 0 when none was stopped.
+    int steps_saved = 0;
+    /// How many times this request compacted the conversation, and the most prompt tokens one step sent.
+    int compactions = 0, peak_prompt_tokens = 0;
 };
 
 /// A note on one line of a file. `revision` is the file's SHA-256 when the note was made; a note on a line the
@@ -216,6 +252,10 @@ struct Session {
     std::string reasoning;
     /// Whether a long conversation is summarized when the context fills up. Sessions saved before the setting existed are on.
     bool automatic_compaction = true;
+    /// Everything Mason caught in this session, oldest first. Each request's own entries are also on its turn.
+    std::vector<Caught> caught;
+    /// Generation speed of the latest reply, in tokens per second, when the server reported it; 0 when not known.
+    double tokens_per_second = 0;
 };
 
 json message_json(const ChatMessage& message);

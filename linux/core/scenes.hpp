@@ -95,5 +95,8 @@ std::vector<FeedEntry> feed(const std::vector<Scene>& scenes, const std::vector<
 /// The facts line of the end-of-run card: "2 files changed · +18 −2 · 1 command · 8 steps".
 /// The line counts are left out when no file changed, and the commands when none ran.
 std::string end_facts(size_t files, int added, int removed, int commands, size_t steps);
+/// What Mason's own checks came to for a request: "2 of 3 checks passed", or "3 checks not run · the request stopped
+/// before checking" when it planned checks and stopped before running them. Empty when it planned none.
+std::string checks_line(const Turn& turn);
 
 }  // namespace mason::scenes

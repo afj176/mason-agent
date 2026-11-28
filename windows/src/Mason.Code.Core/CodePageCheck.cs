@@ -1,0 +1,164 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Mason.Code;
+
+/// <summary>check_page: loads one of the project's HTML pages in the isolated Edge used for acceptance checks, carries out
+/// the model's steps in order and reports what happened in plain text, the same report macOS and Linux give.</summary>
+public static class CodePageCheck
+{
+    public const int MaxSteps = 40, MaxControls = 60, MaxText = 4000;
+    public static readonly string[] Actions = ["click", "fill", "expect_text", "expect_no_text", "expect_heading", "expect_canvas", "wait"];
+
+    public sealed record Step(string Action, string? Text, string? Selector, string? Value, int? Ms);
+    public sealed record StepResult(string Action, bool Ok, string Detail);
+    public sealed record Result(bool Passed, IReadOnlyList<StepResult> Steps, IReadOnlyList<string> Errors, IReadOnlyList<string> Controls, string Title, string Text, string? Canvas);
+
+    /// <summary>Reads steps_json: a JSON array of steps, each {"action":...} with text or selector, value or ms as the action needs.</summary>
+    public static Step[] ParseSteps(string? json)
+    {
+        const string Shape = "steps_json must be a JSON array of steps such as [{\"action\":\"click\",\"text\":\"Add\"},{\"action\":\"expect_text\",\"text\":\"Saved\"}]. Use [] to only load the page.";
+        if (string.IsNullOrWhiteSpace(json)) return [];
+        JsonDocument document;
+        try { document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 8 }); }
+        catch (JsonException) { throw new ArgumentException(Shape); }
+        using (document)
+        {
+            if (document.RootElement.ValueKind != JsonValueKind.Array) throw new ArgumentException(Shape);
+            if (document.RootElement.GetArrayLength() > MaxSteps) throw new ArgumentException($"Use at most {MaxSteps} steps in one check_page call.");
+            var steps = new List<Step>();
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String) throw new ArgumentException(Shape);
+                var name = action.GetString()!;
+                if (!Actions.Contains(name)) throw new ArgumentException("Unknown check_page action \"" + name + "\". Use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas or wait.");
+                string? Text(string key) => item.TryGetProperty(key, out var v) ? v.ValueKind switch { JsonValueKind.String => v.GetString(), JsonValueKind.Number => v.GetRawText(), _ => null } : null;
+                int? ms = item.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number && m.TryGetInt32(out var value) ? value : null;
+                var step = new Step(name, Text("text"), Text("selector"), Text("value"), ms);
+                if (name is ("click" or "fill") && string.IsNullOrWhiteSpace(step.Text) && string.IsNullOrWhiteSpace(step.Selector))
+                    throw new ArgumentException($"The {name} step needs text or selector to name the element.");
+                if (name is ("expect_text" or "expect_no_text" or "expect_heading") && string.IsNullOrEmpty(step.Text))
+                    throw new ArgumentException($"The {name} step needs text.");
+                steps.Add(step);
+            }
+            return steps.ToArray();
+        }
+    }
+
+    /// <summary>Runs one step in the page and returns {ok, detail} as JSON. expect_canvas is measured by the host instead.</summary>
+    const string StepScript = """
+        async (json) => {
+          const s = JSON.parse(json), r = { ok: false, detail: '' };
+          const sleep = ms => new Promise(done => setTimeout(done, ms));
+          const body = () => String(document.body ? document.body.innerText : '');
+          function find() {
+            if (s.selector) { try { return document.querySelector(s.selector); } catch (e) { throw new Error('the selector is not valid CSS'); } }
+            const want = String(s.text || '').trim().toLowerCase();
+            const all = Array.from(document.querySelectorAll('button,a,input,select,textarea,label,summary,[role=button],[onclick],li,td,th,span,p,h1,h2,h3,h4,div'));
+            const label = e => String(e.innerText || e.value || e.placeholder || e.getAttribute('aria-label') || '').trim().toLowerCase();
+            return all.filter(e => label(e) === want)[0] || all.filter(e => e.children.length === 0 && label(e).indexOf(want) >= 0)[0] || null;
+          }
+          try {
+            if (s.action === 'click') { const e = find(); if (!e) throw new Error('nothing on the page matches'); e.click(); await sleep(300); r.ok = true; }
+            else if (s.action === 'fill') {
+              let t = find(); if (!t) throw new Error('nothing on the page matches');
+              if (t.tagName === 'LABEL' && t.control) t = t.control;
+              t.focus(); t.value = String(s.value == null ? '' : s.value);
+              t.dispatchEvent(new Event('input', { bubbles: true })); t.dispatchEvent(new Event('change', { bubbles: true })); r.ok = true;
+            }
+            else if (s.action === 'expect_text') { r.ok = body().indexOf(String(s.text)) >= 0; if (!r.ok) r.detail = 'the page does not show it'; }
+            else if (s.action === 'expect_no_text') { r.ok = body().indexOf(String(s.text)) < 0; if (!r.ok) r.detail = 'the page shows it'; }
+            else if (s.action === 'expect_heading') {
+              const want = String(s.text).trim();
+              r.ok = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).some(e => e.getClientRects().length > 0 && String(e.innerText || '').trim() === want);
+              if (!r.ok) r.detail = 'no visible heading reads exactly that';
+            }
+            else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
+            else throw new Error('unknown action');
+          } catch (e) { r.detail = String(e && e.message || e); }
+          return JSON.stringify(r);
+        }
+        """;
+
+    /// <summary>What the page shows after the steps: title, visible text, up to 60 controls and how many canvases it has.</summary>
+    const string StateScript = """
+        () => {
+          const controls = Array.from(document.querySelectorAll('button,a[href],input:not([type=hidden]):not([type=password]),select,textarea,[role=button]'))
+            .filter(e => e.getClientRects().length > 0).slice(0, 60).map(e => {
+              const kind = e.tagName.toLowerCase(), selector = e.id ? '#' + e.id : kind + (e.name ? '[name="' + e.name + '"]' : '');
+              return selector + ' | ' + kind + ' | ' + String(e.getAttribute('aria-label') || e.innerText || e.placeholder || e.value || e.name || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+            });
+          return JSON.stringify({ title: document.title || '', text: String(document.body ? document.body.innerText : '').slice(0, 6000), controls, canvases: document.querySelectorAll('canvas').length });
+        }
+        """;
+
+    public static async Task<Result> Run(CodeWorkspace scope, string path, IReadOnlyList<Step> steps, CancellationToken ct)
+    {
+        if (Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm")) throw new ArgumentException("check_page needs the path of an HTML file in the project, such as index.html.");
+        var relative = scope.Relative(scope.Resolve(path));
+        if (!File.Exists(scope.Resolve(relative))) throw new FileNotFoundException($"{relative} was not found in the project. Create it first or check the path.");
+        var errors = new List<string>();
+        var results = new List<StepResult>();
+        string title = "", text = "", canvas = "";
+        string[] controls = [];
+        bool canvasMeasured = false;
+        await CodeBrowserVerification.Interact(scope, relative, async (page, token) =>
+        {
+            foreach (var step in steps)
+            {
+                token.ThrowIfCancellationRequested();
+                StepResult done;
+                if (step.Action == "expect_canvas")
+                {
+                    var (ok, detail) = await Canvas(page);
+                    canvasMeasured = true; canvas = detail;
+                    done = new(step.Action, ok, detail);
+                }
+                else
+                {
+                    var json = JsonSerializer.Serialize(new { action = step.Action, text = step.Text, selector = step.Selector, value = step.Value, ms = step.Ms });
+                    using var reply = JsonDocument.Parse(await page.EvaluateAsync<string>(StepScript, json));
+                    done = new(step.Action, reply.RootElement.GetProperty("ok").GetBoolean(), reply.RootElement.GetProperty("detail").GetString() ?? "");
+                }
+                results.Add(done);
+                if (!done.Ok) break;
+            }
+            using var state = JsonDocument.Parse(await page.EvaluateAsync<string>(StateScript));
+            title = state.RootElement.GetProperty("title").GetString() ?? "";
+            text = state.RootElement.GetProperty("text").GetString() ?? "";
+            controls = state.RootElement.GetProperty("controls").EnumerateArray().Select(c => c.GetString() ?? "").Take(MaxControls).ToArray();
+            if (!canvasMeasured && state.RootElement.GetProperty("canvases").GetInt32() > 0) canvas = (await Canvas(page)).Detail;
+            return "";
+        }, ct, scriptErrors: errors);
+        if (text.Length > MaxText) text = text[..MaxText] + "…";
+        return new(errors.Count == 0 && results.All(r => r.Ok), results, errors, controls, title, text, canvas.Length == 0 ? null : canvas);
+    }
+
+    static async Task<(bool Ok, string Detail)> Canvas(Microsoft.Playwright.IPage page)
+    {
+        // Give requestAnimationFrame loops time to draw, then count the colours each visible canvas shows.
+        await page.WaitForTimeoutAsync(1500);
+        try { return (true, CodeBrowserVerification.CanvasVerdict(await page.EvaluateAsync<string>(CodeBrowserVerification.CanvasSample), 1280)); }
+        catch (InvalidDataException e) { return (false, e.Message); }
+    }
+
+    /// <summary>The plain-text report the model reads.</summary>
+    public static string Report(Result result, string path)
+    {
+        var lines = new StringBuilder();
+        lines.Append(result.Passed ? "PASSED: " : "FAILED: ").Append(path);
+        if (result.Title.Length > 0) lines.Append("  ·  title: ").Append(result.Title);
+        lines.Append('\n');
+        for (int i = 0; i < result.Steps.Count; i++)
+        {
+            var step = result.Steps[i];
+            lines.Append(i + 1).Append(". ").Append(step.Action).Append(": ")
+                .Append(step.Ok ? "ok" + (step.Detail.Length > 0 ? " (" + step.Detail + ")" : "") : "FAILED" + (step.Detail.Length > 0 ? " (" + step.Detail + ")" : "")).Append('\n');
+        }
+        if (result.Errors.Count > 0) { lines.Append("Script errors:\n"); foreach (var e in result.Errors) lines.Append("  ").Append(e).Append('\n'); }
+        if (result.Controls.Count > 0) { lines.Append("Controls (selector | kind | label):\n"); foreach (var c in result.Controls) lines.Append("  ").Append(c).Append('\n'); }
+        if (result.Canvas != null) lines.Append("Canvas: ").Append(result.Canvas).Append('\n');
+        lines.Append("What the page shows:\n").Append(result.Text.Trim().Length == 0 ? "  (nothing)" : result.Text.Trim());
+        return lines.ToString();
+    }
+}

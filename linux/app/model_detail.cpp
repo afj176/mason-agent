@@ -5,6 +5,7 @@
 #include <regex>
 
 #include "window.hpp"
+#include "abilities.hpp"
 
 namespace mason::app {
 
@@ -155,6 +156,63 @@ void ModelsPage::build_detail() {
     heading->append(*status_line);
     box->append(*heading);
 
+    // What the model declares it can do, the jobs it can take, and its record of real runs here.
+    {
+        const DeclaredAbilities declared = abilities::known(model);
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
+        auto* abilities_box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+        abilities_box->append(*text("What it can do", "detail-heading"));
+        for (const AbilityGroup& group : abilities::chips(declared)) {
+            if (group.source != "Not declared") abilities_box->append(*text(group.source, "fit-muted"));
+            auto* flow = Gtk::make_managed<Gtk::FlowBox>();
+            flow->set_selection_mode(Gtk::SelectionMode::NONE);
+            flow->set_max_children_per_line(6);
+            flow->set_column_spacing(6);
+            flow->set_row_spacing(6);
+            for (const std::string& chip : group.chips) flow->append(*text(chip, "model-chip"));
+            abilities_box->append(*flow);
+        }
+        if (model.role() == "vision" && !model.projector().empty()) abilities_box->append(*text("+ companion file · " + fs::path(model.projector()).filename().string(), "fit-muted"));
+        auto* jobs = Gtk::make_managed<Gtk::Grid>();
+        jobs->set_column_spacing(16);
+        jobs->set_row_spacing(4);
+        int row = 0;
+        for (const records::JobState& job : records::jobs(declared, record ? &*record : nullptr)) {
+            jobs->attach(*text(job.job), 0, row);
+            auto* state = text(job.state, job.possible ? nullptr : "fit-muted");
+            state->set_wrap(true);
+            state->set_halign(Gtk::Align::START);
+            jobs->attach(*state, 1, row);
+            row++;
+        }
+        abilities_box->append(*jobs);
+        auto* track_heading = text(records::track_heading(record ? &*record : nullptr), record && record->coding.runs > 0 ? "detail-heading" : "fit-muted");
+        track_heading->set_wrap(true);
+        abilities_box->append(*track_heading);
+        if (record && record->coding.runs > 0) {
+            auto* bars = Gtk::make_managed<Gtk::Grid>();
+            bars->set_column_spacing(12);
+            bars->set_row_spacing(6);
+            int line = 0;
+            for (const records::TrackRow& item : records::track(*record)) {
+                bars->attach(*text(item.label), 0, line);
+                if (item.share) {
+                    auto* bar = Gtk::make_managed<Gtk::ProgressBar>();
+                    bar->add_css_class("fit-bar");
+                    bar->set_fraction(*item.share);
+                    bar->set_hexpand(true);
+                    bar->set_valign(Gtk::Align::CENTER);
+                    accessible_label(*bar, item.label + ": " + item.value);
+                    bars->attach(*bar, 1, line);
+                }
+                bars->attach(*text(item.value, "fit-muted"), 2, line);
+                line++;
+            }
+            abilities_box->append(*bars);
+        }
+        box->append(*abilities_box);
+    }
+
     // 5. Context length · memory use, with how the estimate works, and the model's maximum.
     auto* fit_section = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
@@ -244,6 +302,9 @@ void ModelsPage::build_detail() {
     detail_.fit_detail = text("", "fit-detail");
     detail_.fit_detail->set_wrap(true);
     card->append(*detail_.fit_detail);
+    detail_.context_note = text("", "fit-muted");
+    detail_.context_note->set_wrap(true);
+    card->append(*detail_.context_note);
     fit_section->append(*card);
 
     // 8. The suggestion.
@@ -256,7 +317,9 @@ void ModelsPage::build_detail() {
     use_suggested->set_valign(Gtk::Align::CENTER);
     use_suggested->signal_clicked().connect([this] {
         const Recommendation suggestion = recommend(detail_profile(), memory_);
-        detail_context_ = suggestion.context;
+        const MemoryProfile profile = detail_profile();
+        const int agent = records::suggest_context(ladder_steps(profile), [&](int tokens) { return assess(profile, memory_, tokens).fit == Fit::Likely; });
+        detail_context_ = agent > 0 && suggestion.gpu ? agent : suggestion.context;
         detail_cpu_ = !suggestion.gpu;
         detail_chosen_ = true;
         update_detail();
@@ -415,7 +478,9 @@ void ModelsPage::update_detail() {
         detail_context_ = c.server()->context;
         detail_cpu_ = c.server()->cpu_only;
     } else if (!detail_chosen_) {
-        detail_context_ = suggestion.context;
+        // The agent needs 16K: 32K when it fits, else the largest size of at least 16K that fits.
+        const int agent = records::suggest_context(ladder_steps(profile), [&](int tokens) { return assess(profile, memory_, tokens).fit == Fit::Likely; });
+        detail_context_ = agent > 0 && suggestion.gpu ? agent : suggestion.context;
         detail_cpu_ = !suggestion.gpu;
     }
     // The step nearest the chosen context is the selected one.
@@ -424,15 +489,20 @@ void ModelsPage::update_detail() {
         if (std::abs(detail_.steps[i].second - detail_context_) < std::abs(detail_.steps[selected].second - detail_context_)) selected = i;
     }
     const bool reading = memory_.usable();
+    const std::optional<ModelRecord> measured = records::find(abilities::key_of_file(model.path));
     for (size_t i = 0; i < detail_.steps.size(); i++) {
         const auto& [cell, tokens] = detail_.steps[i];
         const FitAssessment fit = assess(profile, memory_, tokens);
-        std::string memory = "— GiB", range = "memory not estimated";
-        if (reading && fit.estimated) {
+        // A size shows what was measured there, else its own estimate. The weights alone would be the same figure at
+        // every size, so they are not repeated across the steps.
+        std::string memory = "— GiB", range = "memory measured when started";
+        const auto at = measured ? measured->contexts.find(tokens) : decltype(measured->contexts.end()){};
+        if (measured && at != measured->contexts.end() && at->second.memory_gib) {
+            memory = gib_text(*at->second.memory_gib) + " GiB";
+            range = memory + " measured";
+        } else if (reading && fit.estimated) {
             memory = gib_text(fit.low_gib) + " GiB";
             range = gib_text(fit.low_gib) + "–" + gib_text(fit.high_gib) + " GiB";
-        } else if (reading && fit.weight_gib > 0) {
-            memory = range = gib_text(fit.weight_gib) + "+ GiB";
         }
         detail_.step_memory[i]->set_text(memory);
         set_tone(*detail_.step_memory[i], detail_cpu_ ? Tone::Muted : tone_of(fit.fit));
@@ -441,6 +511,12 @@ void ModelsPage::update_detail() {
     }
     const int tokens = detail_.steps.empty() ? detail_context_ : detail_.steps[selected].second;
     const FitAssessment fit = assess(profile, memory_, tokens);
+    {
+        // What happened at this size before, else a real estimate for it, else that it is measured when started.
+        const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path));
+        const std::string estimate = reading && fit.estimated ? "about " + gib_text(fit.low_gib) + "–" + gib_text(fit.high_gib) + " GiB estimated" : "";
+        detail_.context_note->set_text(context_label(tokens) + " · " + records::context_note(tokens, record ? &*record : nullptr, estimate));
+    }
 
     // The fit card.
     detail_.device->set_text(memory_.label());

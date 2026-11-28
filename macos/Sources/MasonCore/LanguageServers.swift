@@ -663,9 +663,15 @@ extension Agent {
     /// What the language's server says about a file this request just wrote, to go back with the edit's result.
     func languageNote(path: String, text: String, workspace: Workspace, session: inout Session) async -> String {
         let kind = LanguageServers.kind(of: path)
-        if SymbolService.script.contains(kind) { return await LanguageServers.builtInErrors(workspace, path: path) ?? "" }
+        // Errors the language service found go back to the model and onto the ledger.
+        func reported(_ errors: String?) -> String {
+            guard let errors, !errors.isEmpty else { return "" }
+            caught("type_note", "Errors in \(path) after the edit went back to the model.", activity: session.activities.last?.id, session: &session)
+            return errors
+        }
+        if SymbolService.script.contains(kind) { return reported(await LanguageServers.builtInErrors(workspace, path: path)) }
         guard let server = LanguageServers.server(for: kind) else {
-            if SymbolService.python.contains(kind) { return await LanguageServers.builtInErrors(workspace, path: path) ?? "" }
+            if SymbolService.python.contains(kind) { return reported(await LanguageServers.builtInErrors(workspace, path: path)) }
             guard let language = LanguageServers.language(for: kind), !LanguageServers.quiet.contains(language.key), !languageTold.contains(language.key) else { return "" }
             languageTold.insert(language.key)
             emit(.status("No \(language.name) language server is installed"))
@@ -683,7 +689,7 @@ extension Agent {
         }
         emit(.status("Checking with \(server.name)"))
         do {
-            return try await LanguageServers.errors(workspace, server: server, path: path, text: text, sandboxed: sandboxed, sessions: languages) ?? ""
+            return reported(try await LanguageServers.errors(workspace, server: server, path: path, text: text, sandboxed: sandboxed, sessions: languages))
         } catch {
             guard !languageTold.contains(server.name) else { return "" }
             languageTold.insert(server.name)

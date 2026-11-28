@@ -50,6 +50,7 @@ public static class CodeToolCatalog
         new("terminal_input", "jobs", "Types a line into a terminal", Changes: true),
         new("terminal_status", "jobs", "Reads a terminal's recent output"),
         new("terminal_stop", "jobs", "Stops a terminal"),
+        new("check_page", "browser", "Loads a project page in a private copy of Edge and checks it"),
         new("computer_use", "browser", "Uses the project's page in a private copy of Edge"),
         new("desktop_observe", "desktop", "Reads the controls of the window you attached"),
         new("desktop_visual", "desktop", "Looks at the window you attached with a vision model"),

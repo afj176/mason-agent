@@ -15,6 +15,8 @@ public enum AgentEvent {
     case status(String)
     /// A follow-up is about to run: the session as the previous request left it, and the follow-up's text.
     case followUp(Session, String)
+    /// Mason caught something and set it right: a loop, a page error, a path.
+    case caught(Caught)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -103,6 +105,8 @@ public final class Agent {
     var noteSuggested = false
     /// The reviewer that reads a request's changes before it may finish. Normally the model chosen with /roles; a test supplies its own.
     public var reviewer: ChatModel?
+    /// The model that looks at a finished page. Normally the visual role, or the coding model when it reads images; a test supplies its own.
+    public var visualJudge: ChatModel?
     /// The project's policy, read when a request starts.
     var policy: ProjectPolicy?
     /// Hooks run only inside the sandbox. Tests on a computer without one turn this off.
@@ -205,7 +209,7 @@ public final class Agent {
 
     static func systemPrompt(_ session: Session, servers: [McpServer] = []) -> String {
         """
-        You are Mason Agent, a coding agent working in the project folder \(session.workspace) on macOS.
+        You are Mason Agent, a coding agent working in a project folder on macOS. Workspace root is '.': name every file by its path relative to it.
         Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.
         Make the smallest change that does what was asked, then check your work when a quick check exists.
         \(session.askOnly || session.permission == .readOnly ? "This session is read-only: answer from what you read; do not edit files or run commands." : "")
@@ -377,6 +381,8 @@ public final class Agent {
         session.ending = nil
         // How the request ended, with the files it changed that are still changed.
         let turnsBefore = session.turns.count
+        // The most context any step of this request used, for the model's track record.
+        var peakPrompt = 0
         func end(_ code: String, _ session: inout Session) {
             session.ending = RunEnding(code: code, kept: session.turns.count > turnsBefore ? Agent.keptFiles(session.turns[session.turns.count - 1]) : 0)
         }
@@ -446,10 +452,13 @@ public final class Agent {
                 if !made.checks.isEmpty {
                     plan = made
                     session.messages[session.messages.count - 1].content += "\n\n" + made.brief
+                    // Until Mason runs them, the checks wait; a request that stops first says so.
+                    session.turns[session.turns.count - 1].checks = DerivedReceipt.waiting(made)
                 }
             }
             var blocked: String?
             var reviewed = false
+            var looked = false
             // The previous call of this request, how many times in a row the model has asked for it, and what each of
             // those identical calls returned.
             var lastCall: String?, inARow = 0
@@ -467,6 +476,7 @@ public final class Agent {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
             let window = await model.contextWindow()
+            session.contextWindow = window
             for _ in 0..<stepLimit {
                 try Task.checkCancellation()
                 if !session.compactsAutomatically {
@@ -475,6 +485,7 @@ public final class Agent {
                 } else if Compaction.needed(session, window: window) {
                     emit(.status("Compacting the conversation"))
                     if try await Compaction.compact(&session, model: model, keep: 6) {
+                        caught("compaction", "The conversation was summarized to make room.", session: &session)
                         try? store.save(session)
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
@@ -482,10 +493,19 @@ public final class Agent {
                     else { session.promptTokens = nil }
                 }
                 let offered = Agent.offered(allowed, enabled: enabledGroups)
+                let askedAt = Date()
                 var reply = try await model.complete(messages: session.messages, tools: offered) { [emit] text in emit(.text(text)) }
+                // How fast the model wrote, when the server reports what it wrote.
+                if let written = reply.completionTokens, written > 0 {
+                    let seconds = Date().timeIntervalSince(askedAt)
+                    if seconds > 0.05 { session.tokensPerSecond = Double(written) / seconds }
+                }
                 // A call the model wrote as text instead of through the tool-call channel is recovered.
-                if reply.toolCalls.isEmpty, let written = ToolCallRecovery.recover(from: reply.text, tools: offered) { reply.toolCalls = [written] }
-                if let tokens = reply.promptTokens { session.promptTokens = tokens }
+                if reply.toolCalls.isEmpty, let written = ToolCallRecovery.recover(from: reply.text, tools: offered) {
+                    reply.toolCalls = [written]
+                    caught("recovered_call", "Read a \(written.name) call the model wrote as text.", session: &session)
+                }
+                if let tokens = reply.promptTokens { session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens) }
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
                 if reply.toolCalls.isEmpty {
                     session.turns[session.turns.count - 1].answer = reply.text
@@ -493,6 +513,7 @@ public final class Agent {
                     if let failure = await runHooks("beforeVerify", in: workspace, session: session) {
                         if repairs < Agent.repairLimit {
                             repairs += 1
+                            caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
                             session.messages.append(ChatMessage(role: "user", content: "Before finishing, Mason ran the project's hooks and this failed:\n\(failure)\nFix it, then answer again."))
                             try? store.save(session)
                             continue
@@ -505,6 +526,7 @@ public final class Agent {
                         session.turns[session.turns.count - 1].verification = receipt
                         if receipt.verdict == .regression, repairs < Agent.repairLimit {
                             repairs += 1
+                            caught("check_failed", "The verify workflow passed before and fails now.", session: &session)
                             session.messages.append(ChatMessage(role: "user", content: "Mason ran the project's verify workflow (\(receipt.command)). It passed before your changes and fails now:\n\(receipt.output)\nFix what your changes broke, then answer again."))
                             try? store.save(session)
                             continue
@@ -514,14 +536,39 @@ public final class Agent {
                     if let plan {
                         emit(.status("Checking the result"))
                         let results = try await Derived.verify(plan, workspace: workspace, requireSandbox: true)
-                        let receipt = DerivedReceipt(results: results, unverified: plan.unverified, repairs: repairs)
+                        var receipt = DerivedReceipt(results: results, unverified: plan.unverified, repairs: repairs)
                         session.turns[session.turns.count - 1].checks = receipt
                         if !receipt.passed, repairs < Agent.repairLimit {
                             repairs += 1
-                            let failed = results.filter { $0.state == "failed" }.map { "- \($0.check.description): \($0.detail)" }.joined(separator: "\n")
+                            let failing = results.filter { $0.state == "failed" }
+                            for result in failing where result.detail.hasPrefix("The page raised") {
+                                caught("script_error", result.detail, session: &session)
+                            }
+                            caught("check_failed", failing.map(\.check.description).joined(separator: "; "), session: &session)
+                            let failed = failing.map { "- \($0.check.description): \($0.detail)" }.joined(separator: "\n")
                             session.messages.append(ChatMessage(role: "user", content: "Mason checked the result itself and this does not hold yet:\n\(failed)\nFix it, then answer again."))
                             try? store.save(session)
                             continue
+                        }
+                        // Every check of a page passed: a model that reads images looks at it, once a request.
+                        if !looked, receipt.passed, let page = Agent.visualPage(receipt) {
+                            looked = true
+                            if let verdict = await lookAtPage(page, request: input, receipt: receipt, workspace: workspace, session: &session) {
+                                if verdict.verdict == "no", repairs < Agent.repairLimit {
+                                    repairs += 1
+                                    receipt.repairs = repairs
+                                    session.turns[session.turns.count - 1].checks = receipt
+                                    caught("visual_no", verdict.reason, activity: session.activities.last?.id, session: &session)
+                                    session.messages.append(ChatMessage(role: "user", content: VisualJudge.handBack(verdict)))
+                                    try? store.save(session)
+                                    continue
+                                }
+                                if verdict.verdict == "yes", !receipt.unverified.isEmpty {
+                                    receipt.lookedAt = receipt.unverified
+                                    receipt.unverified = []
+                                    session.turns[session.turns.count - 1].checks = receipt
+                                }
+                            }
                         }
                     }
                     // Last, when the user chose a separate reviewer: it reads what this session changed, once, and
@@ -551,6 +598,7 @@ public final class Agent {
                     lastCall = key
                     if inARow > 1, Agent.looping(streak) {
                         repeated = skipRepeat(call, times: inARow, session: &session)
+                        caught("loop", "Skipped a third identical \(call.name) call and stopped the request.", activity: session.activities.last?.id, session: &session)
                         try? store.save(session)
                         break
                     }
@@ -558,6 +606,7 @@ public final class Agent {
                     let readOnly = Agent.readOnly.contains(call.name)
                     if readOnly, let seen = unchangedReads[key], seen.count >= 2 {
                         repeated = skipRepeat(call, times: seen.count + 1, session: &session)
+                        caught("loop", "Skipped a read that came back the same twice with nothing changed, and stopped the request.", activity: session.activities.last?.id, session: &session)
                         try? store.save(session)
                         break
                     }
@@ -569,6 +618,7 @@ public final class Agent {
                     let started = Date(), row = session.activities.count
                     var result = await perform(call, in: workspace, session: &session)
                     let state = row < session.activities.count ? session.activities[row].state : .completed
+                    if row < session.activities.count { noteCaught(call, session.activities[row], session: &session) }
                     if let problem = Agent.stuckProblem(call, key: key, state: state,
                                                         result: row < session.activities.count ? session.activities[row].result : result,
                                                         rejectedPath: rejectedPath, failures: &failures, rejectedPaths: &rejectedPaths) {
@@ -581,11 +631,17 @@ public final class Agent {
                     }
                     // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
                     let returned = result, consecutiveWarning = Agent.looping(streak)
-                    if consecutiveWarning { result += RepeatStop.warning }
+                    if consecutiveWarning {
+                        result += RepeatStop.warning
+                        caught("loop", "Warned the model that a third identical \(call.name) call would not run.", activity: session.activities.last?.id, session: &session)
+                    }
                     if readOnly, state == .completed {
                         let count = unchangedReads[key].map { $0.result == returned ? $0.count + 1 : 1 } ?? 1
                         unchangedReads[key] = (returned, count)
-                        if count == 2, !consecutiveWarning { result += "\n\n" + RepeatStop.unchangedReadWarning }
+                        if count == 2, !consecutiveWarning {
+                            result += "\n\n" + RepeatStop.unchangedReadWarning
+                            caught("loop", "Warned the model that it was reading \(call.name) again with nothing changed.", activity: session.activities.last?.id, session: &session)
+                        }
                     } else if state == .completed, !readOnly {
                         // Any completed change, command or other non-read step is progress: earlier reads may now differ.
                         unchangedReads.removeAll()
@@ -642,6 +698,10 @@ public final class Agent {
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
         try? store.save(session)
+        // The model's track record learns from every run.
+        if session.turns.count > turnsBefore {
+            ModelRecords.recordRun(session, turn: session.turns.count - 1, key: ModelRecords.key(for: model, home: home), name: model.name, peakPromptTokens: peakPrompt, home: home)
+        }
     }
 
     /// Builds a single-page offline store with the catalog component, and checks it. Returns false, having changed
@@ -781,13 +841,16 @@ public final class Agent {
     }
 
     func perform(_ call: ToolCall, in workspace: Workspace, session: inout Session) async -> String {
-        let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+        var arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+        // "/workspace/index.html", "/" and the project's absolute path all mean the project: they are read as relative paths.
+        let corrected = Agent.correctPaths(&arguments, workspace: workspace)
         func text(_ key: String) -> String? { arguments[key] as? String }
         let subject = Agent.subject(of: call, arguments: arguments)
         rejectedPath = false
         var activity = Activity(tool: call.name, subject: subject, state: .running, result: "")
         session.activities.append(activity)
         emit(.activityStarted(activity))
+        for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
         func finish(_ state: Activity.State, _ result: String) -> String {
             activity.state = state; activity.result = String(result.prefix(8000))
             session.activities[session.activities.count - 1] = activity
@@ -813,9 +876,11 @@ public final class Agent {
                 return finish(.completed, listing.paths.isEmpty ? "No files." : listing.paths.joined(separator: "\n") + (listing.truncated ? "\n[Listing clipped at 800 files.]" : ""))
             case "read_file":
                 guard let path = text("path") else { throw MasonError("read_file needs a path.") }
+                if let size = try workspace.data(path)?.count, size > Workspace.maxFileBytes {
+                    throw MasonError("\(path) is larger than 2 MiB. " + Agent.readRest(from: 1))
+                }
                 let content = try workspace.read(path)
-                let numbered = content.split(separator: "\n", omittingEmptySubsequences: false).enumerated().map { "\($0.offset + 1)\t\($0.element)" }.joined(separator: "\n")
-                return finish(.completed, numbered.count > 60_000 ? String(numbered.prefix(60_000)) + "\n[File clipped.]" : numbered)
+                return finish(.completed, Agent.numbered(content))
             case "search_files", "search_next":
                 let query: String, skip: Int
                 if call.name == "search_next" {
@@ -838,9 +903,7 @@ public final class Agent {
                 if call.name == "edit_file" {
                     guard let before, let old = text("old_text"), let new = text("new_text"), !old.isEmpty else { throw MasonError("edit_file needs an existing file, old_text and new_text.") }
                     let occurrences = before.components(separatedBy: old).count - 1
-                    guard occurrences == 1 else {
-                        throw MasonError(occurrences == 0 ? "old_text was not found in \(path). Read the file again and copy the passage exactly." : "old_text matches \(occurrences) places in \(path). Include more surrounding lines so it matches once.")
-                    }
+                    guard occurrences == 1 else { throw MasonError(Agent.snippetProblem(old, occurrences: occurrences, path: path)) }
                     after = before.replacingOccurrences(of: old, with: new)
                 } else {
                     guard let content = text("content") else { throw MasonError("write_file needs content.") }

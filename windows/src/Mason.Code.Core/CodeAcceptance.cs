@@ -38,6 +38,10 @@ public sealed class CodeAcceptancePlan
     public int? FirstActivity { get; set; }
     public string? VerifiedRevision { get; set; }
     public string? VisualRevision { get; set; }
+    /// <summary>The visual check on <see cref="VisualRevision"/>: yes, no, unsure or skipped (no model reads images).</summary>
+    public string? VisualVerdict { get; set; }
+    public string? VisualReason { get; set; }
+    public string? VisualJudgeModel { get; set; }
     public bool LiteralRequirements {get;set;}
     public string? IndependentReviewPage {get;set;}
     public bool Storefront {get;set;}
@@ -358,8 +362,41 @@ public static class CodeAcceptance
         }
         plan.VerifiedRevision=revision;
     }
-    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(r =>
-        $"{(r.Passed ? "PASS" : "UNVERIFIED")} · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}"));
+    /// <summary>One line per result. PASS and FAIL are checks that ran; FAIL says what was expected and what was observed.
+    /// UNVERIFIED is kept for a check that could not be run at all.</summary>
+    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(ReceiptLine));
+    internal static string ReceiptLine(AcceptanceResult r)
+    {
+        if (r.Passed) return $"PASS · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}";
+        if (!Ran(r)) return $"UNVERIFIED · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}";
+        var expected = r.Check.Kind switch
+        {
+            "browser_click" => $"clicking '{r.Check.Target}' shows '{r.Check.Expected}'",
+            "browser_flow" => "every step of the scenario passes",
+            "python_test" => $"{r.Check.Expected} passes",
+            _ => r.Check.Expected
+        };
+        // A browser failure's detail starts "<path> · <expected> · <what happened>"; keep only what happened after the page.
+        var observed = r.Detail;
+        var lead = r.Check.Path + " · " + r.Check.Expected + " · ";
+        if (r.Check.Path.Length > 0 && observed.StartsWith(lead, StringComparison.Ordinal)) observed = r.Check.Path + " · " + observed[lead.Length..];
+        else if (r.Check.Kind == "browser_click" && observed.StartsWith(r.Check.Path + " · click '", StringComparison.Ordinal))
+        {
+            int cut = observed.IndexOf(" · ", r.Check.Path.Length + 3, StringComparison.Ordinal);
+            if (cut > 0) observed = r.Check.Path + observed[cut..];
+        }
+        return $"FAIL · {r.Check.Feature} [{r.Check.Kind}] · expected: {expected} · observed: {observed}";
+    }
+    /// <summary>False for a requirement no check covers and for a check that needs permission it did not get.</summary>
+    internal static bool Ran(AcceptanceResult r) => r.Check.Kind != "unverified" &&
+        !r.Detail.StartsWith("Browser verification requires Auto or approval", StringComparison.Ordinal) &&
+        !r.Detail.StartsWith("Use Auto to run this isolated Python acceptance check", StringComparison.Ordinal);
+    /// <summary>An unverified requirement that is about how the page looks, so a model that looks at the page can settle it.</summary>
+    internal static bool Visual(AcceptanceCheck check) => check.Kind == "unverified" && !check.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal) &&
+        Regex.IsMatch(check.Feature, @"\b(?:look|looks|visual\w*|colou?r\w*|style\w*|styling|design\w*|theme\w*|layout|font\w*|typograph\w*|background|dark|light|modern|clean|beautiful|pretty|polish\w*|responsive|align\w*|spacing|centered|centred|grid|card\w*|icon\w*|image\w*|logo|animation\w*|animated|gradient\w*|shadow\w*|border\w*|rounded|bold|visible|display\w*|appear\w*|shows?)\b", RegexOptions.IgnoreCase);
+    /// <summary>The result for an unverified visual requirement that a model looked at and accepted.</summary>
+    internal static AcceptanceResult Looked(AcceptanceCheck check, string judge, string reason) =>
+        new(check, true, $"checked by looking · {judge} looked at the page at 1280px and said it matches: {reason}");
     internal static string Describe(AcceptanceCheck check)
     {
         if(check.Kind!="browser_flow" || check.Steps==null)return JsonSerializer.Serialize(check);

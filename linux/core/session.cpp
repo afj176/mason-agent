@@ -108,12 +108,103 @@ ChatMessage message_from_json(const json& item) {
     return message;
 }
 
+namespace {
+json caught_json(const std::vector<Caught>& entries) {
+    json list = json::array();
+    for (const Caught& entry : entries) {
+        json item = {{"kind", entry.kind}, {"at", entry.at}, {"detail", entry.detail}};
+        if (!entry.activity_id.empty()) item["activityId"] = entry.activity_id;
+        list.push_back(std::move(item));
+    }
+    return list;
+}
+std::vector<Caught> caught_from_json(const json& list) {
+    std::vector<Caught> entries;
+    if (!list.is_array()) return entries;
+    for (const json& item : list) {
+        if (item.is_object() && item.value("kind", "") != "") entries.push_back({item.value("kind", ""), item.value("activityId", ""), item.value("at", now_iso()), item.value("detail", "")});
+    }
+    return entries;
+}
+}  // namespace
+
+namespace caught {
+namespace {
+struct KindWords {
+    const char* kind;
+    const char* label;
+    const char* one;
+    const char* many;
+};
+const KindWords kWords[] = {
+    {"loop", "Stopped a loop", "loop stopped", "loops stopped"},
+    {"script_error", "Caught a JavaScript error", "JavaScript error", "JavaScript errors"},
+    {"check_failed", "Handed back a failed check", "failed check handed back", "failed checks handed back"},
+    {"visual_no", "Visual check said no", "visual check said no", "visual checks said no"},
+    {"early_finish", "Rejected an early finish", "early finish rejected", "early finishes rejected"},
+    {"format", "Fixed a malformed reply", "malformed reply fixed", "malformed replies fixed"},
+    {"recovered_call", "Recovered a tool call", "tool call recovered", "tool calls recovered"},
+    {"escaped_write", "Refused an escaped write", "escaped write refused", "escaped writes refused"},
+    {"path", "Corrected a path", "path corrected", "paths corrected"},
+    {"stale_edit", "Made it re-read a changed file", "re-read of a changed file", "re-reads of changed files"},
+    {"regression", "Blocked a change that broke a check", "change that broke a check blocked", "changes that broke a check blocked"},
+    {"type_note", "Reported type errors", "type error report", "type error reports"},
+    {"compaction", "Compacted the context", "compaction", "compactions"},
+};
+const KindWords* words(const std::string& kind) {
+    for (const KindWords& item : kWords) {
+        if (kind == item.kind) return &item;
+    }
+    return nullptr;
+}
+}  // namespace
+
+const std::vector<std::string>& kinds() {
+    static const std::vector<std::string> list = [] {
+        std::vector<std::string> names;
+        for (const KindWords& item : kWords) names.push_back(item.kind);
+        return names;
+    }();
+    return list;
+}
+
+std::string label(const std::string& kind) {
+    const KindWords* found = words(kind);
+    return found ? found->label : kind;
+}
+
+std::string counted(const std::string& kind, int count) {
+    const KindWords* found = words(kind);
+    return std::to_string(count) + " " + (found ? (count == 1 ? found->one : found->many) : kind);
+}
+
+std::vector<std::pair<std::string, int>> breakdown(const std::vector<Caught>& entries) {
+    std::vector<std::pair<std::string, int>> rows;
+    for (const std::string& kind : kinds()) {
+        const int count = static_cast<int>(std::count_if(entries.begin(), entries.end(), [&](const Caught& entry) { return entry.kind == kind; }));
+        if (count > 0) rows.emplace_back(kind, count);
+    }
+    return rows;
+}
+
+std::string outcome(const std::vector<Caught>& entries) {
+    if (entries.empty()) return "";
+    std::vector<std::string> parts;
+    for (const auto& [kind, count] : breakdown(entries)) parts.push_back(counted(kind, count));
+    return "Mason caught " + std::to_string(entries.size()) + ": " + join(parts, ", ");
+}
+}  // namespace caught
+
 json to_json(const Session& session) {
     json messages = json::array();
     for (const ChatMessage& message : session.messages) messages.push_back(message_json(message));
     json activities = json::array();
     for (const Activity& activity : session.activities) {
-        activities.push_back({{"id", activity.id}, {"tool", activity.tool}, {"subject", activity.subject}, {"state", activity.state}, {"result", activity.result}});
+        json item = {{"id", activity.id}, {"tool", activity.tool}, {"subject", activity.subject}, {"state", activity.state}, {"result", activity.result}};
+        if (!activity.image.empty()) item["image"] = activity.image;
+        if (!activity.verdict.empty()) item["verdict"] = activity.verdict;
+        if (!activity.judge.empty()) item["judge"] = activity.judge;
+        activities.push_back(std::move(item));
     }
     json turns = json::array();
     for (const Turn& turn : session.turns) {
@@ -142,7 +233,13 @@ json to_json(const Session& session) {
                                    {"steps", check.steps}, {"application", check.application}, {"state", result.state}, {"detail", result.detail}});
             }
             saved["checks"] = {{"results", results}, {"unverified", turn.checks->unverified}, {"repairs", turn.checks->repairs}};
+            if (!turn.checks->looked.empty()) saved["checks"]["looked"] = turn.checks->looked;
         }
+        if (turn.planned_checks > 0) saved["plannedChecks"] = turn.planned_checks;
+        if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
+        if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
+        if (turn.compactions > 0) saved["compactions"] = turn.compactions;
+        if (turn.peak_prompt_tokens > 0) saved["peakPromptTokens"] = turn.peak_prompt_tokens;
         turns.push_back(std::move(saved));
     }
     json result = {{"version", 1}, {"id", session.id}, {"title", session.title}, {"workspace", session.workspace},
@@ -154,6 +251,8 @@ json to_json(const Session& session) {
     if (!session.reasoning.empty()) result["reasoning"] = session.reasoning;
     if (!session.network.empty()) result["network"] = session.network;
     if (session.compactions > 0) result["compactions"] = session.compactions;
+    if (!session.caught.empty()) result["caught"] = caught_json(session.caught);
+    if (session.tokens_per_second > 0) result["tokensPerSecond"] = session.tokens_per_second;
     if (!session.automatic_compaction) result["automaticCompaction"] = false;
     if (!session.pending_input.empty()) {
         result["pendingInput"] = json::array();
@@ -201,6 +300,8 @@ Session session_from_json(const json& value) {
     session.reasoning = value.value("reasoning", "");
     session.compactions = value.value("compactions", 0);
     session.automatic_compaction = value.value("automaticCompaction", true);
+    session.caught = caught_from_json(value.value("caught", json::array()));
+    if (value.contains("tokensPerSecond") && value["tokensPerSecond"].is_number()) session.tokens_per_second = value["tokensPerSecond"].get<double>();
     for (const json& item : value.value("pendingInput", json::array())) {
         if (item.is_object()) session.pending_input.push_back({item.value("id", new_id()), item.value("text", ""), item.value("steer", false)});
     }
@@ -233,7 +334,11 @@ Session session_from_json(const json& value) {
     for (const json& item : value.value("messages", json::array())) session.messages.push_back(message_from_json(item));
     for (const json& item : value.value("archived", json::array())) session.archived.push_back(message_from_json(item));
     for (const json& item : value.value("activities", json::array())) {
-        session.activities.push_back({item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")});
+        Activity activity{item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")};
+        activity.image = item.value("image", "");
+        activity.verdict = item.value("verdict", "");
+        activity.judge = item.value("judge", "");
+        session.activities.push_back(std::move(activity));
     }
     for (const json& item : value.value("turns", json::array())) {
         Turn turn;
@@ -242,6 +347,11 @@ Session session_from_json(const json& value) {
         turn.answer = item.value("answer", "");
         turn.undone = item.value("undone", false);
         turn.first_activity = item.value("firstActivity", size_t{0});
+        turn.planned_checks = item.value("plannedChecks", 0);
+        turn.caught = caught_from_json(item.value("caught", json::array()));
+        turn.steps_saved = item.value("stepsSaved", 0);
+        turn.compactions = item.value("compactions", 0);
+        turn.peak_prompt_tokens = item.value("peakPromptTokens", 0);
         if (item.contains("verification") && item["verification"].is_object()) {
             const json& saved = item["verification"];
             Verification receipt;
@@ -267,6 +377,7 @@ Session session_from_json(const json& value) {
             DerivedReceipt receipt;
             receipt.unverified = item["checks"].value("unverified", std::vector<std::string>{});
             receipt.repairs = item["checks"].value("repairs", 0);
+            receipt.looked = item["checks"].value("looked", std::vector<std::string>{});
             for (const json& row : item["checks"].value("results", json::array())) {
                 if (!row.is_object()) continue;
                 DerivedCheck check{row.value("unit", 0), row.value("feature", ""), row.value("kind", ""), row.value("path", ""), row.value("target", ""), row.value("expected", ""),

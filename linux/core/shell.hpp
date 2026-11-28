@@ -17,7 +17,23 @@ struct CommandResult {
 
 namespace shell {
 
-constexpr size_t kOutputLimit = 64 * 1024;
+/// A command's output keeps its first and its last kOutputPart bytes; what lies between is replaced with a line
+/// that says how much was left out.
+constexpr size_t kOutputPart = 32 * 1024;
+constexpr size_t kOutputLimit = 2 * kOutputPart;
+
+/// Collects output as it arrives, keeping the head and the tail. `text()` is what the model reads.
+class OutputKeeper {
+public:
+    void add(const char* data, size_t count);
+    bool clipped() const { return total_ > kOutputLimit; }
+    size_t total() const { return total_; }
+    /// The head, then "[… N KiB omitted …]" and the tail when the output was longer than both together.
+    std::string text() const;
+private:
+    std::string head_, tail_;
+    size_t total_ = 0;
+};
 
 /// The shell commands run in: bash, else sh.
 std::string path();

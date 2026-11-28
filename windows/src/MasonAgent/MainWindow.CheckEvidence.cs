@@ -40,7 +40,10 @@ public sealed partial class MainWindow
             }
         }
         bool allPassed = plan.Checks.Count > 0 && passed == plan.Checks.Count;
-        string count = $"{passed} of {plan.Checks.Count} checks passed";
+        // When no check ran at all the request stopped before checking; "0 of N passed" would read as N failures.
+        string count = plan.Results.Count == 0 && plan.Checks.Count > 0
+            ? $"{plan.Checks.Count} {(plan.Checks.Count == 1 ? "check" : "checks")} not run · the request stopped before checking"
+            : $"{passed} of {plan.Checks.Count} checks passed";
         bool browserVerified = allPassed && plan.Results.Count > 0 && plan.Results.All(r =>
             r.Check.Kind.StartsWith("browser_", StringComparison.Ordinal) && r.Detail.Contains(" · Edge ", StringComparison.Ordinal));
         var header = new Grid { ColumnSpacing = 14 };
@@ -61,7 +64,7 @@ public sealed partial class MainWindow
             }
             if (view == CodeWorkspaceView.Workbench && allPassed)
                 header.Children.Add(MascotImage(PoseChecks, 96, "checks passed"));
-            else if (view == CodeWorkspaceView.Workbench && plan.Checks.Count > 0)
+            else if (view == CodeWorkspaceView.Workbench && plan.Checks.Count > 0 && plan.Results.Count > 0)
                 header.Children.Add(MascotImage(PoseFailed, 80, "a check failed"));
             else if (view == CodeWorkspaceView.Notebook && allPassed)
             {

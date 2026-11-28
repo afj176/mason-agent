@@ -274,6 +274,38 @@ public final class ModelServer {
         self.model = model; self.endpoint = endpoint; self.context = context; self.log = log; self.runFile = runFile; self.process = process
     }
     public var isRunning: Bool { process.isRunning }
+    /// Where the watcher writes the server's own process id.
+    var pidFile: URL { URL(fileURLWithPath: runFile.path + ".pid") }
+
+    /// The watcher shell the server runs under. It stops the server within half a second when the run file is removed
+    /// (a normal stop) or when the app or command line that owns it goes away, and writes the server's process id
+    /// beside the run file so its memory can be measured.
+    static let watcher = "run=\"$1\"; shift; \"$@\" & child=$!; echo $child > \"$run.pid\"; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; done; kill -9 $child 2>/dev/null; rm -f \"$run\" \"$run.pid\"; wait $child 2>/dev/null"
+
+    /// Measures a process's memory in bytes. Tests set their own.
+    public static var measureBytes: (Int32) -> UInt64? = ModelServer.footprint
+
+    /// The memory the process in `pidFile` uses, in GiB, or nil when it cannot be read.
+    static func measuredGiB(pidFile: URL, measure: (Int32) -> UInt64?) -> Double? {
+        guard let text = try? String(contentsOf: pidFile, encoding: .utf8), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0,
+              let bytes = measure(pid), bytes > 0 else { return nil }
+        return Double(bytes) / ModelMemory.gib
+    }
+
+    /// A process's physical footprint, which on Apple silicon includes its Metal (GPU) allocations; its resident size
+    /// when the footprint is not reported. nil where the system has no such reading.
+    public static func footprint(_ pid: Int32) -> UInt64? {
+        #if os(macOS)
+        var info = rusage_info_v4()
+        let read = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        guard read == 0 else { return nil }
+        return info.ri_phys_footprint > 0 ? info.ri_phys_footprint : (info.ri_resident_size > 0 ? info.ri_resident_size : nil)
+        #else
+        return nil
+        #endif
+    }
     /// Removing the run file tells the watcher to stop the server; see `start`.
     public func stop() { try? FileManager.default.removeItem(at: runFile) }
     deinit { stop() }
@@ -288,6 +320,25 @@ public final class ModelServer {
     /// waiting for the server to list the model) and ready.
     public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
+        let key = ModelRecords.key(file: model.path), size = context ?? (model.transformers ? 8192 : MemoryFit.context(weights: model.bytes))
+        do {
+            let server = try await startServer(model, runtime: runtime, context: context, cpuOnly: cpuOnly, stage: stage, progress: progress)
+            // Every start goes on the model's record, and what the server declares about the model is read once now.
+            ModelKeys.register(server.endpoint, file: model.path)
+            // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
+            ModelRecords.recordStart(key: key, name: model.name, context: server.context, memoryGiB: measuredGiB(pidFile: server.pidFile, measure: measureBytes))
+            if let declared = await ModelAbilities.fromServer(server.endpoint) { ModelAbilities.remember(declared, key: key) }
+            return server
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            ModelRecords.recordStart(key: key, name: model.name, context: size, error: (error as? MasonError)?.description ?? error.localizedDescription)
+            throw error
+        }
+    }
+
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, stage: @escaping (ModelStartStage) -> Void,
+                            progress: @escaping (String) -> Void) async throws -> ModelServer {
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
         if model.transformers {
@@ -308,7 +359,7 @@ public final class ModelServer {
         // crash. It uses SIGKILL because a child can inherit a signal mask that blocks the polite signals.
         let runFile = folder.appendingPathComponent(alias + ".run")
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
-        let watcher = "run=\"$1\"; shift; \"$@\" & child=$!; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; done; kill -9 $child 2>/dev/null; rm -f \"$run\"; wait $child 2>/dev/null"
+        let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         var arguments = ["-c", watcher, "mason-model", runFile.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
         if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
@@ -347,7 +398,7 @@ public final class ModelServer {
         let log = folder.appendingPathComponent(alias + ".log"), manifest = folder.appendingPathComponent(alias + ".json"), runFile = folder.appendingPathComponent(alias + ".run")
         _ = FileManager.default.createFile(atPath: log.path, contents: nil)
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
-        let watcher = "run=\"$1\"; shift; \"$@\" & child=$!; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; done; kill -9 $child 2>/dev/null; rm -f \"$run\"; wait $child 2>/dev/null"
+        let watcher = ModelServer.watcher
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", watcher, "mason-model", runFile.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: context ?? 8192, manifest: manifest)

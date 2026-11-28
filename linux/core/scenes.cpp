@@ -15,7 +15,7 @@ const std::set<std::string> kRead = {"read_file", "open_file", "read_lines", "li
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
                                         "terminal_stop", "run_workflow", "verify_acceptance"};
-const std::set<std::string> kPage = {"open_preview", "check_page", "desktop_visual", "desktop_observe", "desktop_act"};
+const std::set<std::string> kPage = {"open_preview", "check_page", "visual_check", "desktop_visual", "desktop_observe", "desktop_act"};
 /// The calls whose subject is the project path they worked on (call_subject puts a path before a query).
 const std::set<std::string> kPathTools = {"read_file", "open_file", "read_lines", "list_files", "edit_file", "write_file", "apply_edits", "inspect_symbol", "open_preview", "check_page"};
 /// The calls that start a program: their scene is labelled "Ran …".
@@ -211,7 +211,7 @@ CommandSummary command(const Activity& activity) {
         output = match.suffix().str();
     }
     summary.output = output;
-    summary.truncated = output.find("[Output clipped at 64 KiB.]") != std::string::npos || activity.result.size() >= 8000;
+    summary.truncated = output.find("[Output clipped at 64 KiB.]") != std::string::npos || output.find(" KiB omitted …]") != std::string::npos || activity.result.size() >= 8000;
 
     static const std::regex passed(R"((\d+)\s+(?:tests?\s+)?passed|passed:?\s+(\d+))", std::regex::icase);
     static const std::regex failed_count(R"((\d+)\s+(?:tests?\s+)?failed|failed:?\s+(\d+))", std::regex::icase);
@@ -355,6 +355,25 @@ std::string end_facts(size_t files, int added, int removed, int commands, size_t
     if (commands > 0) facts.push_back(plural(static_cast<size_t>(commands), "command", "commands"));
     facts.push_back(plural(steps, "step", "steps"));
     return join(facts, " · ");
+}
+
+}  // namespace mason::scenes
+
+namespace mason::scenes {
+
+std::string checks_line(const Turn& turn) {
+    if (turn.checks) {
+        const auto& results = turn.checks->results;
+        const size_t ran = static_cast<size_t>(std::count_if(results.begin(), results.end(), [](const DerivedResult& result) { return result.state != "notRun"; }));
+        const size_t passed = static_cast<size_t>(std::count_if(results.begin(), results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
+        std::string line;
+        if (ran == 0) line = plural(results.size(), "check not run", "checks not run") + " · no browser on this computer";
+        else line = std::to_string(passed) + " of " + plural(results.size(), "check passed", "checks passed");
+        if (!turn.checks->looked.empty()) line += " · " + plural(turn.checks->looked.size(), "requirement checked by looking", "requirements checked by looking");
+        return line;
+    }
+    if (turn.planned_checks > 0) return plural(static_cast<size_t>(turn.planned_checks), "check not run", "checks not run") + " · the request stopped before checking";
+    return "";
 }
 
 }  // namespace mason::scenes

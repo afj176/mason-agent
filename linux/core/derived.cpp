@@ -205,6 +205,7 @@ std::string summary(const DerivedReceipt& receipt) {
     const std::string count = std::to_string(ran) + (ran == 1 ? " requirement" : " requirements");
     std::string text = ran == 0 ? "Mason's own checks could not run here" : failed == 0 ? "Mason checked " + count + " itself: all hold" : "Mason checked " + count + " itself: " + std::to_string(failed) + " failed";
     if (!receipt.unverified.empty()) text += " · " + std::to_string(receipt.unverified.size()) + " had no check it could run";
+    if (!receipt.looked.empty()) text += " · " + std::to_string(receipt.looked.size()) + " checked by looking";
     if (receipt.repairs > 0) text += " · handed back " + std::to_string(receipt.repairs) + (receipt.repairs == 1 ? " time" : " times");
     return text;
 }
@@ -215,6 +216,7 @@ std::string report(const DerivedReceipt& receipt) {
         text += std::string("\n") + (result.state == "passed" ? "PASSED " : result.state == "failed" ? "FAILED " : "NOT RUN ") + description(result.check) + (result.detail.empty() ? "" : "\n  " + result.detail);
     }
     for (const std::string& unit : receipt.unverified) text += "\nNO CHECK " + unit;
+    for (const std::string& unit : receipt.looked) text += "\nCHECKED BY LOOKING " + unit;
     return text;
 }
 

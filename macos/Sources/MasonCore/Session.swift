@@ -50,6 +50,8 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var state: State
     public var result: String
     public var at = Date()
+    /// A picture Mason took for this call, such as the page a visual check looked at.
+    public var screenshot: String? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }
@@ -217,6 +219,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var verification: Verification?
     /// Set in Auto when Mason worked out checks from the request and ran them itself.
     public var checks: DerivedReceipt?
+    /// What Mason caught and set right during this request.
+    public var caught: [Caught]?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }
@@ -263,6 +267,12 @@ public struct Session: Codable, Identifiable {
     /// setting existed, is on.
     public var automaticCompaction: Bool?
     public var compactsAutomatically: Bool { automaticCompaction ?? true }
+    /// Everything Mason caught and set right in this session, oldest first.
+    public var caught: [Caught]?
+    /// The context window the model had loaded during the latest request, when the server said.
+    public var contextWindow: Int?
+    /// How fast the model wrote its latest reply, from the tokens it reported and the time it took.
+    public var tokensPerSecond: Double?
     public init(workspace: String) { self.workspace = workspace }
 }
 

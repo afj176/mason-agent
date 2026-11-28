@@ -23,6 +23,12 @@ struct ModelPanel: View {
     private var starting: Bool { model.startingPath == item.path }
     private var steps: [Int] { ModelMemory.ladder(profile) }
     private var chosen: Int { steps.contains(tokens) ? tokens : (steps.last(where: { $0 <= tokens }) ?? steps.first ?? 2048) }
+    private var recordKey: String { ModelRecords.key(file: item.path) }
+    private var record: ModelRecord? { ModelRecords.record(recordKey) }
+    private var serverDeclared: DeclaredAbilities? { ModelAbilities.cached(recordKey).flatMap { $0.source == "file" ? nil : $0 } }
+    private var fileDeclared: DeclaredAbilities { ModelAbilities.fromFile(item) }
+    /// The agent's size: 32K when it fits, else the largest of 16K or more that fits.
+    private var agentSize: Int? { ContextAdvice.suggest(steps, profile: profile, memory: reading, record: record) }
 
     static func tone(_ state: FitState) -> Color {
         switch state {
@@ -39,12 +45,15 @@ struct ModelPanel: View {
                 Button(action: back) { Label("Library", systemImage: "chevron.left") }
                     .buttonStyle(.plain).foregroundStyle(Brand.muted)
                 heading
+                abilities
                 if item.startable {
                     ladder
                     fitCard
+                    Text("Here · " + ContextAdvice.note(chosen, profile: profile, memory: reading, record: record))
+                        .font(.caption).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                     if running == nil {
                         HStack {
-                            Text(ModelMemory.recommend(profile, memory: reading).text).font(.callout).foregroundStyle(Brand.muted)
+                            Text(agentSize.map { "Suggested for the agent: \(ModelMemory.label($0))" } ?? ModelMemory.recommend(profile, memory: reading).text).font(.callout).foregroundStyle(Brand.muted)
                             Spacer()
                             Button("Use suggested") { useSuggested() }.controlSize(.small)
                         }
@@ -100,6 +109,57 @@ struct ModelPanel: View {
         }
     }
 
+    /// What the model declares, the jobs it can take, and how it has done here.
+    var abilities: some View {
+        let groups = ModelAbilities.groups(server: serverDeclared, file: fileDeclared)
+        let jobs = ModelJobs.states(readsImages: ModelAbilities.readsImages(server: serverDeclared, file: fileDeclared), toolCalls: serverDeclared?.toolCalls ?? fileDeclared.toolCalls, record: record)
+        let rows = TrackRecord.rows(record)
+        return VStack(alignment: .leading, spacing: 10) {
+            ForEach(groups, id: \.source) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(group.source).font(.caption).foregroundStyle(Brand.muted)
+                    FlowChips(chips: group.chips)
+                }
+            }
+            if item.role == .embeddings || item.role == .reranker {
+                Text(item.roleLabel + " · " + ModelAbilities.guessedFromName).font(.caption).foregroundStyle(Brand.muted)
+            }
+            if item.startable {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Jobs").font(.caption).foregroundStyle(Brand.muted)
+                    ForEach(jobs, id: \.name) { job in
+                        HStack {
+                            Text(job.name)
+                            Spacer()
+                            Text(job.state).foregroundStyle(job.possible ? Brand.ink : Brand.muted)
+                        }
+                        .font(.callout)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(TrackRecord.title(record)).font(.caption).foregroundStyle(Brand.muted)
+                    ForEach(rows, id: \.label) { row in
+                        HStack(spacing: 8) {
+                            Text(row.label).font(.callout).frame(width: 150, alignment: .leading)
+                            if let fraction = row.fraction {
+                                GeometryReader { geometry in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Brand.track)
+                                        Capsule().fill(Brand.accent).frame(width: geometry.size.width * fraction)
+                                    }
+                                }
+                                .frame(height: 6)
+                                .accessibilityHidden(true)
+                            } else { Spacer() }
+                            Text(row.text).font(.caption).foregroundStyle(Brand.muted).frame(width: 70, alignment: .trailing)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+            }
+        }
+    }
+
     var status: String {
         if let running { return "Running · \(running.endpoint.url)" }
         if starting { return "Starting · \(model.startStage?.rawValue ?? "inspect")" }
@@ -129,7 +189,8 @@ struct ModelPanel: View {
                     Button { tokens = step } label: {
                         VStack(spacing: 3) {
                             Text(ModelMemory.label(step)).font(.system(size: 15, weight: .bold))
-                            Text(ModelMemory.stepMemory(fit)).font(.caption).monospacedDigit()
+                            // A figure only where it is a real estimate for that size; otherwise none is repeated across sizes.
+                            Text(profile.isUnknown ? "—" : ModelMemory.stepMemory(fit)).font(.caption).monospacedDigit()
                                 .foregroundStyle(cpu || running != nil ? Brand.muted : Self.tone(fit.state))
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -265,6 +326,28 @@ struct ModelPanel: View {
 
     func useSuggested() {
         let suggestion = ModelMemory.recommend(profile, memory: reading)
+        if let agentSize { tokens = agentSize; cpu = false; return }
         tokens = suggestion.context; cpu = !suggestion.gpu
+    }
+}
+
+/// Small outlined chips that wrap onto more lines when they do not fit.
+struct FlowChips: View {
+    let chips: [String]
+
+    var body: some View {
+        // Three to a row keeps long chips readable at the panel's width.
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(stride(from: 0, to: chips.count, by: 3)), id: \.self) { start in
+                HStack(spacing: 6) {
+                    ForEach(chips[start..<min(chips.count, start + 3)], id: \.self) { chip in
+                        Text(chip).font(.caption).fontWeight(.semibold)
+                            .foregroundStyle(chip == ModelAbilities.notDeclared ? Brand.muted : Brand.ink)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .overlay(Capsule().strokeBorder(Brand.seam))
+                    }
+                }
+            }
+        }
     }
 }

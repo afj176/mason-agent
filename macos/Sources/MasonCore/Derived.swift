@@ -71,19 +71,32 @@ public struct DerivedReceipt: Codable, Equatable {
     public var unverified: [String]
     /// How many times the model was handed a failed check to fix.
     public var repairs: Int
+    /// Requirements no check covered that a model which reads images looked at on the page and agreed with.
+    public var lookedAt: [String]? = nil
+    /// True while the checks are worked out but not run yet; still true when the request stopped before checking.
+    public var waiting: Bool? = nil
     public var passed: Bool { results.allSatisfy { $0.state != "failed" } }
 
+    /// The checks of a plan before Mason has run them.
+    public static func waiting(_ plan: DerivedPlan) -> DerivedReceipt {
+        var receipt = DerivedReceipt(results: plan.checks.map { DerivedResult(check: $0, state: "notRun", detail: "") }, unverified: plan.unverified, repairs: 0)
+        receipt.waiting = true
+        return receipt
+    }
+
     public var summary: String {
+        if waiting == true { return "\(results.count) check\(results.count == 1 ? "" : "s") not run · the request stopped before checking" }
         let failed = results.filter { $0.state == "failed" }.count, ran = results.filter { $0.state != "notRun" }.count
         var text = ran == 0 ? "Mason's own checks could not run here" : failed == 0 ? "Mason checked \(ran) requirement\(ran == 1 ? "" : "s") itself: all hold" : "Mason checked \(ran) requirement\(ran == 1 ? "" : "s") itself: \(failed) failed"
         if !unverified.isEmpty { text += " · \(unverified.count) had no check it could run" }
+        if let looked = lookedAt, !looked.isEmpty { text += " · \(looked.count) checked by looking" }
         if repairs > 0 { text += " · handed back \(repairs) time\(repairs == 1 ? "" : "s")" }
         return text
     }
 
     public var report: String {
         ([summary + "."] + results.map { "\($0.state == "passed" ? "PASSED" : $0.state == "failed" ? "FAILED" : "NOT RUN") \($0.check.description)" + ($0.detail.isEmpty ? "" : "\n  " + $0.detail) }
-            + unverified.map { "NO CHECK \($0)" }).joined(separator: "\n")
+            + unverified.map { "NO CHECK \($0)" } + (lookedAt ?? []).map { "BY LOOKING \($0)" }).joined(separator: "\n")
     }
 }
 

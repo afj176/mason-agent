@@ -10,6 +10,57 @@
 
 namespace mason::app {
 
+void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job) {
+    if (!controller.endpoint) return;
+    std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*controller.endpoint));
+    if (!declared) declared = abilities::read_server(*controller.endpoint);
+    const std::string warning = records::image_warning(controller.endpoint_name, *declared);
+    if (warning.empty()) return;
+    struct Request {
+        Controller* controller;
+        std::vector<records::ImageCandidate> candidates;
+    };
+    auto* request = new Request{&controller, records::image_models(controller.local_models, job)};
+    if (request->candidates.size() > 3) request->candidates.resize(3);
+    std::string body = warning;
+    if (request->candidates.empty()) body += "\n\nNo model on this computer declares image input. Models can find one that does.";
+    else {
+        body += "\n\nModels here that read images:";
+        for (const records::ImageCandidate& item : request->candidates) body += "\n• " + item.model.name + " · " + item.state;
+    }
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* asked = static_cast<Request*>(data);
+        const std::string said = response;
+        if (!starts_with(said, "use-")) return;
+        const size_t index = static_cast<size_t>(std::atoi(said.c_str() + 4));
+        if (index < asked->candidates.size()) asked->controller->start_model(asked->candidates[index].model);
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<Request*>(data); };
+    const char* heading = "This model doesn't read images";
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(heading, body.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "close", "Not now");
+    for (size_t i = 0; i < request->candidates.size(); i++) {
+        adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), ("use-" + std::to_string(i)).c_str(), ("Use " + request->candidates[i].model.name).c_str());
+    }
+    if (!request->candidates.empty()) adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "use-0", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "close");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(parent.gobj()));
+#else
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(parent.gobj()));
+    GtkWidget* dialog = adw_message_dialog_new(root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : nullptr, heading, body.c_str());
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "close", "Not now");
+    for (size_t i = 0; i < request->candidates.size(); i++) {
+        adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), ("use-" + std::to_string(i)).c_str(), ("Use " + request->candidates[i].model.name).c_str());
+    }
+    if (!request->candidates.empty()) adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "use-0", ADW_RESPONSE_SUGGESTED);
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "close");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
+}
+
 namespace {
 
 Gtk::Label* line_label(const std::string& text, std::initializer_list<const char*> classes, int width = 46) {
@@ -309,6 +360,11 @@ void MainWindow::fill_tools() {
                         access_tools::set_row(row, toggle->get_active(), workspace, home);
                     } catch (const std::exception& error) {
                         controller_.notice.emit(error.what());
+                    }
+                    // Checking pages by sight and operating windows need a model that reads images.
+                    if (toggle->get_active() && (row.id == "browser" || row.id == "desktop")) {
+                        const std::string job = row.id == "desktop" ? "computerUse" : "visual";
+                        Glib::signal_idle().connect_once([this, job] { advise_images(tools_list_, controller_, job); });
                     }
                     // Counted again once the switch's own handling is over; Settings shows the change too.
                     tools_dirty_ = true;

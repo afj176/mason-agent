@@ -20,6 +20,10 @@ public struct ModelMemoryProfile: Equatable {
     public var basis: String
     /// The parameter count the file declares, such as "7.6B"; empty when it says nothing.
     public var sizeLabel: String
+    /// The exact parameter count in general.parameter_count, when the file has it.
+    public var parameterCount: Double? = nil
+    /// The chat template in tokenizer.chat_template, read up to 256 KiB, when the file has one.
+    public var chatTemplate: String? = nil
 
     public init(weightBytes: Double, kvBytesPerToken: Double, workspaceBytes: Double, workspacePerToken: Double = 0, maxContext: Int, contextDeclared: Bool = true,
                 unknownReason: String? = nil, architecture: String = "", basis: String = "", sizeLabel: String = "") {
@@ -349,11 +353,13 @@ public enum ModelMemory {
         let tensors = try reader.u64(), count = try reader.u64()
         guard tensors > 0, tensors <= 200_000, count <= 100_000 else { throw Invalid() }
 
+        // The chat template is the one long text worth keeping: it says whether the model takes tools and reasons.
+        var templateNext = false
         func text(keep: Bool) throws -> String {
             try reader.bound()
             let size = try reader.u64()
             guard size <= UInt64(max(0, min(headerLimit, reader.length - reader.position))) else { throw Invalid() }
-            if keep, size <= 1024 { return try reader.text(Int(size)) }
+            if keep, size <= 1024 || (templateNext && size <= 256 * 1024) { return try reader.text(Int(size)) }
             reader.skip(Int64(size)); try reader.bound()
             return ""
         }
@@ -394,15 +400,21 @@ public enum ModelMemory {
         for _ in 0..<count {
             let key = try text(keep: true)
             let type = try reader.u32()
-            let keep = key == "general.architecture" || key == "general.size_label" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
+            templateNext = key == "tokenizer.chat_template"
+            let keep = key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "tokenizer.chat_template" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
                 || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
                 || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
                 || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
             let found = try value(type, keep: keep)
+            templateNext = false
             if keep { values[key] = found ?? .text("unsupported array") }
         }
+        var chatTemplate: String?
+        if case .text(let template)? = values["tokenizer.chat_template"], !template.isEmpty { chatTemplate = template }
 
         var architecture = "", sizeLabel = ""
+        var parameterCount: Double?
+        if case .number(let count)? = values["general.parameter_count"], count.isFinite, count > 0 { parameterCount = count }
         if case .text(let name)? = values["general.architecture"] { architecture = name }
         if case .text(let name)? = values["general.size_label"] { sizeLabel = name }
         var declared = false, capacity = 4096
@@ -411,7 +423,10 @@ public enum ModelMemory {
         }
         let weights = Double(parts(of: file).reduce(Int64(0)) { $0 + size($1) })
         func unavailable(_ why: String) -> ModelMemoryProfile {
-            unknown(why, weights: weights, maxContext: capacity, declared: declared, architecture: architecture, sizeLabel: sizeLabel)
+            var profile = unknown(why, weights: weights, maxContext: capacity, declared: declared, architecture: architecture, sizeLabel: sizeLabel)
+            profile.parameterCount = parameterCount
+            profile.chatTemplate = chatTemplate
+            return profile
         }
         guard architectures.contains(architecture) else { return unavailable(unsupportedArchitecture) }
         func number(_ key: String, _ fallback: Double = 0) -> Double {
@@ -435,14 +450,20 @@ public enum ModelMemory {
             }
             let attention = (trunk / interval).rounded(.down), recurrent = trunk - attention
             let stateBytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2
-            return ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + stateBytes,
+            var hybrid = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + stateBytes,
                                       maxContext: capacity, contextDeclared: declared, architecture: architecture,
                                       basis: "Qwen hybrid: \(Int(attention)) full-attention + \(Int(recurrent)) recurrent layers; \(Int(mtp)) optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",
                                       sizeLabel: sizeLabel)
+            hybrid.parameterCount = parameterCount
+            hybrid.chatTemplate = chatTemplate
+            return hybrid
         }
-        return ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75,
-                                  maxContext: capacity, contextDeclared: declared, architecture: architecture,
-                                  basis: "GGUF file size, FP16 KV cache and bounded prompt batching", sizeLabel: sizeLabel)
+        var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75,
+                                         maxContext: capacity, contextDeclared: declared, architecture: architecture,
+                                         basis: "GGUF file size, FP16 KV cache and bounded prompt batching", sizeLabel: sizeLabel)
+        profile.parameterCount = parameterCount
+        profile.chatTemplate = chatTemplate
+        return profile
     }
 
     /// A Transformers folder: safetensors headers for the weights and config.json for the attention geometry.

@@ -16,6 +16,9 @@ public sealed record ModelDownload
     public string Variant { get; init; } = "";
     public string Format { get; init; } = "";
     public string License { get; init; } = "";
+    /// <summary>The Hugging Face card's pipeline_tag and tags at download time (older records have none).</summary>
+    public string PipelineTag { get; init; } = "";
+    public string[] Tags { get; init; } = [];
     public string StorageRoot { get; init; } = "";
     public HubFile[] Files { get; init; } = [];
     public string State { get; init; } = "Queued";
@@ -92,7 +95,7 @@ public sealed class ModelDownloads : IAsyncDisposable
     public bool Busy{get{lock(gate)return !worker.IsCompleted;}}
     public ModelDownload Enqueue(HubRepository repo, HubVariant variant, string destination,Guid? reviewedId=null)
     {
-        var job=new ModelDownload{Id=reviewedId??Guid.NewGuid(),Repository=repo.Id,Revision=repo.Revision,Variant=variant.Name,Format=variant.Format,License=repo.License,StorageRoot=Path.GetFullPath(destination),Files=variant.Files.ToArray()};Validate(job);HubFormat.NoLinks(job.StorageRoot);
+        var job=new ModelDownload{Id=reviewedId??Guid.NewGuid(),Repository=repo.Id,Revision=repo.Revision,Variant=variant.Name,Format=variant.Format,License=repo.License,PipelineTag=repo.PipelineTag,Tags=repo.Tags.ToArray(),StorageRoot=Path.GetFullPath(destination),Files=variant.Files.ToArray()};Validate(job);HubFormat.NoLinks(job.StorageRoot);
         lock(gate)
         {
             if(stopping)throw new InvalidOperationException("Downloads are shutting down.");

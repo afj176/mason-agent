@@ -103,6 +103,8 @@ public:
     fs::path log;
 private:
     ModelServer() = default;
+    static std::unique_ptr<ModelServer> start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
+                                                      const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage);
     static std::unique_ptr<ModelServer> start_transformers(const LocalModel& model, int context, bool cpu_only, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                                            const std::function<void(int)>& stage);
     int pid_ = 0;
@@ -135,6 +137,8 @@ struct HubModel {
     std::vector<std::string> tags;
     std::string task;
     bool gated = false;
+    /// The search listing's own entry (its gguf block, task and tags), so declared abilities show in the list itself.
+    json entry = nullptr;
     bool is_gguf() const;
     /// What the agent could do with this repository. Shown for every result.
     std::string verdict() const;
@@ -152,6 +156,11 @@ struct HubRepository {
     std::string id, revision, license;
     bool gated = false;
     std::vector<HubBuild> builds;
+    /// What the model card declares: its task (pipeline_tag) and tags, kept with a download.
+    std::string pipeline_tag = "";
+    std::vector<std::string> tags = {};
+    /// What the Hugging Face entry declares (its gguf block, task and tags), as JSON, before anything is downloaded.
+    json entry = nullptr;
     /// Best quality first; the first single-file build that fits the memory budget.
     std::optional<HubBuild> suggested(int64_t budget = memory_budget_bytes()) const;
 };

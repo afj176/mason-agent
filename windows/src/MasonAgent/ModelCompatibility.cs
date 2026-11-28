@@ -111,14 +111,16 @@ public static partial class ModelCompatibility
         };
     }
 
-    /// <summary>Role for a local GGUF from its header, falling back to its file name.</summary>
+    /// <summary>Role for a local GGUF from what its header declares. The file name is used only when there is no readable
+    /// header (the library then labels the result "Guessed from the file name").</summary>
     public static AgentRole ClassifyGguf(GgufHeader? header, string name)
     {
+        bool guess = header == null || header.Architecture.Length == 0 && header.Type.Length == 0;
         if (header?.Type == "adapter" || header?.AdapterType.Length > 0) return AgentRole.Adapter;
-        if (header?.Type == "mmproj" || header?.Architecture == "clip" || name.Contains("mmproj", StringComparison.OrdinalIgnoreCase)) return AgentRole.Projector;
-        if (header?.Pooling == 4 || RerankName().IsMatch(name)) return AgentRole.Reranker;
-        if (header?.Architecture is "bert" or "nomic-bert" or "nomic-bert-moe" or "jina-bert-v2" or "jina-bert-v3" or "modern-bert" or "neo-bert" or "t5encoder" || header?.Pooling is > 0 and < 4 || EmbedName().IsMatch(name)) return AgentRole.CodeSearch;
-        if (header?.Architecture is { } a && DraftArchitecture().IsMatch(a) || DraftName().IsMatch(name)) return AgentRole.Draft;
+        if (header?.Type == "mmproj" || header?.Architecture == "clip" || guess && name.Contains("mmproj", StringComparison.OrdinalIgnoreCase)) return AgentRole.Projector;
+        if (header?.Pooling == 4 || guess && RerankName().IsMatch(name)) return AgentRole.Reranker;
+        if (header?.Architecture is "bert" or "nomic-bert" or "nomic-bert-moe" or "jina-bert-v2" or "jina-bert-v3" or "modern-bert" or "neo-bert" or "t5encoder" || header?.Pooling is > 0 and < 4 || guess && EmbedName().IsMatch(name)) return AgentRole.CodeSearch;
+        if (header?.Architecture is { } a && DraftArchitecture().IsMatch(a) || guess && DraftName().IsMatch(name)) return AgentRole.Draft;
         return AgentRole.Implementer;
     }
     /// <summary>Quality hint from the quantization in a file name.</summary>

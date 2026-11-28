@@ -32,11 +32,11 @@ internal static class ModelLadderChecks
 
         var big = new ModelMemoryProfile(16.4 * GiB, 0, 0, 32768, "", "This GGUF architecture needs a runtime-specific memory estimate.");
         var bound = ModelMemory.Assess(big, sample, 2048);
-        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && ModelMemory.Recommend(big, sample) is (false, 2048, "Suggested: CPU · weights exceed free memory"),
+        check(bound.State == ModelFit.TooLarge && !bound.Estimated && ModelLadder.Memory(bound) == "16.4+ GiB" && ModelMemory.Recommend(big, sample) is (false, 16384, "Suggested: CPU · weights exceed free memory"),
             "weights larger than free memory are too large even without a context estimate, and the suggestion is the CPU");
         var small = big with { WeightBytes = 3 * GiB };
-        check(ModelMemory.Assess(small, sample, 2048).State == ModelFit.Unverified && ModelMemory.Recommend(small, sample) is (true, 2048, "Suggested starting point: GPU · 2K · fit unverified"),
-            "weights that fit without a context estimate are unverified, not a promise");
+        check(ModelMemory.Assess(small, sample, 2048).State == ModelFit.Unverified && ModelMemory.Recommend(small, sample) is (true, 16384, "Suggested starting point: GPU · 16K · memory measured when started"),
+            "weights that fit without a context estimate are unverified, not a promise; the agent minimum of 16K is suggested");
         check(ModelLadder.Detail(ModelMemory.Assess(small, sample, 2048), 2048, "lfm3", true).StartsWith("Runs from system RAM."), "the CPU choice explains that system RAM is not checked");
 
         int[] Steps(int max, bool declared = true) => ModelLadder.Steps(new ModelMemoryProfile(1, 1, 1, max, "", ContextDeclared: declared));

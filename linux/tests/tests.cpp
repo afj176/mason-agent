@@ -45,6 +45,7 @@
 #include "policy.hpp"
 #include "mcp.hpp"
 #include "tools.hpp"
+#include "abilities.hpp"
 
 using namespace mason;
 
@@ -4601,13 +4602,407 @@ static void test_update_notices() {
     CHECK(updates::command("", box.home, []() -> std::string { throw Error("timed out"); }) == "Mason could not reach GitHub: timed out");
 }
 
+/// Paths small models use for the project, command output kept at both ends, and errors that say what to do next.
+static void test_harness_fixes() {
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    const std::string root = workspace.root();
+    // A3: "/", "/workspace", "./", the absolute root and paths under them are the project; nothing else absolute is.
+    bool corrected = false;
+    CHECK(workspace.relative_form("/", &corrected) == "." && corrected);
+    CHECK(workspace.relative_form("/workspace", &corrected) == "." && corrected);
+    CHECK(workspace.relative_form("/workspace/src/app.js", &corrected) == "src/app.js" && corrected);
+    CHECK(workspace.relative_form("./", &corrected) == "." && corrected);
+    CHECK(workspace.relative_form(root, &corrected) == "." && corrected);
+    CHECK(workspace.relative_form(root + "/calc.py", &corrected) == "calc.py" && corrected);
+    CHECK(workspace.relative_form("calc.py", &corrected) == "calc.py" && !corrected);
+    CHECK(workspace.relative_form("/workspaces/x", &corrected) == "/workspaces/x" && !corrected);
+    CHECK(workspace.read("/workspace/calc.py") == box.read("calc.py") && workspace.read(root + "/calc.py") == box.read("calc.py"));
+    CHECK(workspace.files("/").paths == workspace.files(".").paths);
+    CHECK_THROWS(workspace.read("/etc/passwd"));
+    CHECK_THROWS(workspace.read(root + "/../outside.txt"));
+
+    SessionStore store(box.home);
+    const auto never = [](const ApprovalRequest&) { return false; };
+    {
+        // Corrected paths work and go on the ledger; they never count toward the two-path-errors stop.
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("read_file", {{"path", "/workspace/calc.py"}}), call("list_files", {{"path", "/"}}), call("write_file", {{"path", root + "/notes/new.txt"}, {"content", "hello\n"}}),
+                         call("read_file", {{"path", "/etc/hostname"}}), call("read_file", {{"path", "calc.py"}}), say("Done.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look around.");
+        CHECK(session.state == "Completed" && session.activities.size() == 5);
+        CHECK(session.activities[0].state == "completed" && session.activities[0].subject == "calc.py" && session.activities[1].state == "completed" && session.activities[2].state == "completed");
+        CHECK(box.read("notes/new.txt") == "hello\n");
+        CHECK(session.activities[3].state == "failed");
+        const auto paths = std::count_if(session.caught.begin(), session.caught.end(), [](const Caught& entry) { return entry.kind == "path"; });
+        CHECK(paths == 4 && session.turns.back().caught.size() == session.caught.size());
+        // The prompt names the workspace root as '.', not the absolute folder.
+        CHECK(model.seen[0][0].content.find("Workspace root is '.'") != std::string::npos && model.seen[0][0].content.find(root) == std::string::npos);
+    }
+
+    // A4: the first and the last 32 KiB are kept, with the size left out between them.
+    const CommandResult big = shell::run("seq 1 40000", workspace, false);
+    CHECK(big.truncated && big.exit_code == 0 && big.output.size() < 70000);
+    CHECK(starts_with(big.output, "1\n2\n3\n") && big.output.find("40000") != std::string::npos && big.output.find(" KiB omitted …]\n") != std::string::npos);
+    shell::OutputKeeper keeper;
+    const std::string head(shell::kOutputPart, 'h'), middle(10 * 1024, 'm'), tail(shell::kOutputPart, 't');
+    keeper.add(head.data(), head.size());
+    keeper.add(middle.data(), middle.size());
+    keeper.add(tail.data(), tail.size());
+    CHECK(keeper.clipped() && keeper.text() == head + "\n[… 10 KiB omitted …]\n" + tail);
+    shell::OutputKeeper small;
+    small.add("abc", 3);
+    CHECK(!small.clipped() && small.text() == "abc");
+    {
+        // Clipped output is not a failure: the command's exit code decides.
+        Session session = store.create(root, Permission::Auto);
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "seq 1 40000"}}), say("Counted.")};
+        Agent agent(store, model, never, [](const AgentEvent&) {});
+        agent.derives_checks = false;
+        agent.set_hooks_need_sandbox(false);
+        if (shell::sandbox_available()) {
+            agent.run(session, "Count.");
+            CHECK(session.activities.size() == 1 && session.activities[0].state == "completed");
+            CHECK(model.seen[1].back().content.find("40000") != std::string::npos && model.seen[1].back().content.find("KiB omitted") != std::string::npos);
+        }
+    }
+
+    // A5: a snippet not found, found several times, or copied with read_file's line numbers each say what to do.
+    box.write("twice.txt", "same\nsame\n");
+    {
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("edit_file", {{"path", "calc.py"}, {"old_text", "return a * b"}, {"new_text", "x"}}), call("edit_file", {{"path", "twice.txt"}, {"old_text", "same"}, {"new_text", "x"}}),
+                         call("edit_file", {{"path", "calc.py"}, {"old_text", "1\tdef add(a, b):\n2\t    return a - b"}, {"new_text", "x"}}),
+                         call("apply_edits", {{"path", "calc.py"}, {"edits", json::array({{{"old_text", "2:     return a - b"}, {"new_text", "x"}}})}}), say("I will read it again.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Fix calc.py.");
+        CHECK(session.activities.size() == 4);
+        CHECK(starts_with(session.activities[0].result, "old_text was not found in calc.py"));
+        CHECK(starts_with(session.activities[1].result, "old_text matches 2 places in twice.txt"));
+        CHECK(starts_with(session.activities[2].result, "old_text starts with line numbers from read_file; copy the text without them"));
+        CHECK(session.activities[3].result.find("old_text starts with line numbers from read_file; copy the text without them") != std::string::npos);
+        CHECK(std::count_if(session.caught.begin(), session.caught.end(), [](const Caught& entry) { return entry.kind == "stale_edit"; }) == 4);
+    }
+    {
+        // A read that is clipped says where to go on with read_lines.
+        std::string lines;
+        for (int i = 1; i <= 4000; i++) lines += "line number " + std::to_string(i) + " with some padding text\n";
+        box.write("long.txt", lines);
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("read_file", {{"path", "long.txt"}}), say("Read.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Read long.txt.");
+        const std::string shown = model.seen[1].back().content;
+        static const std::regex next(R"(\[Read the rest with read_lines start=(\d+) count=200\. The file has 4001 lines\.\])");
+        std::smatch found;
+        CHECK(std::regex_search(shown, found, next));
+        if (!found.empty()) {
+            const int start = std::stoi(found[1].str());
+            CHECK(start > 1 && shown.find(std::to_string(start - 1) + "\tline number " + std::to_string(start - 1) + " ") != std::string::npos && shown.find("\n" + std::to_string(start) + "\t") == std::string::npos);
+        }
+        CHECK(shown.find("[File clipped.]") == std::string::npos);
+    }
+}
+
+/// What models declare, Mason's record of runs, context suggestions and the "Mason caught" ledger.
+static void test_model_abilities_and_records() {
+    // B1: llama.cpp's /props and /v1/models, as two real models answer them.
+    const json qwen_props = json::parse(R"({"default_generation_settings":{"n_ctx":32768},"modalities":{"vision":false,"audio":false},
+        "chat_template_caps":{"supports_tool_calls":true,"supports_tools":true,"supports_parallel_tool_calls":true,"supports_system_role":true}})");
+    const json qwen_models = json::parse(R"({"object":"list","data":[{"id":"qwen2.5-coder-7b-instruct-q4_k_m.gguf","object":"model","meta":{"vocab_type":2,"n_vocab":152064,"n_ctx_train":32768,"n_embd":3584,"n_params":7615616512,"size":4677120000}}]})");
+    const DeclaredAbilities qwen = abilities::parse_llama(qwen_props, qwen_models);
+    CHECK(qwen.vision == false && !qwen.reads_images() && qwen.tool_calls == true && qwen.context_train == 32768 && qwen.parameters == 7615616512LL && qwen.reasoning.empty());
+    const std::vector<AbilityGroup> qwen_chips = abilities::chips(qwen);
+    CHECK(qwen_chips.size() == 1 && qwen_chips[0].source == "Declared by the model file and llama.cpp");
+    CHECK(qwen_chips[0].chips == (std::vector<std::string>{"Calls tools", "Up to 33K context", "7.6B parameters"}));
+    const json inkling_props = json::parse(R"({"modalities":{"vision":true,"audio":false,"video":true},
+        "chat_template_caps":{"supports_tool_calls":true,"reasoning_effort_levels":["none","minimal","low","medium","high","max"]}})");
+    const json inkling_models = json::parse(R"({"data":[{"id":"inkling","meta":{"n_ctx_train":1048576,"n_params":27300000000}}]})");
+    const DeclaredAbilities inkling = abilities::parse_llama(inkling_props, inkling_models);
+    CHECK(inkling.vision == true && inkling.video == true && inkling.audio == false && inkling.reads_images() && inkling.context_train == 1048576);
+    CHECK(inkling.reasoning == (std::vector<std::string>{"none", "minimal", "low", "medium", "high", "max"}));
+    CHECK(abilities::chips(inkling)[0].chips == (std::vector<std::string>{"Reads images", "Reads video", "Calls tools", "Reasoning: minimal, low, medium, high, max", "Up to 1M context", "27.3B parameters"}));
+    CHECK(abilities::context_words(262144) == "262K" && abilities::parameter_words(27300000000LL) == "27.3B" && abilities::parameter_words(494000000) == "494M");
+    // B1b: the chat template declares tool calls and reasoning before a start; levels come only from llama.cpp.
+    CHECK(abilities::read_template("{% if tools %}{{ tools | tojson }}{% endif %}").tools && !abilities::read_template("{% if tools %}{% endif %}").reasoning);
+    CHECK(abilities::read_template("{%- for call in message.tool_calls %}").tools && abilities::read_template("{{ '<think>' }}").reasoning);
+    CHECK(abilities::read_template("{% if enable_thinking %}").reasoning && abilities::read_template("{{ reasoning_effort }}").reasoning);
+    CHECK(!abilities::read_template("{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}").tools && !abilities::read_template("{{ toolsmith }}").tools);
+    // The Hugging Face entry, before any download.
+    const json entry = json::parse(R"({"id":"someone/Qwen3.5-27B-GGUF","pipeline_tag":"image-text-to-text","tags":["gguf","vision","license:apache-2.0","base_model:Qwen/Qwen3.5-27B"],
+        "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"{%- if tools %}{{- tools }}{%- endif %}{%- if enable_thinking %}<think>{%- endif %}","bos_token":"<|endoftext|>"}})");
+    const DeclaredAbilities hub = abilities::parse_hub(entry);
+    CHECK(hub.source == "hub" && hub.parameters == 27320697856LL && hub.context_train == 262144 && hub.architecture == "qwen35" && hub.tool_calls == true && hub.reasons && hub.vision == true);
+    const std::vector<AbilityGroup> hub_chips = abilities::chips(hub);
+    CHECK(hub_chips.size() == 2 && hub_chips[0].source == "Declared by its Hugging Face entry");
+    CHECK(hub_chips[0].chips == (std::vector<std::string>{"Reads images", "Calls tools", "Reasoning", "Up to 262K context", "27.3B parameters"}));
+    CHECK(hub_chips[1].chips == (std::vector<std::string>{"Card: Images and text, Vision"}));
+    CHECK(abilities::parse_hub(json::parse(R"({"pipeline_tag":"any-to-any","tags":["audio"]})")).audio == true && !abilities::parse_hub(json::parse(R"({"pipeline_tag":"text-generation"})")).vision);
+    CHECK(abilities::chip_lines(hub)[0] == "Declared by its Hugging Face entry: Reads images · Calls tools · Reasoning · Up to 262K context · 27.3B parameters");
+    {
+        // A GGUF header's own template, context and parameter count are shown before the model is started.
+        Sandbox files;
+        std::string header = "GGUF";
+        const auto u32 = [&](uint32_t value) { header.append(reinterpret_cast<const char*>(&value), 4); };
+        const auto u64 = [&](uint64_t value) { header.append(reinterpret_cast<const char*>(&value), 8); };
+        const auto text = [&](const std::string& value) { u64(value.size()); header += value; };
+        u32(3);
+        u64(1);
+        u64(4);
+        text("general.architecture"); u32(8); text("llama");
+        text("llama.context_length"); u32(4); u32(131072);
+        text("general.parameter_count"); u32(10); u64(8030261248ULL);
+        text("tokenizer.chat_template"); u32(8); text(std::string(3000, ' ') + "{%- if tools %}{{ tools }}{%- endif %}");
+        const fs::path file = files.project / "Llama-3.1-8B-Q4_K_M.gguf";
+        std::ofstream(file, std::ios::binary) << header;
+        const DeclaredAbilities read = abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home);
+        CHECK(read.source == "file" && read.tool_calls == true && !read.reasons && read.context_train == 131072 && read.parameters == 8030261248LL);
+        CHECK(abilities::chips(read)[0].source == "Declared by the model file" && abilities::chips(read)[0].chips == (std::vector<std::string>{"Calls tools", "Up to 131K context", "8B parameters"}));
+    }
+    // Nothing declared says so; other servers declare their own way.
+    CHECK(abilities::chips(DeclaredAbilities{})[0].chips == (std::vector<std::string>{"Not declared"}));
+    const DeclaredAbilities ollama = abilities::parse_ollama(json::parse(R"({"capabilities":["completion","tools","vision"],"model_info":{"general.architecture":"gemma3","general.parameter_count":4300000000,"gemma3.context_length":131072}})"));
+    CHECK(ollama.source == "ollama" && ollama.vision == true && ollama.tool_calls == true && ollama.parameters == 4300000000LL && ollama.context_train == 131072 && ollama.architecture == "gemma3");
+    const DeclaredAbilities studio = abilities::parse_lmstudio(json::parse(R"({"data":[{"id":"a","type":"llm"},{"id":"b","type":"vlm","capabilities":["tool_use"],"max_context_length":8192}]})"), "b");
+    CHECK(studio.source == "lmstudio" && studio.vision == true && studio.tool_calls == true && studio.context_train == 8192);
+    // The card's task and tags, without format, licence or region tags.
+    CHECK(abilities::meaningful_tags("image-text-to-text", {"gguf", "ocr", "document", "license:apache-2.0", "en", "region:us", "base_model:x/y", "conversational", "imatrix"}) ==
+          (std::vector<std::string>{"Images and text", "OCR", "documents"}));
+    DeclaredAbilities card;
+    card.pipeline_tag = "image-to-text";
+    card.card_tags = {"ocr", "gguf"};
+    CHECK(abilities::chips(card).back().chips == (std::vector<std::string>{"Card: Image to text, OCR"}) && abilities::chips(card).back().source == "Declared by its model card");
+    CHECK(abilities::card_specialty(card) == "Image to text");
+
+    // B2: a job is "Not declared", "Declared · not tried yet", or the record, never "not tried yet" once there is one.
+    std::vector<records::JobState> jobs = records::jobs(qwen, nullptr);
+    CHECK(jobs.size() == 3 && jobs[0].state == "Declared · not tried yet" && jobs[1].state == "Not declared" && !jobs[1].possible && jobs[2].state == "Not declared");
+    CHECK(records::jobs(DeclaredAbilities{}, nullptr)[0].state == "Works through Mason's action format");
+    CHECK(records::jobs(inkling, nullptr)[1].state == "Declared · not tried yet" && records::jobs(inkling, nullptr)[2].possible);
+
+    // B3: a run becomes a record; records merge and survive a second writer.
+    Sandbox box;
+    Session session;
+    session.workspace = box.project.string();
+    Turn earlier;
+    earlier.first_activity = 0;
+    session.turns.push_back(earlier);
+    session.activities.push_back({"a0", "read_file", "x", "completed", ""});
+    Turn turn;
+    turn.first_activity = 1;
+    turn.peak_prompt_tokens = 21400;
+    turn.compactions = 1;
+    turn.caught = {{"loop", "", now_iso(), ""}, {"loop", "", now_iso(), ""}, {"script_error", "", now_iso(), ""}};
+    session.turns.push_back(turn);
+    session.activities.push_back({"a1", "edit_file", "app.js", "completed", ""});
+    session.activities.push_back({"a2", "apply_edits", "app.js", "failed", ""});
+    session.activities.push_back({"a3", "run_shell", "npm test", "completed", ""});
+    session.activities.push_back({"a4", "check_page", "index.html", "completed", ""});
+    session.activities.push_back({"a5", "desktop_act", "window", "completed", ""});
+    session.activities.push_back({"a6", "desktop_act", "window", "failed", ""});
+    session.activities.push_back({"a7", "read_file", "x", "skipped", ""});
+    Activity looked{"a8", "visual_check", "index.html", "completed", "Looks right"};
+    looked.verdict = "yes";
+    looked.judge = "judge.gguf";
+    session.activities.push_back(looked);
+    session.ending = RunEnding{"done", 1};
+    std::map<std::string, ModelRecord> judges;
+    const ModelRecord delta = records::from_turn(session, 1, 32768, "Coder", &judges);
+    CHECK(delta.coding.runs == 1 && delta.coding.completed == 1 && delta.tools.at("edit").ok == 1 && delta.tools.at("edit").failed == 1 && delta.tools.at("command").ok == 1 && delta.tools.at("page").ok == 1);
+    CHECK(delta.tools.count("read") == 0 && delta.computer_use.steps == 2 && delta.computer_use.worked == 1 && delta.caught.at("loop") == 2 && delta.caught.at("script_error") == 1);
+    CHECK(delta.contexts.at(32768).runs == 1 && delta.contexts.at(32768).peak_prompt_tokens == 21400 && delta.contexts.at(32768).ran_out_of_room == 0);
+    CHECK(judges.size() == 1 && judges["judge.gguf"].visual.looks == 1 && judges["judge.gguf"].visual.yes == 1);
+    records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
+    session.ending = RunEnding{"unverified", 0};
+    session.turns.back().compactions = 4;  // more than three compactions: it ran out of room
+    session.turns.back().peak_prompt_tokens = 30000;
+    records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
+    records::record_start(box.home, "coder.gguf", "Coder", 65536, false, "out of memory", std::nullopt);
+    records::record_start(box.home, "coder.gguf", "Coder", 32768, true, "", 18.0);
+    const json file = json::parse(read_file(box.home / "model-records.json"));
+    CHECK(file["version"] == 1 && file["models"].contains("coder.gguf") && file["models"].contains("judge.gguf"));
+    const json& saved = file["models"]["coder.gguf"];
+    CHECK(saved["jobs"]["coding"] == json({{"runs", 2}, {"completed", 1}, {"needsVerification", 1}, {"stopped", 0}, {"failed", 0}}));
+    CHECK(saved["jobs"]["computerUse"] == json({{"steps", 4}, {"worked", 2}}) && saved["tools"]["edit"] == json({{"ok", 2}, {"failed", 2}}) && saved["caught"]["loop"] == 4);
+    CHECK(saved["contexts"]["32768"]["runs"] == 2 && saved["contexts"]["32768"]["peakPromptTokens"] == 30000 && saved["contexts"]["32768"]["ranOutOfRoom"] == 1 && saved["contexts"]["32768"]["memoryGiB"] == 18.0);
+    CHECK(saved["contexts"]["65536"]["startFailures"] == 1 && saved["contexts"]["65536"]["lastStartError"] == "out of memory" && saved["contexts"]["65536"]["memoryGiB"].is_null());
+    CHECK(file["models"]["judge.gguf"]["jobs"]["visual"] == json({{"looks", 2}, {"yes", 2}, {"no", 0}, {"unsure", 0}}));
+    const std::optional<ModelRecord> coder = records::find("coder.gguf", box.home);
+    CHECK(coder && records::from_json(records::to_json(*coder)).coding.runs == 2);
+    ModelRecord merged = *coder;
+    records::merge(merged, *coder);
+    CHECK(merged.coding.runs == 4 && merged.contexts.at(32768).peak_prompt_tokens == 30000 && merged.caught.at("loop") == 8);
+    // A write from elsewhere between two of ours is kept: each write reads the file again first.
+    json other = file;
+    other["models"]["other.gguf"] = records::to_json(ModelRecord{});
+    write_file_atomic(box.home / "model-records.json", other.dump());
+    records::update(box.home, "coder.gguf", [](ModelRecord& record) { record.coding.runs++; });
+    CHECK(records::load(box.home).count("other.gguf") == 1 && records::find("coder.gguf", box.home)->coding.runs == 3);
+
+    // B2 and B4 from the record.
+    jobs = records::jobs(qwen, &*coder);
+    CHECK(jobs[0].state == "Completed 1 of 2 runs" && jobs[2].state == "2 of 4 steps worked");
+    CHECK(records::track_heading(nullptr) == "No runs yet. This fills in as you use the model." && records::track_heading(&*coder) == "Track record here · from your last 2 runs");
+    const std::vector<records::TrackRow> rows = records::track(*coder);
+    CHECK(rows.size() == 5 && rows[0].label == "Edits applied" && rows[0].value == "2 of 4 edits" && rows[0].share && *rows[0].share == 0.5);
+    CHECK(rows[2].label == "Page checks passed" && rows[2].value == "2 of 2 page checks" && rows[4].label == "Mason caught per run" && rows[4].value == "3 per run");
+    ModelRecord fresh;
+    fresh.coding.runs = 1;
+    CHECK(records::track(fresh)[1].value == "none yet" && !records::track(fresh)[1].share);
+
+    // B5: 32K when it fits, else the largest size of at least 16K; below 16K is too small unless a run there went well.
+    const std::vector<int> sizes = {4096, 8192, 16384, 32768, 65536};
+    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 65536; }) == 32768);
+    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 16384; }) == 16384);
+    CHECK(records::suggest_context(sizes, [](int tokens) { return tokens <= 8192; }) == 0);
+    CHECK(records::suggest_context({4096, 8192, 16384, 24576}, [](int) { return true; }) == 24576);
+    CHECK(records::context_note(8192, nullptr) == "too small for the agent · memory measured when started");
+    CHECK(records::context_note(16384, nullptr, "about 6.1–6.8 GiB estimated") == "about 6.1–6.8 GiB estimated");
+    CHECK(records::context_note(32768, &*coder, "about 9 GiB estimated") == "worked in 1 run · peak 30K · ran out of room in 1 run · 18.0 GiB measured");
+    CHECK(records::context_note(65536, &*coder) == "didn't start: out of memory");
+    ModelRecord small = *coder;
+    small.contexts[8192].runs = 1;
+    CHECK(!records::too_small(8192, &small) && records::too_small(8192, &*coder) && !records::too_small(16384, nullptr));
+    CHECK(records::thousands(21400) == "21.4K");
+
+    // The card saved with a download is read back before the model is ever started.
+    HubRepository repository;
+    repository.id = "someone/ocr-model-GGUF";
+    repository.pipeline_tag = "image-to-text";
+    repository.tags = {"gguf", "ocr", "documents"};
+    abilities::save_download(box.home, box.project / "ocr-model-Q4_K_M.gguf", repository);
+    const auto saved_card = abilities::card_of(box.project / "OCR-Model-Q4_K_M.gguf", box.home);
+    CHECK(saved_card && saved_card->first == "image-to-text" && saved_card->second == (std::vector<std::string>{"gguf", "ocr", "documents"}));
+    // A model that reads images is offered when the one in use does not.
+    CHECK(records::image_warning("Qwen2.5 Coder 7B", qwen) == "Qwen2.5 Coder 7B doesn't read images (its model file says text only). Computer use and visual checks need a model that does.");
+    CHECK(records::image_warning("Inkling", inkling).empty());
+}
+
+/// Every ledger kind a scripted run can trigger is recorded on the session and the request, and on the record.
+static void test_caught_ledger() {
+    Sandbox box;
+    SessionStore store(box.home);
+    const auto never = [](const ApprovalRequest&) { return false; };
+    box.write("index.html", "<!doctype html><h1>Hi</h1>");
+    Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+    NamedModel model;
+    model.called = "ledger-model";
+    const std::string twice = "<!DOCTYPE html>\\n<html lang=\"en\">\\n<head>\\n    <style>\\n        body { margin: 0; }\\n    </style>\\n</head>\\n<body></body>\\n</html>";
+    ModelReply recovered = say("```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"calc.py\"}}\n```");
+    ModelReply broken;
+    broken.tool_calls.push_back({"call_broken", "read_file", "{\"path\": \"index.html\",}"});
+    model.replies = {say(""),
+                     recovered,
+                     broken,
+                     call("read_file", {{"path", "/workspace/index.html"}}),
+                     call("write_file", {{"path", "page.html"}, {"content", twice}}),
+                     call("edit_file", {{"path", "calc.py"}, {"old_text", "nothing like this"}, {"new_text", "x"}}),
+                     call("list_files", {{"path", "."}}),
+                     call("list_files", {{"path", "."}}),
+                     call("list_files", {{"path", "."}})};
+    std::vector<std::string> heard;
+    std::vector<RunProgress> progress;
+    Agent agent(store, model, never, [&](const AgentEvent& event) {
+        if (event.kind == AgentEvent::Kind::Caught) heard.push_back(event.caught.kind);
+        if (event.kind == AgentEvent::Kind::Progress) progress.push_back(event.progress);
+    });
+    agent.run(session, "Look at the page.");
+    std::vector<std::string> kinds;
+    for (const Caught& entry : session.caught) kinds.push_back(entry.kind);
+    const auto has = [&](const std::string& kind) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
+    CHECK(has("format") && has("recovered_call") && has("path") && has("escaped_write") && has("stale_edit") && has("loop"));
+    CHECK(std::count(kinds.begin(), kinds.end(), "format") == 2);  // the empty reply and the repaired arguments
+    CHECK(heard == kinds && session.turns.back().caught.size() == session.caught.size());
+    CHECK(session.repeat_stop && session.turns.back().steps_saved == Agent::kActionLimit - 9);
+    CHECK(!progress.empty() && progress.back().caught == static_cast<int>(kinds.size()));
+    CHECK(session.activities[1].state == "completed" && session.activities[1].subject == "index.html");  // the repaired call ran
+    // Saved with the session, and in the outcome's words.
+    const Session saved = SessionStore(box.home).sessions().front();
+    CHECK(saved.caught.size() == session.caught.size() && saved.turns.back().caught.size() == session.caught.size() && saved.turns.back().steps_saved == session.turns.back().steps_saved);
+    const std::string said = caught::outcome(session.caught);
+    CHECK(starts_with(said, "Mason caught " + std::to_string(kinds.size()) + ": ") && said.find("loops stopped") != std::string::npos && said.find("1 escaped write refused") != std::string::npos);
+    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::label("compaction") == "Compacted the context" && caught::kinds().size() == 13);
+    CHECK(caught::outcome({{"loop", "", "", ""}, {"loop", "", "", ""}, {"script_error", "", "", ""}}) == "Mason caught 3: 2 loops stopped, 1 JavaScript error");
+    // The run is on the model's record, with what was caught.
+    const std::optional<ModelRecord> record = records::find("ledger-model", box.home);
+    CHECK(record && record->coding.runs == 1 && record->coding.stopped == 1 && record->caught.at("loop") >= 1 && record->caught.at("escaped_write") == 1);
+    // The live strip.
+    RunProgress strip;
+    strip.caught = 2;
+    strip.checks_total = 3;
+    strip.checks_passed = 1;
+    strip.tokens_per_second = 41.25;
+    strip.prompt_tokens = 8100;
+    strip.window = 32768;
+    CHECK(strip.strip() == (std::vector<std::string>{"Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K"}));
+    // A request that planned checks and stopped before them says so instead of "0 of N checks passed".
+    Turn stopped;
+    stopped.planned_checks = 3;
+    CHECK(scenes::checks_line(stopped) == "3 checks not run · the request stopped before checking");
+}
+
+/// A8: after every check of a page passes, a model that reads images looks at it, and a "no" goes back once.
+static void test_visual_judgement() {
+    // The judge's reply, read strictly.
+    CHECK(Agent::parse_verdict(R"(Here: {"verdict":"no","reason":"The heading is grey on grey.","missing":"A visible heading"})").verdict == "no");
+    CHECK(Agent::parse_verdict("yes it looks fine").verdict == "unsure" && Agent::parse_verdict(R"({"verdict":"maybe"})").verdict == "unsure");
+    const Agent::VisualVerdict refused = Agent::parse_verdict(R"({"verdict":"no","reason":"The heading is grey on grey.","missing":"A visible heading"})");
+    CHECK(Agent::visual_hand_back(refused) == "A model that looked at the page says it does not match yet: The heading is grey on grey. Missing: A visible heading");
+    if (browser::find().empty()) {
+        std::cout << "  (no browser on this computer: the page was not captured or looked at)\n";
+        return;
+    }
+    Sandbox box;
+    SessionStore store(box.home);
+    const auto allow = [](const ApprovalRequest&) { return true; };
+    const std::string request = R"(In index.html show a heading "Orders". Make it look calm)";
+    const std::string page = "<!doctype html><h1>Orders</h1>";
+    {
+        // The judge says no, then yes: the model is handed the reason once, and the unverified requirement is checked by looking.
+        Session session = store.create(box.project.string(), Permission::Auto);
+        ScriptedModel model, judge;
+        // The first reply answers the planner, which asks whether any requirement without an exact check can be checked.
+        model.replies = {say(R"({"checks": []})"), call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done."),
+                         call("write_file", {{"path", "index.html"}, {"content", "<!doctype html><body style=\"background:#eef\"><h1>Orders</h1></body>"}}), say("Calmer now.")};
+        judge.replies = {say(R"({"verdict":"no","reason":"The page is plain white.","missing":"A calm colour"})"), say(R"({"verdict":"yes","reason":"Calm blue page with the heading.","missing":""})")};
+        Agent agent(store, model, allow, [](const AgentEvent&) {});
+        agent.set_judge(&judge, "judge-model");
+        agent.run(session, request);
+        CHECK(session.state == "Completed" && model.seen.size() == 5 && judge.seen.size() == 2);
+        CHECK(model.seen[3].back().content == "A model that looked at the page says it does not match yet: The page is plain white. Missing: A calm colour");
+        CHECK(judge.seen[0][0].content == Agent::kJudgeSystem && judge.seen[0][1].images.size() == 1 && starts_with(judge.seen[0][1].images[0], "data:image/png;base64,"));
+        CHECK(judge.seen[0][1].content.find("Make it look calm") != std::string::npos);
+        std::vector<const Activity*> looks;
+        for (const Activity& activity : session.activities) {
+            if (activity.tool == "visual_check") looks.push_back(&activity);
+        }
+        CHECK(looks.size() == 2 && looks[0]->verdict == "no" && looks[1]->verdict == "yes" && looks[0]->judge == "judge-model" && fs::exists(looks[1]->image));
+        CHECK(std::count_if(session.caught.begin(), session.caught.end(), [](const Caught& entry) { return entry.kind == "visual_no"; }) == 1);
+        CHECK(session.turns.back().checks && session.turns.back().checks->unverified.empty() && session.turns.back().checks->looked == (std::vector<std::string>{"Make it look calm"}));
+        CHECK(scenes::kind_of("visual_check") == scenes::Kind::Page);
+        const std::optional<ModelRecord> judged = records::find("judge-model", box.home);
+        CHECK(judged && judged->visual.looks == 2 && judged->visual.no == 1 && judged->visual.yes == 1);
+    }
+    {
+        // No model that reads images: the page is not looked at, and the run says so.
+        Session session = store.create(box.project.string(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {say(R"({"checks": []})"), call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done.")};
+        Agent(store, model, allow, [](const AgentEvent&) {}).run(session, request);
+        CHECK(session.state == "Completed" && session.activities.back().tool == "visual_check" && session.activities.back().result == Agent::kNoJudge && session.activities.back().state == "skipped");
+        CHECK(session.turns.back().checks && session.turns.back().checks->unverified == (std::vector<std::string>{"Make it look calm"}));
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices},
+        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
     for (const auto& [name, function] : tests) {

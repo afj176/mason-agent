@@ -223,6 +223,8 @@ internal sealed partial class Interactive
         var connections = Connections().Select(p => (p.Id, p.DisplayName)).ToList();
         Lines(CodeRoles.Command(rest, session, connections));
         store.Save(session);
+        var words = rest.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length >= 2 && words[0].Equals("visual", StringComparison.OrdinalIgnoreCase) && !words[1].Equals("off", StringComparison.OrdinalIgnoreCase)) ExplainImages(LookingModel(), "visual");
     }
 
     // ---- background tasks --------------------------------------------------------------------------------------

@@ -210,6 +210,14 @@ public sealed partial class MainWindow
         }
         var timeline = new List<(int Position, int Order, Func<IEnumerable<FrameworkElement>> Make)>();
         foreach (var (position, text) in requests) timeline.Add((position, 0, () => [AskedMoment(text)]));
+        // "Mason caught" entries sit just above the step they were about (or the last step before them).
+        CodeCaught[] caught; try { caught = session.Caught.ToArray(); } catch (ArgumentException) { caught = []; }
+        foreach (var entry in caught)
+        {
+            int position = entry.ActivityId is { } id ? activities.FindIndex(a => a.Id == id) : -1;
+            if (position < 0) position = activities.FindLastIndex(a => a.At <= entry.At);
+            var shown = entry; timeline.Add((Math.Max(0, position), 2, () => new[] { CaughtMoment(shown, Ago(shown.At), dark) }));
+        }
         int last = scenes.Count - 1;
         for (int s = 0; s < scenes.Count; s++)
         {
@@ -339,6 +347,21 @@ public sealed partial class MainWindow
         var time = Muted(when, 12);
         words.Children.Add(Toolbar(name, time));
         var said = calls.Select(CodeActivityText.Result).LastOrDefault(r => r.Trim().Length > 0)?.Trim() ?? "";
+        // A8: the visual check's verdict in words, and the picture the judge looked at.
+        var look = calls.LastOrDefault(a => a.Tool == "visual_check");
+        string? lookShot = null;
+        if (look != null)
+        {
+            lookShot = CodeScenes.Argument(look, "screenshot");
+            try
+            {
+                using var verdict = System.Text.Json.JsonDocument.Parse(look.Result);
+                string Field(string k) => verdict.RootElement.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString()! : "";
+                if (Field("verdict").Length > 0)
+                    said = $"{(Field("model").Length > 0 ? Field("model") : "A model")} looked at the page: {Field("verdict")}" + (Field("reason").Length > 0 ? " · " + Field("reason") : "") + (Field("verdict") == "no" && Field("missing").Length > 0 ? " Missing: " + Field("missing") : "");
+            }
+            catch (System.Text.Json.JsonException) { if (look.Result.Trim().Length > 0) said = look.Result.Trim(); }
+        }
         if (url != null) { var where = CodeSource(url, 12); where.MaxLines = 1; words.Children.Add(where); }
         if (said.Length > 0) { var line = Muted(said.Length > 220 ? said[..219] + "…" : said, 13); line.TextWrapping = TextWrapping.Wrap; line.MaxLines = 3; words.Children.Add(line); }
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -349,9 +372,11 @@ public sealed partial class MainWindow
         var shot = session.Turns.Where(t => t.Role == "assistant" && t.ActivityCount > 0 && t.FirstActivity <= scene.Last && t.FirstActivity + t.ActivityCount > scene.First)
             .SelectMany(t => t.Evidence).LastOrDefault(e => e.HasScreenshot);
         FrameworkElement content = words;
-        if (shot != null && File.Exists(DeveloperEvidence.ImageFile(Store.Root, session.Id, shot.Id)))
+        string? picture = lookShot is { Length: > 0 } && Path.IsPathFullyQualified(lookShot) && File.Exists(lookShot) ? lookShot
+            : shot != null && File.Exists(DeveloperEvidence.ImageFile(Store.Root, session.Id, shot.Id)) ? DeveloperEvidence.ImageFile(Store.Root, session.Id, shot.Id) : null;
+        if (picture != null)
         {
-            var image = new Image { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(DeveloperEvidence.ImageFile(Store.Root, session.Id, shot.Id))) { DecodePixelWidth = 340 }, Stretch = Stretch.UniformToFill };
+            var image = new Image { Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(picture)) { DecodePixelWidth = 340 }, Stretch = Stretch.UniformToFill };
             var frame = ThemedBorder("BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}' BorderThickness='1' CornerRadius='6'");
             frame.Width = 168; frame.Height = 112; frame.Child = image; frame.VerticalAlignment = VerticalAlignment.Top;
             AutomationProperties.SetName(frame, "Screenshot of the page");
@@ -383,6 +408,26 @@ public sealed partial class MainWindow
         return button;
     }
 
+    /// <summary>C2: a ledger entry, drawn apart from the grey quiet steps: accent colour, shield, what Mason did and why.</summary>
+    static FrameworkElement CaughtMoment(CodeCaught entry, string when, bool dark)
+    {
+        var shield = new FontIcon { Glyph = "", FontSize = 13, Foreground = ModelTones.InkBrush(Tone.Accent, dark), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var badge = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(7), Background = ModelTones.FillBrush(Tone.Accent, dark), VerticalAlignment = VerticalAlignment.Top, Child = shield };
+        var label = CodeCaught.Label(entry.Kind);
+        var words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var name = Text(label, 13); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; name.Foreground = ModelTones.InkBrush(Tone.Accent, dark);
+        head.Children.Add(Muted("Mason caught", 12)); head.Children.Add(name);
+        words.Children.Add(head);
+        if (entry.Detail.Length > 0) { var detail = Muted(entry.Detail, 12); detail.TextWrapping = TextWrapping.Wrap; detail.MaxLines = 2; detail.TextTrimming = TextTrimming.CharacterEllipsis; words.Children.Add(detail); }
+        var time = Muted(when, 12); time.VerticalAlignment = VerticalAlignment.Top;
+        var grid = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 6, 14, 6) };
+        grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        grid.Children.Add(badge); Grid.SetColumn(words, 1); grid.Children.Add(words); Grid.SetColumn(time, 2); grid.Children.Add(time);
+        AutomationProperties.SetName(grid, "Mason caught: " + label + (entry.Detail.Length > 0 ? ", " + entry.Detail : "") + ", " + when);
+        return grid;
+    }
+
     static FrameworkElement AskedMoment(string text)
     {
         if (text.Length > 160) text = text[..159] + "…";
@@ -412,7 +457,21 @@ public sealed partial class MainWindow
         if (changes.Length > 0) facts.Add("+" + counts.Sum(c => c.Added) + " −" + counts.Sum(c => c.Removed));
         if (commands > 0) facts.Add(commands == 1 ? "1 command" : commands + " commands");
         facts.Add(calls.Length == 1 ? "1 step" : calls.Length + " steps");
+        // C2: checks passed, then the problems Mason caught with a per-kind breakdown (steps saved is not measured, so not shown).
+        if (session.Turns.LastOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } plan)
+            facts.Add(plan.Results.Count == 0 ? $"{plan.Checks.Count} {(plan.Checks.Count == 1 ? "check" : "checks")} not run" : $"{plan.Results.Count(r => r.Passed)} of {plan.Checks.Count} checks passed");
         card.Children.Add(Muted(string.Join(" · ", facts), 13));
+        var caught = CodeCaught.LatestRequest(session);
+        if (caught.Count > 0)
+        {
+            var breakdown = new StackPanel { Spacing = 4 };
+            foreach (var (kind, count) in CodeCaught.Breakdown(caught)) breakdown.Children.Add(Muted(CodeRunStrip.Phrase(kind, count), 12));
+            var header = Row(new FontIcon { Glyph = "", FontSize = 13 }, Text($"Problems caught · {caught.Count}", 13));
+            var expander = new Expander { Header = header, Content = breakdown, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+            AutomationProperties.SetName(expander, $"Mason caught {caught.Count} problems");
+            card.Children.Add(expander);
+            facts.Add($"Mason caught {caught.Count}");
+        }
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         if (changes.Length > 0)
         {

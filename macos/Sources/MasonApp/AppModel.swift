@@ -47,6 +47,8 @@ final class AppModel: ObservableObject {
     @Published var liveText = ""
     @Published var liveStatus = ""
     @Published var liveActivities: [Activity] = []
+    /// What Mason caught during the running request, as it happens.
+    @Published var liveCaught: [Caught] = []
     @Published var approval: PendingApproval?
     @Published var notice: String?
     /// The latest error turned into words, so a notice that reports it shows the check-failed pose.
@@ -443,7 +445,7 @@ final class AppModel: ObservableObject {
             notice = "No model is running. Open Models to start one, or start your own local server."
             return
         }
-        draft = ""; running = true; liveText = ""; liveStatus = "Thinking"; liveActivities = []
+        draft = ""; running = true; liveText = ""; liveStatus = "Thinking"; liveActivities = []; liveCaught = []
         // Sending a request closes the Notes tray.
         closeNotes()
         // Show the request at once; the engine's copy replaces it when the run ends.
@@ -516,8 +518,9 @@ final class AppModel: ObservableObject {
             shown.turns.append(Turn(request: text, firstActivity: state.activities.count))
             shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil
             replace(shown)
-            liveText = ""; liveActivities = []
+            liveText = ""; liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
+        case .caught(let entry): liveCaught.append(entry)
         }
     }
 
@@ -525,7 +528,7 @@ final class AppModel: ObservableObject {
         if let pending = approval { pending.answer.resume(returning: false); approval = nil }
         replace(result)
         notify(result.title, result.state + (result.detail.isEmpty ? "" : ": " + result.detail))
-        running = false; liveText = ""; liveStatus = ""; liveActivities = []
+        running = false; liveText = ""; liveStatus = ""; liveActivities = []; liveCaught = []
         waitingFollowUps = 0
         runTask = nil
         // The request may have changed a file a note is about.

@@ -17,7 +17,9 @@ public sealed record ModelLibraryCard(LocalModel Model, string State) : System.C
     public string Title => FriendlyName(Model.Name);
     public string Task => ModelVerdict.Label(Model.Role);
     public Microsoft.UI.Xaml.Controls.Symbol Icon => Model.Role switch { AgentRole.Implementer=>Microsoft.UI.Xaml.Controls.Symbol.Message,AgentRole.Vision=>Microsoft.UI.Xaml.Controls.Symbol.Camera,AgentRole.CodeSearch or AgentRole.Reranker=>Microsoft.UI.Xaml.Controls.Symbol.Find,AgentRole.Draft=>Microsoft.UI.Xaml.Controls.Symbol.Forward,AgentRole.Adapter=>Microsoft.UI.Xaml.Controls.Symbol.Repair,AgentRole.Projector=>Microsoft.UI.Xaml.Controls.Symbol.Pictures,_=>Microsoft.UI.Xaml.Controls.Symbol.Document };
-    public string Facts => $"{Model.Size} · {Model.Format}"+(Quantization(Model.Name) is {Length:>0} quant?$" · {quant}":"")+(Model.Architecture.Length>0?" · "+Model.Architecture:"");
+    /// <summary>A vision companion file sits beside this model; it is listed under the model, not as its own row.</summary>
+    public bool Companion { get; init; }
+    public string Facts => (Companion ? "+ companion file · " : "") + $"{Model.Size} · {Model.Format}"+(Quantization(Model.Name) is {Length:>0} quant?$" · {quant}":"")+(Model.Architecture.Length>0?" · "+Model.Architecture:"");
     public string Source => Model.Source;
     public string Purpose => ModelVerdict.Jobs(Model.Role);
     public static string FriendlyName(string name)

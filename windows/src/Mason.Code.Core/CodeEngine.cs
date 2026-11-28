@@ -11,6 +11,13 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
     public string ModelName { get; init; } = "";
     /// <summary>What the model hears when it asks to create the open project folder itself.</summary>
     public const string RootDirectoryGuidance = "'.' is the open project folder, so there is nothing to create. Create the requested files now with create_file and bare names such as index.html.";
+    /// <summary>Mason's assists: response repair, early-finish rejection, script-error feedback, check hand-back and loop stops.
+    /// Off only to measure what they add (ModelBenchmark); the app and CLI always run with them on.</summary>
+    public bool Assists { get; init; } = true;
+    /// <summary>How many times one request hands a "no" from the visual check back to the coding model.</summary>
+    public const int VisualHandBacks = 2;
+    static void Catch(CodeSession session, string kind, Guid? activity, string detail) =>
+        session.Caught.Add(new(kind, activity, DateTimeOffset.UtcNow, detail.Length > 300 ? detail[..299] + "…" : detail));
     CancellationTokenSource? activeTurn;
     CodeSession? activeSession;
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
@@ -102,7 +109,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
         int queueIndex = followUp == null ? -1 : session.PendingInput.FindIndex(m => m.Id == followUp.Id);
         var evidence = followUp == null ? session.Evidence.ToArray() : [];
         var developer_evidence = evidence.Select(e => e.ForModel(scope)).ToArray();
-        var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
+        var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
         if(queueIndex >= 0) session.PendingInput.RemoveAt(queueIndex);
         string? handoff = newTask ? "The user explicitly started a new task. The current request defines its requirements." : session.State is "Blocked" or "Interrupted" or "Failed" or "Stopped" or "Needs verification"
             ? $"Previous run: {session.State}. Current workspace root: '.'. Use the current file inventory to resume. " +
@@ -137,7 +144,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
         changed();
         int sourceHandoffs = 0;
         string? failedSourceCheck = null;
-        int repairs = 0, completionCorrections = 0, repeatedActions = 0, pathErrors = 0;
+        int repairs = 0, completionCorrections = 0, repeatedActions = 0, pathErrors = 0, visualHandBacks = 0;
+        void Caught(string kind, Guid? activity, string detail) => Catch(session, kind, activity, detail);
         CodeAction? lastAction = null;
         // Results of the identical calls in a row ending with the latest one, and whether each was a patient wait.
         var streak = new List<(string Result, bool Waited)>();
@@ -327,7 +335,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 var checkpointBefore = session.Checkpoints.LastOrDefault();
                 var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; changed(); }, cancellation);
                 // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
-                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore)) unchangedReads.Clear();
+                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore))
+                {
+                    unchangedReads.Clear();
+                    Caught(CodeCaught.Compaction, null, "Compacted the context to fit the model's window. The original history is kept.");
+                }
                 if (step == 0 && session.Mode == "build")
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 var turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };
@@ -352,7 +364,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 catch (CodeResponseException error)
                 {
                     repairs++; session.LiveMessage = "";
-                    session.Activities.Add(new() { Tool = "model_response", State = "Failed", Result = error.Message + "\n" + error.Response });
+                    var rejected = new CodeActivity { Tool = "model_response", State = "Failed", Result = error.Message + "\n" + error.Response };
+                    session.Activities.Add(rejected);
+                    if (!Assists) { endCode = CodeRunEnding.ModelStuck; throw new InvalidOperationException("The model's response was invalid or incomplete. " + error.Message, error); }
+                    if (repairs <= 2) Caught(CodeCaught.Format, rejected.Id, error.Message);
                     if (repairs > 2) { endCode = CodeRunEnding.ModelStuck; throw new InvalidOperationException("Three consecutive model responses were invalid or incomplete. " + error.Message, error); }
                     session.Messages.Add(new("user", CodeProtocol.ResponseRepairPrefix + error.Message +
                         " Return one complete action. If the output was incomplete, use a smaller complete file or edit and continue in separate actions. " +
@@ -364,13 +379,13 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 if(attemptedPageRepair!=null)attemptedRepairs.Add(attemptedPageRepair.Path);
                 repairPage = null;
                 cancellation.ThrowIfCancellationRequested();
-                bool prematureCompletion = action.Tool == null && session.Mode == "build" && !verificationOnly && !delivered && failedCommands.Count == 0;
+                bool prematureCompletion = Assists && action.Tool == null && session.Mode == "build" && !verificationOnly && !delivered && failedCommands.Count == 0;
                 session.LiveMessage = "";
                 turn.Text = prematureCompletion ? "Build completion was rejected because this request has no delivery evidence yet." :
                     action.Tool == null && acceptance != null ? "Checking the requested features." : action.Message;
                 turn.PerformanceSummary = action.PerformanceSummary;
                 session.Turns.Add(turn);
-                session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = action.Message, tool = action.Tool == null ? null : new { name = action.Tool, arguments = action.Arguments } })) { ReasoningContent=action.ReasoningContent });
+                session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = action.Message, tool = action.Tool == null ? null : new { name = action.Tool, arguments = action.Arguments } }, CodeProtocol.ModelJson)) { ReasoningContent=action.ReasoningContent });
                 Save();
                 if (action.Tool == null)
                 {
@@ -390,7 +405,9 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     {
                         if (completionCorrections++ >= 2) throw new InvalidOperationException("The model ended a Build task without a delivered change or successful command. No work is claimed complete. Use Ask for inspection-only answers or choose another model.");
                         const string reason = "Build completion rejected: reading, opening a file and planning alone do not deliver an implementation. No change or successful command has been recorded. Implement and verify the requested work using the listed tools now, or ask_user with a specific blocker. Do not return tool:null with intentions, reasoning or an unfinished plan. Use the tools; do not stop after summarizing requirements.";
-                        session.Activities.Add(new() { Tool = "completion_check", State = "Failed", Result = reason });
+                        var completionCheck = new CodeActivity { Tool = "completion_check", State = "Failed", Result = reason };
+                        session.Activities.Add(completionCheck);
+                        Caught(CodeCaught.EarlyFinish, completionCheck.Id, "The model tried to finish before any change or successful command.");
                         session.Messages.Add(new("user", reason)); session.Detail = "Continuing · missing tool evidence"; Save(); continue;
                     }
                     if (acceptance != null)
@@ -409,7 +426,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                         try { await VerifyWithReview(acceptance,browserApproved==true); }
                         catch (OperationCanceledException) { proof.State="Interrupted"; proof.Result="Acceptance verification was interrupted. Resume to check the current workspace."; throw; }
                         var passed = acceptance.Results.Count(r => r.Passed);
-                        bool complete = passed > 0 && passed == acceptance.Checks.Count;
+                        bool complete = passed > 0 && passed == acceptance.Checks.Count && acceptance.Results.All(r => r.Passed);
                         if (complete && reviewIncomplete != null)
                         {
                             proof.State = "Completed"; proof.Result = CodeAcceptance.Receipt(acceptance);
@@ -419,7 +436,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                         if (!complete)
                         {
                             turn.Text = $"{passed}/{acceptance.Checks.Count} feature checks passed. See activity for each result.";
-                            if (!verificationOnly && session.Permission!=CodePermission.ReadOnly && browserApproved!=false && acceptance.Results.Any(r => !r.Passed && r.Check.Kind != "unverified") && ++acceptanceAttempts < 3 && step+1 < session.ActionLimit)
+                            if (Assists && !verificationOnly && session.Permission!=CodePermission.ReadOnly && browserApproved!=false && acceptance.Results.Any(r => !r.Passed && r.Check.Kind != "unverified") && ++acceptanceAttempts < 3 && step+1 < session.ActionLimit)
                             {
                                 repairingAcceptance = true;
                                 var sources = new List<object>();
@@ -432,7 +449,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { }
                                 }
                                 QueueBrowserRepair(acceptance);
-                                session.Messages.Add(new("user", "Build completion rejected: repair the failed feature with an edit or replacement. Then finish to rerun the checks.\n"+proof.Result+"\n"+JsonSerializer.Serialize(sources)));
+                                var firstFailure = acceptance.Results.First(r => !r.Passed && r.Check.Kind != "unverified");
+                                Caught(firstFailure.Check.Kind == CodeVisualCheck.Tool ? CodeCaught.VisualNo : CodeCaught.CheckFailed, proof.Id,
+                                    firstFailure.Check.Kind == CodeVisualCheck.Tool ? firstFailure.Detail : "Handed back: " + firstFailure.Check.Feature);
+                                session.Messages.Add(new("user", "Build completion rejected: repair the failed feature with an edit or replacement. Then finish to rerun the checks.\n"+proof.Result+"\n"+JsonSerializer.Serialize(sources, CodeProtocol.ModelJson)));
                                 session.Detail = turn.Text; Save(); continue;
                             }
                             session.State = "Needs verification"; session.Detail = turn.Text; Save(); return;
@@ -454,6 +474,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 var activity = new CodeActivity { Tool = action.Tool, Arguments = action.Arguments.GetRawText() }; session.Activities.Add(activity); turn.ActivityCount = 1;
                 session.Detail = "Working · " + action.Tool.Replace('_', ' '); Save();
+                if (action.RecoveredToolCall) Caught(CodeCaught.RecoveredCall, activity.Id, "The model wrote its " + action.Tool + " call as text; Mason read it and ran it.");
+                if (action.Arguments.ValueKind == JsonValueKind.Object)
+                    foreach (var field in new[] { "path", "directory" })
+                        if (action.Arguments.TryGetProperty(field, out var given) && given.ValueKind == JsonValueKind.String && scope.Alias(given.GetString()) is { } corrected)
+                            Caught(CodeCaught.PathFix, activity.Id, $"Read {given.GetString()} as {corrected}.");
                 repeatedActions = lastAction != null && SameOperation(lastAction, action) ? repeatedActions + 1 : 1;
                 if (repeatedActions == 1) streak.Clear();
                 lastAction = action;
@@ -476,11 +501,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     // The model already made this exact call twice in a row and got the same result both times: Mason does not
                     // run it a third time, and the run ends below. A changed result is progress, and a poll that waited is patience.
-                    if(Looping(streak))throw new CodeRepeatException();
+                    if(Assists && Looping(streak))throw new CodeRepeatException();
                     // The same read already came back the same twice since anything changed, even with other reads in between.
-                    if(readOnly && unchangedReads.TryGetValue(readKey,out var seen) && seen.Count>=2){repeatTimes=seen.Count+1;throw new CodeRepeatException();}
-                    if(attemptedPageRepair!=null && scope.Read(attemptedPageRepair.Path).Sha256!=S(action.Arguments,"expected_sha256"))
-                        throw new CodeStaleEditException("The file changed; read it again before previewing the correction.");
+                    if(Assists && readOnly && unchangedReads.TryGetValue(readKey,out var seen) && seen.Count>=2){repeatTimes=seen.Count+1;throw new CodeRepeatException();}
+                    if(attemptedPageRepair!=null && scope.Read(attemptedPageRepair.Path) is var repairCurrent && repairCurrent.Sha256!=S(action.Arguments,"expected_sha256"))
+                        throw new CodeStaleEditException(CodeWorkspace.StaleMessage(repairCurrent));
                     if(attemptedPageRepair!=null && acceptance!=null && session.Permission==CodePermission.Auto &&
                         S(action.Arguments,"expected_sha256")==attemptedPageRepair.Sha256 && S(action.Arguments,"content") is {} candidate &&
                         candidate!=attemptedPageRepair.Content && candidate.Length<=128*1024){
@@ -490,6 +515,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                             var preview=new CodeBrowserVerification.Candidate(attemptedPageRepair.Path,System.Text.Encoding.UTF8.GetBytes(candidate));
                             var checks=await CodeBrowserVerification.Run(scope,passing,cancellation,preview);
                             if(checks.Values.FirstOrDefault(r=>!r.Passed) is {} regression){
+                                Caught(CodeCaught.Regression, activity.Id, "Blocked an edit to "+attemptedPageRepair.Path+" that broke a passing check: "+regression.Check.Feature);
                                 if(++repeatedPageRepairs<=3)QueueFile(attemptedPageRepair.Path,"The last proposed edit broke a passing check in preview. Keep the working implementation. "+regression.Detail);
                                 throw new InvalidDataException("Candidate broke a previously passing browser check before the write: "+regression.Detail);
                             }
@@ -526,7 +552,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                         var conflictedPath = scope.Relative(scope.Resolve(S(action.Arguments, "path")));
                         conflictedFiles.Add(conflictedPath);
                         observedHashes.Remove(conflictedPath);
-                        if(session.Permission==CodePermission.Auto && ++conflictRepairs<=3){
+                        if(Assists && session.Permission==CodePermission.Auto && ++conflictRepairs<=3){
                             var reason="Apply the intended change to the current file. Preserve intervening edits. Rejected edit: "+Clip(action.Arguments.GetRawText(),2400);
                             if(attemptedPageRepair!=null)QueueFile(conflictedPath,reason);
                             else if(error is CodeStaleEditException && Path.GetExtension(conflictedPath).ToLowerInvariant() is ".js" or ".mjs" or ".html" or ".py"){
@@ -537,6 +563,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     if (activity.Authorization == "Declined") declined.Add(action);
                     invalidPath = error is CodeWorkspacePathException or CodeWorkspaceDirectoryException;
+                    if (error is CodeSnippetMismatchException or CodeStaleEditException)
+                        Caught(CodeCaught.StaleEdit, activity.Id, error is CodeStaleEditException ? "The file changed since the model read it; it has to read it again." : "The text to replace did not match the file; it has to read it again.");
+                    else if (error is CodeRepeatException) Caught(CodeCaught.Loop, activity.Id, "Skipped a repeated " + action.Tool.Replace('_', ' ') + " that kept returning the same result.");
+                    else if (error.Message == CodeProtocol.EscapedTwiceMessage) Caught(CodeCaught.EscapedWrite, activity.Id, "Refused to write text whose line breaks were escaped twice.");
+                    else if (invalidPath) Caught(CodeCaught.PathFix, activity.Id, "Rejected a path outside the project and told the model to use a workspace-relative one.");
                     activity.State = error is UnauthorizedAccessException ? "Denied" : error is CodeRepeatException ? "Skipped" : "Failed";
                     activity.Result = invalidPath
                         ? error.Message + " The selected workspace root is '.'. Correct the argument using a workspace-relative path. For a new root-level file, use its filename directly."
@@ -553,23 +584,33 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     conflictedFiles.Remove(readPath);
                 }
                 bool sameFileRead = fileRead && previousFileRead.HasValue && previousReadResult == result.Content;
-                revisitRead = sameFileRead || (successfulRead && repeatedActions >= 2 && previousReadResult == result.Content);
+                revisitRead = Assists && (sameFileRead || (successfulRead && repeatedActions >= 2 && previousReadResult == result.Content));
                 var modelReceipt = result.Content;
-                if (sameFileRead)
+                string? note = null;
+                if (sameFileRead && Assists)
                 {
+                    Caught(CodeCaught.Loop, activity.Id, "The model read the same unchanged file again; Mason pointed it at the copy it already had.");
                     using var file = JsonDocument.Parse(result.Content);
                     modelReceipt = JsonSerializer.Serialize(new { path = file.RootElement.GetProperty("Path"), sha256 = file.RootElement.GetProperty("Sha256"),
                         unchanged_since_activity = previousFileRead, guidance = "The same file and hash were already returned. Use the previous contents for a change, or finish now if the request is satisfied." });
                 }
                 if (activity.State != "Skipped") streak.Add((activity.Result, waited));
                 // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
-                bool consecutiveWarning = activity.State != "Skipped" && !sameFileRead && Looping(streak);
-                if (consecutiveWarning) modelReceipt += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                bool consecutiveWarning = Assists && activity.State != "Skipped" && !sameFileRead && Looping(streak);
+                if (consecutiveWarning)
+                {
+                    note = "[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                    Caught(CodeCaught.Loop, activity.Id, "Warned the model that it repeated " + action.Tool.Replace('_', ' ') + " with the same result.");
+                }
                 if (successfulRead && readOnly)
                 {
                     int count = unchangedReads.TryGetValue(readKey, out var prior) && prior.Result == activity.Result ? prior.Count + 1 : 1;
                     unchangedReads[readKey] = (activity.Result, count);
-                    if (count == 2 && !consecutiveWarning) modelReceipt += "\n\n" + UnchangedReadWarning;
+                    if (Assists && count == 2 && !consecutiveWarning)
+                    {
+                        note = UnchangedReadWarning;
+                        Caught(CodeCaught.Loop, activity.Id, "Warned the model that it repeated a read with nothing changed.");
+                    }
                 }
                 // Any completed change, command or other non-read step is progress: earlier reads may now differ.
                 else if (activity.State == "Completed" && !readOnly) unchangedReads.Clear();
@@ -582,7 +623,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     // the workspace, so it does not hold the task open; it stays in the activity log.
                     if (activity.State == "Failed" && !CodeCommandProbe.Malformed(activity.Result)) failedCommands.Add(action);
                 }
-                session.Messages.Add(new("user", JsonSerializer.Serialize(new { tool_result = action.Tool, activity_id = activity.Id, state = activity.State, result = modelReceipt })));
+                session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, note)));
                 if(system.SourceEdit!=null && activity.State=="Failed")failedSourceCheck=activity.Result;
                 if(result.ChangedFile!=null)repeatedPageRepairs=0;
                 if(attemptedPageRepair!=null && activity.State=="Failed" && action.Tool=="replace_file" && activity.Result.Contains("makes no change",StringComparison.Ordinal) && ++repeatedPageRepairs<3)
@@ -590,7 +631,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     repairPage=attemptedPageRepair;
                     repairFeedback="The previous candidate was byte-for-byte identical. Implement the specific behavior missing from the browser observation.";
                 }
-                if(acceptance!=null && session.Permission==CodePermission.Auto && !acceptance.LiteralRequirements &&
+                if(Assists && acceptance!=null && session.Permission==CodePermission.Auto && !acceptance.LiteralRequirements &&
                     result.ChangedFile is {} written && attemptedPageRepair==null && browserRepairs<6 &&
                     Path.GetExtension(written).ToLowerInvariant() is ".html" or ".htm" && !acceptance.Checks.Any(c=>c.Application!=null))
                 {
@@ -599,13 +640,15 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     if(!observed.Passed && observed.ScriptPath!=null && QueueFile(observed.ScriptPath,observed.Detail))
                     {
                         browserRepairs++;
-                        session.Activities.Add(new(){Tool="browser_load",State="Failed",Result=observed.Detail});
+                        var loadCheck=new CodeActivity{Tool="browser_load",State="Failed",Result=observed.Detail};
+                        session.Activities.Add(loadCheck);
+                        Caught(CodeCaught.ScriptError, loadCheck.Id, observed.ScriptError is {Length:>0} script ? "JavaScript error in "+observed.ScriptPath+(observed.ScriptLine is int line?":"+line:"")+": "+script : observed.Detail);
                         session.Messages.Add(new("user","Edge observed a JavaScript error in the edited page. "+observed.Detail));
                     }
                 }
                 if(acceptance!=null && (acceptance.LiteralRequirements || acceptance.Storefront || acceptance.ProjectTests.Count>0 || attemptedPageRepair!=null) && session.Permission==CodePermission.Auto && result.ChangedFile!=null &&
                     await VerifyCurrentWork(acceptance))return;
-                if(!verificationOnly && action.Tool=="verify_acceptance" && activity.State=="Failed" && acceptance!=null)
+                if(Assists && !verificationOnly && action.Tool=="verify_acceptance" && activity.State=="Failed" && acceptance!=null)
                     QueueBrowserRepair(acceptance);
                 if(action.Tool=="verify_acceptance" && acceptance!=null && (verificationOnly ||
                     delivered && activity.State=="Completed" && failedCommands.Count==0 && acceptance.VerifiedRevision!=null))
@@ -697,6 +740,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 Save();return true;
             }
             failedSourceCheck=missing.FirstOrDefault(r=>r.Check.Kind=="project_test")?.Detail;
+            if(!Assists){Save();return false;}
+            if(missing.FirstOrDefault(CodeAcceptance.Ran) is {} handed)
+                Caught(handed.Check.Kind==CodeVisualCheck.Tool?CodeCaught.VisualNo:CodeCaught.CheckFailed,proof.Id,
+                    handed.Check.Kind==CodeVisualCheck.Tool?handed.Detail:"Handed back: "+handed.Check.Feature);
             session.Messages.Add(new("user","Host verification on the current files. Work only on the unmet requirements.\n"+proof.Result));
             QueueBrowserRepair(plan);
             Save();return false;
@@ -724,21 +771,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
             foreach(var pinned in plan.ProjectTests.Values)CodeProjectPolicy.Load(store.SettingsRoot,scope.Root)?.Check("run_workflow",pinned.Definition.Workflow);
             await RunHooks("beforeVerify");
             await CodeAcceptance.Verify(plan,scope,session.Permission,cancellation,approved);
-            if(session.Permission==CodePermission.Auto && model is ICodeVisualVerifier {Enabled:true} visual && plan.VerifiedRevision!=null &&
-                plan.VisualRevision!=plan.VerifiedRevision && plan.Results.Count>0 && plan.Results.All(r=>r.Passed) &&
-                plan.Checks.LastOrDefault(c=>c.Kind.StartsWith("browser_",StringComparison.Ordinal)) is {} observed){
-                var receipt=new CodeActivity{Tool="visual_review",State="Running",Arguments=JsonSerializer.Serialize(new{observed.Path,observed.Feature,model=visual.VisualModel})};
-                session.Activities.Add(receipt);Save();
-                try{
-                    var frame=await CodeBrowserVerification.CaptureVerifiedState(scope,observed,cancellation);
-                    var decision=await visual.See("Describe the visible result for "+observed.Feature,frame,true,cancellation);
-                    if(!decision.Action.Equals("observe",StringComparison.OrdinalIgnoreCase)||string.IsNullOrWhiteSpace(decision.Observation))throw new InvalidDataException("Missing visual observation.");
-                    var folder=Path.Combine(store.Root,"visual-reviews",session.Id.ToString("N"));Directory.CreateDirectory(folder);
-                    await File.WriteAllBytesAsync(Path.Combine(folder,receipt.Id.ToString("N")+".jpg"),Convert.FromBase64String(frame.Image),cancellation);
-                    receipt.Result=JsonSerializer.Serialize(new{visual.VisualModel,frame.Hash,decision.Observation,plan.VerifiedRevision});
-                    plan.VisualRevision=plan.VerifiedRevision;receipt.State="Completed";
-                }catch(Exception ex){receipt.State="Failed";receipt.Result=ex.Message;throw;}finally{Save();}
-            }
+            await LookAtPage(plan);
             if(!verificationOnly && session.Permission==CodePermission.Auto && model is ICodeChangeReviewer codeReviewer &&
                 plan.Results.Count>0 && plan.Results.All(r=>r.Passed)){
                 foreach(var change in session.Changes.Where(c=>!c.Restored && changedFiles.Contains(c.Path) && CodeChangeReview.Supported(c.Path))){
@@ -799,6 +832,54 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 await CodeAcceptance.Verify(plan,scope,session.Permission,cancellation,approved);
             }catch(Exception e){activity.State="Failed";activity.Result=e.Message;Save();throw;}
         }
+        // A8: once every check that ran passes, a model that reads images looks at the page at 1280 px and says whether it
+        // matches the request. yes settles the visual requirements still unverified; no goes back to the coding model, at
+        // most twice; unsure changes nothing. A model that cannot judge is not offered this step.
+        async Task LookAtPage(CodeAcceptancePlan plan)
+        {
+            if(session.Permission!=CodePermission.Auto || plan.VerifiedRevision==null || model is not ICodeVisualJudge judge)return;
+            var ran=plan.Results.Where(CodeAcceptance.Ran).ToArray();
+            if(ran.Length==0 || ran.Any(r=>!r.Passed))return;
+            if(plan.Checks.LastOrDefault(c=>c.Kind.StartsWith("browser_",StringComparison.Ordinal)) is not {} observed)return;
+            var visual=plan.Checks.Where(CodeAcceptance.Visual).Distinct().ToArray();
+            void Settle()
+            {
+                foreach(var check in visual){
+                    int i=plan.Results.FindIndex(r=>r.Check==check && !r.Passed);
+                    if(i>=0)plan.Results[i]=CodeAcceptance.Looked(check,plan.VisualJudgeModel??"A model",plan.VisualReason??"");
+                }
+            }
+            if(plan.VisualRevision==plan.VerifiedRevision){if(plan.VisualVerdict=="yes")Settle();return;}
+            plan.VisualRevision=plan.VerifiedRevision;
+            var look=new CodeActivity{Tool=CodeVisualCheck.Tool,State="Running",Arguments=JsonSerializer.Serialize(new{path=observed.Path},CodeProtocol.ModelJson)};
+            session.Activities.Add(look);Save();
+            try{
+                var judgeName=await judge.VisualJudge(cancellation);
+                if(judgeName==null){
+                    plan.VisualVerdict="skipped";look.State="Completed";look.Result=CodeVisualCheck.NoJudge;return;
+                }
+                session.Detail="Looking at the page · "+judgeName;changed();
+                var frame=await CodeBrowserVerification.CaptureVerifiedState(scope,observed,cancellation);
+                var folder=Path.Combine(store.Root,"visual-reviews",session.Id.ToString("N"));Directory.CreateDirectory(folder);
+                var screenshot=Path.Combine(folder,look.Id.ToString("N")+".jpg");
+                await File.WriteAllBytesAsync(screenshot,Convert.FromBase64String(frame.Image),cancellation);
+                look.Arguments=JsonSerializer.Serialize(new{path=observed.Path,model=judgeName,screenshot},CodeProtocol.ModelJson);
+                var request=plan.Request.Split("```mason.acceptance.json",2)[0];
+                var verdict=CodeVisualCheck.Normalize(await judge.JudgePage(request,visual.Select(c=>c.Feature).ToArray(),frame,cancellation));
+                plan.VisualVerdict=verdict.Verdict;plan.VisualReason=verdict.Reason;plan.VisualJudgeModel=judgeName;
+                look.Result=JsonSerializer.Serialize(new{verdict=verdict.Verdict,reason=verdict.Reason,missing=verdict.Missing,model=judgeName,screenshot,frame.Hash},CodeProtocol.ModelJson);
+                look.State=verdict.Verdict=="no"?"Failed":"Completed";
+                if(verdict.Verdict=="yes")Settle();
+                else if(verdict.Verdict=="no" && Assists && visualHandBacks<VisualHandBacks){
+                    visualHandBacks++;
+                    plan.Results.Add(new(new AcceptanceCheck(0,"The page matches the request (looked at by "+judgeName+")",CodeVisualCheck.Tool,observed.Path,"","the page matches the request"),
+                        false,CodeVisualCheck.HandBack(verdict)));
+                }
+            }
+            catch(OperationCanceledException){look.State="Interrupted";look.Result="The visual check was interrupted.";throw;}
+            catch(Exception e){look.State="Failed";look.Result="The visual check could not run: "+e.Message.Split('\n')[0];}
+            finally{Save();}
+        }
         async Task<ReviewFinding[]> ReproduceFindings(CodeAcceptancePlan plan,IReviewPrediction predictor,ReviewFinding[] findings)
         {
             // Only pinned, individual scenarios with observable assertions can adjudicate a prediction.
@@ -833,6 +914,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
         }
         bool QueueFile(string path,string reason)
         {
+            if(!Assists)return false;
             if(Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm" or ".js" or ".mjs" or ".py"))return false;
             try
             {
@@ -1059,7 +1141,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if(tool=="run_workflow"){
                     CodeProtocol.Exact(a,"name");var run=await services.Workflow(S(a,"name"),ct);
-                    return new(JsonSerializer.Serialize(run),Failed:run.ExitCode!=0||run.Truncated);
+                    return new(JsonSerializer.Serialize(run),Failed:run.ExitCode!=0);
                 }
                 CodeProtocol.Exact(a,tool=="mcp_call"?["server","tool","arguments_json"]:tool=="mcp_read"?["server","uri"]:["server"]);
                 var server=CodeMcp.Read(store.SettingsRoot).SingleOrDefault(s=>s.Name==S(a,"server"))??throw new ArgumentException("Unknown user-registered MCP server.");
@@ -1088,6 +1170,18 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     throw new UnauthorizedAccessException("Feature verification requires an active Auto build contract.");
                 await CodeAcceptance.Verify(contract,scope,session.Permission,ct);
                 return new(CodeAcceptance.Receipt(contract), Failed: contract.Results.Count==0 || contract.Results.Any(r=>!r.Passed));
+            case "check_page":
+            {
+                CodeProtocol.Exact(a, "path", "steps_json");
+                var page = S(a, "path");
+                var steps = CodePageCheck.ParseSteps(S(a, "steps_json"));
+                // The page's scripts run in isolated offline Edge, outside the command sandbox, so outside Auto it is asked about first.
+                if (session.Permission != CodePermission.Auto || session.Mode != "build")
+                    await Review(new(tool, "Check " + page + " in a browser?", "Opens " + page + " in an offline headless Edge with a fresh profile and carries out " + steps.Length + (steps.Length == 1 ? " step" : " steps") + ". Nothing outside this project is reachable from the page.") { Subject = page });
+                session.Detail = "Checking " + page + " in a browser"; changed();
+                var checkedPage = await CodePageCheck.Run(scope, page, steps, ct);
+                return new(CodePageCheck.Report(checkedPage, scope.Relative(scope.Resolve(page))), Failed: !checkedPage.Passed);
+            }
             case "list_files": CodeProtocol.Exact(a, "path", "limit"); return new(JsonSerializer.Serialize(await Task.Run(() => scope.ListForAgent(S(a, "path"), a.GetProperty("limit").GetInt32()), ct)));
             case "search_text": CodeProtocol.Exact(a,"query","path"); return new(JsonSerializer.Serialize(await Task.Run(()=>services.Search.Start(S(a,"query"),S(a,"path"),ct),ct),JsonSerializerOptions.Web));
             case "search_next": CodeProtocol.Exact(a,"cursor"); return new(JsonSerializer.Serialize(await Task.Run(()=>services.Search.Next(S(a,"cursor"),ct),ct),JsonSerializerOptions.Web));
@@ -1111,7 +1205,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
             case "read_lines": CodeProtocol.Exact(a,"path","start","count"); return new(JsonSerializer.Serialize(await Task.Run(()=>CodeRepositorySearch.Range(scope,S(a,"path"),a.GetProperty("start").GetInt32(),a.GetProperty("count").GetInt32()),ct)));
             case "read_file": case "open_file":
                 CodeProtocol.Exact(a, "path"); var file = scope.Read(S(a, "path"));
-                return new(JsonSerializer.Serialize(new { file.Path, file.Content, file.Sha256, instructions = scope.Instructions(file.Path) }), tool == "open_file" ? "file" : null, file.Path);
+                // Only AGENTS.md files below the root travel with a file: the root one is already in the system prompt.
+                return new(JsonSerializer.Serialize(new { file.Path, file.Content, file.Sha256, instructions = scope.NestedInstructions(file.Path) }), tool == "open_file" ? "file" : null, file.Path);
             case "open_preview":
                 if (session.Mode == "ask") throw new UnauthorizedAccessException("Ask mode does not open browser previews. Use the Website button to open a local page manually.");
                 if (session.Permission == CodePermission.Auto) throw new UnauthorizedAccessException("Auto blocks agent-initiated website navigation. Use the Website button manually to inspect an approved local page; no preview was loaded.");
@@ -1146,7 +1241,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     projectTests.Any(test=>test.TestHashes.Keys.Any(p=>scope.Relative(scope.Resolve(p)).Equals(path,StringComparison.OrdinalIgnoreCase)))))
                     throw new InvalidDataException("This file defines the pinned acceptance check. Apply the fix to its source inputs.");
                 var prior = editing ? scope.Read(path) : null;
-                if (editing && prior!.Sha256 != S(a, "expected_sha256")) throw new CodeStaleEditException("The file changed; read it again before editing.");
+                if (editing && prior!.Sha256 != S(a, "expected_sha256")) throw new CodeStaleEditException(CodeWorkspace.StaleMessage(prior));
                 if (tool == "replace_file")
                 {
                     var content = S(a, "content");
@@ -1173,6 +1268,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     change.After = edited.Content; change.AfterHash = edited.Sha256;
                     // The file's language server reads it again, and its errors go back with the result.
                     var said = await LanguageNote(edited.Path, edited.Content);
+                    if (said != null && said.Contains(" after this edit.", StringComparison.Ordinal)) Catch(session, CodeCaught.TypeNote, activity.Id, said.Split('\n')[0]);
                     var written = said == null ? JsonSerializer.Serialize(new { edited.Path, edited.Sha256, state = "Written" }) : JsonSerializer.Serialize(new { edited.Path, edited.Sha256, state = "Written", language_server = said });
                     return new(written, "changes", "") { ChangedFile = edited.Path };
                 }
@@ -1212,7 +1308,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 var networking=session.Permission==CodePermission.Auto&&CodeNetworkSettings.CommandsAsk(session.Network)?new CodeNetworkAccess(NetworkApproval):null;
                 var command = await CodeCommand.Run(executable, arguments, directory, ct, session.Permission == CodePermission.Auto ? scope.Root : null,networking);
                 if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                return new(JsonSerializer.Serialize(command), Failed: command.ExitCode != 0 || command.Truncated,RuntimeFailure:command.Failure);
+                // Clipped output is still output: only the exit code says whether the command failed.
+                return new(JsonSerializer.Serialize(command), Failed: command.ExitCode != 0,RuntimeFailure:command.Failure);
             default: throw new ArgumentException("Unsupported coding tool: " + tool);
         }
         // What the language's server says about a file this request just wrote. A server is not sandboxed here, so

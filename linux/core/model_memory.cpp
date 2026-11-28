@@ -42,11 +42,11 @@ public:
         const int64_t at = position();
         if (at < 0 || at > kHeaderLimit || at > length_) throw Invalid{};
     }
-    std::string text(bool keep) {
+    std::string text(bool keep, uint64_t limit = 1024) {
         bound();
         const uint64_t size = get<uint64_t>();
         if (size > static_cast<uint64_t>(std::max<int64_t>(0, std::min<int64_t>(kHeaderLimit, length_ - position())))) throw Invalid{};
-        if (keep && size <= 1024) {
+        if (keep && size <= limit) {
             std::string out(static_cast<size_t>(size), '\0');
             in_.read(out.data(), static_cast<std::streamsize>(size));
             if (!in_) throw Invalid{};
@@ -57,11 +57,11 @@ public:
         return "";
     }
     /// One value of the given type. Arrays are skipped and come back as the text "unsupported array".
-    Value value(uint32_t type, bool keep) {
+    Value value(uint32_t type, bool keep, uint64_t limit = 1024) {
         bound();
         Value out;
         if (type == 8) {
-            out.text = text(keep);
+            out.text = text(keep, limit);
             return out;
         }
         if (type == 9) {
@@ -98,7 +98,7 @@ private:
 };
 
 bool kept_key(const std::string& key) {
-    return key == "general.architecture" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
+    return key == "general.architecture" || key == "general.parameter_count" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
            ends_with(key, ".attention.key_length") || ends_with(key, ".attention.value_length") || ends_with(key, ".context_length") || key.find(".ssm.") != std::string::npos ||
            ends_with(key, ".full_attention_interval") || ends_with(key, ".nextn_predict_layers") || ends_with(key, ".attention.recurrent_layers");
 }
@@ -174,13 +174,18 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         for (uint64_t i = 0; i < count; i++) {
             const std::string key = reader.text(true);
             const uint32_t type = reader.get<uint32_t>();
-            const bool keep = kept_key(key);
-            Value value = reader.value(type, keep);
+            const bool keep = kept_key(key) || key == "tokenizer.chat_template";
+            // The chat template says whether the model takes tools; it is read whole up to 256 KiB.
+            Value value = reader.value(type, keep, key == "tokenizer.chat_template" ? 256 * 1024 : 1024);
             if (keep) values[key] = std::move(value);
         }
         const auto architecture_value = values.find("general.architecture");
         const std::string architecture = architecture_value != values.end() && architecture_value->second.kind == Value::Kind::Text ? architecture_value->second.text : "";
         profile.architecture = architecture;
+        if (const auto chat = values.find("tokenizer.chat_template"); chat != values.end() && chat->second.kind == Value::Kind::Text) profile.chat_template = chat->second.text;
+        if (const auto counted = values.find("general.parameter_count"); counted != values.end() && counted->second.kind == Value::Kind::Number && std::isfinite(counted->second.number) && counted->second.number > 0) {
+            profile.parameters = static_cast<int64_t>(counted->second.number);
+        }
         const auto declared = values.find(architecture + ".context_length");
         profile.context_declared = declared != values.end() && declared->second.kind == Value::Kind::Number && std::isfinite(declared->second.number) && declared->second.number >= 64;
         profile.max_context = profile.context_declared ? static_cast<int>(std::clamp(declared->second.number, 64.0, 2147483647.0)) : 4096;

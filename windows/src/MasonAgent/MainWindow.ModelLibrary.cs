@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
+using Mason.Code;
 
 namespace Mason;
 
@@ -62,7 +63,7 @@ public sealed partial class MainWindow
         var search = new TextBox { PlaceholderText="Find a model or connection…", MinWidth=180, HorizontalAlignment=HorizontalAlignment.Stretch };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(search,"Search local models by name, format or folder");
         // Every file is listed. The filter narrows by the job a model does for the agent.
-        var roleFilters=new (string Label,AgentRole[] Roles)[]{("All models",[]),("Coding agent",[AgentRole.Implementer,AgentRole.Vision]),("Vision",[AgentRole.Vision]),("Code search",[AgentRole.CodeSearch,AgentRole.Reranker]),("Draft models",[AgentRole.Draft]),("Adapters",[AgentRole.Adapter]),("Vision files",[AgentRole.Projector]),("Not used by the agent",[AgentRole.NotUsed,AgentRole.Unknown])};
+        var roleFilters=new (string Label,AgentRole[] Roles)[]{("All models",[]),("Coding agent",[AgentRole.Implementer,AgentRole.Vision]),("Vision",[AgentRole.Vision]),("Code search",[AgentRole.CodeSearch,AgentRole.Reranker]),("Draft models",[AgentRole.Draft]),("Adapters",[AgentRole.Adapter]),("Show companion files",[AgentRole.Projector]),("Not used by the agent",[AgentRole.NotUsed,AgentRole.Unknown])};
         var task = new ComboBox { ItemsSource=roleFilters.Select(r=>r.Label).ToArray(),SelectedIndex=0,MinWidth=150 };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(task,"Filter models by agent role");
         var resourceKind=new ComboBox{ItemsSource=new[]{"All resources","Local weights","Connections"},SelectedIndex=0,MinWidth=140};
@@ -167,6 +168,9 @@ public sealed partial class MainWindow
             else if(shownVerdict.Readiness==ModelReadiness.UseGgufBuild)findOnHub?.Invoke(ModelLibraryCard.FriendlyName(shownModel.Name).Replace(" · ","-").Replace(" Instruct","-Instruct")+" GGUF");
         });
         var verdictPanel=Stack(verdictTitle,verdictDetail,verdictAction);
+        // What the model declares, the jobs it can take and its record here (B1, B2, B4).
+        var abilitiesHost=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,HorizontalAlignment=HorizontalAlignment.Stretch};
+        var sizeNote=Muted("",12);sizeNote.TextWrapping=TextWrapping.Wrap;
         var draftChoice=new ComboBox{Header="Draft model · faster agent turns",HorizontalAlignment=HorizontalAlignment.Stretch};
         var adapterChoice=new ComboBox{Header="Adapter · fine-tuned behaviour",HorizontalAlignment=HorizontalAlignment.Stretch};
         LocalModel?[] draftOptions=[],adapterOptions=[];
@@ -249,11 +253,14 @@ public sealed partial class MainWindow
         {
             var path=(list.SelectedItem as LibraryEntry)?.Key; string q=search.Text.Trim();
             var roles=roleFilters[Math.Max(0,task.SelectedIndex)].Roles;
-            var found=discovered.Where(x=>(roles.Length==0 || roles.Contains(x.Role)) && (q.Length==0 || (x.Name+" "+x.Source+" "+x.Path+" "+x.Format+" "+x.Architecture+" "+ModelLibraryCard.FriendlyName(x.Name)).Contains(q,StringComparison.OrdinalIgnoreCase)));
+            // Vision companion files are shown under their model ("+ companion file"); the filter still lists them.
+            var found=discovered.Where(x=>(roles.Length==0 ? x.Role!=AgentRole.Projector : roles.Contains(x.Role)) && (q.Length==0 || (x.Name+" "+x.Source+" "+x.Path+" "+x.Format+" "+x.Architecture+" "+ModelLibraryCard.FriendlyName(x.Name)).Contains(q,StringComparison.OrdinalIgnoreCase)));
             int Order(LocalModel x)=>x.Role switch{AgentRole.Implementer or AgentRole.Vision=>0,AgentRole.CodeSearch or AgentRole.Reranker=>1,AgentRole.Draft or AgentRole.Adapter=>2,AgentRole.Projector=>3,_=>4};
             found=sort.SelectedIndex switch { 1=>found.OrderBy(x=>x.Name,StringComparer.OrdinalIgnoreCase),2=>found.OrderByDescending(x=>x.Bytes),3=>found.OrderBy(x=>x.Bytes),_=>found.OrderBy(Order).ThenByDescending(x=>ModelCompatibility.Assess(x,runtimeFacts).Readiness==ModelReadiness.Ready).ThenBy(x=>x.Name,StringComparer.OrdinalIgnoreCase) };
             LibraryEntry.Dark=root.ActualTheme==ElementTheme.Dark;
-            var cards=found.Select(x=>Status(new ModelLibraryCard(x,State(x)){Verdict=VerdictText(x)})).ToArray();
+            var projectorFolders=discovered.Where(x=>x.Role==AgentRole.Projector).Select(x=>Path.GetDirectoryName(x.Path)??"").ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool Companion(LocalModel x){if(x.Format!="GGUF"||x.Task!="Chat"||!projectorFolders.Contains(Path.GetDirectoryName(x.Path)??""))return false;try{return ModelServing.Projector(x.Path)!=null;}catch(Exception e) when(e is IOException or UnauthorizedAccessException){return false;}}
+            var cards=found.Select(x=>Status(new ModelLibraryCard(x,State(x)){Verdict=VerdictText(x),Companion=Companion(x)})).ToArray();
             foreach(var card in cards)card.Fit=CardFit(card.Model);
             var endpoints=Store.Read<List<AiEndpointProfile>>("ai-connections.json")??[];
             AiCapability[] wanted=roles.Length==0?[]:roles.Select(r=>r switch{AgentRole.Implementer or AgentRole.Vision=>AiCapability.Chat,AgentRole.CodeSearch=>AiCapability.Embeddings,AgentRole.Reranker=>AiCapability.Reranking,_=>AiCapability.Models}).Distinct().ToArray();
@@ -315,6 +322,7 @@ public sealed partial class MainWindow
             suggestionRow.Visibility=Visibility.Collapsed;
             if(model==null || !model.Launchable)return;
             var profile=memoryProfiles.GetValueOrDefault(model.Path);
+            var record=chat?ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(model)):null;
             bool live=modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning);
             bool cpu=device.SelectedIndex==1;
             if(chat)
@@ -323,7 +331,11 @@ public sealed partial class MainWindow
                 {
                     var step=ModelMemory.Assess(profile,gpuSample,tokens);
                     string memory=step.LowGiB is {} low?(step.Estimated?$"{low:0.0}–{step.HighGiB:0.0} GiB, ":$"at least {low:0.0} GiB, "):"";
-                    return (tokens,ModelLadder.Memory(step),ModelLadder.Tone(step),$"{tokens:N0} context tokens, {memory}{step.State}");
+                    // A size shows what was measured there, else a real per-size estimate; the weights alone are the same
+                    // figure at every size, so they are not repeated under each one.
+                    string cell=record?.At(tokens)?.MemoryGiB is {} measured?$"{measured:0.0} GiB":step.Estimated&&step.LowGiB.HasValue?ModelLadder.Memory(step):"— GiB";
+                    string note=ContextAdvice.Note(tokens,record,null);
+                    return (tokens,cell,ModelLadder.Tone(step),$"{tokens:N0} context tokens, {memory}{step.State}, {note}");
                 }).ToArray();
                 bool muted=cpu||live;
                 var shown=model.Path+"|"+muted+"|"+string.Join(";",steps.Select(s=>s.Item1+s.Item2+s.Item3));
@@ -339,8 +351,9 @@ public sealed partial class MainWindow
             Bar(live||cpu||fit.FreeGiB is not >0||fit.HighGiB is not {} high?0:high/fit.FreeGiB.Value);
             fitDetail.Text=live?"The free memory reading already includes this model. Stop it before estimating a new load.":ModelLadder.Detail(fit,tokensShown,model.Architecture,cpu);
             if(!chat)fitDetail.Text=fitDetail.Text.Replace(" at 512 "," at 512 input tokens ");
-            var suggested=ModelMemory.Recommend(profile,gpuSample);
+            var suggested=ModelMemory.Recommend(profile,gpuSample,record);
             recommendation.Text=suggested.Text;
+            if(chat){var at=ModelMemory.Assess(profile,gpuSample,Context());sizeNote.Text="At "+ModelLadder.Label(Context())+" · "+ContextAdvice.Note(Context(),record,at.Estimated&&at.LowGiB is {} low?$"{low:0.0}–{at.HighGiB:0.0} GiB estimated":null);}
             suggestionRow.Visibility=!live&&chat?Visibility.Visible:Visibility.Collapsed;
             if(start!=null&&start.Content is string label&&label.StartsWith("Start & connect"))start.Content=StartLabel(model);
             fitBasis.Text=(profile==null||!profile.ContextDeclared?"Model capacity unavailable. ":$"Model capacity: {profile.MaxContext:N0} tokens. ")+(profile?.Unknown??profile?.Basis??"Metadata unavailable")+". Based on metadata from the last scan and current driver readings. Estimates include runtime headroom, not model quality or speed. Other apps can change free memory before Start. GGUF prompt batch 256 / microbatch 128; one request at a time. Context includes prompt, reasoning and output. Restart the model to apply a different loaded window.";
@@ -380,6 +393,10 @@ public sealed partial class MainWindow
             viewHub.Button.Visibility=repository!=null?Visibility.Visible:Visibility.Collapsed;
             deleteModel.Button.IsEnabled=m!=null&&!live&&aiOperation==null;deleteModel.Note.Text=m?.Size??"";
             footerFacts.Text=m==null?"":string.Join(" · ",new[]{m.Architecture,m.Format=="GGUF"?"llama.cpp "+runtimeFacts.BuildLabel:""}.Where(x=>x.Length>0));
+            if(m!=null&&m.Task=="Chat"){var described=ModelAbilities.Describe(m);abilitiesHost.Content=AbilitiesView(described.Groups,described.Merged,described.Specialty,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(m)));}
+            else if(connection!=null&&connection.ForChat){var described=ModelAbilities.Describe(connection);abilitiesHost.Content=AbilitiesView(described.Groups,described.Merged,null,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(connection)));}
+            else abilitiesHost.Content=null;
+            abilitiesHost.Visibility=abilitiesHost.Content==null?Visibility.Collapsed:Visibility.Visible;
             if(shownVerdict!=null&&m!=null)
             {
                 verdictTitle.Text=shownVerdict.RoleLabel+" · "+shownVerdict.Badge;
@@ -396,7 +413,7 @@ public sealed partial class MainWindow
             draftChoice.Visibility=draftOptions.Length>1?Visibility.Visible:Visibility.Collapsed;adapterChoice.Visibility=adapterOptions.Length>1?Visibility.Visible:Visibility.Collapsed;
             if(draftDrawer!=null)draftDrawer.Visibility=draftOptions.Length>1||adapterOptions.Length>1?Visibility.Visible:Visibility.Collapsed;
             selectedPurpose.Visibility=connection!=null?Visibility.Visible:Visibility.Collapsed;
-            selectedPurpose.Text=connection==null?card?.Purpose??"":string.Join("\n",connection.Checks.GroupBy(c=>c.Capability).Select(g=>g.Last()).Select(c=>c.Capability+" · "+c.State+" · "+c.At.LocalDateTime.ToString("g")));
+            selectedPurpose.Text=connection==null?card?.Purpose??"":string.Join("\n",connection.Checks.GroupBy(c=>c.Capability).Select(g=>g.Last()).Select(c=>c.Capability+" · "+AiCheck.Label(c.State)+" · "+c.At.LocalDateTime.ToString("g")));
             if(start!=null) { start.IsEnabled=m?.Launchable==true && aiOperation==null && !modelServing.Running.Any(x=>x.Model.Path==m.Path&&x.Model.AdapterPath==m.AdapterPath&&x.Owner.IsRunning);start.Visibility=m?.Launchable==true?Visibility.Visible:Visibility.Collapsed;start.Content=m!=null&&readable&&!ModelServing.HasRuntime(m,settings)?"Set up runtime":StartLabel(m); }
             device.View.Visibility=m?.Launchable==true?Visibility.Visible:Visibility.Collapsed;
             UpdateFit();adaptive?.Invoke();
@@ -416,11 +433,11 @@ public sealed partial class MainWindow
             if(discovered.Length==0){scanSkeleton.Visibility=Visibility.Visible;noMatches.Visibility=Visibility.Collapsed;}
             try
             {
-                var roots=(common.IsOn ? ModelDiscovery.CommonLocations() : []).Concat(settings.Locations).Concat((modelDownloads?.Snapshot()??[]).Where(j=>j.State=="Ready in library").Select(j=>new ModelLocation("Downloaded · "+j.Repository,j.Folder))).DistinctBy(x=>x.Path,StringComparer.OrdinalIgnoreCase).ToArray();
+                var roots=(common.IsOn ? ModelDiscovery.CommonLocations() : []).Concat(settings.Locations).Concat(CompletedDownloads().Select(j=>new ModelLocation("Downloaded · "+j.Repository,j.Folder))).DistinctBy(x=>x.Path,StringComparer.OrdinalIgnoreCase).ToArray();
                 var result=await Task.Run(()=>ModelDiscovery.Scan(roots,ct.Token));
                 result=result with{Models=result.Models.Select(DownloadIdentity).ToArray()};
                 var profiles=await Task.Run(()=>result.Models.Where(x=>x.Launchable).ToDictionary(x=>x.Path,x=>ModelMemory.Read(x,ct.Token),StringComparer.OrdinalIgnoreCase),ct.Token);
-                memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();
+                refreshDeclarations?.Invoke();memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();
                 activity.Severity=result.Limited || result.Notes.Length>0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success;
                 activity.Message=$"Found {result.Models.Length} models · inspected {result.FilesSeen:N0} entries · {result.At.ToLocalTime():t}. "+(result.Limited?"Scan limit reached; add narrower folders for a complete inventory. ":"")+(result.Notes.Length>0?$"{result.Notes.Length} access/link notes. ":"")+"No weights loaded.";
                 scanNotes.Text=$"Inspected {result.FilesSeen:N0} entries in {roots.Length} configured folders.\n"+string.Join("\n",roots.Select(x=>$"{x.Name}: {x.Path}"))+"\n"+string.Join("\n",result.Notes);
@@ -445,8 +462,8 @@ public sealed partial class MainWindow
         }
         LocalModel DownloadIdentity(LocalModel model)
         {
-            var job=(modelDownloads?.Snapshot()??[]).FirstOrDefault(j=>j.State=="Ready in library"&&(model.Path.Equals(j.Folder,StringComparison.OrdinalIgnoreCase)||model.Path.StartsWith(j.Folder+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)));
-            return job==null?model:model with{Name=job.Name+(job.Format=="GGUF"?" · "+Path.GetFileNameWithoutExtension(model.Path):""),Source=job.Repository};
+            var job=ModelDownloadFolders.Owner(CompletedDownloads(),model.Path);
+            return job==null?model:model with{Name=job.Repository.Split('/').Last()+(job.Format=="GGUF"?" · "+Path.GetFileNameWithoutExtension(model.Path):""),Source=job.Repository};
         }
         var runtimeStatus=Text("Choose existing runtimes here. GPTQ/AWQ has a separate optional setup.",12);
         async Task PickRuntime(bool isPython)
@@ -515,7 +532,7 @@ public sealed partial class MainWindow
                 if (m.Task == "Chat" && probe.State == "Passed") { startupChatProfile = served.Profile.Id; startupChat.Visibility = Visibility.Visible; startupDetail.Text = "Chat ready · " + card.Title + ". Use for coding to start a conversation."; }
             }
             catch(Exception e){startupStages.Set(startupStage);startupStages.Label(Math.Min(3,startupStage),(new[]{"Inspect","Load","Check","Ready"})[Math.Min(3,startupStage)]+(e is OperationCanceledException?" stopped":" failed"));activity.IsOpen=true;activity.Severity=e is OperationCanceledException?InfoBarSeverity.Warning:InfoBarSeverity.Error;activity.Message=e is OperationCanceledException?"Startup cancelled; the owned process tree was stopped.":"Could not start model: "+e.Message;startupDetail.Text=activity.Message;}
-            finally{startupModel=null;startupCancel.IsEnabled=false;startupClock.Stop();startupProgress.Visibility=Visibility.Collapsed;aiOperation=null;device.IsEnabled=true;ladder.IsEnabled=true;scanProgress.Visibility=Visibility.Collapsed;if(cancelScan!=null)cancelScan.Visibility=Visibility.Collapsed;Render();Selection();}
+            finally{refreshDeclarations?.Invoke();startupModel=null;startupCancel.IsEnabled=false;startupClock.Stop();startupProgress.Visibility=Visibility.Collapsed;aiOperation=null;device.IsEnabled=true;ladder.IsEnabled=true;scanProgress.Visibility=Visibility.Collapsed;if(cancelScan!=null)cancelScan.Visibility=Visibility.Collapsed;Render();Selection();}
         },true);
         var library=new Grid { ColumnSpacing=12,RowSpacing=12 };
         library.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});library.RowDefinitions.Add(new(){Height=new GridLength(0)});
@@ -528,7 +545,7 @@ public sealed partial class MainWindow
         applyRecommendation=Button("Use suggested",(_,_)=>
         {
             var model=Chosen();if(model==null || aiOperation!=null)return;
-            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(model.Path),gpuSample);
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(model.Path),gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(model)));
             ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;UpdateFit();
         });
         applyRecommendation.VerticalAlignment=VerticalAlignment.Center;
@@ -546,7 +563,7 @@ public sealed partial class MainWindow
         ladderMax.VerticalAlignment=VerticalAlignment.Center;ladderMax.HorizontalAlignment=HorizontalAlignment.Right;
         Grid.SetColumn(memoryUse,1);Grid.SetColumn(estimateHelp,2);Grid.SetColumn(ladderMax,3);
         foreach(var part in new FrameworkElement[]{ladderTitle,memoryUse,estimateHelp,ladderMax})ladderHeader.Children.Add(part);
-        ladderSection.Children.Add(ladderHeader);ladderSection.Children.Add(ladder.View);
+        ladderSection.Children.Add(ladderHeader);ladderSection.Children.Add(ladder.View);ladderSection.Children.Add(sizeNote);
         connectionEdit=Button("Edit saved connection",(_,_)=>{if((list.SelectedItem as LibraryEntry)?.Connection is {} profile){selectManagedAiConnection?.Invoke(profile.Id);Navigate("AI connections");}});
         // GPU | CPU beside the primary Start & connect.
         var startRow=new Grid{ColumnSpacing=10};startRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});startRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
@@ -564,7 +581,7 @@ public sealed partial class MainWindow
         var heading=Stack(modelOrg,modelTitle,modelChips,statusRow,modelPose,modelFacts);heading.Spacing=6;
         var actionsDivider=new Border{Style=Token("MasonDivider")};
         list.SelectionChanged+=(_,_)=>{bool file=Chosen()!=null;footer.Visibility=actionsDivider.Visibility=file?Visibility.Visible:Visibility.Collapsed;};
-        var detailContents=Stack(backToLibrary,heading,verdictPanel,connectionEdit,selectedPurpose,fileOptions,actionsDivider,actionList,footer);detailContents.Spacing=14;
+        var detailContents=Stack(backToLibrary,heading,verdictPanel,abilitiesHost,connectionEdit,selectedPurpose,fileOptions,actionsDivider,actionList,footer);detailContents.Spacing=14;
         var detail=Card(detailContents);
         var hint=Card(selectionHint);
         var detailBody=new Grid();detailBody.Children.Add(hint);detailBody.Children.Add(detail);
@@ -589,11 +606,11 @@ public sealed partial class MainWindow
         list.SelectionChanged+=(_,_)=>{
             if(aiOperation!=null||(list.SelectedItem as LibraryEntry)?.File?.Model is not {} chosen||chosen.Task!="Chat"||chosen.Path==fittedFor)return;
             if(memoryProfiles.GetValueOrDefault(chosen.Path) is not {} profile)return;
-            var suggested=ModelMemory.Recommend(profile,gpuSample);fittedFor=chosen.Path;
+            var suggested=ModelMemory.Recommend(profile,gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(chosen)));fittedFor=chosen.Path;
             device.SelectedIndex=suggested.Gpu?0:1;ladder.Select(suggested.Context,false);
         };
         list.SelectionChanged+=(_,_)=>Selection();search.TextChanged+=(_,_)=>Render();task.SelectionChanged+=(_,_)=>Render();sort.SelectionChanged+=(_,_)=>Render();resourceKind.SelectionChanged+=(_,_)=>Render();
-        running.SelectionChanged+=(_,_)=> { if(running.SelectedItem is ServedModel s) { serverSummary.Text=$"{s.Model.Task} · {s.Profile.Name}\n{s.Profile.Endpoint} · {(!s.Owner.IsRunning ? "Stopped unexpectedly" : "Running locally")}\n"+string.Join(" · ",s.Profile.Checks.Select(x=>$"{x.Capability}: {x.State}")); serverDetail.Content=DetailList(("Model",s.Model.Name,false),("Endpoint",s.Profile.Endpoint,true),("Model ID",s.Profile.Model,true),("Context",(s.Options?.ContextTokens??4096).ToString("N0")+" tokens requested",false),("Runs",s.Owner.Embedded?"Inside Mason Agent · no separate server process":"Own process · PID "+s.Owner.ProcessId,false),("Runtime log",s.Log,true),("Checks",string.Join("\n",s.Profile.Checks.Select(x=>$"{x.Capability}: {x.State} · {x.Detail}")),false)); } };
+        running.SelectionChanged+=(_,_)=> { if(running.SelectedItem is ServedModel s) { serverSummary.Text=$"{s.Model.Task} · {s.Profile.Name}\n{s.Profile.Endpoint} · {(!s.Owner.IsRunning ? "Stopped unexpectedly" : "Running locally")}\n"+string.Join(" · ",s.Profile.Checks.Select(x=>$"{x.Capability}: {AiCheck.Label(x.State)}")); serverDetail.Content=DetailList(("Model",s.Model.Name,false),("Endpoint",s.Profile.Endpoint,true),("Model ID",s.Profile.Model,true),("Context",(s.Options?.ContextTokens??4096).ToString("N0")+" tokens requested",false),("Runs",s.Owner.Embedded?"Inside Mason Agent · no separate server process":"Own process · PID "+s.Owner.ProcessId,false),("Runtime log",s.Log,true),("Checks",string.Join("\n",s.Profile.Checks.Select(x=>$"{x.Capability}: {x.State} · {x.Detail}")),false)); } };
         var stop=Button("Stop selected model",async(_,_)=> { if(aiOperation!=null)return;if(running.SelectedItem is not ServedModel s)return;try{modelServing.Stop(s);ResetStoppedProfile(s);Render();Selection();activity.IsOpen=true;serverDetail.Content=Muted("Server stopped. The connection remains saved; its capability checks were cleared.",14);activity.Message="Model stopped. Its saved connection is kept for next time.";}catch(Exception e){await Notice("Stop server",e.Message);} });
         stop.IsEnabled=false;
         running.SelectionChanged+=(_,_)=>stop.IsEnabled=running.SelectedItem is ServedModel && aiOperation==null;
@@ -741,7 +758,7 @@ public sealed partial class MainWindow
         host.SizeChanged+=(_,_)=>LocationWidth();host.Children.Add(locationOverlay);
         void CloseLocations(){locationOverlay.Visibility=Visibility.Collapsed;foreach(var page in pages)page.IsEnabled=true;folderTools.Focus(FocusState.Programmatic);}
         closeLocations.Click+=(_,_)=>CloseLocations();locationOverlay.KeyDown+=(_,e)=>{if(e.Key==Windows.System.VirtualKey.Escape){e.Handled=true;CloseLocations();}};
-        openModelLocations=()=>{managedLocations.Text=string.Join("\n\n",(modelDownloads?.Snapshot()??[]).Where(j=>j.State=="Ready in library").Select(j=>j.Repository+" · Managed download\n"+j.Folder+"\n"+(Directory.Exists(j.Folder)?"Included · folder found":"Unavailable")));if(managedLocations.Text.Length==0)managedLocations.Text="Verified downloads are included automatically. No managed models yet.";ShowLocations();refreshDownloadStorage?.Invoke();locationSummary.Text="Managed downloads · "+(modelDownloads?.Snapshot().Count(j=>j.State=="Ready in library")??0)+" verified bundles\n"+(lastScan.HasValue?"Last scan · "+lastScan.Value.ToLocalTime().ToString("g"):"Not scanned yet");LocationWidth();foreach(var page in pages)page.IsEnabled=false;locationOverlay.Visibility=Visibility.Visible;closeLocations.Focus(FocusState.Programmatic);};
+        openModelLocations=()=>{managedLocations.Text=string.Join("\n\n",CompletedDownloads().Select(j=>j.Repository+" · Managed download\n"+j.Folder+"\n"+(Directory.Exists(j.Folder)?"Included · folder found":"Unavailable")));if(managedLocations.Text.Length==0)managedLocations.Text="Verified downloads are included automatically. No managed models yet.";ShowLocations();refreshDownloadStorage?.Invoke();locationSummary.Text="Managed downloads · "+(modelDownloads?.Snapshot().Count(j=>j.State=="Ready in library")??0)+" verified bundles\n"+(lastScan.HasValue?"Last scan · "+lastScan.Value.ToLocalTime().ToString("g"):"Not scanned yet");LocationWidth();foreach(var page in pages)page.IsEnabled=false;locationOverlay.Visibility=Visibility.Visible;closeLocations.Focus(FocusState.Programmatic);};
         // One page, five sections. The rail replaces the tabs and the separate Connections page.
         var sections=new (string Label,string Glyph,string Subtitle)[]{
             ("My models","",""),
@@ -906,6 +923,13 @@ public sealed partial class MainWindow
             var button = new Button { Content = grid, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), CornerRadius = new CornerRadius(RadiusSmall) };
             button.Click += (_, _) => go(); Accessible(button, label + " · " + detail); return button;
         }
+        var describedCache = new Dictionary<string, (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)>(StringComparer.OrdinalIgnoreCase);
+        (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Described(LocalModel m)
+        {
+            if (!describedCache.TryGetValue(m.Path, out var about)) describedCache[m.Path] = about = ModelAbilities.Describe(m);
+            return about;
+        }
+        refreshDeclarations = describedCache.Clear;
         void Filter(int index) { ShowView(0); task.SelectedIndex = index; }
         void Find(int index) { ShowView(3); discoverRole?.Invoke(index); }
         void UpdateShell()
@@ -925,15 +949,31 @@ public sealed partial class MainWindow
             string Name(LocalModel m) => ModelLibraryCard.FriendlyName(m.Name);
             var chatLive = live.FirstOrDefault(s => s.Model.Task == "Chat"); var visionLive = live.FirstOrDefault(s => s.Model.Role == AgentRole.Vision);
             var chatConnection = endpoints.FirstOrDefault(p => p.ManagedCapability == null && p.Checks.Any(c => c.Capability == AiCapability.Chat && c.State == "Passed"));
-            int coding = discovered.Count(m => m.Role is AgentRole.Implementer or AgentRole.Vision && m.Launchable), vision = discovered.Count(m => m.Role == AgentRole.Vision && m.Launchable);
+            // Readiness per job: the best model by its record here, then by what it declares. A model whose card says it is
+            // for something else (OCR, speech) is not counted as ready for coding; it is listed under that job instead.
+            var records = ModelRecords.Load(Store.Root).Models;
+            var chatModels = discovered.Where(m => m.Task == "Chat" && m.Launchable).Select(m => (Model: m, About: Described(m), Record: records.GetValueOrDefault(ModelAbilities.KeyFor(m)))).ToArray();
+            var codingModels = chatModels.Where(x => x.About.Specialty == null).ToArray();
+            var imageModels = chatModels.Where(x => x.About.Merged?.ReadsImages == true).ToArray();
+            var specialties = chatModels.Where(x => x.About.Specialty != null).GroupBy(x => x.About.Specialty!).ToArray();
+            var bestCoding = codingModels.Where(x => x.Record is { Jobs.Coding.Runs: > 0 }).OrderByDescending(x => x.Record!.Jobs.Coding.Completed / (double)x.Record.Jobs.Coding.Runs).ThenByDescending(x => x.Record!.Jobs.Coding.Runs).FirstOrDefault();
+            var bestVisual = imageModels.Where(x => x.Record is { Jobs.Visual.Looks: > 0 }).OrderByDescending(x => x.Record!.Jobs.Visual.Looks).FirstOrDefault();
+            int coding = codingModels.Length, vision = imageModels.Length;
             int search = discovered.Count(m => m.Role is AgentRole.CodeSearch or AgentRole.Reranker && m.Launchable), drafts = discovered.Count(m => m.Role == AgentRole.Draft);
             readiness.Children.Clear();
             readiness.Children.Add(ReadinessRow(chatLive != null || chatConnection != null ? Tone.Good : coding > 0 ? Tone.Accent : Tone.Warn, "Coding agent",
-                chatLive != null ? "Running · " + Name(chatLive.Model) : chatConnection != null ? "Connected · " + chatConnection.DisplayName : coding > 0 ? $"{coding} {(coding == 1 ? "model" : "models")} ready to start" : "Find a coding model",
+                chatLive != null ? "Running · " + Name(chatLive.Model) : chatConnection != null ? "Connected · " + chatConnection.DisplayName
+                    : bestCoding.Model != null ? $"Best here · {Name(bestCoding.Model)} · completed {bestCoding.Record!.Jobs.Coding.Completed} of {bestCoding.Record.Jobs.Coding.Runs} runs"
+                    : coding > 0 ? $"{coding} {(coding == 1 ? "model" : "models")} ready to start" : "Find a coding model",
                 () => { if (coding > 0) Filter(1); else Find(1); }));
-            readiness.Children.Add(ReadinessRow(visionLive != null ? Tone.Good : vision > 0 ? Tone.Accent : Tone.Neutral, "Visual verifier",
-                visionLive != null ? "Running · " + Name(visionLive.Model) : vision > 0 ? $"{vision} vision {(vision == 1 ? "model" : "models")} ready to start" : "Optional · checks UI work in screenshots",
+            var visionRunning = live.FirstOrDefault(s => s.Model.Task == "Chat" && imageModels.Any(x => x.Model.Path.Equals(s.Model.Path, StringComparison.OrdinalIgnoreCase)));
+            readiness.Children.Add(ReadinessRow(visionRunning != null ? Tone.Good : vision > 0 ? Tone.Accent : Tone.Neutral, "Visual checks",
+                visionRunning != null ? "Running · " + Name(visionRunning.Model)
+                    : bestVisual.Model != null ? $"Best here · {Name(bestVisual.Model)} · looked at {bestVisual.Record!.Jobs.Visual.Looks} pages"
+                    : vision > 0 ? $"{vision} {(vision == 1 ? "model reads" : "models read")} images · not tried yet" : "No model that reads images",
                 () => { if (vision > 0) Filter(2); else Find(2); }));
+            foreach (var group in specialties)
+                readiness.Children.Add(ReadinessRow(Tone.Neutral, group.Key, $"{group.Count()} {(group.Count() == 1 ? "model" : "models")} · its card says so · not counted for coding", () => Filter(0)));
             readiness.Children.Add(ReadinessRow(Mason.Code.CodeSemanticIndex.Available ? Tone.Good : search > 0 ? Tone.Accent : Tone.Neutral, "Code search",
                 Mason.Code.CodeSemanticIndex.Available ? "On · the agent can search by meaning" : search > 0 ? "Start an embeddings model to turn it on" : "Off · add an embeddings model",
                 () => { if (search > 0) Filter(3); else Find(3); }));

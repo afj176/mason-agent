@@ -12,6 +12,8 @@ public static class CodeSchema
         names.Add("enable_tools");
         if(session.Desktop!=null)names.Add("desktop_visual");
         names.UnionWith(["search_next","read_lines"]);
+        // Checking a page is offered in every mode; outside Auto each check is approved first.
+        names.Add("check_page");
         // Meaning-based code search is offered whenever the host has a code search model connected.
         if(CodeSemanticIndex.Available)names.Add("semantic_search");
         if(session.Desktop!=null){names.Add("desktop_observe");if(session.Mode=="build"&&session.Permission!=CodePermission.ReadOnly)names.Add("desktop_act");}
@@ -67,12 +69,13 @@ public static class CodeSchema
         "read_lines"=>"Read a range of 1 to 200 numbered lines from a workspace UTF-8 file, including large files.",
         "open_file"=>"Open a workspace file in the user's viewer and return its contents/hash. Opening a file does not change it or prove tests passed.",
         "create_directory"=>"Create missing workspace directory components before creating nested files. The project folder '.' already exists: never create it; create top-level files directly with bare names.",
-        "create_file"=>"Create a NEW UTF-8 file only; never overwrite an existing file. For an existing file use read_file then replace_file or edit_file. Supply complete working source text as content, not a draft or shell-escaped string.",
+        "create_file"=>"Create a NEW UTF-8 file only; never overwrite an existing file. Missing parent folders inside the project are created. For an existing file use read_file then replace_file or edit_file. Supply complete working source text as content, not a draft or shell-escaped string.",
         "replace_file"=>"Rewrite an EXISTING file with complete working content. Supply expected_sha256 from the most recent read_file. Stale hashes are rejected; existing BOM and line-ending style are preserved.",
         "edit_file"=>"Replace exactly one unique old_text occurrence in an existing file. Requires the current read_file byte hash. Re-read after stale/ambiguous failures; do not retry identical rejected edits.",
         "apply_edits"=>"Supply an array of 1–32 {old_text,new_text} replacements against one current read_file byte hash. All edits validate before any write.",
         "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host.",
         "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed.",
+        "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
         "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
         "suggest_note"=>"Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
@@ -109,8 +112,8 @@ public static class CodeSchema
         object hash = observedHashes is { Length: >0 } ? new { type="string", @enum=observedHashes } : Text();
         tools.Add(Tool("edit_file", Fields(("path", Text()), ("expected_sha256", hash), ("old_text", Text()), ("new_text", Text()))));
         tools.Add(Tool("apply_edits", Fields(("path", Text()), ("expected_sha256", hash), ("edits", new { type = "array", items = Fields(("old_text", Text()), ("new_text", Text())), minItems = 1, maxItems = 32 }))));
-        // A new file needs an existing parent. When the only parent is '.', a nested path cannot succeed.
-        object newPath = rootIsOnlyDirectory ? new { type = "string", pattern = @"^(\.[/\\])?[^/\\:]+$" } : Text();
+        // Missing parent folders are created, so a nested path is as valid as a bare name.
+        object newPath = Text();
         object content = compactNewFile ? new { type = "string", maxLength = 2400 } : Text();
         tools.Add(Tool("create_file", Fields(("path", newPath), ("content", content))));
         tools.Add(Tool("replace_file", Fields(("path", Text()), ("expected_sha256", hash), ("content", Text()))));
@@ -118,6 +121,7 @@ public static class CodeSchema
         tools.Add(Tool("run_shell", Fields(("command", Text()), ("directory", existingDirectory))));
         tools.Add(Tool("open_preview", Fields(("url", Text()))));
         tools.Add(Tool("verify_acceptance", Fields()));
+        tools.Add(Tool("check_page", Fields(("path", Text()), ("steps_json", Text()))));
         tools.Add(Tool("ask_user", Fields(("question", Text()))));
         tools.Add(Tool("suggest_note", Fields(("text", new { type = "string", minLength = 1, maxLength = CodeNotes.TextLimit }))));
         object integer=new{type="integer",minimum=1,maximum=1000000};

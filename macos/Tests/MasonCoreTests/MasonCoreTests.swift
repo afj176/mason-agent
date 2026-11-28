@@ -531,7 +531,7 @@ final class MasonCoreTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Work on it")
         XCTAssertEqual(session.state, "Completed")
         let results = session.activities.map(\.result)
-        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500]"))
+        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500. Read the rest with read_lines start=253 count=200.]"))
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed, .completed, .completed])
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def plus(a, b):\n    return a + b\n", "the second batch changed nothing because one of its edits did not apply")
         XCTAssertTrue(results[2].contains("Edit 2") && results[2].contains("Nothing was changed"))

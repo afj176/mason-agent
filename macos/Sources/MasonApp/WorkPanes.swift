@@ -200,6 +200,7 @@ struct RolesPane: View {
                 LabeledContent("Visual model", value: roles.visual.map { "\($0.model) at \($0.url)" } ?? "The model doing the work")
                 CommandField(prompt: "http://127.0.0.1:8082/  MODEL", label: "Use") { run("/roles", "visual " + $0) }
                 if roles.visual != nil { Button("Turn the Visual Model Off") { run("/roles", "visual off") } }
+                else { ImageAdviceView() }
                 LabeledContent("Reviewer calls in one review", value: "\(roles.limit)")
                 CommandField(prompt: "1 to 500", label: "Set") { run("/roles", "limit " + $0) }
                 LabeledContent("Record every model call", value: roles.trace ?? "Off")

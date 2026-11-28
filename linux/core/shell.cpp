@@ -143,6 +143,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     fcntl(pipe_ends[0], F_SETFL, fcntl(pipe_ends[0], F_GETFL) | O_NONBLOCK);
 
     CommandResult result;
+    OutputKeeper kept;
     const auto started = std::chrono::steady_clock::now();
     bool killed = false, stopped_by_user = false, exited = false;
     int status = 0;
@@ -157,9 +158,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
             const ssize_t count = read(pipe_ends[0], buffer, sizeof buffer);
             if (count <= 0) break;
             if (on_output) on_output(buffer, static_cast<size_t>(count));
-            const size_t room = kOutputLimit - std::min(kOutputLimit, result.output.size());
-            if (static_cast<size_t>(count) > room) result.truncated = true;
-            result.output.append(buffer, std::min(static_cast<size_t>(count), room));
+            kept.add(buffer, static_cast<size_t>(count));
         }
         if (!exited && waitpid(child, &status, WNOHANG) == child) exited = true;
         if (is_cancelled(cancel) && !killed) { stopped_by_user = true; kill_group(); }
@@ -173,9 +172,7 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
                 if (count == 0) break;
                 if (count < 0) { if (errno == EAGAIN) { usleep(10'000); continue; } break; }
                 if (on_output) on_output(buffer, static_cast<size_t>(count));
-            const size_t room = kOutputLimit - std::min(kOutputLimit, result.output.size());
-                if (static_cast<size_t>(count) > room) result.truncated = true;
-                result.output.append(buffer, std::min(static_cast<size_t>(count), room));
+                kept.add(buffer, static_cast<size_t>(count));
             }
             break;
         }
@@ -183,15 +180,49 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     close(pipe_ends[0]);
     if (stopped_by_user) throw Cancelled();
     result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    result.truncated = kept.clipped();
+    result.output = kept.text();
     // Model output must be valid text; replace anything that is not.
     if (!is_valid_utf8(result.output)) {
         for (char& c : result.output) {
             if (static_cast<unsigned char>(c) >= 0x80) c = '?';
         }
     }
-    if (result.truncated) result.output += "\n[Output clipped at 64 KiB.]";
     if (result.timed_out) result.output += "\n[Stopped: the command exceeded " + std::to_string(static_cast<int>(timeout_seconds)) + " seconds.]";
     return result;
+}
+
+void OutputKeeper::add(const char* data, size_t count) {
+    total_ += count;
+    const size_t room = kOutputPart - std::min(kOutputPart, head_.size());
+    const size_t to_head = std::min(room, count);
+    head_.append(data, to_head);
+    if (to_head == count) return;
+    tail_.append(data + to_head, count - to_head);
+    // Trim in large steps, so a long stream is not copied for every small read.
+    if (tail_.size() > 4 * kOutputPart) tail_.erase(0, tail_.size() - kOutputPart);
+}
+
+std::string OutputKeeper::text() const {
+    std::string tail = tail_.size() > kOutputPart ? tail_.substr(tail_.size() - kOutputPart) : tail_;
+    if (!clipped()) return head_ + tail;
+    // Start the tail at a line break when there is one near its start, so it does not begin mid-character or mid-line.
+    if (const size_t line = tail.find('\n'); line != std::string::npos && line < 4096) tail.erase(0, line + 1);
+    std::string head = head_;
+    // Neither part may start or end inside a character, and anything that is still not text becomes "?" there, so
+    // the line between them stays readable.
+    while (!head.empty() && (static_cast<unsigned char>(head.back()) & 0xC0) == 0x80) head.pop_back();
+    if (!head.empty() && static_cast<unsigned char>(head.back()) >= 0xC0) head.pop_back();
+    while (!tail.empty() && (static_cast<unsigned char>(tail.front()) & 0xC0) == 0x80) tail.erase(0, 1);
+    for (std::string* part : {&head, &tail}) {
+        if (is_valid_utf8(*part)) continue;
+        for (char& c : *part) {
+            if (static_cast<unsigned char>(c) >= 0x80) c = '?';
+        }
+    }
+    const size_t omitted = total_ - head.size() - tail.size();
+    const size_t kib = std::max<size_t>(1, (omitted + 512) / 1024);
+    return head + (head.empty() || head.back() == '\n' ? "" : "\n") + "[\u2026 " + std::to_string(kib) + " KiB omitted \u2026]\n" + tail;
 }
 
 int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log) {

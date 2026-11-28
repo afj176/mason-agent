@@ -1,3 +1,4 @@
+#include "abilities.hpp"
 #include "generation.hpp"
 #include "notes.hpp"
 #include "language.hpp"
@@ -614,6 +615,8 @@ void Controller::send(const std::string& text) {
     live_text.clear();
     live_status = "Thinking";
     live_activities.clear();
+    live_caught.clear();
+    live_progress = RunProgress{};
     // Show the request at once; the engine's copy replaces it when the run ends.
     Session working = *current;
     {
@@ -662,6 +665,8 @@ void Controller::send(const std::string& text) {
                                 live_status = "Thinking";
                                 break;
                             case AgentEvent::Kind::Status: live_status = event.text; break;
+                            case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); break;
+                            case AgentEvent::Kind::Progress: live_progress = event.progress; break;
                             case AgentEvent::Kind::FollowUp: {
                                 // The previous request is finished: show it as it ended, and the follow-up as the request now running.
                                 Session shown = *event.session;
@@ -673,6 +678,7 @@ void Controller::send(const std::string& text) {
                                 replace(shown);
                                 live_text.clear();
                                 live_activities.clear();
+                                live_caught.clear();
                                 waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
                                 break;
                             }
@@ -1185,6 +1191,13 @@ void Controller::use(const ModelEndpoint& chosen, const std::string& name) {
     Preferences preferences = Preferences::load();
     preferences.last_endpoint = chosen;
     preferences.save();
+    // What the server declares about the model is read once it is connected, and kept for the model's panel.
+    std::thread([chosen] {
+        try {
+            abilities::read_server(chosen);
+        } catch (const std::exception&) {
+        }
+    }).detach();
     changed.emit();
 }
 

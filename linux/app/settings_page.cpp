@@ -599,6 +599,7 @@ void SettingsPage::refresh() {
     entry_row(roles_group, "Choose a reviewer", "http://127.0.0.1:8081/  MODEL", "Use", [run](const std::string& text) { run("/roles", "reviewer " + text); });
     AdwActionRow* visual_row = row(roles_group, "Visual model", chosen_roles.visual ? chosen_roles.visual->model + " at " + chosen_roles.visual->url : "The model doing the work");
     if (chosen_roles.visual) button(visual_row, "Turn Off", [run] { run("/roles", "visual off"); });
+    else button(visual_row, "Models That Read Images", [this] { advise_images(content_, controller_, "visual"); });
     entry_row(roles_group, "Choose a visual model", "http://127.0.0.1:8082/  MODEL", "Use", [run](const std::string& text) { run("/roles", "visual " + text); });
     AdwActionRow* trace_row = row(roles_group, "Record every model call", chosen_roles.trace.empty() ? "Off" : "Written to " + chosen_roles.trace);
     if (!chosen_roles.trace.empty()) button(trace_row, "Turn Off", [run] { run("/roles", "trace off"); });
