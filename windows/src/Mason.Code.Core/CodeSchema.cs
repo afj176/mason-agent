@@ -66,7 +66,7 @@ public static class CodeSchema
         "delegate_readonly"=>"Delegate one question over 1–8 named workspace files to a separate read-only model context. Returns line-grounded findings. The worker cannot edit, run commands or delegate.",
         "read_lines"=>"Read a range of 1 to 200 numbered lines from a workspace UTF-8 file, including large files.",
         "open_file"=>"Open a workspace file in the user's viewer and return its contents/hash. Opening a file does not change it or prove tests passed.",
-        "create_directory"=>"Create missing workspace directory components before creating nested files.",
+        "create_directory"=>"Create missing workspace directory components before creating nested files. The project folder '.' already exists: never create it; create top-level files directly with bare names.",
         "create_file"=>"Create a NEW UTF-8 file only; never overwrite an existing file. For an existing file use read_file then replace_file or edit_file. Supply complete working source text as content, not a draft or shell-escaped string.",
         "replace_file"=>"Rewrite an EXISTING file with complete working content. Supply expected_sha256 from the most recent read_file. Stale hashes are rejected; existing BOM and line-ending style are preserved.",
         "edit_file"=>"Replace exactly one unique old_text occurrence in an existing file. Requires the current read_file byte hash. Re-read after stale/ambiguous failures; do not retry identical rejected edits.",
