@@ -366,6 +366,18 @@ public static class CodeProtocol
             throw new InvalidDataException("Protocol fields must be exactly [" + string.Join(", ", names) + "]; received [" + string.Join(", ", keys) + "]. Put tool parameters inside its arguments object.");
     }
     public static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    /// <summary>Source text whose line breaks arrived escaped twice: no real line break, but several literal \n, at least one followed by
+    /// indentation or markup. A browser then shows "\n" on the page and stops reading the CSS. JSON and plain text are left alone.</summary>
+    public static bool EscapedTwice(string path, string text)
+    {
+        if (text.Length < 40 || text.Contains('\n')) return false;
+        var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
+        if (ext is not (".html" or ".htm" or ".css" or ".js" or ".mjs" or ".cjs" or ".jsx" or ".ts" or ".tsx" or ".py" or ".svg" or ".vue" or ".svelte")) return false;
+        int literal = 0; for (int i = text.IndexOf("\\n", StringComparison.Ordinal); i >= 0; i = text.IndexOf("\\n", i + 2, StringComparison.Ordinal)) literal++;
+        return literal >= 3 && System.Text.RegularExpressions.Regex.IsMatch(text, @"\\n(?:[ \t]{2,}|<)");
+    }
+    public const string EscapedTwiceMessage = "Not written: this text has no real line breaks but contains literal \\n sequences, so its newlines were escaped twice. The page would show \"\\n\" and stop reading the CSS. Send the same text again with real line breaks (a single \\n in the JSON string, not \\\\n).";
     public static Uri PreviewUri(string text)
     {
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0 ||

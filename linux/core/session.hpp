@@ -109,8 +109,8 @@ struct Verification {
     std::string summary() const;
 };
 
-/// A check Mason worked out from a request. `kind` is document_text, browser_heading, browser_text, browser_click or
-/// browser_flow; for a flow, `steps` holds each step as op, target, value.
+/// A check Mason worked out from a request. `kind` is document_text, browser_heading, browser_text, browser_click,
+/// browser_canvas (a visible canvas draws at least two colours) or browser_flow; for a flow, `steps` holds each step as op, target, value.
 struct DerivedCheck {
     int unit = 0;  ///< The requirement this checks, numbered from 1 in the order the request states them.
     std::string feature, kind, path, target, expected;

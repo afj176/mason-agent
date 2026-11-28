@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <regex>
 #include <set>
 #include <thread>
 
@@ -481,6 +483,9 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         const auto path = text("path");
         if (!path || !arguments.contains("edits") || !arguments["edits"].is_array() || arguments["edits"].empty() || arguments["edits"].size() > 32) throw Error("apply_edits needs a path and 1 to 32 edits.");
         if (!workspace.exists(*path)) throw Error(*path + " does not exist. Use write_file to create it.");
+        for (const json& edit : arguments["edits"]) {
+            if (edit.is_object() && edit.contains("new_text") && edit["new_text"].is_string() && escaped_twice(*path, edit["new_text"].get<std::string>())) throw Error(kEscapedTwiceMessage);
+        }
         const std::string before = workspace.read(*path);
         std::string after = before;
         size_t index = 0;
@@ -885,6 +890,16 @@ bool Agent::looping(const std::vector<StreakEntry>& streak) {
     return last.result == before.result && !last.waited && !before.waited;
 }
 
+bool Agent::escaped_twice(const std::string& path, const std::string& text) {
+    if (text.size() < 40 || text.find('\n') != std::string::npos) return false;
+    static const std::set<std::string> sources = {".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".py", ".svg", ".vue", ".svelte"};
+    if (!sources.count(to_lower(fs::path(path).extension().string()))) return false;
+    int literal = 0;
+    for (size_t at = text.find("\\n"); at != std::string::npos; at = text.find("\\n", at + 2)) literal++;
+    static const std::regex indented(R"(\\n(?:[ \t]{2,}|<))");
+    return literal >= 3 && std::regex_search(text, indented);
+}
+
 void Agent::run_turn(Session& session, const std::string& request, const CancelToken& cancel) {
     // A repeat stop and an ending belong to the request they ended.
     session.repeat_stop.reset();
@@ -987,6 +1002,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         std::optional<std::pair<std::string, json>> previous_call;
         int in_a_row = 0;
         std::vector<StreakEntry> streak;
+        // Read-only calls since the workspace last changed, by call (tool and arguments as sorted JSON): the last result and
+        // how many times in a row it came back the same. Catches a model that cycles list/read/read/list/read/read with
+        // nothing changing, which the back-to-back streak cannot see.
+        std::map<std::string, std::pair<std::string, int>> unchanged_reads;
         // Tool calls that failed since the last one that worked (tool, arguments, result), and invalid paths in a row.
         // A model that fails the same way three times, or cannot give a valid path after being corrected, is stuck.
         struct Failure { std::string tool; json arguments; std::string result; };
@@ -1112,7 +1131,19 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     in_a_row = 1;
                     streak.clear();
                 }
-                if (in_a_row > 1 && looping(streak)) {
+                const bool reading = kReadOnlyTools.count(call.name) > 0;
+                const std::string read_key = reading ? call.name + "|" + compared.dump() : "";
+                int repeat_times = in_a_row;
+                bool repeated = in_a_row > 1 && looping(streak);
+                // The same read already came back the same twice since anything changed, even with other reads in between.
+                if (!repeated && reading) {
+                    const auto seen = unchanged_reads.find(read_key);
+                    if (seen != unchanged_reads.end() && seen->second.second >= 2) {
+                        repeated = true;
+                        repeat_times = seen->second.second + 1;
+                    }
+                }
+                if (repeated) {
                     Activity skipped;
                     skipped.tool = call.name;
                     skipped.subject = call_subject(parsed.is_object() ? parsed : json::object());
@@ -1123,7 +1154,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     session.activities.back() = skipped;
                     emit_({AgentEvent::Kind::ActivityFinished, "", skipped});
                     session.messages.push_back({"tool", skipped.result, {}, call.id});
-                    session.repeat_stop = RepeatStop{call.name, skipped.subject, in_a_row, model_display_name(model_.name())};
+                    session.repeat_stop = RepeatStop{call.name, skipped.subject, repeat_times, model_display_name(model_.name())};
                     store_.save(session);
                     break;
                 }
@@ -1154,7 +1185,20 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 const bool waited = (call.name == "poll_job" || call.name == "terminal_status") && std::chrono::steady_clock::now() - started >= std::chrono::seconds(1);
                 streak.push_back({session.activities.back().result, waited});
                 // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
-                if (looping(streak)) result += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                const bool consecutive_warning = looping(streak);
+                if (consecutive_warning) result += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                if (session.activities.back().state == "completed") {
+                    if (reading) {
+                        const std::string& seen_result = session.activities.back().result;
+                        const auto prior = unchanged_reads.find(read_key);
+                        const int count = prior != unchanged_reads.end() && prior->second.first == seen_result ? prior->second.second + 1 : 1;
+                        unchanged_reads[read_key] = {seen_result, count};
+                        if (count == 2 && !consecutive_warning) result += "\n\n" + std::string(kUnchangedReadWarning);
+                    } else {
+                        // Any completed change, command or other non-read step is progress: earlier reads may now differ.
+                        unchanged_reads.clear();
+                    }
+                }
                 session.messages.push_back({"tool", result, {}, call.id});
                 store_.save(session);
                 const Activity& done = session.activities.back();
@@ -1450,6 +1494,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (!path) throw Error(call.name + " needs a path.");
             std::optional<std::string> before;
             if (workspace.exists(*path)) before = workspace.read(*path);
+            // Line breaks the model escaped twice would land as literal "\n" text: refuse, so it sends real ones.
+            if (const auto written = text(call.name == "edit_file" ? "new_text" : "content"); written && escaped_twice(*path, *written)) throw Error(kEscapedTwiceMessage);
             std::string after;
             if (call.name == "edit_file") {
                 const auto old_text = text("old_text"), new_text = text("new_text");

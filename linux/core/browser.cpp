@@ -23,7 +23,12 @@ const char* const kRecorder =
     "<script>window.__masonErrors=[];addEventListener('error',function(e){__masonErrors.push(String(e.message||e)+(e.filename?' at '+e.filename.split('/').pop()+':'+e.lineno:''))});"
     "addEventListener('unhandledrejection',function(e){__masonErrors.push('Unhandled rejection: '+String(e.reason))});"
     "(function(c){console.error=function(){__masonErrors.push(Array.prototype.map.call(arguments,String).join(' '));c.apply(console,arguments)}})(console.error);"
-    "window.alert=function(m){__masonErrors.push('The page opened a dialog: '+m)};window.confirm=function(){return true};window.prompt=function(){return ''};</script>";
+    "window.alert=function(m){__masonErrors.push('The page opened a dialog: '+m)};window.confirm=function(){return true};window.prompt=function(){return ''};"
+    // WebGL keeps its last frame so a canvas check can read it back, and Mason notes whether WebGL was available at all.
+    // The same script as Windows' CodeBrowserVerification.CanvasReadback.
+    "(()=>{const g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,o){"
+    "const gl=/^(?:webgl2?|experimental-webgl)$/.test(String(t));if(gl)o=Object.assign({},o,{preserveDrawingBuffer:true});"
+    "const c=g.call(this,t,o);if(gl&&window.__masonWebgl!=='ok')window.__masonWebgl=c?'ok':'unavailable';return c;};})();</script>";
 
 // The page that loads the project page in a frame, carries out the steps and writes the result into itself.
 const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>Mason check</title>
@@ -67,6 +72,29 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
         else if (s.action === 'expect_text') { r.ok = body().indexOf(String(s.text)) >= 0; if (!r.ok) r.detail = 'the page does not show it'; }
         else if (s.action === 'expect_no_text') { r.ok = body().indexOf(String(s.text)) < 0; if (!r.ok) r.detail = 'the page shows it'; }
         else if (s.action === 'expect_heading') { var want = String(s.text).trim(); r.ok = Array.prototype.slice.call(doc().querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).some(function (e) { return e.getClientRects().length > 0 && String(e.innerText || '').trim() === want; }); if (!r.ok) r.detail = 'no visible heading reads exactly that'; }
+        else if (s.action === 'expect_canvas') {
+          // Give requestAnimationFrame loops time to draw, then count the colours (to 5 bits a channel, at most 64) each visible canvas shows.
+          // Virtual time runs ahead of real frames, so the wait also lasts until the page has had a few real frames.
+          await sleep(1500);
+          var cw = f.contentWindow, frames = 0;
+          for (var tries = 0; frames < 3 && tries < 40; tries++) await Promise.race([new Promise(function (done) { cw.requestAnimationFrame(function () { frames++; done(); }); }), sleep(100)]);
+          var cd = doc(), width = parseInt(f.style.width, 10) || 1280, canvases = [];
+          Array.prototype.slice.call(cd.querySelectorAll('canvas')).forEach(function (c) {
+            var rect = c.getBoundingClientRect(), st = cw.getComputedStyle(c);
+            if (rect.width < 2 || rect.height < 2 || st.visibility === 'hidden' || st.display === 'none') return;
+            var w = Math.min(c.width, 256), h = Math.min(c.height, 256); if (!w || !h) { canvases.push({ id: c.id || '', colors: 0 }); return; }
+            var t = cd.createElement('canvas'); t.width = w; t.height = h; var g = t.getContext('2d');
+            try { g.drawImage(c, 0, 0, w, h); } catch (e) { canvases.push({ id: c.id || '', colors: 0 }); return; }
+            var px = g.getImageData(0, 0, w, h).data, seen = new Set(); for (var k = 0; k < px.length && seen.size < 64; k += 4) seen.add((px[k] >> 3) << 10 | (px[k + 1] >> 3) << 5 | (px[k + 2] >> 3));
+            canvases.push({ id: c.id || '', colors: seen.size });
+          });
+          if ((cw.__masonWebgl || '') === 'unavailable') throw new Error('The page asked for WebGL and the check browser could not provide it, so the canvas could not be checked.');
+          if (!canvases.length) throw new Error('No visible canvas at ' + width + 'px.');
+          var best = canvases.reduce(function (a, b) { return b.colors > a.colors ? b : a; });
+          var name = best.id ? 'canvas #' + best.id : 'the canvas';
+          if (best.colors < 2) throw new Error(name.charAt(0).toUpperCase() + name.slice(1) + ' shows a single colour at ' + width + 'px: nothing visible is drawn.');
+          r.ok = true; r.detail = name + ' draws ' + (best.colors >= 64 ? '64+' : String(best.colors)) + ' colours';
+        }
         else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
         else if (s.action === 'accept') {
           var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
@@ -111,7 +139,7 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
             r.ok = true; r.detail = actual.slice(0, 160);
           }
         }
-        else throw new Error('unknown action; use click, fill, expect_text, expect_no_text or wait');
+        else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_heading, expect_canvas or wait');
       } catch (error) { r.detail = String(error && error.message || error); }
       out.steps.push(r);
       if (!r.ok) break;
@@ -360,7 +388,10 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     // No profile, no extensions, no first-run screens, and no name resolves except this computer.
     std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
                                           "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
-                                          "--virtual-time-budget=20000"};
+                                          "--virtual-time-budget=20000",
+                                          // Software WebGL (SwiftShader) for canvas checks; only local pages load, as the network is blocked above.
+                                          // Under virtual time animation frames are rare unless the frame rate is unlimited.
+                                          "--enable-unsafe-swiftshader", "--disable-frame-rate-limit"};
     if (!screenshot.empty()) arguments.push_back("--screenshot=" + screenshot.string());
     arguments.push_back("--dump-dom");
     arguments.push_back(address);

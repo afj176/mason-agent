@@ -72,6 +72,9 @@ public struct RepeatStop: Codable, Equatable {
     public static let result = "Not run: the model already made this exact call twice in a row and got the same result both times."
     /// Added to what the model sees after the second identical call came back the same, so the stop is no surprise.
     public static let warning = "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]"
+    /// Added (after a blank line) when a read came back the same as the same read earlier, with other calls in between and
+    /// nothing changed since: a cycle of reads is a loop too, so a third is not run.
+    public static let unchangedReadWarning = "[Mason: you already made this exact call earlier and nothing in the workspace has changed since, so this is the same result. Use what you have, make the change, or finish. Mason will not run this call a third time until something changes.]"
     public static let origin = "This came from the model, not Mason."
     public static let next = "Send another message to continue, or choose a larger model with /model."
 

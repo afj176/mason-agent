@@ -258,14 +258,14 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(RepeatStop(tool: "write_file", subject: "a.txt", model: "").detail(kept: true).hasPrefix("The model kept repeating write file a.txt"))
     }
 
-    func testADifferentCallInBetweenResetsTheCount() async throws {
+    func testADifferentReadInBetweenDoesNotResetTheCount() async throws {
         var (store, session) = try session(.reviewEdits)
         let a = call("read_file", ["path": "calc.py"]), b = call("list_files", ["path": "."])
+        // A read already returned the same twice with nothing changed since, so a list in between does not earn it a third run.
         await Agent(store: store, model: ScriptedModel([a, a, b, a, a, ModelReply(text: "Read it.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Look around")
-        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .completed, .completed])
-        XCTAssertEqual(session.state, "Completed")
-        XCTAssertNil(session.repeatStop)
-        XCTAssertEqual(session.detail, "")
+        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .completed, .skipped])
+        XCTAssertEqual(session.state, "Stopped")
+        XCTAssertEqual(session.repeatStop, RepeatStop(tool: "read_file", subject: "calc.py", times: 3, model: "scripted"))
     }
 
     func testIdenticalCallsWhoseResultChangesAreNeverStopped() async throws {

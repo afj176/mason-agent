@@ -500,7 +500,9 @@ try
         var reset=loopStore.New(workspace);reset.Mode="ask";
         var list=Tool("list_files",new{path=".",limit=5});
         await new CodeEngine(loopStore,new ScriptedModel(read,read,list,read,read,Done()),(_,_)=>throw new Exception("Reset requested review"),()=>{}).Run(reset,"Inspect twice.",default);
-        Check(reset.RepeatStop==null&&reset.Activities.Count==5&&reset.Activities.All(a=>a.State=="Completed"),"a different call in between resets the repeat count");
+        // Another read in between is not progress: the third read of an unchanged file is the loop. An edit in between is (AgentRunChecks).
+        Check(reset.RepeatStop?.Tool=="read_file"&&reset.RepeatStop.Times==3&&reset.Activities.Select(a=>a.State).SequenceEqual(["Completed","Completed","Completed","Skipped"]),
+            "another read in between does not reset the repeat count while nothing changes");
         Check(created.Messages.Count(m=>m.Content.Contains("will not run this exact call a third time"))==1,"the model is warned once, on the second identical result, before anything is skipped");
 
         // A file that changes between identical reads is progress (a growing log), never a loop.
@@ -551,6 +553,7 @@ try
             p.GetProperty("required").EnumerateArray().Any(r=>r.GetString()=="wait_ms")),"terminal status can wait like poll_job, so watching a long build is patience, not a loop");
     }
     await HarnessRecoveryChecks.Run(root, Check);
+    await AgentRunChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);
     await CliCommandChecks.Run(root, Check);

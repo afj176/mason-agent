@@ -94,6 +94,12 @@ std::vector<std::string> pages_in(const std::string& request) {
     return pages;
 }
 
+}  // namespace
+
+bool derived::canvas_request(const std::string& text) { return found(R"(\b(?:webgl2?|canvas|three\.?js|shaders?|glsl)\b)", text); }
+
+namespace {
+
 std::optional<DerivedCheck> explicit_check(const std::string& clause, int unit, const std::vector<std::string>& pages) {
     static const std::regex document(R"rx(^(?:create|update|write)\s+([\w./-]+\.(?:txt|md|csv))\s+(?:containing|to contain|with the text)\s+"([^"]+)"$)rx", std::regex::icase);
     static const std::regex heading(R"rx(^(?:in\s+[\w./-]+\.html?\s+)?(?:show|display|add|create)\s+(?:a|the|an)\s+(?:page\s+)?heading\s+(?:(?:named|reading|labeled|saying|with (?:the )?text)\s+)?"([^"]+)"$)rx", std::regex::icase);
@@ -104,6 +110,8 @@ std::optional<DerivedCheck> explicit_check(const std::string& clause, int unit, 
     const std::string page = pages.empty() ? "index.html" : pages[0];
     if (std::regex_match(clause, match, heading)) return DerivedCheck{unit, clause, "browser_heading", page, "", match[1].str(), {}, ""};
     if (std::regex_match(clause, match, click)) return DerivedCheck{unit, clause, "browser_click", page, match[1].str(), match[2].str(), {}, ""};
+    // A page built on a canvas (WebGL, a shader, a 2D canvas) must at least draw something; a blank canvas is the commonest silent failure.
+    if (derived::canvas_request(clause)) return DerivedCheck{unit, clause, "browser_canvas", page, "", derived::kCanvasExpected, {}, ""};
     return std::nullopt;
 }
 
@@ -118,18 +126,23 @@ bool valid(const DerivedCheck& check, const std::string& unit, const std::string
         return false;
     }
     const std::string kind = to_lower(fs::path(check.path).extension().string());
-    const bool browser = check.kind == "browser_heading" || check.kind == "browser_text" || check.kind == "browser_click";
+    const bool canvas = check.kind == "browser_canvas";
+    const bool browser = check.kind == "browser_heading" || check.kind == "browser_text" || check.kind == "browser_click" || canvas;
     if (browser && kind != ".html" && kind != ".htm") return false;
+    // A canvas check only for a request about a canvas, WebGL or shaders.
+    if (canvas && !derived::canvas_request(unit + " " + request)) return false;
     if (check.kind == "document_text") {
         if (!(kind == ".txt" || kind == ".md" || kind == ".csv") || !found(R"(\.(?:txt|md|csv)\b|\b(?:documentation|document|readme|notes|file|text)\b)", request)) return false;
     } else if (!browser) {
         return false;
     }
     // "visible" or "true" is not something a page shows unless the request quotes it.
-    if (browser && std::regex_match(check.expected, std::regex("visible|true|passed|successfully displayed", std::regex::icase)) && to_lower(unit).find("\"" + to_lower(check.expected) + "\"") == std::string::npos) return false;
+    if (browser && !canvas && std::regex_match(check.expected, std::regex("visible|true|passed|successfully displayed", std::regex::icase)) && to_lower(unit).find("\"" + to_lower(check.expected) + "\"") == std::string::npos) return false;
     const bool interaction = found(R"(\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b)", unit);
     if (interaction && check.kind != "browser_click") return false;
     if (check.kind == "browser_click" && trim(check.target).empty()) return false;
+    // A canvas check's Expected only describes the drawing: there is no literal to find in the request.
+    if (canvas) return true;
     // The expected text must come from the request, not from the model's imagination.
     return request.find(check.expected) != std::string::npos && (check.target.empty() || request.find(check.target) != std::string::npos);
 }
@@ -140,6 +153,7 @@ const char* const kPlannerPrompt =
     "browser_heading: the page at Path shows a heading whose text is exactly Expected.\n"
     "browser_text: the page at Path shows the exact text Expected.\n"
     "browser_click: clicking the button or link labelled exactly Target on the page at Path makes the text Expected appear. Use this for any requirement about clicking, pressing or toggling.\n"
+    "browser_canvas checks that a visible canvas on the page (WebGL, shader or 2D canvas) actually draws: at least two colours after it has had time to animate. Use it for any requested canvas, WebGL or shader scene; Target is empty and Expected describes what should be drawn.\n"
     "document_text: the text file at Path (.txt, .md or .csv) contains Expected.\n"
     "unverified: none of these can check the requirement; say why in Expected.\n"
     "Use only text the request itself gives in quotes or states exactly. Do not invent labels. Path is relative to the project; use index.html when the request names no page. At most four checks.";
@@ -175,6 +189,7 @@ std::string description(const DerivedCheck& check) {
     if (check.kind == "document_text") return check.path + " contains “" + check.expected + "”";
     if (check.kind == "browser_heading") return check.path + " shows a heading that reads “" + check.expected + "”";
     if (check.kind == "browser_text") return check.path + " shows “" + check.expected + "”";
+    if (check.kind == "browser_canvas") return "a visible canvas in " + check.path + " draws at least two colours";
     if (check.kind == "browser_click") return "in " + check.path + ", clicking “" + check.target + "” makes “" + check.expected + "” appear";
     if (check.kind == "project_test") return "the project's test “" + check.target + "” passes when the workflow " + check.path + " runs (its test files are pinned: they must stay as they are)";
     return check.path + ": " + check.feature;
@@ -367,6 +382,7 @@ std::vector<DerivedResult> verify(const DerivedPlan& plan, const Workspace& work
             json steps = json::array();
             if (check.kind == "browser_heading") steps.push_back({{"action", "expect_heading"}, {"text", check.expected}});
             else if (check.kind == "browser_text") steps.push_back({{"action", "expect_text"}, {"text", check.expected}});
+            else if (check.kind == "browser_canvas") steps.push_back({{"action", "expect_canvas"}});
             else {
                 // The text has to appear because of the click, so it must not be there before it.
                 steps.push_back({{"action", "expect_no_text"}, {"text", check.expected}});

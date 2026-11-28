@@ -49,6 +49,15 @@ public enum BrowserCheck {
         addEventListener('unhandledrejection',function(e){__masonErrors.push('Unhandled rejection: '+String(e.reason))});\
         (function(c){console.error=function(){__masonErrors.push(Array.prototype.map.call(arguments,String).join(' '));c.apply(console,arguments)}})(console.error);\
         window.alert=function(m){__masonErrors.push('The page opened a dialog: '+m)};window.confirm=function(){return true};window.prompt=function(){return ''};</script>
+        <script>\(canvasReadback)</script>
+        """
+
+    /// Runs before the page's own scripts: WebGL keeps its last frame so it can be read back, and Mason notes whether
+    /// WebGL was available at all. The same script as Windows' CodeBrowserVerification.CanvasReadback.
+    static let canvasReadback = """
+        (()=>{const g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,o){
+        const gl=/^(?:webgl2?|experimental-webgl)$/.test(String(t));if(gl)o=Object.assign({},o,{preserveDrawingBuffer:true});
+        const c=g.call(this,t,o);if(gl&&window.__masonWebgl!=='ok')window.__masonWebgl=c?'ok':'unavailable';return c;};})();
         """
 
     /// The page that loads the project page in a frame, carries out the steps and writes the result into itself.
@@ -95,6 +104,31 @@ public enum BrowserCheck {
                 else if (s.action === 'expect_no_text') { r.ok = body().indexOf(String(s.text)) < 0; if (!r.ok) r.detail = 'the page shows it'; }
                 else if (s.action === 'expect_heading') { var want = String(s.text).trim(); r.ok = Array.prototype.slice.call(doc().querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')).some(function (e) { return e.getClientRects().length > 0 && String(e.innerText || '').trim() === want; }); if (!r.ok) r.detail = 'no visible heading reads exactly that'; }
                 else if (s.action === 'wait') { await sleep(Math.min(Number(s.ms) || 500, 5000)); r.ok = true; }
+                else if (s.action === 'expect_canvas') {
+                  // Give requestAnimationFrame loops time to draw, then count the colours (5 bits a channel, at most 64) each visible canvas shows.
+                  await sleep(1500);
+                  // Under a virtual time budget animation frames barely run, so also wait for at least three real ones.
+                  var frames = 0, counting = true;
+                  f.contentWindow.requestAnimationFrame(function tick() { if (!counting) return; frames++; f.contentWindow.requestAnimationFrame(tick); });
+                  for (var slice = 0; slice < 40 && frames < 3; slice++) await sleep(100);
+                  counting = false;
+                  var w = f.contentWindow, width = f.offsetWidth, canvases = [];
+                  Array.prototype.slice.call(doc().querySelectorAll('canvas')).forEach(function (c) {
+                    var b = c.getBoundingClientRect(), st = w.getComputedStyle(c);
+                    if (b.width < 2 || b.height < 2 || st.visibility === 'hidden' || st.display === 'none') return;
+                    var cw = Math.min(c.width, 256), ch = Math.min(c.height, 256); if (!cw || !ch) { canvases.push({ id: c.id || '', colors: 0 }); return; }
+                    var t = doc().createElement('canvas'); t.width = cw; t.height = ch; var g = t.getContext('2d');
+                    try { g.drawImage(c, 0, 0, cw, ch); } catch (e) { canvases.push({ id: c.id || '', colors: 0 }); return; }
+                    var d = g.getImageData(0, 0, cw, ch).data, seen = new Set(); for (var k = 0; k < d.length && seen.size < 64; k += 4) seen.add((d[k] >> 3) << 10 | (d[k + 1] >> 3) << 5 | (d[k + 2] >> 3));
+                    canvases.push({ id: c.id || '', colors: seen.size });
+                  });
+                  if (w.__masonWebgl === 'unavailable') throw new Error('The page asked for WebGL and the check browser could not provide it, so the canvas could not be checked.');
+                  if (!canvases.length) throw new Error('No visible canvas at ' + width + 'px.');
+                  var best = canvases.reduce(function (a, c) { return c.colors > a.colors ? c : a; });
+                  var name = best.id ? 'canvas #' + best.id : 'the canvas';
+                  if (best.colors < 2) throw new Error(name.charAt(0).toUpperCase() + name.slice(1) + ' shows a single colour at ' + width + 'px: nothing visible is drawn.');
+                  r.ok = true; r.detail = name + ' draws ' + (best.colors >= 64 ? '64+' : best.colors) + ' colours';
+                }
                 else if (s.action === 'accept') {
                   var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
                   var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
@@ -138,7 +172,7 @@ public enum BrowserCheck {
                     r.ok = true; r.detail = actual.slice(0, 160);
                   }
                 }
-                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text or wait');
+                else throw new Error('unknown action; use click, fill, expect_text, expect_no_text, expect_canvas or wait');
               } catch (error) { r.detail = String(error && error.message || error); }
               out.steps.push(r);
               if (!r.ok) break;
@@ -333,7 +367,10 @@ public enum BrowserCheck {
         query.queryItems = [URLQueryItem(name: "page", value: "/" + page), URLQueryItem(name: "steps", value: encoded)]
         let address = "http://127.0.0.1:\(server.port)/__mason/harness?" + (query.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
         // No profile, no extensions, no first-run screens, and no name resolves except this computer.
-        let arguments = ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
+        // Software WebGL (SwiftShader) needs an explicit opt-in on recent Chromium once the GPU is off; the pages are
+        // the project's own, served locally, and the network is blocked, so canvas checks can draw.
+        // Animation frames are not held to the display rate, so a canvas has drawn by the time it is sampled.
+        let arguments = ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--disable-frame-rate-limit", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
                          "--user-data-dir=" + profile.path, "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
                          "--virtual-time-budget=20000"] + (screenshot.map { ["--screenshot=" + $0.path] } ?? []) + ["--dump-dom", address]
         let process = Process()

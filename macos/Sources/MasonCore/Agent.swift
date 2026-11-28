@@ -223,6 +223,19 @@ public final class Agent {
     public static let verifyWorkflow = "verify"
     /// Tools that can change the project.
     static let changing: Set<String> = ["edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal"]
+    /// Text for a code or markup file whose line breaks were escaped twice: no real newline, but literal backslash-n
+    /// sequences where lines would start. Written as is, the page shows "\n" and the browser stops reading the CSS.
+    static func escapedTwice(_ path: String, _ text: String) -> Bool {
+        // Scalars, not characters: "\r\n" is one Character in Swift.
+        guard text.utf16.count >= 40, !text.unicodeScalars.contains("\n") else { return false }
+        let kinds: Set<String> = ["html", "htm", "css", "js", "mjs", "cjs", "jsx", "ts", "tsx", "py", "svg", "vue", "svelte"]
+        guard kinds.contains((path as NSString).pathExtension.lowercased()) else { return false }
+        return text.components(separatedBy: #"\n"#).count - 1 >= 3 && text.range(of: #"\\n(?:[ \t]{2,}|<)"#, options: .regularExpression) != nil
+    }
+    static let escapedTwiceMessage = #"Not written: this text has no real line breaks but contains literal \n sequences, so its newlines were escaped twice. The page would show "\n" and stop reading the CSS. Send the same text again with real line breaks (a single \n in the JSON string, not \\n)."#
+
+    /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
+    static let readOnly: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "open_file"]
 
     /// The verify workflow, when the project defines one.
     func verifyCommand(_ workspace: Workspace) -> String? {
@@ -442,6 +455,9 @@ public final class Agent {
             var lastCall: String?, inARow = 0
             var streak: [Attempt] = []
             var repeated: RepeatStop?
+            // Each read-only call made since anything last changed: what it returned and how many times in a row it
+            // returned that, even with other calls in between. A cycle of reads that never changes anything is a loop too.
+            var unchangedReads: [String: (result: String, count: Int)] = [:]
             // Failed calls since the last one that succeeded, and rejected paths in a row: a model that cannot get
             // past the same failure, or cannot name a path inside the project, is stuck.
             var failures: [Failure] = [], rejectedPaths = 0
@@ -534,6 +550,13 @@ public final class Agent {
                         try? store.save(session)
                         break
                     }
+                    // The same read already came back the same twice since anything changed, even with other reads in between.
+                    let readOnly = Agent.readOnly.contains(call.name)
+                    if readOnly, let seen = unchangedReads[key], seen.count >= 2 {
+                        repeated = skipRepeat(call, times: seen.count + 1, session: &session)
+                        try? store.save(session)
+                        break
+                    }
                     // Before the first step that can change the project, note whether it verifies as it stands.
                     if !baselineTaken, Agent.changing.contains(call.name) {
                         baselineTaken = true
@@ -541,7 +564,8 @@ public final class Agent {
                     }
                     let started = Date(), row = session.activities.count
                     var result = await perform(call, in: workspace, session: &session)
-                    if let problem = Agent.stuckProblem(call, key: key, state: row < session.activities.count ? session.activities[row].state : .completed,
+                    let state = row < session.activities.count ? session.activities[row].state : .completed
+                    if let problem = Agent.stuckProblem(call, key: key, state: state,
                                                         result: row < session.activities.count ? session.activities[row].result : result,
                                                         rejectedPath: rejectedPath, failures: &failures, rejectedPaths: &rejectedPaths) {
                         stuck = problem
@@ -552,7 +576,16 @@ public final class Agent {
                         result += "\n[" + failure + "]"
                     }
                     // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
-                    if Agent.looping(streak) { result += RepeatStop.warning }
+                    let returned = result, consecutiveWarning = Agent.looping(streak)
+                    if consecutiveWarning { result += RepeatStop.warning }
+                    if readOnly, state == .completed {
+                        let count = unchangedReads[key].map { $0.result == returned ? $0.count + 1 : 1 } ?? 1
+                        unchangedReads[key] = (returned, count)
+                        if count == 2, !consecutiveWarning { result += "\n\n" + RepeatStop.unchangedReadWarning }
+                    } else if state == .completed, !readOnly {
+                        // Any completed change, command or other non-read step is progress: earlier reads may now differ.
+                        unchangedReads.removeAll()
+                    }
                     session.messages.append(ChatMessage(role: "tool", content: result, toolCallId: call.id))
                     try? store.save(session)
                     if pendingQuestion != nil || stuck != nil { break }
@@ -795,6 +828,7 @@ public final class Agent {
             case "edit_file", "write_file":
                 if readOnly { throw MasonError("This session is read-only. Tell the user what you would change instead.") }
                 guard let path = text("path") else { throw MasonError("\(call.name) needs a path.") }
+                if let written = text(call.name == "edit_file" ? "new_text" : "content"), Agent.escapedTwice(path, written) { throw MasonError(Agent.escapedTwiceMessage) }
                 let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
                 let after: String
                 if call.name == "edit_file" {

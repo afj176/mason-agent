@@ -31,7 +31,7 @@ public struct DerivedCheck: Codable, Equatable {
     /// The requirement this checks, numbered from 1 in the order the request states them.
     public var unit: Int
     public var feature: String
-    /// document_text, browser_heading, browser_text, browser_click or browser_flow.
+    /// document_text, browser_heading, browser_text, browser_click, browser_canvas or browser_flow.
     public var kind: String
     public var path: String
     public var target: String
@@ -50,6 +50,7 @@ public struct DerivedCheck: Codable, Equatable {
         case "browser_heading": return "\(path) shows a heading that reads “\(expected)”"
         case "browser_text": return "\(path) shows “\(expected)”"
         case "browser_click": return "in \(path), clicking “\(target)” makes “\(expected)” appear"
+        case "browser_canvas": return "\(path) has a visible canvas that draws at least two colours"
         case "project_test": return "the project's test “\(target)” passes when the workflow \(path) runs (its test files are pinned: they must stay as they are)"
         default: return "\(path): \(feature)"
         }
@@ -136,8 +137,14 @@ public enum Derived {
         if let click = Rx.first(#"^(?:clicking|pressing|tapping)\s+(?:(?:the|a)\s+)?(?:(?:button|link)\s+)?"([^"]+)"\s+(?:must\s+|should\s+)?(?:show|display|reveal)s?\s+"([^"]+)"(?:\s+on (?:the )?page)?$"#, in: clause, options: [.caseInsensitive]) {
             return DerivedCheck(unit: unit, feature: clause, kind: "browser_click", path: page, target: click[1], expected: click[2])
         }
+        // A page built on a canvas (WebGL, a shader, a 2D canvas) must at least draw something; a blank canvas is the commonest silent failure.
+        if Rx.found(canvasRequest, in: clause) { return DerivedCheck(unit: unit, feature: clause, kind: "browser_canvas", path: page, expected: canvasExpected) }
         return nil
     }
+
+    /// A requirement about a canvas, WebGL, three.js or a shader.
+    static let canvasRequest = #"\b(?:webgl2?|canvas|three\.?js|shaders?|glsl)\b"#
+    static let canvasExpected = "A visible canvas draws at least two colours"
 
     static let plannerPrompt = """
     Design black-box acceptance checks BEFORE the work is done. Reply with only JSON: {"checks": [{"Unit": 1, "Feature": "...", "Kind": "...", "Path": "...", "Target": "", "Expected": "..."}]}.
@@ -145,6 +152,7 @@ public enum Derived {
     browser_heading: the page at Path shows a heading whose text is exactly Expected.
     browser_text: the page at Path shows the exact text Expected.
     browser_click: clicking the button or link labelled exactly Target on the page at Path makes the text Expected appear. Use this for any requirement about clicking, pressing or toggling.
+    browser_canvas checks that a visible canvas on the page (WebGL, shader or 2D canvas) actually draws: at least two colours after it has had time to animate. Use it for any requested canvas, WebGL or shader scene; Target is empty and Expected describes what should be drawn.
     document_text: the text file at Path (.txt, .md or .csv) contains Expected.
     unverified: none of these can check the requirement; say why in Expected.
     Use only text the request itself gives in quotes or states exactly. Do not invent labels. Path is relative to the project; use index.html when the request names no page. At most four checks.
@@ -155,16 +163,20 @@ public enum Derived {
         guard !check.feature.trimmingCharacters(in: .whitespaces).isEmpty, check.feature.count <= 400, check.target.count <= 200, !check.expected.isEmpty, check.expected.count <= 500, !check.path.isEmpty, check.path.count <= 260,
               (try? workspace.resolve(check.path)) != nil else { return false }
         let kind = (check.path as NSString).pathExtension.lowercased()
-        let browser = ["browser_heading", "browser_text", "browser_click"].contains(check.kind)
+        let browser = ["browser_heading", "browser_text", "browser_click", "browser_canvas"].contains(check.kind)
+        let canvas = check.kind == "browser_canvas"
+        if canvas, !Rx.found(canvasRequest, in: unit + " " + request) { return false }
         if browser, !["html", "htm"].contains(kind) { return false }
         if check.kind == "document_text" {
             guard ["txt", "md", "csv"].contains(kind), Rx.found(#"\.(?:txt|md|csv)\b|\b(?:documentation|document|readme|notes|file|text)\b"#, in: request) else { return false }
         } else if !browser { return false }
         // "visible" or "true" is not something a page shows unless the request quotes it.
-        if browser, Rx.found(#"^(?:visible|true|passed|successfully displayed)$"#, in: check.expected), !unit.lowercased().contains("\"" + check.expected.lowercased() + "\"") { return false }
+        if browser, !canvas, Rx.found(#"^(?:visible|true|passed|successfully displayed)$"#, in: check.expected), !unit.lowercased().contains("\"" + check.expected.lowercased() + "\"") { return false }
         let interaction = Rx.found(#"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b"#, in: unit)
         if interaction, check.kind != "browser_click" { return false }
         if check.kind == "browser_click", check.target.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        // What a canvas draws is described, not quoted: there is no text to find.
+        if canvas { return true }
         // The expected text must come from the request, not from the model's imagination.
         return request.contains(check.expected) && (check.target.isEmpty || request.contains(check.target))
     }
@@ -242,6 +254,7 @@ public enum Derived {
             switch check.kind {
             case "browser_heading": steps = [["action": "expect_heading", "text": check.expected]]
             case "browser_text": steps = [["action": "expect_text", "text": check.expected]]
+            case "browser_canvas": steps = [["action": "expect_canvas"]]
             // The text has to appear because of the click, so it must not be there before it.
             default: steps = [["action": "expect_no_text", "text": check.expected], ["action": "click", "text": check.target], ["action": "expect_text", "text": check.expected]]
             }
@@ -252,7 +265,9 @@ public enum Derived {
                     let step = result.steps[failed]
                     detail = check.kind == "browser_click" && failed == 0 ? "“\(check.expected)” is already shown before the click." : "\(step.action): \(step.detail)"
                 } else if !result.errors.isEmpty { detail = "The page raised: " + result.errors.prefix(3).joined(separator: "; ") }
-                results.append(DerivedResult(check: check, state: detail.isEmpty ? "passed" : "failed", detail: detail))
+                // A canvas that draws says how much it draws.
+                let passing = check.kind == "browser_canvas" ? (result.steps.first?.detail ?? "") : ""
+                results.append(DerivedResult(check: check, state: detail.isEmpty ? "passed" : "failed", detail: detail.isEmpty ? passing : detail))
             } catch let error as MasonError { results.append(DerivedResult(check: check, state: "failed", detail: error.description)) }
         }
         return results

@@ -66,6 +66,14 @@ public:
     /// The model is looping when its last two identical calls returned exactly the same thing and neither was a poll
     /// that waited. A changed result is progress; a poll that waited is patience.
     static bool looping(const std::vector<StreakEntry>& streak);
+    /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
+    static inline const std::set<std::string> kReadOnlyTools = {"read_file", "open_file", "list_files", "search_files", "search_next", "read_lines", "semantic_search"};
+    /// Added to the second unchanged result of a read made earlier (not back to back) since the workspace last changed.
+    static constexpr const char* kUnchangedReadWarning = "[Mason: you already made this exact call earlier and nothing in the workspace has changed since, so this is the same result. Use what you have, make the change, or finish. Mason will not run this call a third time until something changes.]";
+    /// True when text for a source file has no real line breaks but several literal \n sequences followed by indentation
+    /// or a tag: the model escaped its newlines twice, and writing it would put "\n" text into the file.
+    static bool escaped_twice(const std::string& path, const std::string& text);
+    static constexpr const char* kEscapedTwiceMessage = "Not written: this text has no real line breaks but contains literal \\n sequences, so its newlines were escaped twice. The page would show \"\\n\" and stop reading the CSS. Send the same text again with real line breaks (a single \\n in the JSON string, not \\\\n).";
     using Approve = std::function<bool(const ApprovalRequest&)>;
     using Emit = std::function<void(const AgentEvent&)>;
 
