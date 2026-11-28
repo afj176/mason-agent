@@ -55,8 +55,13 @@ public sealed class CodeAcceptancePlan
     public Dictionary<string,string> TestHashes { get; set; } = [];
     public List<AcceptanceResult> Results { get; set; } = [];
     public string? ContractHash { get; set; }
+    /// <summary>Requirements (1-based units) the newest request of this task added; empty when the task has one request.</summary>
+    public List<int> LatestUnits { get; set; } = [];
+    /// <summary>Earlier checks a later request replaced, shown in the receipt.</summary>
+    public List<string> Superseded { get; set; } = [];
     public CodeAcceptancePlan Continue() => new() { TaskId=TaskId,FirstActivity=FirstActivity,Request=Request,Units=[..Units],
-        Checks=[..Checks],ContractHash=ContractHash,LiteralRequirements=LiteralRequirements,IndependentReviewPage=IndependentReviewPage,Storefront=Storefront,ProjectTests=new(ProjectTests),TestHashes=new(TestHashes) };
+        Checks=[..Checks],ContractHash=ContractHash,LiteralRequirements=LiteralRequirements,IndependentReviewPage=IndependentReviewPage,Storefront=Storefront,ProjectTests=new(ProjectTests),TestHashes=new(TestHashes),
+        LatestUnits=[..LatestUnits],Superseded=[..Superseded] };
 
     public void Append(CodeAcceptancePlan next)
     {
@@ -65,10 +70,12 @@ public sealed class CodeAcceptancePlan
         if(ContractHash!=null && next.ContractHash!=null && ContractHash!=next.ContractHash) throw new InvalidOperationException("The pinned acceptance contract changed. Start a new task to adopt it.");
         foreach(var pair in next.TestHashes)
             if(TestHashes.TryGetValue(pair.Key,out var hash) && hash!=pair.Value) throw new InvalidOperationException("Pinned acceptance test changed: "+pair.Key);
+        LatestUnits=[];
         for(int i=0;i<next.Units.Length;i++)
         {
             var index=Array.IndexOf(Units,next.Units[i]);
             if(index<0) {index=Units.Length;Units=[..Units,next.Units[i]];}
+            LatestUnits.Add(index+1);
             var fresh=next.Checks.Where(c=>c.Unit==i+1).Select(c=>c with {Unit=index+1}).ToArray();
             if((next.LiteralRequirements || next.ContractHash!=null) && fresh.Length>0 && fresh.All(c=>c.Kind!="unverified"))
                 Checks.RemoveAll(c=>c.Unit==index+1 && c.Kind=="unverified");
@@ -373,11 +380,30 @@ public static class CodeAcceptance
             plan.Results=plan.Checks.Select(c=>new AcceptanceResult(c,false,"Workspace inputs changed during verification. Rerun against the current revision.")).ToList();
             return;
         }
+        Supersede(plan);
         plan.VerifiedRevision=revision;
     }
     /// <summary>One line per result. PASS and FAIL are checks that ran; FAIL says what was expected and what was observed.
     /// UNVERIFIED is kept for a check that could not be run at all.</summary>
-    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(ReceiptLine));
+    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(ReceiptLine).Concat(plan.Superseded.Select(s => "REPLACED · " + s + " · by a later request")));
+
+    /// <summary>A later request in the same task changed a requirement ("change the heading to …"): the earlier check of the
+    /// same kind, page and control now fails while the newer one passes. That is shown by observation, not guessed from words,
+    /// so the earlier check is retired instead of being handed back for repair (which would undo the requested change).
+    /// Only kinds a page answers once are covered: a heading, a click on one control, a document's text.</summary>
+    internal static void Supersede(CodeAcceptancePlan plan)
+    {
+        if (plan.LatestUnits.Count == 0) return;
+        bool Latest(AcceptanceCheck c) => plan.LatestUnits.Contains(c.Unit);
+        var passing = plan.Results.Where(r => r.Passed && Latest(r.Check)).Select(r => r.Check).ToArray();
+        var replaced = plan.Results.Where(r => !r.Passed && !Latest(r.Check) && Ran(r) && r.Check.Kind is "browser_heading" or "browser_click" or "document_text" &&
+            passing.Any(n => n.Kind == r.Check.Kind && n.Path.Equals(r.Check.Path, StringComparison.OrdinalIgnoreCase) && n.Target == r.Check.Target && n.Expected != r.Check.Expected))
+            .Select(r => r.Check).ToList();
+        if (replaced.Count == 0) return;
+        plan.Checks.RemoveAll(replaced.Contains);
+        plan.Results.RemoveAll(r => replaced.Contains(r.Check));
+        plan.Superseded.AddRange(replaced.Select(c => $"{c.Feature} [{c.Kind}] · expected: {c.Expected}"));
+    }
     internal static string ReceiptLine(AcceptanceResult r)
     {
         if (r.Passed) return $"PASS · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}";
@@ -404,9 +430,10 @@ public static class CodeAcceptance
     internal static bool Ran(AcceptanceResult r) => r.Check.Kind != "unverified" &&
         !r.Detail.StartsWith("Browser verification requires Auto or approval", StringComparison.Ordinal) &&
         !r.Detail.StartsWith("Use Auto to run this isolated Python acceptance check", StringComparison.Ordinal);
-    /// <summary>An unverified requirement that is about how the page looks, so a model that looks at the page can settle it.</summary>
-    internal static bool Visual(AcceptanceCheck check) => check.Kind == "unverified" && !check.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal) &&
-        Regex.IsMatch(check.Feature, @"\b(?:look|looks|visual\w*|colou?r\w*|style\w*|styling|design\w*|theme\w*|layout|font\w*|typograph\w*|background|dark|light|modern|clean|beautiful|pretty|polish\w*|responsive|align\w*|spacing|centered|centred|grid|card\w*|icon\w*|image\w*|logo|animation\w*|animated|gradient\w*|shadow\w*|border\w*|rounded|bold|visible|display\w*|appear\w*|shows?)\b", RegexOptions.IgnoreCase);
+    /// <summary>An unverified requirement a model that looked at the page can settle: the judge is given the whole request and
+    /// these requirements by name, so its "yes" covers them (as on macOS and Linux). A planning attempt that never reached a
+    /// model is not a requirement anyone looked at, so it stays.</summary>
+    internal static bool Visual(AcceptanceCheck check) => check.Kind == "unverified" && !check.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal);
     /// <summary>The result for an unverified visual requirement that a model looked at and accepted.</summary>
     internal static AcceptanceResult Looked(AcceptanceCheck check, string judge, string reason) =>
         new(check, true, $"checked by looking · {judge} looked at the page at 1280px and said it matches: {reason}");

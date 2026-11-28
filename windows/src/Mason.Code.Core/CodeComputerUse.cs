@@ -81,7 +81,20 @@ public static class CodeComputerUse
                         if(target.Length>0&&!reached)throw new InvalidDataException("Requested browser outcome was not observed: "+target);
                         var screenshot=Path.Combine(artifacts,"final.png");
                         await page.ScreenshotAsync(new(){Path=screenshot,Timeout=5000});
-                        return JsonSerializer.Serialize(new{trace,observed=observation,summary=next.Value,screenshot});
+                        // The answer is the model's word; the final page is Mason's evidence. A model that reads images looks at
+                        // the picture and says whether it supports the answer (as macOS and Linux check a browse answer).
+                        object? answerCheck=null;
+                        if(model is ICodeVisualJudge looker && await looker.VisualJudge(token) is {} judgeName)
+                        {
+                            try{
+                                var jpeg=await page.ScreenshotAsync(new(){Type=Microsoft.Playwright.ScreenshotType.Jpeg,Quality=70,Timeout=5000});
+                                var frame=new DesktopFrame(1280,850,CodeProtocol.Hash(jpeg),Convert.ToBase64String(jpeg));
+                                var verdict=await looker.JudgePage($"Browser task: {task}\nThe agent's final answer: {next.Value}\nDoes the page in the picture support that answer? Say yes only if the picture shows it; if not, say what the page shows instead.",[],frame,token);
+                                answerCheck=new{verdict=verdict.Verdict,reason=verdict.Reason,judge=judgeName};
+                            }catch(Exception e) when(e is not OperationCanceledException){answerCheck=new{verdict="unsure",reason="The answer could not be checked: "+e.Message,judge=judgeName};}
+                        }
+                        else answerCheck=new{verdict="unsure",reason="No model that reads images is set, so the answer was not checked against the page.",judge=""};
+                        return JsonSerializer.Serialize(new{trace,observed=observation,summary=next.Value,answer_check=answerCheck,screenshot});
                     }
                     if(next.Op=="reload")await page.ReloadAsync();
                     else{

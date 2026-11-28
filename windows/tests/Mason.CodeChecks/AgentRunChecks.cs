@@ -148,6 +148,21 @@ static class AgentRunChecks
             "a requirement with a runnable check loses the generic placeholder, duplicates are checked once, and a specific gap note stays: " +
             string.Join(" | ", noisy.Units) + " ## " + string.Join(" | ", noisy.Checks.Select(c => c.Unit + ":" + c.Kind + ":" + c.Feature + ":" + c.Expected)));
 
+        // 8. "Change the heading to 'Tap counter 2'" in the same task: the earlier heading check fails, the newer passes.
+        var oldHeading = new AcceptanceCheck(1, "Page", "browser_heading", "score.html", "", "Tap counter");
+        var newHeading = new AcceptanceCheck(2, "Heading update", "browser_heading", "score.html", "", "Tap counter 2");
+        var oldCount = new AcceptanceCheck(1, "Count", "browser_click", "score.html", "Add", "2");
+        var oldText = new AcceptanceCheck(1, "Start", "browser_text", "score.html", "", "0");
+        var changed = new CodeAcceptancePlan { Units = ["a page with a heading", "change the heading"], LatestUnits = [2], Checks = [oldHeading, oldCount, oldText, newHeading],
+            Results = [new(oldHeading, false, "score.html · Tap counter · Timeout 2200ms exceeded."), new(oldCount, true, "ok"), new(oldText, false, "missing"), new(newHeading, true, "ok")] };
+        CodeAcceptance.Supersede(changed);
+        check(!changed.Checks.Contains(oldHeading) && changed.Checks.Contains(oldText) && changed.Checks.Contains(oldCount) && changed.Superseded.Count == 1 &&
+              CodeAcceptance.Receipt(changed).Contains("REPLACED · Page [browser_heading] · expected: Tap counter · by a later request"),
+            "a later request's passing heading retires the earlier failing one; a failing text check and passing checks stay");
+
+        check(ModelRecords.Outcome(CodeRunEnding.ModelLoop, "Stopped") == "stopped" && ModelRecords.Outcome(CodeRunEnding.ModelStuck, "Blocked") == "stopped" &&
+              ModelRecords.Outcome(CodeRunEnding.Done, "Completed") == "completed", "a run Mason stopped for looping counts as stopped in the model's record, not failed");
+
         // 4. Every feature check passes but the model cannot design valid independent tests: the run needs verification, it has not failed.
         var reviewed = Directory.CreateDirectory(Path.Combine(area, "reviewed")).FullName;
         var built = store.New(reviewed);
