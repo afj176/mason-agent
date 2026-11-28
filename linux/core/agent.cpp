@@ -1041,7 +1041,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (compaction::full(session.prompt_tokens, window)) throw Error(compaction::kFullMessage);
             } else if (compaction::needed(session, window)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
-                if (compaction::compact(session, model_, 6, cancel)) store_.save(session);
+                if (compaction::compact(session, model_, 6, cancel)) {
+                    store_.save(session);
+                    // The summary drops file contents, so reading a file again is now needed, not a loop.
+                    unchanged_reads.clear();
+                }
                 else session.prompt_tokens = 0;
             }
             const std::vector<ToolSpec> sent = tool_groups::offered(offered, enabled_groups_);

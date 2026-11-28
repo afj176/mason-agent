@@ -324,7 +324,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     $"\nRepair {page.Path} with replace_file using its current SHA-256 {page.Sha256}. Preserve working behavior and return complete source for that file." };
                 if (revisitRead)
                     system = system with { Content = system.Content + "\nThe previous two reads returned identical evidence. That tool is paused for this response. If the request is satisfied, return your final answer now. Otherwise take the next distinct action needed for the user's request." };
+                var checkpointBefore = session.Checkpoints.LastOrDefault();
                 var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; changed(); }, cancellation);
+                // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
+                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore)) unchangedReads.Clear();
                 if (step == 0 && session.Mode == "build")
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 var turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };

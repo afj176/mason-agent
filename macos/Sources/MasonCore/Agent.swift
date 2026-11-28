@@ -474,7 +474,11 @@ public final class Agent {
                     if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
                 } else if Compaction.needed(session, window: window) {
                     emit(.status("Compacting the conversation"))
-                    if try await Compaction.compact(&session, model: model, keep: 6) { try? store.save(session) }
+                    if try await Compaction.compact(&session, model: model, keep: 6) {
+                        try? store.save(session)
+                        // The summary drops file contents, so reading a file again is now needed, not a loop.
+                        unchangedReads = [:]
+                    }
                     else { session.promptTokens = nil }
                 }
                 let offered = Agent.offered(allowed, enabled: enabledGroups)
