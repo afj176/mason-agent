@@ -87,7 +87,10 @@ public sealed class CodeWorkspace
         var name = Path.GetFileName(Root);
         bool echo = first.Equals(name, comparison) && (directory || parts.Length > 1);
         if (!echo && !IsMalformedRoot(first)) return full;
-        var suggested = parts.Length == 2 ? JsonSerializer.Serialize(parts[1]) : directory ? "\".\"" : "the intended filename";
+        // A directory call naming only the project itself has nothing left to create; pointing it at "." just invites a no-op repeat.
+        if (directory && parts.Length == 1)
+            throw new CodeWorkspacePathException("The selected project folder already exists and is open as '.', so there is nothing to create. Create the requested files directly with bare names such as index.html. To deliberately create the literal nested name, prefix the original path with './'.");
+        var suggested = parts.Length == 2 ? JsonSerializer.Serialize(parts[1]) : "the intended filename";
         throw new CodeWorkspacePathException($"The selected project is already open as '.'. Use {suggested} here. To deliberately create the literal nested name, prefix the original path with './'.");
     }
     bool IsMalformedRoot(string relative)

@@ -69,6 +69,20 @@ static class HarnessRecoveryChecks
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Add an about page.", default);
         check(session.State == "Failed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
             !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory and an earlier run's files cannot satisfy Build completion");
+        check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with create_file"),
+            "creating the open project folder tells the model there is nothing to create and to write the files next");
+        await new CodeEngine(store, new Actions(
+            _ => Tool("create_directory", new { path = Path.GetFileName(project) }),
+            messages =>
+            {
+                check(messages[^1].Content.Contains("nothing to create"),
+                    "naming the project folder as a directory is not redirected into a no-op create of '.'");
+                return Tool("create_directory", new { path = "." });
+            },
+            _ => Done(), _ => Done()),
+            (_, _) => throw new Exception("Creating the open project folder must not ask for review"), () => { }).Run(reviewed, "Add a contact page.", default);
+        check(reviewed.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create"),
+            "review mode answers a root directory call without an approval prompt");
         check(session.Turns.Last().Text.Contains("completion was rejected") && session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("Finished.")),
             "a rejected completion is labeled in the visible transcript and its raw response retained in the journal");
 

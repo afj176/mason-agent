@@ -9,6 +9,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
     static string S(JsonElement a, string key) => a.GetProperty(key).GetString() ?? throw new ArgumentException(key + " must be text.");
     /// <summary>The model's display name, used when Mason explains that the model repeated itself.</summary>
     public string ModelName { get; init; } = "";
+    /// <summary>What the model hears when it asks to create the open project folder itself.</summary>
+    public const string RootDirectoryGuidance = "'.' is the open project folder, so there is nothing to create. Create the requested files now with create_file and bare names such as index.html.";
     CancellationTokenSource? activeTurn;
     CodeSession? activeSession;
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
@@ -1054,6 +1056,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a, "path");
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Ask/read-only mode does not allow directory creation.");
                 var folder = scope.Relative(scope.ResolveAgentCreate(S(a, "path"), directory: true));
+                // The open project folder always exists. Say so plainly and point at the next real step, so a small model
+                // does not read "already exists" as an unfinished step and ask again. Nothing to review, nothing to create.
+                if (folder == ".")
+                    return new(JsonSerializer.Serialize(new { path = ".", state = "Directory already exists", guidance = RootDirectoryGuidance }));
                 if (session.Permission == CodePermission.ReviewEdits) await Review(new(tool, "Create directory " + folder, "Create missing directory components inside the selected workspace. Existing files are preserved."));
                 ct.ThrowIfCancellationRequested();
                 var pathCreated = scope.CreateDirectory(folder, out bool directoryCreated);
