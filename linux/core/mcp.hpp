@@ -25,6 +25,9 @@ struct McpServer {
 
 struct McpTool {
     std::string name, description;
+    /// The server's readOnlyHint annotation: 1 when it says the tool only reads, 0 when it says it changes things,
+    /// -1 when it does not say.
+    int read_only = -1;
 };
 
 namespace mcp {

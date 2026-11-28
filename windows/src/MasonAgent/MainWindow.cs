@@ -54,6 +54,7 @@ public sealed partial class MainWindow : Window
 
         // Title bar above, sidebar and pages below; Mica shows through both except where the page paper sits.
         root.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new() { Height = GridLength.Auto });
         root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         BrandControl(nav);
         ApplyShellSurface();
@@ -61,7 +62,9 @@ public sealed partial class MainWindow : Window
         ApplyWindowTheme(); root.ActualThemeChanged += (_, _) => ApplyWindowTheme();
         brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(ApplyWindowTheme);
         Fluent.FollowContrast(root, ApplyWindowTheme);
-        Grid.SetRow(nav, 1); root.Children.Add(nav);
+        Grid.SetRow(nav, 2); root.Children.Add(nav);
+        // A newer release, when there is one, shows under the title bar (row 1).
+        StartUpdateNotice(1);
         pages["Code"] = BuildCodeWorkspace();
         pages["Chat"] = BuildChatWorkspace();
         var endpoints = BuildAiConnections();
@@ -127,7 +130,7 @@ public sealed partial class MainWindow : Window
         return routeSwitcher;
     }
 
-    /// <summary>Appearance and motion, from the gear in the title bar.</summary>
+    /// <summary>Settings from the gear in the title bar: Appearance and motion, then General.</summary>
     FrameworkElement BuildAppSettingsButton()
     {
         var panel = new StackPanel { Spacing = 8, MinWidth = 280 };
@@ -143,7 +146,8 @@ public sealed partial class MainWindow : Window
             catch (Exception error) { await Notice("Appearance could not be saved", error.Message); }
         };
         panel.Children.Add(motion);
-        var button = SubtleIconButton("\uE713", "Appearance and motion", (_, _) => { });
+        panel.Children.Add(GeneralSettings());
+        var button = SubtleIconButton("\uE713", "Settings", (_, _) => { });
         button.Flyout = new Flyout { Content = panel, Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
         appearanceButton = button; appearancePanel = panel;
         return button;

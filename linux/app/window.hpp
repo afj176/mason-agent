@@ -3,7 +3,10 @@
 #include <adwaita.h>
 #include <gtkmm.h>
 
+#include <array>
+
 #include "gpu.hpp"
+#include "language.hpp"
 #include "model_memory.hpp"
 #include "palette.hpp"
 #include "controller.hpp"
@@ -127,13 +130,17 @@ public:
     /// The Tools groups the user opened, kept across rebuilds of the page.
     std::set<std::string> open_tool_groups_;
 
-private:
     /// Opens a file in the system's default app, or its folder in the file manager.
     void open_file(const std::string& path, bool folder);
-    /// Shows a file's text, read-only.
-    void show_text(const std::string& title, const std::string& path, const std::string& text);
     /// Asks for a name and description, makes .mason/skills/NAME/SKILL.md and opens it.
     void new_skill(const std::string& workspace);
+
+private:
+    /// Settings › General: whether Mason checks for a newer release once a day.
+    void build_general();
+    GtkWidget* updates_row_ = nullptr;
+    /// Shows a file's text, read-only.
+    void show_text(const std::string& title, const std::string& path, const std::string& text);
 };
 
 /// The Chat page: saved conversations, the selected one, and a message box. Chat is not tied to a project: its tools
@@ -167,7 +174,7 @@ private:
     Gtk::MenuButton tools_;
     Gtk::Popover tools_popover_;
     Gtk::Switch tools_web_, tools_skills_, tools_mcp_;
-    Gtk::Label tools_note_;
+    Gtk::Label tools_note_, tools_subtitle_;
     std::string tools_shown_;
     bool tools_updating_ = false;
     /// A compact line for one tool step: its mark, the tool and what it was about.
@@ -213,12 +220,50 @@ private:
     Gtk::ScrolledWindow transcript_scroll_;
     Gtk::Box approval_slot_{Gtk::Orientation::VERTICAL, 0};
     Gtk::TextView draft_;
-    Gtk::DropDown permission_;
-    /// The project environment: the shell commands run in and this session's network choice (as /network).
-    Gtk::MenuButton environment_button_;
-    Gtk::Popover environment_popover_;
-    Gtk::DropDown network_;
-    Gtk::Label network_hint_;
+    // ---- Access and Tools (access_tools.cpp): the request box's two chips, and the Add tools dialog ----
+    /// What Mason can touch: Changes (the session's permission), Internet (its network choice) and Advanced.
+    Gtk::MenuButton access_button_;
+    Gtk::Popover access_popover_;
+    Gtk::Label access_label_, access_subtitle_, internet_detail_;
+    std::array<Gtk::CheckButton*, 4> change_radios_{};
+    std::array<Gtk::ToggleButton*, 3> internet_toggles_{};
+    bool access_updating_ = false;
+    void build_access();
+    void refresh_access();
+    /// What Mason can use: built-in tools, skills and connectors, switched per project.
+    Gtk::MenuButton tools_button_;
+    Gtk::Popover tools_popover_;
+    Gtk::Label tools_count_, tools_subtitle_;
+    Gtk::SearchEntry tools_filter_;
+    Gtk::Box tools_list_{Gtk::Orientation::VERTICAL, 2};
+    std::vector<std::pair<Gtk::Widget*, std::string>> tool_row_widgets_;
+    std::string tools_print_;
+    bool tools_dirty_ = true;
+    void build_tools_chip();
+    /// Counts the rows again when something may have changed; `fill` also rebuilds the open popover's rows.
+    void refresh_tools(bool fill);
+    void fill_tools();
+    void filter_tools();
+    /// The Add tools dialog, opened on "skills", "connectors", "extensions" or "languages".
+    void show_add_tools(const std::string& section);
+    void refresh_add_tools();
+    GtkWidget* add_tools_ = nullptr;
+    Gtk::Stack* add_tools_stack_ = nullptr;
+    Gtk::ListBox* add_tools_sections_ = nullptr;
+    Gtk::Box *extensions_list_ = nullptr, *languages_list_ = nullptr, *all_languages_list_ = nullptr;
+    Gtk::SearchEntry* language_filter_ = nullptr;
+    std::vector<std::pair<GtkWidget*, std::string>> language_rows_;
+    bool add_tools_scripts_ = false;  ///< The project has TypeScript or JavaScript, which Mason reads built in.
+    void filter_languages();
+    std::vector<const Language*> add_tools_languages_;
+    std::string add_tools_shown_;
+    std::shared_ptr<bool> add_tools_alive_;
+    void open_settings();
+    // ---- the update notice ----
+    GtkWidget* update_banner_ = nullptr;
+    Gtk::Button update_close_;
+    std::string update_shown_;
+    void refresh_update();
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     Gtk::Label waiting_;
     Gtk::Button model_button_;

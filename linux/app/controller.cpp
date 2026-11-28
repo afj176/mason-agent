@@ -10,6 +10,8 @@
 #include "experiments.hpp"
 #include "network.hpp"
 #include "policy.hpp"
+#include "access.hpp"
+#include "updates.hpp"
 
 #include <gio/gio.h>
 #include <set>
@@ -41,6 +43,7 @@ Controller::Controller() {
     // Scheduled requests are checked shortly after launch and then every minute while the app is open.
     Glib::signal_timeout().connect_seconds_once([this] { run_due_schedules(); }, 8);
     schedule_timer_ = Glib::signal_timeout().connect_seconds([this] { run_due_schedules(); return true; }, 60);
+    check_updates();
 }
 
 Controller::~Controller() {
@@ -395,9 +398,66 @@ void Controller::remove_session(const std::string& id) {
     changed.emit();
 }
 
+void Controller::set_internet(int index) {
+    const Session* current = session();
+    if (!current || running || !store_) return;
+    const std::string value = access_tools::network_value(index);
+    if (current->network == value) return;
+    Session updated = *current;
+    updated.network = value;
+    keep(updated);
+}
+
+void Controller::check_updates() {
+    if (!store_) return;
+    const fs::path home = store_->home();
+    const updates::State cached = updates::load(home);
+    update_version = updates::notice(cached, true);
+    update_url = cached.url;
+    if (!updates::due(cached, std::time(nullptr))) return;
+    // In the background, and silent when it fails: startup never waits for GitHub.
+    const std::shared_ptr<bool> alive = alive_;
+    std::thread([this, alive, home] {
+        const updates::State checked = updates::check(home, false, std::time(nullptr));
+        if (!*alive) return;
+        post([this, alive, checked] {
+            if (!*alive) return;
+            update_version = updates::notice(checked, true);
+            update_url = checked.url;
+        });
+    }).detach();
+}
+
+void Controller::discover_new_mcp(const McpServer& server, std::function<void(const std::vector<McpTool>&, const std::string&)> done) {
+    const std::shared_ptr<bool> alive = alive_;
+    std::thread([this, alive, server, done] {
+        std::vector<McpTool> offered;
+        std::string problem;
+        try {
+            offered = mcp::discover(server);
+        } catch (const std::exception& error) {
+            problem = error.what();
+        }
+        if (!*alive) return;
+        post([alive, offered, problem, done] {
+            if (*alive) done(offered, problem);
+        });
+    }).detach();
+}
+
+void Controller::dismiss_update() {
+    if (!store_ || update_version.empty()) return;
+    try {
+        updates::dismiss(update_version, store_->home());
+    } catch (const std::exception&) {
+    }
+    update_version.clear();
+    changed.emit();
+}
+
 void Controller::set_permission(Permission permission) {
     const Session* current = session();
-    if (!current || running || !store_ || current->permission == permission) return;
+    if (!current || running || !store_ || (current->permission == permission && current->ask_only == (permission == Permission::ReadOnly))) return;
     Session updated = *current;
     updated.permission = permission;
     updated.ask_only = permission == Permission::ReadOnly;
@@ -433,6 +493,48 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         }
         replace(updated);
         notice.emit(said);
+        changed.emit();
+        return;
+    }
+    if (name == "/access") {
+        // Changes and Internet are this session's, like /network.
+        Session updated = *current;
+        std::string said;
+        try {
+            said = access_tools::command(rest, updated, home);
+            store_->save(updated);
+        } catch (const std::exception& error) {
+            said = error.what();
+        }
+        replace(updated);
+        notice.emit(said);
+        changed.emit();
+        return;
+    }
+    if (name == "/tools") {
+        try {
+            const access_tools::ToolsSaid said = access_tools::tools_command(rest, *current, home);
+            if (!said.add.empty()) {
+                // The app adds through the Add tools dialog, opened on the matching section.
+                add_tools_requested.emit(said.add == "skill" ? "skills" : said.add == "connector" ? "connectors" : said.add == "extension" ? "extensions" : "languages");
+                return;
+            }
+            notice.emit(said.text);
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+        }
+        changed.emit();
+        return;
+    }
+    if (name == "/skills") {
+        const std::string verb = to_lower(split(trim(rest), ' ', false).empty() ? "" : split(trim(rest), ' ', false)[0]);
+        // /skills new opens an editor on the command line; here it is the New skill… flow of the Add tools dialog.
+        if (verb == "new") { add_tools_requested.emit("skills"); return; }
+        try {
+            notice.emit(skills::command(rest, Workspace(folder), home));
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+        }
         changed.emit();
         return;
     }
@@ -499,7 +601,7 @@ void Controller::send(const std::string& text) {
         // Commands that act on the project or on Mason itself, shared with the command line.
         const size_t space = input.find(' ');
         const std::string word = lowered.substr(0, space);
-        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note"};
+        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
     }
     if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }

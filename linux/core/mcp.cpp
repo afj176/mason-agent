@@ -350,7 +350,11 @@ std::vector<McpTool> discover(const McpServer& server, const CancelToken& cancel
     const json listed = json::parse(request(server, Operation::AllTools, "", json::object(), cancel), nullptr, false);
     if (listed.is_array()) {
         for (const json& item : listed) {
-            if (item.is_object()) tools.push_back({item.value("name", ""), item.contains("description") && item["description"].is_string() ? item["description"].get<std::string>() : ""});
+            if (!item.is_object()) continue;
+            McpTool tool{item.value("name", ""), item.contains("description") && item["description"].is_string() ? item["description"].get<std::string>() : ""};
+            if (item.contains("annotations") && item["annotations"].is_object() && item["annotations"].contains("readOnlyHint") && item["annotations"]["readOnlyHint"].is_boolean())
+                tool.read_only = item["annotations"]["readOnlyHint"].get<bool>() ? 1 : 0;
+            tools.push_back(tool);
         }
     }
     return tools;

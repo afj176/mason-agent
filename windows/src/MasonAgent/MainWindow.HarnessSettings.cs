@@ -205,60 +205,9 @@ public sealed partial class MainWindow
         var revoke = Button("Revoke policy", (_, _) => { try { CodeProjectPolicy.Set(Store.Root, scope.Root, null); name.Text = expiry.Text = ""; workflows.Text = "*"; hooks.IsOn = false; Say("Policy revoked."); } catch (Exception e) { Fail(e); } });
         var policyForm = new Border { Style = Token("MasonCard"), Child = Stack(FormGrid(name, expiry, workflows), hooks, Row(apply, revoke)) };
 
-        var bundles = new ListView { MaxHeight = 220, SelectionMode = ListViewSelectionMode.Single };
-        var bundleInfo = new TextBlock { Style = Token("MasonMono"), MaxLines = 14, TextTrimming = TextTrimming.CharacterEllipsis };
-        InstalledBundle[] packages = [];
-        void Refresh() { packages = CodeBundles.List(Store.Root); bundles.ItemsSource = packages.Select(b => b.Package.Name + " " + b.Package.Version + " · " + (b.Enabled ? "Enabled" : "Disabled")).ToArray(); bundleInfo.Text = ""; }
-        bundles.SelectionChanged += (_, _) => { if (bundles.SelectedIndex >= 0 && bundles.SelectedIndex < packages.Length) bundleInfo.Text = JsonSerializer.Serialize(packages[bundles.SelectedIndex].Package, new JsonSerializerOptions { WriteIndented = true }); };
-        var install = IconButton("\uE8B5", "Inspect package…", async (_, _) =>
-        {
-            try
-            {
-                var picker = new FileOpenPicker(AppWindow.Id); picker.FileTypeFilter.Add(".json"); var f = await picker.PickSingleFileAsync(); if (f == null) return;
-                if (new FileInfo(f.Path).Length > 512000) throw new InvalidDataException("Extension package is too large.");
-                var p = CodeBundles.Inspect(await File.ReadAllTextAsync(f.Path, entry.Cancellation.Token));
-                var dlg = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = p.Name + " " + p.Version, Content = CodeScroll(CodeNote(JsonSerializer.Serialize(p, new JsonSerializerOptions { WriteIndented = true }))), PrimaryButtonText = "Install disabled", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
-                if (await dlg.ShowAsync() == ContentDialogResult.Primary) { CodeBundles.Save(Store.Root, p, false); Refresh(); Say("Installed " + p.Name + " " + p.Version + " (disabled)."); }
-            }
-            catch (Exception e) { Fail(e); }
-        });
-        var toggleBundle = Button("Enable or disable", (_, _) => { try { if (bundles.SelectedIndex < 0) return; var b = packages[bundles.SelectedIndex]; CodeBundles.Save(Store.Root, b.Package, !b.Enabled); Refresh(); } catch (Exception e) { Fail(e); } });
-        var uninstall = Button("Uninstall", async (_, _) =>
-        {
-            try
-            {
-                if (bundles.SelectedIndex < 0) return; var b = packages[bundles.SelectedIndex];
-                if (await new ContentDialog { Title = "Uninstall " + b.Package.Name + "?", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, PrimaryButtonText = "Uninstall", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() == ContentDialogResult.Primary) { CodeBundles.Remove(Store.Root, b.Package.Name); Refresh(); }
-            }
-            catch (Exception e) { Fail(e); }
-        });
-        Refresh();
-
-        // Language servers: which are installed for this project's languages, and installing the ones a language's own tool can fetch.
-        var languagesHost = new StackPanel { Spacing = 4 };
-        void RenderLanguages()
-        {
-            languagesHost.Children.Clear();
-            var listed = CodeLanguageServers.Present(scope);
-            if (listed.Length == 0) { languagesHost.Children.Add(SettingsCard("\uE943", "No language servers apply", "No file in this project is in a language Mason knows a server for. Type /languages all in the Mason command line for the full list.")); return; }
-            foreach (var language in listed)
-            {
-                var (described, canInstall) = CodeLanguageServers.Described(language, Store.Root);
-                Button? install = null;
-                if (canInstall)
-                {
-                    install = Button("Install", async (sender, _) =>
-                    {
-                        var pressed = (Button)sender; pressed.IsEnabled = false;
-                        try { Say("Installing the " + language.Name + " server. This can take a few minutes.", InfoBarSeverity.Informational); Say(await Task.Run(() => CodeLanguageServers.Install(language, Store.Root, entry.Cancellation.Token))); }
-                        catch (Exception e) when (e is InvalidOperationException or IOException or OperationCanceledException) { Fail(e); }
-                        RenderLanguages();
-                    });
-                }
-                languagesHost.Children.Add(SettingsCard("\uE943", language.Name, described, install));
-            }
-        }
-        RenderLanguages();
+        // Extensions and language servers: the same sections as the Add tools dialog.
+        var extensionsHost = ExtensionsSection((message, severity) => Say(message, severity), Fail, entry.Cancellation.Token);
+        var languagesHost = LanguagesSection(scope, (message, severity) => Say(message, severity), Fail, entry.Cancellation.Token);
         var languagesNote = CodeNote("After each edit Mason hands the file to its language's server, and the errors the server reports go back to the model. A server runs with your Windows account, so Mason asks before starting one. Mason installs one only when you choose Install, using that language's own tool.");
 
         var (skillActions, skillsHost) = SkillsSection(scope, message => Say(message), Fail);
@@ -273,12 +222,12 @@ public sealed partial class MainWindow
             SettingsGroup("Agents and commands"), Row(IconButton("\uE77B", "New agent", async (_, _) => await CreateDefinition(true)), IconButton("\uE756", "New command", async (_, _) => await CreateDefinition(false)), Button("Refresh", (_, _) => RenderDefinitions())), definitionsHost,
             SettingsGroup("Skills"), skillActions, skillsHost,
             SettingsGroup("Tools"), Muted("Switch a tool off and Mason will not use it in this project.", 12), toolsHost,
-            mcpHeading, Row(IconButton("\uE710", "Add server", async (_, _) => await EditMcp(null), true)), mcpHost,
+            mcpHeading, Row(IconButton("\uE710", "Add server", async (_, _) => { await ShowAddTools(scope.Root, AddToolsSection.Connectors); RenderMcp(); }, true)), mcpHost,
             SettingsGroup("Internet"), internetHost,
             SettingsGroup("Scheduled runs"), Row(IconButton("\uE710", "Schedule a run", async (_, _) => await AddSchedule(), true)), schedulesHost,
             SettingsGroup("Project policy"), policyForm,
             SettingsGroup("Language servers"), languagesNote, languagesHost,
-            SettingsGroup("Extensions"), new Border { Style = Token("MasonCard"), Child = Stack(bundles, bundleInfo, Row(install, toggleBundle, uninstall)) });
+            SettingsGroup("Extensions"), extensionsHost);
         page.Padding = new Thickness(24, 16, 24, 0);
         return page;
     }

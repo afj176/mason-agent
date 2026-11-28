@@ -182,7 +182,7 @@ struct Session {
     std::string workspace;
     Permission permission = Permission::ReviewEdits;
     bool ask_only = false;
-    /// What Auto does about the network in this session: "ask", "off", or empty to follow the computer's setting.
+    /// This session's internet choice: "default" (web tools ask, commands offline), "ask", "off", or empty to follow the computer's setting.
     std::string network = "";
     std::string state = "Ready";
     std::string detail;

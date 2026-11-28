@@ -104,17 +104,17 @@ public sealed partial class MainWindow
         var projectMenu=Fluent.Acrylic(new MenuFlyout());projectSwitcher.Flyout=projectMenu;
         var profiles = new ComboBox { PlaceholderText = "Choose model", MinWidth = 130, MaxWidth = 210 };
         AutomationProperties.SetName(profiles, "Coding model");
-        var permissions = new ComboBox { ItemsSource = new[] { "Read-only", "Review edits", "Workspace edits", "Auto" }, SelectedIndex = 0, MinWidth = 150 };
-        AutomationProperties.SetName(permissions, "Coding permission mode");
-        ToolTipService.SetToolTip(permissions, "Auto keeps commands inside the project's Windows sandbox. Installed x64 .NET, Python, Node and CMD are supported; Git Bash requires runtime admission. PowerShell 7 requires optional administrator logging setup. Network access is configured separately in Environment. New sessions start Read-only.");
-        var shells = new ComboBox { ItemsSource = Enum.GetValues<CodeShellKind>().Select(CodeShells.Name).ToArray(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
-        AutomationProperties.SetName(shells, "Workspace command shell");
+        // The Access chip and popover, "What Mason can touch": the session permission (Changes), the session network
+        // setting (Internet) and, under Advanced, the command shell. Words and order come from CodeAccess.
+        var shellKinds = new[] { CodeShellKind.Recommended, CodeShellKind.CommandPrompt, CodeShellKind.PowerShell, CodeShellKind.GitBash, CodeShellKind.Direct };
+        string ShellLabel(CodeShellKind kind) => kind switch { CodeShellKind.Recommended => "Automatic (no shell)", CodeShellKind.PowerShell => "PowerShell 7", CodeShellKind.Direct => "Executables only (advanced)", _ => CodeShells.Name(kind) };
+        var shells = new ComboBox { ItemsSource = shellKinds.Select(ShellLabel).ToArray(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(shells, "Command shell");
         var shellPath = CodeNote("Direct executables · no implicit shell", 11); shellPath.TextWrapping = TextWrapping.Wrap;
-        var environment = Button("Environment", (_,_)=>{});
-        var networkModes=new ComboBox{ItemsSource=CodeNetworkSettings.ModeLabels,SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};AutomationProperties.SetName(networkModes,"Command network policy");
-        AutomationProperties.SetName(environment,"Project coding environment");
-        var environmentHint=CodeNote("Any source language · execution depends on installed, sandbox-compatible toolchains.");environmentHint.MaxWidth=330;environmentHint.TextWrapping=TextWrapping.Wrap;
-        var networkHint=CodeNote("Auto keeps direct sockets blocked. Node/npm, pip HTTPS and .NET SDK NuGet restore can ask for public HTTPS destinations. Other clients remain offline. Reviewed commands run with your Windows account.");networkHint.MaxWidth=330;networkHint.TextWrapping=TextWrapping.Wrap;
+        var setupResult = CodeNote("", 11); setupResult.TextWrapping = TextWrapping.Wrap; setupResult.Visibility = Visibility.Collapsed;
+        var setupHint=CodeNote("PowerShell setup requests administrator approval for logging registration only.", 11);
+        setupHint.TextWrapping=TextWrapping.Wrap;setupHint.HorizontalAlignment=HorizontalAlignment.Left;
+        var advancedHeader = new TextBlock { Text = "Command shell", Style = Token("MasonBody") };
         var setupPowerShell=Button("Set up PowerShell Auto…",(_,_)=>{});
         setupPowerShell.Click+=async(_,_)=>
         {
@@ -125,20 +125,64 @@ public sealed partial class MainWindow
                 if(!File.Exists(helper))throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
                 using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper,"install-powershell-logging"){UseShellExecute=true,Verb="runas",WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden})??throw new IOException("Setup did not start.");
                 await process.WaitForExitAsync();
-                environmentHint.Text=process.ExitCode==0&&CodePowerShellLogging.Provisioned?"PowerShell logging setup is ready. Select PowerShell 7 to use Auto.":"Setup did not complete. PowerShell Auto remains unavailable; other shells are unchanged.";
+                setupResult.Text=process.ExitCode==0&&CodePowerShellLogging.Provisioned?"PowerShell logging setup is ready. Select PowerShell 7 to use Auto.":"Setup did not complete. PowerShell Auto remains unavailable; other shells are unchanged.";
                 ShowShell();
             }
-            catch(Exception error){environmentHint.Text="PowerShell setup · "+error.Message;}
-            finally{setupPowerShell.IsEnabled=true;}
+            catch(Exception error){setupResult.Text="PowerShell setup · "+error.Message;}
+            finally{setupPowerShell.IsEnabled=true;setupResult.Visibility=Visibility.Visible;}
         };
-        shellPath.TextWrapping=TextWrapping.Wrap;shellPath.HorizontalAlignment=HorizontalAlignment.Left;
-        networkHint.HorizontalAlignment=HorizontalAlignment.Left;environmentHint.HorizontalAlignment=HorizontalAlignment.Left;
-        var setupHint=CodeNote("PowerShell setup requests administrator approval for logging registration only. Shell choice is remembered for new sessions.");
-        setupHint.TextWrapping=TextWrapping.Wrap;setupHint.HorizontalAlignment=HorizontalAlignment.Left;
-        var environmentContent=Stack(Text("Project environment",18),Text("Command shell",12),shells,shellPath,setupPowerShell,Text("Network",12),networkModes,networkHint,environmentHint,setupHint);
-        environmentContent.Width=340;
-        environment.Flyout=Fluent.Acrylic(new Flyout{Content=environmentContent});
-        var autoNotice = CodeNote("", 11); autoNotice.TextWrapping = TextWrapping.Wrap; autoNotice.Visibility = Visibility.Collapsed;
+        shellPath.HorizontalAlignment=HorizontalAlignment.Left;
+        var accessLabel = new TextBlock { Text = "Access", VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
+        var accessChevron = MotifIcon(Fluent.Motif.ChevronDown, 12); accessChevron.VerticalAlignment = VerticalAlignment.Center;
+        var accessChip = new Button { Content = Row(Glyph("", 14), accessLabel, accessChevron), Padding = new Thickness(11, 7, 11, 7), VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(accessChip, "What Mason can touch");
+        var accessTitle = new TextBlock { Text = "What Mason can touch", Style = Token("MasonBodyStrong") };
+        var accessSubtitle = CodeNote("This session", 12);
+        var changeChoices = new List<RadioButton>();
+        var changeList = new StackPanel { Spacing = 0 };
+        foreach (var choice in CodeAccess.Changes)
+        {
+            var words = new StackPanel { Spacing = 0 };
+            words.Children.Add(new TextBlock { Text = choice.Name, Style = Token("MasonBody") });
+            words.Children.Add(new TextBlock { Text = choice.Detail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+            var radio = new RadioButton { GroupName = "code-access-changes", Content = words, Tag = choice.Permission, Padding = new Thickness(8, 4, 0, 4) };
+            AutomationProperties.SetName(radio, choice.Name);
+            changeChoices.Add(radio); changeList.Children.Add(radio);
+        }
+        var internetModes = new Segmented("Internet", CodeAccess.Internet.Select(c => (c.Name, (string?)null)).ToArray(), 1, stretch: true);
+        var internetDetail = CodeNote("", 12); internetDetail.TextWrapping = TextWrapping.Wrap;
+        var advanced = new Expander { Header = advancedHeader, Content = Stack(shells, shellPath, setupPowerShell, setupHint, setupResult), IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(advanced, "Advanced");
+        Flyout accessFlyout = null!;
+        var accessSettings = CodeLink("Project settings", (_, _) => { });
+        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, advanced, accessSettings);
+        accessContent.Width = 360;
+        accessFlyout = Fluent.Acrylic(new Flyout { Content = new ScrollViewer { Content = accessContent, MaxHeight = 640, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
+        accessChip.Flyout = accessFlyout;
+        // The Tools chip and popover, "What Mason can use": built-in tool groups, skills and connectors for this project.
+        var toolsCount = new TextBlock { Text = "0", Style = Token("MasonPillTextAttention") };
+        var toolsPill = new Border { Child = toolsCount, Style = Token("MasonPillAttention"), VerticalAlignment = VerticalAlignment.Center };
+        var toolsChip = new Button { Content = Row(Glyph("", 14), new TextBlock { Text = "Tools", VerticalAlignment = VerticalAlignment.Center }, toolsPill), Padding = new Thickness(11, 7, 11, 7), VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(toolsChip, "What Mason can use");
+        var toolsSubtitle = CodeNote("In this project", 12);
+        var toolFilter = new TextBox { PlaceholderText = "Find a tool", Width = 150, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(toolFilter, "Find a tool");
+        var toolsHeader = new Grid { ColumnSpacing = 12 };
+        toolsHeader.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); toolsHeader.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        toolsHeader.Children.Add(Stack2(new TextBlock { Text = "What Mason can use", Style = Token("MasonBodyStrong") }, toolsSubtitle));
+        Grid.SetColumn(toolFilter, 1); toolsHeader.Children.Add(toolFilter);
+        var toolsHost = new StackPanel { Spacing = 2 };
+        Flyout toolsFlyout = null!;
+        var addTools = Button("Add tools…", (_, _) => { }, true);
+        var toolsSettings = CodeLink("Project settings", (_, _) => { });
+        var toolsContent = Stack(toolsHeader, new ScrollViewer { Content = toolsHost, MaxHeight = 420, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 12, 0) }, Row(addTools, toolsSettings));
+        toolsContent.Width = 420;
+        toolsFlyout = Fluent.Acrylic(new Flyout { Content = toolsContent, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
+        toolsChip.Flyout = toolsFlyout;
+        // Answers to the request box's commands (/access, /tools, /network…), shown above the message until dismissed.
+        var commandText = new TextBlock { FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12, IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
+        var commandNotice = new InfoBar { IsClosable = true, IsOpen = false, Severity = InfoBarSeverity.Informational, Content = new ScrollViewer { Content = commandText, MaxHeight = 260, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 10) } };
+        AutomationProperties.SetName(commandNotice, "Command result");
         CodeSession? fileRefreshOwner = null; int fileRefreshRevision = -1, fileRefreshSequence = 0;
         var models = Button("Models", (_, _) => Navigate("Models and connections"));
         var title = Heading("New coding session", 23); title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; title.MaxLines = 1; title.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -263,11 +307,11 @@ public sealed partial class MainWindow
         projectSurface=SurfaceCard(sideBody);projectSurface.Padding=new Thickness(0);projectSurface.CornerRadius=new CornerRadius(8);Grid.SetRow(projectSurface,1);page.Children.Add(projectSurface);
         void SidebarTab(bool showFiles){if(session!=null)session.SidebarFiles=showFiles;projectList.Visibility=showFiles?Visibility.Collapsed:Visibility.Visible;fileArea.Visibility=showFiles?Visibility.Visible:Visibility.Collapsed;projectsTab.IsChecked=!showFiles;filesTab.IsChecked=showFiles;}
         projectsTab.Click+=(_,_)=>{SidebarTab(false);Save();};filesTab.Click+=(_,_)=>{SidebarTab(true);Save();};
-// Composer: the message, then how the agent will work (mode, model, permission, environment),
+// Composer: the message, then how the agent will work (mode, model, the Access chip and the Tools chip),
         // then a quiet footer with the keyboard hint, context use and Send.
         // The four choices sit on one line when there is room and fold into a 2 x 2 grid when there is not.
         composerTools = new Grid { ColumnSpacing = 8, RowSpacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
-        foreach (var tool in new FrameworkElement[] { agentMode.View, profiles, permissions, environment })
+        foreach (var tool in new FrameworkElement[] { agentMode.View, profiles, accessChip, toolsChip })
         {
             tool.HorizontalAlignment = HorizontalAlignment.Stretch;
             composerTools.Children.Add(tool);
@@ -286,7 +330,7 @@ public sealed partial class MainWindow
                 Grid.SetColumn(tool, i % columns); Grid.SetRow(tool, i / columns);
             }
             // Folded cells share the width; on one line each control keeps its natural size.
-            profiles.MaxWidth = permissions.MaxWidth = folded ? double.PositiveInfinity : 210;
+            profiles.MaxWidth = folded ? double.PositiveInfinity : 210; accessChip.MaxWidth = folded ? double.PositiveInfinity : 260;
         }
         var composerHint = CodeNote("Enter to send · Shift+Enter for a new line", 11);
         composerHint.IsTextSelectionEnabled = false; composerHint.VerticalAlignment = VerticalAlignment.Center;
@@ -296,7 +340,7 @@ public sealed partial class MainWindow
         var composerFooter = Toolbar(composerHint, contextLink, Row(followUpButtons,send));
         reviewButton.HorizontalAlignment = HorizontalAlignment.Left;
         reviewButton.Visibility = Visibility.Collapsed;
-        var composerBody = Stack(references, reviewButton, draft, composerTools, composerFooter, autoNotice);
+        var composerBody = Stack(commandNotice, references, reviewButton, draft, composerTools, composerFooter);
         composerBody.Spacing = 8;
         // The composer floats above the transcript, with the window's shared soft shadow beneath it.
         var composerSurface = Fluent.Float(ChatSurface(composerBody, new Thickness(12, 8, 10, 10)), 24);
@@ -727,23 +771,30 @@ public sealed partial class MainWindow
         files.ItemInvoked += (_, e) => { if ((e.InvokedItem as TreeViewNode)?.Content is CodeExplorerItem { Directory: false } item) OpenTab("file", item.Path, true); };
         files.SelectionChanged += (_, _) => reference.IsEnabled = codeOperation == null && CodeExplorerSelection(files) is { Directory: false };
         profiles.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Model = SelectedChatProfile(profiles)?.Id; Save(); } };
-        permissions.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Permission = (CodePermission)Math.Max(0, permissions.SelectedIndex); ShowShell(); Enable(); Save(); } };
-        networkModes.SelectionChanged+=(_,_)=>{if(!updating&&session!=null&&codeOperation==null){session.Network=CodeNetworkSettings.Modes[Math.Max(0,networkModes.SelectedIndex)];Enable();Save();}};
+        accessFlyout.Opening += (_, _) => ShowAccess();
+        toolsFlyout.Opening += (_, _) => RenderTools();
+        toolFilter.TextChanged += (_, _) => RenderTools();
+        accessSettings.Click += (_, _) => { accessFlyout.Hide(); if (session != null) OpenTab("harness", "", true); };
+        toolsSettings.Click += (_, _) => { toolsFlyout.Hide(); if (session != null) OpenTab("harness", "", true); };
+        addTools.Click += async (_, _) => { toolsFlyout.Hide(); await OpenAddTools(MainWindow.AddToolsSection.Skills); };
+        foreach (var radio in changeChoices)
+            radio.Checked += (_, _) => { if (!updating && session != null && codeOperation == null) { session.Permission = (CodePermission)radio.Tag; ShowShell(); ShowAccess(); Enable(); Save(); } };
+        internetModes.Changed += index => { if (!updating && session != null && codeOperation == null) { session.Network = CodeAccess.Internet[index].Mode; ShowAccess(); Enable(); Save(); } };
         shells.SelectionChanged += (_, _) =>
         {
             if (updating || session == null || codeOperation != null) return;
-            var kind = (CodeShellKind)Math.Max(0, shells.SelectedIndex); var executable = CodeShells.Find(kind);
+            var kind = shellKinds[Math.Max(0, shells.SelectedIndex)]; var executable = CodeShells.Find(kind);
             if (kind != CodeShellKind.Direct && executable == null)
             {
                 state.Text = CodeShells.Name(kind) + " was not found. Install it or choose another shell; the previous selection is retained.";
-                updating = true; shells.SelectedIndex = (int)session.Shell; updating = false; return;
+                updating = true; shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell); updating = false; return;
             }
             var candidate=new CodeSession{Shell=kind,ShellExecutable=executable,Permission=session.Permission};
-            if(CodeShells.Unavailable(candidate) is {} reason){state.Text=reason;updating=true;shells.SelectedIndex=(int)session.Shell;updating=false;return;}
-            try{if(project!=null)store.SetProjectShell(project.Id,kind);session.Shell = kind; session.ShellExecutable = executable; ShowShell(); Enable(); Save();}catch(Exception error){state.Text=error.Message;updating=true;shells.SelectedIndex=(int)session.Shell;updating=false;}
+            if(CodeShells.Unavailable(candidate) is {} reason){state.Text=reason;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;return;}
+            try{if(project!=null)store.SetProjectShell(project.Id,kind);session.Shell = kind; session.ShellExecutable = executable; ShowShell(); ShowAccess(); Enable(); Save();}catch(Exception error){state.Text=error.Message;updating=true;shells.SelectedIndex = Array.IndexOf(shellKinds, session.Shell);updating=false;}
         };
         reasoning.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Reasoning = (reasoning.SelectedItem?.ToString() ?? "Default").ToLowerInvariant(); Save(); } };
-        agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; Enable(); Save(); } };
+        agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; ShowAccess(); Enable(); Save(); } };
         draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = draft.Text; draftSave.Stop(); draftSave.Start(); } };
         draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
         draft.KeyDown += async (_, e) =>
@@ -919,12 +970,194 @@ public sealed partial class MainWindow
         void RenderFiles() => CodeExplorerPopulate(files, allFiles, fileSearch.Text, session, gitStatus);
         void ShowShell()
         {
-            environment.Content=session==null?"Environment":CodeShells.Name(CodeShells.Effective(session));
+            advancedHeader.Text = "Command shell: " + (session == null ? ShellLabel(CodeShellKind.Recommended) : ShellLabel(session.Shell));
             shellPath.Text = session?.Shell == CodeShellKind.Direct || session == null ? "Shell disabled · direct executable routing only" : (session.Shell==CodeShellKind.Recommended?CodeShells.Find(CodeShells.Effective(session)):session.ShellExecutable) ?? "Selected shell is unavailable";
-            setupPowerShell.Visibility=session?.Shell==CodeShellKind.PowerShell&&!CodePowerShellLogging.Provisioned?Visibility.Visible:Visibility.Collapsed;
+            setupPowerShell.Visibility=setupHint.Visibility=session?.Shell==CodeShellKind.PowerShell&&!CodePowerShellLogging.Provisioned?Visibility.Visible:Visibility.Collapsed;
             if (session?.Permission == CodePermission.Auto && session.Shell == CodeShellKind.PowerShell) shellPath.Text += "\n"+(CodeShells.Unavailable(session)??"Auto ready · logging preserved · workspace writes only");
             if (session?.Permission == CodePermission.Auto && session.Shell == CodeShellKind.GitBash && !CodeSandboxTools.GitBashAutoAvailable) shellPath.Text += "\n" + CodeSandboxTools.GitBashAutoUnavailableReason;
             ToolTipService.SetToolTip(shells, session == null ? "Open a workspace to choose its shell." : CodeShells.Describe(session));
+        }
+        // Shows the session's effective access on the chip and in the popover, and the Tools count.
+        void ShowAccess()
+        {
+            bool was = updating; updating = true;
+            try
+            {
+                var permission = session == null ? CodePermission.ReadOnly : CodeAccess.EffectivePermission(session);
+                var internet = session == null ? CodeNetworkMode.Default : CodeAccess.EffectiveInternet(session);
+                foreach (var radio in changeChoices) radio.IsChecked = (CodePermission)radio.Tag == permission;
+                internetModes.Select(Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == internet)), false);
+                internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
+                accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
+                accessSubtitle.Text = "This session · " + (project?.Name ?? (session == null ? "no project" : Path.GetFileName(session.Workspace)));
+                ToolTipService.SetToolTip(accessChip, session == null ? "What Mason can touch" : CodeAccess.Change(permission).Detail + " " + CodeAccess.InternetChoice(internet).Detail);
+            }
+            finally { updating = was; }
+            CountTools();
+        }
+        void CountTools()
+        {
+            if (session == null) { toolsCount.Text = "0"; return; }
+            try { toolsCount.Text = CodeToolRows.CountOn(CodeToolRows.Groups(Store.Root, session)).ToString(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { toolsCount.Text = "?"; }
+            AutomationProperties.SetName(toolsChip, "What Mason can use · Tools " + toolsCount.Text);
+        }
+        // The Tools popover's rows, read again each time it opens so they match the files.
+        void RenderTools()
+        {
+            toolsHost.Children.Clear();
+            if (session == null) { toolsSubtitle.Text = "In this project"; return; }
+            var owner = session;
+            IReadOnlyList<CodeToolGroup> groups;
+            try { groups = CodeToolRows.Groups(Store.Root, owner); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { toolsHost.Children.Add(CodeNote(error.Message)); return; }
+            int on = CodeToolRows.CountOn(groups);
+            toolsSubtitle.Text = "In this project · " + on + " on"; toolsCount.Text = on.ToString();
+            var filter = toolFilter.Text.Trim();
+            foreach (var group in groups)
+            {
+                var heading = new TextBlock { Text = group.Title, Style = Token("MasonBodyStrong"), Margin = new Thickness(0, toolsHost.Children.Count == 0 ? 0 : 10, 0, 2) };
+                toolsHost.Children.Add(heading);
+                if (group.Rows.Count == 0) { toolsHost.Children.Add(CodeNote("None yet")); continue; }
+                foreach (var row in group.Rows.Where(r => filter.Length == 0 || r.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) || r.Id.Contains(filter, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var line = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
+                    line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                    var words = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
+                    words.Children.Add(new TextBlock { Text = row.Name, Style = Token("MasonBody"), TextTrimming = TextTrimming.CharacterEllipsis });
+                    if (row.Detail.Length > 0) words.Children.Add(new TextBlock { Text = row.Detail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+                    line.Children.Add(words);
+                    FrameworkElement control;
+                    if (row.AlwaysOn) control = Pill("Always on", Tone.Neutral);
+                    else
+                    {
+                        var name = row.Kind switch { CodeToolRowKind.Skill => "Use " + row.Name + " in this project", CodeToolRowKind.Connector => "Enable " + row.Name, _ => "Use " + row.Name };
+                        var toggle = new ToggleSwitch { IsOn = row.On && !row.Locked, IsEnabled = !row.Locked && codeOperation == null, OnContent = "", OffContent = "", MinWidth = 0 };
+                        AutomationProperties.SetName(toggle, name);
+                        toggle.Toggled += (_, _) =>
+                        {
+                            if (owner != session || toggle.IsOn == row.On) return;
+                            try { CodeToolRows.Switch(Store.Root, owner.Workspace, row, toggle.IsOn); }
+                            catch (Exception error) { state.Text = error.Message; }
+                            DispatcherQueue.TryEnqueue(RenderTools);
+                        };
+                        control = toggle;
+                    }
+                    control.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(control, 1); line.Children.Add(control);
+                    AutomationProperties.SetName(line, "Use " + row.Name);
+                    toolsHost.Children.Add(line);
+                }
+            }
+            AutomationProperties.SetName(toolsChip, "What Mason can use · Tools " + toolsCount.Text);
+        }
+        async Task OpenAddTools(MainWindow.AddToolsSection section)
+        {
+            if (session == null) return;
+            await ShowAddTools(session.Workspace, section);
+            CountTools();
+        }
+        // Commands typed in the request box, answered here as a notice: the same core functions as the CLI.
+        async Task<bool> BoxCommand(string input)
+        {
+            if (session == null || !input.StartsWith('/')) return false;
+            int space = input.IndexOf(' ');
+            string name = (space < 0 ? input : input[..space]).ToLowerInvariant(), rest = space < 0 ? "" : input[(space + 1)..].Trim();
+            if (name is not ("/access" or "/tools" or "/network" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
+            void Show(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)
+            {
+                commandText.Text = text; commandNotice.Severity = severity; commandNotice.Title = input.Length > 60 ? input[..60] + "…" : input; commandNotice.IsOpen = true;
+            }
+            void Clear() { updating = true; draft.Text = ""; session.Draft = ""; updating = false; }
+            var owner = session;
+            try
+            {
+                switch (name)
+                {
+                    case "/access":
+                        if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change access after the current run.");
+                        Show(CodeAccess.Command(rest, owner, permission => { owner.Permission = permission; owner.Mode = permission == CodePermission.ReadOnly ? owner.Mode : "build"; }));
+                        updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
+                        ShowShell(); ShowAccess(); Enable(); Save();
+                        break;
+                    case "/tools":
+                    {
+                        var request = CodeToolRows.Parse(rest);
+                        switch (request.Verb)
+                        {
+                            case "list": Show(CodeToolRows.Render(CodeToolRows.Groups(Store.Root, owner))); break;
+                            case "on" or "off": Show(CodeToolRows.SwitchCommand(Store.Root, owner, request.Target!, request.Verb == "on")); CountTools(); break;
+                            default:
+                                if (request.Target == null) { Show(CodeToolRows.AddList()); break; }
+                                Clear();
+                                await OpenAddTools(request.Target switch { "connector" => MainWindow.AddToolsSection.Connectors, "extension" => MainWindow.AddToolsSection.Extensions, "language" => MainWindow.AddToolsSection.Languages, _ => MainWindow.AddToolsSection.Skills });
+                                return true;
+                        }
+                        break;
+                    }
+                    case "/network":
+                        if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change the network after the current run.");
+                        Show(CodeNetworkSettings.SessionCommand(rest, owner, Store.Root)); ShowAccess(); Enable(); Save();
+                        break;
+                    case "/policy": Show(CodeProjectPolicy.Command(rest, Store.Root, owner.Workspace)); CountTools(); break;
+                    case "/bundle" or "/bundles": Show(CodeBundles.Command(rest, Store.Root)); CountTools(); break;
+                    case "/languages" or "/language":
+                        if (rest.StartsWith("install", StringComparison.OrdinalIgnoreCase)) Show("Installing. This can take a few minutes.");
+                        Clear();
+                        Show(await CodeLanguageServers.Command(rest, new CodeWorkspace(owner.Workspace), Store.Root, CancellationToken.None));
+                        return true;
+                    case "/update": Clear(); Show(await CodeUpdates.Command(rest, Store.Root, CodeUpdates.CurrentVersion())); ShowUpdateNotice(); return true;
+                    case "/skills":
+                    {
+                        var words = rest.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        var verb = words.FirstOrDefault()?.ToLowerInvariant() ?? "";
+                        if (verb == "new") { Clear(); await OpenAddTools(MainWindow.AddToolsSection.Skills); return true; }
+                        if (verb is "on" or "off")
+                        {
+                            if (words.Length < 2) throw new ArgumentException("Use /skills " + verb + " NAME.");
+                            CodeSkills.Switch(Store.Root, owner.Workspace, words[1], verb == "on"); Show(words[1] + " is " + verb + " for this project."); CountTools(); break;
+                        }
+                        if (verb.Length > 0) throw new ArgumentException("Use /skills, /skills new, /skills on NAME or /skills off NAME.");
+                        var all = CodeSkills.List(Store.Root, owner.Workspace);
+                        Show(all.Count == 0 ? "No skills yet. /skills new makes one in .mason/skills." : string.Join("\n", all.Select(s => s.Name + "  " + s.State + "  " + s.Source + "  " + (s.Hidden ? "Hidden by " + s.ShadowedBy : s.Summary))));
+                        break;
+                    }
+                    case "/mcp":
+                    {
+                        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        var verb = words.FirstOrDefault()?.ToLowerInvariant() ?? "";
+                        var servers = CodeMcpRegistry.ReadAll(Store.Root);
+                        int Index() { int at = words.Length < 2 ? -1 : servers.FindIndex(s => s.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase)); return at >= 0 ? at : throw new ArgumentException("No MCP server named " + words.ElementAtOrDefault(1) + ". /mcp lists them."); }
+                        switch (verb)
+                        {
+                            case "" or "list":
+                                Show(servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + (s.Executable ?? s.Endpoint) + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools)))));
+                                break;
+                            case "on" or "off":
+                            {
+                                int at = Index(); servers[at] = servers[at] with { Enabled = verb == "on" }; CodeMcpRegistry.Save(Store.Root, servers);
+                                Show(servers[at].Name + " is " + verb + "."); CountTools(); break;
+                            }
+                            case "remove":
+                            {
+                                int at = Index(); var removed = servers[at]; servers.RemoveAt(at); CodeMcpRegistry.Save(Store.Root, servers);
+                                Show("Removed " + removed.Name + "."); CountTools(); break;
+                            }
+                            default:
+                                // add, tools and allow need choices: the Connectors form finds a server's tools and sets its allow-list.
+                                Clear(); await OpenAddTools(MainWindow.AddToolsSection.Connectors);
+                                return true;
+                        }
+                        break;
+                    }
+                }
+            }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                Show(error.Message, InfoBarSeverity.Error);
+                return true;
+            }
+            Clear();
+            return true;
         }
         async Task RefreshWorkspaceFiles(CodeSession owner, bool force = false)
         {
@@ -1032,8 +1265,7 @@ public sealed partial class MainWindow
                 title.Text = selected?.Title ?? project?.Name??"A project for your code"; draft.Text = selected?.Draft ?? "";
                 folderLabel.Text=project?.Name??"Choose project";folderPath.Text=project?.Workspace??"";ToolTipService.SetToolTip(projectSwitcher,project?.Workspace??"Add or switch a coding project");
                 fileProject.Text=project?.Name??"No project selected";ToolTipService.SetToolTip(fileProject,project?.Workspace??"");fileState.Text="";
-                permissions.SelectedIndex = (int)(selected?.Permission ?? CodePermission.ReadOnly);
-                shells.SelectedIndex = (int)(selected?.Shell ?? CodeShellKind.Recommended);networkModes.SelectedIndex=Array.IndexOf(CodeNetworkSettings.Modes,selected?.Network??CodeNetworkMode.Default); ShowShell();SidebarTab(selected?.SidebarFiles==true);
+                shells.SelectedIndex = Array.IndexOf(shellKinds, selected?.Shell ?? CodeShellKind.Recommended); ShowShell(); ShowAccess(); commandNotice.IsOpen = false; SidebarTab(selected?.SidebarFiles==true);
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
                 reasoning.SelectedItem = (selected?.Reasoning ?? "default") switch { "off" => "Off", "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Default" };
                 forcedPanel = null;
@@ -1305,7 +1537,7 @@ public sealed partial class MainWindow
             toolbar.Visibility = anyProject ? Visibility.Visible : Visibility.Collapsed;
             viewerLabel.Visibility = width < 620 ? Visibility.Collapsed : Visibility.Visible;
             branch.MaxWidth = 180; branch.Visibility = width < 700 ? Visibility.Collapsed : Visibility.Visible;
-            profiles.MinWidth=130;permissions.MinWidth=140;
+            profiles.MinWidth=130;
             ArrangeComposer();
             bool hasArtifacts = session?.Tabs.Count > 0;
             bool review = View() == CodeWorkspaceView.Review;
@@ -1364,14 +1596,12 @@ public sealed partial class MainWindow
             bool workspaceReady = session != null;
             newSession.IsEnabled = ready && project != null;
             sessions.IsEnabled = openFolder.IsEnabled = projectSwitcher.IsEnabled=ready;
-            shells.IsEnabled = environment.IsEnabled = ready && workspaceReady;
-            networkModes.IsEnabled=ready&&workspaceReady;
+            shells.IsEnabled = internetModes.IsEnabled = ready && workspaceReady;
+            accessChip.IsEnabled = toolsChip.IsEnabled = workspaceReady;
             deleteSession.IsEnabled = ready && workspaceReady;
-            autoNotice.Text = "Workspace sandbox · "+(session?.Network==CodeNetworkMode.Ask?"network asks when needed":"network offline");
-            autoNotice.Visibility = session?.Permission == CodePermission.Auto && session.Mode != "ask" ? Visibility.Visible : Visibility.Collapsed;
-            profiles.IsEnabled = permissions.IsEnabled = reasoning.IsEnabled = ready && workspaceReady;
+            profiles.IsEnabled = reasoning.IsEnabled = ready && workspaceReady;
             reference.IsEnabled = ready && CodeExplorerSelection(files) is { Directory: false };
-            agentMode.IsEnabled = ready && workspaceReady; permissions.IsEnabled = ready && workspaceReady && session?.Mode != "ask";
+            agentMode.IsEnabled = ready && workspaceReady; foreach (var radio in changeChoices) radio.IsEnabled = ready && workspaceReady && session?.Mode != "ask";
             activityButton.IsEnabled = contextLink.IsEnabled = branch.IsEnabled = changeButton.IsEnabled = preview.IsEnabled = workspaceReady;
             ToolTipService.SetToolTip(activityButton, workspaceReady ? "What Mason did, as moments you can open" : "Open a workspace folder to start a session.");
             // Until the session has done something there is no activity to view.
@@ -1513,6 +1743,7 @@ public sealed partial class MainWindow
             if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
+            if (await BoxCommand(draft.Text.Trim())) return;
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model from Models & endpoints."; return; }
             string input = draft.Text.Trim(); if (input.Length == 0 && session.ReviewComments.Count == 0) return;
             if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }

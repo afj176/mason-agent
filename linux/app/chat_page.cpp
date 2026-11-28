@@ -170,14 +170,17 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     auto* tools_panel = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     tools_panel->set_margin(12);
     tools_panel->set_size_request(340, -1);
-    auto* tools_title = Gtk::make_managed<Gtk::Label>("Tools for this chat");
+    auto* tools_title = Gtk::make_managed<Gtk::Label>("What Mason can use");
     tools_title->set_xalign(0);
-    tools_title->add_css_class("heading");
+    tools_title->add_css_class("title-4");
     tools_panel->append(*tools_title);
+    tools_subtitle_.set_xalign(0);
+    tools_subtitle_.add_css_class("dim-label");
+    tools_panel->append(tools_subtitle_);
     const std::tuple<Gtk::Switch*, const char*, const char*, const char*> switches[] = {
-        {&tools_web_, "web", "Web", "Read web pages and search. Every new host asks first."},
+        {&tools_web_, "web", "Web search and pages", "Read web pages and search. Every new host asks first."},
         {&tools_skills_, "skills", "Skills", "Instructions from your bundles and Mason's skills folder."},
-        {&tools_mcp_, "mcp", "MCP", "Your MCP servers' allowed tools. Every call asks first."},
+        {&tools_mcp_, "mcp", "Connectors · MCP", "Your MCP servers' allowed tools. Every call asks first."},
     };
     for (const auto& [toggle, key, title, detail] : switches) {
         auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
@@ -192,7 +195,7 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
         words->append(*about);
         words->set_hexpand(true);
         toggle->set_valign(Gtk::Align::CENTER);
-        gtk_accessible_update_property(GTK_ACCESSIBLE(toggle->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (std::string(title) + " in this chat").c_str(), -1);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(toggle->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Use " + std::string(title)).c_str(), -1);
         const std::string group = key;
         Gtk::Switch* control = toggle;
         toggle->property_active().signal_changed().connect([this, control, group] {
@@ -209,6 +212,14 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     tools_note_.add_css_class("dim-label");
     tools_note_.add_css_class("caption");
     tools_panel->append(tools_note_);
+    auto* add_tools = Gtk::make_managed<Gtk::Button>("Add tools…");
+    add_tools->add_css_class("suggested-action");
+    add_tools->set_halign(Gtk::Align::START);
+    add_tools->signal_clicked().connect([this] {
+        tools_popover_.popdown();
+        controller_.add_tools_requested.emit("skills");
+    });
+    tools_panel->append(*add_tools);
     tools_popover_.set_child(*tools_panel);
     tools_.set_popover(tools_popover_);
     buttons->append(tools_);
@@ -288,7 +299,8 @@ void ChatPage::refresh_buttons() {
         tools_mcp_.set_active(current && current->mcp);
         tools_updating_ = false;
         int on = current ? (current->web && online ? 1 : 0) + (current->skills ? 1 : 0) + (current->mcp ? 1 : 0) : 0;
-        tools_.set_label(can_call && current ? "Tools · " + std::to_string(on) : "Tools");
+        tools_.set_label(can_call && current ? "Tools " + std::to_string(on) : "Tools");
+        tools_subtitle_.set_text("This chat · " + std::to_string(on) + " on");
         tools_note_.set_text(!can_call ? chat::kNoTools : online ? "Chat never reads your files or runs commands." : "The internet is off on this computer, so the web tools are not offered. Change it in Settings, under Internet.");
         tools_.set_tooltip_text(can_call ? "What this chat may use: the web, skills and your MCP servers" : chat::kNoTools);
     }

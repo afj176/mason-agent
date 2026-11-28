@@ -379,6 +379,13 @@ public static class CodeLanguageServers
         return (language.Hint.Length == 0 ? "Not installed" : before + language.Hint, false);
     }
 
+    /// <summary>Whether the project has TypeScript or JavaScript files, which the compiler shipped with Mason checks.</summary>
+    public static bool HasScripts(CodeWorkspace scope)
+    {
+        try { return scope.Files(".", 1000).Files.Any(f => Scripts.Contains(Kind(f))); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
+
     /// <summary>The languages with files in the project.</summary>
     public static CodeLanguage[] Present(CodeWorkspace scope)
     {

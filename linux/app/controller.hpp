@@ -48,6 +48,19 @@ public:
     void new_session(const std::string& folder = "");
     void remove_session(const std::string& id);
     void set_permission(Permission permission);
+    /// Sets this session's Internet choice: an index into access_tools::internet() (Off, Web asks, All ask).
+    void set_internet(int index);
+    /// Emitted when /tools add, /skills new or a Tools popover asks for the Add tools dialog, with the section to open:
+    /// "skills", "connectors", "extensions" or "languages".
+    sigc::signal<void(const std::string&)> add_tools_requested;
+
+    // ---- update notices ----
+    /// A newer release to tell the user about, and its page; empty when there is none or it was dismissed.
+    std::string update_version, update_url;
+    /// Reads the cache, then checks GitHub in the background when a check is due (never more than once a day).
+    void check_updates();
+    /// Hides the notice for this version only.
+    void dismiss_update();
 
     // ---- running a request ----
     bool running = false;
@@ -87,6 +100,9 @@ public:
     /// Asks a registered MCP server what tools it offers, for the Settings page. The answer lands in `mcp_offered`.
     void discover_mcp(const std::string& name);
     std::map<std::string, std::vector<McpTool>> mcp_offered;
+    /// Asks a server that is not registered yet what tools it offers, for the Add tools dialog. `done` runs on the main
+    /// thread with the tools, or with why it could not ask.
+    void discover_new_mcp(const McpServer& server, std::function<void(const std::vector<McpTool>&, const std::string&)> done);
     std::string mcp_busy;  ///< The server being asked, or empty.
     /// "/schedule ..." typed in the request box: list, add, switch or remove a schedule, or run one now.
     void schedule_command(const std::string& arguments);

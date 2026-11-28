@@ -1,0 +1,667 @@
+import SwiftUI
+import MasonCore
+
+// The request box's Access and Tools chips, their popovers, the Add tools dialog and the update banner. The words come
+// from MasonCore (Access, ToolRows, AddTools, UpdateCheck), so the app says what /access, /tools and /update say.
+
+extension AppModel {
+    var dataHome: URL { store?.folder.deletingLastPathComponent() ?? DataHome.url }
+
+    /// Sets the session's Internet choice, stored where /network stores it.
+    func setInternet(_ mode: String) {
+        guard var current = session, !running else { return }
+        Access.setInternet(mode, session: &current, home: dataHome)
+        save(current)
+    }
+
+    /// Opens the Add tools dialog on a section: skills, connectors, extensions or languages.
+    func showAddTools(_ section: String = "skills") {
+        addToolsSection = section
+        addToolsShown = true
+    }
+
+    /// At start: the notice the last check left, then a check in the background when one is due. Failures are silent.
+    func startUpdateCheck() {
+        let home = dataHome
+        let cache = UpdateCheck.load(home: home)
+        updateChecks = cache.enabled
+        updateRelease = UpdateCheck.notice(cache)
+        guard cache.enabled else { return }
+        // refresh is not tied to the main actor, so the request and the file work happen off it.
+        Task { [weak self] in
+            let fresh = await UpdateCheck.refresh(home: home)
+            self?.updateRelease = UpdateCheck.notice(fresh)
+        }
+    }
+
+    /// Reads the cache again, after /update or the setting changed it.
+    func refreshUpdateNotice() {
+        let cache = UpdateCheck.load(home: dataHome)
+        updateChecks = cache.enabled
+        updateRelease = UpdateCheck.notice(cache)
+    }
+
+    func dismissUpdate() {
+        if let release = updateRelease { UpdateCheck.dismiss(release.version, home: dataHome) }
+        updateRelease = nil
+    }
+
+    /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
+    func setUpdateChecks(_ on: Bool) {
+        UpdateCheck.setEnabled(on, home: dataHome)
+        refreshUpdateNotice()
+        if on { startUpdateCheck() }
+    }
+}
+
+/// A switch-like count pill, as the Tools chips show.
+struct CountPill: View {
+    let count: Int
+    var body: some View {
+        Text("\(count)")
+            .font(.caption2.weight(.semibold)).monospacedDigit()
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(Brand.accent.opacity(0.18), in: Capsule())
+    }
+}
+
+/// Opens Settings on the Project tab.
+struct ProjectSettingsLink: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.openSettings) private var openSettings
+    var before: () -> Void = {}
+
+    var body: some View {
+        Button("Project settings") {
+            before()
+            model.settingsTab = "project"
+            openSettings()
+        }
+        .buttonStyle(.link)
+    }
+}
+
+// MARK: Access
+
+/// The shield chip: `Auto · Internet asks`. It opens What Mason can touch.
+struct AccessChip: View {
+    @EnvironmentObject var model: AppModel
+    let session: Session
+    @State private var open = false
+
+    var body: some View {
+        let label = Access.label(session, home: model.dataHome)
+        Button { open.toggle() } label: { Label(label, systemImage: "shield").lineLimit(1) }
+            .buttonStyle(.plain).chip().fixedSize()
+            .disabled(model.running)
+            .help("What Mason can touch in this session: changes, internet and the command shell")
+            .accessibilityLabel("Access: " + label)
+            .popover(isPresented: $open, arrowEdge: .bottom) {
+                AccessPopover(fallback: session, close: { open = false }).environmentObject(model)
+            }
+    }
+}
+
+struct AccessPopover: View {
+    @EnvironmentObject var model: AppModel
+    let fallback: Session
+    let close: () -> Void
+    @State private var advanced = false
+
+    var body: some View {
+        let current = model.session ?? fallback
+        let internet = Access.internet(current, home: model.dataHome)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Access.title).font(.title3.weight(.semibold))
+                Text("This session · " + URL(fileURLWithPath: current.workspace).lastPathComponent).font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Changes").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker("Changes", selection: Binding(get: { Access.change(current).permission }, set: { model.setPermission($0) })) {
+                    ForEach(Access.changes, id: \.word) { change in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(change.name)
+                            Text(change.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 2)
+                        .tag(change.permission)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+                .accessibilityLabel("Changes")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Internet").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Picker("Internet", selection: Binding(get: { internet.mode }, set: { model.setInternet($0) })) {
+                    ForEach(Access.internets, id: \.word) { choice in Text(choice.name).tag(choice.mode) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Internet")
+                Text(internet.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup(isExpanded: $advanced) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(Shell.path).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    Text(Access.shellNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Text("Command shell: " + Access.shellName)
+            }
+            ProjectSettingsLink(before: close)
+        }
+        .padding(16)
+        .frame(width: 360)
+        .disabled(model.running)
+    }
+}
+
+// MARK: Tools
+
+/// The toolbox chip: `Tools` and how many rows are on. It opens What Mason can use.
+struct ToolsChip: View {
+    @EnvironmentObject var model: AppModel
+    let session: Session
+    @State private var open = false
+    @State private var rows: [ToolRows.Row] = []
+
+    /// What the rows depend on: the session's access choices, and the Add tools dialog closing.
+    var key: String { "\(session.id)|\(session.permission.rawValue)|\(session.askOnly)|\(session.network ?? "")|\(model.toolsRevision)" }
+
+    var body: some View {
+        let count = ToolRows.count(rows)
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "wrench.and.screwdriver")
+                Text("Tools")
+                CountPill(count: count)
+            }
+            .lineLimit(1)
+        }
+        .buttonStyle(.plain).chip().fixedSize()
+        .help("What Mason can use in this project: built-in tools, skills and connectors")
+        .accessibilityLabel("Tools, \(count) on")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ToolsPopover(fallback: session, close: { open = false }, changed: load).environmentObject(model)
+        }
+        .task(id: key) { load() }
+        .onChange(of: open) { _, shown in if !shown { load() } }
+    }
+
+    func load() {
+        guard let workspace = try? Workspace(path: session.workspace) else { rows = []; return }
+        rows = ToolRows.rows(model.session ?? session, workspace: workspace, home: model.dataHome)
+    }
+}
+
+struct ToolsPopover: View {
+    @EnvironmentObject var model: AppModel
+    let fallback: Session
+    let close: () -> Void
+    let changed: () -> Void
+    @State private var rows: [ToolRows.Row] = []
+    @State private var filter = ""
+
+    var current: Session { model.session ?? fallback }
+    var workspace: Workspace? { try? Workspace(path: current.workspace) }
+    var shown: [ToolRows.Row] {
+        let wanted = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        return wanted.isEmpty ? rows : rows.filter { $0.name.lowercased().contains(wanted) || $0.id.lowercased().contains(wanted) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ToolRows.title).font(.title3.weight(.semibold))
+                    Text("In this project · \(ToolRows.count(rows)) on").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                TextField("Find a tool", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 150)
+                    .accessibilityLabel("Find a tool")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(Array(ToolRows.sections.enumerated()), id: \.offset) { _, section in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(section.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            let members = shown.filter { $0.kind == section.kind }
+                            if members.isEmpty {
+                                Text(ToolRows.empty).font(.callout).foregroundStyle(.secondary)
+                            }
+                            ForEach(members) { row in rowView(row) }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 4)
+            }
+            .frame(height: 340)
+            HStack {
+                Button("Add tools…") {
+                    close()
+                    model.showAddTools()
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+                ProjectSettingsLink(before: close)
+            }
+        }
+        .padding(16)
+        .frame(width: 420)
+        .onAppear(perform: load)
+        .onChange(of: model.toolsRevision) { _, _ in load() }
+    }
+
+    @ViewBuilder
+    func rowView(_ row: ToolRows.Row) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(row.name)
+                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer()
+            if row.alwaysOn {
+                Text("Always on").font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+            } else {
+                Toggle(row.switchLabel, isOn: Binding(get: { row.on && !row.locked }, set: { set(row, $0) }))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .disabled(row.locked || workspace == nil || model.running)
+                    .help(row.switchLabel)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(row.accessibleName)
+    }
+
+    func load() {
+        guard let workspace else { rows = []; return }
+        rows = ToolRows.rows(current, workspace: workspace, home: model.dataHome)
+    }
+
+    func set(_ row: ToolRows.Row, _ on: Bool) {
+        guard let workspace else { return }
+        do { try ToolRows.set(row, on: on, workspace: workspace, home: model.dataHome) } catch { model.notice = model.describe(error) }
+        load()
+        changed()
+    }
+}
+
+// MARK: Add tools
+
+/// The Add tools dialog: Skills, Connectors, Extensions and Language support, each reusing what Settings does.
+struct AddToolsSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(AddTools.title).font(.title2.weight(.semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            Divider()
+            HStack(spacing: 0) {
+                List(selection: Binding(get: { Optional(model.addToolsSection) }, set: { if let picked = $0 { model.addToolsSection = picked } })) {
+                    ForEach(AddTools.sections) { section in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(section.name).fontWeight(.medium)
+                            Text(section.blurb).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 3)
+                        .tag(section.id)
+                    }
+                }
+                .listStyle(.sidebar)
+                .frame(width: 220)
+                Divider()
+                Group {
+                    switch model.addToolsSection {
+                    case "connectors": AddConnectorSection()
+                    case "extensions": AddExtensionSection()
+                    case "languages": AddLanguageSection()
+                    default: AddSkillSection()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 780, height: 540)
+    }
+}
+
+/// A section's heading and body text in the Add tools dialog.
+struct AddToolsIntro: View {
+    let id: String
+    var body: some View {
+        if let section = AddTools.sections.first(where: { $0.id == id }) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(section.name).font(.title3.weight(.semibold))
+                if !section.body.isEmpty { Text(section.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+        }
+    }
+}
+
+struct AddSkillSection: View {
+    @EnvironmentObject var model: AppModel
+    @State private var creating = false
+
+    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            AddToolsIntro(id: "skills")
+            HStack {
+                Button("New skill…") { creating = true }.disabled(workspace == nil)
+                Button("Show skills folder") { showFolder() }.disabled(workspace == nil)
+            }
+            if workspace == nil { Text("Open a project first.").foregroundStyle(.secondary) }
+            Spacer()
+        }
+        .padding(20)
+        .sheet(isPresented: $creating) {
+            if let workspace { NewSkillSheet(workspace: workspace, home: model.dataHome) { creating = false }.environmentObject(model) }
+        }
+    }
+
+    /// Opens the project's .mason/skills folder, making it first when it is not there yet.
+    func showFolder() {
+        guard let workspace else { return }
+        let folder = workspace.root.appendingPathComponent(".mason/skills")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        } catch { model.notice = model.describe(error) }
+    }
+}
+
+/// The new-skill flow Settings uses: a name and what it is for, then .mason/skills/NAME/SKILL.md opens.
+struct NewSkillSheet: View {
+    @EnvironmentObject var model: AppModel
+    let workspace: Workspace
+    let home: URL
+    let done: () -> Void
+    @State private var newName = ""
+    @State private var newDescription = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("New skill").font(.headline)
+            TextField("Name, such as release", text: $newName).textFieldStyle(.roundedBorder)
+            TextField("What it is for", text: $newDescription).textFieldStyle(.roundedBorder)
+            Text("Mason makes .mason/skills/NAME/SKILL.md in this project and opens it.").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { done() }.keyboardShortcut(.cancelAction)
+                Button("Create") { create() }.keyboardShortcut(.defaultAction).disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 380)
+    }
+
+    func create() {
+        do {
+            let file = try Skills.create(newName.trimmingCharacters(in: .whitespaces), description: newDescription, workspace: workspace)
+            done()
+            model.toolsRevision += 1
+            NSWorkspace.shared.open(file)
+        } catch { model.notice = model.describe(error) }
+    }
+}
+
+/// The add-server form, reworded: a name, how it runs, then its tools to choose from before adding it.
+struct AddConnectorSection: View {
+    @EnvironmentObject var model: AppModel
+    @State private var name = ""
+    @State private var local = true
+    @State private var address = ""
+    @State private var offered: [McpTool] = []
+    @State private var chosen: Set<String> = []
+    @State private var asking = false
+    @State private var added: String?
+
+    var server: McpServer {
+        let words = address.split(separator: " ").map(String.init)
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if local { return McpServer(name: trimmed, tools: offered.map(\.name).filter { chosen.contains($0) }, executable: words.first ?? "", arguments: Array(words.dropFirst())) }
+        return McpServer(name: trimmed, endpoint: address.trimmingCharacters(in: .whitespaces), tools: offered.map(\.name).filter { chosen.contains($0) })
+    }
+    var addressLabel: String { local ? "Program and arguments" : "Address" }
+    var addressPrompt: String { local ? "/full/path/to/program --flag" : "http://127.0.0.1:PORT/mcp" }
+    var ready: Bool { !name.trimmingCharacters(in: .whitespaces).isEmpty && !address.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    var body: some View {
+        Form {
+            Section {
+                AddToolsIntro(id: "connectors")
+            }
+            Section {
+                TextField("Name", text: $name)
+                Picker("How it runs", selection: $local) {
+                    Text("Local program").tag(true)
+                    Text("HTTP on this computer").tag(false)
+                }
+                .pickerStyle(.segmented)
+                TextField(addressLabel, text: $address, prompt: Text(addressPrompt))
+                HStack {
+                    Button(asking ? "Asking…" : "Find its tools") { find() }.disabled(!ready || asking)
+                    if asking { ProgressView().controlSize(.small) }
+                }
+            }
+            if !offered.isEmpty {
+                Section {
+                    ForEach(offered, id: \.name) { tool in
+                        Toggle(isOn: Binding(get: { chosen.contains(tool.name) }, set: { on in if on { chosen.insert(tool.name) } else { chosen.remove(tool.name) } })) {
+                            HStack(spacing: 6) {
+                                Text(tool.name)
+                                if let tag = tool.tag {
+                                    Text(tag).font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background((tool.readOnly == true ? Brand.success : Brand.caution).opacity(0.18), in: Capsule())
+                                }
+                            }
+                            if !tool.description.isEmpty { Text(tool.description) }
+                        }
+                        .toggleStyle(.checkbox)
+                    }
+                } header: {
+                    Text("Tools Mason may call")
+                }
+            }
+            Section {
+                Button("Add connector") { add() }.disabled(!ready || asking)
+                if let added { Text("Added \(added). Switch it in Tools.").foregroundStyle(.secondary) }
+            }
+        }
+        .formStyle(.grouped)
+        .onChange(of: address) { _, _ in offered = []; chosen = [] }
+        .onChange(of: local) { _, _ in offered = []; chosen = [] }
+    }
+
+    func find() {
+        let candidate = server
+        do { try Mcp.validate(candidate) } catch { model.notice = model.describe(error); return }
+        asking = true
+        Task {
+            do {
+                offered = try await Mcp.discover(candidate)
+                // Nothing is allowed until it is ticked, as with /mcp add.
+                chosen = []
+            } catch { model.notice = "\(candidate.name) did not answer: " + model.describe(error) }
+            asking = false
+        }
+    }
+
+    func add() {
+        let made = server
+        do {
+            try Mcp.validate(made)
+            var all = try Mcp.all(home: model.dataHome)
+            guard !all.contains(where: { $0.name.lowercased() == made.name.lowercased() }) else { throw MasonError("A connector named \(made.name) is already added.") }
+            all.append(made)
+            try Mcp.save(all, home: model.dataHome)
+            added = made.name
+            name = ""; address = ""; offered = []; chosen = []
+            model.toolsRevision += 1
+        } catch { model.notice = model.describe(error) }
+    }
+}
+
+/// Installing an extension (a bundle) and the installed ones, with their existing actions.
+struct AddExtensionSection: View {
+    @EnvironmentObject var model: AppModel
+    @State private var bundles: [InstalledBundle] = []
+
+    var body: some View {
+        Form {
+            Section {
+                AddToolsIntro(id: "extensions")
+                Button("Choose extension…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.allowsMultipleSelection = false
+                    panel.prompt = "Install"
+                    if panel.runModal() == .OK, let folder = panel.url { run("install " + folder.path, show: true) }
+                }
+            }
+            Section {
+                if bundles.isEmpty { Text("No extensions are installed").foregroundStyle(.secondary) }
+                ForEach(bundles, id: \.name) { bundle in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text("\(bundle.name) \(bundle.version)")
+                            if !bundle.description.isEmpty { Text(bundle.description).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        Button("Add Its Servers") { run("servers \(bundle.name) add", show: true) }
+                        Button("Remove") { run("remove " + bundle.name) }
+                    }
+                }
+            } header: {
+                Text("Installed")
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: load)
+    }
+
+    func load() { bundles = Bundles.list(home: model.dataHome) }
+    func run(_ rest: String, show: Bool = false) {
+        model.runControl("/bundle", rest, show: show) {
+            load()
+            model.toolsRevision += 1
+        }
+    }
+}
+
+/// Language support: the project's languages, then every other language in the catalogue, with a filter.
+struct AddLanguageSection: View {
+    @EnvironmentObject var model: AppModel
+    @State private var project: [AddTools.LanguageRow] = []
+    @State private var all: [AddTools.LanguageRow] = []
+    @State private var filter = ""
+    @State private var installing: String?
+
+    var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+
+    var body: some View {
+        Form {
+            Section {
+                AddToolsIntro(id: "languages")
+            }
+            Section {
+                if project.isEmpty { Text("None yet").foregroundStyle(.secondary) }
+                ForEach(project) { row in rowView(row) }
+            } header: {
+                Text(AddTools.projectLanguagesTitle)
+            }
+            Section {
+                TextField(AddTools.findLanguage, text: $filter)
+                    .accessibilityLabel(AddTools.findLanguage)
+                let shown = AddTools.filter(all, filter)
+                if shown.isEmpty { Text("None yet").foregroundStyle(.secondary) }
+                ForEach(shown) { row in rowView(row) }
+            } header: {
+                Text(AddTools.allLanguagesTitle)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: load)
+    }
+
+    @ViewBuilder
+    func rowView(_ row: AddTools.LanguageRow) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(row.name)
+                if !row.state.isEmpty { Text(row.state).font(.caption).foregroundStyle(.secondary) }
+                if !row.hint.isEmpty { Text(row.hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Spacer()
+            if installing == row.id { ProgressView().controlSize(.small) }
+            if row.canInstall {
+                Button("Install") { install(row) }
+                    .disabled(installing != nil)
+                    .accessibilityLabel("Install " + row.name)
+            }
+        }
+    }
+
+    func load() {
+        let lists = AddTools.languages(workspace: workspace, home: model.dataHome)
+        project = lists.project
+        all = lists.all
+    }
+
+    func install(_ row: AddTools.LanguageRow) {
+        installing = row.id
+        model.runControl("/languages", "install " + row.id, show: true) {
+            installing = nil
+            load()
+        }
+    }
+}
+
+// MARK: update notice
+
+/// The banner strip at the top of the window when a newer release is out. Closing it hides it for that version.
+struct UpdateBanner: View {
+    @EnvironmentObject var model: AppModel
+    let release: UpdateCheck.Release
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle").foregroundStyle(Brand.accent)
+            Text(UpdateCheck.noticeText(release)).foregroundStyle(Brand.ink)
+            Spacer()
+            Button("What's new") { if let url = URL(string: release.url) { NSWorkspace.shared.open(url) } }
+            Button { model.dismissUpdate() } label: { Image(systemName: "xmark") }
+                .buttonStyle(.borderless)
+                .help("Close")
+                .accessibilityLabel("Close")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(Brand.accent.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
+    }
+}

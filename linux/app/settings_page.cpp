@@ -12,6 +12,7 @@
 #include "network.hpp"
 #include "policy.hpp"
 #include "roles.hpp"
+#include "updates.hpp"
 
 namespace mason::app {
 
@@ -78,6 +79,7 @@ Gtk::Entry* entry_row(AdwPreferencesGroup* into, const std::string& title, const
 
 SettingsPage::SettingsPage(Controller& controller) : controller_(controller) {
     page_.set_margin(24);
+    build_general();
     build_appearance();
     page_.append(content_);
     GtkWidget* clamp = adw_clamp_new();
@@ -137,6 +139,34 @@ Gtk::DrawingArea* theme_preview(const theme::Family& family, bool dark) {
 }
 
 }  // namespace
+
+void SettingsPage::build_general() {
+    GtkWidget* general = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(general), "General");
+    // Shared with the command line's /update on and /update off.
+    updates_row_ = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(updates_row_), "Check for updates");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(updates_row_), Glib::Markup::escape_text(updates::kNote).c_str());
+    adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(updates_row_), 3);
+    const fs::path home = controller_.home();
+    adw_switch_row_set_active(ADW_SWITCH_ROW(updates_row_), home.empty() || updates::load(home).enabled);
+    g_signal_connect(updates_row_, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+        auto* page = static_cast<SettingsPage*>(self);
+        const fs::path where = page->controller_.home();
+        if (where.empty()) return;
+        const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+        try {
+            updates::set_enabled(on, where);
+        } catch (const std::exception& error) {
+            page->controller_.notice.emit(error.what());
+        }
+        if (on) page->controller_.check_updates();
+        else page->controller_.update_version.clear();
+        page->controller_.changed.emit();
+    }), this);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), updates_row_);
+    gtk_box_append(page_.gobj(), general);
+}
 
 void SettingsPage::build_appearance() {
     GtkWidget* group = adw_preferences_group_new();

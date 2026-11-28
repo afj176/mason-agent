@@ -19,6 +19,9 @@ public struct PaletteItem: Equatable, Identifiable {
 public enum Palette {
     /// The commands the request box understands, for the palette to offer.
     public static let commands: [(name: String, detail: String)] = [
+        ("/access", "What Mason can touch: changes, internet and the command shell"),
+        ("/tools", "What Mason can use: built-in tools, skills and connectors"),
+        ("/update", "Check for a newer Mason release"),
         ("/notes", "Open Notes: Mason reads every note, up to 12"),
         ("/languages", "The language server that checks each language's edits"),
         ("/generation", "Temperature, top P and the like, for the model in use"),

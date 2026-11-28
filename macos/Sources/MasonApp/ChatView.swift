@@ -288,20 +288,47 @@ struct ChatApprovalCard: View {
 }
 
 /// Which tools this chat may use: the web, skills and MCP servers. The choice is saved with the chat.
+/// The chip reads `Tools <n>` and opens What Mason can use for this chat.
 struct ChatToolsMenu: View {
     @EnvironmentObject var model: AppModel
     let chat: ChatConversation
+    @State private var open = false
 
     var body: some View {
-        Menu {
-            Toggle("Web", isOn: Binding(get: { chat.switches.web }, set: { model.setChatTools("web", $0) }))
-            Toggle("Skills", isOn: Binding(get: { chat.switches.skills }, set: { model.setChatTools("skills", $0) }))
-            Toggle("MCP Servers", isOn: Binding(get: { chat.switches.mcp }, set: { model.setChatTools("mcp", $0) }))
-        } label: {
-            Label("Tools", systemImage: "wrench.and.screwdriver")
+        let current = model.chat ?? chat
+        let count = [current.switches.web, current.switches.skills, current.switches.mcp].filter { $0 }.count
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "wrench.and.screwdriver")
+                Text("Tools")
+                CountPill(count: count)
+            }
         }
         .fixedSize()
+        .accessibilityLabel("Tools, \(count) on")
         .help(model.chatCanCallTools ? "What this chat may use: the web, your skills and your MCP servers. Each new host and every MCP call asks first." : "This model can't call tools.")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ToolRows.title).font(.title3.weight(.semibold))
+                    Text("This chat · \(count) on").font(.caption).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Web search and pages", isOn: Binding(get: { current.switches.web }, set: { model.setChatTools("web", $0) }))
+                    Toggle("Skills", isOn: Binding(get: { current.switches.skills }, set: { model.setChatTools("skills", $0) }))
+                    Toggle("Connectors · MCP", isOn: Binding(get: { current.switches.mcp }, set: { model.setChatTools("mcp", $0) }))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                Button("Add tools…") {
+                    open = false
+                    model.showAddTools()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(16)
+            .frame(width: 300, alignment: .leading)
+        }
     }
 }
 

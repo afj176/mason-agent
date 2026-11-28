@@ -39,6 +39,11 @@
 #include "scenes.hpp"
 #include "catalogue.hpp"
 #include "web.hpp"
+#include "access.hpp"
+#include "updates.hpp"
+#include "policy.hpp"
+#include "mcp.hpp"
+#include "tools.hpp"
 
 using namespace mason;
 
@@ -4296,13 +4301,180 @@ static void test_moments() {
     CHECK(background::active_count({}) == 0);
 }
 
+static void test_access_and_tools() {
+    Sandbox box;
+    SessionStore store(box.home);
+    const Workspace workspace(box.project.string());
+    Session session = store.create(workspace.root(), Permission::Auto);
+    // Changes and Internet: the chip's label, and /access as text.
+    CHECK(access_tools::label(session, box.home) == "Auto · Internet asks");
+    const std::string shown = access_tools::command("", session, box.home);
+    CHECK(shown.rfind("What Mason can touch · this session\n", 0) == 0);
+    CHECK(shown.find("\n  Changes   ○ look   ○ ask   ○ edits   ● auto\n") != std::string::npos);
+    CHECK(shown.find("\n  Internet  ○ off    ● web asks   ○ all ask\n") != std::string::npos);
+    CHECK(shown.find("\n  Shell     " + shell::path() + "\n") != std::string::npos);
+    CHECK(ends_with(shown, "\n/access auto · /access internet off"));
+    CHECK(access_tools::command("look", session, box.home).rfind("Changes: Look only.", 0) == 0);
+    CHECK(session.ask_only && session.permission == Permission::ReadOnly && access_tools::label(session, box.home) == "Look only · Internet asks");
+    access_tools::command("EDITS", session, box.home);
+    CHECK(!session.ask_only && session.permission == Permission::WorkspaceEdits);
+    access_tools::command("ask", session, box.home);
+    CHECK(session.permission == Permission::ReviewEdits && access_tools::label(session, box.home) == "Ask first · Internet asks");
+    access_tools::command("internet off", session, box.home);
+    CHECK(session.network == "off" && access_tools::label(session, box.home) == "Ask first · Offline");
+    access_tools::command("internet all", session, box.home);
+    CHECK(session.network == "ask" && access_tools::label(session, box.home) == "Ask first · All ask");
+    access_tools::command("internet web", session, box.home);
+    CHECK(session.network == "default" && access_tools::internet_index(session, box.home) == 1);
+    CHECK(network_settings::web(session, box.home) && !network_settings::asks(session, box.home));
+    // The effective mode: the session's own choice, which holds over the computer's setting, or else the computer's.
+    network_settings::command("off", box.home);
+    CHECK(access_tools::internet_index(session, box.home) == 1 && network_settings::web(session, box.home));
+    session.network.clear();
+    CHECK(access_tools::internet_index(session, box.home) == 0 && !network_settings::web(session, box.home));
+    network_settings::command("default", box.home);
+    CHECK_THROWS(access_tools::command("everything", session, box.home));
+    CHECK_THROWS(access_tools::command("internet maybe", session, box.home));
+    CHECK_THROWS(access_tools::command("internet", session, box.home));
+
+    // The Tools rows: built-in groups, then skills, then connectors.
+    skills::create(workspace, "release", "Release steps");
+    session.permission = Permission::Auto;
+    session.ask_only = false;
+    std::vector<access_tools::ToolRow> rows = access_tools::tool_rows(session, box.home);
+    const access_tools::ToolRow* files = access_tools::find_row(rows, "files");
+    const access_tools::ToolRow* commands = access_tools::find_row(rows, "Run Commands");
+    const access_tools::ToolRow* web_row = access_tools::find_row(rows, "web");
+    CHECK(files && files->name == "Files and search" && files->detail == "Read, list and search this project" && files->on && !files->always_on);
+    CHECK(commands && commands->id == "commands" && commands->detail == "Runs in the sandbox" && !commands->locked);
+    CHECK(commands && std::find(commands->tools.begin(), commands->tools.end(), "run_workflow") != commands->tools.end() && std::find(commands->tools.begin(), commands->tools.end(), "start_terminal") != commands->tools.end());
+    CHECK(files && std::find(files->tools.begin(), files->tools.end(), "run_shell") == files->tools.end());
+    CHECK(web_row && web_row->name == "Web search and pages" && web_row->detail == "Asks before each new site");
+    CHECK(access_tools::find_row(rows, "browser") && access_tools::find_row(rows, "browser")->name == "Browser preview");
+    CHECK(access_tools::find_row(rows, "desktop") && access_tools::find_row(rows, "desktop")->name == "Desktop windows");
+    const access_tools::ToolRow* skill = access_tools::find_row(rows, "RELEASE");
+    CHECK(skill && skill->kind == access_tools::ToolRow::Kind::Skill && skill->detail == "Project skill" && skill->on);
+    const int all_on = access_tools::tools_on(rows);
+    CHECK(all_on == static_cast<int>(rows.size()));
+    // Locked rows: shown off, the stored switch unchanged.
+    session.permission = Permission::ReadOnly;
+    session.ask_only = true;
+    session.network = "off";
+    rows = access_tools::tool_rows(session, box.home);
+    CHECK(access_tools::find_row(rows, "commands")->locked && access_tools::find_row(rows, "commands")->detail == "Off in Look only" && access_tools::find_row(rows, "commands")->on);
+    CHECK(access_tools::find_row(rows, "web")->locked && access_tools::find_row(rows, "web")->detail == "Off while Internet is off");
+    CHECK(access_tools::tools_on(rows) == all_on - 2);
+    CHECK(policies::disabled_tools(box.home, workspace.root()).empty());
+    session.permission = Permission::Auto;
+    session.ask_only = false;
+    session.network.clear();
+
+    // /tools on|off by short id or display name, case-insensitive.
+    CHECK(access_tools::tools_command("off Web search and pages", session, box.home).text == "Web search and pages is off in this project.");
+    const std::vector<std::string> off = policies::disabled_tools(box.home, workspace.root());
+    CHECK(std::find(off.begin(), off.end(), "web_fetch") != off.end() && std::find(off.begin(), off.end(), "web_search") != off.end());
+    CHECK(!access_tools::find_row(access_tools::tool_rows(session, box.home), "web")->on);
+    access_tools::tools_command("on WEB", session, box.home);
+    CHECK(policies::disabled_tools(box.home, workspace.root()).empty());
+    access_tools::tools_command("off release", session, box.home);
+    CHECK(policies::disabled_skills(box.home, workspace.root()) == std::vector<std::string>{"release"});
+    CHECK(access_tools::tools_command("off read_file", session, box.home).text == "read_file is off in this project.");
+    access_tools::tools_command("on read_file", session, box.home);
+    CHECK_THROWS(access_tools::tools_command("off nothing-like-it", session, box.home));
+    CHECK_THROWS(access_tools::tools_command("off", session, box.home));
+    McpServer server;
+    server.name = "wiki";
+    server.endpoint = "http://127.0.0.1:8088/mcp";
+    server.tools = {"search", "read"};
+    mcp::save({server}, box.home);
+    rows = access_tools::tool_rows(session, box.home);
+    CHECK(access_tools::find_row(rows, "wiki") && access_tools::find_row(rows, "wiki")->detail == "HTTP on this computer · 2 tools");
+    access_tools::tools_command("off wiki", session, box.home);
+    CHECK(!mcp::all(box.home)[0].enabled);
+    // /tools as text, and /tools add.
+    const std::string listed = access_tools::tools_command("", session, box.home).text;
+    CHECK(listed.rfind("What Mason can use · in this project · ", 0) == 0);
+    CHECK(listed.find("\nBUILT IN\n  ● files ") != std::string::npos && listed.find("\nSKILLS\n  ○ release ") != std::string::npos);
+    CHECK(listed.find("\nCONNECTORS · MCP\n  ○ wiki ") != std::string::npos);
+    CHECK(ends_with(listed, "\n/tools on NAME · /tools off NAME · /tools add"));
+    Session empty_project = session;
+    mcp::save({}, box.home);
+    CHECK(access_tools::tools_command("", empty_project, box.home).text.find("\nCONNECTORS · MCP\n  None yet") != std::string::npos);
+    const std::string adding = access_tools::tools_command("add", session, box.home).text;
+    for (const char* kind : {"skill", "connector", "extension", "language"}) CHECK(adding.find(std::string("/tools add ") + kind) != std::string::npos);
+    const access_tools::ToolsSaid connector = access_tools::tools_command("add Connector files /usr/bin/server --stdio", session, box.home);
+    CHECK(connector.add == "connector" && connector.add_rest == "files /usr/bin/server --stdio" && connector.text.empty());
+    CHECK_THROWS(access_tools::tools_command("add gadget", session, box.home));
+    CHECK(access_tools::status(session, box.home).rfind("Auto · Internet asks · Tools ", 0) == 0);
+}
+
+static void test_update_notices() {
+    Sandbox box;
+    // The version comparison.
+    CHECK(updates::newer("2.10.0", "2.9.0") && !updates::newer("2.9.0", "2.10.0"));
+    CHECK(updates::parse("2.9.0") == updates::parse("v2.9.0") && !updates::newer("v2.9.0", "2.9.0") && !updates::newer("2.9.0", "v2.9.0"));
+    CHECK(updates::newer("2.9.1", "2.9.0") && updates::newer("v3.0.0", "2.99.99"));
+    for (const char* junk : {"", "junk", "2.9", "2.9.0.1", "2.x.0", "v", "2..0", "-1.0.0", "2.10.0-beta"}) CHECK(!updates::newer(junk, "2.9.0") && !updates::parse(junk));
+    CHECK(!updates::newer("9.9.9", "junk"));
+    CHECK(updates::parse(updates::current()).has_value());
+    // GitHub's answer.
+    const auto release = updates::read_release(R"({"tag_name": "v2.10.0", "html_url": "https://github.com/afj176/mason-agent/releases/tag/v2.10.0", "body": "Notes"})");
+    CHECK(release && release->first == "2.10.0" && release->second == "https://github.com/afj176/mason-agent/releases/tag/v2.10.0");
+    CHECK(!updates::read_release(R"({"tag_name": "nightly"})") && !updates::read_release("not json") && !updates::read_release("[]"));
+    CHECK(updates::read_release(R"({"tag_name": "3.0.0", "html_url": "https://elsewhere.example/x"})")->second == "https://github.com/afj176/mason-agent/releases/latest");
+
+    // The 24-hour throttle, with the cache file.
+    int asked = 0;
+    auto github = [&asked] { asked++; return std::string(R"({"tag_name": "v99.0.0", "html_url": "https://github.com/afj176/mason-agent/releases/tag/v99.0.0"})"); };
+    const std::time_t now = 1'900'000'000;
+    CHECK(updates::load(box.home).enabled && updates::due(updates::load(box.home), now));
+    updates::State first = updates::check(box.home, false, now, github);
+    CHECK(asked == 1 && first.latest == "99.0.0" && first.checked_at == now);
+    CHECK(fs::exists(box.home / "update-check.json"));
+    const updates::State saved = updates::load(box.home);
+    CHECK(saved.latest == "99.0.0" && saved.url == "https://github.com/afj176/mason-agent/releases/tag/v99.0.0" && saved.checked_at == now && saved.enabled);
+    updates::check(box.home, false, now + 3600, github);
+    updates::check(box.home, false, now + updates::kInterval - 1, github);
+    CHECK(asked == 1);
+    updates::check(box.home, false, now + updates::kInterval, github);
+    CHECK(asked == 2 && updates::load(box.home).checked_at == now + updates::kInterval);
+    updates::check(box.home, true, now + updates::kInterval + 5, github);
+    CHECK(asked == 3);
+    // A failure is silent and still counts as the day's check; what was known is kept.
+    std::string problem;
+    const updates::State failed = updates::check(box.home, false, now + 3 * updates::kInterval, [&asked]() -> std::string { asked++; throw Error("offline"); }, &problem);
+    CHECK(asked == 4 && problem == "offline" && failed.latest == "99.0.0" && updates::load(box.home).checked_at == now + 3 * updates::kInterval);
+    updates::check(box.home, false, now + 3 * updates::kInterval + 60, github);
+    CHECK(asked == 4);
+    // The notice, dismissed for that version only.
+    CHECK(updates::notice(updates::load(box.home), true) == "99.0.0");
+    updates::dismiss("99.0.0", box.home);
+    CHECK(updates::notice(updates::load(box.home), true).empty() && updates::notice(updates::load(box.home), false) == "99.0.0");
+    updates::State later = updates::load(box.home);
+    later.latest = "99.0.1";
+    CHECK(updates::notice(later, true) == "99.0.1");
+    later.latest = updates::current();
+    CHECK(updates::notice(later, false).empty());
+    // Off: no request at all, even when asked to check now.
+    CHECK(updates::command("off", box.home, github).rfind("Update checks are off.", 0) == 0);
+    CHECK(!updates::load(box.home).enabled && updates::load(box.home).latest == "99.0.0");
+    updates::check(box.home, true, now + 10 * updates::kInterval, github);
+    CHECK(asked == 4 && updates::notice(updates::load(box.home), false).empty());
+    CHECK(updates::command("", box.home, github) == "Update checks are off. /update on switches them back on." && asked == 4);
+    CHECK(updates::command("on", box.home, github).find(updates::kNote) != std::string::npos && updates::load(box.home).enabled);
+    CHECK(updates::command("", box.home, github) == "Mason 99.0.0 is available: https://github.com/afj176/mason-agent/releases/tag/v99.0.0" && asked == 5);
+    const std::string current_tag = "{\"tag_name\": \"v" + updates::current() + "\", \"html_url\": \"https://github.com/afj176/mason-agent/releases/latest\"}";
+    CHECK(updates::command("", box.home, [&] { return current_tag; }) == "Mason " + updates::current() + " is the latest release.");
+    CHECK(updates::command("", box.home, []() -> std::string { throw Error("timed out"); }) == "Mason could not reach GitHub: timed out");
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers},
+        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
     for (const auto& [name, function] : tests) {

@@ -314,7 +314,23 @@ extension AppModel {
                 case "/policy": notice = try Policies.command(rest, workspace: workspace, home: home)
                 case "/bundle", "/bundles": notice = try Bundles.command(rest, home: home)
                 case "/skills": notice = try Skills.command(rest, workspace: workspace, home: home)
-                case "/tools": notice = try ToolCatalogue.command(rest, workspace: workspace, home: home)
+                case "/tools":
+                    // "/tools add KIND" runs the existing command for that kind; without its details it opens Add tools there.
+                    if case .add(let command, let more) = ToolRows.parse(rest) {
+                        let kind = rest.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                        if command == "/mcp" || more.split(separator: " ").count <= 1 { showAddTools(AddTools.section(forKind: kind)) }
+                        else { hostCommand(command, more, in: session) }
+                        return
+                    }
+                    notice = try ToolRows.command(rest, session: self.session ?? session, workspace: workspace, home: home)
+                    toolsRevision += 1
+                case "/access":
+                    guard var current = self.session, current.id == session.id else { return }
+                    notice = Access.command(rest, session: &current, home: home)
+                    save(current)
+                case "/update":
+                    notice = await UpdateCheck.command(rest, home: home)
+                    refreshUpdateNotice()
                 case "/notes", "/note":
                     notice = try ProjectNotes.command(ProjectNotes.arguments(name, rest), workspace: workspace, home: home)
                     reloadNotes()
