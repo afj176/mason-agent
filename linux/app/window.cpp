@@ -212,13 +212,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     draft_scroll->set_propagate_natural_height(true);
     draft_.set_tooltip_text("");
 
-    permission_.set_model(Gtk::StringList::create({"Read-only", "Review edits", "Workspace edits", "Auto (sandboxed)"}));
-    permission_.set_tooltip_text("What Mason may do without asking. Auto runs commands in a sandbox limited to this project, with network access off.");
-    permission_.property_selected().signal_changed().connect([this] {
-        if (updating_) return;
-        const Permission choices[] = {Permission::ReadOnly, Permission::ReviewEdits, Permission::WorkspaceEdits, Permission::Auto};
-        controller_.set_permission(choices[std::min<guint>(permission_.get_selected(), 3)]);
-    });
     send_.set_label("");
     send_.set_icon_name("go-up-symbolic");
     send_.set_tooltip_text("Send (Ctrl+Enter)");
@@ -268,52 +261,12 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     model_button_.add_css_class("chip");
     composer_hint_.add_css_class("composer-hint");
     composer_hint_.set_text("Ctrl+Enter to send");
-    controls->append(permission_);
-    {
-        // The project environment, as on Windows and macOS: the shell commands run in and this session's network.
-        const std::string shell_path = shell::path();
-        environment_button_.set_label(fs::path(shell_path).filename().string());
-        environment_button_.set_always_show_arrow(true);
-        environment_button_.add_css_class("chip-menu");
-        environment_button_.set_tooltip_text("Project environment: the command shell and network access for this session");
-        gtk_accessible_update_property(GTK_ACCESSIBLE(environment_button_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Project coding environment", -1);
-        auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
-        body->set_margin(12);
-        body->set_size_request(340, -1);
-        auto label = [body](const std::string& text, const char* css) {
-            auto* made = Gtk::make_managed<Gtk::Label>(text);
-            made->set_xalign(0);
-            made->set_wrap(true);
-            made->set_max_width_chars(44);
-            if (css) made->add_css_class(css);
-            body->append(*made);
-            return made;
-        };
-        label("Project environment", "title-4");
-        label("Command shell", "heading");
-        label(shell_path, "monospace");
-        label(shell::sandbox_available() ? "Auto runs commands in a sandbox limited to this project."
-                                         : "The sandbox (bubblewrap) is unavailable, so Auto refuses commands.", "dim-label");
-        label("Network", "heading")->set_margin_top(4);
-        network_.set_model(Gtk::StringList::create({"Default: this computer's setting", "Ask for commands and web", "Off: no internet"}));
-        gtk_accessible_update_property(GTK_ACCESSIBLE(network_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Command network policy", -1);
-        network_.property_selected().signal_changed().connect([this] {
-            if (updating_) return;
-            const char* words[] = {"default", "ask", "off"};
-            controller_.host_command("/network", words[std::min<guint>(network_.get_selected(), 2)]);
-        });
-        body->append(network_);
-        network_hint_.set_xalign(0);
-        network_hint_.set_wrap(true);
-        network_hint_.set_max_width_chars(44);
-        network_hint_.add_css_class("dim-label");
-        body->append(network_hint_);
-        label("Any source language · execution depends on the toolchains installed on this computer.", "dim-label");
-        environment_popover_.set_child(*body);
-        environment_button_.set_popover(environment_popover_);
-    }
-    controls->append(environment_button_);
+    // After the model picker: what Mason can touch, and what it can use (access_tools.cpp).
     controls->append(model_button_);
+    build_access();
+    controls->append(access_button_);
+    build_tools_chip();
+    controls->append(tools_button_);
     window_button_.set_label("Window");
     window_button_.add_css_class("chip-menu");
     window_button_.set_tooltip_text("Attach a window of another app so Mason can read its controls and, with your approval each time, operate it");
@@ -488,7 +441,13 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         adw_view_stack_set_visible_child_name(stack_, "settings");
         settings_.show_section("background");
     });
-    chips_timer_ = Glib::signal_timeout().connect_seconds([this] { refresh_chips(true); return true; }, 4);
+    chips_timer_ = Glib::signal_timeout().connect_seconds([this] {
+        refresh_chips(true);
+        // Skills and connectors can change on disk; the Tools count is read again with the other chips.
+        tools_dirty_ = true;
+        refresh_tools(false);
+        return true;
+    }, 4);
 
     GtkWidget* header = adw_header_bar_new();
     adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), switcher);
@@ -510,6 +469,39 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
 
     GtkWidget* content_view = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(content_view), header);
+    {
+        // The update notice: "Mason x.y.z is available." with What's new, and a close button that hides it for that
+        // version only. AdwBanner has one button, so the close button sits over its end.
+        update_banner_ = adw_banner_new("");
+        adw_banner_set_button_label(ADW_BANNER(update_banner_), "What's new");
+        gtk_widget_add_css_class(update_banner_, "update-banner");
+        g_signal_connect(update_banner_, "button-clicked", G_CALLBACK(+[](AdwBanner* banner, gpointer self) {
+            auto* window = static_cast<MainWindow*>(self);
+            const std::string url = window->controller_.update_url;
+            if (url.empty()) return;
+            GtkUriLauncher* launcher = gtk_uri_launcher_new(url.c_str());
+            gtk_uri_launcher_launch(launcher, GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(banner))), nullptr, +[](GObject* source, GAsyncResult* result, gpointer) {
+                GError* error = nullptr;
+                gtk_uri_launcher_launch_finish(GTK_URI_LAUNCHER(source), result, &error);
+                if (error) g_error_free(error);
+                g_object_unref(source);
+            }, nullptr);
+        }), this);
+        update_close_.set_icon_name("window-close-symbolic");
+        update_close_.add_css_class("flat");
+        update_close_.add_css_class("circular");
+        update_close_.set_halign(Gtk::Align::END);
+        update_close_.set_valign(Gtk::Align::CENTER);
+        update_close_.set_margin_end(8);
+        update_close_.set_tooltip_text("Hide this notice for this version");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(update_close_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Close", -1);
+        update_close_.set_visible(false);
+        update_close_.signal_clicked().connect([this] { controller_.dismiss_update(); });
+        auto* notice_overlay = Gtk::make_managed<Gtk::Overlay>();
+        gtk_overlay_set_child(notice_overlay->gobj(), update_banner_);
+        notice_overlay->add_overlay(update_close_);
+        adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(notice_overlay->gobj()));
+    }
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(stack_));
     adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(status->gobj()));
 
@@ -554,6 +546,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         g_object_unref(notification);
     });
     controller_.draft_suggested.connect([this](const std::string& text) { draft_.get_buffer()->set_text(text); draft_.grab_focus(); });
+    controller_.add_tools_requested.connect([this](const std::string& section) { show_add_tools(section); });
     // Ctrl+K opens the search box from anywhere in the window.
     auto shortcuts = Gtk::EventControllerKey::create();
     shortcuts->set_propagation_phase(Gtk::PropagationPhase::CAPTURE);
@@ -672,6 +665,8 @@ void MainWindow::refresh() {
         set_pose(*welcome_pose_, welcome, 148, welcome == pose::first_launch ? "welcome" : "open a project");
     }
     refresh_state();
+    refresh_update();
+    refresh_add_tools();
     gtk_window_set_title(GTK_WINDOW(window_), session ? (session->title + " · Mason Agent").c_str() : "Mason Agent");
     model_button_.set_label(controller_.endpoint ? controller_.endpoint_name : "No model running");
     std::string doing = "Ready";
@@ -1241,17 +1236,9 @@ void MainWindow::refresh_composer() {
     // (which cannot change mid-request) give way, so the request box keeps its width and the side panel stays on screen.
     composer_hint_.set_visible(!controller_.running);
     window_button_.set_visible(!controller_.running);
-    if (session) permission_.set_selected(session->ask_only ? 0 : static_cast<guint>(session->permission));
-    if (session) {
-        network_.set_selected(session->network == "ask" ? 1 : session->network == "off" ? 2 : 0);
-        const std::string mode = session->network.empty() ? network_settings::mode(controller_.home()) : session->network;
-        network_hint_.set_text(mode == "ask" ? "A command in Auto, web_fetch and web_search each asks first before reaching a new host, over HTTPS only. Nothing else is reachable: not this computer, not your local network, not plain HTTP."
-                               : mode == "off" ? "No internet: commands in Auto have no network and web_fetch/web_search are not offered."
-                                               : "Commands in Auto have no network. web_fetch and web_search ask before each host, over HTTPS only.");
-    }
     updating_ = was_updating;
-    permission_.set_sensitive(!controller_.running);
-    environment_button_.set_sensitive(!controller_.running && session != nullptr);
+    refresh_access();
+    refresh_tools(false);
     const bool has_text = !trim(draft_.get_buffer()->get_text()).empty();
     const bool can_follow_up = has_text && !controller_.approval;
     // Comments pinned to diff lines, each with a way to drop it.

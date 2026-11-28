@@ -84,6 +84,7 @@ struct RootView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 340)
         } detail: {
             VStack(spacing: 0) {
+                if let release = model.updateRelease { UpdateBanner(release: release) }
                 Group {
                     switch model.pane {
                     case .code: SessionView(showChanges: $model.showChanges)
@@ -121,6 +122,8 @@ struct RootView: View {
             NoticeSheet(text: model.notice ?? "").environmentObject(model)
         }
         .sheet(isPresented: $model.paletteShown) { PaletteView().environmentObject(model) }
+        // Closing Add tools refreshes the Tools popovers and chips.
+        .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
     }
 }
 
@@ -196,17 +199,20 @@ struct Sidebar: View {
 
 /// Settings: how Mason looks and where it keeps things, then what it may do and use.
 struct SettingsView: View {
+    @EnvironmentObject var model: AppModel
+
     var body: some View {
-        TabView {
-            GeneralPane().tabItem { Label("General", systemImage: "gearshape") }
-            ApprovalsPane().tabItem { Label("Approvals", systemImage: "hand.raised") }
-            AgentsPane().tabItem { Label("Agents", systemImage: "person.crop.rectangle") }
-            ToolsPane().tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }
-            SchedulesPane().tabItem { Label("Schedules", systemImage: "clock") }
-            ProjectPane().tabItem { Label("Project", systemImage: "folder.badge.gearshape") }
-            RolesPane().tabItem { Label("Roles", systemImage: "person.2") }
-            BundlesPane().tabItem { Label("Bundles", systemImage: "shippingbox") }
-            LanguagesPane().tabItem { Label("Languages", systemImage: "chevron.left.forwardslash.chevron.right") }
+        // The tab is the model's, so "Project settings" in the Access and Tools popovers opens Settings on Project.
+        TabView(selection: $model.settingsTab) {
+            GeneralPane().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            ApprovalsPane().tabItem { Label("Approvals", systemImage: "hand.raised") }.tag("approvals")
+            AgentsPane().tabItem { Label("Agents", systemImage: "person.crop.rectangle") }.tag("agents")
+            ToolsPane().tabItem { Label("Tools", systemImage: "wrench.and.screwdriver") }.tag("tools")
+            SchedulesPane().tabItem { Label("Schedules", systemImage: "clock") }.tag("schedules")
+            ProjectPane().tabItem { Label("Project", systemImage: "folder.badge.gearshape") }.tag("project")
+            RolesPane().tabItem { Label("Roles", systemImage: "person.2") }.tag("roles")
+            BundlesPane().tabItem { Label("Bundles", systemImage: "shippingbox") }.tag("bundles")
+            LanguagesPane().tabItem { Label("Languages", systemImage: "chevron.left.forwardslash.chevron.right") }.tag("languages")
         }
         .frame(width: 760, height: 520)
     }
@@ -239,13 +245,17 @@ struct GeneralPane: View {
                 Text("Adds the mason command to /usr/local/bin so it works in any Terminal window. macOS asks for an administrator password.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            Section("Updates") {
+                Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
+                Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
+            }
             Section("Storage") {
                 LabeledContent("Sessions and settings", value: DataHome.url.path)
                 LabeledContent("Downloaded models", value: ModelLibrary.downloadFolder.path)
                 Button("Show in Finder") { NSWorkspace.shared.open(DataHome.url) }
             }
             Section("Privacy") {
-                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp.")
+                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, and once a day for the latest release number while Check for updates is on.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

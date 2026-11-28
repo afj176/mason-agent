@@ -10,8 +10,13 @@ internal sealed partial class Interactive
         ("/skills new NAME [description]", "Make a skill in .mason/skills"),
         ("/skills on|off NAME", "Switch a skill on or off for this project"),
         ("/skill NAME [request]", "Run a request that follows a skill"),
-        ("/tools", "Every tool by group, on or off for this project, then your MCP servers"),
-        ("/tools on|off NAME", "Switch a tool on or off for this project"),
+        ("/access", "What Mason can touch in this session: changes, internet and shell"),
+        ("/access look|ask|edits|auto", "Set Changes: look only, ask first, edit files, or Auto"),
+        ("/access internet off|web|all", "Set Internet: off, web asks, or all ask"),
+        ("/tools", "What Mason can use in this project: built-in tools, skills and connectors"),
+        ("/tools on|off NAME", "Switch a row on or off for this project, by short id or name"),
+        ("/tools add [KIND]", "Add a skill, connector, extension or language (KIND), or list them"),
+        ("/update [on|off]", "Check for a newer Mason release now, or switch the daily check on or off"),
         ("/network [default|ask|off]", CodeNetworkSettings.Help),
         ("/mcp", "List your MCP servers and the tools Mason may call"),
         ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
@@ -122,29 +127,103 @@ internal sealed partial class Interactive
         return "Follow the skill " + name + ":\n\n" + body + "\n\nRequest: " + request;
     }
 
-    void Tools(string rest)
+    /// <summary>/tools: "What Mason can use" as text, /tools on|off NAME, and /tools add, which runs the existing
+    /// /skills new, /mcp add, /bundle install and /languages install flows.</summary>
+    async Task Tools(string rest)
     {
-        var words = rest.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length == 0)
+        var request = CodeToolRows.Parse(rest);
+        switch (request.Verb)
         {
-            Term.Line();
-            foreach (var line in CodeToolCatalog.Describe(host, scope.Root).Split('\n'))
+            case "list":
             {
-                if (CodeToolCatalog.Groups.Contains(line)) Term.Line("  " + Term.Paint(Term.Bold, line));
-                else if (line.StartsWith("  ", StringComparison.Ordinal))
+                Term.Line();
+                var lines = CodeToolRows.Render(CodeToolRows.Groups(host, session)).Split('\n');
+                for (int i = 0; i < lines.Length; i++)
                 {
-                    var name = line[2..22]; var state = line[23..26]; var text = line[28..];
-                    Term.Line("    " + Term.Paint(Term.Accent, name) + " " + (state.Trim() == "on" ? Term.Paint(Term.Green, state) : Term.Paint(Term.Yellow, state)) + "  " + Term.Paint(Term.Dim, text));
+                    var line = lines[i];
+                    if (i == 0) Term.Line("  " + Term.Paint(Term.Bold, line));
+                    else if (i == lines.Length - 1) Term.Line(Term.Paint(Term.Dim, "  " + line));
+                    else if (!line.StartsWith("  ", StringComparison.Ordinal)) Term.Line("  " + Term.Paint(Term.Dim + Term.Bold, line));
+                    else if (line.StartsWith("  ●", StringComparison.Ordinal)) Term.Line("  " + Term.Paint(Term.Green, line[..3]) + line[3..]);
+                    else Term.Line("  " + Term.Paint(Term.Dim, line));
                 }
-                else if (line.StartsWith("mcp: ", StringComparison.Ordinal)) Term.Line("  " + line);
-                else Term.Line(Term.Paint(Term.Dim, "  " + line));
+                return;
             }
-            return;
+            case "on" or "off":
+                Term.Line(Term.Paint(Term.Dim, "  " + CodeToolRows.SwitchCommand(host, session, request.Target!, request.Verb == "on")));
+                return;
         }
-        if (words.Length != 2 || words[0].ToLowerInvariant() is not ("on" or "off")) throw new ArgumentException("Use /tools, /tools on NAME or /tools off NAME.");
-        bool on = words[0].Equals("on", StringComparison.OrdinalIgnoreCase);
-        CodeProjectPolicy.SwitchTool(host, scope.Root, words[1], on);
-        Term.Line(Term.Paint(Term.Dim, "  " + CodeToolCatalog.Find(words[1])!.Name + " is " + (on ? "on" : "off") + " for this project."));
+        string? Ask(string label)
+        {
+            if (!Term.Interactive) return null;
+            Term.Write("  " + Term.Paint(Term.Bold, label) + ": ");
+            var typed = Console.ReadLine()?.Trim();
+            return string.IsNullOrEmpty(typed) ? null : typed;
+        }
+        switch (request.Target)
+        {
+            case null:
+                Term.Line();
+                Lines(CodeToolRows.AddList());
+                return;
+            case "skill":
+            {
+                var argument = request.Argument;
+                if (argument.Length == 0)
+                {
+                    if (Ask("Skill name") is not { } name) { Term.Line(Term.Paint(Term.Dim, "  Use /tools add skill NAME [description].")); return; }
+                    argument = name + (Ask("Description") is { } description ? " " + description : "");
+                }
+                Skills("new " + argument);
+                return;
+            }
+            case "connector":
+            {
+                var argument = request.Argument;
+                if (argument.Length == 0)
+                {
+                    if (Ask("Name") is not { } name || Ask("Program and arguments, or address") is not { } how) { Term.Line(Term.Paint(Term.Dim, @"  Use /tools add connector NAME http://127.0.0.1:PORT/mcp, or /tools add connector NAME C:\full\path\to\program.exe [arguments].")); return; }
+                    argument = name + " " + how;
+                }
+                await Mcp("add " + argument);
+                return;
+            }
+            case "extension":
+            {
+                var argument = request.Argument.Length > 0 ? request.Argument : Ask("Extension folder");
+                if (argument == null) { Term.Line(Term.Paint(Term.Dim, "  Use /tools add extension FOLDER.")); return; }
+                Lines(CodeBundles.Command("install " + argument, host));
+                return;
+            }
+            case "language":
+            {
+                var argument = request.Argument.Length > 0 ? request.Argument : Ask("Language (from /languages all)");
+                if (argument == null) { Term.Line(Term.Paint(Term.Dim, "  Use /tools add language NAME, with a name from /languages all.")); return; }
+                Term.Line(Term.Paint(Term.Dim, "  Installing. This can take a few minutes."));
+                try { Lines(await CodeLanguageServers.Command("install " + argument, scope, host, CancellationToken.None)); }
+                catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException) { Lines(e.Message); }
+                return;
+            }
+        }
+    }
+
+    /// <summary>/access: "What Mason can touch" as text, or set Changes or Internet for this session.</summary>
+    void Access(string rest)
+    {
+        var text = CodeAccess.Command(rest, session, SetPermission);
+        store.Save(session);
+        Term.Line();
+        var lines = text.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+            Term.Line("  " + (i == 0 ? Term.Paint(Term.Bold, lines[i]) : i == 4 ? Term.Paint(Term.Dim, lines[i]) : i > 4 ? Term.Paint(Term.Yellow, lines[i]) : lines[i]));
+    }
+
+    /// <summary>The prompt and banner's access words: "Auto · Internet asks · Tools 9".</summary>
+    string AccessLine()
+    {
+        int count;
+        try { count = CodeToolRows.CountOn(CodeToolRows.Groups(host, session)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { count = 0; }
+        return CodeAccess.Label(session) + " · Tools " + count;
     }
 
     void Network(string rest)

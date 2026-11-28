@@ -405,18 +405,12 @@ struct Composer: View {
                     return .ignored
                 }
             HStack {
-                Picker("Permission", selection: Binding(get: { session.permission }, set: { model.setPermission($0) })) {
-                    Text("Read-only").tag(Permission.readOnly)
-                    Text("Review edits").tag(Permission.reviewEdits)
-                    Text("Workspace edits").tag(Permission.workspaceEdits)
-                    Text("Auto (sandboxed)").tag(Permission.auto)
-                }
-                .labelsHidden().fixedSize().disabled(model.running)
-                .help("What Mason may do without asking. Auto runs commands in the macOS sandbox, limited to this project, with network access off.")
-                EnvironmentButton(session: session)
                 Button { model.pane = .models } label: { Label(model.endpoint == nil ? "No model running" : model.endpointName, systemImage: "cpu").lineLimit(1) }
                     .buttonStyle(.plain).chip().fixedSize()
                     .help(model.endpoint == nil ? "No model is running. Open Models to start one." : "Running at \(model.endpoint?.url ?? "")")
+                // After the model: what Mason can touch (the session permission and internet) and what it can use.
+                AccessChip(session: session)
+                ToolsChip(session: session)
                 WindowMenu(session: session)
                 SessionStatusChips(session: session)
                 Spacer()

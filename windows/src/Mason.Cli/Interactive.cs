@@ -127,7 +127,7 @@ internal sealed partial class Interactive
         var lines = new List<string>
         {
             Term.Paint(Term.Bold + Term.Accent, "Mason Agent") + Term.Paint(Term.Dim, "  ·  " + scope.Root),
-            Term.Paint(Term.Dim, "model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, "none connected")) + Term.Paint(Term.Dim, "  ·  " + ModeName() + "  ·  /help for commands"),
+            Term.Paint(Term.Dim, "model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, "none connected")) + Term.Paint(Term.Dim, "  ·  " + AccessLine() + "  ·  /help for commands"),
         };
         if (resumed) lines.Add(Term.Paint(Term.Dim, "resumed ") + session.Title + Term.Paint(Term.Dim, $"  ·  {session.Turns.Count(t => t.Role == "user")} requests  ·  {session.State}"));
         Term.Line();
@@ -140,7 +140,15 @@ internal sealed partial class Interactive
             for (int row = 0; row < picture.Length; row++)
                 Term.Line("  " + picture[row] + (row >= first && row - first < lines.Count ? "   " + lines[row - first] : ""));
         }
+        UpdateNotice();
         if (profile == null && !Term.Interactive) NoModelHelp();
+    }
+    /// <summary>The cached update result as one dim line, then a refresh in the background for next time. Never blocks or fails the start.</summary>
+    void UpdateNotice()
+    {
+        var cached = CodeUpdates.Load(host);
+        if (CodeUpdates.Newer(cached, CodeUpdates.CurrentVersion()) is { } latest) Term.Line("  " + Term.Paint(Term.Dim, "Mason " + latest + " is available: " + cached.Url));
+        _ = Task.Run(() => CodeUpdates.Check(host));
     }
     static void NoModelHelp()
     {
@@ -168,7 +176,7 @@ internal sealed partial class Interactive
         while (true)
         {
             Term.Line(text.Length == 0 ? ModelStatusLine() ?? "" : "");
-            Term.Write(text.Length == 0 ? Term.Paint(Term.Dim, (label ?? ModeName().Split(" · ")[^1]) + " ") + Term.Paint(Term.Accent + Term.Bold, "› ") : Term.Paint(Term.Dim, "  … "));
+            Term.Write(text.Length == 0 ? Term.Paint(Term.Dim, (label ?? AccessLine()) + " ") + Term.Paint(Term.Accent + Term.Bold, "› ") : Term.Paint(Term.Dim, "  … "));
             var line = Console.ReadLine();
             if (line == null)
             {
@@ -589,7 +597,9 @@ internal sealed partial class Interactive
             case "/skill":
                 if (SkillRequest(rest) is { } skillRequest) await Send(skillRequest);
                 return true;
-            case "/tools": Tools(rest); return true;
+            case "/tools": await Tools(rest); return true;
+            case "/access": Access(rest); return true;
+            case "/update": Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion())); return true;
             case "/network": Network(rest); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;

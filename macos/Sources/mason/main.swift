@@ -149,12 +149,20 @@ final class CLI {
     // MARK: session loop
 
     var modeName: String { session.askOnly ? "ask · read-only" : "build · " + session.permission.label }
+    /// The status line's access words: `Auto · Internet asks · Tools 9`.
+    var accessLine: String {
+        Access.label(session, home: home) + " · Tools \(ToolRows.count(ToolRows.rows(session, workspace: workspace, home: home)))"
+    }
     func setPermission(_ permission: Permission) { session.permission = permission; session.askOnly = permission == .readOnly; try? store.save(session) }
 
     func loop(resumed: Bool) async {
         watchInterrupts()
         if endpoint == nil { await findRunningModel() }
         banner(resumed: resumed)
+        // A newer release the last check found; the cache is refreshed in the background, at most once a day.
+        if let release = UpdateCheck.available(UpdateCheck.load(home: home)) { Term.line(Term.paint(Term.dim, "  " + UpdateCheck.cliLine(release))) }
+        let updateHome = home
+        Task.detached { await UpdateCheck.refresh(home: updateHome) }
         if endpoint == nil { await firstRun() }
         while true {
             guard let input = readRequest() else { Term.line(); return }
@@ -171,7 +179,7 @@ final class CLI {
     func banner(resumed: Bool) {
         var lines = [
             Term.paint(Term.bold + Term.accent, "Mason Agent") + Term.paint(Term.dim, "  ·  " + workspace.root.path),
-            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName) + Term.paint(Term.dim, "  ·  \(modeName)  ·  /help for commands"),
+            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
         ]
         if resumed { lines.append(Term.paint(Term.dim, "resumed ") + session.title + Term.paint(Term.dim, "  ·  \(session.turns.count) requests  ·  \(session.state)")) }
         Term.line()
@@ -255,7 +263,7 @@ final class CLI {
     }
     var interruptSource: DispatchSourceSignal?
     var endingSources: [DispatchSourceSignal] = []
-    var prompt: String { Term.paint(Term.dim, (modeName.components(separatedBy: " · ").last ?? "") + " ") + Term.paint(Term.accent + Term.bold, "› ") }
+    var prompt: String { Term.paint(Term.dim, accessLine + " ") + Term.paint(Term.accent + Term.bold, "› ") }
 
     /// One request. A trailing backslash continues on the next line.
     func readRequest() -> String? {
@@ -572,7 +580,7 @@ final class CLI {
                 session = try store.create(workspace: workspace.root.path, permission: previous.permission)
                 session.askOnly = previous.askOnly; try store.save(session)
             }
-            Term.line(Term.paint(Term.dim, "  New session · \(modeName)"))
+            Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
             if !rest.isEmpty { await send(rest) }
         case "/resume", "/sessions":
             let mine = store.sessions(in: workspace.root.path).filter { !$0.turns.isEmpty || $0.id == session.id }.prefix(20).map { $0 }
@@ -591,11 +599,11 @@ final class CLI {
                     let previous = session
                     session = try store.create(workspace: workspace.root.path, permission: previous.permission)
                     session.askOnly = previous.askOnly; try store.save(session)
-                    Term.line(Term.paint(Term.dim, "  New session · \(modeName)"))
+                    Term.line(Term.paint(Term.dim, "  New session · \(accessLine)"))
                 }
             } else if let number = Int(rest), number >= 1, number <= mine.count {
                 session = mine[number - 1]
-                Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(modeName)"))
+                Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
                 Term.line()
                 for (index, item) in mine.enumerated() {
@@ -719,8 +727,17 @@ final class CLI {
                 guard !request.isEmpty else { break }
             }
             await send(try Skills.request(name, request: request, workspace: workspace, home: home))
+        case "/access":
+            let said = Access.command(rest, session: &session, home: home)
+            try store.save(session)
+            for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            if case .change(.auto) = Access.parse(rest), !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
         case "/tools":
-            for line in try ToolCatalogue.command(rest, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            // "/tools add KIND" runs the existing command for that kind.
+            if case .add(let command, let more) = ToolRows.parse(rest) { return try await self.command(command + " " + more) }
+            for line in try ToolRows.command(rest, session: session, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+        case "/update":
+            for line in await UpdateCheck.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/languages", "/language":
             if rest.hasPrefix("install") { Term.line("  Installing. This can take a few minutes.") }
             for line in try await LanguageServers.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -834,6 +851,9 @@ final class CLI {
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/sessions delete NUMBER", "Delete a session from this folder, after you confirm"),
             ("/ask · /build", "Answer questions only, or make changes"),
+            ("/access", "What Mason can touch in this session: changes, internet and the command shell"),
+            ("/access look|ask|edits|auto", "Changes: look only, ask before each change, edit files, or Auto in the sandbox"),
+            ("/access internet off|web|all", "Internet: off, web tools ask, or web tools and commands both ask"),
             ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
@@ -853,8 +873,9 @@ final class CLI {
             ("/skills new NAME [description]", "Make a skill in .mason/skills"),
             ("/skills on|off NAME", "Switch a skill on or off for this project"),
             ("/skill NAME [request]", "Run a request that follows a skill"),
-            ("/tools", "Every tool by group, on or off for this project, then your MCP servers"),
-            ("/tools on|off NAME", "Switch a tool on or off for this project"),
+            ("/tools", "What Mason can use in this project: built-in tools, skills and connectors"),
+            ("/tools on|off NAME", "Switch a row on or off, by its short id or name"),
+            ("/tools add [skill|connector|extension|language]", "Add a skill, a connector (MCP), an extension or language support"),
             ("/languages", "The languages in this project and the language server that checks each; install one (see /languages help)"),
             ("/notes", "Notes for this project. Mason reads every note, up to 12, with each request (see /notes help)"),
             ("/note TEXT", "Keep a note for this project, the same as /notes add TEXT"),
@@ -888,6 +909,7 @@ final class CLI {
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
             ("/models runtime", "Install or update llama.cpp"),
             ("/status", "Session, model, permission and storage"),
+            ("/update [on|off]", "Check for a newer Mason release now, or switch the daily check on or off"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
@@ -973,7 +995,7 @@ final class CLI {
         row("Project", workspace.root.path)
         row("Session", session.title + Term.paint(Term.dim, "  \(session.id.uuidString.prefix(8)) · \(session.state)"))
         row("Model", endpoint.map { endpointName + Term.paint(Term.dim, "  " + $0.url) } ?? Term.paint(Term.yellow, "none running"))
-        row("Mode", modeName)
+        row("Access", accessLine)
         row("Shell", Shell.path + (Shell.sandboxAvailable ? Term.paint(Term.dim, "  ·  sandbox available for Auto") : Term.paint(Term.yellow, "  ·  no sandbox: Auto refuses commands")))
         if let agent = session.agent { row("Agent", agent) }
         if let reasoning = session.reasoning { row("Reasoning", reasoning) }

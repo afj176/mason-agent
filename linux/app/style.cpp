@@ -210,6 +210,14 @@ const char* const kWidgets = R"css(
 .session-chip { padding: 2px 10px; min-height: 0; border-radius: 999px; font-size: 0.88em; font-weight: 700; box-shadow: none;
   background: alpha(@view_fg_color, 0.07); }
 .session-chip.session-chip-live { color: @accent_color; background: alpha(@accent_bg_color, 0.16); }
+/* The request box's Access and Tools chips and their popovers. */
+.count-pill { font-size: 0.8em; font-weight: 800; padding: 0 7px; border-radius: 999px; min-width: 12px;
+  color: @accent_fg_color; background: @accent_bg_color; }
+.always-pill { font-size: 0.8em; font-weight: 700; padding: 2px 8px; border-radius: 999px; color: @mason_muted; background: alpha(@view_fg_color, 0.08); }
+.tool-row { padding: 5px 2px; }
+.access-section { font-size: 0.9em; }
+/* Room at the update notice's end for its close button. */
+banner.update-banner > revealer > widget { padding-right: 44px; }
 )css";
 
 Glib::RefPtr<Gtk::CssProvider> palette() {

@@ -105,7 +105,8 @@ internal static class CodeMcp
     }
 }
 
-public sealed record McpToolInfo(string Name,string Description);
+/// <summary>A tool a server offers. ReadOnly is the server's own readOnlyHint annotation, when it gives one.</summary>
+public sealed record McpToolInfo(string Name,string Description,bool? ReadOnly=null);
 
 /// <summary>Management surface for the profile's mcp-servers.json: every registration including disabled ones,
 /// validated saves, and discovery of a server's tools so the user can choose the allowlist.</summary>
@@ -138,6 +139,7 @@ public static class CodeMcpRegistry
     {
         CodeMcp.Validate(server);
         using var doc=JsonDocument.Parse(await CodeMcp.Request(server,null,default,ct,discover:true));
-        return doc.RootElement.EnumerateArray().Select(t=>new McpToolInfo(t.GetProperty("name").GetString()??"",t.TryGetProperty("description",out var d)&&d.ValueKind==JsonValueKind.String?d.GetString()??"":"")).ToArray();
+        return doc.RootElement.EnumerateArray().Select(t=>new McpToolInfo(t.GetProperty("name").GetString()??"",t.TryGetProperty("description",out var d)&&d.ValueKind==JsonValueKind.String?d.GetString()??"":"",
+            t.TryGetProperty("annotations",out var a)&&a.ValueKind==JsonValueKind.Object&&a.TryGetProperty("readOnlyHint",out var r)&&r.ValueKind is JsonValueKind.True or JsonValueKind.False?r.GetBoolean():null)).ToArray();
     }
 }

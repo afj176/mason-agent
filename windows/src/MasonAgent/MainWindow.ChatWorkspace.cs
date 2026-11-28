@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -230,13 +231,35 @@ public sealed partial class MainWindow
             resetSettings, Text("Settings are saved with this conversation. PDF and images are preview only for this text connection.", 12)), Width = 410, MaxHeight = 620 } };
         var settingsButton = ChatIcon("Conversation settings", "\uE713", (_, _) => { }); settingsButton.Flyout = Fluent.Acrylic(options);
         settingsButton.Content = MotifIcon(Fluent.Motif.Settings, 16);
-        // Tools for this conversation: the web, skills and MCP, saved with it. Offered only to a model that can call tools.
-        var webTools = new ToggleSwitch { Header = "Web", OnContent = "Read pages and search; every new host asks", OffContent = "Off" };
-        var skillTools = new ToggleSwitch { Header = "Skills", OnContent = "Skills from extensions and this computer", OffContent = "Off" };
-        var mcpTools = new ToggleSwitch { Header = "MCP", OnContent = "Your MCP servers' allowed tools; every call asks", OffContent = "Off" };
-        var toolsNote = Text("", 12); toolsNote.Opacity = .75; toolsNote.TextWrapping = TextWrapping.Wrap; toolsNote.MaxWidth = 300;
-        var toolsButton = ChatIcon("Tools", "", (_, _) => { });
-        toolsButton.Flyout = Fluent.Acrylic(new Flyout { Content = Stack(Text("Tools", 18), webTools, skillTools, mcpTools, toolsNote) });
+        // "What Mason can use" in this chat: the web, skills and MCP, saved with the conversation. Offered only to a model that can call tools.
+        ToggleSwitch ChatToolSwitch(string name) { var toggle = new ToggleSwitch { OnContent = "", OffContent = "", MinWidth = 0, VerticalAlignment = VerticalAlignment.Center }; AutomationProperties.SetName(toggle, "Use " + name); return toggle; }
+        var webTools = ChatToolSwitch("Web search and pages");
+        var skillTools = ChatToolSwitch("Skills");
+        var mcpTools = ChatToolSwitch("Connectors · MCP");
+        FrameworkElement ChatToolRow(string name, string detail, ToggleSwitch toggle)
+        {
+            var line = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
+            line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            var words = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
+            words.Children.Add(new TextBlock { Text = name, Style = Token("MasonBody") });
+            words.Children.Add(new TextBlock { Text = detail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+            line.Children.Add(words); Grid.SetColumn(toggle, 1); line.Children.Add(toggle);
+            AutomationProperties.SetName(line, "Use " + name);
+            return line;
+        }
+        var toolsNote = Text("", 12); toolsNote.Opacity = .75; toolsNote.TextWrapping = TextWrapping.Wrap; toolsNote.MaxWidth = 340;
+        var toolsSubtitle = new TextBlock { Text = "This chat", Style = Token("MasonCaptionSecondary") };
+        var toolsLabel = new TextBlock { Text = "Tools", VerticalAlignment = VerticalAlignment.Center };
+        var toolsButton = new Button { Content = Row(Glyph("\uE90F", 14), toolsLabel), Padding = new Thickness(10, 6, 10, 6), VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(toolsButton, "What Mason can use");
+        Flyout toolsFlyout = null!;
+        var addChatTools = Button("Add tools…", async (_, _) => { toolsFlyout.Hide(); await ShowAddTools(null); ToolSwitches(); }, true);
+        var toolsPanel = Stack(Stack2(new TextBlock { Text = "What Mason can use", Style = Token("MasonBodyStrong") }, toolsSubtitle),
+            Stack2(ChatToolRow("Web search and pages", "Read pages and search; every new site asks", webTools), ChatToolRow("Skills", "Skills from extensions and this computer", skillTools), ChatToolRow("Connectors · MCP", "Your connectors' allowed tools; every call asks", mcpTools)),
+            toolsNote, addChatTools);
+        toolsPanel.Width = 360;
+        toolsFlyout = Fluent.Acrylic(new Flyout { Content = toolsPanel });
+        toolsButton.Flyout = toolsFlyout;
         void ToolSwitches()
         {
             bool was = loading; loading = true;
@@ -245,7 +268,9 @@ public sealed partial class MainWindow
             bool supported = ChatTools.Supported(serverInfo);
             webTools.IsEnabled = skillTools.IsEnabled = mcpTools.IsEnabled = supported && !busy;
             toolsNote.Text = !supported ? ChatTools.Unsupported : ChatTools.InternetOn(Store.Root) ? "Saved with this conversation." : "Saved with this conversation. The internet is off on this computer, so Web stays off.";
-            var on = new[] { conversation.Tools.Web ? "Web" : null, conversation.Tools.Skills ? "Skills" : null, conversation.Tools.Mcp ? "MCP" : null }.OfType<string>().ToArray();
+            var on = new[] { conversation.Tools.Web ? "Web search and pages" : null, conversation.Tools.Skills ? "Skills" : null, conversation.Tools.Mcp ? "Connectors · MCP" : null }.OfType<string>().ToArray();
+            toolsLabel.Text = "Tools " + on.Length;
+            toolsSubtitle.Text = "This chat · " + on.Length + " on";
             ToolTipService.SetToolTip(toolsButton, supported ? "Tools: " + (on.Length == 0 ? "none" : string.Join(", ", on)) : ChatTools.Unsupported);
             toolsButton.Opacity = supported ? 1 : .55;
         }

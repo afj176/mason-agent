@@ -29,6 +29,8 @@
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "catalogue.hpp"
+#include "access.hpp"
+#include "updates.hpp"
 #include "chat.hpp"
 #include "terminal.hpp"
 
@@ -145,7 +147,7 @@ public:
         if (!endpoint) find_running_model();
         std::vector<std::string> lines = {
             paint(std::string(term::bold) + term::accent, "Mason Agent") + paint(term::dim, "  ·  " + workspace_.root()),
-            paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, "none running")) + paint(term::dim, "  ·  " + mode_name() + "  ·  /help for commands"),
+            paint(term::dim, "model ") + (endpoint ? endpoint_name : paint(term::yellow, "none running")) + paint(term::dim, "  ·  " + access_status() + "  ·  /help for commands"),
         };
         if (resumed) lines.push_back(paint(term::dim, "resumed ") + session_.title + paint(term::dim, "  ·  " + std::to_string(session_.turns.size()) + " requests  ·  " + session_.state));
         term::line();
@@ -159,6 +161,12 @@ public:
                 const int at = row - first;
                 term::line("  " + picture[row] + (at >= 0 && at < static_cast<int>(lines.size()) ? "   " + lines[at] : ""));
             }
+        }
+        // A newer release, from the last check; the cache is refreshed in the background, at most once a day.
+        {
+            const updates::State cached = updates::load(store_.home());
+            if (const std::string version = updates::notice(cached, false); !version.empty()) term::line("  " + paint(term::dim, "Mason " + version + " is available: " + cached.url));
+            std::thread([home = store_.home()] { updates::check(home, false, std::time(nullptr)); }).detach();
         }
         if (!endpoint) first_run();
         while (true) {
@@ -198,10 +206,16 @@ private:
     double run_gib_ = 0;
 
     std::string mode_name() const { return session_.ask_only ? "ask · read-only" : "build · " + permission_label(session_.permission); }
+    /// What Mason can touch and use: "Auto · Internet asks · Tools 12".
+    std::string access_status() const {
+        try {
+            return access_tools::status(session_, store_.home());
+        } catch (const std::exception&) {
+            return access_tools::label(session_, store_.home());
+        }
+    }
     std::string prompt() const {
-        const std::string mode = mode_name();
-        const size_t dot = mode.rfind(" · ");
-        return paint(term::dim, (dot == std::string::npos ? mode : mode.substr(dot + std::string(" · ").size())) + " ") + paint(std::string(term::accent) + term::bold, "› ");
+        return paint(term::dim, access_status() + " ") + paint(std::string(term::accent) + term::bold, "› ");
     }
 
     // ---- input -------------------------------------------------------------------------------------------------
@@ -879,11 +893,32 @@ private:
             send(skills::request(known, skill, asked));
             return true;
         }
-        if (name == "/tools") {
-            for (const std::string& line : split(tool_catalogue::command(rest, workspace_.root(), store_.home()), '\n')) {
-                const bool heading = !line.empty() && line[0] != ' ' && !starts_with(line, "mcp:") && !starts_with(line, "/");
-                term::line("  " + (heading ? paint(term::bold, line) : starts_with(line, "  off") ? paint(term::dim, line) : line));
+        if (name == "/access") {
+            const std::vector<std::string> lines = split(access_tools::command(rest, session_, store_.home()), '\n');
+            store_.save(session_);
+            for (size_t i = 0; i < lines.size(); i++) {
+                // The listing: its title in bold and the hint dim.
+                if (rest.empty() && i == 0) term::line("  " + paint(term::bold, lines[i]));
+                else if (rest.empty() && i + 1 == lines.size()) term::line("  " + paint(term::dim, lines[i]));
+                else term::line("  " + lines[i]);
             }
+            return true;
+        }
+        if (name == "/tools") {
+            const access_tools::ToolsSaid said = access_tools::tools_command(rest, session_, store_.home());
+            if (said.add == "connector") { mcp_command(trim("add " + said.add_rest)); return true; }
+            if (said.add == "skill") { skills_command(trim("new " + said.add_rest)); return true; }
+            if (said.add == "extension") { return command(trim("/bundle install " + said.add_rest)); }
+            if (said.add == "language") { return command(trim("/languages install " + said.add_rest)); }
+            for (const std::string& line : split(said.text, '\n')) {
+                const bool heading = !line.empty() && line[0] != ' ' && !starts_with(line, "/");
+                term::line("  " + (heading ? paint(term::bold, line) : starts_with(line, "/") || starts_with(line, "  ○") ? paint(term::dim, line) : line));
+            }
+            return true;
+        }
+        if (name == "/update" || name == "/updates") {
+            if (rest.empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
+            for (const std::string& line : split(updates::command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/mcp") { mcp_command(rest); return true; }
@@ -926,8 +961,13 @@ private:
             {"/skills new NAME [description]", "Make a skill in .mason/skills"},
             {"/skills on|off NAME", "Switch a skill on or off for this project"},
             {"/skill NAME [request]", "Run a request that follows a skill"},
-            {"/tools", "Every tool by group, on or off for this project, then your MCP servers"},
-            {"/tools on|off NAME", "Switch a tool on or off for this project"},
+            {"/access", "What Mason can touch in this session: Changes, Internet and the shell"},
+            {"/access look|ask|edits|auto", "Set Changes: look only, ask first, edit files, or Auto"},
+            {"/access internet off|web|all", "Set Internet: off, web asks, or all ask"},
+            {"/tools", "What Mason can use in this project: built-in tools, skills and connectors"},
+            {"/tools on|off NAME", "Switch a row on or off for this project, by its short id or name"},
+            {"/tools add [skill|connector|extension|language]", "Add a skill, connector (MCP), extension or language support"},
+            {"/update [on|off]", "Check for a newer Mason release now, or switch the daily check"},
             {"/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"},
             {"/task", "Run a request in the background; it keeps going after you close Mason (see /task help)"},
             {"/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"},

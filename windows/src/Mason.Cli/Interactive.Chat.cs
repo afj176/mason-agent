@@ -25,6 +25,7 @@ internal sealed partial class Interactive
         ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
         ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
         ("/model [number|name]", "List running and saved connections, or switch model"),
+        ("/update [on|off]", "Check for a newer Mason release now, or switch the daily check on or off"),
         ("/help", "This list"),
         ("/exit", "Leave (Ctrl+C twice also works)"),
     ];
@@ -79,6 +80,7 @@ internal sealed partial class Interactive
         if (profile == null) await SelectModel(null, quiet: true);
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold + Term.Accent, "Mason Chat") + Term.Paint(Term.Dim, "  ·  model ") + (profile?.DisplayName ?? Term.Paint(Term.Yellow, "none connected")) + Term.Paint(Term.Dim, "  ·  /help for commands"));
+        UpdateNotice();
         if (resume && conversation.Turns.Count > 0) ShowRecent(conversation);
         if (profile == null) NoModelHelp();
         while (true)
@@ -165,6 +167,7 @@ internal sealed partial class Interactive
                 chat.Generation.Reasoning = rest.ToLowerInvariant(); SaveChats();
                 Term.Line(Term.Paint(Term.Dim, "  Reasoning: " + chat.Generation.Reasoning + "."));
                 return true;
+            case "/update": Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion())); return true;
             case "/tools":
             {
                 var words = rest.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);

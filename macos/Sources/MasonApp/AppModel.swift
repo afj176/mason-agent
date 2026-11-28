@@ -115,6 +115,17 @@ final class AppModel: ObservableObject {
     @Published var runtimePath: String? = LlamaRuntime.find()
     @Published var suggestions: [(repository: HubRepository, build: HubBuild)] = []
 
+    /// The Settings tab in view, so "Project settings" can open Settings on the Project tab.
+    @Published var settingsTab = "general"
+    /// A newer release the update check found, for the banner at the top of the window; nil hides it.
+    @Published var updateRelease: UpdateCheck.Release?
+    /// Settings, General: Check for updates. Shared with the command line through update-check.json.
+    @Published var updateChecks = true
+    /// The Add tools dialog, the section it shows, and a counter the Tools chips reload on when it closes.
+    @Published var addToolsShown = false
+    @Published var addToolsSection = "skills"
+    @Published var toolsRevision = 0
+
     var store: SessionStore?
     private var runTask: Task<Void, Never>?
     private var modelTask: Task<Void, Never>?
@@ -137,6 +148,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.reloadChats() }
         }
         Task { await refreshModels(startLastIfNeeded: true) }
+        startUpdateCheck()
         // Scheduled requests are checked shortly after launch and then every minute while the app is open.
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in await self?.runDueSchedules() } }
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); await runDueSchedules() }
@@ -409,7 +421,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools"].contains(word) {
+        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return

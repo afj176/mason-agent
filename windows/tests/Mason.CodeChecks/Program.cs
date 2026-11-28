@@ -54,6 +54,9 @@ if(args.Length==2 && args[0]=="--harness-contract-checks"){
 if(args.Length==2 && args[0]=="--cli-command-checks"){
     await CliCommandChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
+if(args.Length==2 && args[0]=="--access-tools-checks"){
+    await AccessToolsUpdateChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
+}
 if(args.Length==2 && args[0]=="--skills-tools-checks"){
     await SkillsToolsWebChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
@@ -230,6 +233,7 @@ CodeAction Done(string message = "Finished.") => new(message, null, default);
 try
 {
     EnvironmentChecks.Run(Check);
+    await AccessToolsUpdateChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");

@@ -1,0 +1,84 @@
+// What Mason can touch and what it can use, as the request box's Access and Tools chips, /access and /tools show it.
+// The words here are the ones every platform uses. Nothing new is stored: Changes is the session's permission,
+// Internet is the session's network choice (as /network), and the tool switches are the project policy, the skill
+// switches and the MCP registrations Settings already uses.
+#pragma once
+#include "session.hpp"
+
+#include <array>
+
+namespace mason::access_tools {
+
+/// One choice in the Access popover: its name, the line under it, the chip's short label and the command word.
+struct Choice {
+    const char* name;
+    const char* detail;
+    const char* short_label;
+    const char* word;
+};
+
+/// Look only, Ask before each change, Edit files…, Auto: in the order of `Permission`.
+const std::array<Choice, 4>& changes();
+/// Off, Web asks, All ask.
+const std::array<Choice, 3>& internet();
+
+/// The session's Changes choice, an index into `changes()`.
+int changes_index(const Session& session);
+Permission permission_at(int index);
+/// The session's effective Internet choice, an index into `internet()`: its own choice, or else the computer's setting.
+int internet_index(const Session& session, const fs::path& home);
+/// What `Session::network` holds for an Internet choice: "off", "" (the default) or "ask".
+std::string network_value(int index);
+/// The Access chip's label: "Auto · Internet asks".
+std::string label(const Session& session, const fs::path& home);
+/// The shell commands run in, and the line after it in Advanced.
+std::string shell_path();
+std::string shell_name();
+std::string sandbox_note();
+
+/// /access as text: the choices with ● and ○.
+std::string text(const Session& session, const fs::path& home);
+/// /access, /access look|ask|edits|auto and /access internet off|web|all. Changes `session`; the caller saves it.
+std::string command(const std::string& rest, Session& session, const fs::path& home);
+
+/// One row of the Tools popover.
+struct ToolRow {
+    enum class Kind { BuiltIn, Skill, Connector };
+    Kind kind = Kind::BuiltIn;
+    std::string id;      ///< The short id /tools on|off takes.
+    std::string name;    ///< The display name.
+    std::string detail;  ///< The line under the name; for a locked row, why it is off.
+    bool on = false;         ///< The stored switch.
+    bool locked = false;     ///< Shown off and disabled; the stored switch is unchanged.
+    bool always_on = false;  ///< Every tool in it is always on: an Always on pill instead of a switch.
+    std::vector<std::string> tools;  ///< For a built-in row: the catalogue tools it switches.
+    /// Whether the row counts as on: switched on and not locked.
+    bool effective() const { return always_on || (on && !locked); }
+};
+
+/// The groups' titles in order: Built in, Skills, Connectors · MCP.
+const std::array<const char*, 3>& sections();
+/// Every row for the session's project, in section order.
+std::vector<ToolRow> tool_rows(const Session& session, const fs::path& home);
+/// The Tools chip's count: the rows that are effectively on.
+int tools_on(const std::vector<ToolRow>& rows);
+/// Switches a row with the functions Settings uses: the project policy, the skill switch or the MCP registration.
+void set_row(const ToolRow& row, bool on, const std::string& workspace, const fs::path& home);
+/// The row a name matches, by short id or display name, case-insensitive.
+const ToolRow* find_row(const std::vector<ToolRow>& rows, const std::string& name);
+
+/// What /tools says, and for /tools add KIND what to add ("skill", "connector", "extension" or "language") with the
+/// rest of the line, which the caller hands to its own flow.
+struct ToolsSaid {
+    std::string text;
+    std::string add;
+    std::string add_rest;
+};
+/// /tools, /tools on|off NAME, /tools add [KIND …].
+ToolsSaid tools_command(const std::string& rest, const Session& session, const fs::path& home);
+/// /tools as text: groups in caps, ● or ○, the short id, the name and the detail.
+std::string tools_text(const std::vector<ToolRow>& rows);
+/// The line a status bar or prompt shows: "Auto · Internet asks · Tools 12".
+std::string status(const Session& session, const fs::path& home);
+
+}  // namespace mason::access_tools

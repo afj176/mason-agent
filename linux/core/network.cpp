@@ -158,7 +158,7 @@ bool asks(const fs::path& home) { return mode(home) == "ask"; }
 
 bool web(const fs::path& home) { return mode(home) != "off"; }
 
-bool web(const Session& session, const fs::path& home) { return session.network.empty() ? web(home) : session.network == "ask"; }
+bool web(const Session& session, const fs::path& home) { return session.network.empty() ? web(home) : session.network != "off"; }
 
 void forget(const fs::path& home, const std::string& workspace, const std::string& host) {
     ApprovalRules saved(home, workspace);

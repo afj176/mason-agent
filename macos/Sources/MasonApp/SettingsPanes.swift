@@ -219,8 +219,6 @@ struct SkillsSection: View {
     @State private var viewTitle = ""
     @State private var viewText = ""
     @State private var creating = false
-    @State private var newName = ""
-    @State private var newDescription = ""
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
     var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
@@ -250,21 +248,11 @@ struct SkillsSection: View {
                 }
             }
             if workspace != nil {
-                Button("New Skill…") { newName = ""; newDescription = ""; creating = true }
+                Button("New Skill…") { creating = true }
                     .sheet(isPresented: $creating) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("New skill").font(.headline)
-                            TextField("Name, such as release", text: $newName).textFieldStyle(.roundedBorder)
-                            TextField("What it is for", text: $newDescription).textFieldStyle(.roundedBorder)
-                            Text("Mason makes .mason/skills/NAME/SKILL.md in this project and opens it.").font(.caption).foregroundStyle(.secondary)
-                            HStack {
-                                Spacer()
-                                Button("Cancel", role: .cancel) { creating = false }.keyboardShortcut(.cancelAction)
-                                Button("Create") { create() }.keyboardShortcut(.defaultAction).disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
-                            }
+                        if let workspace {
+                            NewSkillSheet(workspace: workspace, home: home) { creating = false; load() }.environmentObject(model)
                         }
-                        .padding(16)
-                        .frame(width: 380)
                     }
             }
         } header: {
@@ -302,16 +290,6 @@ struct SkillsSection: View {
         guard let workspace else { return }
         do { _ = try Skills.set(skill.name, on: on, workspace: workspace, home: home) } catch { model.notice = model.describe(error) }
         load()
-    }
-
-    func create() {
-        guard let workspace else { return }
-        do {
-            let file = try Skills.create(newName.trimmingCharacters(in: .whitespaces), description: newDescription, workspace: workspace)
-            creating = false
-            load()
-            NSWorkspace.shared.open(file)
-        } catch { model.notice = model.describe(error) }
     }
 }
 

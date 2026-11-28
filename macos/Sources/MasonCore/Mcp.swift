@@ -44,7 +44,14 @@ public struct McpServer: Codable, Equatable {
     public var transport: String { executable.map { ([$0] + (arguments ?? [])).joined(separator: " ") } ?? endpoint }
 }
 
-public struct McpTool: Equatable { public let name: String; public let description: String }
+public struct McpTool: Equatable {
+    public let name: String
+    public let description: String
+    /// The server's readOnlyHint annotation: true when the tool only reads, false when it changes things, nil when not said.
+    public var readOnly: Bool? = nil
+    /// The tag the Add tools dialog shows beside the tool: "reads" or "changes things", or nil when the server did not say.
+    public var tag: String? { readOnly.map { $0 ? "reads" : "changes things" } }
+}
 
 public enum Mcp {
     public static let protocolVersion = "2025-06-18"
@@ -138,7 +145,9 @@ public enum Mcp {
     /// Every tool the server offers, whatever the allowlist says, so the user can choose.
     public static func discover(_ server: McpServer) async throws -> [McpTool] {
         let listed = try JSONSerialization.jsonObject(with: Data(try await request(server, .tools(all: true)).utf8)) as? [[String: Any]] ?? []
-        return listed.map { McpTool(name: $0["name"] as? String ?? "", description: $0["description"] as? String ?? "") }
+        return listed.map {
+            McpTool(name: $0["name"] as? String ?? "", description: $0["description"] as? String ?? "", readOnly: ($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool)
+        }
     }
 
     static func text(_ value: Any) throws -> String {
