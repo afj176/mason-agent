@@ -630,6 +630,9 @@ final class AppModel: ObservableObject {
             Dictionary(files.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first })
         }.value
         servers = found; localModels = files; memoryProfiles = profiles; runtimePath = LlamaRuntime.find()
+        // Cards of models in the Hugging Face cache are fetched once, so they show what they are for.
+        let home = dataHome
+        Task.detached { await HubCards.refresh(files, home: home); await MainActor.run { self.localModels = self.localModels } }
         if let current = endpoint, found.contains(where: { $0.endpoint == current }) { return }
         if let last = Preferences.load().lastEndpoint, found.contains(where: { $0.endpoint == last }) { endpoint = last; endpointName = last.model; return }
         if let first = found.first { use(first.endpoint, name: "\(first.endpoint.model) (\(first.name))"); return }

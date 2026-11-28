@@ -120,6 +120,9 @@ void ModelsPage::read_gpu() {
 std::string ModelsPage::local_subtitle(const LocalModel& model) const {
     std::string text = model.verdict() + (model.role() == "vision" ? " · + companion file" : "") + "\n" + byte_text(model.bytes) + " · " + model.source;
     if (model.role() == "projector" || !memory_.usable()) return text;
+    // A model that is starting or running is already in the free memory reading, so its fit is not judged against it.
+    if (controller_.starting_path == model.path) return text + " · starting";
+    if (controller_.server() && controller_.server()->model.path == model.path) return text + " · running";
     const auto profile = controller_.profiles.find(model.path);
     if (profile == controller_.profiles.end()) return text;
     const FitSummary fit = summarize_fit(model, profile->second, memory_);

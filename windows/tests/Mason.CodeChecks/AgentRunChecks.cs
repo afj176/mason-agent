@@ -128,6 +128,26 @@ static class AgentRunChecks
         check(escaped.Activities[0].State == "Failed" && escaped.Activities[0].Result.Contains("escaped twice") && !File.Exists(Path.Combine(escaped.Workspace, "index.html")),
             "a double-escaped create_file is refused with an explanation and writes nothing");
 
+        // 7. Live test with Gemma 4: "click Add twice and confirm 2" became click checks expecting "2" after one click, plus
+        // placeholders for requirements that already had checks, and duplicates. A working counter page failed.
+        check(CodeAcceptance.ClicksFor("2") == 2 && CodeAcceptance.ClicksFor(" 12 ") == 12 && CodeAcceptance.ClicksFor("1") == 1 &&
+              CodeAcceptance.ClicksFor("Added") == 1 && CodeAcceptance.ClicksFor("2.50") == 1 && CodeAcceptance.ClicksFor("50") == 1,
+            "a bare count from 2 to 20 means that many clicks; anything else is one click");
+        var counterDir = Directory.CreateDirectory(Path.Combine(area, "counter")).FullName;
+        File.WriteAllText(Path.Combine(counterDir, "counter.html"), """
+            <!doctype html><title>Counter</title><h1>Tap counter</h1><div id="count">0</div><button id="add">Add</button>
+            <script>let n=0;document.getElementById('add').onclick=()=>{document.getElementById('count').textContent=++n;};</script>
+            """);
+        var counterScope = new CodeWorkspace(counterDir);
+        var twoClicks = new AcceptanceCheck(1, "Counter", "browser_click", "counter.html", "Add", "2");
+        var counted = (await CodeBrowserVerification.Run(counterScope, [twoClicks], default))[twoClicks];
+        check(counted.Passed, "Edge clicks Add twice for an expected count of 2 on a working counter: " + counted.Detail);
+        var noisy = await CodeAcceptance.Prepare("Create counter.html with a heading \"Tap counter\" and a button \"Add\"", new NoisyPlanner(), counterScope, counterScope.Files(".", 100), default);
+        check(!noisy.Checks.Any(c => c.Kind == "unverified" && c.Expected == "A measurable acceptance criterion is needed.") &&
+              noisy.Checks.Count(c => c.Kind == "browser_heading") == 1 && noisy.Checks.Any(c => c.Kind == "unverified" && c.Expected.StartsWith("No check")),
+            "a requirement with a runnable check loses the generic placeholder, duplicates are checked once, and a specific gap note stays: " +
+            string.Join(" | ", noisy.Units) + " ## " + string.Join(" | ", noisy.Checks.Select(c => c.Unit + ":" + c.Kind + ":" + c.Feature + ":" + c.Expected)));
+
         // 4. Every feature check passes but the model cannot design valid independent tests: the run needs verification, it has not failed.
         var reviewed = Directory.CreateDirectory(Path.Combine(area, "reviewed")).FullName;
         var built = store.New(reviewed);
@@ -154,6 +174,17 @@ static class AgentRunChecks
         public Task<ComputerAction> ChooseAction(string task, ComputerObservation page, IReadOnlyList<string> history, CancellationToken ct) => throw new NotSupportedException();
         public Task<BrowserScenario[]> DesignReview(string request, string path, ComputerObservation page, CancellationToken ct) =>
             throw new InvalidDataException("Independent test design failed: A browser step needs a target.");
+    }
+
+    sealed class NoisyPlanner : ICodeModel, ICodeAcceptancePlanner
+    {
+        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken ct) => throw new InvalidOperationException("No model here.");
+        public Task<List<AcceptanceCheck>> PlanAcceptance(string request, string[] units, CodeFiles inventory, CancellationToken ct) => Task.FromResult<List<AcceptanceCheck>>([
+            new(1, "Heading", "unverified", "", "", "A measurable acceptance criterion is needed."),
+            new(1, "Heading", "browser_heading", "counter.html", "", "Tap counter"),
+            new(2, "Heading again", "browser_heading", "counter.html", "", "Tap counter"),
+            new(2, "Button", "browser_text", "counter.html", "", "Add"),
+            new(2, "Button gap", "unverified", "", "", "No check covers the button's colour.")]);
     }
 
     sealed class NoPlanner : ICodeModel

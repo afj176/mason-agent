@@ -21,9 +21,13 @@ public sealed record ModelLibraryCard(LocalModel Model, string State) : System.C
     public bool Companion { get; init; }
     public string Facts => (Companion ? "+ companion file · " : "") + $"{Model.Size} · {Model.Format}"+(Quantization(Model.Name) is {Length:>0} quant?$" · {quant}":"")+(Model.Architecture.Length>0?" · "+Model.Architecture:"");
     public string Source => Model.Source;
+    /// <summary>The row's second line: the Hugging Face repository when known, then size and format.</summary>
+    public string Subtitle => (ModelLadder.Repository(Model) is { } repo ? repo + " · " : "") + Facts;
     public string Purpose => ModelVerdict.Jobs(Model.Role);
     public static string FriendlyName(string name)
     {
+        // A name already made clean (ModelNames.FromFile: "model · QUANT") is shown as it is.
+        if (name.Contains(" · ", StringComparison.Ordinal)) return name;
         var shortName = name[(name.LastIndexOf('/') + 1)..];
         var quant=Regex.Match(shortName,@"^(.*?)-(?:UD-)?(?:Q\d[A-Za-z0-9_]*|IQ\d[A-Za-z0-9_]*)$");
         if(quant.Success)shortName=quant.Groups[1].Value;

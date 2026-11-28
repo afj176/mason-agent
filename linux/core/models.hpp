@@ -165,6 +165,8 @@ struct HubRepository {
     std::optional<HubBuild> suggested(int64_t budget = memory_budget_bytes()) const;
 };
 
+/// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
+json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict.
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
 /// The repository's single-file GGUF builds with sizes and hashes, pinned to its current commit.

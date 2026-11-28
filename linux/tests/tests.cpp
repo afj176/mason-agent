@@ -4875,6 +4875,38 @@ static void test_model_abilities_and_records() {
     abilities::save_download(box.home, box.project / "ocr-model-Q4_K_M.gguf", repository);
     const auto saved_card = abilities::card_of(box.project / "OCR-Model-Q4_K_M.gguf", box.home);
     CHECK(saved_card && saved_card->first == "image-to-text" && saved_card->second == (std::vector<std::string>{"gguf", "ocr", "documents"}));
+    {
+        // A model in the Hugging Face cache names its repository; its card is fetched once and kept.
+        Sandbox cache;
+        const fs::path folder = cache.project / "hub" / "models--someone--OCRia-1-GGUF" / "snapshots" / "abc";
+        fs::create_directories(folder);
+        std::ofstream(folder / "OCRia-1-Q4_K_M.gguf", std::ios::binary) << "not a real model";
+        std::ofstream(folder / "Coder-Q4_K_M.gguf", std::ios::binary) << "not a real model";
+        const LocalModel ocr{"OCRia-1-Q4_K_M", (folder / "OCRia-1-Q4_K_M.gguf").string(), 0, "Hugging Face cache"};
+        CHECK(ocr.repository() == "someone/OCRia-1-GGUF");
+        int asked = 0;
+        const auto fetch = [&](const std::string& id) {
+            asked++;
+            CHECK(id == "someone/OCRia-1-GGUF");
+            return json::parse(R"({"id":"someone/OCRia-1-GGUF","pipeline_tag":"image-to-text","tags":["gguf","ocr","documents","license:mit","region:us"]})");
+        };
+        abilities::fetch_cards({ocr}, cache.home, fetch);
+        abilities::fetch_cards({ocr}, cache.home, fetch);
+        CHECK(asked == 1);  // once, then from model-cards.json
+        const DeclaredAbilities ocr_declared = abilities::from_files(ocr, cache.home);
+        CHECK(abilities::chips(ocr_declared).back().chips == (std::vector<std::string>{"Card: Image to text, OCR, documents"}) && abilities::card_specialty(ocr_declared) == "Image to text");
+        // Not counted as ready for coding: listed under its specialty instead.
+        const std::vector<records::Readiness> ready = records::readiness({ocr}, cache.home);
+        CHECK(ready[0].best.empty() && ready[0].missing == "No model on this computer can run the agent");
+        CHECK(records::specialties({ocr}, cache.home) == (std::vector<std::string>{"OCRia-1-Q4_K_M · Card: Image to text"}));
+        // A repository that could not be read is remembered, and not asked again.
+        int failed = 0;
+        const LocalModel other{"x", (cache.project / "hub" / "models--a--b" / "x.gguf").string(), 0, "Hugging Face cache"};
+        const auto refusing = [&](const std::string&) -> json { failed++; throw Error("offline"); };
+        abilities::fetch_cards({other}, cache.home, refusing);
+        abilities::fetch_cards({other}, cache.home, refusing);
+        CHECK(failed == 1 && !abilities::cached_card("a/b", cache.home));
+    }
     // A model that reads images is offered when the one in use does not.
     CHECK(records::image_warning("Qwen2.5 Coder 7B", qwen) == "Qwen2.5 Coder 7B doesn't read images (its model file says text only). Computer use and visual checks need a model that does.");
     CHECK(records::image_warning("Inkling", inkling).empty());
@@ -4933,6 +4965,8 @@ static void test_caught_ledger() {
     strip.caught = 2;
     strip.checks_total = 3;
     strip.checks_passed = 1;
+    CHECK(strip.strip()[1] == "3 checks planned");  // before the checks run they are only planned
+    strip.checked = true;
     strip.tokens_per_second = 41.25;
     strip.prompt_tokens = 8100;
     strip.window = 32768;
@@ -4941,6 +4975,57 @@ static void test_caught_ledger() {
     Turn stopped;
     stopped.planned_checks = 3;
     CHECK(scenes::checks_line(stopped) == "3 checks not run · the request stopped before checking");
+    CHECK(scenes::checks_line(stopped, true) == "3 checks planned · run when the work is done");
+}
+
+/// A click check whose expected text is a bare count clicks that many times before looking.
+static void test_click_counts() {
+    const DerivedCheck twice{1, "click Add twice and the count shows 2", "browser_click", "index.html", "Add", "2", {}, ""};
+    CHECK(derived::clicks_for(twice) == 2);
+    CHECK(derived::description(twice) == "in index.html, clicking “Add” 2 times makes “2” appear");
+    DerivedCheck once = twice;
+    once.expected = "Added";
+    CHECK(derived::clicks_for(once) == 1 && derived::description(once) == "in index.html, clicking “Add” makes “Added” appear");
+    for (const char* text : {"1", "21", "0", "2.5", " 3 "}) {
+        DerivedCheck other = twice;
+        other.expected = text;
+        CHECK(derived::clicks_for(other) == (std::string(text) == " 3 " ? 3 : 1));
+    }
+    DerivedCheck heading = twice;
+    heading.kind = "browser_text";
+    CHECK(derived::clicks_for(heading) == 1);
+    {
+        // A word like "Tap" inside quoted text the page shows is not an interaction: the heading check is kept.
+        Sandbox quiet;
+        const Workspace workspace(quiet.project.string());
+        const std::string request = R"(Create counter.html with a heading "Tap counter")";
+        ScriptedModel model;
+        model.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Heading", "Kind": "browser_heading", "Path": "counter.html", "Target": "", "Expected": "Tap counter"}]})")};
+        const DerivedPlan plan = derived::prepare(request, workspace, &model);
+        CHECK(plan.checks.size() == 1 && plan.checks[0].kind == "browser_heading" && plan.checks[0].expected == "Tap counter" && plan.unverified().empty());
+        // A real interaction outside quotes still needs a click check.
+        ScriptedModel clicking;
+        clicking.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Count", "Kind": "browser_text", "Path": "counter.html", "Target": "", "Expected": "1"}]})")};
+        const DerivedPlan taps = derived::prepare(R"(In counter.html tapping the button makes the count go up to "1")", workspace, &clicking);
+        CHECK(std::none_of(taps.checks.begin(), taps.checks.end(), [](const DerivedCheck& check) { return check.kind == "browser_text"; }));
+    }
+    if (browser::find().empty()) {
+        std::cout << "  (no browser on this computer: the counter page was not clicked)\n";
+        return;
+    }
+    Sandbox box;
+    box.write("index.html", "<!doctype html><button onclick=\"var c=document.getElementById('c');c.textContent=Number(c.textContent)+1\">Add</button><p>Count: <span id=c>0</span></p>");
+    const Workspace workspace(box.project.string());
+    DerivedPlan plan;
+    plan.units = {twice.feature};
+    plan.checks = {twice};
+    std::vector<DerivedResult> results = derived::verify(plan, workspace);
+    CHECK(results.size() == 1 && results[0].state == "passed");
+    plan.checks[0].expected = "5";
+    plan.checks[0].feature = "click Add and the count shows 5";
+    box.write("index.html", "<!doctype html><button onclick=\"document.getElementById('c').textContent='1'\">Add</button><p>Count: <span id=c>0</span></p>");
+    results = derived::verify(plan, workspace);
+    CHECK(results.size() == 1 && results[0].state == "failed" && starts_with(results[0].detail, "Clicked “Add” 5 times"));
 }
 
 /// A8: after every check of a page passes, a model that reads images looks at it, and a "no" goes back once.
@@ -5002,7 +5087,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement},
+        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
     for (const auto& [name, function] : tests) {

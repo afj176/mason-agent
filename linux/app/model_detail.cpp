@@ -520,7 +520,14 @@ void ModelsPage::update_detail() {
 
     // The fit card.
     detail_.device->set_text(memory_.label());
-    if (running) {
+    if (starting) {
+        // The free memory now falls as this model loads, so judging its fit against it would call it too large.
+        set_tone(*detail_.fit_dot, Tone::Tight);
+        detail_.fit_title->set_text("Starting · memory is filling up");
+        detail_.fit_detail->set_text("The free memory reading now includes this model as it loads, so its fit is not judged again until it is stopped.");
+        detail_.bar->set_fraction(0);
+        set_tone(*detail_.bar, Tone::Muted);
+    } else if (running) {
         set_tone(*detail_.fit_dot, Tone::Good);
         detail_.fit_title->set_text("Running · memory is already in use");
         detail_.fit_detail->set_text("The free memory reading already includes this model. Stop it before estimating a new load.");

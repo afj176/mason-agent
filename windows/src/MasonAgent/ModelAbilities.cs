@@ -30,19 +30,22 @@ public static class ModelAbilities
     public static string KeyFor(LocalModel model) => ModelRecords.Key(model.Path, "", "");
 
     /// <summary>The declaration groups for a local file, server first.</summary>
-    public static (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Describe(LocalModel model)
+    public static (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty) Describe(LocalModel model, bool template = true)
     {
         var server = ModelDeclarations.Find(Store.Root, KeyFor(model));
         ModelDeclaration? file = null, card = null;
         if (model.Format == "GGUF" && File.Exists(model.Path))
         {
-            var header = GgufHeader.TryRead(model.Path, template: true);
+            var header = GgufHeader.TryRead(model.Path, template);
             bool companion = false;
             try { companion = model.Task == "Chat" && ModelServing.Projector(model.Path) != null; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             if (header != null || companion) file = ModelDeclaration.FromFiles(header?.Architecture ?? model.Architecture, header?.ContextLength, header?.Parameters, companion, header?.ChatTemplate);
         }
-        if (ModelDownloadFolders.Owner(ModelDownloadFolders.Completed(Store.Root), model.Path) is { } download && (download.PipelineTag.Length > 0 || download.Tags.Length > 0))
-            card = ModelDeclaration.FromCard(download.PipelineTag, download.Tags);
+        // The card: saved with a Mason download, else fetched once for the repository (Hugging Face cache folder or an older download).
+        var download = ModelDownloadFolders.Owner(ModelDownloadFolders.Completed(Store.Root), model.Path);
+        if (download is { } d && (d.PipelineTag.Length > 0 || d.Tags.Length > 0)) card = ModelDeclaration.FromCard(d.PipelineTag, d.Tags);
+        else if ((download?.Repository ?? ModelCards.RepoFromPath(model.Path)) is { } repo && ModelCards.Find(Store.Root, repo) is { } fetched)
+            card = ModelDeclaration.FromCard(fetched.PipelineTag, fetched.Tags);
         var groups = new List<AbilityGroup>();
         // Once the server answered it confirms the file: its answer replaces the template reading where they differ.
         if (server != null && Chips(ModelDeclaration.Merge(server, file)!) is { Length: > 0 } s) groups.Add(new(ModelDeclaration.SourceLabel(server.Source), s));
@@ -121,18 +124,26 @@ public static class ModelAbilities
         return merged == null || !merged.ImagesDeclared ? null : merged.ReadsImages;
     }
 
-    /// <summary>The user's chat connections that declare image input, each with its record for <paramref name="job"/>
-    /// ("visual" or "computerUse") or "not tried for this yet".</summary>
-    public static (AiEndpointProfile Profile, string Record)[] ImageModels(IEnumerable<AiEndpointProfile> connections, string job)
+    /// <summary>Every model the user has that declares image input: saved chat connections and local library models
+    /// (declared by the GGUF header, a companion file, the card or the server cache), each with its record for
+    /// <paramref name="job"/> ("visual" or "computerUse") or "not tried for this yet". A local row has Model set and no
+    /// Profile: choosing it starts it first.</summary>
+    public static (ImageChoice Choice, AiEndpointProfile? Profile, LocalModel? Model)[] ImageModels(IEnumerable<AiEndpointProfile> connections, IEnumerable<LocalModel> locals, string job)
     {
         var records = ModelRecords.Load(Store.Root).Models;
-        return connections.Where(p => p.ForChat && ReadsImages(p) == true).Select(p =>
-        {
-            var record = records.GetValueOrDefault(KeyFor(p));
-            string text = job == "computerUse"
-                ? record is { Jobs.ComputerUse.Steps: > 0 } c ? $"{c.Jobs.ComputerUse.Worked} of {c.Jobs.ComputerUse.Steps} steps worked" : "not tried for this yet"
-                : record is { Jobs.Visual.Looks: > 0 } v ? $"Looked at {v.Jobs.Visual.Looks} {(v.Jobs.Visual.Looks == 1 ? "page" : "pages")}" : "not tried for this yet";
-            return (p, text);
-        }).ToArray();
+        var profiles = connections.Where(p => p.ForChat).ToArray();
+        var files = locals.Where(m => m.Task == "Chat" && m.Launchable && m.Role != AgentRole.Projector).DistinctBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var candidates = profiles.Select(p => (p.DisplayName, KeyFor(p), ReadsImages(p) == true, false))
+            .Concat(files.Select(m => (ModelNames.FromFile(Path.GetFileName(m.Path)), KeyFor(m), Describe(m, template: false).Merged?.ReadsImages == true, true))).ToList();
+        return ModelRecords.ImageChoices(candidates, records, job)
+            .Select(c => (c, c.Index < profiles.Length ? profiles[c.Index] : null, c.Index >= profiles.Length ? files[c.Index - profiles.Length] : null)).ToArray();
+    }
+
+    /// <summary>The Hugging Face repositories of local models whose card Mason has not saved yet.</summary>
+    public static string[] ReposWithoutCards(IEnumerable<LocalModel> locals)
+    {
+        var downloads = ModelDownloadFolders.Completed(Store.Root);
+        return locals.Select(m => ModelDownloadFolders.Owner(downloads, m.Path) is { } d ? (d.PipelineTag.Length > 0 || d.Tags.Length > 0 ? null : d.Repository) : ModelCards.RepoFromPath(m.Path))
+            .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 }

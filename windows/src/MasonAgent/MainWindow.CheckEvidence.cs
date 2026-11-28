@@ -7,7 +7,7 @@ namespace Mason;
 public sealed partial class MainWindow
 {
     sealed record EvidenceView(StackPanel Layout, Expander? Disclosure);
-    static EvidenceView CheckEvidence(CodeAcceptancePlan plan, bool expanded, CodeWorkspaceView view)
+    static EvidenceView CheckEvidence(CodeAcceptancePlan plan, bool expanded, CodeWorkspaceView view, bool running = false)
     {
         var checks = new StackPanel { Spacing = 10 };
         int passed = 0;
@@ -41,9 +41,7 @@ public sealed partial class MainWindow
         }
         bool allPassed = plan.Checks.Count > 0 && passed == plan.Checks.Count;
         // When no check ran at all the request stopped before checking; "0 of N passed" would read as N failures.
-        string count = plan.Results.Count == 0 && plan.Checks.Count > 0
-            ? $"{plan.Checks.Count} {(plan.Checks.Count == 1 ? "check" : "checks")} not run · the request stopped before checking"
-            : $"{passed} of {plan.Checks.Count} checks passed";
+        string count = CodeRunStrip.ChecksHeadline(plan.Checks.Count, plan.Results.Count, passed, running);
         bool browserVerified = allPassed && plan.Results.Count > 0 && plan.Results.All(r =>
             r.Check.Kind.StartsWith("browser_", StringComparison.Ordinal) && r.Detail.Contains(" · Edge ", StringComparison.Ordinal));
         var header = new Grid { ColumnSpacing = 14 };

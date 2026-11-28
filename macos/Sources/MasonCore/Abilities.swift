@@ -184,7 +184,8 @@ public enum ModelAbilities {
                 declared.vision = true; declared.companion = true
             }
         }
-        if let card = DownloadRecords.card(for: model.path, home: home) {
+        // The card saved at download, else the card fetched once for a Hugging Face cache folder (models--org--name).
+        if let card = DownloadRecords.card(for: model.path, home: home) ?? model.repository.flatMap({ HubCards.cached($0, home: home) }) {
             declared.cardTask = card.task.isEmpty ? nil : card.task
             declared.cardTags = card.tags
         }

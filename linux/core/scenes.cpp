@@ -361,7 +361,7 @@ std::string end_facts(size_t files, int added, int removed, int commands, size_t
 
 namespace mason::scenes {
 
-std::string checks_line(const Turn& turn) {
+std::string checks_line(const Turn& turn, bool running) {
     if (turn.checks) {
         const auto& results = turn.checks->results;
         const size_t ran = static_cast<size_t>(std::count_if(results.begin(), results.end(), [](const DerivedResult& result) { return result.state != "notRun"; }));
@@ -372,6 +372,7 @@ std::string checks_line(const Turn& turn) {
         if (!turn.checks->looked.empty()) line += " · " + plural(turn.checks->looked.size(), "requirement checked by looking", "requirements checked by looking");
         return line;
     }
+    if (turn.planned_checks > 0 && running) return plural(static_cast<size_t>(turn.planned_checks), "check planned", "checks planned") + " · run when the work is done";
     if (turn.planned_checks > 0) return plural(static_cast<size_t>(turn.planned_checks), "check not run", "checks not run") + " · the request stopped before checking";
     return "";
 }

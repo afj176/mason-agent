@@ -23,6 +23,9 @@ inline constexpr const char* kCanvasExpected = "A visible canvas draws at least 
 bool canvas_request(const std::string& text);
 /// The check in a sentence, for the model and for the receipt.
 std::string description(const DerivedCheck& check);
+/// How many times a browser_click check clicks: its Expected as a bare whole number from 2 to 20 (a count the
+/// clicks should reach), else once.
+int clicks_for(const DerivedCheck& check);
 bool passed(const DerivedReceipt& receipt);
 std::string summary(const DerivedReceipt& receipt);
 std::string report(const DerivedReceipt& receipt);

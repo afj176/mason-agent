@@ -701,6 +701,8 @@ std::optional<HubBuild> HubRepository::suggested(int64_t budget) const {
     return std::nullopt;
 }
 
+json hub_card(const std::string& id, const CancelToken& cancel) { return hub_get("models/" + checked_repository(id) + "?expand[]=pipeline_tag&expand[]=tags", cancel); }
+
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel) {
     const std::string text = trim(query);
     if (text.empty() || text.size() > 200) throw Error("Search for 1–200 characters.");

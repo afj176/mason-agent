@@ -193,6 +193,46 @@ static class ModelAbilityChecks
         var tiny = new ModelMemoryProfile(1e9, 1000, 1e8, 8192, "test");
         check(ModelMemory.Recommend(tiny, sample).Text.EndsWith("too small for the agent"), "a model that holds less than 16K says it is too small for the agent: " + ModelMemory.Recommend(tiny, sample).Text);
 
+        // ---- live-test fixes: the image-model list, checks wording, names, cache cards ------------------------------------------
+        var gemmaFile = ModelDeclaration.Merge(null, ModelDeclaration.FromFiles("gemma4", 262144, null, companionVision: true));
+        var candidates = new List<(string Name, string Key, bool ReadsImages, bool Local)>
+        {
+            ("LFM3-Omni-2B-BF16", "http://127.0.0.1:8080|lfm3", true, false),
+            ("Qwen2.5 Coder 7B", "qwen2.5-coder-7b-instruct-q4_k_m.gguf", false, true),
+            ("gemma-4-26B-A4B-it · UD-Q4_K_M", "gemma-4-26b-a4b-it-ud-q4_k_m.gguf", gemmaFile?.ReadsImages == true, true),
+            ("Inkling 2 Mini", "inkling-2-mini-q8_0.gguf", true, true),
+            ("Inkling 2 Mini (running)", "inkling-2-mini-q8_0.gguf", true, false)
+        };
+        var lookedRecords = new Dictionary<string, ModelRecord> { ["inkling-2-mini-q8_0.gguf"] = new() { Jobs = { Visual = { Looks = 4 } } } };
+        var choices = ModelRecords.ImageChoices(candidates, lookedRecords, "visual");
+        check(choices.Select(c => c.Name).SequenceEqual(["LFM3-Omni-2B-BF16", "Inkling 2 Mini (running)", "gemma-4-26B-A4B-it · UD-Q4_K_M"])
+              && choices.Single(c => c.Name.StartsWith("gemma")) is { Local: true, Record: "not tried for this yet", Index: 2 } && choices[1].Record == "Looked at 4 pages",
+            "the image-model list has every model that declares image input, local library files with no saved connection included; a file that already runs as a connection is listed once, as the connection");
+        check(ModelRecords.JobRecord(null, "computerUse") == "not tried for this yet" && ModelRecords.JobRecord(new ModelRecord { Jobs = { ComputerUse = { Steps = 14, Worked = 12 } } }, "computerUse") == "12 of 14 steps worked",
+            "each choice shows its record for the job, or \"not tried for this yet\"");
+        check(CodeRunStrip.ChecksHeadline(23, 0, 0, running: true) == "23 checks planned · run when the work is done"
+              && CodeRunStrip.ChecksHeadline(23, 0, 0, running: false) == "23 checks not run · the request stopped before checking"
+              && CodeRunStrip.ChecksHeadline(4, 2, 2, running: true) == "2 of 4 checks passed · 2 still to run" && CodeRunStrip.ChecksHeadline(4, 4, 3, running: false) == "3 of 4 checks passed",
+            "checks not run yet are \"planned\" while the run goes on, and \"not run · stopped\" only after it ended without running them");
+        check(ModelNames.FromFile("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf") == "gemma-4-26B-A4B-it · UD-Q4_K_M" && ModelNames.FromFile("Qwen2.5-Coder-7B-Instruct-Q4_K_M-00001-of-00002.gguf") == "Qwen2.5-Coder-7B-Instruct · Q4_K_M"
+              && ModelNames.FromFile("ocria-1.BF16.gguf") == "ocria-1 · BF16" && ModelNames.FromFile("tiny-model.gguf") == "tiny-model",
+            "a downloaded model has one clean name from its file, the model then its quantization, not the repository and the file repeated");
+        var cachePath = @"C:\Users\me\.cache\huggingface\hub\models--OCRia--OCRia-1-GGUF\snapshots\0123abcd\ocria-1-Q8_0.gguf";
+        check(ModelCards.RepoFromPath(cachePath) == "OCRia/OCRia-1-GGUF" && ModelCards.RepoFromPath(@"D:\models\ocria-1-Q8_0.gguf") == null,
+            "a Hugging Face cache path gives the exact repository id from its models--ORG--NAME folder");
+        var cardHome = Path.Combine(root, "abilities-cards");
+        var hubCalls = new FakeHub("""{"id":"OCRia/OCRia-1-GGUF","pipeline_tag":"image-text-to-text","tags":["gguf","ocr","documents","en","license:mit","base_model:OCRia/OCRia-1"]}""");
+        using (var http = new HttpClient(hubCalls))
+        {
+            ModelCards.FetchMissing(http, cardHome, ["OCRia/OCRia-1-GGUF"], CancellationToken.None, "https://hub.test/").GetAwaiter().GetResult();
+            ModelCards.FetchMissing(http, cardHome, ["OCRia/OCRia-1-GGUF"], CancellationToken.None, "https://hub.test/").GetAwaiter().GetResult();
+        }
+        var cached = ModelCards.Find(cardHome, "OCRia/OCRia-1-GGUF");
+        var ocrCard = cached == null ? null : ModelDeclaration.FromCard(cached.PipelineTag, cached.Tags);
+        check(hubCalls.Calls == 1 && hubCalls.LastPath == "/api/models/OCRia/OCRia-1-GGUF" && ocrCard != null && ModelDeclaration.CardLine(ocrCard.CardTags) == "Card: OCR, documents"
+              && ModelDeclaration.Specialty(ocrCard.PipelineTag, ocrCard.CardTags) == "OCR" && ocrCard.ReadsImages,
+            "the cache model's card is fetched once and kept: OCRia-1 shows Card: OCR, documents and is an OCR specialty, not counted as ready for coding");
+
         // ---- C2 words ---------------------------------------------------------------------------------------------------------
         check(CodeRunStrip.CaughtLine([CodeCaught.Loop, CodeCaught.ScriptError, CodeCaught.Loop]) == "Mason caught 3: 2 loops stopped, 1 JavaScript error" && CodeRunStrip.CaughtLine([]) == null,
             "the end of a run says \"Mason caught 3: 2 loops stopped, 1 JavaScript error\", and nothing when nothing was caught");
@@ -200,5 +240,17 @@ static class ModelAbilityChecks
         strip.Turns.Add(new CodeTurn { Role = "assistant", PerformanceSummary = "41.7 tok/s generation · 120 tokens" });
         check(CodeRunStrip.Parts(strip, 2).SequenceEqual(["Mason caught 2", "41.7 tok/s", "12K / 32K"]) && CodeRunStrip.Parts(new CodeSession(), 0).Length == 0,
             "the live strip reads Mason caught N · tok/s (only when the server reported it) · used / window");
+    }
+}
+
+
+/// <summary>A Hugging Face stand-in that answers every request with one card and counts the requests.</summary>
+sealed class FakeHub(string body) : HttpMessageHandler
+{
+    public int Calls; public string LastPath = "";
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Calls++; LastPath = request.RequestUri!.AbsolutePath;
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(body) });
     }
 }

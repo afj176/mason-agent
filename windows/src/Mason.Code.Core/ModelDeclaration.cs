@@ -348,3 +348,82 @@ public static class ModelDownloadFolders
     public static DownloadedFolder? Owner(IEnumerable<DownloadedFolder> downloads, string modelPath) =>
         downloads.FirstOrDefault(d => modelPath.Equals(d.Folder, StringComparison.OrdinalIgnoreCase) || modelPath.StartsWith(d.Folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
 }
+
+/// <summary>A Hugging Face card's pipeline tag and tags, fetched once per repository and kept in model-cards.json.
+/// <see cref="Found"/> is false when the Hub had no such repository, so it is not asked again.</summary>
+public sealed record ModelCard(string PipelineTag, string[] Tags, DateTimeOffset At, bool Found = true);
+
+/// <summary>Cards for models that were not downloaded through Mason (the Hugging Face cache, or a Mason download made
+/// before cards were saved). The cache folder name models--ORG--NAME gives the exact repository id.</summary>
+public static class ModelCards
+{
+    public const string FileName = "model-cards.json";
+    static readonly JsonSerializerOptions Options = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
+    static readonly object Gate = new();
+
+    /// <summary>"ORG/NAME" from a path inside the Hugging Face cache (…\models--ORG--NAME\snapshots\…), or null.</summary>
+    public static string? RepoFromPath(string path)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(path, @"models--(?<org>[A-Za-z0-9_.\-]+?)--(?<name>[A-Za-z0-9_.\-]+?)(?:[\\/]|$)");
+        return match.Success ? match.Groups["org"].Value + "/" + match.Groups["name"].Value : null;
+    }
+    public static Dictionary<string, ModelCard> Load(string dataRoot)
+    {
+        try
+        {
+            var path = Path.Combine(dataRoot, FileName);
+            return File.Exists(path) ? JsonSerializer.Deserialize<Dictionary<string, ModelCard>>(File.ReadAllText(path), Options) ?? [] : [];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return []; }
+    }
+    public static ModelCard? Find(string dataRoot, string repo) => Load(dataRoot).GetValueOrDefault(repo) is { Found: true } card ? card : null;
+    public static void Save(string dataRoot, string repo, ModelCard card)
+    {
+        lock (Gate)
+            ModelRecords.WithFileLock(dataRoot, FileName, () =>
+            {
+                var all = Load(dataRoot); all[repo] = card;
+                ModelRecords.WriteAtomic(Path.Combine(dataRoot, FileName), JsonSerializer.Serialize(all, Options));
+            });
+    }
+    /// <summary>Fetches the card of each repository not asked before (GET /api/models/ID?expand[]=pipeline_tag&amp;expand[]=tags).
+    /// Returns how many were fetched. Network failures are left for a later try; a missing repository is remembered.</summary>
+    public static async Task<int> FetchMissing(HttpClient http, string dataRoot, IEnumerable<string> repos, CancellationToken ct, string host = "https://huggingface.co/")
+    {
+        var known = Load(dataRoot); int fetched = 0;
+        foreach (var repo in repos.Where(r => System.Text.RegularExpressions.Regex.IsMatch(r, @"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$")).Distinct(StringComparer.OrdinalIgnoreCase).Where(r => !known.ContainsKey(r)).Take(50))
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                using var response = await http.GetAsync(new Uri(new Uri(host), "api/models/" + repo + "?expand[]=pipeline_tag&expand[]=tags"), timeout.Token).ConfigureAwait(false);
+                if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                { Save(dataRoot, repo, new("", [], DateTimeOffset.UtcNow, false)); fetched++; continue; }
+                if (!response.IsSuccessStatusCode) continue;
+                var text = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+                if (text.Length > 4_000_000) continue;
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                var pipeline = root.TryGetProperty("pipeline_tag", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString()! : "";
+                var tags = root.TryGetProperty("tags", out var t) && t.ValueKind == JsonValueKind.Array ? t.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).Where(x => x.Length < 100).Take(80).ToArray() : [];
+                Save(dataRoot, repo, new(pipeline, tags, DateTimeOffset.UtcNow)); fetched++;
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException or IOException) { if (ct.IsCancellationRequested) break; }
+        }
+        return fetched;
+    }
+}
+
+/// <summary>Model names for the library.</summary>
+public static class ModelNames
+{
+    /// <summary>One clean name from a GGUF file name: the model, then its quantization. "gemma-4-26B-A4B-it-UD-Q4_K_M"
+    /// → "gemma-4-26B-A4B-it · UD-Q4_K_M"; a split file's "-00001-of-00003" is dropped.</summary>
+    public static string FromFile(string fileName)
+    {
+        var stem = fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ? fileName[..^5] : fileName;
+        stem = System.Text.RegularExpressions.Regex.Replace(stem, @"-\d{5}-of-\d{5}$", "");
+        var match = System.Text.RegularExpressions.Regex.Match(stem, @"^(?<model>.+?)[-.](?<quant>(?:UD-)?(?:I?Q\d[A-Za-z0-9_]*|BF16|F16|F32|MXFP4[A-Za-z0-9_]*))$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups["model"].Value + " · " + match.Groups["quant"].Value : stem;
+    }
+}

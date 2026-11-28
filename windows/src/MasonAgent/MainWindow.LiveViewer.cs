@@ -459,7 +459,7 @@ public sealed partial class MainWindow
         facts.Add(calls.Length == 1 ? "1 step" : calls.Length + " steps");
         // C2: checks passed, then the problems Mason caught with a per-kind breakdown (steps saved is not measured, so not shown).
         if (session.Turns.LastOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } plan)
-            facts.Add(plan.Results.Count == 0 ? $"{plan.Checks.Count} {(plan.Checks.Count == 1 ? "check" : "checks")} not run" : $"{plan.Results.Count(r => r.Passed)} of {plan.Checks.Count} checks passed");
+            facts.Add(CodeRunStrip.ChecksHeadline(plan.Checks.Count, plan.Results.Count, plan.Results.Count(r => r.Passed), false));
         card.Children.Add(Muted(string.Join(" · ", facts), 13));
         var caught = CodeCaught.LatestRequest(session);
         if (caught.Count > 0)

@@ -1190,6 +1190,8 @@ final class CLI {
             return (models, profiles, LlamaRuntime.find().flatMap { LlamaRuntime.build(at: $0) })
         }
         listed = found.models
+        // Cards of models in the Hugging Face cache are fetched once and kept, so OCR models and the like say so.
+        await HubCards.refresh(listed, home: home)
         guard !listed.isEmpty else {
             Term.line(Term.paint(Term.dim, "  No model files were found on this Mac."))
             Term.line(Term.paint(Term.dim, "  /models setup suggests one that fits and downloads it · /models search TEXT looks on Hugging Face."))

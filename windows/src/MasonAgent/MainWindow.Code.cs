@@ -1374,10 +1374,12 @@ public sealed partial class MainWindow
             void AddTurnEvidence()
             {
                 if (requestTurn?.Acceptance is not { Checks.Count: > 0 } plan) return;
-                if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != plan.VerifiedRevision ||
+                bool checksRunning = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user") && session.State is "Running" or "Awaiting review";
+                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "");
+                if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != checksRevision ||
                     !plan.Checks.SequenceEqual(cached.Checks) || !plan.Results.SequenceEqual(cached.Results))
-                    evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), plan.VerifiedRevision,
-                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View()));
+                    evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), checksRevision,
+                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning));
                 transcript.Children.Add(cached.View.Layout);
             }
             for (int index = 0; index < session.Turns.Count; index++)

@@ -1915,7 +1915,8 @@ std::string encode_base64(const std::string& bytes) {
 std::vector<std::string> RunProgress::strip() const {
     std::vector<std::string> parts;
     parts.push_back("Mason caught " + std::to_string(caught));
-    if (checks_total > 0) parts.push_back(std::to_string(checks_passed) + " of " + std::to_string(checks_total) + " checks pass");
+    if (checks_total > 0 && checked) parts.push_back(std::to_string(checks_passed) + " of " + std::to_string(checks_total) + " checks pass");
+    else if (checks_total > 0) parts.push_back(std::to_string(checks_total) + (checks_total == 1 ? " check planned" : " checks planned"));
     if (tokens_per_second > 0) {
         char speed[32];
         std::snprintf(speed, sizeof speed, "%.1f tok/s", tokens_per_second);
@@ -1933,6 +1934,7 @@ void Agent::report_progress(const Session& session) {
         event.progress.checks_total = turn.planned_checks;
         if (turn.checks) {
             event.progress.checks_total = static_cast<int>(turn.checks->results.size());
+            event.progress.checked = true;
             event.progress.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
         }
     }

@@ -245,13 +245,15 @@ internal static class CodeBrowserVerification
                 if (await VisibleText().CountAsync() != 0) throw new InvalidDataException($"The expected result '{check.Expected}' was already visible before the click.");
                 var control = page.GetByRole(AriaRole.Button, new() { Name = check.Target, Exact = true })
                     .Or(page.GetByRole(AriaRole.Link, new() { Name = check.Target, Exact = true }));
-                try { await control.ClickAsync(); }
+                // A bare number n (2–20) after clicking is a count: click n times, then look. "Click Add → 2" means two clicks.
+                int clicks = CodeAcceptance.ClicksFor(check.Expected);
+                try { for (int n = 0; n < clicks; n++) await control.ClickAsync(); }
                 catch (Exception e) when (e is TimeoutException or PlaywrightException) { throw new InvalidDataException($"No unique clickable button or link named '{check.Target}' at {width}px."); }
                 try { await VisibleText().First.WaitForAsync(); }
                 catch (TimeoutException) {
                     if(scriptFailure!=null)throw scriptFailure;
                     var body=System.Text.RegularExpressions.Regex.Replace(await page.Locator("body").InnerTextAsync(),@"\s+"," ").Trim();
-                    throw new InvalidDataException($"Clicked '{check.Target}' at {width}px. The page never displayed '{check.Expected}'."+
+                    throw new InvalidDataException($"Clicked '{check.Target}' {(clicks == 1 ? "once" : clicks + " times")} at {width}px. The page never displayed '{check.Expected}'."+
                     (dialogMessage!=null?$" JavaScript dialog: '{dialogMessage}'. The check requires visible text in the page.":
                      suppressedDialog!=null?" JavaScript dialog blocked by browser: "+suppressedDialog:"")+
                     (errors.TryPeek(out var scriptError)?" Page error: "+scriptError:"")+

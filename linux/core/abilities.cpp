@@ -328,6 +328,61 @@ std::optional<std::pair<std::string, std::vector<std::string>>> card_of(const fs
     }
 }
 
+std::optional<std::pair<std::string, std::vector<std::string>>> cached_card(const std::string& repository, const fs::path& home) {
+    if (repository.empty()) return std::nullopt;
+    try {
+        const json saved = json::parse(read_file(home / "model-cards.json"), nullptr, false);
+        if (!saved.is_object() || !saved.contains(repository) || !saved[repository].is_object()) return std::nullopt;
+        const json& item = saved[repository];
+        if (item.value("pipelineTag", "").empty() && item.value("tags", json::array()).empty()) return std::nullopt;
+        return std::make_pair(item.value("pipelineTag", ""), item.value("tags", std::vector<std::string>{}));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+void fetch_cards(const std::vector<LocalModel>& models, const fs::path& home, const std::function<json(const std::string&)>& fetch) {
+    const fs::path path = home / "model-cards.json";
+    json saved = json::object();
+    try {
+        saved = json::parse(read_file(path), nullptr, false);
+    } catch (const std::exception&) {
+    }
+    if (!saved.is_object()) saved = json::object();
+    bool changed = false;
+    for (const LocalModel& model : models) {
+        const std::string repository = model.repository();
+        if (repository.empty() || saved.contains(repository) || card_of(model.path, home)) continue;
+        json entry;
+        try {
+            entry = fetch ? fetch(repository) : hub_card(repository);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception&) {
+            entry = nullptr;
+        }
+        json item = {{"pipelineTag", ""}, {"tags", json::array()}, {"at", now_iso()}};
+        if (entry.is_object()) {
+            item["pipelineTag"] = entry.value("pipeline_tag", "");
+            for (const json& tag : entry.value("tags", json::array())) {
+                if (tag.is_string()) item["tags"].push_back(tag);
+            }
+        }
+        saved[repository] = item;
+        changed = true;
+    }
+    if (!changed) return;
+    const FileLock lock(home / "model-cards.lock");
+    json latest = json::object();
+    try {
+        latest = json::parse(read_file(path), nullptr, false);
+    } catch (const std::exception&) {
+    }
+    if (!latest.is_object()) latest = json::object();
+    latest.update(saved);
+    write_file_atomic(path, latest.dump(1));
+}
+
 std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit) {
     static const std::set<std::string> skipped = {"gguf", "transformers", "conversational", "endpoints_compatible", "imatrix", "quantized", "en", "safetensors", "text-generation",
                                                   "text-generation-inference", "autotrain_compatible", "llama-cpp", "gguf-my-repo", "region:us", "region:eu", "chat", "unsloth", "mlx"};
@@ -380,7 +435,9 @@ DeclaredAbilities from_files(const LocalModel& model, const fs::path& home) {
         if (!profile.architecture.empty()) declared.source = "file";
     }
     declared.companion = model.role() == "vision" && !model.projector().empty();
-    if (const auto card = card_of(model.path, home)) {
+    std::optional<std::pair<std::string, std::vector<std::string>>> card = card_of(model.path, home);
+    if (!card) card = cached_card(model.repository(), home);
+    if (card) {
         declared.pipeline_tag = card->first;
         declared.card_tags = card->second;
         if (declared.pipeline_tag == "image-text-to-text" && !declared.vision) declared.vision = true;

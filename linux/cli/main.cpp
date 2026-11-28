@@ -1516,6 +1516,11 @@ private:
         Found found = busy<Found>("Looking for models on this computer", [](const auto&, const CancelToken& cancel) {
             Found result;
             result.models = scan_models();
+            // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
+            try {
+                abilities::fetch_cards(result.models);
+            } catch (const std::exception&) {
+            }
             for (const LocalModel& model : result.models) {
                 check_cancel(cancel);
                 result.profiles[model.path] = read_profile(model);

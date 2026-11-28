@@ -107,6 +107,11 @@ internal sealed partial class Interactive
         var inventory = await Busy("Looking for models on this computer", (ct, _) => Task.Run(() => ModelDiscovery.Scan(roots, ct), ct));
         // Models this session can start come first; everything else is still listed with what it is for.
         local = inventory.Models.Where(m => showCompanions || m.Role != AgentRole.Projector).OrderBy(m => Startable(m) ? 0 : 1).ThenBy(m => m.Role).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept (model-cards.json).
+        var repos = ModelAbilities.ReposWithoutCards(local.Where(m => m.Task == "Chat"));
+        if (repos.Length > 0)
+            try { using var http = new HttpClient(); using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8)); await ModelCards.FetchMissing(http, Store.Root, repos, limit.Token); }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or UnauthorizedAccessException) { }
     }
     IEnumerable<ModelLocation> ReadyDownloads()
     {

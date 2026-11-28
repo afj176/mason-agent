@@ -138,7 +138,9 @@ bool valid(const DerivedCheck& check, const std::string& unit, const std::string
     }
     // "visible" or "true" is not something a page shows unless the request quotes it.
     if (browser && !canvas && std::regex_match(check.expected, std::regex("visible|true|passed|successfully displayed", std::regex::icase)) && to_lower(unit).find("\"" + to_lower(check.expected) + "\"") == std::string::npos) return false;
-    const bool interaction = found(R"(\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b)", unit);
+    // Words inside quotes are what the page shows ("Tap counter"), not something to do, so they are left out here.
+    static const std::regex quoted(R"("[^"]*"|“[^”]*”|'[^'\r\n]+')");
+    const bool interaction = found(R"(\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b)", std::regex_replace(unit, quoted, ""));
     if (interaction && check.kind != "browser_click") return false;
     if (check.kind == "browser_click" && trim(check.target).empty()) return false;
     // A canvas check's Expected only describes the drawing: there is no literal to find in the request.
@@ -190,9 +192,17 @@ std::string description(const DerivedCheck& check) {
     if (check.kind == "browser_heading") return check.path + " shows a heading that reads “" + check.expected + "”";
     if (check.kind == "browser_text") return check.path + " shows “" + check.expected + "”";
     if (check.kind == "browser_canvas") return "a visible canvas in " + check.path + " draws at least two colours";
+    if (check.kind == "browser_click" && clicks_for(check) > 1) return "in " + check.path + ", clicking “" + check.target + "” " + std::to_string(clicks_for(check)) + " times makes “" + check.expected + "” appear";
     if (check.kind == "browser_click") return "in " + check.path + ", clicking “" + check.target + "” makes “" + check.expected + "” appear";
     if (check.kind == "project_test") return "the project's test “" + check.target + "” passes when the workflow " + check.path + " runs (its test files are pinned: they must stay as they are)";
     return check.path + ": " + check.feature;
+}
+
+int clicks_for(const DerivedCheck& check) {
+    const std::string expected = trim(check.expected);
+    if (check.kind != "browser_click" || expected.empty() || expected.size() > 2 || expected.find_first_not_of("0123456789") != std::string::npos) return 1;
+    const int count = std::stoi(expected);
+    return count >= 2 && count <= 20 ? count : 1;
 }
 
 bool passed(const DerivedReceipt& receipt) {
@@ -388,14 +398,18 @@ std::vector<DerivedResult> verify(const DerivedPlan& plan, const Workspace& work
             else {
                 // The text has to appear because of the click, so it must not be there before it.
                 steps.push_back({{"action", "expect_no_text"}, {"text", check.expected}});
-                steps.push_back({{"action", "click"}, {"text", check.target}});
+                // "Click Add twice and the count shows 2": a bare count of 2 to 20 as Expected is that many clicks.
+                for (int i = 0; i < clicks_for(check); i++) steps.push_back({{"action", "click"}, {"text", check.target}});
                 steps.push_back({{"action", "expect_text"}, {"text", check.expected}});
             }
             const browser::Result result = browser::run(workspace, check.path, steps, cancel);
             std::string detail;
             const auto failed = std::find_if(result.steps.begin(), result.steps.end(), [](const browser::Step& step) { return !step.ok; });
             if (failed != result.steps.end()) {
-                detail = check.kind == "browser_click" && failed == result.steps.begin() ? "“" + check.expected + "” is already shown before the click." : failed->action + ": " + failed->detail;
+                const int clicks = check.kind == "browser_click" ? clicks_for(check) : 1;
+                if (check.kind == "browser_click" && failed == result.steps.begin()) detail = "“" + check.expected + "” is already shown before the click.";
+                else if (clicks > 1) detail = "Clicked “" + check.target + "” " + std::to_string(clicks) + " times, then " + failed->action + ": " + failed->detail;
+                else detail = failed->action + ": " + failed->detail;
             } else if (!result.errors.empty()) {
                 detail = "The page raised: " + result.errors.front();
             }

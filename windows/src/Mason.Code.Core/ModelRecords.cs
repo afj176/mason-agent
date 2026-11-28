@@ -35,6 +35,9 @@ public sealed class ModelRecord
     [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
+/// <summary>One row of the image-model chooser. Local means a library file that "Use" starts first.</summary>
+public sealed record ImageChoice(string Name, string Key, string Record, bool Local, int Index);
+
 public sealed class ModelRecordFile
 {
     public int Version { get; set; } = 1;
@@ -330,6 +333,18 @@ public static class ModelRecords
             runs == 0 ? ("Mason caught per run", null, "none yet") : ("Mason caught per run", Math.Min(1, caught / (double)runs / 5), $"{caught / (double)runs:0.#}")
         ];
     }
+    /// <summary>B6: a model's record for one job ("visual" or "computerUse"), or "not tried for this yet".</summary>
+    public static string JobRecord(ModelRecord? record, string job) => job == "computerUse"
+        ? record is { Jobs.ComputerUse.Steps: > 0 } c ? $"{c.Jobs.ComputerUse.Worked} of {c.Jobs.ComputerUse.Steps} steps worked" : "not tried for this yet"
+        : record is { Jobs.Visual.Looks: > 0 } v ? $"Looked at {v.Jobs.Visual.Looks} {(v.Jobs.Visual.Looks == 1 ? "page" : "pages")}" : "not tried for this yet";
+
+    /// <summary>B6: every model the user has that declares image input, saved connections and local library models
+    /// alike, one row per record key (a connection to a local file is the same model, and is listed once, as the
+    /// connection, since it is ready to use). <see cref="ImageChoice.Index"/> points back into the candidates.</summary>
+    public static ImageChoice[] ImageChoices(IReadOnlyList<(string Name, string Key, bool ReadsImages, bool Local)> candidates, IReadOnlyDictionary<string, ModelRecord> records, string job) =>
+        candidates.Select((c, i) => (c, i)).Where(x => x.c.ReadsImages).OrderBy(x => x.c.Local ? 1 : 0).DistinctBy(x => x.c.Key)
+            .Select(x => new ImageChoice(x.c.Name, x.c.Key, JobRecord(records.GetValueOrDefault(x.c.Key), job), x.c.Local, x.i)).ToArray();
+
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
 
@@ -406,6 +421,15 @@ public static class CodeRunStrip
         if (context && session.PromptTokens is int used && session.ContextTokens is int window && window > 0) parts.Add($"{ModelDeclaration.Tokens(used)} / {ModelDeclaration.Tokens(window)}");
         return parts.ToArray();
     }
+    /// <summary>The checks headline. While the run is going, checks that have not run yet are planned, not missed;
+    /// "not run" is said only after the run ended without running them.</summary>
+    public static string ChecksHeadline(int planned, int ran, int passed, bool running)
+    {
+        string Checks(int n) => n + (n == 1 ? " check" : " checks");
+        if (ran == 0 && planned > 0) return running ? Checks(planned) + " planned · run when the work is done" : Checks(planned) + " not run · the request stopped before checking";
+        return $"{passed} of {planned} checks passed" + (running && ran < planned ? $" · {planned - ran} still to run" : "");
+    }
+
     /// <summary>"Mason caught 3: 2 loops stopped, 1 JavaScript error", or null when nothing was caught.</summary>
     public static string? CaughtLine(IEnumerable<string> kinds)
     {

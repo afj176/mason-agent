@@ -286,6 +286,50 @@ public enum DownloadRecords {
     }
 }
 
+/// Hugging Face cards of models found in the Hugging Face cache, fetched once per repository and kept in
+/// model-cards.json, so a cached model shows what its card says it is for.
+public enum HubCards {
+    struct Card: Codable { var task: String; var tags: [String] }
+    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-cards.json") }
+
+    static func load(_ home: URL) -> [String: Card] {
+        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String: Card].self, from: $0) } ?? [:]
+    }
+
+    /// The saved card of a repository, or nil when none was fetched (or it had nothing to say).
+    public static func cached(_ repository: String, home: URL = DataHome.url) -> (task: String, tags: [String])? {
+        guard let card = load(home)[repository.lowercased()], !card.task.isEmpty || !card.tags.isEmpty else { return nil }
+        return (card.task, card.tags)
+    }
+
+    public static func store(_ repository: String, task: String, tags: [String], home: URL = DataHome.url) {
+        var all = load(home)
+        all[repository.lowercased()] = Card(task: task, tags: tags)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? encoder.encode(all) { try? data.write(to: file(home), options: .atomic) }
+    }
+
+    /// The card fields of a Hugging Face model entry.
+    public static func parse(_ object: [String: Any]) -> (task: String, tags: [String]) {
+        (object["pipeline_tag"] as? String ?? "", object["tags"] as? [String] ?? [])
+    }
+
+    /// Fetches the card of each cached model's repository that has none saved yet, once. A repository that could not
+    /// be read is saved empty so it is not asked again on every scan.
+    public static func refresh(_ models: [LocalModel], home: URL = DataHome.url) async {
+        let known = load(home)
+        let wanted = Set(models.compactMap { model in model.repository.map { $0 } }.filter { repository in
+            known[repository.lowercased()] == nil && !DownloadRecords.load(home: home).contains { $0.repository.lowercased() == repository.lowercased() }
+        })
+        for repository in wanted.sorted().prefix(20) {
+            let entry = (try? await Hub.get("models/\(try Hub.checked(repository))?expand%5B%5D=pipeline_tag&expand%5B%5D=tags")) as? [String: Any]
+            let card: (task: String, tags: [String]) = entry.map(parse) ?? ("", [])
+            store(repository, task: card.task, tags: card.tags, home: home)
+        }
+    }
+}
+
 // MARK: the track record, as the model detail shows it
 
 public struct TrackRow: Equatable {

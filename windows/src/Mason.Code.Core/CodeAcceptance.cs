@@ -234,7 +234,8 @@ public static class CodeAcceptance
                 }
                 if (browser && c.Kind is not ("browser_layout" or "browser_canvas") && Regex.IsMatch(c.Expected ?? "", @"^(?:visible|true|passed|successfully displayed)$",RegexOptions.IgnoreCase) &&
                     !unit.Contains("\""+c.Expected+"\"",StringComparison.OrdinalIgnoreCase)) valid = false;
-                bool interaction = Regex.IsMatch(unit, @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
+                // Quoted text is what the page should say ("Tap counter"), not an action the user takes.
+                bool interaction = Regex.IsMatch(Regex.Replace(unit, @"""[^""]*""|“[^”]*”|'[^'\r\n]+'", ""), @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
                 if(browser && !exact.Contains(c) && !BrowserContract.CoversBehavior(unit,c.Steps??[]))valid=false;
                 if (!valid || c.Application!=null || !(page || document || test) || interaction && c.Kind is not ("browser_click" or "browser_flow") || c.Kind == "browser_click" && string.IsNullOrWhiteSpace(c.Target))
                     plan.Checks.Add(new(i+1, c.Feature ?? unit, "unverified", "", "", c.Kind == "unverified" && !string.IsNullOrWhiteSpace(c.Expected) ? c.Expected : reason));
@@ -248,9 +249,21 @@ public static class CodeAcceptance
                     plan.Checks.Add(new(i+1, plan.Units[i],"unverified","","",$"No acceptance assertion covers the requested literal '{literal}'."));
             }
         }
+        // A requirement that already has a check Mason can run is covered: the planner's "needs a measurable criterion"
+        // placeholder for it would only fail a working page. Notes that name a specific gap stay.
+        for (int u = 1; u <= plan.Units.Length; u++)
+            if (plan.Checks.Any(c => c.Unit == u && c.Kind != "unverified"))
+                plan.Checks.RemoveAll(c => c.Unit == u && c.Kind == "unverified" && (c.Expected == reason || c.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal)));
+        // The same observation planned under several requirements is checked once.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        plan.Checks = plan.Checks.Where(c => c.Kind == "unverified" || seen.Add(c.Kind + "|" + c.Path + "|" + c.Target + "|" + c.Expected + "|" + JsonSerializer.Serialize(c.Steps))).ToList();
         plan.LiteralRequirements=exact.Count==plan.Units.Length && plan.Checks.Count==exact.Count && plan.Checks.All(exact.Contains);
         return plan;
     }
+
+    /// <summary>How many clicks a click check makes: a bare number 2–20 as the expected result is a count reached by that many clicks.</summary>
+    public static int ClicksFor(string expected) =>
+        int.TryParse(expected.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) && n is >= 2 and <= 20 ? n : 1;
 
     // For fully specified observable requirements bind the user's literal directly. Anchor the
     // entire clause so an additional condition can never disappear into a loosely matched prefix.

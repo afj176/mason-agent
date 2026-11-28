@@ -682,6 +682,7 @@ void MainWindow::refresh() {
         RunProgress last;
         last.caught = static_cast<int>(turn.caught.size());
         last.checks_total = turn.checks ? static_cast<int>(turn.checks->results.size()) : turn.planned_checks;
+        last.checked = turn.checks.has_value();
         if (turn.checks) last.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
         last.tokens_per_second = session->tokens_per_second;
         last.prompt_tokens = session->prompt_tokens;

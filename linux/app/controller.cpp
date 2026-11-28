@@ -1234,6 +1234,11 @@ void Controller::refresh_models(bool start_last_if_needed) {
     model_task("Looking for models on this computer…", [this, start_last_if_needed](const auto&, const CancelToken&) -> std::function<void()> {
         std::vector<RunningServer> found = detect_servers();
         std::vector<LocalModel> files = scan_models();
+        // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
+        try {
+            abilities::fetch_cards(files);
+        } catch (const std::exception&) {
+        }
         // Metadata only: headers are read, never the weights.
         std::map<std::string, MemoryProfile> read;
         for (const LocalModel& model : files) read[model.path] = read_profile(model);

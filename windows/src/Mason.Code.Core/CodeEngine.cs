@@ -152,7 +152,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
         // Read-only calls since the workspace last changed, by operation: the last result and how many times in a row it came back the same.
         // Catches a model that cycles list/read/read/list/read/read… with nothing changing, which the back-to-back streak cannot see.
         var unchangedReads = new Dictionary<string, (string Result, int Count)>(StringComparer.Ordinal);
-        int repeatTimes = 0;
+        int repeatTimes = 0, unchangedRepairs = 0;
         // Set when every feature check passed but the model could not design the extra independent browser tests.
         string? reviewIncomplete = null;
         string IndependentReviewIncomplete(int passed) =>
@@ -687,6 +687,17 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     session.State="Blocked";endCode=CodeRunEnding.Blocked;session.Detail="Validation blocked · "+failure.Summary+" Completed files are retained; automatic retries stopped.";
                     Save();return;
+                }
+                // Handed a failed check, the model sent the file back unchanged: it holds the page is right. Asking again only
+                // loops, so the run stops and says plainly that the model and Mason's checks disagree.
+                if(repairingAcceptance && acceptance!=null && activity.State=="Failed" && action.Tool is "replace_file" or "edit_file" or "apply_edits" &&
+                    activity.Result.Contains("makes no change",StringComparison.Ordinal) && ++unchangedRepairs>=2)
+                {
+                    var failing=acceptance.Results.FirstOrDefault(r=>!r.Passed && CodeAcceptance.Ran(r));
+                    session.State="Needs verification";
+                    session.Detail="The model left the page as it was after Mason's checks failed, so they disagree."+
+                        (failing!=null?" Still failing: "+CodeAcceptance.ReceiptLine(failing):"")+" Look at the page, or send a message to continue.";
+                    turn.Text=session.Detail;session.LiveMessage="";Save();return;
                 }
                 if(activity.State=="Skipped")
                 {

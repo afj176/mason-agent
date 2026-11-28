@@ -97,6 +97,6 @@ std::vector<FeedEntry> feed(const std::vector<Scene>& scenes, const std::vector<
 std::string end_facts(size_t files, int added, int removed, int commands, size_t steps);
 /// What Mason's own checks came to for a request: "2 of 3 checks passed", or "3 checks not run · the request stopped
 /// before checking" when it planned checks and stopped before running them. Empty when it planned none.
-std::string checks_line(const Turn& turn);
+std::string checks_line(const Turn& turn, bool running = false);
 
 }  // namespace mason::scenes

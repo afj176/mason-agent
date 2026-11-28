@@ -631,7 +631,7 @@ internal sealed partial class Interactive
             case "/import": Import(rest); return true;
             case "/schedule" or "/schedules": await Schedule(rest); return true;
             case "/generation": Generation(rest); return true;
-            case "/roles" or "/role": Roles(rest); return true;
+            case "/roles" or "/role": await Roles(rest); return true;
             case "/task" or "/tasks": TaskCommand(rest); return true;
             case "/experiment" or "/experiments": await Experiment(rest); return true;
             case "/milestone" or "/milestones": await Milestone(rest); return true;

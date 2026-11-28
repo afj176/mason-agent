@@ -11,6 +11,10 @@ public sealed partial class MainWindow
 {
     /// <summary>Forgets cached declarations, so a model started since shows what its server declared.</summary>
     Action? refreshDeclarations;
+    /// <summary>The library's models (set when Models is built), for the image-model chooser.</summary>
+    Func<LocalModel[]>? libraryModels;
+    /// <summary>Starts a library model with its suggested context and returns its saved connection, or null.</summary>
+    Func<LocalModel, Task<AiEndpointProfile?>>? startLibraryModel;
 
     static TextBlock SectionLabel(string text) { var t = Text(text, 14); t.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; return t; }
 
@@ -103,26 +107,39 @@ public sealed partial class MainWindow
         var reads = ModelAbilities.ReadsImages(looking);
         if (reads == true) return false;
         List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { saved = []; }
-        var options = ModelAbilities.ImageModels(saved.Where(p => p.Id != looking.Id), job);
+        var lookingKey = ModelAbilities.KeyFor(looking);
+        var options = ModelAbilities.ImageModels(saved.Where(p => p.Id != looking.Id), libraryModels?.Invoke() ?? [], job).Where(o => o.Choice.Key != lookingKey).ToArray();
         var body = new StackPanel { Spacing = 10, MaxWidth = 460 };
         var why = Text(ModelAbilities.NoImagesLine(looking.DisplayName, reads), 14); why.TextWrapping = TextWrapping.Wrap; body.Children.Add(why);
         var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "This model doesn't read images", CloseButtonText = "Keep the current model" };
-        if (options.Length == 0) body.Children.Add(Muted("None of your saved models declares image input yet. Find one in Models · Discover.", 13));
+        if (options.Length == 0) body.Children.Add(Muted("None of your models declares image input yet. Find one in Models · Discover.", 13));
         else
         {
             body.Children.Add(Muted("Your models that read images", 12));
-            foreach (var (profile, record) in options)
+            var status = Muted("", 12); status.TextWrapping = TextWrapping.Wrap;
+            foreach (var (choice, profile, model) in options)
             {
                 var row = new Grid { ColumnSpacing = 10 };
                 row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 var facts = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-                facts.Children.Add(Text(profile.DisplayName, 14)); facts.Children.Add(Muted(record, 12));
+                facts.Children.Add(Text(choice.Name, 14)); facts.Children.Add(Muted(choice.Record + (choice.Local ? " · on this computer, starts when you use it" : ""), 12));
                 row.Children.Add(facts);
-                var chosen = profile;
-                var button = Button("Use", (_, _) => { use(chosen); dialog.Hide(); }); Grid.SetColumn(button, 1); row.Children.Add(button);
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, "Use " + profile.DisplayName);
+                Button? button = null;
+                button = Button("Use", async (_, _) =>
+                {
+                    if (profile != null) { use(profile); dialog.Hide(); return; }
+                    // A library model is started first, with its suggested context, then becomes the visual role.
+                    if (model == null || startLibraryModel == null) { status.Text = "Open Models once so Mason can start library models from here."; return; }
+                    // The dialog closes first: starting can ask questions of its own (CPU instead of GPU), and Models shows its progress.
+                    dialog.Hide();
+                    var started = await startLibraryModel(model);
+                    if (started != null) use(started);
+                });
+                Grid.SetColumn(button, 1); row.Children.Add(button);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, "Use " + choice.Name);
                 body.Children.Add(row);
             }
+            body.Children.Add(status);
         }
         dialog.Content = new ScrollViewer { Content = body, MaxHeight = 420 };
         await dialog.ShowAsync();

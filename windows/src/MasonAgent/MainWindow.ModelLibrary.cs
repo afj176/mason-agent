@@ -309,7 +309,7 @@ public sealed partial class MainWindow
         }
         string CardFit(LocalModel model)
         {
-            if(!model.Launchable || modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning))return "";
+            if(!model.Launchable || startupModel?.Path==model.Path || modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning))return "";
             return ModelMemory.Assess(memoryProfiles.GetValueOrDefault(model.Path),gpuSample,2048).Summary+(model.Task=="Chat"?" · up to 2K context":"");
         }
         void UpdateFit()
@@ -323,7 +323,9 @@ public sealed partial class MainWindow
             if(model==null || !model.Launchable)return;
             var profile=memoryProfiles.GetValueOrDefault(model.Path);
             var record=chat?ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(model)):null;
-            bool live=modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning);
+            // While it starts, the model is already taking GPU memory, so free memory is no longer a fair test of its fit.
+            bool starting=startupModel!=null&&startupModel.Path.Equals(model.Path,StringComparison.OrdinalIgnoreCase);
+            bool live=starting||modelServing.Running.Any(x=>x.Model.Path==model.Path&&x.Owner.IsRunning);
             bool cpu=device.SelectedIndex==1;
             if(chat)
             {
@@ -346,10 +348,10 @@ public sealed partial class MainWindow
             var fit=ModelMemory.Assess(profile,gpuSample,tokensShown);
             var tone=live||cpu?FitTone.Muted:ModelLadder.Tone(fit);
             fitDot.Style=Token(ToneDot(tone));fitFill.Style=Token(ToneFill(tone));
-            fitTitle.Text=live?"Running · memory is already in use":cpu?"CPU · system RAM":fit.State;
+            fitTitle.Text=starting?"Starting · its memory is being loaded":live?"Running · memory is already in use":cpu?"CPU · system RAM":fit.State;
             fitDevice.Text=cpu||live?"":ModelLadder.Device(gpuSample);
             Bar(live||cpu||fit.FreeGiB is not >0||fit.HighGiB is not {} high?0:high/fit.FreeGiB.Value);
-            fitDetail.Text=live?"The free memory reading already includes this model. Stop it before estimating a new load.":ModelLadder.Detail(fit,tokensShown,model.Architecture,cpu);
+            fitDetail.Text=starting?"Free memory now includes what this model has loaded so far, so fit is not judged until it is running. The memory it takes is measured when it starts.":live?"The free memory reading already includes this model. Stop it before estimating a new load.":ModelLadder.Detail(fit,tokensShown,model.Architecture,cpu);
             if(!chat)fitDetail.Text=fitDetail.Text.Replace(" at 512 "," at 512 input tokens ");
             var suggested=ModelMemory.Recommend(profile,gpuSample,record);
             recommendation.Text=suggested.Text;
@@ -438,6 +440,10 @@ public sealed partial class MainWindow
                 result=result with{Models=result.Models.Select(DownloadIdentity).ToArray()};
                 var profiles=await Task.Run(()=>result.Models.Where(x=>x.Launchable).ToDictionary(x=>x.Path,x=>ModelMemory.Read(x,ct.Token),StringComparer.OrdinalIgnoreCase),ct.Token);
                 refreshDeclarations?.Invoke();memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();
+                // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept, so their
+                // card tags and specialty show like a Mason download's.
+                var cardRepos=ModelAbilities.ReposWithoutCards(discovered.Where(m=>m.Task=="Chat"));
+                if(cardRepos.Length>0)_=Task.Run(async()=>{try{using var http=new HttpClient();if(await ModelCards.FetchMissing(http,Store.Root,cardRepos,CancellationToken.None)>0)DispatcherQueue.TryEnqueue(()=>{refreshDeclarations?.Invoke();Render();Selection();});}catch(Exception e) when(e is HttpRequestException or IOException or UnauthorizedAccessException){}});
                 activity.Severity=result.Limited || result.Notes.Length>0 ? InfoBarSeverity.Warning : InfoBarSeverity.Success;
                 activity.Message=$"Found {result.Models.Length} models · inspected {result.FilesSeen:N0} entries · {result.At.ToLocalTime():t}. "+(result.Limited?"Scan limit reached; add narrower folders for a complete inventory. ":"")+(result.Notes.Length>0?$"{result.Notes.Length} access/link notes. ":"")+"No weights loaded.";
                 scanNotes.Text=$"Inspected {result.FilesSeen:N0} entries in {roots.Length} configured folders.\n"+string.Join("\n",roots.Select(x=>$"{x.Name}: {x.Path}"))+"\n"+string.Join("\n",result.Notes);
@@ -463,7 +469,8 @@ public sealed partial class MainWindow
         LocalModel DownloadIdentity(LocalModel model)
         {
             var job=ModelDownloadFolders.Owner(CompletedDownloads(),model.Path);
-            return job==null?model:model with{Name=job.Repository.Split('/').Last()+(job.Format=="GGUF"?" · "+Path.GetFileNameWithoutExtension(model.Path):""),Source=job.Repository};
+            // One clean name from the file ("gemma-4-26B-A4B-it · UD-Q4_K_M"); the repository id is the subtitle.
+            return job==null?model:model with{Name=job.Format=="GGUF"||model.Path.EndsWith(".gguf",StringComparison.OrdinalIgnoreCase)?ModelNames.FromFile(Path.GetFileName(model.Path)):job.Repository.Split('/').Last(),Source=job.Repository};
         }
         var runtimeStatus=Text("Choose existing runtimes here. GPTQ/AWQ has a separate optional setup.",12);
         async Task PickRuntime(bool isPython)
@@ -475,12 +482,14 @@ public sealed partial class MainWindow
         }
         var runtimeSettings=new Expander { Header="Runtime setup",HorizontalAlignment=HorizontalAlignment.Stretch,
             Content=Stack(runtimeStatus,llama,Button("Choose llama-server.exe",async(_,_)=>await PickRuntime(false)),embedGguf,python,Button("Choose Python runtime",async(_,_)=>await PickRuntime(true)),Button("Quantized model setup",(_,_)=>{ShowView(2);if(quantizedSetup!=null){quantizedSetup.IsExpanded=true;selectRuntime?.Invoke(2);}})) };
-        start=Button("Start & connect",async(_,_)=>
+        // Starts the selected model with the context and device shown; also used by "Use" in the image-model chooser (B6).
+        async Task<ServedModel?> StartSelected()
         {
-            if((list.SelectedItem as LibraryEntry)?.File is not ModelLibraryCard card || aiOperation!=null)return;var m=card.Model;
-            if(m.Format=="GGUF"&&runtimeFacts.Loads(m.Architecture)==false){activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Message=$"llama.cpp {runtimeFacts.BuildLabel} can't load the “{m.Architecture}” architecture. Update llama.cpp in Runtimes, then start again.";ShowView(2);selectRuntime?.Invoke(0);return;}
-            try{ReloadRuntimePaths();}catch(Exception error){await Notice("Model settings","Could not reload saved runtime paths: "+error.Message);return;}
-            if(!readable){await Notice("Model settings","Repair the unreadable model settings before starting a server.");return;}
+            ServedModel? startedServed=null;
+            if((list.SelectedItem as LibraryEntry)?.File is not ModelLibraryCard card || aiOperation!=null)return startedServed;var m=card.Model;
+            if(m.Format=="GGUF"&&runtimeFacts.Loads(m.Architecture)==false){activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Message=$"llama.cpp {runtimeFacts.BuildLabel} can't load the “{m.Architecture}” architecture. Update llama.cpp in Runtimes, then start again.";ShowView(2);selectRuntime?.Invoke(0);return startedServed;}
+            try{ReloadRuntimePaths();}catch(Exception error){await Notice("Model settings","Could not reload saved runtime paths: "+error.Message);return startedServed;}
+            if(!readable){await Notice("Model settings","Repair the unreadable model settings before starting a server.");return startedServed;}
             if (!ModelServing.HasRuntime(m, settings))
             {
                 bool quantized = ModelAdapters.IsQuantized(m);
@@ -490,9 +499,9 @@ public sealed partial class MainWindow
                 activity.Severity = InfoBarSeverity.Informational;
                 activity.Message = "Choose or prepare a runtime for " + card.Title + ", then return to Library to start it.";
                 activity.IsOpen = true;
-                return;
+                return startedServed;
             }
-            else if(!File.Exists(ModelAdapters.UsesPython(m) ? python.Text : llama.Text)){runtimeSettings.IsExpanded=true;await PickRuntime(ModelAdapters.UsesPython(m));Selection();return;}
+            else if(!File.Exists(ModelAdapters.UsesPython(m) ? python.Text : llama.Text)){runtimeSettings.IsExpanded=true;await PickRuntime(ModelAdapters.UsesPython(m));Selection();return startedServed;}
             using var ct=new CancellationTokenSource();activity.IsOpen=false;aiOperation=ct;start!.IsEnabled=false;scanProgress.Visibility=Visibility.Visible;if(cancelScan!=null)cancelScan.Visibility=Visibility.Visible;activity.Severity=InfoBarSeverity.Informational;activity.Message="Starting "+card.Title+"… Checking the server before saving its connection.";
             startupCancel.IsEnabled=true;startupAt=DateTimeOffset.UtcNow;startupElapsed.Text="Elapsed · 00:00";startupClock.Start();startupStage=0;foreach(var (label,index) in new[]{"Inspect","Load","Check","Ready"}.Select((label,index)=>(label,index)))startupStages.Label(index,label);startupStages.Set(0);startupHud.Visibility=Visibility.Visible;startupDetail.Text="Inspecting · "+card.Title;startupProgress.Visibility=Visibility.Visible;startupProgress.IsIndeterminate=Fluent.MotionOn;
             startupChatProfile = null; startupChat.Visibility = Visibility.Collapsed;
@@ -526,6 +535,7 @@ public sealed partial class MainWindow
                 }
                 catch { modelServing.Stop(served);throw; }
                 aiSessionKeys[served.Profile.Id]="";ProfilesChanged();Render();
+                startedServed=served;
                 var probe=served.Profile.Checks.Last();activity.Severity=probe.State=="Passed"?InfoBarSeverity.Success:InfoBarSeverity.Warning;
                 activity.Message=probe.State!="Passed"?$"Server started, but {m.Task.ToLowerInvariant()} needs attention: {probe.Detail}":m.Task switch{"Embeddings"=>"Code search ready · the agent can now search this project by meaning. Assign it in Code → Model roles if you run more than one.","Reranking"=>"Reranker ready · the agent's code search results are now reordered by relevance.",_=>$"Ready for the agent · {served.Profile.Endpoint}. Choose it in Code or Chat."};
                 startupDetail.Text=activity.Message;selectedStatus.Text="Connection: "+served.Profile.Name;running.SelectedItem=served;
@@ -533,7 +543,20 @@ public sealed partial class MainWindow
             }
             catch(Exception e){startupStages.Set(startupStage);startupStages.Label(Math.Min(3,startupStage),(new[]{"Inspect","Load","Check","Ready"})[Math.Min(3,startupStage)]+(e is OperationCanceledException?" stopped":" failed"));activity.IsOpen=true;activity.Severity=e is OperationCanceledException?InfoBarSeverity.Warning:InfoBarSeverity.Error;activity.Message=e is OperationCanceledException?"Startup cancelled; the owned process tree was stopped.":"Could not start model: "+e.Message;startupDetail.Text=activity.Message;}
             finally{refreshDeclarations?.Invoke();startupModel=null;startupCancel.IsEnabled=false;startupClock.Stop();startupProgress.Visibility=Visibility.Collapsed;aiOperation=null;device.IsEnabled=true;ladder.IsEnabled=true;scanProgress.Visibility=Visibility.Collapsed;if(cancelScan!=null)cancelScan.Visibility=Visibility.Collapsed;Render();Selection();}
-        },true);
+            return startedServed;
+        }
+        start=Button("Start & connect",async(_,_)=>await StartSelected(),true);
+        libraryModels=()=>discovered;
+        startLibraryModel=async m=>
+        {
+            if(aiOperation!=null)return null;
+            search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;Render();
+            list.SelectedItem=(list.ItemsSource as IEnumerable<LibraryEntry>)?.FirstOrDefault(e=>e.File?.Model.Path.Equals(m.Path,StringComparison.OrdinalIgnoreCase)==true);
+            if(list.SelectedItem==null)return null;
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,ModelRecords.Find(Store.Root,ModelAbilities.KeyFor(m)));
+            ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;
+            return (await StartSelected())?.Profile;
+        };
         var library=new Grid { ColumnSpacing=12,RowSpacing=12 };
         library.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});library.RowDefinitions.Add(new(){Height=new GridLength(0)});
         library.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});library.ColumnDefinitions.Add(new(){Width=new GridLength(370)});

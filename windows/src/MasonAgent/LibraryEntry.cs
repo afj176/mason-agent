@@ -30,5 +30,5 @@ public sealed class LibraryEntry(ModelLibraryCard? file,AiEndpointProfile? conne
     public string StatusDetail=>File?.StatusDetail??Connection!.Health.TrimStart('●','○',' ')+" · "+Connection.Endpoint;
     public Microsoft.UI.Xaml.Media.SolidColorBrush StatusInk=>ModelTones.InkBrush(StatusTone,Dark);
     public Microsoft.UI.Xaml.Media.SolidColorBrush StatusFill=>ModelTones.FillBrush(StatusTone,Dark);
-    public string Subtitle=>File!=null?File.Facts:"Saved connection · "+Connection!.Model;
+    public string Subtitle=>File!=null?File.Subtitle:"Saved connection · "+Connection!.Model;
 }

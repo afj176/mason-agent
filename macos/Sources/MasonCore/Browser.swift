@@ -362,7 +362,7 @@ public enum BrowserCheck {
         let server = try Server(workspace: workspace, backend: backend)
         defer { server.stop() }
         let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: profile) }
+        defer { removeIfPresent(profile) }
         var query = URLComponents()
         query.queryItems = [URLQueryItem(name: "page", value: "/" + page), URLQueryItem(name: "steps", value: encoded)]
         let address = "http://127.0.0.1:\(server.port)/__mason/harness?" + (query.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
@@ -370,9 +370,9 @@ public enum BrowserCheck {
         // Software WebGL (SwiftShader) needs an explicit opt-in on recent Chromium once the GPU is off; the pages are
         // the project's own, served locally, and the network is blocked, so canvas checks can draw.
         // Animation frames are not held to the display rate, so a canvas has drawn by the time it is sampled.
-        let arguments = ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--disable-frame-rate-limit", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
-                         "--user-data-dir=" + profile.path, "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
-                         "--virtual-time-budget=20000"] + (screenshot.map { ["--screenshot=" + $0.path] } ?? []) + ["--dump-dom", address]
+        // The result comes from a run that only dumps the page. A picture, when asked for, is taken by a second run of
+        // its own afterwards, so a browser that is slow to write a picture can never cost the check its result.
+        let arguments = browserArguments(profile: profile) + ["--dump-dom", address]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: browser)
         process.arguments = arguments
@@ -419,7 +419,42 @@ public enum BrowserCheck {
         result.errors = object["errors"] as? [String] ?? []
         result.controls = object["controls"] as? [String] ?? []
         result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
+        if let screenshot { await capture(browser: browser, address: address, to: screenshot) }
         return result
+    }
+
+    /// The flags every run uses: no profile, no extensions, no first-run screens, and no name resolves except this
+    /// computer. Software WebGL (SwiftShader) needs an explicit opt-in on recent Chromium once the GPU is off; the pages
+    /// are the project's own, served locally, and the network is blocked, so canvas checks can draw. Animation frames
+    /// are not held to the display rate, so a canvas has drawn by the time it is sampled.
+    static func browserArguments(profile: URL) -> [String] {
+        ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--disable-frame-rate-limit", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--mute-audio",
+         "--user-data-dir=" + profile.path, "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900", "--virtual-time-budget=20000"]
+    }
+
+    /// Takes a picture of the page after the same steps, in a browser run of its own with a fresh profile. It waits up
+    /// to 30 seconds; a picture that does not come is simply missing.
+    static func capture(browser: String, address: String, to picture: URL) async {
+        let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
+        defer { removeIfPresent(profile) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: browser)
+        process.arguments = browserArguments(profile: profile) + ["--screenshot=" + picture.path, address]
+        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return }
+        let deadline = Date().addingTimeInterval(30)
+        while process.isRunning, Date() < deadline, !Task.isCancelled { try? await Task.sleep(nanoseconds: 100_000_000) }
+        if process.isRunning {
+            process.terminate()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
+    }
+
+    /// Removes a file or folder that may already be gone; a missing one is not an error.
+    static func removeIfPresent(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do { try FileManager.default.removeItem(at: url) } catch {}
     }
 
     /// The result as the model reads it.

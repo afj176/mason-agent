@@ -26,6 +26,7 @@ struct ApprovalRequest {
 struct RunProgress {
     int caught = 0;                       ///< Entries on this request's "Mason caught" ledger.
     int checks_passed = 0, checks_total = 0;  ///< Mason's own checks, when it planned any.
+    bool checked = false;                 ///< The checks have run at least once; until then they are only planned.
     double tokens_per_second = 0;         ///< Of the latest reply, when the server reported it.
     int prompt_tokens = 0, window = 0;    ///< Context used by the latest request, and the model's window (0 when unknown).
     /// "Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K": the parts that are known.

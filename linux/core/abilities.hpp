@@ -68,6 +68,13 @@ DeclaredAbilities known(const LocalModel& model, const fs::path& home = data_hom
 void save_download(const fs::path& home, const fs::path& file, const HubRepository& repository);
 /// The card saved for a downloaded file: task and tags, or nothing.
 std::optional<std::pair<std::string, std::vector<std::string>>> card_of(const fs::path& file, const fs::path& home = data_home());
+/// The card of a Hugging Face repository, as fetched once and kept in model-cards.json: task and tags, or nothing
+/// when it was never fetched or the repository had no card.
+std::optional<std::pair<std::string, std::vector<std::string>>> cached_card(const std::string& repository, const fs::path& home = data_home());
+/// Fetches, once each, the cards of local models whose folder names their Hugging Face repository (Mason's downloads
+/// and the Hugging Face cache, "models--<org>--<name>"). `fetch` returns the repository's API entry; left empty it
+/// asks Hugging Face. A repository that could not be read is remembered too, so it is not asked again.
+void fetch_cards(const std::vector<LocalModel>& models, const fs::path& home = data_home(), const std::function<json(const std::string&)>& fetch = nullptr);
 /// Up to `limit` tags that say what a model is for, in words ("OCR", "documents"), skipping format, licence, region and base-model tags.
 std::vector<std::string> meaningful_tags(const std::string& pipeline_tag, const std::vector<std::string>& tags, size_t limit = 3);
 /// The card declares a specialty that is not coding or chat (OCR, speech, embeddings): such a model is not counted as ready for coding.
