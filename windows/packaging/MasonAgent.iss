@@ -36,6 +36,8 @@ RestartApplications=no
 UninstallDisplayIcon={app}\MasonAgent.exe
 ; Setup tells running programs that PATH changed, so new terminals see the mason command at once.
 ChangesEnvironment=yes
+; Setup tells Explorer that icons may have changed, so an upgrade that brings a new app icon reaches the Start menu.
+ChangesAssociations=yes
 [Messages]
 WelcomeLabel2=This installs [name/ver] for your Windows account only. No administrator rights are needed.%n%nMason Agent is a coding agent that works with models running on this PC.
 FinishedLabel=Setup has finished installing [name]. If you added the mason command to PATH, open a new terminal and type mason to use it there.
@@ -50,6 +52,10 @@ Source: "art\*.png"; Flags: dontcopy
 [Icons]
 Name: "{group}\Mason Agent"; Filename: "{app}\MasonAgent.exe"; AppUserModelID: "MasonAgent.Desktop"
 [Run]
+; A taskbar pin keeps the icon it was pinned with in this account's icon cache; without a refresh, a pin made before
+; the icon changed shows the old one in its menu. ie4uinit -show rebuilds this account's icon cache; it needs no
+; administrator rights and changes nothing else.
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated skipifdoesntexist
 ; Opened through Explorer, not by Setup itself. Inno Setup 6 passes Setup's RedirectionGuard protection on to programs
 ; it starts, and with it Windows refuses the junctions and symlinks model folders use (error 448, "untrusted mount
 ; point"): Models would report "Windows blocked access through local model links" until Mason was reopened from Start.
