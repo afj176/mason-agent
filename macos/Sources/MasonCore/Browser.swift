@@ -361,8 +361,6 @@ public enum BrowserCheck {
         let encoded = try JSONSerialization.data(withJSONObject: steps).base64EncodedString()
         let server = try Server(workspace: workspace, backend: backend)
         defer { server.stop() }
-        let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
-        defer { removeIfPresent(profile) }
         var query = URLComponents()
         query.queryItems = [URLQueryItem(name: "page", value: "/" + page), URLQueryItem(name: "steps", value: encoded)]
         let address = "http://127.0.0.1:\(server.port)/__mason/harness?" + (query.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
@@ -372,6 +370,36 @@ public enum BrowserCheck {
         // Animation frames are not held to the display rate, so a canvas has drawn by the time it is sampled.
         // The result comes from a run that only dumps the page. A picture, when asked for, is taken by a second run of
         // its own afterwards, so a browser that is slow to write a picture can never cost the check its result.
+        // A headless browser now and then hangs before it loads the page, more often on a busy computer. When the
+        // project's own files are served, which have no state to change, one fresh browser is tried before the page is
+        // reported as not loading. An application under test is not retried: steps that already ran against it could
+        // run twice.
+        var dom = ""
+        for _ in 0..<(backend == nil ? 2 : 1) {
+            let (output, timedOut) = try await dumpPage(browser: browser, address: address)
+            dom = output
+            if dom.contains(":MASON") || !timedOut { break }
+        }
+        guard let start = dom.range(of: "MASON:"), let end = dom.range(of: ":MASON", range: start.upperBound..<dom.endIndex),
+              let json = Data(base64Encoded: String(dom[start.upperBound..<end.lowerBound])), let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else {
+            throw MasonError("The browser gave no result for \(page). It may have been stopped, or it could not load the page.")
+        }
+        var result = Result()
+        result.title = object["title"] as? String ?? ""
+        result.text = object["text"] as? String ?? ""
+        result.errors = object["errors"] as? [String] ?? []
+        result.controls = object["controls"] as? [String] ?? []
+        result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
+        if let screenshot { await capture(browser: browser, address: address, to: screenshot) }
+        return result
+    }
+
+    /// One browser run, with a fresh profile, that dumps the page. Returns what the browser wrote and whether it was
+    /// stopped at the 45-second limit.
+    static func dumpPage(browser: String, address: String) async throws -> (String, Bool) {
+        let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
+        defer { removeIfPresent(profile) }
+        let began = Date()
         let arguments = browserArguments(profile: profile) + ["--dump-dom", address]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: browser)
@@ -409,18 +437,7 @@ public enum BrowserCheck {
         while process.isRunning, Date() < gone { try? await Task.sleep(nanoseconds: 50_000_000) }
         try Task.checkCancellation()
         let dom = collected.snapshot().0
-        guard let start = dom.range(of: "MASON:"), let end = dom.range(of: ":MASON", range: start.upperBound..<dom.endIndex),
-              let json = Data(base64Encoded: String(dom[start.upperBound..<end.lowerBound])), let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else {
-            throw MasonError("The browser gave no result for \(page). It may have been stopped, or it could not load the page.")
-        }
-        var result = Result()
-        result.title = object["title"] as? String ?? ""
-        result.text = object["text"] as? String ?? ""
-        result.errors = object["errors"] as? [String] ?? []
-        result.controls = object["controls"] as? [String] ?? []
-        result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
-        if let screenshot { await capture(browser: browser, address: address, to: screenshot) }
-        return result
+        return (dom, !dom.contains(":MASON") && Date().timeIntervalSince(began) >= 44)
     }
 
     /// The flags every run uses: no profile, no extensions, no first-run screens, and no name resolves except this

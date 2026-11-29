@@ -378,13 +378,20 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     if (!steps.is_array() || steps.size() > 40) throw Error("steps must be a list of at most 40 steps.");
 
     Server server(workspace, backend);
-    const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
     struct Cleanup {
         fs::path folder;
         ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
-    } cleanup{profile};
+    };
     const std::string address = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/harness?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&steps=" +
                                 replace_all(replace_all(base64(steps.dump()), "+", "%2B"), "=", "%3D");
+    // A headless browser now and then hangs before it loads the page, more often on a busy computer. When the project's
+    // own files are served, which have no state to change, one fresh browser is tried before the page is reported as
+    // not loading. An application under test is not retried: steps that already ran against it could run twice.
+    json object;
+    bool stopped = false;
+    for (int attempt = 0; attempt < (backend ? 1 : 2); ++attempt) {
+    const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
+    const Cleanup cleanup{profile};
     // No profile, no extensions, no first-run screens, and no name resolves except this computer.
     std::vector<std::string> arguments = {program, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
                                           "--mute-audio", "--user-data-dir=" + profile.string(), "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", "--window-size=1320,900",
@@ -414,7 +421,7 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     close(out[1]);
     std::string dom;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-    bool stopped = false;
+    stopped = false;
     char buffer[8192];
     while (true) {
         pollfd waiting{out[0], POLLIN, 0};
@@ -433,7 +440,9 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
 
     const size_t start = dom.find("MASON:");
     const size_t end = start == std::string::npos ? std::string::npos : dom.find(":MASON", start + 6);
-    const json object = end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+    object = end == std::string::npos ? json() : json::parse(unbase64(dom.substr(start + 6, end - start - 6)), nullptr, false);
+    if (object.is_object() || !stopped) break;
+    }
     if (!object.is_object()) {
         throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within 45 seconds." : ". It may have been stopped, or it could not load the page."));
     }
