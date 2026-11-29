@@ -18,3 +18,5 @@ linux/** text eol=lf
 macos/**/*.png binary
 linux/**/*.png binary
 *.icns binary
+# Shared data is compared byte for byte on every platform.
+shared/** text eol=lf

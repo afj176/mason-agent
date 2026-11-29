@@ -310,7 +310,7 @@ struct ReplacedChecks: View {
 struct TurnChecks: View {
     @EnvironmentObject var model: AppModel
     let turn: Turn
-    let receipt: DerivedReceipt
+    let receipt: DerivedReceipt?
     let live: Bool
 
     var card: CheckWords.Card {
@@ -321,7 +321,7 @@ struct TurnChecks: View {
             state = CheckWords.state(of: session)
             detail = session.detail
         }
-        return CheckWords.build(receipt, state: state, detail: detail, running: live)
+        return CheckWords.build(receipt, proof: turn.testProof, state: state, detail: detail, running: live)
     }
 
     var caught: Int { live ? model.liveCaught.count : (turn.caught?.count ?? 0) }

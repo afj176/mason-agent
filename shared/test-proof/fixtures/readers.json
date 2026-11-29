@@ -1,0 +1,139 @@
+{
+  "about": "Each case: a reader, the documents it reads (report files or command output), and the results every platform must produce, in any order. 'file' and 'message' are checked only when given; 'message' is a substring.",
+  "cases": [
+    {
+      "name": "pytest JUnit with a failure, an error and a skip",
+      "reader": "junit",
+      "documents": ["<?xml version=\"1.0\" encoding=\"utf-8\"?><testsuites><testsuite name=\"pytest\" tests=\"4\"><testcase classname=\"tests.test_calc\" name=\"test_total\" time=\"0.001\" /><testcase classname=\"tests.test_calc\" name=\"test_discount\" time=\"0.002\"><failure message=\"assert 90 == 80\">def test_discount():\n&gt;       assert discount(100) == 80</failure></testcase><testcase classname=\"tests.test_calc\" name=\"test_boom\"><error message=\"collection failed\">ImportError</error></testcase><testcase classname=\"tests.test_calc\" name=\"test_later\"><skipped message=\"not yet\" /></testcase></testsuite></testsuites>"],
+      "expected": [
+        {"id": "tests.test_calc.test_total", "outcome": "passed"},
+        {"id": "tests.test_calc.test_discount", "outcome": "failed", "message": "assert 90 == 80"},
+        {"id": "tests.test_calc.test_boom", "outcome": "failed"},
+        {"id": "tests.test_calc.test_later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "JUnit from several files, with a file attribute and output around the XML",
+      "reader": "junit",
+      "documents": ["Running tests\n<testsuite><testcase classname=\"com.shop.CartTest\" name=\"addsItem\" file=\"src/test/java/com/shop/CartTest.java\"/></testsuite>",
+                    "<testsuite><testcase classname=\"com.shop.CartTest\" name=\"addsItem\"><failure>expected 1</failure></testcase><testcase name=\"bare\"/></testsuite>"],
+      "expected": [
+        {"id": "com.shop.CartTest.addsItem", "outcome": "failed", "message": "expected 1"},
+        {"id": "bare", "outcome": "passed"}
+      ]
+    },
+    {
+      "name": "dotnet TRX",
+      "reader": "trx",
+      "documents": ["<?xml version=\"1.0\" encoding=\"utf-8\"?><TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testName=\"Shop.Tests.CartTests.AddsItem\" outcome=\"Passed\" /><UnitTestResult testName=\"Shop.Tests.CartTests.Totals\" outcome=\"Failed\"><Output><ErrorInfo><Message>Assert.Equal() Failure: Expected 3, Actual 2</Message></ErrorInfo></Output></UnitTestResult><UnitTestResult testName=\"Shop.Tests.CartTests.Later\" outcome=\"NotExecuted\" /></Results></TestRun>"],
+      "expected": [
+        {"id": "Shop.Tests.CartTests.AddsItem", "outcome": "passed"},
+        {"id": "Shop.Tests.CartTests.Totals", "outcome": "failed", "message": "Expected 3, Actual 2"},
+        {"id": "Shop.Tests.CartTests.Later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "TAP from AVA and Bats",
+      "reader": "tap",
+      "documents": ["TAP version 13\nok 1 - cart › adds an item\nnot ok 2 - cart › totals\n  ---\n  ...\nok 3 - later # SKIP not yet\nok 4 sums without a dash\n1..4\n"],
+      "expected": [
+        {"id": "cart › adds an item", "outcome": "passed"},
+        {"id": "cart › totals", "outcome": "failed"},
+        {"id": "later", "outcome": "skipped"},
+        {"id": "sums without a dash", "outcome": "passed"}
+      ]
+    },
+    {
+      "name": "go test -json",
+      "reader": "go-json",
+      "documents": ["{\"Action\":\"run\",\"Package\":\"example.com/shop\",\"Test\":\"TestTotal\"}\n{\"Action\":\"output\",\"Package\":\"example.com/shop\",\"Test\":\"TestTotal\",\"Output\":\"=== RUN   TestTotal\\n\"}\n{\"Action\":\"pass\",\"Package\":\"example.com/shop\",\"Test\":\"TestTotal\",\"Elapsed\":0}\n{\"Action\":\"output\",\"Package\":\"example.com/shop\",\"Test\":\"TestDiscount\",\"Output\":\"    shop_test.go:12: got 90, want 80\\n\"}\n{\"Action\":\"fail\",\"Package\":\"example.com/shop\",\"Test\":\"TestDiscount\",\"Elapsed\":0}\n{\"Action\":\"skip\",\"Package\":\"example.com/shop\",\"Test\":\"TestLater\",\"Elapsed\":0}\n{\"Action\":\"fail\",\"Package\":\"example.com/shop\",\"Elapsed\":0.01}\n"],
+      "expected": [
+        {"id": "example.com/shop/TestTotal", "outcome": "passed"},
+        {"id": "example.com/shop/TestDiscount", "outcome": "failed", "message": "got 90, want 80"},
+        {"id": "example.com/shop/TestLater", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "dart test --reporter json",
+      "reader": "dart-json",
+      "documents": ["{\"type\":\"start\"}\n{\"type\":\"testStart\",\"test\":{\"id\":1,\"name\":\"loading test/cart_test.dart\",\"url\":null}}\n{\"type\":\"testDone\",\"testID\":1,\"result\":\"success\",\"hidden\":true}\n{\"type\":\"testStart\",\"test\":{\"id\":2,\"name\":\"cart adds an item\",\"url\":\"file:///work/test/cart_test.dart\"}}\n{\"type\":\"testDone\",\"testID\":2,\"result\":\"success\",\"skipped\":false,\"hidden\":false}\n{\"type\":\"testStart\",\"test\":{\"id\":3,\"name\":\"cart totals\",\"url\":\"file:///work/test/cart_test.dart\"}}\n{\"type\":\"error\",\"testID\":3,\"error\":\"Expected: <3>\\n  Actual: <2>\"}\n{\"type\":\"testDone\",\"testID\":3,\"result\":\"failure\",\"skipped\":false,\"hidden\":false}\n"],
+      "expected": [
+        {"id": "cart adds an item", "outcome": "passed"},
+        {"id": "cart totals", "outcome": "failed", "message": "Expected: <3>"}
+      ]
+    },
+    {
+      "name": "Jest --json",
+      "reader": "jest-json",
+      "documents": ["{\"numFailedTests\":1,\"testResults\":[{\"name\":\"/work/src/cart.test.js\",\"assertionResults\":[{\"fullName\":\"cart adds an item\",\"title\":\"adds an item\",\"status\":\"passed\",\"failureMessages\":[]},{\"fullName\":\"cart totals\",\"title\":\"totals\",\"status\":\"failed\",\"failureMessages\":[\"Error: expect(received).toBe(expected)\\nExpected: 3\\nReceived: 2\"]},{\"fullName\":\"cart later\",\"title\":\"later\",\"status\":\"pending\",\"failureMessages\":[]}]}]}"],
+      "expected": [
+        {"id": "cart adds an item", "outcome": "passed", "file": "/work/src/cart.test.js"},
+        {"id": "cart totals", "outcome": "failed", "message": "Expected: 3"},
+        {"id": "cart later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "RSpec --format json",
+      "reader": "rspec-json",
+      "documents": ["Run options: exclude {:slow=>true}\n{\"version\":\"3.13.0\",\"examples\":[{\"id\":\"./spec/cart_spec.rb[1:1]\",\"full_description\":\"Cart adds an item\",\"status\":\"passed\",\"file_path\":\"./spec/cart_spec.rb\"},{\"id\":\"./spec/cart_spec.rb[1:2]\",\"full_description\":\"Cart totals\",\"status\":\"failed\",\"file_path\":\"./spec/cart_spec.rb\",\"exception\":{\"class\":\"RSpec::Expectations::ExpectationNotMetError\",\"message\":\"expected: 3\\n     got: 2\"}},{\"id\":\"./spec/cart_spec.rb[1:3]\",\"full_description\":\"Cart later\",\"status\":\"pending\",\"file_path\":\"./spec/cart_spec.rb\"}]}"],
+      "expected": [
+        {"id": "Cart adds an item", "outcome": "passed", "file": "spec/cart_spec.rb"},
+        {"id": "Cart totals", "outcome": "failed", "message": "expected: 3"},
+        {"id": "Cart later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "cargo test output, with colour codes",
+      "reader": "cargo-text",
+      "documents": ["running 3 tests\ntest cart::tests::adds_an_item ... \u001b[32mok\u001b[0m\ntest cart::tests::totals ... FAILED\ntest cart::tests::later ... ignored\n\nfailures:\n"],
+      "expected": [
+        {"id": "cart::tests::adds_an_item", "outcome": "passed"},
+        {"id": "cart::tests::totals", "outcome": "failed"},
+        {"id": "cart::tests::later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "cargo nextest output",
+      "reader": "nextest-text",
+      "documents": ["    Starting 2 tests across 1 binary\n        PASS [   0.004s] shop cart::tests::adds_an_item\n        FAIL [   0.005s] shop cart::tests::totals\n        SKIP [         ] shop cart::tests::later\n"],
+      "expected": [
+        {"id": "shop cart::tests::adds_an_item", "outcome": "passed"},
+        {"id": "shop cart::tests::totals", "outcome": "failed"},
+        {"id": "shop cart::tests::later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "python -m unittest -v, old and new name forms",
+      "reader": "unittest-text",
+      "documents": ["test_total (tests.test_calc.CalcTest.test_total) ... ok\ntest_discount (tests.test_calc.CalcTest) ... FAIL\ntest_boom (tests.test_calc.CalcTest.test_boom) ... ERROR\ntest_later (tests.test_calc.CalcTest.test_later) ... skipped 'not yet'\n\n======\n"],
+      "expected": [
+        {"id": "tests.test_calc.CalcTest.test_total", "outcome": "passed", "file": "tests/test_calc.py"},
+        {"id": "tests.test_calc.CalcTest.test_discount", "outcome": "failed"},
+        {"id": "tests.test_calc.CalcTest.test_boom", "outcome": "failed"},
+        {"id": "tests.test_calc.CalcTest.test_later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "Minitest verbose",
+      "reader": "minitest-text",
+      "documents": ["Run options: -v --seed 1\n\nCartTest#test_adds_an_item = 0.00 s = .\nCartTest#test_totals = 0.00 s = F\nCartTest#test_later = 0.00 s = S\n"],
+      "expected": [
+        {"id": "CartTest#test_adds_an_item", "outcome": "passed"},
+        {"id": "CartTest#test_totals", "outcome": "failed"},
+        {"id": "CartTest#test_later", "outcome": "skipped"}
+      ]
+    },
+    {
+      "name": "a test reported twice keeps its worst outcome",
+      "reader": "tap",
+      "documents": ["ok 1 - same\n", "not ok 1 - same\n"],
+      "expected": [{"id": "same", "outcome": "failed"}]
+    },
+    {
+      "name": "unreadable content gives no results instead of an error",
+      "reader": "junit",
+      "documents": ["<testsuite><testcase name=\"half\""],
+      "expected": []
+    }
+  ]
+}

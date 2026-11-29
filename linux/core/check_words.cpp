@@ -6,6 +6,7 @@
 #include <set>
 
 #include "derived.hpp"
+#include "test_proof.hpp"
 
 namespace mason::check_words {
 
@@ -247,6 +248,97 @@ std::string model_name(const std::string& judge) {
 }
 
 Card build(const DerivedReceipt& receipt, const std::vector<std::string>& units, const std::string& state, const std::string& detail, bool running, const std::string& judge) {
+    return build(&receipt, units, nullptr, state, detail, running, judge);
+}
+
+std::string problem(const std::string& problem) {
+    if (starts_with(problem, "timed out")) return "They ran for more than 10 minutes";
+    const size_t module = problem.find("No module named");
+    if (module != std::string::npos) {
+        std::string name = trim(problem.substr(module + 16));
+        while (!name.empty() && (name.front() == '\'' || name.front() == '"' || name.front() == ' ')) name.erase(0, 1);
+        while (!name.empty() && (name.back() == '\'' || name.back() == '"' || name.back() == ' ')) name.pop_back();
+        return "A module they need isn't installed: " + name;
+    }
+    if (problem.find("not recognized") != std::string::npos || problem.find("not found") != std::string::npos) return "Their program isn't installed";
+    return utf8_length(problem) > 120 ? utf8_prefix(problem, 117) + "…" : problem;
+}
+
+Group tests(const TestProofResult& proof) {
+    std::vector<Row> rows;
+    std::vector<std::string> names;
+    for (const ProofSuite& suite : proof.suites) {
+        if (std::find(names.begin(), names.end(), suite.name) == names.end()) names.push_back(suite.name);
+    }
+    const auto where = [](const ProofSuite& suite) { return suite.name + (suite.folder.empty() ? "" : " in " + suite.folder); };
+    const auto details_of = [&](const ProofTest& t) {
+        std::vector<std::string> parts;
+        if (!t.id.empty()) parts.push_back(t.id);
+        for (const ProofSuite& suite : proof.suites) {
+            if (suite.key == t.suite) { parts.push_back(where(suite)); break; }
+        }
+        return join(parts, " · ");
+    };
+    const auto first = [](const std::string& message) {
+        std::string line;
+        for (const std::string& part : split(replace_all(message, "\r", ""), '\n')) {
+            if (!trim(part).empty()) { line = trim(part); break; }
+        }
+        if (utf8_length(line) > 140) return trim(utf8_prefix(line, 137)) + "…";
+        return line.empty() ? std::string("It failed") : line;
+    };
+    const auto each = [&](const char* verdict, const std::function<Row(const ProofTest&)>& make) {
+        for (const ProofTest& t : proof.tests) if (t.verdict == verdict) rows.push_back(make(t));
+    };
+    const auto name = [](const ProofTest& t) { return test_proof::display(t); };
+    each("broke", [&](const ProofTest& t) { return Row{Mark::Failed, name(t) + " broke", "Passed before your change", std::string("Passes, as before"), first(t.message), details_of(t)}; });
+    each("fails", [&](const ProofTest& t) { return Row{Mark::Failed, t.id.empty() ? "The project's tests fail" : name(t) + " fails", "Ran after your change", std::string("Passes"), first(t.message), details_of(t)}; });
+    each("proven", [&](const ProofTest& t) {
+        return Row{Mark::Passed, t.id.empty() ? "The project's tests prove the change" : name(t) + " proves the change",
+                   t.before == "missing" ? "Couldn't run before your change, passes now" : "Failed before your change, passes now", std::nullopt, std::nullopt, details_of(t)};
+    });
+    each("new", [&](const ProofTest& t) { return Row{Mark::Passed, name(t) + " passes", "Added with the change", std::nullopt, std::nullopt, details_of(t)}; });
+    each("doesnt-prove", [&](const ProofTest& t) { return Row{Mark::NotChecked, name(t) + " passes with or without your change", "So it doesn't show the change works", std::nullopt, std::nullopt, details_of(t)}; });
+    each("flaky", [&](const ProofTest& t) { return Row{Mark::NotChecked, name(t) + " is flaky", "It has passed and failed on the same code", std::nullopt, std::nullopt, details_of(t)}; });
+    each("already-failing", [&](const ProofTest& t) {
+        return Row{Mark::NotChecked, t.id.empty() ? "The project's tests were already failing" : name(t) + " was already failing", "It failed before your change too", std::nullopt, std::nullopt, details_of(t)};
+    });
+    int still = 0;
+    bool compared = false, all_exit = true;
+    std::vector<std::string> wheres;
+    for (const ProofSuite& suite : proof.suites) {
+        still += suite.still_passing;
+        compared = compared || suite.compared_before;
+        all_exit = all_exit && suite.reader == "exit";
+        wheres.push_back(where(suite));
+    }
+    if (still > 0) {
+        const bool others = std::any_of(rows.begin(), rows.end(), [](const Row& row) { return row.mark == Mark::Passed; });
+        std::string what = still == 1 && proof.tests.empty() && all_exit ? "The project's tests pass"
+                                                                         : std::to_string(still) + " " + (others ? "other " : "") + (still == 1 ? "test still passes" : "tests still pass");
+        if (proof.only_tests_changed) what = std::to_string(still) + " " + (still == 1 ? "test passes" : "tests pass");
+        rows.push_back(Row{Mark::Passed, what, proof.only_tests_changed ? "Only tests changed, so there's nothing to compare" : compared ? "Ran before and after your change" : "Ran after your change",
+                           std::nullopt, std::nullopt, join(wheres, " · ")});
+    }
+    for (const ProofSuite& suite : proof.suites) {
+        if (!suite.problem.empty()) {
+            rows.push_back(Row{Mark::NotChecked, "The tests couldn't run", problem(suite.problem), std::nullopt, std::nullopt, where(suite)});
+        } else if (suite.uncompared > 0) {
+            const bool built = suite.before_problem.empty();
+            rows.push_back(Row{Mark::NotChecked, "The tests don't run on the old code", built ? "Nothing to compare" : "Usually because they use something the change adds", std::nullopt, std::nullopt,
+                               where(suite) + (built ? "" : " · " + suite.before_problem)});
+        }
+    }
+    if (!proof.conflicts.empty()) {
+        const std::vector<std::string> shown(proof.conflicts.begin(), proof.conflicts.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(3, proof.conflicts.size())));
+        rows.push_back(Row{Mark::NotChecked, "Some files changed while the tests ran", "They were left as they were: " + join(shown, ", "), std::nullopt, std::nullopt, ""});
+    }
+    return Group{names.size() == 1 ? "Tests · " + names[0] : "Tests", rows};
+}
+
+Card build(const DerivedReceipt* receipt_given, const std::vector<std::string>& units, const TestProofResult* proof, const std::string& state, const std::string& detail, bool running, const std::string& judge) {
+    static const DerivedReceipt none;
+    const DerivedReceipt& receipt = receipt_given ? *receipt_given : none;
     // Each row with the request part it belongs to, so rows are grouped in the order the request states them.
     struct Entry { size_t unit; Row row; bool ran; };
     std::vector<Entry> entries;
@@ -288,6 +380,14 @@ Card build(const DerivedReceipt& receipt, const std::vector<std::string>& units,
     for (Group& group : card.groups) {
         if (std::any_of(group.rows.begin(), group.rows.end(), [&](const Row& row) { return same(group.label, row.what); })) group.label.clear();
     }
+    // The before-and-after test proof is its own group (docs/design/test-proof.md §5).
+    if (proof) {
+        Group group = tests(*proof);
+        if (!group.rows.empty()) {
+            card.groups.push_back(std::move(group));
+            ran++;
+        }
+    }
     for (const Group& group : card.groups) {
         for (const Row& row : group.rows) {
             card.total++;
@@ -303,7 +403,9 @@ Card build(const DerivedReceipt& receipt, const std::vector<std::string>& units,
 }
 
 std::optional<Card> for_turn(const Turn& turn, const std::string& state, const std::string& detail, bool running, const std::string& judge) {
-    if (turn.checks) return build(*turn.checks, derived::units(turn.request), state, detail, running, judge);
+    if (turn.checks || turn.test_proof) {
+        return build(turn.checks ? &*turn.checks : nullptr, derived::units(turn.request), turn.test_proof ? &*turn.test_proof : nullptr, state, detail, running, judge);
+    }
     if (turn.planned_checks <= 0) return std::nullopt;
     Card card;
     card.total = turn.planned_checks;

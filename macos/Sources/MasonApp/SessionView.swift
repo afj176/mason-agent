@@ -114,9 +114,10 @@ struct TurnView: View {
                     } else if !turn.answer.isEmpty, !answerRepeatsCard {
                         MarkdownText(text: turn.answer)
                     }
-                    if let receipt = turn.checks, TurnView.hasChecks(receipt) {
-                        // What Mason found when it ran the checks it worked out from the request: the checks card.
-                        TurnChecks(turn: turn, receipt: receipt, live: live)
+                    if TurnView.hasChecks(turn.checks) || turn.testProof != nil {
+                        // What Mason found when it ran the checks it worked out from the request and the project's
+                        // tests: the checks card.
+                        TurnChecks(turn: turn, receipt: turn.checks, live: live)
                     }
                     if !live, let receipt = turn.verification {
                         // What Mason found when it ran the project's verify workflow itself.
@@ -164,8 +165,9 @@ struct TurnView: View {
     }
 
     /// A receipt with at least one row for the checks card.
-    static func hasChecks(_ receipt: DerivedReceipt) -> Bool {
-        !receipt.results.isEmpty || !receipt.unverified.isEmpty || !(receipt.lookedAt ?? []).isEmpty
+    static func hasChecks(_ given: DerivedReceipt?) -> Bool {
+        guard let receipt = given else { return false }
+        return !receipt.results.isEmpty || !receipt.unverified.isEmpty || !(receipt.lookedAt ?? []).isEmpty
     }
 
     /// An answer that only says what the checks card says ("6 feature checks passed. …") is not repeated above it.

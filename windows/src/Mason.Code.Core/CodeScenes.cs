@@ -29,7 +29,7 @@ public static partial class CodeScenes
         "delegate_task" => CodeSceneKind.Helper,
         "edit_file" or "apply_edits" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,
         "run_command" or "run_shell" or "start_job" or "poll_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_status"
-            or "terminal_stop" or "run_workflow" or "verify_acceptance" => CodeSceneKind.Command,
+            or "terminal_stop" or "run_workflow" or "verify_acceptance" or "test_proof" => CodeSceneKind.Command,
         "open_preview" or "browser_load" or "browser_text" or "browser_layout" or "browser_heading" or "browser_flow" or "browser_click" or "browser_canvas"
             or "desktop_visual" or "desktop_observe" or "desktop_act" or "computer_use" or "check_page" or "visual_check" => CodeSceneKind.Page,
         _ => CodeSceneKind.Other

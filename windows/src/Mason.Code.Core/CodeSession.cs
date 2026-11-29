@@ -42,6 +42,8 @@ public sealed class CodeTurn
     public DeveloperEvidence[] Evidence { get; set; } = [];
     public CodeReviewComment[] SubmittedReview { get; set; } = [];
     public CodeAcceptancePlan? Acceptance { get; set; }
+    /// <summary>The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.</summary>
+    public TestProofResult? TestProof { get; set; }
 }
 public sealed record CodeFollowUp(Guid Id,string Text,bool Steer)
 {

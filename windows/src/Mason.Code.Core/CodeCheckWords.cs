@@ -18,11 +18,15 @@ public static class CodeCheckWords
 
     /// <param name="state">The session state: Running, Completed, Needs verification, Failed, Stopped…</param>
     /// <param name="detail">The session detail; its reason clause becomes the subline when the run needs a look.</param>
-    public static Card Build(CodeAcceptancePlan plan, string state, string detail, bool running)
+    public static Card Build(CodeAcceptancePlan plan, string state, string detail, bool running) => Build(plan, null, state, detail, running);
+
+    /// <summary>The card for a request's checks and its test proof (docs/design/test-proof.md §5); either may be missing.</summary>
+    public static Card Build(CodeAcceptancePlan? plan, TestProofResult? proof, string state, string detail, bool running)
     {
         var groups = new List<Group>();
         var seen = new HashSet<string>();
         int passed = 0, failed = 0, ran = 0;
+        plan ??= new CodeAcceptancePlan();
         foreach (var check in plan.Checks)
         {
             var result = CodeCheckEvidence.Result(plan, check);
@@ -41,12 +45,79 @@ public static class CodeCheckWords
         if (groups.Count == 1) groups[0] = groups[0] with { Label = "" };
         for (int i = 0; i < groups.Count; i++)
             if (groups[i].Rows.Any(r => Same(groups[i].Label, r.What))) groups[i] = groups[i] with { Label = "" };
+        if (proof != null && Tests(proof) is { Rows.Count: > 0 } tests) { groups.Add(tests); ran++; }
         int total = groups.Sum(g => g.Rows.Count);
         int rowsPassed = groups.Sum(g => g.Rows.Count(r => r.Mark is Mark.Passed or Mark.Looked));
         int rowsFailed = groups.Sum(g => g.Rows.Count(r => r.Mark == Mark.Failed));
         var replaced = plan.Superseded.Select(Replaced).ToList();
         var (tone, headline, subline) = Headline(groups, rowsPassed, rowsFailed, total, ran, state, detail, running);
         return new Card(tone, headline, subline, rowsPassed, rowsFailed, total, groups, replaced);
+    }
+
+    /// <summary>The Tests group: one row per test that matters, and one row for the rest (docs/design/test-proof.md §5).</summary>
+    public static Group Tests(TestProofResult proof)
+    {
+        var rows = new List<Row>();
+        var names = proof.Suites.Select(s => s.Name).Distinct().ToArray();
+        string Details(ProofTest t)
+        {
+            var suite = proof.Suites.FirstOrDefault(s => s.Key == t.Suite);
+            var parts = new List<string>();
+            if (t.Id.Length > 0) parts.Add(t.Id);
+            if (suite != null) { parts.Add(suite.Name + (suite.Folder.Length > 0 ? " in " + suite.Folder : "")); }
+            return string.Join(" · ", parts);
+        }
+        static string First(string message)
+        {
+            var line = message.Replace("\r", "").Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "";
+            return line.Length > 140 ? line[..137].TrimEnd() + "…" : line.Length > 0 ? line : "It failed";
+        }
+        string Name(ProofTest t) => CodeTestProof.Display(t);
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.Broke))
+            rows.Add(new(Mark.Failed, $"{Name(t)} broke", "Passed before your change", "Passes, as before", First(t.Message), Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.Fails))
+            rows.Add(new(Mark.Failed, t.Id.Length == 0 ? "The project's tests fail" : $"{Name(t)} fails", "Ran after your change", "Passes", First(t.Message), Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.Proven))
+            rows.Add(new(Mark.Passed, t.Id.Length == 0 ? "The project's tests prove the change" : $"{Name(t)} proves the change",
+                t.Before == "missing" ? "Couldn't run before your change, passes now" : "Failed before your change, passes now", null, null, Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.New))
+            rows.Add(new(Mark.Passed, $"{Name(t)} passes", "Added with the change", null, null, Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.DoesntProve))
+            rows.Add(new(Mark.NotChecked, $"{Name(t)} passes with or without your change", "So it doesn't show the change works", null, null, Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.Flaky))
+            rows.Add(new(Mark.NotChecked, $"{Name(t)} is flaky", "It has passed and failed on the same code", null, null, Details(t)));
+        foreach (var t in proof.Tests.Where(t => t.Verdict == TestVerdicts.AlreadyFailing))
+            rows.Add(new(Mark.NotChecked, t.Id.Length == 0 ? "The project's tests were already failing" : $"{Name(t)} was already failing", "It failed before your change too", null, null, Details(t)));
+        int still = proof.Suites.Sum(s => s.StillPassing);
+        if (still > 0)
+        {
+            bool compared = proof.Suites.Any(s => s.ComparedBefore);
+            bool others = rows.Any(r => r.Mark == Mark.Passed);
+            string what = still == 1 && proof.Tests.Count == 0 && proof.Suites.All(s => s.Reader == "exit") ? "The project's tests pass"
+                : $"{still} {(others ? "other " : "")}{(still == 1 ? "test still passes" : "tests still pass")}";
+            if (proof.OnlyTestsChanged) what = $"{still} {(still == 1 ? "test passes" : "tests pass")}";
+            rows.Add(new(Mark.Passed, what, proof.OnlyTestsChanged ? "Only tests changed, so there's nothing to compare" : compared ? "Ran before and after your change" : "Ran after your change", null, null,
+                string.Join(" · ", proof.Suites.Select(s => s.Name + (s.Folder.Length > 0 ? " in " + s.Folder : "")))));
+        }
+        foreach (var suite in proof.Suites)
+        {
+            string where = suite.Name + (suite.Folder.Length > 0 ? " in " + suite.Folder : "");
+            if (suite.Problem.Length > 0)
+                rows.Add(new(Mark.NotChecked, "The tests couldn't run", Problem(suite.Problem), null, null, where));
+            else if (suite.Uncompared > 0)
+                rows.Add(new(Mark.NotChecked, "The tests don't run on the old code", suite.BeforeProblem.Length > 0 ? "Usually because they use something the change adds" : "Nothing to compare", null, null, where + (suite.BeforeProblem.Length > 0 ? " · " + suite.BeforeProblem : "")));
+        }
+        if (proof.Conflicts.Count > 0)
+            rows.Add(new(Mark.NotChecked, "Some files changed while the tests ran", "They were left as they were: " + string.Join(", ", proof.Conflicts.Take(3)), null, null, ""));
+        return new(names.Length == 1 ? "Tests · " + names[0] : "Tests", rows);
+    }
+
+    static string Problem(string problem)
+    {
+        if (problem.StartsWith("timed out", StringComparison.Ordinal)) return "They ran for more than 10 minutes";
+        if (problem.Contains("No module named", StringComparison.Ordinal)) return "A module they need isn't installed: " + problem[(problem.IndexOf("No module named", StringComparison.Ordinal) + 16)..].Trim(' ', '\'', '"');
+        if (problem.Contains("not recognized", StringComparison.Ordinal) || problem.Contains("not found", StringComparison.Ordinal)) return "Their program isn't installed";
+        return problem.Length > 120 ? problem[..117] + "…" : problem;
     }
 
     static (Tone, string, string) Headline(List<Group> groups, int passed, int failed, int total, int ran, string state, string detail, bool running)

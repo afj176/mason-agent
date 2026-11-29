@@ -14,12 +14,12 @@ const std::set<std::string> kRead = {"delegate_readonly", "read_file", "open_fil
                                      "inspect_symbol", "navigate_code", "read_documentation", "read_skill", "git_status", "mcp_read", "mcp_resources"};
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
-                                        "terminal_stop", "run_workflow", "verify_acceptance"};
+                                        "terminal_stop", "run_workflow", "verify_acceptance", "test_proof"};
 const std::set<std::string> kPage = {"open_preview", "check_page", "visual_check", "desktop_visual", "desktop_observe", "desktop_act"};
 /// The calls whose subject is the project path they worked on (call_subject puts a path before a query).
 const std::set<std::string> kPathTools = {"read_file", "open_file", "read_lines", "list_files", "edit_file", "write_file", "apply_edits", "inspect_symbol", "open_preview", "check_page"};
 /// The calls that start a program: their scene is labelled "Ran …".
-const std::set<std::string> kRuns = {"run_command", "run_shell", "start_job", "start_terminal", "run_workflow"};
+const std::set<std::string> kRuns = {"run_command", "run_shell", "start_job", "start_terminal", "run_workflow", "test_proof"};
 
 std::string plural(size_t n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
 

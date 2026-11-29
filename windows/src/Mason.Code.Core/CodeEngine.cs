@@ -20,6 +20,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         session.Caught.Add(new(kind, activity, DateTimeOffset.UtcNow, detail.Length > 300 ? detail[..299] + "…" : detail));
     CancellationTokenSource? activeTurn;
     CodeSession? activeSession;
+    /// <summary>The snapshot taken before the current request, the "before" of the test proof.</summary>
+    Guid? requestStart;
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
     {
         if(activeSession!=session || activeTurn==null)throw new InvalidOperationException("No active turn in this session.");
@@ -51,7 +53,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 using var turn=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                 activeTurn=turn;
                 int turnsBefore=session.Turns.Count;
+                // A test proof that was stopped while the original code was back is put back first.
+                try{CodeTestProof.Recover(store.SettingsRoot,session.Workspace);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){diagnostic?.Invoke(e);}
                 var before=session.EditScope==null?Snapshot(session):null;
+                requestStart=before;
                 try{
                     try{await RunTurn(session,next?.Text??input,turn.Token,next,next?.Review ?? review);}
                     catch(OperationCanceledException) when(turn.IsCancellationRequested && !cancellation.IsCancellationRequested){session.State="Stopped";store.Save(session);}
@@ -171,6 +176,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var attemptedRepairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var observedHashes = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         bool repairingAcceptance = false;
+        bool? testsApproved = null;
         CodeFile? repairPage = null;
         CodePageRepair? conflictContext=null;
         string repairFeedback="";
@@ -184,6 +190,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             _=services.Workflows;
             CodeAcceptancePlan? acceptance = null;
             int acceptanceAttempts = 0;
+            bool proofDirty = true, weakTestsTold = false;
+            TestProofResult? lastProof = null;
             bool? browserApproved = null;
             // A helper works to the parent's request; its own check is in its task, so it plans no acceptance checks of its own.
             if (session.Mode == "build" && session.EditScope == null)
@@ -412,6 +420,29 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         Caught(CodeCaught.EarlyFinish, completionCheck.Id, "The model tried to finish before any change or successful command.");
                         session.Messages.Add(new("user", reason)); session.Detail = "Continuing · missing tool evidence"; Save(); continue;
                     }
+                    if (proofDirty && !verificationOnly)
+                    {
+                        proofDirty = false;
+                        lastProof = await ProveWithTests(user);
+                        if (lastProof != null && CodeTestProof.Handback(lastProof) is { } handback)
+                        {
+                            var blocking = lastProof.Blocking.ToArray();
+                            turn.Text = blocking.Length == 1 ? "1 test fails." : $"{blocking.Length} tests fail.";
+                            if (Assists && session.Permission != CodePermission.ReadOnly && ++acceptanceAttempts < 3 && step + 1 < session.ActionLimit)
+                            {
+                                var first = blocking[0];
+                                Caught(first.Verdict == TestVerdicts.Broke ? CodeCaught.Regression : CodeCaught.CheckFailed, session.Activities.Last(a => a.Tool == "test_proof").Id,
+                                    "Handed back: " + CodeTestProof.Display(first) + (first.Verdict == TestVerdicts.Broke ? " broke" : " fails"));
+                                session.Messages.Add(new("user", handback)); session.Detail = turn.Text; Save(); continue;
+                            }
+                            session.State = "Needs verification"; session.Detail = turn.Text + " See activity."; Save(); return;
+                        }
+                        if (lastProof != null && !weakTestsTold && Assists && CodeTestProof.WeakTests(lastProof) is { } weak)
+                        {
+                            weakTestsTold = true;
+                            session.Messages.Add(new("user", weak)); Save(); continue;
+                        }
+                    }
                     if (acceptance != null)
                     {
                         session.Detail = "Verifying requested features"; changed();
@@ -466,6 +497,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         ? changedFiles.Count == 0 ? "Completed · command ran" : $"Completed · {changedFiles.Count} file-tool changes · command ran"
                         : "Completed · " + changedFiles.Count + (changedFiles.Count == 1 ? " file changed" : " files changed");
                     if(acceptance!=null) session.Detail=session.Detail.Replace("Completed · ",$"Completed · {acceptance.Checks.Count} feature {(acceptance.Checks.Count==1 ? "check" : "checks")} passed · ");
+                    if(lastProof is { Proven: > 0 } proven) session.Detail+=$" · proven by {proven.Proven} {(proven.Proven==1?"test":"tests")}";
                     Save(); return;
                 }
                 if (question != null)
@@ -529,6 +561,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     // Commands can create files even when they exit with an error.
                     refreshInventory = result.ChangedFile != null || result.CreatedDirectory || action.Tool is "run_command" or "run_shell";
+                    if (refreshInventory || result.HelperChanged is { Length: > 0 } || action.Tool is "run_workflow" or "start_job") proofDirty = true;
                     activity.State = result.Failed ? "Failed" : "Completed"; activity.Result = result.Content;
                     if(result.ChangedFile!=null)await RunHooks("afterEdit");
                     if (result.HelperChanged is { Length: > 0 } helped) { changedFiles.UnionWith(helped); delivered = true; refreshInventory = true; }
@@ -728,6 +761,70 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State), changedFiles.Count);
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
+        }
+        // The before-and-after test proof (docs/design/test-proof.md): the project's own suites, run on the change and on the
+        // original source with the current tests. In Auto it runs in the sandbox; otherwise it is asked about once.
+        async Task<TestProofResult?> ProveWithTests(CodeTurn request)
+        {
+            if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly || requestStart is not { } startId) return null;
+            var preview = CodeTestFrameworks.Detect(scope.Root, changedFiles.Count > 0 ? changedFiles : [""], name => services.Workflows.Workflows.ContainsKey(name));
+            if (preview.Count == 0) return null;
+            if (session.Permission != CodePermission.Auto)
+            {
+                if (testsApproved == null)
+                {
+                    session.State = "Awaiting review"; session.Detail = "Review running the project's tests"; Save();
+                    testsApproved = await approve(new("test_proof", "Run the project's tests before and after the change?",
+                        "Mason runs the tests on your change, then puts back the original source for a moment (keeping the new tests), runs them again, " +
+                        "and restores your change. A test that fails before and passes after proves the change works.\n\n" +
+                        string.Join("\n", preview.Select(p => p.Label + ": " + CodeTestProof.Command(p, "<report>", "<reports>")))), cancellation);
+                    cancellation.ThrowIfCancellationRequested(); session.State = "Running";
+                }
+                if (testsApproved != true) return null;
+            }
+            // The activity list reads "Ran pytest before and after your change".
+            var activity = new CodeActivity { Tool = "test_proof", State = "Running",
+                Arguments = JsonSerializer.Serialize(new { command = string.Join(", ", preview.Select(p => p.Framework.Name).Distinct()) + " before and after your change" }) };
+            session.Activities.Add(activity); Save();
+            bool auto = session.Permission == CodePermission.Auto;
+            var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            var context = new TestProofContext
+            {
+                Root = scope.Root, SettingsRoot = store.SettingsRoot, StartSnapshot = startId, ProgramsByName = auto,
+                HasWorkflow = name => services.Workflows.Workflows.ContainsKey(name),
+                Run = async (line, folder, limit, ct) =>
+                {
+                    try
+                    {
+                        var run = await CodeCommand.Run(cmd, ["/d", "/s", "/c", line], folder, ct, auto ? scope.Root : null, null, limit);
+                        return new(run.ExitCode, run.Output, false, run.Truncated);
+                    }
+                    catch (TimeoutException) { return new(-1, "", true); }
+                },
+                Workflow = async (name, ct) =>
+                {
+                    try { var run = await services.Workflow(name, ct); return new(run.ExitCode, run.Output, false, run.Truncated); }
+                    catch (TimeoutException) { return new(-1, "", true); }
+                },
+                Progress = text => { session.Detail = text; changed(); }
+            };
+            try
+            {
+                var proof = await CodeTestProof.Prove(context, cancellation);
+                if (proof == null) { session.Activities.Remove(activity); Save(); return null; }
+                request.TestProof = proof;
+                activity.Result = CodeTestProof.Receipt(proof);
+                activity.State = proof.Blocking.Any() ? "Failed" : "Completed";
+                return proof;
+            }
+            catch (OperationCanceledException) { activity.State = "Interrupted"; activity.Result = "The test run was stopped. Your change is in place."; throw; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
+            {
+                // The proof is evidence, not a gate: a failure to run it never fails the request.
+                activity.State = "Failed"; activity.Result = "The tests couldn't run: " + e.Message;
+                diagnostic?.Invoke(e); return null;
+            }
+            finally { Save(); }
         }
         async Task<bool> VerifyCurrentWork(CodeAcceptancePlan plan)
         {

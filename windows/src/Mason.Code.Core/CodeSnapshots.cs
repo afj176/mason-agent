@@ -74,6 +74,9 @@ public static class CodeSnapshots
 
     public static WorkspaceSnapshot? Read(string settingsRoot, string workspace, Guid id) => ReadJson<WorkspaceSnapshot>(Manifest(Folder(settingsRoot, workspace), id));
 
+    /// <summary>A file's content as a snapshot recorded it, by its hash.</summary>
+    public static byte[] Content(string settingsRoot, string workspace, string hash) => Load(Folder(settingsRoot, workspace), hash);
+
     /// <summary>Files that differ between two snapshots, marked as conflicts when the file no longer matches <paramref name="from"/>.</summary>
     public static SnapshotChange[] Plan(string settingsRoot, string workspace, Guid from, Guid to)
     {

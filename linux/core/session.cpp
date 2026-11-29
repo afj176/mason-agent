@@ -195,6 +195,50 @@ std::string outcome(const std::vector<Caught>& entries) {
 }
 }  // namespace caught
 
+json test_proof_json(const TestProofResult& proof) {
+    json suites = json::array(), tests = json::array();
+    for (const ProofSuite& suite : proof.suites) {
+        suites.push_back({{"key", suite.key}, {"name", suite.name}, {"folder", suite.folder}, {"command", suite.command}, {"reader", suite.reader}, {"comparedBefore", suite.compared_before},
+                          {"stillPassing", suite.still_passing}, {"uncompared", suite.uncompared}, {"problem", suite.problem}, {"beforeProblem", suite.before_problem}});
+    }
+    for (const ProofTest& test : proof.tests) {
+        json item = {{"suite", test.suite}, {"id", test.id}, {"verdict", test.verdict}, {"message", test.message}, {"before", test.before}};
+        item["file"] = test.file ? json(*test.file) : json(nullptr);
+        tests.push_back(std::move(item));
+    }
+    return {{"suites", suites}, {"tests", tests}, {"conflicts", proof.conflicts}, {"onlyTestsChanged", proof.only_tests_changed}};
+}
+
+TestProofResult test_proof_from_json(const json& saved) {
+    TestProofResult proof;
+    const auto text = [](const json& item, const char* key) { return item.contains(key) && item[key].is_string() ? item[key].get<std::string>() : std::string(); };
+    if (saved.contains("suites") && saved["suites"].is_array()) {
+        for (const json& item : saved["suites"]) {
+            if (!item.is_object()) continue;
+            ProofSuite suite{text(item, "key"), text(item, "name"), text(item, "folder"), text(item, "command"), text(item, "reader")};
+            suite.compared_before = item.value("comparedBefore", false);
+            suite.still_passing = item.value("stillPassing", 0);
+            suite.uncompared = item.value("uncompared", 0);
+            suite.problem = text(item, "problem");
+            suite.before_problem = text(item, "beforeProblem");
+            proof.suites.push_back(std::move(suite));
+        }
+    }
+    if (saved.contains("tests") && saved["tests"].is_array()) {
+        for (const json& item : saved["tests"]) {
+            if (!item.is_object()) continue;
+            ProofTest test{text(item, "suite"), text(item, "id"), text(item, "verdict"), text(item, "message"), std::nullopt, text(item, "before")};
+            if (item.contains("file") && item["file"].is_string()) test.file = item["file"].get<std::string>();
+            proof.tests.push_back(std::move(test));
+        }
+    }
+    if (saved.contains("conflicts") && saved["conflicts"].is_array()) {
+        for (const json& item : saved["conflicts"]) if (item.is_string()) proof.conflicts.push_back(item.get<std::string>());
+    }
+    proof.only_tests_changed = saved.value("onlyTestsChanged", false);
+    return proof;
+}
+
 json to_json(const Session& session) {
     json messages = json::array();
     for (const ChatMessage& message : session.messages) messages.push_back(message_json(message));
@@ -237,6 +281,7 @@ json to_json(const Session& session) {
             if (!turn.checks->looked.empty()) saved["checks"]["looked"] = turn.checks->looked;
         }
         if (turn.planned_checks > 0) saved["plannedChecks"] = turn.planned_checks;
+        if (turn.test_proof) saved["testProof"] = test_proof_json(*turn.test_proof);
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
         if (turn.compactions > 0) saved["compactions"] = turn.compactions;
@@ -390,6 +435,7 @@ Session session_from_json(const json& value) {
             }
             turn.checks = receipt;
         }
+        if (item.contains("testProof") && item["testProof"].is_object()) turn.test_proof = test_proof_from_json(item["testProof"]);
         session.turns.push_back(std::move(turn));
     }
     return session;

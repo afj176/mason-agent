@@ -60,6 +60,10 @@ if(args.Length==2 && args[0]=="--access-tools-checks"){
 if(args.Length==2 && args[0]=="--skills-tools-checks"){
     await SkillsToolsWebChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
+if(args.Length==2 && args[0]=="--test-proof-checks"){
+    Directory.CreateDirectory(args[1]);
+    await TestProofChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
+}
 if(args.Length==2 && args[0]=="--agents-checks"){
     await AgentsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
@@ -558,6 +562,7 @@ try
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
     CheckWordsChecks.Run(Check);
+    await TestProofChecks.Run(root, Check);
     ModelAbilityChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);

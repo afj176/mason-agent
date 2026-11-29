@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <regex>
+#include <set>
 
 namespace mason {
 
@@ -62,6 +63,122 @@ std::vector<Change> changes(const Map& before, const Map& after) {
     }
     std::sort(found.begin(), found.end(), [](const Change& a, const Change& b) { return a.path < b.path; });
     return found;
+}
+
+namespace {
+std::string sha_of(const std::string& data) {
+    Sha256 hasher;
+    hasher.update(data.data(), data.size());
+    return hasher.hex();
+}
+fs::path manifest_path(const fs::path& home, const Workspace& workspace, const std::string& id) {
+    if (id.empty() || id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz-") != std::string::npos) throw Error("Not a snapshot id.");
+    return home / "snapshots" / project_key(workspace.root()) / (id + ".json");
+}
+/// A stored path never leaves the project.
+bool inside(const std::string& path) {
+    if (path.empty() || path[0] == '/') return false;
+    for (const std::string& part : split(path, '/')) {
+        if (part == ".." || part.empty()) return false;
+    }
+    return true;
+}
+}  // namespace
+
+std::string project_key(const std::string& root) {
+    std::string path = root;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return sha_of(path).substr(0, 24);
+}
+
+Stored store(const fs::path& home, const Workspace& workspace, const Map& map) {
+    const BlobStore blobs(home);
+    Stored stored;
+    stored.id = new_id();
+    json files = json::object();
+    for (const auto& [path, entry] : map) {
+        if (!entry.data) continue;
+        const std::string hash = blobs.put(*entry.data);
+        stored.files[path] = hash;
+        files[path] = hash;
+    }
+    const fs::path file = manifest_path(home, workspace, stored.id);
+    fs::create_directories(file.parent_path());
+    write_file_atomic(file, json{{"id", stored.id}, {"files", files}}.dump());
+    return stored;
+}
+
+std::optional<Stored> load(const fs::path& home, const Workspace& workspace, const std::string& id) {
+    try {
+        const json saved = json::parse(read_file(manifest_path(home, workspace, id)));
+        Stored stored;
+        stored.id = id;
+        for (const auto& [path, hash] : saved.at("files").items()) {
+            if (hash.is_string() && inside(path)) stored.files[path] = hash.get<std::string>();
+        }
+        return stored;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+void discard(const fs::path& home, const Workspace& workspace, const std::string& id) {
+    std::error_code ignored;
+    try {
+        fs::remove(manifest_path(home, workspace, id), ignored);
+    } catch (const Error&) {
+    }
+}
+
+std::optional<std::string> content(const fs::path& home, const std::string& hash) { return BlobStore(home).get(hash); }
+
+std::vector<std::string> restore(const fs::path& home, const Workspace& workspace, const std::string& from, const std::string& to) {
+    const std::optional<Stored> source = load(home, workspace, from), target = load(home, workspace, to);
+    if (!source || !target) return {};
+    std::set<std::string> paths;
+    for (const auto& [path, hash] : source->files) paths.insert(path);
+    for (const auto& [path, hash] : target->files) paths.insert(path);
+    std::vector<std::string> conflicts;
+    for (const std::string& path : paths) {
+        const auto was = source->files.find(path), wanted = target->files.find(path);
+        const std::string old_hash = was == source->files.end() ? "" : was->second, new_hash = wanted == target->files.end() ? "" : wanted->second;
+        if (old_hash == new_hash) continue;
+        const fs::path file = fs::path(workspace.root()) / path;
+        std::error_code failure;
+        std::string current;
+        if (fs::is_regular_file(fs::symlink_status(file, failure))) {
+            try {
+                current = sha_of(read_file(file));
+            } catch (const std::exception&) {
+                conflicts.push_back(path);
+                continue;
+            }
+        } else if (fs::exists(fs::symlink_status(file, failure))) {
+            conflicts.push_back(path);
+            continue;
+        }
+        if (current == new_hash) continue;
+        if (current != old_hash) {
+            conflicts.push_back(path);
+            continue;
+        }
+        try {
+            if (new_hash.empty()) {
+                fs::remove(file);
+            } else {
+                const std::optional<std::string> data = content(home, new_hash);
+                if (!data) {
+                    conflicts.push_back(path);
+                    continue;
+                }
+                fs::create_directories(file.parent_path());
+                write_file_atomic(file, *data);
+            }
+        } catch (const std::exception&) {
+            conflicts.push_back(path);
+        }
+    }
+    return conflicts;
 }
 
 }  // namespace snapshot

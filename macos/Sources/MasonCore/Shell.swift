@@ -100,7 +100,8 @@ public enum Shell {
     /// `onOutput` receives the command's output as it arrives, for a caller that wants to show it before the command ends.
     /// `input` becomes the command's standard input; without it the command reads nothing. It is closed here once the command has it.
     /// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
-    public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, input: FileHandle? = nil, network: NetworkRelay? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
+    /// `folder`, when given, is where the command starts (a folder inside the project); otherwise the project root.
+    public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, folder: URL? = nil, input: FileHandle? = nil, network: NetworkRelay? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
         defer { try? input?.close() }
         guard !command.isEmpty, command.utf8.count <= 8000, !command.contains("\0") else { throw MasonError("Use a shell command of 1–8,000 characters.") }
         if sandboxed, !sandboxAvailable { throw MasonError("The macOS sandbox is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.") }
@@ -123,7 +124,7 @@ public enum Shell {
             process.executableURL = URL(fileURLWithPath: bash)
             process.arguments = Array(wrapped.dropFirst())
         }
-        process.currentDirectoryURL = workspace.root
+        process.currentDirectoryURL = folder ?? workspace.root
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe

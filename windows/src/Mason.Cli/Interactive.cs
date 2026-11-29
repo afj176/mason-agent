@@ -433,8 +433,9 @@ internal sealed partial class Interactive
     {
         var added = session.Turns.Skip(turnsBefore).ToList();
         var checkPlan = added.FirstOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } p ? p : null;
+        var proof = added.FirstOrDefault(t => t.Role == "user")?.TestProof;
         // With a checks list below, the run's "N feature checks passed. ..." message would say the same thing twice.
-        bool checksMessage(string text) => checkPlan != null && System.Text.RegularExpressions.Regex.IsMatch(text, @"^\d+ feature checks? passed\.");
+        bool checksMessage(string text) => (checkPlan != null || proof != null) && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(\d+ feature checks? passed\.|\d+ tests? fails?\.)");
         if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text))
         {
             Term.Line();
@@ -457,7 +458,7 @@ internal sealed partial class Interactive
             }
             Term.Line(Term.Paint(Term.Dim, "  /diff shows the changes · /undo puts everything from this request back"));
         }
-        if (checkPlan != null) ShowChecks(CodeCheckWords.Build(checkPlan, session.State, session.Detail, false));
+        if (checkPlan != null || proof != null) ShowChecks(CodeCheckWords.Build(checkPlan, proof, session.State, session.Detail, false));
         Term.Line();
         // One table decides the glyph, colour and words. Red only when something broke; what the model did is amber.
         var ending = session.Ending;

@@ -178,6 +178,13 @@ private:
     std::optional<CommandResult> verify_run(const Workspace& workspace, const Session& session, const CancelToken& cancel);
     /// After the model's answer: when the request changed files and the project has a verify workflow, the receipt.
     std::optional<Verification> verify(const Workspace& workspace, const Session& session, const std::optional<CommandResult>& baseline, int repairs, const CancelToken& cancel);
+    /// The before-and-after test proof (docs/design/test-proof.md): the project's own suites, run on the change and on
+    /// the original source with the current tests. In Auto it runs in the sandbox; otherwise it is asked about once per
+    /// request (`approved` keeps the answer). Nothing when the project has no suite for the change.
+    std::optional<TestProofResult> prove_with_tests(const Workspace& workspace, Session& session, std::optional<bool>& approved, const CancelToken& cancel);
+    /// The project as it was when the request started, the "before" of the test proof, and whether it is complete.
+    std::optional<snapshot::Map> request_start_;
+    bool request_start_complete_ = true;
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
     /// returns its report. `activity` is the call's own activity, whose card is updated as the helper works.

@@ -35,6 +35,26 @@ Map capture(const Workspace& workspace, const Map& previous = {}, bool* complete
 /// What differs between two captures, in path order.
 std::vector<Change> changes(const Map& before, const Map& after);
 
+/// A capture kept on disk: each file's SHA-256, with the contents in the blob store. The test proof uses these to put
+/// a change back for a moment and restore it, even after a crash (docs/design/test-proof.md §2).
+struct Stored {
+    std::string id;
+    std::map<std::string, std::string> files;  ///< path → SHA-256
+};
+/// A short stable name for a project folder: the first 24 hex digits of the SHA-256 of its path.
+std::string project_key(const std::string& root);
+/// Writes every file's contents to the blob store in `home` and the list to home/snapshots/<project key>/<id>.json.
+Stored store(const fs::path& home, const Workspace& workspace, const Map& map);
+std::optional<Stored> load(const fs::path& home, const Workspace& workspace, const std::string& id);
+/// Removes a stored list (the contents stay in the blob store, which undo shares).
+void discard(const fs::path& home, const Workspace& workspace, const std::string& id);
+/// A file's contents as a stored capture recorded them, by SHA-256.
+std::optional<std::string> content(const fs::path& home, const std::string& hash);
+/// Puts each file that differs between the stored captures `from` and `to` as it is in `to`, but only a file that is
+/// still exactly as in `from` (a file already as in `to` is left as it is). Returns the files that changed meanwhile,
+/// which are left alone.
+std::vector<std::string> restore(const fs::path& home, const Workspace& workspace, const std::string& from, const std::string& to);
+
 }  // namespace snapshot
 
 /// File contents that cannot live in the session as text (binary, or larger than the text limit), kept by SHA-256.
