@@ -68,13 +68,27 @@ public sealed class CodeAcceptancePlan
             var fresh=next.Checks.Where(c=>c.Unit==i+1).Select(c=>c with {Unit=index+1}).ToArray();
             if((next.LiteralRequirements || next.ContractHash!=null) && fresh.Length>0 && fresh.All(c=>c.Kind!="unverified"))
                 Checks.RemoveAll(c=>c.Unit==index+1 && c.Kind=="unverified");
-            foreach(var c in fresh) if(!Checks.Any(p=>p.Unit==c.Unit && JsonSerializer.Serialize(p)==JsonSerializer.Serialize(c)))Checks.Add(c);
+            // A planning attempt that never reached the model (server not up yet) is not a finding about the request:
+            // once the requirement is planned again, that placeholder goes.
+            if(fresh.Length>0) Checks.RemoveAll(c=>c.Unit==index+1 && c.Kind=="unverified" && c.Expected.StartsWith(PlanningFailed,StringComparison.Ordinal));
+            // The same check planned again in other words is still one check.
+            foreach(var c in fresh) if(!Checks.Any(p=>SameCheck(p,c)))Checks.Add(c);
         }
-        Request+="\n"+next.Request; ContractHash??=next.ContractHash;
+        // Sending the same request again adds nothing to what was asked.
+        if(!("\n"+Request+"\n").Contains("\n"+next.Request+"\n",StringComparison.Ordinal)) Request+="\n"+next.Request;
+        ContractHash??=next.ContractHash;
         LiteralRequirements &= next.LiteralRequirements;
         foreach(var pair in next.ProjectTests) ProjectTests.TryAdd(pair.Key,pair.Value);
         foreach(var entry in next.TestHashes) TestHashes[entry.Key]=entry.Value;
     }
+
+    internal const string PlanningFailed = "Acceptance planning failed";
+
+    /// <summary>Same requirement, kind, page and observation; an "unverified" note matches by its feature, whatever reason was given.</summary>
+    static bool SameCheck(AcceptanceCheck a, AcceptanceCheck b) =>
+        a.Unit==b.Unit && a.Kind==b.Kind && (a.Kind=="unverified"
+            ? string.Equals(a.Feature.Trim(),b.Feature.Trim(),StringComparison.OrdinalIgnoreCase)
+            : JsonSerializer.Serialize(a)==JsonSerializer.Serialize(b));
 }
 public interface ICodeAcceptancePlanner
 {
@@ -162,7 +176,7 @@ public static class CodeAcceptance
         if (exact.Concat(repositoryChecks).Select(c=>c.Unit).Distinct().Count() != plan.Units.Length && plan.Units.Length <= 32 && model is ICodeAcceptancePlanner planner)
         {
             try { proposed = await planner.PlanAcceptance(request, plan.Units, files with { PythonTests = CodePythonTests.Inventory(scope, files) }, ct); }
-            catch (Exception e) when (e is not OperationCanceledException) { reason = "Acceptance planning failed: " + e.Message; }
+            catch (Exception e) when (e is not OperationCanceledException) { reason = CodeAcceptancePlan.PlanningFailed + ": " + e.Message; }
         }
         else if (plan.Units.Length > 32) reason = "The request exceeds the 32-clause acceptance planning limit.";
         for (int i = 0; i < plan.Units.Length; i++)
@@ -177,7 +191,8 @@ public static class CodeAcceptance
                 var c = proposedCheck;
                 bool valid = !string.IsNullOrWhiteSpace(c.Feature) && c.Feature.Length <= 400 && c.Target is { Length: <= 200 } &&
                     c.Expected is { Length: > 0 and <= 500 } && c.Path is { Length: > 0 and <= 260 };
-                bool browser = c.Kind is "browser_heading" or "browser_text" or "browser_click" or "browser_layout" or "browser_flow";
+                bool browser = c.Kind is "browser_heading" or "browser_text" or "browser_click" or "browser_layout" or "browser_flow" or "browser_canvas";
+                if (c.Kind == "browser_canvas" && !CanvasRequest.IsMatch(plan.Units[i]+" "+request)) valid = false;
                 if(c.Kind=="browser_flow") { try {BrowserContract.Validate(c.Steps);} catch(InvalidDataException){valid=false;} }
                 bool page = browser && Path.GetExtension(c.Path)?.ToLowerInvariant() is ".html" or ".htm";
                 bool document = c.Kind == "document_text" && Path.GetExtension(c.Path)?.ToLowerInvariant() is ".txt" or ".md" or ".csv";
@@ -213,7 +228,7 @@ public static class CodeAcceptance
                     try { scope.Resolve(c.Path); }
                     catch (Exception e) when (e is UnauthorizedAccessException or IOException or ArgumentException) { valid = false; }
                 }
-                if (browser && c.Kind != "browser_layout" && Regex.IsMatch(c.Expected ?? "", @"^(?:visible|true|passed|successfully displayed)$",RegexOptions.IgnoreCase) &&
+                if (browser && c.Kind is not ("browser_layout" or "browser_canvas") && Regex.IsMatch(c.Expected ?? "", @"^(?:visible|true|passed|successfully displayed)$",RegexOptions.IgnoreCase) &&
                     !unit.Contains("\""+c.Expected+"\"",StringComparison.OrdinalIgnoreCase)) valid = false;
                 bool interaction = Regex.IsMatch(unit, @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
                 if(browser && !exact.Contains(c) && !BrowserContract.CoversBehavior(unit,c.Steps??[]))valid=false;
@@ -245,8 +260,13 @@ public static class CodeAcceptance
         var heading = Regex.Match(clause, """^(?:in\s+[\w./-]+\.html?\s+)?(?:show|display|add|create)\s+(?:a|the|an)\s+(?:page\s+)?heading\s+(?:(?:named|reading|labeled|saying|with (?:the )?text)\s+)?"([^"]+)"$""",options);
         if (heading.Success) return new(unit,clause,"browser_heading",page,"",heading.Groups[1].Value);
         var click = Regex.Match(clause, """^(?:clicking|pressing|tapping)\s+(?:(?:the|a)\s+)?(?:(?:button|link)\s+)?"([^"]+)"\s+(?:must\s+|should\s+)?(?:show|display|reveal)s?\s+"([^"]+)"(?:\s+on (?:the )?page)?$""",options);
-        return click.Success ? new(unit,clause,"browser_click",page,click.Groups[1].Value,click.Groups[2].Value) : null;
+        if (click.Success) return new(unit,clause,"browser_click",page,click.Groups[1].Value,click.Groups[2].Value);
+        // A page built on a canvas (WebGL, a shader, a 2D canvas) must at least draw something; a blank canvas is the commonest silent failure.
+        return CanvasRequest.IsMatch(clause) ? new(unit,clause,"browser_canvas",page,"",CanvasExpected) : null;
     }
+
+    internal static readonly Regex CanvasRequest = new(@"\b(?:webgl2?|canvas|three\.?js|shaders?|glsl)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    internal const string CanvasExpected = "A visible canvas draws at least two colours";
 
     public static async Task Verify(CodeAcceptancePlan plan, CodeWorkspace scope, CodePermission permission, CancellationToken ct, bool browserApproved = false)
     {

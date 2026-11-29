@@ -19,6 +19,12 @@ internal static class HarnessExtensionChecks
         }
         var diagnostics=await CodeSemantic.Query(scope,"cart.ts",2,2,"diagnostics",default);
         check(diagnostics.Contains("2345"),"TypeScript returns the observed type error");
+        File.WriteAllText(Path.Combine(test,"moonlight.js"),"const c=document.getElementById('moonlight');\nconst gl=c.getContext('webgl');\nc.width=innerWidth;\nconst v=new Float32Array(4);\nrequestAnimationFrame(()=>console.log(window.innerWidth,v,gl));\n");
+        var browser=JsonDocument.Parse(await CodeSemantic.Query(scope,"moonlight.js",1,1,"diagnostics",default)).RootElement.GetProperty("results");
+        check(browser.GetArrayLength()==0,"plain browser JavaScript gets no type complaints (getContext on an HTMLElement) and no unknown document or Float32Array: "+browser.GetRawText());
+        File.WriteAllText(Path.Combine(test,"cast.js"),"const c=document.getElementById('moonlight') as HTMLCanvasElement;\n");
+        var cast=await CodeSemantic.Query(scope,"cast.js",1,1,"diagnostics",default);
+        check(cast.Contains("8016"),"a TypeScript cast in a .js file is still reported, because it breaks the page");
         var skill=Directory.CreateDirectory(Path.Combine(test,".mason","skills","checkout")).FullName;
         File.WriteAllText(Path.Combine(skill,"SKILL.md"),"Verify the checkout");
         var cmd=CodeCommand.ResolveExecutable("cmd",test);

@@ -141,6 +141,14 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
         CodeAction? lastAction = null;
         // Results of the identical calls in a row ending with the latest one, and whether each was a patient wait.
         var streak = new List<(string Result, bool Waited)>();
+        // Read-only calls since the workspace last changed, by operation: the last result and how many times in a row it came back the same.
+        // Catches a model that cycles list/read/read/list/read/read… with nothing changing, which the back-to-back streak cannot see.
+        var unchangedReads = new Dictionary<string, (string Result, int Count)>(StringComparer.Ordinal);
+        int repeatTimes = 0;
+        // Set when every feature check passed but the model could not design the extra independent browser tests.
+        string? reviewIncomplete = null;
+        string IndependentReviewIncomplete(int passed) =>
+            $"{passed} feature {(passed == 1 ? "check" : "checks")} passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself, or run again with a larger model.";
         string? endCode = null;
         string? previousReadResult = null;
         Guid? previousFileRead = null;
@@ -316,7 +324,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     $"\nRepair {page.Path} with replace_file using its current SHA-256 {page.Sha256}. Preserve working behavior and return complete source for that file." };
                 if (revisitRead)
                     system = system with { Content = system.Content + "\nThe previous two reads returned identical evidence. That tool is paused for this response. If the request is satisfied, return your final answer now. Otherwise take the next distinct action needed for the user's request." };
+                var checkpointBefore = session.Checkpoints.LastOrDefault();
                 var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; changed(); }, cancellation);
+                // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
+                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore)) unchangedReads.Clear();
                 if (step == 0 && session.Mode == "build")
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 var turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };
@@ -399,6 +410,11 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                         catch (OperationCanceledException) { proof.State="Interrupted"; proof.Result="Acceptance verification was interrupted. Resume to check the current workspace."; throw; }
                         var passed = acceptance.Results.Count(r => r.Passed);
                         bool complete = passed > 0 && passed == acceptance.Checks.Count;
+                        if (complete && reviewIncomplete != null)
+                        {
+                            proof.State = "Completed"; proof.Result = CodeAcceptance.Receipt(acceptance);
+                            session.State = "Needs verification"; turn.Text = session.Detail = IndependentReviewIncomplete(passed); Save(); return;
+                        }
                         proof.State = complete ? "Completed" : "Failed"; proof.Result = CodeAcceptance.Receipt(acceptance);
                         if (!complete)
                         {
@@ -441,6 +457,9 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 repeatedActions = lastAction != null && SameOperation(lastAction, action) ? repeatedActions + 1 : 1;
                 if (repeatedActions == 1) streak.Clear();
                 lastAction = action;
+                bool readOnly = ReadOnlyTools.Contains(action.Tool);
+                string readKey = readOnly ? OperationKey(action) : "";
+                repeatTimes = repeatedActions;
                 CodeToolResult result;
                 bool invalidPath = false, waited = false;
                 try
@@ -458,6 +477,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                     // The model already made this exact call twice in a row and got the same result both times: Mason does not
                     // run it a third time, and the run ends below. A changed result is progress, and a poll that waited is patience.
                     if(Looping(streak))throw new CodeRepeatException();
+                    // The same read already came back the same twice since anything changed, even with other reads in between.
+                    if(readOnly && unchangedReads.TryGetValue(readKey,out var seen) && seen.Count>=2){repeatTimes=seen.Count+1;throw new CodeRepeatException();}
                     if(attemptedPageRepair!=null && scope.Read(attemptedPageRepair.Path).Sha256!=S(action.Arguments,"expected_sha256"))
                         throw new CodeStaleEditException("The file changed; read it again before previewing the correction.");
                     if(attemptedPageRepair!=null && acceptance!=null && session.Permission==CodePermission.Auto &&
@@ -542,7 +563,16 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if (activity.State != "Skipped") streak.Add((activity.Result, waited));
                 // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
-                if (activity.State != "Skipped" && !sameFileRead && Looping(streak)) modelReceipt += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                bool consecutiveWarning = activity.State != "Skipped" && !sameFileRead && Looping(streak);
+                if (consecutiveWarning) modelReceipt += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                if (successfulRead && readOnly)
+                {
+                    int count = unchangedReads.TryGetValue(readKey, out var prior) && prior.Result == activity.Result ? prior.Count + 1 : 1;
+                    unchangedReads[readKey] = (activity.Result, count);
+                    if (count == 2 && !consecutiveWarning) modelReceipt += "\n\n" + UnchangedReadWarning;
+                }
+                // Any completed change, command or other non-read step is progress: earlier reads may now differ.
+                else if (activity.State == "Completed" && !readOnly) unchangedReads.Clear();
                 previousFileRead = fileRead ? activity.Id : null;
                 previousReadResult = successfulRead ? result.Content : null;
                 if (action.Tool is ("run_command" or "run_shell" or "run_workflow") && activity.State is ("Completed" or "Failed"))
@@ -619,7 +649,7 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     // A model loop is the model's doing, not a failure: what already landed stands, and the session says plainly what happened.
                     string subject=CodeActivityText.Command(activity), label=action.Tool.Replace('_',' ');
-                    session.RepeatStop=new(action.Tool,subject==label?"":subject,repeatedActions,ModelName);
+                    session.RepeatStop=new(action.Tool,subject==label?"":subject,repeatTimes,ModelName);
                     session.State="Stopped";endCode=CodeRunEnding.ModelLoop;
                     session.Detail=session.RepeatStop.Detail(delivered);
                     session.LiveMessage="";Save();return;
@@ -652,6 +682,13 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
             catch(Exception e){proof.State="Failed";proof.Result=e.Message;throw;}
             var missing=plan.Results.Where(r=>!r.Passed).ToArray();
             proof.Result=CodeAcceptance.Receipt(plan);proof.State=missing.Length==0?"Completed":"Failed";
+            if(missing.Length==0 && reviewIncomplete!=null && plan.Results.Count>0)
+            {
+                session.State="Needs verification";
+                session.Detail=IndependentReviewIncomplete(plan.Results.Count);
+                session.Turns.Add(new(){Role="assistant",Text=session.Detail,FirstActivity=session.Activities.Count-1,ActivityCount=1});
+                Save();return true;
+            }
             if(missing.Length==0 && plan.VerifiedRevision!=null && plan.Results.Count==plan.Checks.Count && plan.Checks.Count>0)
             {
                 session.State="Completed";
@@ -733,7 +770,10 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
             }
             if(verificationOnly || session.Permission!=CodePermission.Auto || model is not ICodeBrowserOperator reviewer ||
                 plan.Results.Count==0 || plan.Results.Any(r=>!r.Passed) || plan.IndependentReviewPage!=null)return;
-            var pages=plan.Checks.Where(c=>c.Kind.StartsWith("browser_")).Select(c=>(c.Path,c.Application)).Distinct().ToArray();
+            // The independent review writes page-structure tests (click, text, counts). A page checked only by what its canvas
+            // draws has nothing of that kind to test, and the canvas check is already a black-box measurement, so it is not reviewed.
+            var pages=plan.Checks.Where(c=>c.Kind.StartsWith("browser_")).GroupBy(c=>(c.Path,c.Application))
+                .Where(g=>g.Any(c=>c.Kind!="browser_canvas")).Select(g=>g.Key).ToArray();
             if(pages.Length==0)return;
             session.Detail="Independent browser review";changed();
             var activity=new CodeActivity{Tool="independent_review",State="Running"};session.Activities.Add(activity);Save();
@@ -743,7 +783,14 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 foreach(var (page,application) in pages){
                     var units=plan.Checks.Where(c=>c.Path==page && c.Application==application).ToArray();
                     var brief=pages.Length==1 && !string.IsNullOrWhiteSpace(request)?request:string.Join("\n",units.Select(c=>c.Feature).Distinct());
-                    var scenarios=await CodeComputerUse.Review(scope,page,brief,reviewer,cancellation,application);
+                    BrowserScenario[] scenarios;
+                    try{scenarios=await CodeComputerUse.Review(scope,page,brief,reviewer,cancellation,application);}
+                    catch(InvalidDataException design){
+                        // The model could not write valid extra tests. That is not a failure of the work, whose own checks passed:
+                        // the run ends as needing verification and says why, instead of failing.
+                        reviewIncomplete=design.Message;
+                        activity.State="Failed";activity.Result="The model could not design valid independent browser tests. "+design.Message;Save();return;
+                    }
                     additional.AddRange(scenarios.Select(s=>new AcceptanceCheck(units[0].Unit,"Independent review · "+s.Requirement,"browser_flow",page,s.Id,"Independent browser assertions pass"){Steps=s.Steps,Application=application}));
                 }
                 plan.Checks.AddRange(additional);
@@ -838,6 +885,23 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Two identical calls in a row returned the same result, and neither was a poll that waited for its job.</summary>
     internal static bool Looping(List<(string Result, bool Waited)> streak) =>
         streak.Count >= 2 && streak[^1].Result == streak[^2].Result && !streak[^1].Waited && !streak[^2].Waited;
+
+    /// <summary>Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.</summary>
+    internal static readonly HashSet<string> ReadOnlyTools = ["read_file", "open_file", "list_files", "search_text", "search_next", "read_lines", "semantic_search"];
+    internal const string UnchangedReadWarning = "[Mason: you already made this exact call earlier and nothing in the workspace has changed since, so this is the same result. Use what you have, make the change, or finish. Mason will not run this call a third time until something changes.]";
+
+    /// <summary>The tool and its arguments with object keys sorted, so spacing or key order cannot hide a repeat.</summary>
+    internal static string OperationKey(CodeAction action)
+    {
+        static System.Text.Json.Nodes.JsonNode? Sorted(System.Text.Json.Nodes.JsonNode? node) => node switch
+        {
+            System.Text.Json.Nodes.JsonObject o => new System.Text.Json.Nodes.JsonObject(o.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => KeyValuePair.Create(p.Key, Sorted(p.Value)))),
+            System.Text.Json.Nodes.JsonArray a => new System.Text.Json.Nodes.JsonArray(a.Select(Sorted).ToArray()),
+            null => null,
+            _ => node.DeepClone()
+        };
+        return action.Tool + "|" + (Sorted(System.Text.Json.Nodes.JsonNode.Parse(action.Arguments.GetRawText()))?.ToJsonString() ?? "null");
+    }
 
     static bool SameOperation(CodeAction left, CodeAction right) =>
         left.Tool == right.Tool && JsonElement.DeepEquals(left.Arguments, right.Arguments);
@@ -1075,6 +1139,8 @@ public sealed class CodeEngine(CodeStore store, ICodeModel model,
                 var replacements = tool == "apply_edits" ? a.GetProperty("edits").EnumerateArray().Select(e => { CodeProtocol.Exact(e, "old_text", "new_text"); return new CodeReplacement(S(e, "old_text"), S(e, "new_text")); }).ToArray() : tool == "edit_file" ? new[] { new CodeReplacement(S(a, "old_text"), S(a, "new_text")) } : [];
                 var requestedPath = S(a, "path");
                 string path = scope.Relative(editing ? scope.Resolve(requestedPath) : scope.ResolveAgentCreate(requestedPath, directory: false));
+                foreach (var text in tool is "create_file" or "replace_file" ? [S(a, "content")] : replacements.Select(r => r.NewText))
+                    if (CodeProtocol.EscapedTwice(path, text)) throw new InvalidDataException(CodeProtocol.EscapedTwiceMessage);
                 var projectTests=session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance?.ProjectTests.Values;
                 if(projectTests is {Count:>0} && (path.Equals("mason.workflows.json",StringComparison.OrdinalIgnoreCase) ||
                     projectTests.Any(test=>test.TestHashes.Keys.Any(p=>scope.Relative(scope.Resolve(p)).Equals(path,StringComparison.OrdinalIgnoreCase)))))

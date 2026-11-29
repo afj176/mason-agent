@@ -17,6 +17,10 @@ struct DerivedPlan {
 };
 
 namespace derived {
+/// What a browser_canvas check expects: it has no literal from the request.
+inline constexpr const char* kCanvasExpected = "A visible canvas draws at least two colours";
+/// True when a request or requirement is about a canvas, WebGL, three.js or shaders.
+bool canvas_request(const std::string& text);
 /// The check in a sentence, for the model and for the receipt.
 std::string description(const DerivedCheck& check);
 bool passed(const DerivedReceipt& receipt);

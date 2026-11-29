@@ -23,6 +23,39 @@ internal static class CodeBrowserVerification
 
     internal sealed record Candidate(string Path,byte[] Content);
 
+    /// <summary>Runs before the page's own scripts: WebGL keeps its last frame so it can be read back, and Mason notes whether WebGL was available at all.
+    /// The same script is used by macOS and Linux (their harness injects it).</summary>
+    internal const string CanvasReadback = """
+        (()=>{const g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(t,o){
+        const gl=/^(?:webgl2?|experimental-webgl)$/.test(String(t));if(gl)o=Object.assign({},o,{preserveDrawingBuffer:true});
+        const c=g.call(this,t,o);if(gl&&window.__masonWebgl!=='ok')window.__masonWebgl=c?'ok':'unavailable';return c;};})();
+        """;
+    /// <summary>Colours (to 5 bits a channel, at most 64 counted) in each visible canvas, as JSON.</summary>
+    internal const string CanvasSample = """
+        () => { const out=[]; for (const c of document.querySelectorAll('canvas')) { const r=c.getBoundingClientRect(), st=getComputedStyle(c);
+          if (r.width<2||r.height<2||st.visibility==='hidden'||st.display==='none') continue;
+          const w=Math.min(c.width,256), h=Math.min(c.height,256); if(!w||!h){out.push({id:c.id||'',colors:0});continue;}
+          const t=document.createElement('canvas'); t.width=w; t.height=h; const g=t.getContext('2d');
+          try { g.drawImage(c,0,0,w,h); } catch(e) { out.push({id:c.id||'',colors:0,error:String(e)}); continue; }
+          const d=g.getImageData(0,0,w,h).data, s=new Set(); for(let i=0;i<d.length&&s.size<64;i+=4) s.add((d[i]>>3)<<10|(d[i+1]>>3)<<5|(d[i+2]>>3));
+          out.push({id:c.id||'',colors:s.size}); }
+          return JSON.stringify({webgl:window.__masonWebgl||'',canvases:out}); }
+        """;
+
+    /// <summary>Passes when a visible canvas shows at least two colours; a canvas cleared to one colour draws nothing.</summary>
+    internal static string CanvasVerdict(string sample, int width)
+    {
+        using var json = System.Text.Json.JsonDocument.Parse(sample);
+        var webgl = json.RootElement.GetProperty("webgl").GetString();
+        var canvases = json.RootElement.GetProperty("canvases").EnumerateArray().Select(c => (Id: c.GetProperty("id").GetString() ?? "", Colors: c.GetProperty("colors").GetInt32())).ToArray();
+        if (webgl == "unavailable") throw new InvalidDataException("The page asked for WebGL and the check browser could not provide it, so the canvas could not be checked.");
+        if (canvases.Length == 0) throw new InvalidDataException($"No visible canvas at {width}px.");
+        var best = canvases.MaxBy(c => c.Colors);
+        string name = best.Id.Length > 0 ? "canvas #" + best.Id : "the canvas";
+        if (best.Colors < 2) throw new InvalidDataException($"{char.ToUpper(name[0]) + name[1..]} shows a single colour at {width}px: nothing visible is drawn.");
+        return $"{name} draws {(best.Colors >= 64 ? "64+" : best.Colors.ToString())} colours";
+    }
+
     public static async Task<Dictionary<AcceptanceCheck, AcceptanceResult>> Run(CodeWorkspace scope, AcceptanceCheck[] checks, CancellationToken ct,Candidate? candidate=null)
     {
         var results = new Dictionary<AcceptanceCheck, AcceptanceResult>();
@@ -143,6 +176,7 @@ internal static class CodeBrowserVerification
                 try { await route.AbortAsync(); } catch (PlaywrightException) { }
             }
         });
+        if (check.Kind == "browser_canvas") await context.AddInitScriptAsync(CanvasReadback);
         var page = await context.NewPageAsync();
         string? dialogMessage=null;
         string? suppressedDialog=null;
@@ -220,6 +254,11 @@ internal static class CodeBrowserVerification
                 break;
             case "browser_text":
                 await VisibleText().First.WaitForAsync();
+                break;
+            case "browser_canvas":
+                // Give requestAnimationFrame loops time to draw, then count the colours each visible canvas shows.
+                await page.WaitForTimeoutAsync(1500);
+                observed = CanvasVerdict(await page.EvaluateAsync<string>(CanvasSample), width);
                 break;
             default: throw new InvalidDataException("Unknown browser acceptance operation.");
         }

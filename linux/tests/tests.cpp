@@ -3,6 +3,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <regex>
 #include <thread>
 #include <csignal>
 #include <fcntl.h>
@@ -2052,6 +2053,31 @@ static void test_extra_tools() {
     }
 }
 
+// A full-screen quad whose colour follows the screen position: many colours.
+static const char* const kDrawingWebgl = R"html(<!doctype html><html><body style="margin:0;background:#000"><canvas id="sea" width="320" height="200" style="width:100vw;height:100vh;display:block"></canvas><script>
+const c=document.getElementById('sea'),gl=c.getContext('webgl');
+const vs='attribute vec2 p;varying vec2 uv;void main(){uv=p*0.5+0.5;gl_Position=vec4(p,0.0,1.0);}';
+const fs='precision mediump float;varying vec2 uv;uniform float t;void main(){float w=0.5+0.1*sin(uv.x*20.0+t);gl_FragColor=vec4(0.1,0.2+0.3*uv.y,uv.y>w?0.3:0.7,1.0);}';
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);return s;}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);gl.useProgram(pr);
+const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+const tl=gl.getUniformLocation(pr,'t');
+function frame(ms){gl.viewport(0,0,c.width,c.height);gl.uniform1f(tl,ms*0.001);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);requestAnimationFrame(frame);}requestAnimationFrame(frame);
+</script></body></html>)html";
+
+// The shape of a real model's page: a projection matrix that is never set, so every vertex collapses and the canvas stays black.
+static const char* const kBlackWebgl = R"html(<!doctype html><html><body style="margin:0;background:#000"><canvas id="moonlight" width="320" height="200" style="width:100vw;height:100vh;display:block"></canvas><p style="position:absolute;top:20px;left:20px;color:#fff">Moonlight</p><script>
+const c=document.getElementById('moonlight'),gl=c.getContext('webgl');
+const vs='attribute vec4 p;uniform mat4 m;void main(){gl_Position=m*p;}';
+const fs='precision mediump float;void main(){gl_FragColor=vec4(0.8,0.8,1.0,1.0);}';
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);return s;}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);gl.useProgram(pr);
+const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+function frame(){gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);requestAnimationFrame(frame);}frame();
+</script></body></html>)html";
+
 static void test_browser() {
     Sandbox box;
     box.write("site/index.html", "<!DOCTYPE html><title>Counter</title><input id=\"name\" placeholder=\"Name\"><button onclick=\"add()\">Add</button><p id=\"out\">Total 0</p>"
@@ -2106,6 +2132,22 @@ static void test_browser() {
     CHECK(asked == std::vector<std::string>{"site/index.html", "site/broken.html"});
     CHECK(session.activities.size() == 2 && session.activities[0].state == "completed" && session.activities[1].state == "failed");
     CHECK(session.activities[1].result.find("Script errors:") != std::string::npos);
+
+    // A WebGL page that draws passes a canvas check; one whose canvas stays black fails it, by name. Software WebGL
+    // (SwiftShader) must be available for either to be checked at all.
+    box.write("site/sea.html", kDrawingWebgl);
+    box.write("site/black.html", kBlackWebgl);
+    const browser::Result sea = browser::run(workspace, "site/sea.html", json::array({{{"action", "expect_canvas"}}}));
+    CHECK(sea.passed() && sea.steps.size() == 1 && std::regex_match(sea.steps[0].detail, std::regex(R"(canvas #sea draws (?:[2-9]|[1-5][0-9]|6[0-3]|64\+) colours)")));
+    std::cout << "  expect_canvas on site/sea.html: " << (sea.steps.empty() ? std::string("no step") : sea.steps[0].detail) << "\n";
+    if (!sea.passed() || sea.steps.empty()) std::cerr << "  sea.html: " << browser::report(sea, "site/sea.html") << "\n";
+    DerivedPlan canvases;
+    canvases.units = {"waves", "moonlight"};
+    canvases.checks = {DerivedCheck{1, "Waves", "browser_canvas", "site/sea.html", "", derived::kCanvasExpected, {}, ""}, DerivedCheck{2, "Moonlight", "browser_canvas", "site/black.html", "", derived::kCanvasExpected, {}, ""}};
+    const std::vector<DerivedResult> drawn = derived::verify(canvases, workspace);
+    CHECK(drawn.size() == 2 && drawn[0].state == "passed");
+    CHECK(drawn.size() == 2 && drawn[1].state == "failed" && drawn[1].detail.find("Canvas #moonlight shows a single colour at 1280px: nothing visible is drawn.") != std::string::npos);
+    for (const DerivedResult& result : drawn) std::cout << "  canvas check " << result.check.path << ": " << result.state << (result.detail.empty() ? "" : " (" + result.detail + ")") << "\n";
 }
 
 /// Embeds text as counts of a few known words, so ranking is predictable.
@@ -3921,15 +3963,19 @@ static void test_repeat_stop() {
         CHECK(session.activities.size() == 4 && count_containing(session, kLoopWarning) == 0);
     }
 
-    // A different call in between starts the count again: A, A, B, A, A is not a loop.
+    // Another read in between is not progress: A, A, B, A stops on the third unchanged read of A. An edit in between is
+    // (test_agent_run_regressions).
     {
         Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
         NamedModel model;
         const json a = {{"path", "calc.py"}};
         model.replies = {call("read_file", a), call("read_file", a), call("list_files", json::object()), call("read_file", a), call("read_file", a), say("Read it.")};
         Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Read calc");
-        CHECK(session.state == "Completed" && !session.repeat_stop && session.detail.empty());
-        CHECK(session.activities.size() == 5 && std::all_of(session.activities.begin(), session.activities.end(), [](const Activity& item) { return item.state == "completed"; }));
+        CHECK(session.state == "Stopped" && session.repeat_stop && session.repeat_stop->tool == "read_file" && session.repeat_stop->times == 3);
+        CHECK(session.activities.size() == 4 && session.activities[0].state == "completed" && session.activities[1].state == "completed" && session.activities[2].state == "completed" && session.activities[3].state == "skipped");
+        CHECK(session.ending && session.ending->code == "model_loop");
+        // The back-to-back warning came first, so the second read is not warned twice.
+        CHECK(count_containing(session, kLoopWarning) == 1 && count_containing(session, Agent::kUnchangedReadWarning) == 0);
     }
 
     // Identical calls in one reply are the same loop.
@@ -3944,6 +3990,93 @@ static void test_repeat_stop() {
         CHECK(session.activities.size() == 3 && session.activities[2].state == "skipped");
         // The call after the skipped one is closed too, so every call has an answer.
         CHECK(std::count_if(session.messages.begin(), session.messages.end(), [](const ChatMessage& message) { return message.role == "tool"; }) == 4);
+    }
+}
+
+/// Regressions from a real local-model run: a read cycle that ran to the step limit, and a WebGL page that drew nothing.
+static void test_agent_run_regressions() {
+    Sandbox box;
+    SessionStore store(box.home);
+    const auto never = [](const ApprovalRequest&) { return false; };
+    box.write("index.html", "<!doctype html><canvas id=\"moonlight\"></canvas><script src=\"moonlight.js\"></script>");
+    box.write("moonlight.js", "const c = 1;");
+
+    // 1. A list/read/read cycle with nothing changing stops on the third identical read, not at the step limit.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NamedModel model;
+        ModelReply spaced;  // the second round's listing, with other spacing, as the model's own calls had
+        spaced.tool_calls.push_back({"call_spaced", "list_files", "{ \"path\" :  \".\" }"});
+        model.replies = {call("list_files", {{"path", "."}}), call("read_file", {{"path", "index.html"}}), call("read_file", {{"path", "moonlight.js"}}), spaced};
+        for (int i = 0; i < 26; i++) {
+            const int at = i % 3;
+            model.replies.push_back(at == 0 ? call("read_file", {{"path", "index.html"}}) : at == 1 ? call("read_file", {{"path", "moonlight.js"}}) : call("list_files", {{"path", "."}}));
+        }
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Look at the site.");
+        const auto skipped = std::count_if(session.activities.begin(), session.activities.end(), [](const Activity& item) { return item.state == "skipped"; });
+        CHECK(session.state == "Stopped" && session.repeat_stop && session.repeat_stop->tool == "list_files" && session.repeat_stop->times == 3);
+        CHECK(model.seen.size() == 7 && session.activities.size() == 7 && skipped == 1 && session.activities[6].state == "skipped");
+        CHECK(session.ending && session.ending->code == "model_loop" && session.ending->kept == 0);
+        // The model was warned on the second round, before anything was skipped.
+        bool warned = false;
+        for (size_t i = 4; i < model.seen.size(); i++) warned = warned || model.seen[i].back().content.find("nothing in the workspace has changed since") != std::string::npos;
+        CHECK(warned && count_containing(session, Agent::kUnchangedReadWarning) == 3);
+        CHECK(count_containing(session, kLoopWarning) == 0);
+    }
+
+    // Reading the same unchanged file again after each edit elsewhere is progress, not a loop.
+    {
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NamedModel model;
+        for (int i = 0; i < 4; i++) {
+            model.replies.push_back(call("read_file", {{"path", "index.html"}}));
+            model.replies.push_back(call("write_file", {{"path", "moonlight.js"}, {"content", "const c = " + std::to_string(i + 2) + ";\n"}}));
+        }
+        model.replies.push_back(call("read_file", {{"path", "index.html"}}));
+        model.replies.push_back(say("Updated step by step."));
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Update moonlight.js step by step.");
+        CHECK(session.state == "Completed" && !session.repeat_stop && model.replies.empty() && session.activities.size() == 9);
+        CHECK(std::all_of(session.activities.begin(), session.activities.end(), [](const Activity& item) { return item.state == "completed"; }));
+        CHECK(count_containing(session, Agent::kUnchangedReadWarning) == 0);
+    }
+
+    // 2. A WebGL or canvas request is checked by what the canvas draws, without depending on a model to plan it.
+    {
+        const Workspace workspace(box.project.string());
+        const DerivedPlan planned = derived::prepare("build a website that uses WebGL", workspace, nullptr);
+        CHECK(planned.checks.size() == 1 && planned.checks[0].kind == "browser_canvas" && planned.checks[0].path == "index.html" && planned.checks[0].expected == derived::kCanvasExpected);
+        CHECK(derived::description(planned.checks[0]) == "a visible canvas in index.html draws at least two colours");
+        CHECK(derived::canvas_request("a Three.js scene") && derived::canvas_request("GLSL shaders") && derived::canvas_request("a 2D canvas game") && !derived::canvas_request("a canvassing tool") && !derived::canvas_request("a shop page"));
+        // A model may propose a canvas check only for a request about a canvas; "visible" as Expected is fine for one.
+        ScriptedModel model;
+        model.replies = {say(R"({"checks": [{"Unit": 2, "Feature": "Waves", "Kind": "browser_canvas", "Path": "index.html", "Target": "", "Expected": "visible"}]})")};
+        const DerivedPlan proposed = derived::prepare("Build a shader demo. Show calm waves", workspace, &model);
+        CHECK(proposed.checks.size() == 2 && proposed.checks[0].kind == "browser_canvas" && proposed.checks[1].kind == "browser_canvas" && proposed.checks[1].unit == 2);
+        CHECK(model.seen.size() == 1 && model.seen[0][0].content.find("browser_canvas checks that a visible canvas on the page") != std::string::npos);
+        ScriptedModel other;
+        other.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Banner", "Kind": "browser_canvas", "Path": "index.html", "Target": "", "Expected": "A visible canvas draws at least two colours"}]})")};
+        CHECK(derived::prepare("Make the banner friendlier", workspace, &other).checks.empty());
+    }
+
+    // 5. A write whose line breaks were escaped twice is refused, so the model sends it again with real line breaks.
+    {
+        const std::string twice = "<!DOCTYPE html>\\n<html lang=\"en\">\\n<head>\\n    <style>\\n        body { margin: 0; }\\n    </style>\\n</head>\\n<body><canvas></canvas></body>\\n</html>";
+        CHECK(Agent::escaped_twice("index.html", twice));
+        CHECK(!Agent::escaped_twice("index.html", replace_all(twice, "\\n", "\n")));
+        CHECK(!Agent::escaped_twice("app.min.js", "console.log(\"a\\nb\");alert(\"c\\nd\");var s=\"e\\nf\";function g(){return 1}"));
+        CHECK(!Agent::escaped_twice("data.json", "{\"text\":\"a\\n  b\\n  c\\n  d\",\"more\":\"padding to forty chars\"}"));
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NamedModel model;
+        const std::string before = box.read("index.html");
+        model.replies = {call("write_file", {{"path", "escaped.html"}, {"content", twice}}),
+                         call("apply_edits", {{"path", "index.html"}, {"edits", json::array({{{"old_text", "<canvas id=\"moonlight\"></canvas>"}, {"new_text", twice}}})}}),
+                         say("I will resend it.")};
+        Agent(store, model, never, [](const AgentEvent&) {}).run(session, "Write the page.");
+        CHECK(session.activities.size() == 2 && session.activities[0].state == "failed" && session.activities[0].result == Agent::kEscapedTwiceMessage);
+        CHECK(session.activities[1].state == "failed" && session.activities[1].result == Agent::kEscapedTwiceMessage);
+        CHECK(!fs::exists(box.project / "escaped.html") && box.read("index.html") == before);
+        CHECK(model.seen.size() == 3 && model.seen[1].back().content.find(Agent::kEscapedTwiceMessage) != std::string::npos);
+        CHECK(session.state == "Completed");
     }
 }
 
@@ -4473,7 +4606,7 @@ int main(int argc, char** argv) {
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
-        {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
+        {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
         {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };

@@ -597,6 +597,7 @@ extension Agent {
             var after = before
             for (index, edit) in edits.enumerated() {
                 guard let old = edit["old_text"] as? String, let new = edit["new_text"] as? String, !old.isEmpty else { throw MasonError("Edit \(index + 1) needs old_text and new_text.") }
+                if Agent.escapedTwice(path, new) { throw MasonError(Agent.escapedTwiceMessage) }
                 let occurrences = after.components(separatedBy: old).count - 1
                 guard occurrences == 1 else {
                     throw MasonError("Edit \(index + 1): old_text " + (occurrences == 0 ? "was not found" : "matches \(occurrences) places") + " in \(path). Nothing was changed. Read the file again and make each old_text match exactly once.")
