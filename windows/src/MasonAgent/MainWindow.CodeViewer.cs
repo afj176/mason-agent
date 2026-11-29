@@ -241,7 +241,7 @@ public sealed partial class MainWindow
                 {
                     // An HTML page previews as the running page (scripts, canvas, WebGL), served from the project like the website tab.
                     var pageHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
-                    BuildCodeBrowser(entry, pageHost, new CodeTab { Kind = "site", Target = model.Target }, scope, () => { }, open, session, attach);
+                    BuildCodeBrowser(entry, pageHost, new CodeTab { Kind = "site", Target = model.Target }, scope, () => { }, open, session, null, bare: true);
                     contentHost.Content = pageHost;
                 }
                 else if (previewSelected) contentHost.Content = CodeDocumentScroll(CodeMarkdown(text, document: true), model);
