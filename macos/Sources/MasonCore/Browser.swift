@@ -390,7 +390,13 @@ public enum BrowserCheck {
         result.errors = object["errors"] as? [String] ?? []
         result.controls = object["controls"] as? [String] ?? []
         result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
-        if let screenshot { await capture(browser: browser, address: address, to: screenshot) }
+        if let screenshot {
+            // A picture that hangs the same way gets one fresh browser too, on the same terms as above.
+            for _ in 0..<(backend == nil ? 2 : 1) {
+                await capture(browser: browser, address: address, to: screenshot)
+                if FileManager.default.fileExists(atPath: screenshot.path) { break }
+            }
+        }
         return result
     }
 
