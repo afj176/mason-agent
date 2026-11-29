@@ -111,7 +111,8 @@ extension Agent {
         _ = try? await BrowserCheck.run(workspace, page: page, steps: [], screenshot: picture)
         guard let png = try? Data(contentsOf: picture), !png.isEmpty else { done("The page could not be captured, so it was not looked at."); return nil }
         do {
-            let verdict = try await VisualJudge.ask(judge, request: request, unverified: receipt.unverified, png: png)
+            var verdict = try await VisualJudge.ask(judge, request: request, unverified: receipt.unverified, png: png)
+            verdict.judge = judge.name
             done(VisualJudge.describe(verdict), screenshot: picture.path)
             // The judge's own track record: how many pages it looked at and what it said.
             ModelRecords.recordLook(verdict.verdict, key: ModelRecords.key(for: judge, home: home), name: judge.name, home: home)
@@ -129,6 +130,8 @@ public struct VisualVerdict: Equatable, Codable {
     public var verdict: String
     public var reason: String
     public var missing: String
+    /// The model that looked, as its server names it.
+    public var judge: String? = nil
     public init(verdict: String, reason: String, missing: String) { self.verdict = verdict; self.reason = reason; self.missing = missing }
 }
 

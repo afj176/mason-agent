@@ -53,7 +53,7 @@ std::string RepeatStop::explanation() const {
 std::optional<EndingStyle> ending_style(const std::string& code) {
     static const std::map<std::string, EndingStyle> table = {
         {"done", {"✓", "success", "Done", "model finished"}},
-        {"unverified", {"◐", "warning", "Needs a check", "checks"}},
+        {"unverified", {"◐", "warning", "Needs a look", "checks"}},
         {"question", {"?", "accent", "Needs your answer", "model asked"}},
         {"model_loop", {"↻", "warning", "Model looped", "model"}},
         {"model_stuck", {"⊘", "warning", "Model stuck", "model"}},

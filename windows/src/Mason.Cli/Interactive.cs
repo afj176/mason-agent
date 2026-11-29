@@ -432,7 +432,10 @@ internal sealed partial class Interactive
     void Outcome(int firstActivity, int turnsBefore, TimeSpan elapsed, Exception? failure)
     {
         var added = session.Turns.Skip(turnsBefore).ToList();
-        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer)
+        var checkPlan = added.FirstOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } p ? p : null;
+        // With a checks list below, the run's "N feature checks passed. ..." message would say the same thing twice.
+        bool checksMessage(string text) => checkPlan != null && System.Text.RegularExpressions.Regex.IsMatch(text, @"^\d+ feature checks? passed\.");
+        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text))
         {
             Term.Line();
             foreach (var line in Term.Markdown(answer.Text)) Term.Line("  " + line);
@@ -454,6 +457,7 @@ internal sealed partial class Interactive
             }
             Term.Line(Term.Paint(Term.Dim, "  /diff shows the changes · /undo puts everything from this request back"));
         }
+        if (checkPlan != null) ShowChecks(CodeCheckWords.Build(checkPlan, session.State, session.Detail, false));
         Term.Line();
         // One table decides the glyph, colour and words. Red only when something broke; what the model did is amber.
         var ending = session.Ending;
@@ -477,9 +481,29 @@ internal sealed partial class Interactive
         void Explain(string text) { foreach (var line in Wrap(text, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line)); }
         // The model looped: the outcome line already says so; underneath, what happened and that it was the model's doing.
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
-        else if (detail.Length > 0) Explain(detail);
+        else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
+    }
+
+    /// <summary>The checks list in the same words as the app's checks card (docs/design/run-screen.md).</summary>
+    static void ShowChecks(CodeCheckWords.Card card)
+    {
+        Term.Line();
+        foreach (var raw in CodeCheckWords.Text(card).Split('\n'))
+        {
+            var line = raw.TrimEnd('\r');
+            if (line == card.Headline) { Term.Line("  " + Term.Paint(Term.Bold, line)); continue; }
+            var trimmed = line.TrimStart();
+            string painted = trimmed.Length == 0 ? "" : trimmed[0] switch
+            {
+                '✓' or '◉' => Term.Paint(Term.Green, trimmed[..1]) + trimmed[1..],
+                '✗' => Term.Paint(Term.Red, trimmed[..1]) + trimmed[1..],
+                _ when line.StartsWith("      ", StringComparison.Ordinal) || line.StartsWith("  ", StringComparison.Ordinal) && trimmed[0] == '·' => Term.Paint(Term.Dim, trimmed),
+                _ => trimmed
+            };
+            Term.Line(trimmed.Length == 0 ? "" : "  " + line[..(line.Length - trimmed.Length)] + Term.Clip(painted, Term.Width + 20));
+        }
     }
 
     // ---- approvals ---------------------------------------------------------------------------------------------

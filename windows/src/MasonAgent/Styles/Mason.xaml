@@ -222,4 +222,14 @@
             </Grid>
         </ControlTemplate></Setter.Value></Setter>
     </Style>
+    <!-- The checks card (docs/design/run-screen.md §1): state tile fills, row marks, row dividers. -->
+    <Style x:Key="MasonStateTileSuccess" TargetType="Border"><Setter Property="Background" Value="{ThemeResource SystemFillColorSuccessBackgroundBrush}"/></Style>
+    <Style x:Key="MasonStateTileCaution" TargetType="Border"><Setter Property="Background" Value="{ThemeResource SystemFillColorCautionBackgroundBrush}"/></Style>
+    <Style x:Key="MasonStateTileCritical" TargetType="Border"><Setter Property="Background" Value="{ThemeResource SystemFillColorCriticalBackgroundBrush}"/></Style>
+    <Style x:Key="MasonStateTileNeutral" TargetType="Border"><Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/></Style>
+    <Style x:Key="MasonMarkSuccess" TargetType="FontIcon"><Setter Property="Foreground" Value="{ThemeResource SystemFillColorSuccessBrush}"/></Style>
+    <Style x:Key="MasonMarkCaution" TargetType="FontIcon"><Setter Property="Foreground" Value="{ThemeResource SystemFillColorCautionBrush}"/></Style>
+    <Style x:Key="MasonMarkCritical" TargetType="FontIcon"><Setter Property="Foreground" Value="{ThemeResource SystemFillColorCriticalBrush}"/></Style>
+    <Style x:Key="MasonMarkMuted" TargetType="FontIcon"><Setter Property="Foreground" Value="{ThemeResource TextFillColorTertiaryBrush}"/></Style>
+    <Style x:Key="MasonCheckRow" TargetType="Grid"><Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/><Setter Property="BorderThickness" Value="0,1,0,0"/><Setter Property="Padding" Value="0,9,0,9"/></Style>
 </ResourceDictionary>

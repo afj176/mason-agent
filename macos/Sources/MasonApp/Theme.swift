@@ -196,6 +196,11 @@ extension View {
             .overlay(RoundedRectangle(cornerRadius: radius).stroke(Brand.seam, lineWidth: 1))
     }
 
+    /// A control in the request box's control row (docs/design/run-screen.md §3): 32 points high, 13 point text, the
+    /// same border, radius and padding as every other control there. Under 640 points the row folds and the chips
+    /// share the width of their cell.
+    func controlChip() -> some View { modifier(ControlChip()) }
+
     /// A small rounded control, like the choices in the composer.
     func chip() -> some View {
         padding(.horizontal, 10).padding(.vertical, 5)
@@ -277,7 +282,8 @@ struct StatusBar: View {
         if model.running { return model.liveStatus.isEmpty ? "Working" : model.liveStatus }
         if !model.scheduleStatus.isEmpty { return model.scheduleStatus }
         guard let session = model.session, session.state != "Ready" else { return "Ready" }
-        return session.state + (session.detail.isEmpty ? "" : " · " + session.detail)
+        let detail: String = CheckWords.statusLine(session.detail)
+        return session.state + (detail.isEmpty ? "" : " · " + detail)
     }
 
     var right: String {
@@ -299,17 +305,11 @@ struct StatusPose: View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             let shown = currentPose(at: context.date)
             if shown != nil || ended != nil {
-                HStack(spacing: 10) {
-                    if let shown { PoseImage(pose: shown, height: 46) }
-                    if model.running { ProgressView().controlSize(.small) }
-                    if let ended { EndingPill(code: ended.code, style: ended.style) }
-                    Text(text).font(.callout).foregroundStyle(Brand.muted).lineLimit(2)
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: 900)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 20).padding(.top, 4)
-                .transition(.opacity)
+                StatusStrip(pose: shown, ended: ended, running: model.running, text: text, live: live)
+                    .frame(maxWidth: 900)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 20).padding(.top, 4)
+                    .transition(.opacity)
             }
         }
     }
@@ -330,9 +330,70 @@ struct StatusPose: View {
 
     var text: String {
         if model.running { return model.liveStatus.isEmpty ? "Working" : model.liveStatus }
-        // The pill already names the ending, so the text is what happened.
-        if ended != nil { return session.detail }
-        return session.state + (session.detail.isEmpty ? "" : " · " + session.detail)
+        // The pill already names the ending, so the text is what happened, shortened to one clause.
+        let detail: String = CheckWords.statusLine(session.detail)
+        if ended != nil { return detail }
+        return session.state + (detail.isEmpty ? "" : " · " + detail)
+    }
+
+    /// While a run works: Mason caught N · X of Y checks pass · tok/s. Afterwards the checks card says the same in full.
+    var live: String {
+        guard model.running else { return "" }
+        return LiveStrip.parts(session, caught: model.liveCaught.count, context: false).joined(separator: " · ")
+    }
+}
+
+/// The status strip above the request box (docs/design/run-screen.md §2): the pose, a state pill, then the reason on
+/// one line, ellipsised, with the full text as its help. It ends before the Notes tab, so its text never runs under it.
+struct StatusStrip: View {
+    let pose: Pose?
+    let ended: (code: String, style: RunEnding.Style)?
+    let running: Bool
+    let text: String
+    let live: String
+
+    /// The room the Notes tab takes at the trailing end of the request box.
+    static let notesClearance: CGFloat = 130
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let pose { PoseImage(pose: pose, height: 46) }
+            if let ended {
+                EndingPill(code: ended.code, style: ended.style)
+            } else if running {
+                WorkingPill()
+            }
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(Brand.muted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(text)
+            if !live.isEmpty {
+                Text(live)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Brand.muted)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, StatusStrip.notesClearance)
+    }
+}
+
+/// "Working", with a spinner, in the accent tone: the state pill while a request runs.
+struct WorkingPill: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            ProgressView().controlSize(.mini)
+            Text("Working")
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(Brand.accent)
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Brand.accent.opacity(0.14), in: Capsule())
+        .fixedSize()
     }
 }
 
@@ -416,5 +477,36 @@ struct WelcomeView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// True while the request box's choices are folded into a 2 × 2 grid, so each chip fills its cell.
+struct ComposerFillKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var composerFill: Bool {
+        get { self[ComposerFillKey.self] }
+        set { self[ComposerFillKey.self] = newValue }
+    }
+}
+
+/// The request box's control shape: 32 points high, 13 point text, a hairline border and an 8 point radius.
+struct ControlChip: ViewModifier {
+    @Environment(\.composerFill) private var fill: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let width: CGFloat? = fill ? CGFloat.infinity : nil
+        return content
+            .font(.system(size: 13))
+            .lineLimit(1)
+            .fixedSize(horizontal: !fill, vertical: false)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: width, minHeight: 32, maxHeight: 32)
+            .background(Color.primary.opacity(0.07), in: shape)
+            .overlay(shape.stroke(Brand.seam, lineWidth: 1))
+            .contentShape(shape)
     }
 }

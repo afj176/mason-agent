@@ -14,6 +14,7 @@
 #include "chat.hpp"
 #include "abilities.hpp"
 #include "derived.hpp"
+#include "check_words.hpp"
 #include "notes.hpp"
 #include "preview.hpp"
 #include "style.hpp"
@@ -24,6 +25,8 @@ namespace mason::app {
 /// record for `job` ("visual" or "computerUse") and a Use button that starts it. Nothing when the model reads images.
 void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job);
 
+/// A branch mark drawn in the widget's colour, for Background (checks_card.cpp).
+Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
 /// Inline Markdown (bold and code) as Pango markup.
@@ -223,6 +226,9 @@ private:
     void show_palette();
     void open_palette_item(const PaletteItem& item);
     Gtk::Widget* turn_widget(const Turn& turn, const std::vector<Activity>& activities, bool live);
+    /// The checks card (checks_card.cpp, docs/design/run-screen.md §1). `key` keeps its "Show N more" open across rebuilds.
+    Gtk::Widget* checks_card(const check_words::Card& card, int caught, const std::string& key);
+    std::set<std::string> checks_expanded_;
     Gtk::Widget* activity_widget(const Activity& activity);
     Gtk::Widget* answer_widget(const std::string& text);
     Gtk::Widget* approval_widget(const ApprovalRequest& request);
@@ -289,7 +295,19 @@ private:
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     /// "Run in the background" beside Run here, and the line under it that says what that means.
     Gtk::Button background_{"Run in the background"};
-    Gtk::Label background_hint_;
+    /// The request box's control row (docs/design/run-screen.md §3): Build/Ask, model, Access and Tools, a flexible gap,
+    /// then Background and Send, every control 32 px high. Under 640 px the four choices fold into a 2 x 2 grid and the
+    /// actions take a row of their own.
+    Gtk::ToggleButton build_mode_{"Build"}, ask_mode_{"Ask"};
+    Permission build_permission_ = Permission::ReviewEdits;  ///< What Build goes back to after Ask.
+    Gtk::Grid controls_, choices_;
+    Gtk::Box actions_{Gtk::Orientation::HORIZONTAL, 8};
+    int folded_ = -1;  ///< 1 when the row is folded, 0 when not, -1 before the first layout.
+    void arrange_composer(bool folded);
+    /// The quiet footer: the keyboard hint, then "Context", a 70 x 4 bar and the count.
+    Gtk::Label context_word_{"Context"}, context_count_;
+    Gtk::ProgressBar context_bar_;
+    int context_window_ = 0;  ///< The model's context window, when the latest run reported it.
     /// Asks, once per project without Git, whether to initialise one or run in the project folder.
     void ask_git(const std::string& text);
     /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
@@ -376,6 +394,8 @@ private:
     Gtk::Label state_label_;
     /// How the latest request ended: the ending's glyph and headline in its tone, in front of the status text.
     Gtk::Label ending_pill_;
+    /// While a request runs: what Mason caught, the checks and the speed, at the end of the status line.
+    Gtk::Label live_strip_;
     std::string state_shown_;
     sigc::connection restored_timer_;
     void refresh_state();

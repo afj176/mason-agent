@@ -92,7 +92,7 @@ struct AccessChip: View {
     var body: some View {
         let label = Access.label(session, home: model.dataHome)
         Button { open.toggle() } label: { Label(label, systemImage: "shield").lineLimit(1) }
-            .buttonStyle(.plain).chip().fixedSize()
+            .buttonStyle(.plain).controlChip()
             .disabled(model.running)
             .help("What Mason can touch in this session: changes, internet and the command shell")
             .accessibilityLabel("Access: " + label)
@@ -182,7 +182,7 @@ struct ToolsChip: View {
             }
             .lineLimit(1)
         }
-        .buttonStyle(.plain).chip().fixedSize()
+        .buttonStyle(.plain).controlChip()
         .help("What Mason can use in this project: built-in tools, skills and connectors")
         .accessibilityLabel("Tools, \(count) on")
         .popover(isPresented: $open, arrowEdge: .bottom) {

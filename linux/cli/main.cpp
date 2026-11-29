@@ -16,6 +16,7 @@
 #include "language.hpp"
 #include "agent.hpp"
 #include "derived.hpp"
+#include "check_words.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
 #include "planning.hpp"
@@ -606,15 +607,25 @@ private:
         char elapsed[32];
         if (seconds < 90) std::snprintf(elapsed, sizeof elapsed, "%ds", static_cast<int>(seconds));
         else std::snprintf(elapsed, sizeof elapsed, "%.1f min", seconds / 60);
-        if (turn && !turn->checks && turn->planned_checks > 0) term::line("  " + paint(term::yellow, "\u00b7 " + scenes::checks_line(*turn)));
-        if (turn && turn->checks) {
-            // What Mason found when it ran the checks it worked out from the request.
-            const DerivedReceipt& receipt = *turn->checks;
-            const bool ran = std::any_of(receipt.results.begin(), receipt.results.end(), [](const DerivedResult& result) { return result.state != "notRun"; });
-            const bool good = derived::passed(receipt);
-            term::line("  " + paint(!ran ? term::yellow : good ? term::green : term::red, std::string(!ran ? "· " : good ? "✓ " : "✗ ") + derived::summary(receipt)));
-            for (const DerivedResult& result : receipt.results) {
-                if (result.state == "failed") term::line(paint(term::dim, "    " + derived::description(result.check) + ": " + result.detail));
+        if (turn) {
+            // The checks in the same sentences as the app's card (docs/design/run-screen.md): the headline, then one line
+            // per check with its mark, the how-line beneath, and Expected / Saw for a failure.
+            std::string judge;
+            for (size_t i = turn->first_activity; i < session_.activities.size(); i++) {
+                if (session_.activities[i].tool == "visual_check" && session_.activities[i].verdict == "yes") judge = session_.activities[i].judge;
+            }
+            if (const std::optional<check_words::Card> card = check_words::for_turn(*turn, session_.state, session_.detail, false, judge)) {
+                const std::string tone = card->tone == check_words::Tone::Good ? term::green : card->tone == check_words::Tone::Bad ? term::red : card->tone == check_words::Tone::Look ? term::yellow : term::dim;
+                bool first = true;
+                for (const std::string& line : split(check_words::text(*card), '\n')) {
+                    if (first) term::line("  " + paint(tone, line));
+                    else if (starts_with(line, "      ")) term::line("  " + paint(term::dim, line));
+                    else if (starts_with(line, "  ✓ ") || starts_with(line, "  ◉ ")) term::line("  " + paint(term::green, line.substr(0, 5)) + line.substr(5));
+                    else if (starts_with(line, "  ✗ ")) term::line("  " + paint(term::red, line.substr(0, 5)) + line.substr(5));
+                    else term::line(line.empty() ? std::string() : "  " + line);
+                    first = false;
+                }
+                term::line();
             }
         }
         if (turn && turn->verification) {

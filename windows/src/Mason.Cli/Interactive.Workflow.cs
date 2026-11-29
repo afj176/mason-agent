@@ -494,7 +494,7 @@ internal sealed partial class Interactive
         };
         if (plan.Checks.Count == 0) { Lines(BrowserContract.Filename + " has no scenarios."); return; }
         await Busy("Running the acceptance scenarios", async token => { await CodeAcceptance.Verify(plan, scope, session.Permission, token); return true; });
-        Lines(CodeAcceptance.Receipt(plan) + "\n" + plan.Results.Count(r => r.Passed) + " of " + plan.Results.Count + " passed.");
+        ShowChecks(CodeCheckWords.Build(plan, plan.Results.All(r => r.Passed) ? "Completed" : "Failed", "", false));
     }
 
     // ---- delivery ----------------------------------------------------------------------------------------------

@@ -508,6 +508,14 @@ final class AppModel: ObservableObject {
         save(current)
     }
 
+    /// The request box's Build / Ask choice: Ask answers without changing the project.
+    func setAskOnly(_ ask: Bool) {
+        guard var current = session, !running, current.askOnly != ask else { return }
+        current.askOnly = ask
+        if !ask, current.permission == .readOnly { current.permission = .reviewEdits }
+        save(current)
+    }
+
     // MARK: running a request
 
     func send() {

@@ -17,6 +17,7 @@
 #include "generation.hpp"
 #include "agent.hpp"
 #include "derived.hpp"
+#include "check_words.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
@@ -5468,13 +5469,81 @@ static void test_background_without_git() {
     CHECK(shell::run("git status --porcelain", fresh, false).output.find("?? calc.py") != std::string::npos);  // the user's files are left as they were
 }
 
+// The checks card in plain words (docs/design/run-screen.md §1), as Windows' CheckWordsChecks: headlines follow the
+// run's state, rows say what was checked and how, failures show Expected / Saw, and no internal identifiers reach the text.
+static void test_check_words() {
+    namespace words = check_words;
+    const DerivedCheck heading{1, "About page creation", "browser_heading", "about.html", "", "About", {}, ""};
+    const DerivedCheck text{1, "About page content", "browser_text", "about.html", "", "Made with Mason", {}, ""};
+    const DerivedCheck duplicate{1, "About page creation again", "browser_heading", "./about.html", "", "About", {}, ""};
+    const std::vector<std::string> units = {"Create about.html with a heading \"About\"", "Style the heading dark blue"};
+    DerivedReceipt receipt;
+    receipt.results = {{heading, "passed", ""}, {text, "passed", ""}, {duplicate, "passed", ""}};
+    receipt.looked = {"Style the heading dark blue"};
+    const words::Card card = words::build(receipt, units, "Needs verification",
+        "6 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself, or run again with a larger model.", false,
+        "mason-chat-2ab9a710f231");
+    std::vector<words::Row> rows;
+    for (const words::Group& group : card.groups) rows.insert(rows.end(), group.rows.begin(), group.rows.end());
+    // A run that passed its checks but needs verification says so instead of celebrating.
+    CHECK(card.headline == "Works, but take a look" && card.subline == "3 checks passed · the extra review couldn't run on this page" && card.tone == words::Tone::Look);
+    // Rows say what was checked and how, and a repeated check shows once.
+    CHECK(rows.size() == 3 && rows[0].what == "Heading reads “About”" && rows[0].how == "Opened about.html in Chromium · desktop width" && rows[1].what == "Page says “Made with Mason”");
+    // A model's look is named plainly, never by its served alias.
+    CHECK(rows[2].mark == words::Mark::Looked && rows[2].how == "The model looked at the page");
+    const std::string everything = words::text(card, true);
+    CHECK(everything.find("browser_") == std::string::npos && everything.find("SHA-256") == std::string::npos && everything.find("2ab9a710") == std::string::npos &&
+          everything.find("unverified") == std::string::npos);
+
+    // A failure shows Expected and Saw in plain words, not the raw timeout or step name.
+    const DerivedCheck cart{1, "Add to cart", "browser_click", "index.html", "Add", "1 item", {}, ""};
+    DerivedReceipt failing;
+    failing.results = {{cart, "failed", "expect_text: the page does not show it"}};
+    const words::Card failed = words::build(failing, {"A shop"}, "Completed", "", false);
+    const words::Row& row = failed.groups.at(0).rows.at(0);
+    CHECK(failed.headline == "1 of 1 check failed" && failed.tone == words::Tone::Bad && row.what == "Clicking “Add” shows “1 item”" && row.expected == std::optional<std::string>("1 item") &&
+          row.saw == std::optional<std::string>("Not on the page") && failed.subline == row.what);
+    CHECK(words::saw(cart, "index.html · click 'Add' and observe new visible text '1 item' · Timeout 2200ms exceeded.") == "Not on the page after 2.2 seconds");
+    CHECK(words::saw(cart, "Clicked 'Add' 3 times. The page never displayed '3'.") == "Not on the page after 3 clicks");
+    // A scenario step's failure becomes a sentence, in the Linux form and in the Windows one.
+    const DerivedCheck flow{1, "Independent review · cart", "browser_flow", "index.html", "independent-1", "", {}, ""};
+    CHECK(words::saw(flow, "at 390px, step 2, text #cart: expected '1 item', observed '' (0 visible)") == "Nothing matching was on the page, at step 2");
+    CHECK(words::saw(flow, "index.html · Step 2 after click #add, text #cart: expected '1 item', observed '' (0 visible).") == "Nothing matching was on the page, at step 2");
+    CHECK(words::what(flow) == "Cart");
+
+    // Replaced checks drop their kind; the status line keeps one short line.
+    CHECK(words::replaced("Page [browser_heading] · expected: Tap counter") == "Page · “Tap counter”");
+    CHECK(words::status_line("6 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself.") ==
+              "6 checks passed · the extra review couldn't run on this page" &&
+          words::status_line("Running step 3") == "Running step 3");
+    // A clean pass reads as one.
+    DerivedReceipt clean;
+    clean.results = {{heading, "passed", ""}};
+    const words::Card good = words::build(clean, {"A page"}, "Completed", "", false);
+    CHECK(good.headline == "The check passed" && good.tone == words::Tone::Good && good.subline == "In Chromium at desktop width");
+    // No browser here: the checks did not run, and the reason is said plainly.
+    DerivedReceipt nobrowser;
+    nobrowser.results = {{heading, "notRun", "No Chrome, Chromium, Edge or Brave on this computer."}};
+    const words::Card idle = words::build(nobrowser, {"A page"}, "Completed", "", false);
+    CHECK(idle.headline == "Checks didn't run" && idle.tone == words::Tone::Idle && idle.groups.at(0).rows.at(0).how == "No browser on this computer to open the page");
+    // While the request runs, planned checks read as still to check.
+    Turn running;
+    running.request = "Add a heading";
+    running.planned_checks = 2;
+    const std::optional<words::Card> live = words::for_turn(running, "Running", "", true);
+    CHECK(live && live->headline == "Checking…" && live->subline == "0 of 2 done" && live->tone == words::Tone::Running);
+    CHECK(words::model_name("http://127.0.0.1:8099|mason-chat-2ab9a710f231") == "The model" && words::model_name("Gemma 4") == "Gemma 4");
+    const std::string listed = words::text(failed);
+    CHECK(listed.find("  ✗ Clicking “Add” shows “1 item”\n      Opened index.html in Chromium · desktop width\n      Expected  1 item\n      Saw       Not on the page") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts},
+        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };

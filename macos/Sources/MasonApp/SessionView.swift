@@ -49,9 +49,10 @@ struct Transcript: View {
                         .padding(.top, 56)
                     }
                     // An ending with a card under its turn (a loop, a limit, the model server) says it there instead.
-                    if !model.runningHere, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? "") {
-                        // A failed request's pose is in the status above the composer.
-                        Label(session.detail, systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
+                    if !model.runningHere, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? ""), session.turns.last?.checks == nil {
+                        // A failed request's pose is in the status above the composer. A request with a checks card
+                        // says its reason there, so it is not said a third time here.
+                        Label(CheckWords.statusLine(session.detail), systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Color.secondary)
                             .font(.callout)
                     }
@@ -110,19 +111,12 @@ struct TurnView: View {
                             Text(model.liveText.isEmpty ? model.liveStatus : String(model.liveText.suffix(400)))
                                 .foregroundStyle(.secondary).lineLimit(3)
                         }
-                    } else if !turn.answer.isEmpty {
+                    } else if !turn.answer.isEmpty, !answerRepeatsCard {
                         MarkdownText(text: turn.answer)
                     }
-                    if !live, let receipt = turn.checks {
-                        // What Mason found when it ran the checks it worked out from the request.
-                        let ran = receipt.results.contains { $0.state != "notRun" }
-                        HStack(spacing: 10) {
-                            if ran { PoseImage(pose: receipt.passed ? .runningChecks : .checkFailed, height: 40, meaning: receipt.passed ? "checks passed" : "a check failed") }
-                            Label(receipt.summary(running: live), systemImage: !ran ? "minus.circle" : receipt.passed ? "checkmark.seal.fill" : "xmark.seal.fill")
-                                .font(.callout)
-                                .foregroundStyle(!ran ? Brand.caution : receipt.passed ? Brand.success : Brand.critical)
-                                .help(receipt.report)
-                        }
+                    if let receipt = turn.checks, TurnView.hasChecks(receipt) {
+                        // What Mason found when it ran the checks it worked out from the request: the checks card.
+                        TurnChecks(turn: turn, receipt: receipt, live: live)
                     }
                     if !live, let receipt = turn.verification {
                         // What Mason found when it ran the project's verify workflow itself.
@@ -168,6 +162,14 @@ struct TurnView: View {
             }
         }
     }
+
+    /// A receipt with at least one row for the checks card.
+    static func hasChecks(_ receipt: DerivedReceipt) -> Bool {
+        !receipt.results.isEmpty || !receipt.unverified.isEmpty || !(receipt.lookedAt ?? []).isEmpty
+    }
+
+    /// An answer that only says what the checks card says ("6 feature checks passed. …") is not repeated above it.
+    var answerRepeatsCard: Bool { turn.checks != nil && CheckWords.repeatsCard(turn.answer) }
 
     /// "2 reads · 1 edit · 1 command", counting the steps that completed.
     var summary: String {
@@ -414,57 +416,9 @@ struct Composer: View {
                     }
                     return .ignored
                 }
-            HStack {
-                Button { model.pane = .models } label: { Label(model.endpoint == nil ? "No model running" : model.endpointName, systemImage: "cpu").lineLimit(1) }
-                    .buttonStyle(.plain).chip().fixedSize()
-                    .help(model.endpoint == nil ? "No model is running. Open Models to start one." : "Running at \(model.endpoint?.url ?? "")")
-                // After the model: what Mason can touch (the session permission and internet) and what it can use.
-                AccessChip(session: session)
-                ToolsChip(session: session)
-                WindowMenu(session: session)
-                SessionStatusChips(session: session)
-                Spacer()
-                // With Moments open the request box is narrow: the hint goes when it no longer fits, rather than wrapping a letter per line.
-                if !model.runningHere {
-                    ViewThatFits(in: .horizontal) {
-                        Text("⌘Return to send").font(.caption).foregroundStyle(Brand.muted).lineLimit(1).fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                }
-                if model.runningHere {
-                    if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.caption).foregroundStyle(.secondary) }
-                    let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Button { model.followUp(steer: true) } label: { Label("Steer", systemImage: "arrow.uturn.right") }
-                        .disabled(empty || model.approval != nil)
-                        .help("Interrupt what Mason is doing and handle this message next")
-                    Button { model.followUp(steer: false) } label: { Label("Queue", systemImage: "text.badge.plus") }
-                        .disabled(empty || model.approval != nil)
-                        .help("Handle this message after the current request completes (⌘Return)")
-                    Button(role: .cancel) { model.stop() } label: { Label("Stop", systemImage: "stop.fill") }
-                } else {
-                    if let waiting = session.pendingInput, !waiting.isEmpty {
-                        Button { model.runQueued() } label: { Label("Run \(waiting.count) Queued", systemImage: "play") }
-                            .help("Run the messages that were waiting when the last request stopped")
-                    }
-                    // The second action: the request goes to a background run in its own copy of the project.
-                    Button { model.sendBackground() } label: { Label("Run in the background", systemImage: "arrow.triangle.branch").lineLimit(1) }
-                        .disabled(nothingToSend || model.draft.hasPrefix("/"))
-                        .help(BackgroundTasks.explainer + " (⇧⌘Return)")
-                    Button { model.send() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)).foregroundStyle(Brand.onAccent)
-                            .frame(width: 34, height: 34).background(Brand.accent, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(nothingToSend)
-                    .opacity(nothingToSend ? 0.45 : 1)
-                    .accessibilityLabel("Run here")
-                    .help("Run here (⌘Return)")
-                }
-            }
-            if !model.runningHere, !nothingToSend, !model.draft.hasPrefix("/") {
-                Text(BackgroundTasks.explainer).font(.caption).foregroundStyle(Brand.muted).lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
+            // docs/design/run-screen.md §3: one control row, then a quiet footer. The worktree caption is Background's help.
+            ComposerControls(session: session, nothingToSend: nothingToSend)
+            ComposerFooter(session: session)
         }
         .padding(12)
         .card(radius: 18)
@@ -499,13 +453,13 @@ struct SessionStatusChips: View {
         HStack(spacing: 6) {
             if let pullRequest {
                 SettingsLink { Label("Pull request", systemImage: "arrow.triangle.pull").lineLimit(1) }
-                    .buttonStyle(.plain).chip()
+                    .buttonStyle(.plain).controlChip()
                     .help("Opens Settings, where the Project tab shows the pull request (\(pullRequest)) and its checks")
             }
             if let label = SessionChips.backgroundLabel(background) {
                 // The same Background list as Settings, Project, opened here.
                 Button { showBackground = true } label: { Label(label, systemImage: "arrow.triangle.branch").lineLimit(1) }
-                    .buttonStyle(.plain).chip()
+                    .buttonStyle(.plain).controlChip()
                     .help("This project's background runs")
                     .popover(isPresented: $showBackground, arrowEdge: .bottom) {
                         Form { BackgroundSection() }

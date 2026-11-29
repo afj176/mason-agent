@@ -64,6 +64,8 @@ public struct DerivedResult: Codable, Equatable {
     /// passed, failed, or notRun (no browser on this computer).
     public var state: String
     public var detail: String
+    /// The browser that opened the page for a browser check ("Chrome", "Edge"); nil for other checks and older sessions.
+    public var browser: String? = nil
 }
 
 /// What Mason found when it checked a request's requirements itself. The model does not write this.
@@ -77,12 +79,17 @@ public struct DerivedReceipt: Codable, Equatable {
     public var lookedAt: [String]? = nil
     /// True while the checks are worked out but not run yet; still true when the request stopped before checking.
     public var waiting: Bool? = nil
+    /// The request's parts, in order, so the checks card can group its rows under them; nil in older sessions.
+    public var units: [String]? = nil
+    /// The model that looked at the page for the requirements in `lookedAt`.
+    public var lookedBy: String? = nil
     public var passed: Bool { results.allSatisfy { $0.state != "failed" } }
 
     /// The checks of a plan before Mason has run them.
     public static func waiting(_ plan: DerivedPlan) -> DerivedReceipt {
         var receipt = DerivedReceipt(results: plan.checks.map { DerivedResult(check: $0, state: "notRun", detail: "") }, unverified: plan.unverified, repairs: 0)
         receipt.waiting = true
+        receipt.units = plan.units
         return receipt
     }
 
@@ -320,6 +327,12 @@ public enum Derived {
                 results.append(DerivedResult(check: check, state: detail.isEmpty ? "passed" : "failed", detail: detail.isEmpty ? passing : detail))
             } catch let error as MasonError { results.append(DerivedResult(check: check, state: "failed", detail: error.description)) }
         }
-        return results
+        // The checks card says which browser opened the page.
+        let browser = BrowserCheck.browserName(BrowserCheck.findBrowser())
+        return results.map { result in
+            var named = result
+            if named.check.kind.hasPrefix("browser_"), named.state != "notRun" { named.browser = browser }
+            return named
+        }
     }
 }

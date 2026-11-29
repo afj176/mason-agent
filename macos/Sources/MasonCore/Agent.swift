@@ -554,6 +554,7 @@ public final class Agent {
                         emit(.status("Checking the result"))
                         let results = try await Derived.verify(plan, workspace: workspace, requireSandbox: true)
                         var receipt = DerivedReceipt(results: results, unverified: plan.unverified, repairs: repairs)
+                        receipt.units = plan.units
                         session.turns[session.turns.count - 1].checks = receipt
                         if !receipt.passed, repairs < Agent.repairLimit {
                             repairs += 1
@@ -582,6 +583,7 @@ public final class Agent {
                                 }
                                 if verdict.verdict == "yes", !receipt.unverified.isEmpty {
                                     receipt.lookedAt = receipt.unverified
+                                    receipt.lookedBy = verdict.judge
                                     receipt.unverified = []
                                     session.turns[session.turns.count - 1].checks = receipt
                                 }
