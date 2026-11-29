@@ -122,6 +122,11 @@ internal static class AgentsChecks
         check(place.InWorktree && place.Branch!.StartsWith("mason/add-a-footer-") && place.Workspace != new CodeWorkspace(project).Root &&
               File.ReadAllText(Path.Combine(place.Workspace, "app.txt")).Trim() == "v2" && File.ReadAllText(Path.Combine(place.Workspace, "notes.txt")).Trim() == "untracked",
             "a background run gets a worktree on mason/SLUG from the project as it is, uncommitted and untracked files included");
+        // A project folder inside a larger checkout (a monorepo package, or this suite's own folder on GitHub's runner) is not
+        // the root of a repository: it runs in place with the warning, instead of failing to make a worktree.
+        var inner = Directory.CreateDirectory(Path.Combine(project, "packages", "site")).FullName;
+        var nested = await CodeBackground.Prepare(inner, home, request, false, default);
+        check(!nested.InWorktree && nested.Warning == CodeBackground.NoGitWarning, "a folder inside another repository runs in place with the warning");
         var plain = Directory.CreateDirectory(Path.Combine(area, "no-git")).FullName;
         var folder = await CodeBackground.Prepare(plain, home, request, false, default);
         check(folder.Workspace == new CodeWorkspace(plain).Root && folder.Warning == "No git repository: this run edits your project folder directly" && !folder.InWorktree,
