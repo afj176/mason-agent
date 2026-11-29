@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "gpu_lock.hpp"
 #include "generation.hpp"
 
 #include <algorithm>
@@ -361,6 +362,8 @@ OpenAIClient::OpenAIClient(ModelEndpoint endpoint) : endpoint_(std::move(endpoin
 
 ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                                   const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) {
+    // One request at a time on the GPU, across every Mason on this computer: the turn is held until the reply is in.
+    const gpu_lock::Turn turn(cancel);
     json wire = json::array();
     for (const ChatMessage& message : messages) {
         json item = {{"role", message.role}, {"content", message.content}};

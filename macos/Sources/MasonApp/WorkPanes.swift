@@ -28,7 +28,8 @@ extension AppModel {
         case "/notes": return (try ProjectNotes.command(rest, workspace: workspace, home: home), nil)
         case "/experiment": return (try await Experiments.command(rest, workspace: workspace, home: home), nil)
         case "/deliver": return try await Delivery.command(rest, workspace: workspace, receipt: session.passedReceipt, home: home)
-        case "/task": return (try BackgroundTasks.command(rest, workspace: workspace, endpoint: endpoint, auto: session.permission == .auto && !session.askOnly, program: masonProgram, home: home), nil)
+        case "/task": return (try await BackgroundTasks.taskCommand(rest, workspace: (try? Workspace(path: session.listedProject)) ?? workspace, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home), nil)
+        case "/bg": return (try await BackgroundTasks.command(rest, workspace: (try? Workspace(path: session.listedProject)) ?? workspace, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home), nil)
         default: throw MasonError("Unknown command \(name).")
         }
     }
@@ -76,14 +77,13 @@ struct ProjectPane: View {
     @State private var policy: ProjectPolicy?
     @State private var experiments: [Experiment] = []
     @State private var draft: DeliveryDraft?
-    @State private var tasks: [(task: MasonCore.BackgroundTask, status: TaskStatus)] = []
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
 
     var body: some View {
         Form {
             if model.session == nil {
-                Text("Open a project to see its policy, experiments, pull request and background tasks.").foregroundStyle(.secondary)
+                Text("Open a project to see its policy, experiments, pull request and background runs.").foregroundStyle(.secondary)
             } else {
                 Section {
                     Toggle("Run the project's hooks", isOn: Binding(get: { policy?.hooks ?? false }, set: { run("/policy", $0 ? "hooks on" : "hooks off") }))
@@ -143,30 +143,7 @@ struct ProjectPane: View {
                     Text("One commit made from the hunks you choose, without touching your files, index or branches. Publishing pushes it to a new branch and opens a draft pull request through gh.")
                 }
 
-                Section {
-                    if tasks.isEmpty { Text("No background tasks").foregroundStyle(.secondary) }
-                    ForEach(tasks, id: \.task.id) { item in
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(item.task.prompt).lineLimit(1)
-                                Text(item.status.state + (item.status.approval.map { " · waiting on: " + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            Spacer()
-                            if item.status.approval != nil {
-                                Button("Allow") { run("/task", "allow " + item.task.id) }
-                                Button("Deny") { run("/task", "deny " + item.task.id) }
-                            }
-                            Button("Show") { run("/task", "show " + item.task.id, show: true) }
-                            if item.status.active { Button("Stop") { run("/task", "cancel " + item.task.id) } }
-                        }
-                    }
-                    CommandField(prompt: "What to do in the background", label: "Start") { run("/task", "start " + $0, show: true) }
-                    Button("Refresh") { load() }
-                } header: {
-                    Text("Background tasks")
-                } footer: {
-                    Text("Requests that keep running after you close Mason. Outside Auto, a task waits here before each edit and command.")
-                }
+                BackgroundSection()
             }
         }
         .formStyle(.grouped)
@@ -178,7 +155,6 @@ struct ProjectPane: View {
         policy = Policies.load(home: home, workspace: session.workspace, includeExpired: true)
         experiments = Experiments.list(workspace, home: home)
         draft = Delivery.current(workspace, home: home)
-        tasks = Array(BackgroundTasks.all(workspace: workspace, home: home).prefix(12))
     }
 
     func run(_ name: String, _ rest: String, show: Bool = false) { model.runControl(name, rest, show: show, then: load) }

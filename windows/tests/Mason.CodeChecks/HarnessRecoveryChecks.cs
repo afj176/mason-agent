@@ -129,9 +129,9 @@ static class HarnessRecoveryChecks
                 return Tool("create_file", new { path = "recovered.html", content = "<h1>Recovered</h1>" });
             },
             _ => Done());
-        await new CodeEngine(store, repair, (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(truncated, "Create a short page.", default);
+        await new CodeEngine(store, repair, (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(truncated, "Create a short page headed Recovered.", default);
         check(truncated.State == "Completed" && truncated.Activities[0].Result.Contains(fragment) &&
-            File.Exists(Path.Combine(project, "recovered.html")), "truncated source is never written and a complete replacement can recover");
+            File.Exists(Path.Combine(project, "recovered.html")), "truncated source is never written and a complete replacement can recover" + (truncated.State == "Completed" ? "" : $" ({truncated.State}: {truncated.Detail})"));
         Func<IReadOnlyList<CodeMessage>, CodeAction> clipped = _ => throw new CodeResponseException("Incomplete tool.", "partial");
         await new CodeEngine(store, new Actions(clipped, clipped, _ => Tool("list_files", new { path = ".", limit = 5 }), clipped, clipped, clipped),
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(truncated, "Continue.", default);
@@ -163,7 +163,7 @@ static class HarnessRecoveryChecks
         const string page = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><h1>Honey Shop</h1><button onclick=\"document.querySelector('output').textContent='Cart updated'\">Add honey</button><output></output>";
         var specs = new AcceptanceCheck[] { new(1,"Store heading","browser_heading","./index.html","","Honey Shop"), new(2,"Add honey to cart","browser_click","index.html","Add honey","Cart updated") };
         var model = new AcceptanceFixture(specs,Tool("create_file",new { path="index.html",content=page }),Done());
-        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading and add honey to the cart.",default);
+        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart.",default);
         var plan = task.Turns[0].Acceptance!;
         check(task.State=="Completed" && plan.Results.Count==2 && plan.Results.All(r=>r.Passed && r.Detail.Contains("390px and 1280px")),"Auto observes the heading and a real click on two viewport sizes before completing");
         var broken = page.Replace("document.querySelector('output').textContent='Cart updated'","void 0");
@@ -303,7 +303,7 @@ static class HarnessRecoveryChecks
                 "Create a small bear food store in HTML." => [new(1,"Bear store heading","browser_heading","index.html","","Bear Food")],
                 "Create about.html." => [new(1,"About page","browser_heading","about.html","","About")],
                 "Keep about.html and add a contact page." => [new(1,"About page","browser_heading","about.html","","About"),new(2,"Contact page","browser_heading","contact.html","","Contact")],
-                "Create a short page." => [new(1,"Recovered page","browser_heading","recovered.html","","Recovered")],
+                "Create a short page headed Recovered." => [new(1,"Recovered page","browser_heading","recovered.html","","Recovered")],
                 "Verify the verified.txt file." => [new(1,"Verified content","document_text","verified.txt","","ready")],
                 "Correct the file and rerun its check." => [new(1,"Corrected file","document_text","verified.txt","","ready"),new(2,"Verified content","document_text","verified.txt","","ready")],
                 _ => []

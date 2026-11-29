@@ -20,13 +20,14 @@ public sealed partial class MainWindow
     {
         List<CodeSchedule> all;
         try { all = CodeSchedules.Load(Store.Root); } catch (Exception) { return; }
-        foreach (var due in CodeSchedules.Due(all, DateTimeOffset.Now, scheduleSeen).ToArray()) RunSchedule(due);
+        foreach (var due in CodeSchedules.Due(all, DateTimeOffset.Now, scheduleSeen).ToArray()) _ = RunSchedule(due);
     }
 
-    /// <summary>Starts one scheduled request as a background task with its saved connection and permission.</summary>
-    void RunSchedule(CodeSchedule schedule)
+    /// <summary>B6: starts one scheduled request as a background run (its own worktree) with its saved connection and permission.</summary>
+    async Task RunSchedule(CodeSchedule schedule)
     {
-        var (outcome, _) = CodeSchedules.Start(Store.Root, schedule, Path.Combine(AppContext.BaseDirectory, "mason.exe"), due =>
+        // The connection is resolved here, on the UI thread; making the worktree runs off it.
+        TaskModelConnection Bind(CodeSchedule due)
         {
             var profile = (Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []).SingleOrDefault(p => p.Id == due.Connection)
                 ?? throw new InvalidOperationException("its model connection was removed");
@@ -34,7 +35,10 @@ public sealed partial class MainWindow
             if (live == null && profile.ManagedCapability != null) throw new InvalidOperationException("its managed model is not running");
             var key = aiSessionKeys.TryGetValue(profile.Id, out var sessionKey) ? (string.IsNullOrEmpty(sessionKey) ? "" : Store.Protect(sessionKey)) : profile.Secret;
             return new TaskModelConnection(LocalAiClient.ValidateEndpoint((live?.Profile ?? profile).Endpoint).AbsoluteUri, profile.Model, key, live?.Owner.Lifetime);
-        });
+        }
+        TaskModelConnection? bound = null; string? skipped = null;
+        try { bound = Bind(schedule); } catch (Exception e) when (e is InvalidOperationException or ArgumentException or UriFormatException) { skipped = e.Message; }
+        var (outcome, _) = await Task.Run(() => CodeSchedules.Start(Store.Root, schedule, Path.Combine(AppContext.BaseDirectory, "mason.exe"), _ => bound ?? throw new InvalidOperationException(skipped ?? "its model connection was removed")));
         status.Text = outcome == "started" ? "Scheduled run started · " + schedule.Name : "Scheduled run “" + schedule.Name + "” skipped · " + outcome["skipped: ".Length..];
     }
 }

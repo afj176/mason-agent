@@ -167,7 +167,7 @@ public sealed class CodeTab
     public string ViewMode { get; set; } = "";
     public string? DisplayTitle { get; set; }
     [JsonIgnore] public string Key => Kind + ":" + Target;
-    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background tasks", "roles" => "Model roles", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "activity" => "Moments", "answer" => "Answer", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
+    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background", "run" => DisplayTitle ?? "Background run", "roles" => "Model roles", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "activity" => "Moments", "answer" => "Answer", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
 }
 public enum CodeWorkspaceView { Workbench, Review, Notebook }
 
@@ -233,9 +233,32 @@ public sealed class CodeSession
     public bool SidebarFiles { get; set; }
     public double ViewerFraction { get; set; } = .53;
     public List<string> References { get; set; } = [];
+    /// <summary>H1: the helpers this session started with delegate_task, each with its own steps and report.</summary>
+    public List<CodeHelperRun> Helpers { get; set; } = [];
+    /// <summary>B3: the background run this session mirrors, or null for a session run here.</summary>
+    public Guid? BackgroundTask { get; set; }
+    /// <summary>Set once the background run ended and its final state was copied; from then on it is an ordinary session.</summary>
+    public bool BackgroundSettled { get; set; }
+    /// <summary>The project folder this session is listed under when it works elsewhere (a background run's worktree).</summary>
+    public string? ListedUnder { get; set; }
+    /// <summary>A helper's session: the files it may change. Null for every other session.</summary>
+    [JsonIgnore] public string[]? EditScope { get; set; }
+    /// <summary>A helper's session: the session that started it and the run record mirrored into it on every save.</summary>
+    [JsonIgnore] public CodeSession? HelperParent { get; set; }
+    [JsonIgnore] public CodeHelperRun? HelperRun { get; set; }
     [JsonIgnore] public string LiveMessage { get; set; } = "";
     [JsonIgnore] public CodeDesktop? Desktop {get;set;}
     public override string ToString() => Title;
+    /// <summary>B3: copies what a background worker's run wrote (its journal) into this mirrored session. The viewer
+    /// state stays as the user left it here.</summary>
+    public void TakeRun(CodeSession from)
+    {
+        Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; RepeatStop = from.RepeatStop; Updated = from.Updated;
+        Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
+        Checkpoints = from.Checkpoints; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
+        PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote;
+        Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
+    }
 }
 
 /// <summary>Atomic snapshots with a single-writer lock. Pending operations are never replayed on restart.</summary>
@@ -286,6 +309,8 @@ public sealed partial class CodeStore : IDisposable
     }
     public void Save(CodeSession session)
     {
+        // A helper's session is never a journal of its own: its steps are copied into the parent's helper record.
+        if (session.HelperParent is { } parent && session.HelperRun is { } helper) { helper.Follow(session); Save(parent); return; }
         if (deleted.Contains(session.Id)) throw new InvalidOperationException("This session was deleted and cannot be saved again.");
         var data = JsonSerializer.SerializeToUtf8Bytes(session, Json);
         if (data.Length > 24 * 1024 * 1024) throw new InvalidDataException("Session storage exceeds 24 MiB. Start a new session; the previous snapshot is retained.");
@@ -346,6 +371,8 @@ public sealed class CodeResponseException(string message, string response) : Exc
 public sealed record CodeToolResult(string Content, string? ArtifactKind = null, string? ArtifactTarget = null, bool Failed = false, CodeCommandFailure? RuntimeFailure=null)
 {
     internal string? ChangedFile { get; init; }
+    /// <summary>Files a helper changed (delegate_task), which count as this run's changes.</summary>
+    internal string[]? HelperChanged { get; init; }
     internal bool CreatedDirectory { get; init; }
 }
 public sealed record CodeDiffLine(char Kind, int? Before, int? After, string Text);

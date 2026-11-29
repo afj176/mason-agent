@@ -46,6 +46,8 @@
 #include "mcp.hpp"
 #include "tools.hpp"
 #include "abilities.hpp"
+#include "helpers.hpp"
+#include "gpu_lock.hpp"
 
 using namespace mason;
 
@@ -1182,7 +1184,7 @@ static void test_extra_tools() {
             raw_call("apply_edits", R"({"path":"calc.py","edits":[{"old_text":"a - b","new_text":"a + b"},{"old_text":"def add","new_text":"def plus"}]})"),
             raw_call("apply_edits", R"({"path":"calc.py","edits":[{"old_text":"plus","new_text":"sum"},{"old_text":"not there","new_text":"x"}]})"),
             raw_call("delegate_readonly", R"({"question":"What does it return?","paths":["calc.py"]})"),
-            say("calc.py:2 returns a + b."),
+            say(R"({"findings":[{"answer":"It returns a + b.","path":"calc.py","line":2,"quote":"return a + b"}]})"),
             call("git_status", json::object()),
             say("Done."),
         };
@@ -1192,7 +1194,7 @@ static void test_extra_tools() {
         CHECK(session.activities[1].state == "completed" && session.activities[2].state == "failed");
         CHECK(box.read("calc.py") == "def plus(a, b):\n    return a + b\n");  // the second batch changed nothing because one edit did not apply
         CHECK(session.activities[2].result.find("Edit 2") != std::string::npos && session.activities[2].result.find("Nothing was changed") != std::string::npos);
-        CHECK(session.activities[3].result == "calc.py:2 returns a + b.");
+        CHECK(session.activities[3].result == "calc.py:2  “return a + b”\n  It returns a + b.");
         CHECK(model.seen[4].size() == 2 && model.seen[4][1].content.find("2\t    return a + b") != std::string::npos);  // the separate context sees only the files and the question
         CHECK(session.activities[4].result == "This project is not a Git repository.");
         CHECK(session.turns[0].changes.size() == 1);
@@ -1390,7 +1392,7 @@ static void test_extra_tools() {
         };
         auto waiting = [&](const std::string& id) {
             TaskStatus state = background::status(id, box.home);
-            for (int i = 0; i < 100 && state.state != "Waiting for approval"; i++) {
+            for (int i = 0; i < 100 && state.state != background::kNeedsOk; i++) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 state = background::status(id, box.home);
             }
@@ -1404,7 +1406,7 @@ static void test_extra_tools() {
         int code = -1;
         std::thread worker([&] { code = background::work(first, box.home, &fix); });
         const TaskStatus asked = waiting(first);
-        CHECK(asked.state == "Waiting for approval" && asked.approval && asked.approval->tool == "write_file");
+        CHECK(asked.state == background::kNeedsOk && asked.approval && asked.approval->tool == "write_file");
         bool refused = false;
         try { background::decide(first, "not-this-one", true, box.home); } catch (const Error&) { refused = true; }
         CHECK(refused);  // an answer for another approval is refused
@@ -1413,7 +1415,7 @@ static void test_extra_tools() {
         CHECK(listed.find(first) != std::string::npos && listed.find("waiting on:") != std::string::npos);
         background::command("allow " + first, workspace, std::nullopt, false, "/bin/sh", box.home);
         worker.join();
-        CHECK(code == 0 && background::status(first, box.home).state == "Completed");
+        CHECK(code == 0 && background::status(first, box.home).state == background::kDone);
         CHECK(box.read("calc.py") == "def add(a, b):\n    return a + b\n");
         const std::string shown = background::command("show " + first, workspace, std::nullopt, false, "/bin/sh", box.home);
         CHECK(shown.find("Fixed add.") != std::string::npos && shown.find("write_file calc.py") != std::string::npos);
@@ -1427,7 +1429,7 @@ static void test_extra_tools() {
         waiting(second);
         background::cancel(second, box.home);
         other.join();
-        CHECK(code == 2 && background::status(second, box.home).state == "Cancelled");
+        CHECK(code == 2 && background::status(second, box.home).state == background::kStopped);
         CHECK(!fs::exists(box.project / "made"));  // a cancelled task's pending command never ran
         refused = false;
         try { background::status("../../etc", box.home); } catch (const Error&) { refused = true; }
@@ -5103,6 +5105,369 @@ static void test_visual_judgement() {
     }
 }
 
+/// The JSON report a delegate_task call handed back to the run, from the run's own messages.
+static json helper_report(const Session& session) {
+    for (const ChatMessage& message : session.messages) {
+        if (message.role != "tool") continue;
+        const json parsed = json::parse(message.content, nullptr, false);
+        if (parsed.is_object() && parsed.contains("files_changed")) return parsed;
+    }
+    return json();
+}
+
+static void test_helpers() {
+    // A helper edits only its files, cannot start another helper, and reports back as JSON; its steps go on the
+    // model's record under the job "helper".
+    {
+        Sandbox box;
+        const Workspace workspace(box.project.string());
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        ModelReply repaired;
+        repaired.tool_calls.push_back({"call_fix", "write_file", R"({"path": "calc.py", "content": "def add(a, b):\n    return a + b\n",})"});
+        model.replies = {
+            call("delegate_task", {{"task", "Make add return a + b.\nKeep the signature."}, {"files", {"./calc.py"}}}),
+            call("delegate_task", {{"task", "Do it for me"}, {"files", {"calc.py"}}}),
+            call("write_file", {{"path", "other.py"}, {"content", "print(1)\n"}}),
+            repaired,
+            say("Changed add to return a + b."),
+            say("The helper fixed add."),
+        };
+        std::vector<std::string> cards;
+        Agent agent(store, model, [](const ApprovalRequest&) { return false; }, [&](const AgentEvent& event) {
+            if (event.kind == AgentEvent::Kind::Helper) cards.push_back(event.activity.helper);
+        });
+        agent.run(session, "Fix add with a helper.");
+        CHECK(session.state == "Completed");
+        CHECK(box.read("calc.py") == "def add(a, b):\n    return a + b\n" && !fs::exists(box.project / "other.py"));
+        // The helper's own requests: a fresh context, without delegate_task, ask_user or suggest_note.
+        CHECK(model.seen.size() == 6);
+        if (model.seen.size() == 6) {
+            const std::vector<ChatMessage>& fresh = model.seen[1];
+            CHECK(fresh.size() == 2 && fresh[0].role == "system" && fresh[0].content.find("You are a helper of Mason Agent") != std::string::npos);
+            CHECK(fresh[0].content.find("--- calc.py\ndef add(a, b):\n    return a - b\n") != std::string::npos);  // the listed file as it is now
+            CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.");
+            CHECK(fresh[1].content.find("Fix add with a helper.") == std::string::npos);  // nothing of the parent's conversation
+            for (const std::string& name : model.seen_tools[1]) CHECK(name != "delegate_task" && name != "ask_user" && name != "suggest_note");
+            CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "delegate_task") != model.seen_tools[0].end());  // the parent's first step offers it
+            CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.");                         // depth 1
+            CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.");             // the exact refusal
+            CHECK(model.seen[5].back().role == "tool");  // the parent's next turn sees the report as a tool result
+        }
+        const json report = helper_report(session);
+        CHECK(report.is_object() && report["done"] == true && report["summary"] == "Changed add to return a + b." && report["steps"] == 3 && report["caught"] == 1);
+        CHECK(report["files_changed"] == json::array({{{"path", "calc.py"}, {"added", 1}, {"removed", 1}}}) && report["checks"].is_array() && !report.contains("stopped_because"));
+        // The card: live while it ran, then the closing line.
+        CHECK(!cards.empty());
+        const auto last = cards.empty() ? std::nullopt : helpers::Card::from_text(cards.back());
+        CHECK(last && !last->running && last->rows.size() == 3 && last->files == std::vector<std::string>{"calc.py"} && last->caught.size() == 1 && last->caught[0].kind == "format");
+        if (last) {
+            CHECK(helpers::title(*last) == "Helper · Make add return a + b.");
+            CHECK(helpers::subtitle(*last) == "scripted · fresh context " + std::to_string(last->context_k) + "K · may edit calc.py · same permissions as this run");
+            CHECK(helpers::closing(*last) == "Report sent back to the main run: Changed add to return a + b.");
+            CHECK(last->rows[1].state == "failed" && last->rows[2].added == 1 && last->rows[2].removed == 1);
+        }
+        const auto first = cards.empty() ? std::nullopt : helpers::Card::from_text(cards.front());
+        CHECK(first && first->running && helpers::live_line(*first) == "↳ helper · Make add return a + b. · calc.py only · running step 1");
+        // The helper's change is this request's too, so undo puts it back.
+        CHECK(session.turns.back().changes.size() == 1 && session.turns.back().changes[0].path == "calc.py");
+        CHECK(session.activities.size() == 1 && session.activities[0].tool == "delegate_task" && !session.activities[0].helper.empty());
+        CHECK(scenes::kind_of("delegate_task") == scenes::Kind::Helper && scenes::kind_of("delegate_readonly") == scenes::Kind::Read);
+        // The helper's own session is not in the session list.
+        CHECK(SessionStore(box.home).sessions().size() == 1);
+        // The record: one coding run (the parent), one helper task done, and the helper's tools and catch.
+        const std::optional<ModelRecord> record = records::find("scripted", box.home);
+        CHECK(record && record->coding.runs == 1 && record->helper.runs == 1 && record->helper.done == 1);
+        CHECK(record && record->caught.count("format") && record->caught.at("format") == 1 && record->tools.count("edit") && record->tools.at("edit").ok == 1 && record->tools.at("edit").failed == 1);
+        CHECK(record && records::to_json(*record)["jobs"]["helper"] == json({{"runs", 1}, {"done", 1}}));
+        const std::vector<records::JobState> jobs = record ? records::jobs({}, &*record) : std::vector<records::JobState>{};
+        CHECK(!jobs.empty() && jobs.back().job == "Helper" && jobs.back().state == "Finished 1 of 1 helper task");
+    }
+    // A helper never has more permission than its parent: in Review edits its write asks through the parent, and a
+    // read-only run is not offered delegate_task at all.
+    {
+        Sandbox box;
+        const Workspace workspace(box.project.string());
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::ReviewEdits);
+        ScriptedModel model;
+        model.replies = {
+            call("delegate_task", {{"task", "Fix add"}, {"files", {"calc.py"}}}),
+            call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}),
+            say("The user declined the edit."),
+            say("Not changed."),
+        };
+        std::vector<ApprovalRequest> asked;
+        Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return false; }, [](const AgentEvent&) {});
+        agent.run(session, "Fix add.");
+        CHECK(asked.size() == 1 && !asked.empty() && asked[0].tool == "write_file" && asked[0].subject == "calc.py");
+        CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n");
+        const json report = helper_report(session);
+        CHECK(report.is_object() && report["done"] == true && report["files_changed"].empty());
+        Session reading = store.create(workspace.root(), Permission::ReadOnly);
+        reading.ask_only = true;
+        bool offered = false;
+        for (const ToolSpec& tool : Agent::extra_tools(reading, workspace, false, false, box.home)) offered = offered || tool.name == "delegate_task";
+        CHECK(!offered);
+        Session building = store.create(workspace.root(), Permission::Auto);
+        for (const ToolSpec& tool : Agent::extra_tools(building, workspace, false, false, box.home)) offered = offered || tool.name == "delegate_task";
+        // Always sent when the run can edit, never behind enable_tools, so a model sees it without loading a group.
+        CHECK(offered && tool_groups::group_of("delegate_task").empty());
+        ScriptedModel refused;
+        refused.replies = {call("delegate_task", {{"task", "Fix add"}, {"files", {"calc.py"}}}), say("Read only.")};
+        Agent(store, refused, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(reading, "Fix add.");
+        CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n" && reading.activities.size() == 1 && reading.activities[0].state == "failed");
+        // A helper that runs out of steps says why.
+        Session limited = store.create(workspace.root(), Permission::WorkspaceEdits);
+        ScriptedModel busy;
+        busy.replies = {call("delegate_task", {{"task", "Read forever"}, {"files", {"calc.py"}}})};
+        for (int i = 0; i < helpers::kStepBudget; i++) busy.replies.push_back(call("search_files", {{"query", "add" + std::to_string(i)}}));
+        busy.replies.push_back(say("Gave up."));
+        Agent(store, busy, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(limited, "Read.");
+        const json stopped = helper_report(limited);
+        CHECK(stopped.is_object() && stopped["done"] == false && stopped["stopped_because"] == "step limit" && stopped["steps"] == helpers::kStepBudget);
+        CHECK(records::find("scripted", box.home) && records::find("scripted", box.home)->helper.runs == 2 && records::find("scripted", box.home)->helper.done == 1);
+    }
+    // delegate_readonly: citations are checked against the files, and a request asks it at most 4 questions.
+    {
+        Sandbox box;
+        const Workspace workspace(box.project.string());
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::ReviewEdits);
+        ScriptedModel model;
+        const std::string good = R"({"findings":[{"answer":"It subtracts b from a.","path":"calc.py","line":2,"quote":"return a - b"}]})";
+        for (int i = 1; i <= 4; i++) {
+            model.replies.push_back(call("delegate_readonly", {{"question", "What does add do? (" + std::to_string(i) + ")"}, {"paths", {"calc.py"}}}));
+            model.replies.push_back(say(i == 2 ? R"({"findings":[{"answer":"It adds.","path":"calc.py","line":1,"quote":"return a + b"}]})" : i == 3 ? R"({"findings":[{"answer":"x","path":"other.py","line":1,"quote":"x"}]})" : good));
+        }
+        model.replies.push_back(call("delegate_readonly", {{"question", "One more?"}, {"paths", {"calc.py"}}}));
+        model.replies.push_back(say("It subtracts."));
+        Agent agent(store, model, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
+        agent.run(session, "What does add do?");
+        CHECK(session.activities.size() == 5);
+        if (session.activities.size() == 5) {
+            CHECK(session.activities[0].state == "completed" && session.activities[0].result == "calc.py:2  “return a - b”\n  It subtracts b from a.");
+            CHECK(session.activities[1].state == "failed" && session.activities[1].result.find("citation calc.py:1 does not match the file") != std::string::npos);
+            CHECK(session.activities[2].state == "failed" && session.activities[2].result.find("cited other.py, which it was not given") != std::string::npos);
+            CHECK(session.activities[3].state == "completed");
+            CHECK(session.activities[4].state == "failed" && session.activities[4].result.find("at most 4 questions per request") != std::string::npos);
+        }
+        // Its separate context holds only the question and the numbered file.
+        CHECK(model.seen.size() >= 2 && model.seen[1].size() == 2 && model.seen[1][1].content.find("File calc.py:\n1\tdef add(a, b):\n2\t    return a - b") == 0);
+    }
+}
+
+static void test_gpu_turns() {
+    Sandbox box;
+    // Two background runs with a slow model take turns: no two requests overlap.
+    {
+        std::mutex lock;
+        std::vector<std::pair<std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point>> spans;
+        struct Timed : ChatModel {
+            std::mutex* lock;
+            std::vector<std::pair<std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point>>* spans;
+            std::string name() const override { return "timed"; }
+            ModelReply complete(const std::vector<ChatMessage>&, const std::vector<ToolSpec>&, const std::function<void(const std::string&)>&, const CancelToken&) override {
+                const auto began = std::chrono::steady_clock::now();
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                std::lock_guard<std::mutex> guard(*lock);
+                spans->push_back({began, std::chrono::steady_clock::now()});
+                return say("ok");
+            }
+        };
+        auto run = [&] {
+            Timed timed;
+            timed.lock = &lock;
+            timed.spans = &spans;
+            gpu_lock::TakingTurns turns(timed, box.home, true);
+            for (int i = 0; i < 3; i++) turns.complete({}, {}, nullptr, nullptr);
+        };
+        std::thread a(run), b(run);
+        a.join();
+        b.join();
+        CHECK(spans.size() == 6);
+        std::sort(spans.begin(), spans.end());
+        bool overlapped = false;
+        for (size_t i = 1; i < spans.size(); i++) overlapped = overlapped || spans[i].first < spans[i - 1].second;
+        CHECK(!overlapped);
+    }
+    // A foreground request waiting goes before a background one, which says it is waiting for the GPU.
+    {
+        std::vector<std::string> order;
+        std::mutex lock;
+        std::atomic<bool> background_waited{false};
+        std::optional<gpu_lock::Turn> held;
+        held.emplace(box.home, true, nullptr);
+        std::thread foreground([&] {
+            const gpu_lock::Turn turn(box.home, false, nullptr);
+            std::lock_guard<std::mutex> guard(lock);
+            order.push_back("foreground");
+        });
+        for (int i = 0; i < 100 && !gpu_lock::foreground_waiting(box.home); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(gpu_lock::foreground_waiting(box.home));
+        std::thread later([&] {
+            const gpu_lock::Turn turn(box.home, true, nullptr, [&](bool waiting) { if (waiting) background_waited = true; });
+            std::lock_guard<std::mutex> guard(lock);
+            order.push_back("background");
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        held.reset();
+        foreground.join();
+        later.join();
+        CHECK(order == (std::vector<std::string>{"foreground", "background"}) && background_waited.load());
+        CHECK(!gpu_lock::foreground_waiting(box.home));
+        CHECK(std::string(gpu_lock::kWaiting) == "Waiting for the GPU");
+    }
+    // A turn on a thread that already holds one does not wait on itself.
+    {
+        const gpu_lock::Turn outer(box.home, false, nullptr);
+        const gpu_lock::Turn inner(box.home, false, nullptr);
+        CHECK(!inner.waited());
+    }
+}
+
+static void test_background_runs() {
+    // A run works in its own worktree, copied from the project as it stands; its states move Running → Needs your
+    // OK → Running → Done; the watcher says so once each; /bg lists it, applies chosen files and discards it.
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    const CommandResult made = shell::run("git init -q . && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm start", workspace, false);
+    CHECK(made.exit_code == 0);
+    if (made.exit_code != 0) return;
+    box.write("calc.py", "def add(a, b):\n    return a - b\n\n\ndef twice(a):\n    return a * 2\n");
+    box.write("notes.txt", "draft\n");
+    const ModelEndpoint endpoint{"http://127.0.0.1:1", "m", ""};
+    background::Watcher watcher;
+    std::vector<std::pair<std::string, std::string>> told;
+    auto notifier = [&](const std::string&, const std::string& title, const std::string& body) { told.push_back({title, body}); };
+    watcher.poll(box.home, notifier);
+    // The worker program here does nothing; the run's work is done by work() below, in this test.
+    const std::string id = background::start("/bin/true", workspace, "Fix add so it adds.\nThen stop.", endpoint, Permission::ReviewEdits, box.home);
+    const auto task = background::task(id, box.home);
+    CHECK(task && task->isolated() && starts_with(task->branch, "mason/fix-add-so-it-adds-") && task->permission == Permission::ReviewEdits);
+    if (!task || !task->isolated()) return;
+    CHECK(task->title() == "Fix add so it adds." && fs::path(task->run_in).parent_path() == box.home / "worktrees");
+    CHECK(read_file(fs::path(task->run_in) / "notes.txt") == "draft\n" && read_file(fs::path(task->run_in) / "calc.py").find("twice") != std::string::npos);
+    CHECK(background::status(id, box.home).state == background::kRunning);
+
+    ScriptedModel model;
+    model.replies = {call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n\n\ndef twice(a):\n    return a * 2\n"}}), say("Fixed add.")};
+    model.on_request = [&](size_t number) { if (number == 2) std::this_thread::sleep_for(std::chrono::milliseconds(400)); };
+    std::vector<std::string> states;
+    auto seen = [&] {
+        const std::string now = background::status(id, box.home).state;
+        if (states.empty() || states.back() != now) states.push_back(now);
+        return now;
+    };
+    int code = -1;
+    std::optional<gpu_lock::Turn> foreground;
+    foreground.emplace(box.home, false, nullptr);  // the user's own request holds the GPU when the run begins
+    std::thread worker([&] { code = background::work(id, box.home, &model); });
+    for (int i = 0; i < 200 && seen() != background::kWaitingGpu; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(states.back() == background::kWaitingGpu);
+    foreground.reset();
+    for (int i = 0; i < 300 && seen() != background::kNeedsOk; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(states.back() == background::kNeedsOk);
+    watcher.poll(box.home, notifier);
+    CHECK(told.size() == 1 && !told.empty() && told[0].first == "Fix add so it adds. needs your OK" && told[0].second == "Edit calc.py");
+    watcher.poll(box.home, notifier);
+    CHECK(told.size() == 1);  // once
+    const std::string listed = background::bg_command("", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home);
+    CHECK(listed == "1  Needs your OK · Edit calc.py  ·  Fix add so it adds.\n   /bg allow 1 or /bg deny 1");
+    CHECK(background::bg_command("allow 1", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home) == "Allowed: Edit calc.py");
+    for (int i = 0; i < 300 && seen() != background::kDone; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    worker.join();
+    seen();
+    CHECK(code == 0);
+    CHECK(states.size() >= 5 && states.front() == background::kRunning && states.back() == background::kDone);
+    const auto ok_at = std::find(states.begin(), states.end(), std::string(background::kNeedsOk));
+    CHECK(ok_at != states.end() && ok_at + 1 != states.end() && *(ok_at + 1) == background::kRunning);  // Running again after the OK
+    watcher.poll(box.home, notifier);
+    CHECK(told.size() == 2 && told.size() == 2 && told[1].first == "Fix add so it adds. is done" && told[1].second == "In worktree " + task->branch + " · Mason caught 0");
+    // The edit landed only in the worktree.
+    CHECK(box.read("calc.py") == "def add(a, b):\n    return a - b\n\n\ndef twice(a):\n    return a * 2\n");
+    CHECK(read_file(fs::path(task->run_in) / "calc.py").find("return a + b") != std::string::npos);
+    const TaskStatus done = background::status(id, box.home);
+    CHECK(done.files.size() == 1 && !done.files.empty() && done.files[0].path == "calc.py" && done.files[0].added == 1 && done.files[0].removed == 1 && done.files[0].hunks == 1);
+    CHECK(!done.session.empty() && SessionStore(box.home).reload(done.session) && SessionStore(box.home).reload(done.session)->title == "Background: Fix add so it adds.");
+    // Its session is listed under the project it was copied from, and /resume there finds it.
+    {
+        const std::string root = fs::weakly_canonical(box.project).string();
+        const std::vector<Session> listed = SessionStore(box.home).sessions_in(root);
+        const auto found = std::find_if(listed.begin(), listed.end(), [&](const Session& item) { return item.id == done.session; });
+        CHECK(found != listed.end() && found->project == root && found->listed_under() == root && found->workspace == task->run_in);
+    }
+    // The list and the apply flow, as /bg says them.
+    CHECK(background::bg_command("", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home) ==
+          "1  Done · 1 file changed · Mason caught 0  ·  Fix add so it adds.\n   In worktree " + task->branch + " · Mason caught 0  ·  /bg apply 1");
+    CHECK(background::bg_command("apply 1", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home) ==
+          "Fix add so it adds. changed 1 file in worktree " + task->branch + ":\n  1  calc.py  +1 −1 · 1 hunk\n/bg apply 1 all copies every file into the project; /bg apply 1 1,3 copies the ones you choose.");
+    CHECK_THROWS(background::bg_command("apply 1 2", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home));
+    CHECK(background::bg_command("apply 1 1", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home) == "Applied 1 file to this project: calc.py.");
+    CHECK(box.read("calc.py") == "def add(a, b):\n    return a + b\n\n\ndef twice(a):\n    return a * 2\n");
+    CHECK(background::applied(id, box.home) == std::vector<std::string>{"calc.py"});
+    // Discard asks first, then removes the worktree and its branch.
+    const std::string asked = background::bg_command("discard 1", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home);
+    CHECK(starts_with(asked, "Discard Fix add so it adds.? This removes its worktree ") && fs::exists(task->run_in));
+    CHECK(background::bg_command("discard 1 confirm", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home) == "Discarded Fix add so it adds.: removed its worktree and the branch " + task->branch + ".");
+    CHECK(!fs::exists(task->run_in) && trim(shell::run("git branch --list 'mason/*'", workspace, false).output).empty() && background::discarded(id, box.home));
+    CHECK(background::bg_command("", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home).find("\n   discarded") != std::string::npos);
+    CHECK_THROWS(background::bg_command("open 9", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home));
+    CHECK(background::bg_command("open 1", workspace, endpoint, Permission::ReviewEdits, "/bin/true", box.home).find("write_file calc.py  →  completed") != std::string::npos);
+    // /bg REQUEST starts a run in its own worktree.
+    const std::string started = background::bg_command("Tidy the styles", workspace, endpoint, Permission::Auto, "/bin/true", box.home);
+    CHECK(starts_with(started, "Started in the background: Tidy the styles. It works in its own copy of the project (worktree "));
+    const auto newest = background::numbered("1", workspace, box.home);
+    CHECK(newest.first.prompt == "Tidy the styles" && newest.first.permission == Permission::Auto && newest.first.isolated());
+
+    // A schedule that is due starts a background run with the schedule's permission.
+    Schedule schedule;
+    schedule.name = "nightly";
+    schedule.workspace = workspace.root();
+    schedule.prompt = "Run the tests";
+    schedule.endpoint = endpoint;
+    schedule.automatic = false;
+    schedules::save({schedule}, box.home);
+    const std::string outcome = schedules::start(schedule, box.home, "/bin/true");
+    CHECK(outcome == "Started in the background. /bg lists it.");
+    bool scheduled = false;
+    for (const auto& [run, state] : background::all(&workspace, box.home)) {
+        if (run.schedule == schedule.id) scheduled = run.permission == Permission::ReadOnly && run.prompt == "Run the tests" && run.isolated();
+    }
+    CHECK(scheduled);
+    CHECK(schedules::load(box.home)[0].last_outcome == outcome && schedules::load(box.home)[0].last_run > 0);
+}
+
+static void test_background_without_git() {
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    const ModelEndpoint endpoint{"http://127.0.0.1:1", "m", ""};
+    bool asked = false;
+    try {
+        background::bg_command("Fix add", workspace, endpoint, Permission::Auto, "/bin/true", box.home);
+    } catch (const background::NotARepository&) {
+        asked = true;
+    }
+    CHECK(asked);
+    const std::string here = background::bg_command("--here Fix add", workspace, endpoint, Permission::Auto, "/bin/true", box.home);
+    CHECK(here == "Started in the background: Fix add. No git repository: this run edits your project folder directly. /bg lists it.");
+    const auto run = background::numbered("1", workspace, box.home);
+    CHECK(!run.first.isolated() && run.first.run_in == fs::weakly_canonical(box.project).string());
+    // Choosing the folder once is remembered for the project.
+    background::remember_here(workspace, box.home);
+    CHECK(background::runs_here(workspace, box.home));
+    CHECK(starts_with(background::bg_command("Fix it again", workspace, endpoint, Permission::Auto, "/bin/true", box.home), "Started in the background: Fix it again. No git repository"));
+    // Or Git is initialised, with an empty first commit, and the run gets its own copy.
+    Sandbox other;
+    const Workspace fresh(other.project.string());
+    const std::string made = background::bg_command("--init Fix add", fresh, endpoint, Permission::Auto, "/bin/true", other.home);
+    CHECK(starts_with(made, "Started in the background: Fix add. It works in its own copy of the project (worktree "));
+    const auto copied = background::numbered("1", fresh, other.home);
+    CHECK(copied.first.isolated() && read_file(fs::path(copied.first.run_in) / "calc.py") == "def add(a, b):\n    return a - b\n");
+    CHECK(shell::run("git status --porcelain", fresh, false).output.find("?? calc.py") != std::string::npos);  // the user's files are left as they were
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -5110,6 +5475,7 @@ int main(int argc, char** argv) {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
         {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts},
+        {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
     for (const auto& [name, function] : tests) {

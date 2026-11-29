@@ -44,6 +44,14 @@ final class AppModel: ObservableObject {
     /// The Website panel's web view, kept so its page stays loaded while another panel is shown.
     lazy var website = WebsiteState()
     @Published var running = false
+    /// The session the running request belongs to. Another session (a background run's, say) can be open meanwhile.
+    @Published var runningSession: UUID?
+    /// True when the session in view is the one whose request is running.
+    var runningHere: Bool { running && runningSession == selection }
+    /// The title of the session whose request is running, while one is.
+    var runningTitle: String? { running ? sessions.first { $0.id == runningSession }?.title : nil }
+    /// Shows the session whose request is running.
+    func goToRunning() { if let id = runningSession { pane = .code; selection = id } }
     @Published var liveText = ""
     @Published var liveStatus = ""
     @Published var liveActivities: [Activity] = []
@@ -157,6 +165,101 @@ final class AppModel: ObservableObject {
         // Scheduled requests are checked shortly after launch and then every minute while the app is open.
         scheduleTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in Task { @MainActor in await self?.runDueSchedules() } }
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); await runDueSchedules() }
+        // Background runs are other processes: their states and sessions are read again every second.
+        if Bundle.main.bundleIdentifier != nil {
+            notificationRouter.open = { [weak self] id in Task { @MainActor in self?.openBackground(id) } }
+            UNUserNotificationCenter.current().delegate = notificationRouter
+        }
+        refreshBackground()
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
+    }
+
+    // MARK: background runs
+
+    /// The background runs of every project, newest first, as last read.
+    @Published var backgroundRuns: [(task: MasonCore.BackgroundTask, status: TaskStatus)] = []
+    /// A request waiting for the answer to "make this folder a Git repository?", while that question shows.
+    @Published var backgroundAsk: String?
+    /// Whether that question shows.
+    @Published var backgroundAsking = false
+    /// The run whose Done card is open in the main window.
+    @Published var backgroundCard: String?
+    private var backgroundTimer: Timer?
+    private let notificationRouter = NotificationRouter()
+    private lazy var backgroundWatch = BackgroundWatch { [weak self] id, title, body in
+        Task { @MainActor in self?.notify(title, body, background: id) }
+    }
+
+    /// Run in the background: the request goes to a background run in its own copy of the project, and the request box
+    /// is free again. A folder that is not a Git repository is asked about once: make it one, or run in the folder.
+    func sendBackground(_ given: String? = nil, isolation: BackgroundTasks.Isolation? = nil, initialise: Bool = false) {
+        // The answer to the Git question carries the request it was asked about.
+        let answered = isolation != nil || initialise
+        let text = (given ?? (answered ? backgroundAsk : nil) ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let current = session, !text.isEmpty, !text.hasPrefix("/"), let workspace = try? Workspace(path: current.listedProject) else { return }
+        guard let endpoint else { notice = "No model is running. Open Models to start one, or start your own local server."; return }
+        if isolation == nil, !initialise, !BackgroundTasks.isRepository(workspace) { backgroundAsk = text; backgroundAsking = true; return }
+        backgroundAsk = nil; backgroundAsking = false
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+        let permission: Permission = current.askOnly ? .readOnly : current.permission
+        let program = masonProgram, home = dataHome
+        Task {
+            do {
+                if initialise { try await BackgroundTasks.initialise(workspace) }
+                let task = try await BackgroundTasks.start(program: program, workspace: workspace, prompt: text, endpoint: endpoint, permission: permission,
+                                                           isolation: initialise ? .worktree : (isolation ?? .worktree), home: home)
+                notice = BackgroundTasks.startedWords(task) + "\n\nIts session is in the sidebar, and Settings, Project lists it under Background."
+                refreshBackground()
+            } catch {
+                notice = describe(error)
+                if draft.isEmpty { draft = text }
+            }
+        }
+    }
+
+    /// Reads the background runs again: says when one is done or needs an OK, and shows each run's session as it
+    /// goes, so it can be opened and watched like any other.
+    func refreshBackground() {
+        guard let store else { return }
+        let runs = BackgroundTasks.all(home: dataHome)
+        backgroundWatch.poll(runs)
+        backgroundRuns = runs
+        for run in runs {
+            guard let text = run.status.session, let id = UUID(uuidString: text) else { continue }
+            let known = sessions.first { $0.id == id }
+            let unsettled = known.map { ["Running", "Awaiting review", "Interrupted", "Ready"].contains($0.state) } ?? true
+            guard run.status.active || unsettled else { continue }
+            // Read the file only when the worker wrote it since the last look.
+            let file = store.folder.appendingPathComponent(id.uuidString + ".json")
+            guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+                  known == nil || backgroundSeen[id] != written else { continue }
+            backgroundSeen[id] = written
+            if let fresh = store.reload(id) { replace(fresh) }
+        }
+    }
+    /// When each background run's session file was last read.
+    private var backgroundSeen: [UUID: Date] = [:]
+
+    /// The background run behind a session, when the session is one.
+    func backgroundRun(of session: Session) -> (task: MasonCore.BackgroundTask, status: TaskStatus)? {
+        guard let id = session.background else { return nil }
+        return backgroundRuns.first { $0.task.id == id }
+    }
+
+    /// From a notification or a list: a finished run opens its Done card; one still working opens its session.
+    func openBackground(_ id: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        guard let run = backgroundRuns.first(where: { $0.task.id == id }) ?? BackgroundTasks.all(home: dataHome).first(where: { $0.task.id == id }) else { return }
+        if BackgroundTasks.pill(run.status) == "Done" { backgroundCard = id; return }
+        openBackgroundSession(run.task.id)
+    }
+
+    /// Shows a background run's session in the main window.
+    func openBackgroundSession(_ id: String) {
+        guard let run = backgroundRuns.first(where: { $0.task.id == id }), let text = run.status.session, let session = UUID(uuidString: text) else { return }
+        if let fresh = store?.reload(session) { replace(fresh) }
+        pane = .code
+        selection = session
     }
 
     // MARK: schedules and notifications
@@ -174,12 +277,13 @@ final class AppModel: ObservableObject {
         guard !chosen.isEmpty else { return }
         schedulesRunning = true
         for schedule in chosen {
-            scheduleStatus = "Running the schedule \(schedule.name)"
-            await Schedules.run(schedule, home: home, store: store)
-            sessions = store.sessions
-            let outcome = Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "finished"
+            // A due schedule starts a background run, through the same path as Run in the background.
+            scheduleStatus = "Starting the schedule \(schedule.name)"
+            await Schedules.run(schedule, home: home, program: masonProgram)
+            let outcome = Schedules.load(home: home).first { $0.id == schedule.id }?.lastOutcome ?? "started"
             notify("Scheduled: \(schedule.name)", outcome)
         }
+        refreshBackground()
         scheduleStatus = ""
         schedulesRunning = false
     }
@@ -191,7 +295,7 @@ final class AppModel: ObservableObject {
         if arguments.lowercased().hasPrefix("run ") {
             let name = arguments.dropFirst(4).trimmingCharacters(in: .whitespaces)
             guard Schedules.load(home: home).contains(where: { $0.name.lowercased() == name.lowercased() }) else { notice = "No schedule named \(name)."; return }
-            notice = "Running \(name) now, unattended. Its session appears in the sidebar when it finishes."
+            notice = "Starting \(name) now as a background run. Its session appears in the sidebar, and Settings, Project lists it under Background."
             Task { await runDueSchedules(only: name) }
             return
         }
@@ -199,15 +303,17 @@ final class AppModel: ObservableObject {
         catch { notice = describe(error) }
     }
 
-    /// A system notification, shown only while Mason is in the background. It needs the app bundle and the user's permission.
-    func notify(_ title: String, _ body: String) {
-        guard !NSApp.isActive, Bundle.main.bundleIdentifier != nil else { return }
+    /// A system notification, shown only while Mason is in the background, except for a background run's, which shows
+    /// either way and opens its Done card. It needs the app bundle and the user's permission.
+    func notify(_ title: String, _ body: String, background: String? = nil) {
+        guard background != nil || !NSApp.isActive, Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body.count > 180 ? String(body.prefix(180)) + "…" : body
+            if let background { content.userInfo = ["background": background] }
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }
@@ -353,11 +459,12 @@ final class AppModel: ObservableObject {
     // MARK: sessions
 
     var session: Session? { sessions.first { $0.id == selection } }
+    /// Projects in the session list. A background run's session sits under the project its worktree was made from.
     var projects: [String] {
         var seen = Set<String>()
-        return sessions.map(\.workspace).filter { seen.insert($0).inserted }
+        return sessions.map(\.listedProject).filter { seen.insert($0).inserted }
     }
-    func sessions(in project: String) -> [Session] { sessions.filter { $0.workspace == project } }
+    func sessions(in project: String) -> [Session] { sessions.filter { $0.listedProject == project } }
 
     func replace(_ session: Session) {
         if let index = sessions.firstIndex(where: { $0.id == session.id }) { sessions[index] = session } else { sessions.insert(session, at: 0) }
@@ -378,11 +485,11 @@ final class AppModel: ObservableObject {
 
     func newSession(in folder: String? = nil) {
         guard let store else { return }
-        guard let path = folder ?? session?.workspace else { openFolder(); return }
+        guard let path = folder ?? session?.listedProject else { openFolder(); return }
         do {
             let workspace = try Workspace(path: path)
             // Reuse an untouched session rather than collecting empty ones.
-            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty }) { selection = empty.id; return }
+            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; return }
             let created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
             replace(created); selection = created.id
         } catch { notice = describe(error) }
@@ -405,7 +512,14 @@ final class AppModel: ObservableObject {
 
     func send() {
         // While a request runs, Send queues the message for afterwards.
-        if running { followUp(steer: false); return }
+        if running {
+            // Another session is open: the running request is not this one's, so nothing is queued to it.
+            guard runningSession == selection else {
+                notice = "A request is running in \(sessions.first { $0.id == runningSession }?.title ?? "another session"). Wait for it to finish, or stop it there."
+                return
+            }
+            followUp(steer: false); return
+        }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         // Comments pinned to lines are a request of their own, with or without typed text.
         guard let current = session, let store, !text.isEmpty || !(current.comments ?? []).isEmpty else { return }
@@ -426,7 +540,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
+        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return
@@ -444,11 +558,16 @@ final class AppModel: ObservableObject {
             send()
             return
         }
+        // A background run's session belongs to its worker while the run works.
+        if let run = backgroundRun(of: current), run.status.active {
+            notice = "This background run is still working. Watch it here, or stop it in Settings, Project, Background."
+            return
+        }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             notice = "No model is running. Open Models to start one, or start your own local server."
             return
         }
-        draft = ""; running = true; liveText = ""; liveStatus = "Thinking"; liveActivities = []; liveCaught = []
+        draft = ""; running = true; runningSession = current.id; liveText = ""; liveStatus = "Thinking"; liveActivities = []; liveCaught = []
         // Sending a request closes the Notes tray.
         closeNotes()
         // Show the request at once; the engine's copy replaces it when the run ends.
@@ -487,7 +606,7 @@ final class AppModel: ObservableObject {
     /// Sends what is in the request box to the running request: queued for afterwards, or steering it now.
     func followUp(steer: Bool) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard running, !text.isEmpty, approval == nil else { return }
+        guard running, runningSession == selection, !text.isEmpty, approval == nil else { return }
         guard let activeAgent else { notice = "This request cannot take a follow-up. Wait for it to finish, or stop it."; return }
         do {
             try activeAgent.sendWhileRunning(text, steer: steer)
@@ -524,6 +643,10 @@ final class AppModel: ObservableObject {
             liveText = ""; liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
         case .caught(let entry): liveCaught.append(entry)
+        case .helper(let activity):
+            // The helper's card follows it step by step.
+            if let index = liveActivities.firstIndex(where: { $0.id == activity.id }) { liveActivities[index] = activity }
+            if let trace = activity.helper { liveStatus = HelperWords.line(trace) }
         }
     }
 
@@ -554,7 +677,7 @@ final class AppModel: ObservableObject {
         guard let current = session, let store, !running else { return }
         guard current.messages.count > 2 else { notice = "There is nothing to compact yet."; return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else { notice = "Compaction needs a running model. Open Models to start one."; return }
-        running = true; liveText = ""; liveStatus = "Compacting the conversation"; liveActivities = []
+        running = true; runningSession = current.id; liveText = ""; liveStatus = "Compacting the conversation"; liveActivities = []
         runTask = Task {
             var working = current
             do {
@@ -778,5 +901,21 @@ final class AppModel: ObservableObject {
         } else {
             notice = "mason is installed. Open a new Terminal window, go to a project folder and type mason."
         }
+    }
+}
+
+/// Routes notifications: a background run's shows even while Mason is in front, and clicking it opens the run.
+final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
+    var open: ((String) -> Void)?
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler(notification.request.content.userInfo["background"] != nil ? [.banner, .list] : [])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if let id = response.notification.request.content.userInfo["background"] as? String { open?(id) }
+        completionHandler()
     }
 }

@@ -645,7 +645,8 @@ json to_json(const ModelRecord& record) {
     return {{"name", record.name},
             {"jobs", {{"coding", {{"runs", record.coding.runs}, {"completed", record.coding.completed}, {"needsVerification", record.coding.needs_verification}, {"stopped", record.coding.stopped}, {"failed", record.coding.failed}}},
                       {"visual", {{"looks", record.visual.looks}, {"yes", record.visual.yes}, {"no", record.visual.no}, {"unsure", record.visual.unsure}}},
-                      {"computerUse", {{"steps", record.computer_use.steps}, {"worked", record.computer_use.worked}}}}},
+                      {"computerUse", {{"steps", record.computer_use.steps}, {"worked", record.computer_use.worked}}},
+                      {"helper", {{"runs", record.helper.runs}, {"done", record.helper.done}}}}},
             {"tools", tools},
             {"caught", caught},
             {"contexts", contexts},
@@ -663,6 +664,8 @@ ModelRecord from_json(const json& value) {
         if (coding.is_object()) record.coding = {coding.value("runs", 0), coding.value("completed", 0), coding.value("needsVerification", 0), coding.value("stopped", 0), coding.value("failed", 0)};
         if (visual.is_object()) record.visual = {visual.value("looks", 0), visual.value("yes", 0), visual.value("no", 0), visual.value("unsure", 0)};
         if (use.is_object()) record.computer_use = {use.value("steps", 0), use.value("worked", 0)};
+        const json helper = jobs.value("helper", json::object());
+        if (helper.is_object()) record.helper = {helper.value("runs", 0), helper.value("done", 0)};
     }
     const json tools = value.value("tools", json::object());
     if (tools.is_object()) {
@@ -734,6 +737,8 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
     into.visual.unsure += delta.visual.unsure;
     into.computer_use.steps += delta.computer_use.steps;
     into.computer_use.worked += delta.computer_use.worked;
+    into.helper.runs += delta.helper.runs;
+    into.helper.done += delta.helper.done;
     for (const auto& [family, tally] : delta.tools) {
         into.tools[family].ok += tally.ok;
         into.tools[family].failed += tally.failed;
@@ -839,6 +844,14 @@ void record_run(const fs::path& home, const std::string& key, const std::string&
     }
 }
 
+void record_helper(const fs::path& home, const std::string& key, const std::string& name, const Session& helper, bool done) {
+    if (helper.turns.empty()) return;
+    ModelRecord delta = from_turn(helper, helper.turns.size() - 1, 0, name);
+    delta.coding = {};
+    delta.helper = {1, done ? 1 : 0};
+    update(home, key, [&](ModelRecord& record) { merge(record, delta); });
+}
+
 void record_start(const fs::path& home, const std::string& key, const std::string& name, int context, bool started, const std::string& error, std::optional<double> memory_gib) {
     ModelRecord delta;
     delta.name = name;
@@ -870,6 +883,7 @@ std::vector<JobState> jobs(const DeclaredAbilities& declared, const ModelRecord*
     if (record && record->computer_use.steps > 0) use.state = std::to_string(record->computer_use.worked) + " of " + plural(record->computer_use.steps, "step", "steps") + " worked";
     else use.state = images ? untried : "Not declared";
     list.push_back(use);
+    if (record && record->helper.runs > 0) list.push_back({"Helper", true, "Finished " + std::to_string(record->helper.done) + " of " + plural(record->helper.runs, "helper task", "helper tasks")});
     return list;
 }
 

@@ -6,11 +6,14 @@ namespace Mason.Code;
 public sealed class CodingJobRecord { public int Runs { get; set; } public int Completed { get; set; } public int NeedsVerification { get; set; } public int Stopped { get; set; } public int Failed { get; set; } }
 public sealed class VisualJobRecord { public int Looks { get; set; } public int Yes { get; set; } public int No { get; set; } public int Unsure { get; set; } }
 public sealed class ComputerUseJobRecord { public int Steps { get; set; } public int Worked { get; set; } }
+/// <summary>H1: helpers the model ran with delegate_task, and how many finished their task.</summary>
+public sealed class HelperJobRecord { public int Runs { get; set; } public int Done { get; set; } }
 public sealed class ModelJobRecords
 {
     public CodingJobRecord Coding { get; set; } = new();
     public VisualJobRecord Visual { get; set; } = new();
     public ComputerUseJobRecord ComputerUse { get; set; } = new();
+    public HelperJobRecord Helper { get; set; } = new();
 }
 public sealed class ToolRecord { public int Ok { get; set; } public int Failed { get; set; } }
 public sealed class ContextRecord
@@ -56,6 +59,8 @@ public sealed record ModelRunDelta
     public int VisualUnsure { get; init; }
     public int ComputerSteps { get; init; }
     public int ComputerWorked { get; init; }
+    public int HelperRuns { get; init; }
+    public int HelperDone { get; init; }
     public int? ContextTokens { get; init; }
     public int PeakPromptTokens { get; init; }
     public int Compactions { get; init; }
@@ -162,7 +167,7 @@ public static class ModelRecords
         "open_preview" or "verify_acceptance" or "check_page" => "page",
         "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
-        "ask_user" or "suggest_note" or "delegate_readonly" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
+        "ask_user" or "suggest_note" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
     };
 
@@ -184,7 +189,11 @@ public static class ModelRecords
     /// are the "Mason caught" ledger kinds recorded during the run.</summary>
     public static ModelRunDelta FromRun(CodeSession session, int firstActivity, int? peakPromptTokens = null, IEnumerable<string>? caughtKinds = null, string? failure = null)
     {
-        var activities = session.Activities.Skip(Math.Max(0, firstActivity)).ToArray();
+        var mine = session.Activities.Skip(Math.Max(0, firstActivity)).ToArray();
+        // A helper's steps are the same model's work: its tool calls count toward the model's tool families.
+        var ids = mine.Where(a => a.Tool == "delegate_task").Select(a => a.Id).ToHashSet();
+        var helpers = session.Helpers.Where(h => ids.Contains(h.ActivityId)).ToArray();
+        var activities = mine.Concat(helpers.SelectMany(h => h.Activities)).ToArray();
         var tools = new Dictionary<string, (int Ok, int Failed)>();
         int looks = 0, yes = 0, no = 0, unsure = 0, steps = 0, worked = 0, compactions = 0;
         foreach (var a in activities)
@@ -210,6 +219,7 @@ public static class ModelRecords
         return new()
         {
             Outcome = ran ? Outcome(session.Ending?.Code, session.State) : "",
+            HelperRuns = helpers.Count(h => h.Report != null), HelperDone = helpers.Count(h => h.Report?.Done == true),
             Tools = tools, Caught = caught, VisualLooks = looks, VisualYes = yes, VisualNo = no, VisualUnsure = unsure, ComputerSteps = steps, ComputerWorked = worked,
             ContextTokens = session.ContextTokens is > 0 ? session.ContextTokens : null,
             PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions,
@@ -255,6 +265,7 @@ public static class ModelRecords
                 tool.Ok += ok; tool.Failed += failed;
             }
             foreach (var (kind, count) in run.Caught) record.Caught[kind] = record.Caught.GetValueOrDefault(kind) + count;
+            record.Jobs.Helper.Runs += run.HelperRuns; record.Jobs.Helper.Done += run.HelperDone;
             if (run.ContextTokens is { } tokens && run.Outcome.Length > 0)
             {
                 var key = tokens.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -315,7 +326,9 @@ public static class ModelRecords
         string Coding() => coding is { Runs: > 0 } c ? $"Completed {c.Completed} of {c.Runs} {(c.Runs == 1 ? "run" : "runs")}" : declared?.ToolCalls == true ? NotTried : ActionFormat;
         string Visual() => visual is { Looks: > 0 } v ? $"Looked at {v.Looks} {(v.Looks == 1 ? "page" : "pages")}" : images ? NotTried : NotDeclared;
         string Computer() => computer is { Steps: > 0 } s ? $"{s.Worked} of {s.Steps} steps worked" : images ? NotTried : NotDeclared;
-        return [("Coding agent", Coding(), true), ("Visual checks", Visual(), images || visual is { Looks: > 0 }), ("Computer use", Computer(), images || computer is { Steps: > 0 })];
+        (string, string, bool)[] jobs = [("Coding agent", Coding(), true), ("Visual checks", Visual(), images || visual is { Looks: > 0 }), ("Computer use", Computer(), images || computer is { Steps: > 0 })];
+        // H1: helpers appear once the model has run one, with its record.
+        return record?.Jobs.Helper is { Runs: > 0 } h ? [.. jobs, ("Helpers", $"Finished {h.Done} of {h.Runs} helper {(h.Runs == 1 ? "task" : "tasks")}", true)] : jobs;
     }
 
     /// <summary>B4: one row per bar. Part is null for a tool never used ("none yet", no bar).</summary>

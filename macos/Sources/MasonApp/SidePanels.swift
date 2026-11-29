@@ -300,6 +300,8 @@ extension AppModel {
         guard let workspace = try? Workspace(path: session.workspace) else { notice = "The project folder is no longer available."; return }
         let home = store?.folder.deletingLastPathComponent() ?? DataHome.url
         let automatic = session.permission == .auto && !session.askOnly
+        // Background runs belong to the project, also when this session is a background run's worktree.
+        let project = (try? Workspace(path: session.listedProject)) ?? workspace
         Task {
             do {
                 switch name {
@@ -309,7 +311,18 @@ extension AppModel {
                     notice = said.text
                     // Feedback to act on is put in the request box for the user to send.
                     if let request = said.request { draft = request }
-                case "/task", "/tasks": notice = try BackgroundTasks.command(rest, workspace: workspace, endpoint: endpoint, auto: automatic, program: masonProgram, home: home)
+                case "/task", "/tasks": notice = try await BackgroundTasks.taskCommand(rest, workspace: project, endpoint: endpoint, permission: automatic ? .auto : (session.askOnly ? .readOnly : session.permission), program: masonProgram, home: home)
+                case "/bg":
+                    // A run in a folder without Git asks first, as the Run in the background button does.
+                    let verbs = ["", "list", "help", "allow", "deny", "stop", "open", "apply", "discard", "here", "init"]
+                    let first = rest.split(separator: " ").first.map { $0.lowercased() } ?? ""
+                    if !verbs.contains(first), !BackgroundTasks.isRepository(project) {
+                        backgroundAsk = rest
+                        backgroundAsking = true
+                        return
+                    }
+                    notice = try await BackgroundTasks.command(rest, workspace: project, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home)
+                    refreshBackground()
                 case "/roles", "/role": notice = try Roles.command(rest, home: home)
                 case "/policy": notice = try Policies.command(rest, workspace: workspace, home: home)
                 case "/bundle", "/bundles": notice = try Bundles.command(rest, home: home)

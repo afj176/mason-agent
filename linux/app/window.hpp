@@ -118,6 +118,8 @@ class SettingsPage : public Gtk::ScrolledWindow {
 public:
     explicit SettingsPage(Controller& controller);
     void refresh();
+    /// Rebuilds the page when a background run's state changed since it was shown. Called every second.
+    void refresh_background();
     /// Rebuilds the page and scrolls to one of its sections: "pull-request" or "background".
     void show_section(const std::string& section);
 
@@ -135,6 +137,15 @@ private:
     /// The sections the session bar's chips open. Owned by the page; reset whenever it is rebuilt.
     GtkWidget* delivery_group_ = nullptr;
     GtkWidget* task_group_ = nullptr;
+    /// What the Background group last showed, so the page is rebuilt only when a run moved on.
+    std::string background_shown_;
+    /// The files left unticked in each Done card, by run, kept across rebuilds.
+    std::map<std::string, std::set<std::string>> unticked_;
+    /// The Done cards the user opened, kept open across rebuilds.
+    std::set<std::string> expanded_;
+    std::string background_print(const std::vector<std::pair<BackgroundTask, TaskStatus>>& tasks, const fs::path& home) const;
+    /// Asks before removing a run's worktree and branch.
+    void confirm_discard(const std::string& id, const std::string& title, const std::string& branch, const std::string& place);
 public:
     /// The Tools groups the user opened, kept across rebuilds of the page.
     std::set<std::string> open_tool_groups_;
@@ -215,6 +226,8 @@ private:
     Gtk::Widget* activity_widget(const Activity& activity);
     Gtk::Widget* answer_widget(const std::string& text);
     Gtk::Widget* approval_widget(const ApprovalRequest& request);
+    /// A background run's "Needs your OK": named for the run, with Allow, Deny and Go to it when another session is in view.
+    Gtk::Widget* background_approval_widget(const BackgroundTask& task, const TaskStatus& status, bool in_view);
 
     Controller& controller_;
     AdwApplicationWindow* window_ = nullptr;
@@ -274,6 +287,13 @@ private:
     std::string update_shown_;
     void refresh_update();
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
+    /// "Run in the background" beside Run here, and the line under it that says what that means.
+    Gtk::Button background_{"Run in the background"};
+    Gtk::Label background_hint_;
+    /// Asks, once per project without Git, whether to initialise one or run in the project folder.
+    void ask_git(const std::string& text);
+    /// Every second: background runs that finished or need an OK, the open run's session, and the Background list.
+    sigc::connection background_timer_;
     Gtk::Label waiting_;
     Gtk::Button model_button_;
     Gtk::ToggleButton changes_toggle_;

@@ -40,6 +40,7 @@ public static class CodeToolCatalog
         new("inspect_symbol", "code", "Looks up a name at a position with the language's own tools"),
         new("git_status", "code", "Shows the Git status of the project"),
         new("delegate_readonly", "code", "Asks a separate read-only helper a question about a few files"),
+        new("delegate_task", "code", "Hands a focused task to a helper that may change only the files it is given", Changes: true),
         new("read_documentation", "docs", "Looks up a phrase in registered documentation", Internet: true),
         new("read_skill", "workflows", "Reads one of the project's skills"),
         new("run_workflow", "workflows", "Runs a named project workflow", Changes: true),

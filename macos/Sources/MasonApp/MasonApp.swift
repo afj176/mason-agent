@@ -49,8 +49,11 @@ struct MasonAgentApp: App {
             }
             CommandMenu("Agent") {
                 Button("Send") { model.sendCurrent() }.keyboardShortcut(.return, modifiers: .command).disabled(model.pane == .chat && model.chatRunning)
-                Button("Steer") { model.followUp(steer: true) }.keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(model.pane != .code || !model.running)
-                Button("Stop") { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
+                // ⇧⌘Return steers a running request, and otherwise runs the request in the background.
+                Button(model.runningHere ? "Steer" : "Run in the Background") { if model.runningHere { model.followUp(steer: true) } else { model.sendBackground() } }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(model.pane != .code)
+                // Stopping a request in another session names it, so nobody stops a run they cannot see.
+                Button(model.pane != .chat && model.running && !model.runningHere ? "Stop " + (model.runningTitle ?? "the running request") : "Stop") { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
                 Divider()
                 Picker("Permission", selection: Binding(get: { model.session?.permission ?? .reviewEdits }, set: { model.setPermission($0) })) {
                     Text("Read-Only").tag(Permission.readOnly)
@@ -122,6 +125,18 @@ struct RootView: View {
             NoticeSheet(text: model.notice ?? "").environmentObject(model)
         }
         .sheet(isPresented: $model.paletteShown) { PaletteView().environmentObject(model) }
+        // A background run's Done card, opened from its notification.
+        .sheet(isPresented: Binding(get: { model.backgroundCard != nil }, set: { if !$0 { model.backgroundCard = nil } })) {
+            if let id = model.backgroundCard { BackgroundDoneCard(id: id).environmentObject(model) }
+        }
+        // A background run in a folder that is not a Git repository: asked once.
+        .confirmationDialog(BackgroundTasks.notGitQuestion, isPresented: $model.backgroundAsking) {
+            Button("Make it a Git repository and run") { model.sendBackground(initialise: true) }
+            Button("Run in this folder") { model.sendBackground(isolation: .sameFolder) }
+            Button("Cancel", role: .cancel) { model.backgroundAsk = nil }
+        } message: {
+            Text("Making it one runs git init and commits everything in it once, so the run can work in its own copy. Run in this folder: " + BackgroundTasks.noRepository)
+        }
         // Closing Add tools refreshes the Tools popovers and chips.
         .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
     }
@@ -151,7 +166,8 @@ struct Sidebar: View {
                                     .foregroundStyle(style?.tone == .danger ? Brand.critical : style?.tone == .warning ? Brand.caution : Color.secondary)
                             }
                         } icon: {
-                            Image(systemName: session.state == "Running" || session.state == "Awaiting review" ? "ellipsis.bubble" : "bubble.left")
+                            // A background run's session shows the fork of its worktree.
+                            Image(systemName: session.background != nil ? "arrow.triangle.branch" : session.state == "Running" || session.state == "Awaiting review" ? "ellipsis.bubble" : "bubble.left")
                         }
                         .tag(session.id)
                         .contextMenu {

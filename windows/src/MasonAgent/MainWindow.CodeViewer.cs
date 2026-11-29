@@ -41,6 +41,7 @@ public sealed partial class MainWindow
             if (model.Kind == "experiment") { host.Content = ExperimentReview(session,scope,entry); return entry; }
             if (model.Kind == "roles") { host.Content = ModelRolesView(session,entry); return entry; }
             if (model.Kind == "tasks") { host.Content = BackgroundTasksView(session,entry); return entry; }
+            if (model.Kind == "run") { BackgroundRunViewer(model, entry, host, save, open); return entry; }
             if (model.Kind == "plan") { host.Content = BuildMilestoneViewer(session, scope, entry, open); return entry; }
             if (model.Kind == "context") { host.Content = CodeContextViewer(session, entry, save, open); return entry; }
             if (model.Kind == "git") { host.Content = CodeGitViewer(session, entry, open); return entry; }

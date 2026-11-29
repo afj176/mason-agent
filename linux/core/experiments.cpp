@@ -113,6 +113,41 @@ std::vector<Experiment> list(const Workspace& workspace, const fs::path& home) {
     return mine;
 }
 
+Experiment capture(const Workspace& workspace, const std::string& name, const std::string& branch, const std::string& destination) {
+    const std::string root = real(workspace.root());
+    if (!fs::exists(fs::path(root) / ".git")) throw Error("This project is not a Git repository.");
+    const std::string head = trim(git(workspace, {"rev-parse", "HEAD"}));
+    const std::string tree = snapshot(workspace);
+    if (snapshot(workspace) != tree || trim(git(workspace, {"rev-parse", "HEAD"})) != head) throw Error("The project changed while it was being copied. Try again.");
+    Experiment experiment;
+    experiment.name = name;
+    experiment.parent = root;
+    experiment.branch = branch;
+    experiment.revision = trim(git(workspace, {"commit-tree", tree, "-p", head, "-m", "Mason starting state"}));
+    experiment.path = create_worktree(workspace, destination, experiment.branch, experiment.revision);
+    experiment.created = std::time(nullptr);
+    return experiment;
+}
+
+void discard(const Experiment& experiment) {
+    const Workspace parent(experiment.parent);
+    if (!std::regex_match(experiment.branch, std::regex(R"(mason/[\w/-]{1,100})"))) throw Error("Only a branch Mason made (mason/...) is removed this way.");
+    std::error_code ignored;
+    if (fs::exists(experiment.path, ignored)) git(parent, {"worktree", "remove", "--force", experiment.path});
+    else git(parent, {"worktree", "prune"});
+    git(parent, {"branch", "-D", experiment.branch});
+}
+
+std::pair<int, int> counts(const std::string& patch) {
+    int added = 0, removed = 0;
+    for (const std::string& line : split(patch, '\n')) {
+        if (starts_with(line, "+++") || starts_with(line, "---")) continue;
+        if (starts_with(line, "+")) added++;
+        else if (starts_with(line, "-")) removed++;
+    }
+    return {added, removed};
+}
+
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home) {
     if (!std::regex_match(name, std::regex("[A-Za-z0-9][A-Za-z0-9_-]{0,40}"))) throw Error("Name the experiment with letters, digits, - or _ (up to 41 characters).");
     const std::string root = real(workspace.root());
@@ -121,16 +156,7 @@ Experiment fork(const Workspace& workspace, const std::string& name, const fs::p
         if (item.parent == root && to_lower(item.name) == to_lower(name)) throw Error("This project already has an experiment named " + name + ".");
     }
     if (!fs::exists(fs::path(root) / ".git")) throw Error("Experiments need a Git repository, and this project is not one.");
-    const std::string head = trim(git(workspace, {"rev-parse", "HEAD"}));
-    const std::string tree = snapshot(workspace);
-    if (snapshot(workspace) != tree || trim(git(workspace, {"rev-parse", "HEAD"})) != head) throw Error("The project changed while the experiment was being captured. Try again.");
-    Experiment experiment;
-    experiment.name = name;
-    experiment.parent = root;
-    experiment.branch = "mason/" + name;
-    experiment.revision = trim(git(workspace, {"commit-tree", tree, "-p", head, "-m", "Mason experiment starting state"}));
-    experiment.path = create_worktree(workspace, (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string(), experiment.branch, experiment.revision);
-    experiment.created = std::time(nullptr);
+    const Experiment experiment = capture(workspace, name, "mason/" + name, (fs::path(root).parent_path() / (fs::path(root).filename().string() + "-" + name)).string());
     all.push_back(experiment);
     save(all, home);
     return experiment;

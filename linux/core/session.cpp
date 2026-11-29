@@ -204,6 +204,7 @@ json to_json(const Session& session) {
         if (!activity.image.empty()) item["image"] = activity.image;
         if (!activity.verdict.empty()) item["verdict"] = activity.verdict;
         if (!activity.judge.empty()) item["judge"] = activity.judge;
+        if (!activity.helper.empty()) item["helper"] = json::parse(activity.helper, nullptr, false);
         activities.push_back(std::move(item));
     }
     json turns = json::array();
@@ -279,6 +280,7 @@ json to_json(const Session& session) {
         result["archived"] = json::array();
         for (const ChatMessage& message : session.archived) result["archived"].push_back(message_json(message));
     }
+    if (!session.project.empty()) result["project"] = session.project;
     return result;
 }
 
@@ -287,6 +289,7 @@ Session session_from_json(const json& value) {
     session.id = value.at("id").get<std::string>();
     session.title = value.value("title", "New session");
     session.workspace = value.at("workspace").get<std::string>();
+    session.project = value.value("project", "");
     session.permission = permission_from_key(value.value("permission", "reviewEdits"));
     session.ask_only = value.value("askOnly", false);
     session.network = value.value("network", "");
@@ -338,6 +341,7 @@ Session session_from_json(const json& value) {
         activity.image = item.value("image", "");
         activity.verdict = item.value("verdict", "");
         activity.judge = item.value("judge", "");
+        if (item.contains("helper") && item["helper"].is_object()) activity.helper = item["helper"].dump();
         session.activities.push_back(std::move(activity));
     }
     for (const json& item : value.value("turns", json::array())) {
@@ -413,11 +417,30 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
     std::sort(sessions_.begin(), sessions_.end(), [](const Session& a, const Session& b) { return a.updated > b.updated; });
 }
 
+SessionStore::SessionStore(fs::path home, bool persist) : home_(std::move(home)), folder_(home_ / "sessions"), persist_(persist) {}
+
+std::unique_ptr<SessionStore> SessionStore::in_memory(fs::path home) { return std::unique_ptr<SessionStore>(new SessionStore(std::move(home), false)); }
+
+std::optional<Session> SessionStore::reload(const std::string& id) {
+    if (!persist_ || id.empty() || id.find('/') != std::string::npos || id.find("..") != std::string::npos) return std::nullopt;
+    std::optional<Session> found;
+    try {
+        found = session_from_json(json::parse(read_file(folder_ / (id + ".json"))));
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> guard(lock_);
+    auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
+    if (existing != sessions_.end()) *existing = *found;
+    else sessions_.insert(sessions_.begin(), *found);
+    return found;
+}
+
 std::vector<Session> SessionStore::sessions_in(const std::string& workspace) const {
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;
     for (const Session& session : sessions_) {
-        if (session.workspace == workspace) mine.push_back(session);
+        if (session.workspace == workspace || session.project == workspace) mine.push_back(session);
     }
     return mine;
 }
@@ -433,7 +456,7 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 void SessionStore::save(Session& session) {
     std::lock_guard<std::mutex> guard(lock_);
     session.updated = now_iso();
-    write_file_atomic(folder_ / (session.id + ".json"), to_json(session).dump(1, ' ', false, json::error_handler_t::replace));
+    if (persist_) write_file_atomic(folder_ / (session.id + ".json"), to_json(session).dump(1, ' ', false, json::error_handler_t::replace));
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == session.id; });
     if (existing != sessions_.end()) *existing = session;
     else sessions_.insert(sessions_.begin(), session);

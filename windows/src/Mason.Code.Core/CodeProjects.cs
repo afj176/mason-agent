@@ -39,7 +39,9 @@ public sealed partial class CodeStore
     }
     static bool SameProject(string a,string b)=>ProjectFolder(a).Equals(ProjectFolder(b),StringComparison.OrdinalIgnoreCase);
     CodeProject RequireProject(Guid id)=>projectState.Projects.SingleOrDefault(p=>p.Id==id)??throw new ArgumentException("The selected project is not registered.");
-    public CodeProject? ProjectFor(CodeSession session)=>projectState.Projects.FirstOrDefault(p=>SameProject(p.Workspace,session.Workspace));
+    public CodeProject? ProjectFor(CodeSession session)=>projectState.Projects.FirstOrDefault(p=>SameProject(p.Workspace,Home(session)));
+    /// <summary>The folder a session is listed under: its own workspace, or the project a background worktree came from.</summary>
+    public static string Home(CodeSession session)=>session.ListedUnder is {Length:>0} listed?listed:session.Workspace;
     public CodeProject? ProjectForWorkspace(string workspace)=>projectState.Projects.FirstOrDefault(p=>SameProject(p.Workspace,workspace));
     public static bool NoteCurrent(CodeWorkspace scope, ProjectNote note) => CodeNotes.Current(scope, note);
     public void SetProjectShell(Guid id,CodeShellKind shell)
@@ -51,7 +53,7 @@ public sealed partial class CodeStore
     public CodeSession[] SessionsFor(Guid projectId)
     {
         var project=RequireProject(projectId);
-        return Sessions.Where(s=>SameProject(s.Workspace,project.Workspace)).OrderByDescending(s=>s.Updated).ToArray();
+        return Sessions.Where(s=>SameProject(Home(s),project.Workspace)).OrderByDescending(s=>s.Updated).ToArray();
     }
     public CodeSession? LastSession(Guid projectId)
     {
@@ -105,7 +107,7 @@ public sealed partial class CodeStore
     {
         var project=RequireProject(projectId);
         var selected=sessionId.HasValue?Sessions.SingleOrDefault(s=>s.Id==sessionId.Value)??throw new ArgumentException("The selected session does not exist."):LastSession(projectId);
-        if(selected!=null&&!SameProject(selected.Workspace,project.Workspace))throw new ArgumentException("A session can only be selected inside its own project.");
+        if(selected!=null&&!SameProject(Home(selected),project.Workspace))throw new ArgumentException("A session can only be selected inside its own project.");
         var previous=projectState.SelectedProjectId;var last=project.LastSessionId;bool expanded=project.Expanded;
         projectState.SelectedProjectId=projectId;project.LastSessionId=selected?.Id;project.Expanded=true;
         try{SaveProjects();}catch{projectState.SelectedProjectId=previous;project.LastSessionId=last;project.Expanded=expanded;throw;}

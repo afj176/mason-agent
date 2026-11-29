@@ -52,6 +52,8 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var at = Date()
     /// A picture Mason took for this call, such as the page a visual check looked at.
     public var screenshot: String? = nil
+    /// For delegate_task: what the helper was given, what it did and what it reported.
+    public var helper: HelperTrace? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }
@@ -273,6 +275,12 @@ public struct Session: Codable, Identifiable {
     public var contextWindow: Int?
     /// How fast the model wrote its latest reply, from the tokens it reported and the time it took.
     public var tokensPerSecond: Double?
+    /// For a background run: the task's id, and the project its worktree was made from (the session's workspace is
+    /// the worktree). The session list groups it under that project.
+    public var background: String?
+    public var project: String?
+    /// The project the session belongs to in the session list.
+    public var listedProject: String { project ?? workspace }
     public init(workspace: String) { self.workspace = workspace }
 }
 
@@ -326,6 +334,15 @@ public final class SessionStore {
         let data = try encoder.encode(copy)
         try data.write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
         if let index = sessions.firstIndex(where: { $0.id == copy.id }) { sessions[index] = copy } else { sessions.insert(copy, at: 0) }
+    }
+
+    /// Reads one session again from its file, as another process (a background run) may have saved it since.
+    /// Unlike opening the store, a session that is running is left as it is.
+    @discardableResult
+    public func reload(_ id: UUID) -> Session? {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index] = session } else { sessions.insert(session, at: 0) }
+        return session
     }
 
     public func delete(_ id: UUID) throws {

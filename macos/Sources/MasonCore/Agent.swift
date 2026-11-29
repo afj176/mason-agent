@@ -17,6 +17,8 @@ public enum AgentEvent {
     case followUp(Session, String)
     /// Mason caught something and set it right: a loop, a page error, a path.
     case caught(Caught)
+    /// A helper started by delegate_task took a step: its call's activity, with the helper's trace so far.
+    case helper(Activity)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -111,6 +113,18 @@ public final class Agent {
     var policy: ProjectPolicy?
     /// Hooks run only inside the sandbox. Tests on a computer without one turn this off.
     var hooksNeedSandbox = true
+    /// Set on a helper's own loop: the only files it may change. A helper's session is never saved on its own, it
+    /// cannot start another helper, and its run is recorded under the job "helper".
+    var helperScope: [String]?
+    /// How many times this request asked the read-only helper; it may ask four times.
+    var readonlyAsked = 0
+    public static let readonlyBudget = 4
+
+    /// Saves the session after a step. A helper's session lives inside its parent's call and is not saved on its own.
+    func persist(_ session: Session) {
+        guard helperScope == nil else { return }
+        try? store.save(session)
+    }
 
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
     /// Returns what failed, or nil.
@@ -226,7 +240,7 @@ public final class Agent {
     /// The name of the workflow in mason.workflows.json that Mason runs to verify a request.
     public static let verifyWorkflow = "verify"
     /// Tools that can change the project.
-    static let changing: Set<String> = ["edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal"]
+    static let changing: Set<String> = ["edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"]
     /// Text for a code or markup file whose line breaks were escaped twice: no real newline, but literal backslash-n
     /// sequences where lines would start. Written as is, the page shows "\n" and the browser stops reading the CSS.
     static func escapedTwice(_ path: String, _ text: String) -> Bool {
@@ -354,7 +368,7 @@ public final class Agent {
                 input = next.text
             }
             if session.pendingInput?.isEmpty == true { session.pendingInput = nil }
-            if !arrived.isEmpty || continuing { try? store.save(session) }
+            if !arrived.isEmpty || continuing { persist(session) }
             if !continuing {
                 // Whatever the request left running in the background ends with it.
                 await jobs.stopAll()
@@ -404,7 +418,9 @@ public final class Agent {
         let everything = Agent.tools + Agent.extraTools(session: session, workspace: workspace, semantic: semanticModels != nil, presents: present != nil, home: home)
             + Agent.desktopTools(for: session, available: (desktop ?? Desktop.system) != nil) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: home)
         // A tool the user's policy switches off is not offered at all.
-        let allowed = everything.filter { !(policy?.disabledTools.contains($0.name) ?? false) }
+        // A helper does its one task: it cannot start a helper, ask the user, suggest notes or show things in the app.
+        let helperless: Set<String> = helperScope == nil ? [] : ["delegate_task", "ask_user", "suggest_note", "open_file", "open_preview"]
+        let allowed = everything.filter { !(policy?.disabledTools.contains($0.name) ?? false) && !helperless.contains($0.name) }
         lastObservation = []
         let skills = Skills.list(workspace, home: home)
         // Specialised tools are loaded a group at a time, so the model is not sent every definition with every
@@ -414,7 +430,8 @@ public final class Agent {
         if !skills.isEmpty { enabledGroups.insert("workflows") }
         let loader = Agent.loaderTool(for: allowed, enabled: enabledGroups)
         offeredNames = allowed.map(\.name) + (loader == nil ? [] : ["enable_tools"])
-        var prompt = Agent.systemPrompt(session, servers: servers)
+        var prompt = helperScope == nil ? Agent.systemPrompt(session, servers: servers) : Agent.helperSystemPrompt()
+        readonlyAsked = 0
         if loader != nil { prompt += "\n" + Agent.groupsNote(for: allowed, enabled: enabledGroups) }
         if !skills.isEmpty, offeredNames.contains("read_skill") { prompt += "\nSkills: instructions for particular kinds of work.\n" + Skills.promptLines(skills) }
         if offeredNames.contains(where: { ["web_fetch", "web_search", "read_documentation", "mcp_call", "mcp_read"].contains($0) }) {
@@ -433,7 +450,7 @@ public final class Agent {
         session.pendingNote = nil
         session.turns.append(Turn(request: input, firstActivity: session.activities.count))
         session.state = "Running"; session.detail = ""
-        try? store.save(session)
+        persist(session)
         do {
             var finished = false, asked = false
             var baselineTaken = false, baseline: CommandResult?, repairs = 0
@@ -445,7 +462,7 @@ public final class Agent {
                 if Catalog.applies(input, workspace: workspace), try await buildCatalog(input, workspace: workspace, session: &session) {
                     session.state = "Completed"; session.detail = ""
                     end(Agent.finishedCode(session.turns[session.turns.count - 1]), &session)
-                    try? store.save(session)
+                    persist(session)
                     return
                 }
                 let made = await Derived.prepare(input, workspace: workspace, model: model, requireSandbox: true)
@@ -486,7 +503,7 @@ public final class Agent {
                     emit(.status("Compacting the conversation"))
                     if try await Compaction.compact(&session, model: model, keep: 6) {
                         caught("compaction", "The conversation was summarized to make room.", session: &session)
-                        try? store.save(session)
+                        persist(session)
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
                     }
@@ -515,7 +532,7 @@ public final class Agent {
                             repairs += 1
                             caught("check_failed", "The project's beforeVerify hook failed.", session: &session)
                             session.messages.append(ChatMessage(role: "user", content: "Before finishing, Mason ran the project's hooks and this failed:\n\(failure)\nFix it, then answer again."))
-                            try? store.save(session)
+                            persist(session)
                             continue
                         }
                         blocked = "The project's hook still fails, so this is not finished.\n" + failure
@@ -528,7 +545,7 @@ public final class Agent {
                             repairs += 1
                             caught("check_failed", "The verify workflow passed before and fails now.", session: &session)
                             session.messages.append(ChatMessage(role: "user", content: "Mason ran the project's verify workflow (\(receipt.command)). It passed before your changes and fails now:\n\(receipt.output)\nFix what your changes broke, then answer again."))
-                            try? store.save(session)
+                            persist(session)
                             continue
                         }
                     }
@@ -547,7 +564,7 @@ public final class Agent {
                             caught("check_failed", failing.map(\.check.description).joined(separator: "; "), session: &session)
                             let failed = failing.map { "- \($0.check.description): \($0.detail)" }.joined(separator: "\n")
                             session.messages.append(ChatMessage(role: "user", content: "Mason checked the result itself and this does not hold yet:\n\(failed)\nFix it, then answer again."))
-                            try? store.save(session)
+                            persist(session)
                             continue
                         }
                         // Every check of a page passed: a model that reads images looks at it, once a request.
@@ -560,7 +577,7 @@ public final class Agent {
                                     session.turns[session.turns.count - 1].checks = receipt
                                     caught("visual_no", verdict.reason, activity: session.activities.last?.id, session: &session)
                                     session.messages.append(ChatMessage(role: "user", content: VisualJudge.handBack(verdict)))
-                                    try? store.save(session)
+                                    persist(session)
                                     continue
                                 }
                                 if verdict.verdict == "yes", !receipt.unverified.isEmpty {
@@ -573,7 +590,7 @@ public final class Agent {
                     }
                     // Last, when the user chose a separate reviewer: it reads what this session changed, once, and
                     // what it finds goes back to the model. A finding must quote the line it names.
-                    if session.permission == .auto, !session.askOnly, !reviewed, repairs < Agent.repairLimit, reviewer != nil || Roles.load(home: home).reviewer != nil,
+                    if helperScope == nil, session.permission == .auto, !session.askOnly, !reviewed, repairs < Agent.repairLimit, reviewer != nil || Roles.load(home: home).reviewer != nil,
                        session.turns.last?.changes.isEmpty == false {
                         reviewed = true
                         emit(.status("Having the reviewer read the changes"))
@@ -581,7 +598,7 @@ public final class Agent {
                             repairs += 1
                             let listed = found.comments.map { "- \($0.path):\($0.line) “\($0.quote)”: \($0.note)" }.joined(separator: "\n")
                             session.messages.append(ChatMessage(role: "user", content: "A separate reviewer read your changes and reports these defects:\n\(listed)\nFix the ones that are real, and say which you disagree with and why. Then answer again."))
-                            try? store.save(session)
+                            persist(session)
                             continue
                         }
                     }
@@ -599,7 +616,7 @@ public final class Agent {
                     if inARow > 1, Agent.looping(streak) {
                         repeated = skipRepeat(call, times: inARow, session: &session)
                         caught("loop", "Skipped a third identical \(call.name) call and stopped the request.", activity: session.activities.last?.id, session: &session)
-                        try? store.save(session)
+                        persist(session)
                         break
                     }
                     // The same read already came back the same twice since anything changed, even with other reads in between.
@@ -607,7 +624,7 @@ public final class Agent {
                     if readOnly, let seen = unchangedReads[key], seen.count >= 2 {
                         repeated = skipRepeat(call, times: seen.count + 1, session: &session)
                         caught("loop", "Skipped a read that came back the same twice with nothing changed, and stopped the request.", activity: session.activities.last?.id, session: &session)
-                        try? store.save(session)
+                        persist(session)
                         break
                     }
                     // Before the first step that can change the project, note whether it verifies as it stands.
@@ -647,7 +664,7 @@ public final class Agent {
                         unchangedReads.removeAll()
                     }
                     session.messages.append(ChatMessage(role: "tool", content: result, toolCallId: call.id))
-                    try? store.save(session)
+                    persist(session)
                     if pendingQuestion != nil || stuck != nil { break }
                 }
                 if let question = pendingQuestion {
@@ -697,9 +714,9 @@ public final class Agent {
         }
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
-        try? store.save(session)
+        persist(session)
         // The model's track record learns from every run.
-        if session.turns.count > turnsBefore {
+        if session.turns.count > turnsBefore, helperScope == nil {
             ModelRecords.recordRun(session, turn: session.turns.count - 1, key: ModelRecords.key(for: model, home: home), name: model.name, peakPromptTokens: peakPrompt, home: home)
         }
     }
@@ -762,6 +779,8 @@ public final class Agent {
         if call.name == "run_command", let program = text("program") { return ([program] + ((arguments["arguments"] as? [String]) ?? [])).joined(separator: " ") }
         // A page read from the web is shown by its host; the result says the rest.
         if call.name == "web_fetch", let url = text("url") { return URL(string: url)?.host ?? url }
+        // A helper's task is shown by its first line.
+        if call.name == "delegate_task", let task = text("task") { return HelperWords.firstLine(task) }
         let named = text("command") ?? text("path") ?? text("query") ?? text("name") ?? text("id") ?? text("question")
         return call.name == "suggest_note" ? (text("text") ?? "") : named ?? [text("server"), text("tool") ?? text("uri")].compactMap { $0 }.joined(separator: "/")
     }
@@ -862,7 +881,16 @@ public final class Agent {
             try policy?.check(call.name, workflow: text("name"))
             // A tool called before its group was loaded loads the group: the model knew the tool, so it is not turned away.
             if let group = Agent.group(of: call.name) { enabledGroups.insert(group) }
+            // A helper changes only the files it was given.
+            if let scope = helperScope, ["edit_file", "write_file", "apply_edits"].contains(call.name),
+               !scope.contains(Agent.scopePath(text("path") ?? "", workspace: workspace)) {
+                return finish(.denied, HelperWords.outsideScope(scope))
+            }
             switch call.name {
+            case "delegate_task":
+                let (state, result, trace) = try await delegate(arguments, workspace: workspace, session: &session, activity: activity)
+                activity.helper = trace
+                return finish(state, result)
             case "enable_tools":
                 guard let name = text("group"), let group = Agent.toolGroups.first(where: { $0.name == name }) else {
                     throw MasonError("enable_tools needs a group: " + Agent.toolGroups.map(\.name).joined(separator: ", ") + ".")
@@ -987,7 +1015,7 @@ public final class Agent {
     func allowed(_ request: ApprovalRequest, session: inout Session) async -> Bool {
         if ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace).allows(tool: request.tool, subject: request.subject) { return true }
         session.state = "Awaiting review"
-        try? store.save(session)
+        persist(session)
         let answer = await approve(request)
         session.state = "Running"
         return answer

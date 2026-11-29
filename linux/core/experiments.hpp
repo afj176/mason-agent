@@ -40,6 +40,13 @@ std::vector<Experiment> load(const fs::path& home);
 /// This project's experiments whose worktrees still exist.
 std::vector<Experiment> list(const Workspace& workspace, const fs::path& home);
 
+/// Copies the project as it stands (uncommitted and untracked files included) into a new worktree at `destination` on
+/// the new branch `branch`, without recording it as an experiment. Background runs work in one of these.
+Experiment capture(const Workspace& workspace, const std::string& name, const std::string& branch, const std::string& destination);
+/// Removes an experiment's worktree and its branch from the project it came from. Changes not applied are lost.
+void discard(const Experiment& experiment);
+/// Lines added and removed by one hunk or patch.
+std::pair<int, int> counts(const std::string& patch);
 /// Starts an experiment beside the project, in `PROJECT-NAME` on the branch `mason/NAME`.
 Experiment fork(const Workspace& workspace, const std::string& name, const fs::path& home);
 /// The files the experiment has changed since it began.

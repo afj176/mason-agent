@@ -524,7 +524,7 @@ final class MasonCoreTests: XCTestCase {
             ModelReply(toolCalls: [ToolCall(id: "e1", name: "apply_edits", arguments: #"{"path":"calc.py","edits":[{"old_text":"a - b","new_text":"a + b"},{"old_text":"def add","new_text":"def plus"}]}"#)]),
             ModelReply(toolCalls: [ToolCall(id: "e2", name: "apply_edits", arguments: #"{"path":"calc.py","edits":[{"old_text":"plus","new_text":"sum"},{"old_text":"not there","new_text":"x"}]}"#)]),
             ModelReply(toolCalls: [ToolCall(id: "d1", name: "delegate_readonly", arguments: #"{"question":"What does it return?","paths":["calc.py"]}"#)]),
-            ModelReply(text: "calc.py:2 returns a + b."),
+            ModelReply(text: #"{"findings":[{"answer":"It returns the sum.","path":"calc.py","line":2,"quote":"return a + b"},{"answer":"Made up.","path":"calc.py","line":1,"quote":"return a * b"}]}"#),
             call("git_status", [:]),
             ModelReply(text: "Done."),
         ])
@@ -535,7 +535,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed, .completed, .completed])
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def plus(a, b):\n    return a + b\n", "the second batch changed nothing because one of its edits did not apply")
         XCTAssertTrue(results[2].contains("Edit 2") && results[2].contains("Nothing was changed"))
-        XCTAssertEqual(results[3], "calc.py:2 returns a + b.")
+        XCTAssertEqual(results[3], "calc.py:2 “return a + b”: It returns the sum.\n[Mason dropped 1 finding whose quote was not on the cited line.]", "a citation that does not hold is dropped")
         XCTAssertTrue(model.seen[4][1].content.contains("2\t    return a + b") && model.seen[4].count == 2, "the separate context sees only the files and the question")
         XCTAssertEqual(results[4], "This project is not a Git repository.")
         XCTAssertEqual(session.turns[0].changes.count, 1)
@@ -687,7 +687,7 @@ final class MasonCoreTests: XCTestCase {
         }
         func waiting(_ id: String) async throws -> TaskStatus {
             var state = try BackgroundTasks.status(id, home: home)
-            for _ in 0..<100 where state.state != "Waiting for approval" { try await Task.sleep(nanoseconds: 100_000_000); state = try BackgroundTasks.status(id, home: home) }
+            for _ in 0..<100 where state.state != "Needs your OK" { try await Task.sleep(nanoseconds: 100_000_000); state = try BackgroundTasks.status(id, home: home) }
             return state
         }
         // The worker runs here in the test; a real one is the same code in its own process.
@@ -696,18 +696,18 @@ final class MasonCoreTests: XCTestCase {
         let fix = ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a + b\n"]), ModelReply(text: "Fixed add.")])
         async let finished = BackgroundTasks.work(first, home: home, model: fix)
         let asked = try await waiting(first)
-        XCTAssertEqual(asked.state, "Waiting for approval")
+        XCTAssertEqual(asked.state, "Needs your OK")
         XCTAssertEqual(asked.approval?.tool, "write_file")
         XCTAssertThrowsError(try BackgroundTasks.decide(first, request: "not-this-one", allow: true, home: home), "an answer for another approval is refused")
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def add(a, b):\n    return a - b\n", "nothing is written while it waits")
-        let listed = try BackgroundTasks.command("", workspace: workspace, endpoint: nil, auto: false, program: "/bin/sh", home: home)
-        XCTAssertTrue(listed.contains(first) && listed.contains("waiting on:"), listed)
-        _ = try BackgroundTasks.command("allow \(first)", workspace: workspace, endpoint: nil, auto: false, program: "/bin/sh", home: home)
+        let listed = try await BackgroundTasks.taskCommand("", workspace: workspace, endpoint: nil, permission: .reviewEdits, program: "/bin/sh", home: home)
+        XCTAssertTrue(listed.contains(first) && listed.contains("Needs your OK") && listed.contains("wants to: Edit calc.py"), listed)
+        _ = try await BackgroundTasks.taskCommand("allow \(first)", workspace: workspace, endpoint: nil, permission: .reviewEdits, program: "/bin/sh", home: home)
         let code = await finished
         XCTAssertEqual(code, 0)
-        XCTAssertEqual(try BackgroundTasks.status(first, home: home).state, "Completed")
+        XCTAssertEqual(try BackgroundTasks.status(first, home: home).state, "Done")
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def add(a, b):\n    return a + b\n")
-        let shown = try BackgroundTasks.command("show \(first)", workspace: workspace, endpoint: nil, auto: false, program: "/bin/sh", home: home)
+        let shown = try await BackgroundTasks.taskCommand("show \(first)", workspace: workspace, endpoint: nil, permission: .reviewEdits, program: "/bin/sh", home: home)
         XCTAssertTrue(shown.contains("Fixed add.") && shown.contains("write_file calc.py"), shown)
 
         let second = "aaaaaaaa0002"
@@ -717,7 +717,7 @@ final class MasonCoreTests: XCTestCase {
         try BackgroundTasks.cancel(second, home: home)
         let ended = await stopped
         XCTAssertEqual(ended, 2)
-        XCTAssertEqual(try BackgroundTasks.status(second, home: home).state, "Cancelled")
+        XCTAssertEqual(try BackgroundTasks.status(second, home: home).state, "Stopped")
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("made").path), "a cancelled task's pending command never ran")
         XCTAssertThrowsError(try BackgroundTasks.status("../../etc", home: home), "an id is never a path")
     }
@@ -1828,25 +1828,34 @@ final class ScheduleTests: XCTestCase {
         let due = Schedules.due(Schedules.load(home: home), now: later, calendar: calendar)
         XCTAssertEqual(due.map(\.name), ["report"])
 
-        let store = try SessionStore(home: home)
+        // It starts as a background run through the same path as /bg; the worker runs here with a scripted model.
+        var launched: [BackgroundTask] = []
+        let id = await Schedules.run(due[0], home: home, program: "/bin/sh", launch: { launched.append($0) })
+        XCTAssertEqual(launched.map(\.id), [try XCTUnwrap(id)])
+        XCTAssertEqual(launched[0].schedule, "report")
+        XCTAssertEqual(launched[0].mode, .readOnly, "the schedule's permission")
+        XCTAssertNil(launched[0].branch, "the project is not a Git repository, so it runs in the folder")
         let model = ScriptedModel([call("read_file", ["path": "a.py"]), call("write_file", ["path": "a.py", "content": "x = 2\n"]), ModelReply(text: "a.py sets x to 1.")])
-        let ran = await Schedules.run(due[0], home: home, store: store, model: model)
-        let session = try XCTUnwrap(ran)
-        XCTAssertEqual(session.title, "Scheduled: report")
-        XCTAssertEqual(session.state, "Completed")
+        let code = await BackgroundTasks.work(launched[0].id, home: home, model: model)
+        XCTAssertEqual(code, 0)
+        let status = try BackgroundTasks.status(launched[0].id, home: home)
+        XCTAssertEqual(status.state, "Done")
+        let session = try XCTUnwrap(try SessionStore(home: home).sessions.first { $0.id.uuidString == status.session })
+        XCTAssertEqual(session.title, "Background: Read a.py and report")
         XCTAssertEqual(session.activities.map(\.state), [.completed, .failed], "a read-only scheduled run cannot edit")
         XCTAssertEqual(try String(contentsOf: project.appendingPathComponent("a.py"), encoding: .utf8), "x = 1\n")
 
         let after = Schedules.load(home: home)[0]
-        XCTAssertEqual(after.lastOutcome, "Completed")
-        XCTAssertEqual(after.lastSession, session.id)
+        XCTAssertTrue(after.lastOutcome.hasPrefix("Started in the background"), after.lastOutcome)
         XCTAssertNotNil(after.lastRun)
         XCTAssertGreaterThan(after.next(after: after.lastRun!, calendar: calendar), after.lastRun!, "the missed hours are not made up: the next run is in the future")
 
-        // A model that is not answering is recorded as skipped, and no session is made.
-        let skipped = await Schedules.run(after, home: home, store: store)
-        XCTAssertNil(skipped)
-        XCTAssertTrue(Schedules.load(home: home)[0].lastOutcome.hasPrefix("Skipped:"))
+        // A project folder that is gone is recorded, and no run starts.
+        var gone = after
+        gone.workspace = base.appendingPathComponent("missing").path
+        let none = await Schedules.run(gone, home: home, program: "/bin/sh", launch: { _ in XCTFail("nothing starts") })
+        XCTAssertNil(none)
+        XCTAssertFalse(Schedules.load(home: home)[0].lastOutcome.hasPrefix("Started"))
     }
 }
 

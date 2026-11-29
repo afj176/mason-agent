@@ -34,12 +34,21 @@ public struct ModelRecord: Codable, Equatable {
             steps = c.value(.steps, 0); worked = c.value(.worked, 0)
         }
     }
-    public struct Jobs: Codable, Equatable {
-        public var coding = Coding(), visual = Visual(), computerUse = ComputerUse()
+    /// Tasks the main run handed to a helper with delegate_task, and how many the helper finished.
+    public struct Helper: Codable, Equatable {
+        public var runs = 0, done = 0
         public init() {}
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            coding = c.value(.coding, Coding()); visual = c.value(.visual, Visual()); computerUse = c.value(.computerUse, ComputerUse())
+            runs = c.value(.runs, 0); done = c.value(.done, 0)
+        }
+    }
+    public struct Jobs: Codable, Equatable {
+        public var coding = Coding(), visual = Visual(), computerUse = ComputerUse(), helper = Helper()
+        public init() {}
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            coding = c.value(.coding, Coding()); visual = c.value(.visual, Visual()); computerUse = c.value(.computerUse, ComputerUse()); helper = c.value(.helper, Helper())
         }
     }
     public struct Tool: Codable, Equatable {
@@ -201,6 +210,24 @@ public enum ModelRecords {
                 if ranOutOfRoom(compactions: compactions, detail: session.detail) { context.ranOutOfRoom += 1 }
                 record.contexts[String(window)] = context
             }
+        }
+    }
+
+    /// One helper's task: its steps count toward the model's record under the job "helper", and its tool families and
+    /// what Mason caught add to the model's totals. The helper's own session is never saved, so it is counted here.
+    public static func recordHelper(_ helper: Session, done: Bool, key: String, name: String, home: URL = DataHome.url) {
+        update(key, name: name, home: home) { record in
+            record.jobs.helper.runs += 1
+            if done { record.jobs.helper.done += 1 }
+            for call in helper.activities where call.tool != "visual_check" {
+                let family = family(call.tool)
+                switch call.state {
+                case .completed: record.tools[family, default: ModelRecord.Tool()].ok += 1
+                case .failed: record.tools[family, default: ModelRecord.Tool()].failed += 1
+                default: break
+                }
+            }
+            for entry in helper.caught ?? [] { record.caught[entry.kind, default: 0] += 1 }
         }
     }
 

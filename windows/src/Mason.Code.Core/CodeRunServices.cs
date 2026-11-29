@@ -88,6 +88,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     {
         bool auto=session.Mode=="build" && session.Permission==CodePermission.Auto;
         string[] tools=group switch{
+            "code" when session.Mode=="build" && session.Permission!=CodePermission.ReadOnly && session.EditScope==null=>["repository_map","inspect_symbol","git_status","delegate_readonly","delegate_task"],
             "code"=>["repository_map","inspect_symbol","git_status","delegate_readonly"],
             "docs"=>["read_documentation"],
             "workflows"=>auto?["read_skill","run_workflow"]:["read_skill"],
