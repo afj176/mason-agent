@@ -19,7 +19,7 @@ struct FilesPanel: View {
 
     var body: some View {
         if let open = model.fileShown {
-            FileReader(session: session, path: open, pointed: model.fileLine)
+            FileReader(session: session, path: open, pointed: model.fileLine).id(open)
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 TextField("Filter files", text: $filter).textFieldStyle(.roundedBorder).padding(12)
@@ -56,6 +56,11 @@ struct FileReader: View {
     let pointed: Int
     @State private var lines: [String] = []
     @State private var problem: String?
+    @State private var previewing = false
+    @StateObject private var page = FilePage()
+
+    /// An HTML page also runs: Preview shows it running (scripts, canvas, WebGL), Source shows its text.
+    var isPage: Bool { ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -64,10 +69,30 @@ struct FileReader: View {
                     .help("Back to the list of files").accessibilityLabel("Back to the list of files")
                 Text(path).font(.headline).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
+                if isPage {
+                    if previewing {
+                        Button { page.reload() } label: { Image(systemName: "arrow.clockwise") }
+                            .help("Reload the page").accessibilityLabel("Reload the page")
+                    }
+                    Picker("Show", selection: $previewing) {
+                        Text("Preview").tag(true)
+                        Text("Source").tag(false)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .accessibilityLabel("Page preview or source")
+                }
             }
             .padding(12)
             Divider()
-            if let problem {
+            if isPage && previewing {
+                if page.problem.isEmpty {
+                    WebViewHost(view: page.view).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .accessibilityLabel("Preview of \(path)")
+                } else {
+                    Text(page.problem).foregroundStyle(.secondary).padding(12)
+                    Spacer()
+                }
+            } else if let problem {
                 Text(problem).foregroundStyle(.secondary).padding(12)
                 Spacer()
             } else {
@@ -106,6 +131,55 @@ struct FileReader: View {
                 problem = model.describe(error)
             }
         }
+        .onChange(of: previewing) { _, now in
+            if now { page.show(path, in: session.workspace) } else { page.stop() }
+        }
+        .onDisappear { page.stop() }
+    }
+}
+
+/// The running page behind an HTML file's Preview: the project served on this computer, in a web view that may
+/// load nothing from anywhere else.
+@MainActor
+final class FilePage: NSObject, ObservableObject, WKNavigationDelegate {
+    @Published var problem = ""
+    let view: WKWebView
+    private var pages: PagePreview?
+
+    override init() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        view = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "mason-loopback-only", encodedContentRuleList: SitePreview.loopbackOnly) { [weak self] rules, _ in
+            if let rules { self?.view.configuration.userContentController.add(rules) }
+        }
+        view.navigationDelegate = self
+    }
+
+    func show(_ path: String, in workspace: String) {
+        problem = ""
+        do {
+            let folder = try Workspace(path: workspace)
+            let served = try pages ?? PagePreview(workspace: folder)
+            pages = served
+            guard let url = URL(string: served.address(of: path)) else { problem = "\(path) could not be shown."; return }
+            view.load(URLRequest(url: url))
+        } catch {
+            problem = "The project's pages could not be served."
+        }
+    }
+
+    func reload() { view.reload() }
+
+    func stop() {
+        view.stopLoading()
+        view.loadHTMLString("", baseURL: nil)
+        pages?.stop(); pages = nil
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(navigationAction.request.url.map(WebsiteState.loopback) == true ? .allow : .cancel)
     }
 }
 

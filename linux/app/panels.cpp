@@ -36,13 +36,35 @@ gboolean decide(WebKitWebView*, WebKitPolicyDecision* decision, WebKitPolicyDeci
     webkit_policy_decision_ignore(decision);
     return TRUE;
 }
+
+/// A web view for the project's pages: it navigates only on this computer, and a page's own requests to other
+/// hosts are blocked too.
+GtkWidget* project_web_view(WebKitUserContentManager* manager) {
+    GtkWidget* view = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", manager, nullptr));
+    g_signal_connect(view, "decide-policy", G_CALLBACK(decide), nullptr);
+    const fs::path folder = fs::temp_directory_path() / ("mason-web-filters-" + std::to_string(getuid()));
+    WebKitUserContentFilterStore* filters = webkit_user_content_filter_store_new(folder.c_str());
+    GBytes* rules = g_bytes_new_static(preview::kLoopbackOnly, std::strlen(preview::kLoopbackOnly));
+    g_object_ref(manager);
+    webkit_user_content_filter_store_save(filters, "mason-loopback-only", rules, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
+        WebKitUserContentManager* content = WEBKIT_USER_CONTENT_MANAGER(data);
+        if (WebKitUserContentFilter* filter = webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), result, nullptr)) {
+            webkit_user_content_manager_add_filter(content, filter);
+            webkit_user_content_filter_unref(filter);
+        }
+        g_object_unref(content);
+        g_object_unref(source);
+    }, manager);
+    g_bytes_unref(rules);
+    return view;
+}
 #endif
 
 }  // namespace
 
 void MainWindow::refresh_files() {
     const Session* session = controller_.session();
-    const std::string fingerprint = "files|" + (session ? session->id : "") + "|" + file_open_ + "|" + std::to_string(file_line_);
+    const std::string fingerprint = "files|" + (session ? session->id : "") + "|" + file_open_ + "|" + std::to_string(file_line_) + (file_preview_ ? "|preview" : "");
     if (fingerprint == changes_shown_) return;
     changes_shown_ = fingerprint;
     clear(changes_);
@@ -89,6 +111,7 @@ void MainWindow::refresh_files() {
             if (index < 0 || static_cast<size_t>(index) >= paths->size()) return;
             file_open_ = (*paths)[static_cast<size_t>(index)];
             file_line_ = 1;
+            file_preview_ = false;
             // Rebuilding the panel removes this list, so it happens after the click is over.
             Glib::signal_idle().connect_once([this] { refresh_changes(); });
         });
@@ -116,7 +139,68 @@ void MainWindow::refresh_files() {
     title->add_css_class("heading");
     bar->append(*back);
     bar->append(*title);
+    // An HTML page also runs: Preview shows it running (scripts, canvas, WebGL), Source shows its text.
+    const std::string kind = to_lower(fs::path(file_open_).extension().string());
+    const bool page = kind == ".html" || kind == ".htm";
+    if (!page) file_preview_ = false;
+    if (page) {
+        auto* modes = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+        modes->add_css_class("linked");
+        auto* preview = Gtk::make_managed<Gtk::ToggleButton>("Preview");
+        auto* source = Gtk::make_managed<Gtk::ToggleButton>("Source");
+        preview->set_tooltip_text("Show this page running");
+        source->set_tooltip_text("Show this page's text");
+        source->set_group(*preview);
+        (file_preview_ ? preview : source)->set_active(true);
+        auto choose = [this](bool wanted) {
+            if (wanted == file_preview_) return;
+            file_preview_ = wanted;
+            changes_shown_.clear();
+            Glib::signal_idle().connect_once([this] { refresh_changes(); });
+        };
+        preview->signal_toggled().connect([preview, choose] { if (preview->get_active()) choose(true); });
+        source->signal_toggled().connect([source, choose] { if (source->get_active()) choose(false); });
+        modes->append(*preview);
+        modes->append(*source);
+        bar->append(*modes);
+    }
     changes_.append(*bar);
+    if (page && file_preview_) {
+        if (file_pages_root_ != session->workspace || !file_pages_) {
+            file_pages_.reset();
+            file_pages_root_ = session->workspace;
+            try {
+                file_pages_ = std::make_unique<browser::PageServer>(*workspace);
+            } catch (const std::exception& error) {
+                changes_.append(*dim_label(error.what()));
+                return;
+            }
+        }
+        const std::string address = file_pages_->address_of(file_open_);
+#ifdef MASON_HAVE_WEBKIT
+        WebKitUserContentManager* manager = webkit_user_content_manager_new();
+        GtkWidget* view = project_web_view(manager);
+        g_object_unref(manager);
+        gtk_widget_set_vexpand(view, TRUE);
+        gtk_widget_set_size_request(view, -1, 520);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Preview of " + file_open_).c_str(), -1);
+        auto* reload = Gtk::make_managed<Gtk::Button>();
+        reload->set_icon_name("view-refresh-symbolic");
+        reload->set_tooltip_text("Reload the page");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(reload->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reload the page", -1);
+        reload->signal_clicked().connect([view] { webkit_web_view_reload(WEBKIT_WEB_VIEW(view)); });
+        bar->append(*reload);
+        auto* frame = Gtk::make_managed<Gtk::Frame>();
+        gtk_frame_set_child(frame->gobj(), view);
+        changes_.append(*frame);
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(view), address.c_str());
+#else
+        // Built without a web view: the page opens in the user's own browser.
+        changes_.append(*dim_label("This build has no built-in web view, so the page opened in your browser."));
+        Gtk::UriLauncher::create(address)->launch(*Glib::wrap(GTK_WINDOW(window_), true), [](const Glib::RefPtr<Gio::AsyncResult>&) {});
+#endif
+        return;
+    }
     std::string content;
     try {
         content = workspace->read(file_open_);
@@ -173,6 +257,7 @@ void MainWindow::show_file(const std::string& path, int line) {
     panel_ = "files";
     file_open_ = path;
     file_line_ = std::max(1, line);
+    file_preview_ = false;
     if (!changes_toggle_.get_active()) changes_toggle_.set_active(true);
     changes_shown_.clear();
     refresh_changes();
@@ -373,26 +458,8 @@ void MainWindow::build_website() {
     WebKitUserScript* script = webkit_user_script_new(preview::kScript, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
     webkit_user_content_manager_add_script(manager, script);
     webkit_user_script_unref(script);
-    web_view_ = GTK_WIDGET(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", manager, nullptr));
+    web_view_ = project_web_view(manager);
     g_object_unref(manager);
-    g_signal_connect(web_view_, "decide-policy", G_CALLBACK(decide), nullptr);
-    // A page here may load only from this computer: its own requests to other hosts are blocked too.
-    {
-        const fs::path folder = fs::temp_directory_path() / ("mason-web-filters-" + std::to_string(getuid()));
-        WebKitUserContentFilterStore* filters = webkit_user_content_filter_store_new(folder.c_str());
-        GBytes* rules = g_bytes_new_static(preview::kLoopbackOnly, std::strlen(preview::kLoopbackOnly));
-        g_object_ref(manager);
-        webkit_user_content_filter_store_save(filters, "mason-loopback-only", rules, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
-            WebKitUserContentManager* content = WEBKIT_USER_CONTENT_MANAGER(data);
-            if (WebKitUserContentFilter* filter = webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(source), result, nullptr)) {
-                webkit_user_content_manager_add_filter(content, filter);
-                webkit_user_content_filter_unref(filter);
-            }
-            g_object_unref(content);
-            g_object_unref(source);
-        }, manager);
-        g_bytes_unref(rules);
-    }
     gtk_widget_set_vexpand(web_view_, TRUE);
     gtk_widget_set_size_request(web_view_, -1, 520);
     auto* frame = Gtk::make_managed<Gtk::Frame>();
