@@ -23,6 +23,7 @@ public enum CheckWords {
     public struct Group: Equatable, Sendable {
         public var label: String
         public var rows: [Row]
+        public init(label: String, rows: [Row]) { self.label = label; self.rows = rows }
     }
 
     public struct Card: Equatable, Sendable {
