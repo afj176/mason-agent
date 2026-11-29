@@ -91,6 +91,9 @@ private:
     bool ended_ = false;
     /// True when the server answers a request for a file's diagnostics rather than only publishing them.
     bool pulls_ = false;
+    // How often the server asked to be asked again for diagnostics, and whether any were asked for yet.
+    int refreshes_ = 0;
+    bool checked_once_ = false;
 };
 
 /// The language servers one request has started.
