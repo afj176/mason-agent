@@ -185,8 +185,15 @@ struct BackgroundDoneCard: View {
         Task {
             do {
                 let result = try await BackgroundTasks.apply(task, paths: paths, home: model.dataHome)
-                said = (result.applied.isEmpty ? "Applied nothing." : "Applied \(result.applied.count) file\(result.applied.count == 1 ? "" : "s") to the project: " + result.applied.joined(separator: ", ") + ".")
-                    + (result.refused.isEmpty ? "" : "\nNot applied: " + result.refused.joined(separator: "; "))
+                let count: Int = result.applied.count
+                let noun: String = count == 1 ? "file" : "files"
+                let names: String = result.applied.joined(separator: ", ")
+                var message: String = count == 0 ? "Applied nothing." : "Applied \(count) \(noun) to the project: \(names)."
+                if !result.refused.isEmpty {
+                    let refused: String = result.refused.joined(separator: "; ")
+                    message += "\nNot applied: \(refused)"
+                }
+                said = message
                 chosen.subtract(result.applied)
             } catch { said = model.describe(error) }
             busy = false
