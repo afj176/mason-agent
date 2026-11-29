@@ -14,6 +14,17 @@ namespace mason::app {
 
 std::string escape(const std::string& text) { return Glib::Markup::escape_text(text); }
 
+/// 5,445 -> "5.4k", 32,768 -> "32k".
+std::string compact_tokens(int n) {
+    if (n < 1000) return std::to_string(n);
+    char text[24];
+    if (n < 10000) std::snprintf(text, sizeof text, "%.1fk", n / 1000.0);
+    else std::snprintf(text, sizeof text, "%dk", n / 1000);
+    std::string out = text;
+    if (out.size() > 3 && out.compare(out.size() - 3, 3, ".0k") == 0) out = out.substr(0, out.size() - 3) + "k";
+    return out;
+}
+
 std::string inline_markup(const std::string& text) {
     std::string out;
     size_t at = 0;
@@ -192,7 +203,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     draft_.set_bottom_margin(6);
     draft_.set_left_margin(8);
     draft_.set_right_margin(8);
-    draft_.set_tooltip_text("Ask about this project or describe a change. Ctrl+Enter sends.");
+    draft_.set_tooltip_text("Ask about this project or describe a change. Enter sends; Shift+Enter starts a new line.");
     gtk_accessible_update_property(GTK_ACCESSIBLE(draft_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Request", -1);
     auto keys = Gtk::EventControllerKey::create();
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType state) {
@@ -203,7 +214,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             background_.activate();
             return true;
         }
-        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && control) {
+        // Enter sends (or queues while a request runs), as Ctrl+Enter does; Shift+Enter starts a new line.
+        if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && !shift) {
             if (controller_.running) queue_.activate();
             else send_.activate();
             return true;
@@ -219,13 +231,30 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     draft_scroll->set_propagate_natural_height(true);
     draft_.set_tooltip_text("");
 
-    send_.set_label("");
-    send_.set_icon_name("go-up-symbolic");
-    send_.set_tooltip_text("Run here (Ctrl+Enter)");
+    // Send: the accent-filled control, an arrow and its name.
+    {
+        auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        auto* arrow = Gtk::make_managed<Gtk::Image>();
+        arrow->set_from_icon_name("go-up-symbolic");
+        arrow->set_pixel_size(14);
+        content->append(*arrow);
+        content->append(*Gtk::make_managed<Gtk::Label>("Send"));
+        send_.set_child(*content);
+    }
+    send_.set_tooltip_text("Run here (Enter)");
     gtk_accessible_update_property(GTK_ACCESSIBLE(send_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Run here", -1);
-    // The second action: the same request as a background run in its own worktree.
-    background_.set_tooltip_text(std::string("Run in the background (Ctrl+Shift+Enter). ") + background::kExplainer);
-    background_.add_css_class("pill");
+    // The second action: the same request as a background run in its own worktree. What that means is its tooltip,
+    // not a line of its own under the request box.
+    {
+        auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        auto* branch = branch_icon(14);
+        branch->set_valign(Gtk::Align::CENTER);
+        content->append(*branch);
+        content->append(*Gtk::make_managed<Gtk::Label>("Background"));
+        background_.set_child(*content);
+    }
+    background_.set_tooltip_text(std::string("Run in the background · Ctrl+Shift+Enter\n") + background::kExplainer);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(background_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Run in the background", -1);
     background_.signal_clicked().connect([this] {
         const std::string text = draft_.get_buffer()->get_text();
         if (trim(text).empty()) return;
@@ -233,13 +262,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         if (notes_open()) open_notes(false);
         controller_.run_in_background(text);
     });
-    background_hint_.set_text(background::kExplainer);
-    background_hint_.add_css_class("composer-hint");
-    background_hint_.set_xalign(1);
-    background_hint_.set_wrap(true);
     controller_.git_question.connect([this](const std::string& text) { ask_git(text); });
     send_.add_css_class("suggested-action");
-    send_.add_css_class("send-round");
     send_.signal_clicked().connect([this] {
         const std::string text = draft_.get_buffer()->get_text();
         const Session* current = controller_.session();
@@ -269,7 +293,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         if (notes_open()) open_notes(false);
         controller_.follow_up(text, steer);
     };
-    queue_.set_tooltip_text("Handle this message after the current request completes (Ctrl+Enter)");
+    queue_.set_tooltip_text("Handle this message after the current request completes (Enter)");
     queue_.signal_clicked().connect([follow_up] { follow_up(false); });
     steer_.set_tooltip_text("Interrupt what Mason is doing and handle this message next");
     steer_.signal_clicked().connect([follow_up] { follow_up(true); });
@@ -277,18 +301,34 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     run_queued_.signal_clicked().connect([this] { controller_.run_queued(); });
     waiting_.add_css_class("dim-label");
     waiting_.add_css_class("caption");
-    auto* controls = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
-    auto* spacer = Gtk::make_managed<Gtk::Box>();
-    spacer->set_hexpand(true);
     model_button_.add_css_class("chip");
     composer_hint_.add_css_class("composer-hint");
-    composer_hint_.set_text("Ctrl+Enter to send");
+    composer_hint_.set_text("Enter to send · Ctrl+Shift+Enter in the background");
+    composer_hint_.set_xalign(0);
+    composer_hint_.set_hexpand(true);
+    composer_hint_.set_ellipsize(Pango::EllipsizeMode::END);
+    // Build or Ask: Ask is the read-only access; Build goes back to what the session had before.
+    auto* mode_switch = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+    mode_switch->add_css_class("linked");
+    mode_switch->add_css_class("mode-switch");
+    ask_mode_.set_group(build_mode_);
+    build_mode_.set_hexpand(true);
+    ask_mode_.set_hexpand(true);
+    build_mode_.set_tooltip_text("Mason can change the project, with the access you chose");
+    ask_mode_.set_tooltip_text("Mason only reads the project and answers");
+    mode_switch->append(build_mode_);
+    mode_switch->append(ask_mode_);
+    build_mode_.signal_toggled().connect([this] {
+        if (updating_ || !build_mode_.get_active()) return;
+        controller_.set_permission(build_permission_);
+    });
+    ask_mode_.signal_toggled().connect([this] {
+        if (updating_ || !ask_mode_.get_active()) return;
+        controller_.set_permission(Permission::ReadOnly);
+    });
     // After the model picker: what Mason can touch, and what it can use (access_tools.cpp).
-    controls->append(model_button_);
     build_access();
-    controls->append(access_button_);
     build_tools_chip();
-    controls->append(tools_button_);
     window_button_.set_label("Window");
     window_button_.add_css_class("chip-menu");
     window_button_.set_tooltip_text("Attach a window of another app so Mason can read its controls and, with your approval each time, operate it");
@@ -297,16 +337,65 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     window_button_.set_popover(window_popover_);
     // The list is read when the menu opens, so it shows the windows that are open now.
     window_popover_.signal_show().connect([this] { fill_window_list(); });
-    controls->append(window_button_);
-    controls->append(*spacer);
-    controls->append(composer_hint_);
-    controls->append(waiting_);
-    controls->append(steer_);
-    controls->append(queue_);
-    controls->append(run_queued_);
-    controls->append(stop_);
-    controls->append(background_);
-    controls->append(send_);
+    // Every control in the row is 32 px high, with the same border, radius, font size and weight.
+    for (Gtk::Widget* control : std::initializer_list<Gtk::Widget*>{&build_mode_, &ask_mode_, &model_button_, &access_button_, &tools_button_, &window_button_, &steer_, &queue_, &run_queued_, &stop_, &background_, &send_}) {
+        control->add_css_class("composer-control");
+        control->set_valign(Gtk::Align::CENTER);
+    }
+    choices_.set_column_spacing(8);
+    choices_.set_row_spacing(8);
+    choices_.attach(*mode_switch, 0, 0);
+    choices_.attach(model_button_, 1, 0);
+    choices_.attach(access_button_, 2, 0);
+    choices_.attach(tools_button_, 3, 0);
+    // The actions: an attached window at the start, a flexible gap, then the follow-up buttons, Background and Send.
+    auto* spacer = Gtk::make_managed<Gtk::Box>();
+    spacer->set_hexpand(true);
+    actions_.set_hexpand(true);
+    actions_.append(window_button_);
+    actions_.append(*spacer);
+    actions_.append(waiting_);
+    actions_.append(steer_);
+    actions_.append(queue_);
+    actions_.append(run_queued_);
+    actions_.append(stop_);
+    actions_.append(background_);
+    actions_.append(send_);
+    controls_.set_column_spacing(8);
+    controls_.set_row_spacing(8);
+    controls_.attach(choices_, 0, 0);
+    controls_.attach(actions_, 1, 0);
+    arrange_composer(false);
+    // Under 640 px the row folds, and so it does whenever the one line would not fit, so Send is never clipped. The
+    // width is read each frame; the layout changes only when it crosses the line.
+    controls_.add_tick_callback([this](const Glib::RefPtr<Gdk::FrameClock>&) {
+        Gtk::Widget* frame = controls_.get_parent();
+        const int width = frame ? frame->get_width() : 0;
+        if (width <= 0) return true;
+        int line = 0, cells = 0, minimum = 0, natural = 0, ignored = 0;
+        for (Gtk::Widget* cell = choices_.get_first_child(); cell; cell = cell->get_next_sibling()) {
+            if (!cell->get_visible()) continue;
+            cell->measure(Gtk::Orientation::HORIZONTAL, -1, minimum, natural, ignored, ignored);
+            line += natural;
+            cells++;
+        }
+        actions_.measure(Gtk::Orientation::HORIZONTAL, -1, minimum, natural, ignored, ignored);
+        line += natural + 8 * cells;
+        arrange_composer(width < 640 || width < line);
+        return true;
+    });
+    // The quiet footer: the keyboard hint at the left; "Context", a 70 x 4 bar and the count at the right.
+    auto* footer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    footer->add_css_class("composer-footer");
+    context_word_.add_css_class("composer-hint");
+    context_count_.add_css_class("composer-hint");
+    context_bar_.add_css_class("context-bar");
+    context_bar_.set_size_request(70, 4);
+    context_bar_.set_valign(Gtk::Align::CENTER);
+    footer->append(composer_hint_);
+    footer->append(context_word_);
+    footer->append(context_bar_);
+    footer->append(context_count_);
     auto* composer_card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_card->add_css_class("composer-card");
     // A hint in the empty request box, in front of the text and out of the way of the pointer.
@@ -324,8 +413,16 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     comments_.set_visible(false);
     composer_card->append(comments_);
     composer_card->append(*draft_overlay);
-    composer_card->append(*controls);
-    composer_card->append(background_hint_);
+    // The row sits in a frame that does not pass its one-line width up, so the window can narrow far enough for the
+    // row to fold; for the frame between, the row is clipped rather than the window held wide.
+    auto* controls_frame = Gtk::make_managed<Gtk::ScrolledWindow>();
+    controls_frame->set_policy(Gtk::PolicyType::EXTERNAL, Gtk::PolicyType::NEVER);
+    controls_frame->set_propagate_natural_width(true);
+    controls_frame->set_propagate_natural_height(true);
+    controls_frame->set_has_frame(false);
+    controls_frame->set_child(controls_);
+    composer_card->append(*controls_frame);
+    composer_card->append(*footer);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 900);
     adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer_card->gobj()));
@@ -346,9 +443,14 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     ending_pill_.add_css_class("state-pill");
     ending_pill_.set_valign(Gtk::Align::CENTER);
     ending_pill_.set_visible(false);
+    // The live counts sit at the end of the line while a request runs; afterwards the checks card says the same, in full.
+    live_strip_.add_css_class("live-strip");
+    live_strip_.set_ellipsize(Pango::EllipsizeMode::END);
+    live_strip_.set_visible(false);
     state_row_.append(*state_pose_);
     state_row_.append(ending_pill_);
     state_row_.append(state_label_);
+    state_row_.append(live_strip_);
     state_row_.set_visible(false);
     auto* conversation = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     conversation->append(transcript_scroll_);
@@ -752,24 +854,9 @@ void MainWindow::refresh() {
     model_button_.set_label(controller_.endpoint ? controller_.endpoint_name : "No model running");
     std::string doing = "Ready";
     if (controller_.running) doing = controller_.live_status.empty() ? "Working" : controller_.live_status;
-    else if (session && session->state != "Ready") doing = session->state + (session->detail.empty() ? "" : " · " + session->detail);
+    else if (session && session->state != "Ready") doing = session->state + (session->detail.empty() ? "" : " · " + check_words::status_line(session->detail));
     status_left_.set_text(utf8_prefix(replace_all(doing, "\n", " "), 160));
-    // The live strip beside the context counter: what Mason caught, the checks, speed and context used.
-    std::string strip;
-    if (session && controller_.running) {
-        strip = join(controller_.live_progress.strip(), " · ") + " · ";
-    } else if (session && !session->turns.empty()) {
-        const Turn& turn = session->turns.back();
-        RunProgress last;
-        last.caught = static_cast<int>(turn.caught.size());
-        last.checks_total = turn.checks ? static_cast<int>(turn.checks->results.size()) : turn.planned_checks;
-        last.checked = turn.checks.has_value();
-        if (turn.checks) last.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
-        last.tokens_per_second = session->tokens_per_second;
-        last.prompt_tokens = session->prompt_tokens;
-        strip = join(last.strip(), " · ") + " · ";
-    }
-    status_right_.set_text(session ? strip + fs::path(session->workspace).filename().string() + " · " + permission_label(session->ask_only ? Permission::ReadOnly : session->permission) + " · Session saved on this computer" : "Everything stays on this computer");
+    status_right_.set_text(session ? fs::path(session->workspace).filename().string() + " · " + permission_label(session->ask_only ? Permission::ReadOnly : session->permission) + " · Session saved on this computer" : "Everything stays on this computer");
     model_button_.set_tooltip_text(controller_.endpoint ? "Running at " + controller_.endpoint->url : "No model is running. Open Models to start one.");
     updating_ = false;
 }
@@ -815,21 +902,34 @@ void MainWindow::refresh_state() {
             meaning = "a check failed";
         }
     }
+    // One line (docs/design/run-screen.md §2): a state pill, then the reason, ellipsised; the full text is the tooltip.
     std::string words = controller_.running ? (controller_.live_status.empty() ? "Working" : controller_.live_status) : session ? session->state : "";
+    std::string full = words;
     // Once a request has ended, a pill says how, in the ending's tone, and the text beside it says what happened.
     const std::optional<EndingStyle> look = !controller_.running && !controller_.approval && session && session->ending ? ending_style(session->ending->code) : std::nullopt;
-    ending_pill_.set_visible(look.has_value());
+    static const char* const tones[] = {"state-done", "state-recheck", "state-ready", "state-blocked", "state-danger"};
+    for (const char* tone : tones) ending_pill_.remove_css_class(tone);
+    ending_pill_.set_visible(look.has_value() || controller_.running);
     if (look) {
-        static const char* const tones[] = {"state-done", "state-recheck", "state-ready", "state-blocked", "state-danger"};
-        for (const char* tone : tones) ending_pill_.remove_css_class(tone);
         ending_pill_.add_css_class(look->tone == "success" ? "state-done" : look->tone == "warning" ? "state-recheck" : look->tone == "accent" ? "state-ready" : look->tone == "danger" ? "state-danger" : "state-blocked");
         ending_pill_.set_text(look->glyph + " " + look->headline);
-        words = session->detail;
+        full = session->detail;
+        words = check_words::status_line(session->detail);
+    } else if (controller_.running) {
+        ending_pill_.add_css_class("state-ready");
+        ending_pill_.set_text("Working");
     }
-    words = utf8_prefix(replace_all(words, "\n", " "), 160);
+    words = utf8_prefix(replace_all(words, "\n", " "), 200);
     state_row_.set_visible(!mood.empty());
     state_label_.set_text(words);
-    state_label_.set_tooltip_text(look ? session->detail : "");
+    state_label_.set_tooltip_text(full);
+    // While a request runs: what Mason caught, the checks and the speed. The context count is in the request box's footer.
+    if (controller_.running) {
+        RunProgress counts = controller_.live_progress;
+        counts.prompt_tokens = 0;
+        live_strip_.set_text(join(counts.strip(), " · "));
+    }
+    live_strip_.set_visible(controller_.running && !live_strip_.get_text().empty());
     if (!mood.empty() && mood != state_shown_) {
         state_shown_ = mood;
         set_pose(*state_pose_, mood, 46, meaning);
@@ -1078,28 +1178,21 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
     } else if (!turn.answer.empty()) {
         reply->append(*answer_widget(turn.answer));
     }
-    if (!live && turn.checks) {
-        // What Mason found when it ran the checks it worked out from the request.
-        const DerivedReceipt& receipt = *turn.checks;
-        const bool ran = std::any_of(receipt.results.begin(), receipt.results.end(), [](const DerivedResult& result) { return result.state != "notRun"; });
-        const bool good = derived::passed(receipt);
-        auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-        auto* label = Gtk::make_managed<Gtk::Label>(derived::summary(receipt));
-        label->set_xalign(0);
-        label->set_wrap(true);
-        label->add_css_class(!ran ? "warning" : good ? "success" : "error");
-        if (ran) {
-            // Checks that passed show the running-checks pose; a failed check, the check-failed pose.
-            row->append(*pose_picture(good ? pose::checks : pose::failed, 48, good ? "checks passed" : "a check failed"));
-        } else {
-            auto* icon = Gtk::make_managed<Gtk::Image>();
-            icon->set_from_icon_name("dialog-information-symbolic");
-            icon->add_css_class("warning");
-            row->append(*icon);
+    if (turn.checks || turn.planned_checks > 0) {
+        // The checks card (docs/design/run-screen.md §1). The latest request's card follows the session's state; an
+        // earlier one stands on its own results.
+        const Session* session = controller_.session();
+        const bool latest = session && !session->turns.empty() && &session->turns.back() == &turn;
+        const std::string state = live ? "Running" : latest ? session->state : "Completed";
+        const std::string detail = latest && !live ? session->detail : "";
+        // The model that looked at the page, named when its name is one a person knows.
+        std::string judge;
+        for (const Activity& activity : activities) {
+            if (activity.tool == "visual_check" && activity.verdict == "yes") judge = activity.judge;
         }
-        row->append(*label);
-        row->set_tooltip_text(derived::report(receipt));
-        reply->append(*row);
+        if (const std::optional<check_words::Card> card = check_words::for_turn(turn, state, detail, live, judge)) {
+            reply->append(*checks_card(*card, static_cast<int>(turn.caught.size()), turn.id));
+        }
     }
     if (!live && turn.verification) {
         // What Mason found when it ran the project's verify workflow itself.
@@ -1353,7 +1446,9 @@ void MainWindow::refresh_transcript() {
             const std::optional<EndingStyle> look = session->ending ? ending_style(session->ending->code) : std::nullopt;
             if (!controller_.running && look && has_end_card(session->ending->code) && !session->turns.empty()) {
                 transcript_.append(*ending_card(*session, *look, [this] { changes_toggle_.set_active(true); }));
-            } else if (!controller_.running && !session->detail.empty()) {
+            } else if (!controller_.running && !session->detail.empty() &&
+                       (session->turns.empty() || !(session->turns.back().checks || session->turns.back().planned_checks > 0))) {
+                // With a checks card the reason is in its second line and on the status line, so it is not said a third time.
                 auto* detail = dim_label(session->detail);
                 if (session->state == "Failed") { detail->remove_css_class("dim-label"); detail->add_css_class("error"); }
                 transcript_.append(*detail);
@@ -1382,14 +1477,61 @@ void MainWindow::refresh_transcript() {
     }
 }
 
+void MainWindow::arrange_composer(bool folded) {
+    if (folded_ == (folded ? 1 : 0)) return;
+    folded_ = folded ? 1 : 0;
+    // Wide: the four choices on one line, a flexible gap, then the actions. Folded: an even 2 x 2 grid of the choices,
+    // then the actions on a row of their own, right-aligned.
+    std::vector<Gtk::Widget*> cells;
+    for (Gtk::Widget* child = choices_.get_first_child(); child; child = child->get_next_sibling()) cells.push_back(child);
+    // The cells are attached in reading order, so they are taken out and put back by that order.
+    std::vector<std::pair<int, Gtk::Widget*>> ordered;
+    for (Gtk::Widget* cell : cells) {
+        int column = 0, row = 0, width = 1, height = 1;
+        choices_.query_child(*cell, column, row, width, height);
+        ordered.push_back({row * 10 + column, cell});
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& [order, cell] : ordered) {
+        cell->reference();
+        choices_.remove(*cell);
+    }
+    const int columns = folded ? 2 : 4;
+    for (size_t i = 0; i < ordered.size(); i++) {
+        Gtk::Widget* cell = ordered[i].second;
+        cell->set_hexpand(folded);
+        choices_.attach(*cell, static_cast<int>(i) % columns, static_cast<int>(i) / columns);
+        cell->unreference();
+    }
+    choices_.set_column_homogeneous(folded);
+    choices_.set_hexpand(folded);
+    actions_.reference();
+    controls_.remove(actions_);
+    controls_.attach(actions_, folded ? 0 : 1, folded ? 1 : 0);
+    actions_.unreference();
+}
+
 void MainWindow::refresh_composer() {
     const Session* session = controller_.session();
     const bool was_updating = updating_;
     updating_ = true;
-    // While a request runs, Ctrl+Enter queues and Steer, Queue and Stop take the room: the hint and the Window menu
-    // (which cannot change mid-request) give way, so the request box keeps its width and the side panel stays on screen.
-    composer_hint_.set_visible(!controller_.running);
+    // While a request runs, Enter queues and Steer, Queue and Stop take the room: the Window menu (which cannot change
+    // mid-request) gives way, so the request box keeps its width and the side panel stays on screen.
+    composer_hint_.set_text(controller_.running ? "Enter to queue · Ctrl+Shift+Enter in the background" : "Enter to send · Ctrl+Shift+Enter in the background");
     window_button_.set_visible(!controller_.running);
+    // Build or Ask follows the session's access; Build remembers what to go back to.
+    if (session && !session->ask_only && session->permission != Permission::ReadOnly) build_permission_ = session->permission;
+    const bool asking = session && (session->ask_only || session->permission == Permission::ReadOnly);
+    build_mode_.set_active(!asking);
+    ask_mode_.set_active(asking);
+    build_mode_.set_sensitive(session && !controller_.running);
+    ask_mode_.set_sensitive(session && !controller_.running);
+    // The context the latest request used, against the model's window when a run reported it.
+    if (controller_.running && controller_.live_progress.window > 0) context_window_ = controller_.live_progress.window;
+    const int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
+    context_count_.set_text(used <= 0 ? "none yet" : context_window_ > 0 ? compact_tokens(used) + " / " + compact_tokens(context_window_) : compact_tokens(used));
+    context_bar_.set_fraction(used > 0 && context_window_ > 0 ? std::min(1.0, static_cast<double>(used) / context_window_) : 0.0);
+    context_bar_.set_tooltip_text(used > 0 ? std::to_string(used) + " tokens of context" + (context_window_ > 0 ? " of " + std::to_string(context_window_) : std::string()) : "");
     updating_ = was_updating;
     refresh_access();
     refresh_tools(false);
@@ -1444,7 +1586,6 @@ void MainWindow::refresh_composer() {
     send_.set_sensitive(has_text || has_comments);
     // A background run does not wait for the one here, so it can start while one runs.
     background_.set_sensitive(has_text && controller_.endpoint.has_value());
-    background_hint_.set_visible(has_text);
     queue_.set_visible(controller_.running);
     steer_.set_visible(controller_.running);
     queue_.set_sensitive(can_follow_up);

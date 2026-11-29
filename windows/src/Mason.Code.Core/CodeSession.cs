@@ -116,7 +116,7 @@ public sealed record CodeRunEnding(string Code, int Kept)
     public static CodeEndingLook? Look(string? code) => code switch
     {
         Done => new("✓", CodeEndingTone.Success, "Done", "model finished"),
-        Unverified => new("◐", CodeEndingTone.Warning, "Needs a check", "checks"),
+        Unverified => new("◐", CodeEndingTone.Warning, "Needs a look", "checks"),
         Question => new("?", CodeEndingTone.Accent, "Needs your answer", "model asked"),
         ModelLoop => new("↻", CodeEndingTone.Warning, "Model looped", "model"),
         ModelStuck => new("⊘", CodeEndingTone.Warning, "Model stuck", "model"),

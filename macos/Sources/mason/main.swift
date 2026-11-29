@@ -214,6 +214,42 @@ final class CLI {
         }
     }
 
+    /// The checks card as text (docs/design/run-screen.md, CLI): the headline in the card's tone with its pills, then
+    /// CheckWords.text's rows, each mark in its own colour.
+    static func checksCard(_ card: CheckWords.Card, caught: Int) {
+        let text = CheckWords.text(card).components(separatedBy: "\n")
+        var pills: [String] = []
+        if card.passed > 0 { pills.append(Term.paint(Term.green, "\(card.passed) passed")) }
+        if card.failed > 0 { pills.append(Term.paint(Term.red, "\(card.failed) failed")) }
+        if caught > 0 { pills.append(Term.paint(Term.accent, "Mason caught \(caught)")) }
+        for (index, line) in text.enumerated() {
+            if index == 0 {
+                Term.line("  " + Term.paint(checksColor(card.tone), line) + (pills.isEmpty ? "" : "  " + pills.joined(separator: Term.paint(Term.dim, " · "))))
+                continue
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let mark = trimmed.first.map(String.init) ?? ""
+            if line.hasPrefix("  "), !line.hasPrefix("      "), ["✓", "◉", "✗", "·", "…"].contains(mark) {
+                let color = mark == "✓" || mark == "◉" ? Term.green : mark == "✗" ? Term.red : Term.dim
+                Term.line("    " + Term.paint(color, mark) + String(trimmed.dropFirst()))
+            } else if line.hasPrefix("  ") {
+                Term.line(Term.paint(Term.dim, "  " + Term.clip(line, Term.width - 4)))
+            } else {
+                Term.line(line.isEmpty ? "" : "  " + line)
+            }
+        }
+    }
+
+    static func checksColor(_ tone: CheckWords.Tone) -> String {
+        switch tone {
+        case .good: return Term.green
+        case .look: return Term.yellow
+        case .bad: return Term.red
+        case .running: return Term.accent
+        case .idle: return Term.dim
+        }
+    }
+
     static func theme(_ name: String) {
         let name = name.trimmingCharacters(in: .whitespaces)
         if let mode = AppearanceMode.named(name) {
@@ -514,11 +550,10 @@ final class CLI {
             Term.line(Term.paint(Term.dim, "  /diff shows the changes · /undo puts the files back"))
         }
         if let receipt = turn?.checks {
-            // What Mason found when it ran the checks it worked out from the request.
-            let ran = receipt.results.contains { $0.state != "notRun" }
+            // What Mason found when it ran the checks it worked out from the request, in the checks card's words.
+            let card = CheckWords.build(receipt, state: CheckWords.state(of: session), detail: session.detail, running: false)
             Term.line()
-            Term.line("  " + Term.paint(!ran ? Term.yellow : receipt.passed ? Term.green : Term.red, (!ran ? "· " : receipt.passed ? "✓ " : "✗ ") + receipt.summary))
-            for result in receipt.results where result.state == "failed" { Term.line(Term.paint(Term.dim, "    " + result.check.description + ": " + result.detail)) }
+            CLI.checksCard(card, caught: turn?.caught?.count ?? 0)
         }
         if let receipt = turn?.verification {
             // What Mason found when it ran the project's verify workflow itself.

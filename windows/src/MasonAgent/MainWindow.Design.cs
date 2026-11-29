@@ -146,6 +146,14 @@ public sealed partial class MainWindow
             Select(Math.Clamp(selected, 0, options.Count - 1), false);
         }
 
+        /// <summary>Fixes the control's height (the track's 2 px padding and 1 px border included), as the request box's
+        /// row of equal 32 px controls needs.</summary>
+        public void Fit(double height, double fontSize = 13)
+        {
+            View.Height = height;
+            foreach (var b in buttons) { b.Height = height - 6; b.MinHeight = 0; b.Padding = new Thickness(12, 0, 12, 0); b.FontSize = fontSize; b.VerticalContentAlignment = VerticalAlignment.Center; }
+        }
+
         public void Select(int index, bool raise)
         {
             if (index == Selected) return;

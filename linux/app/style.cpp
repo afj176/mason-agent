@@ -222,6 +222,45 @@ const char* const kWidgets = R"css(
 .access-section { font-size: 0.9em; }
 /* Room at the update notice's end for its close button. */
 banner.update-banner > revealer > widget { padding-right: 44px; }
+/* The request box's control row (docs/design/run-screen.md §3): every control 32 px high (30 px inside a 1 px border),
+   with the same border, radius, font size and weight; icons 14 px. Send is the accent-filled one. */
+button.composer-control, .composer-control > button { min-height: 30px; padding: 0 12px; font-size: 13px; font-weight: 600; border-radius: 8px;
+  border: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.05); box-shadow: none; }
+button.composer-control:hover, .composer-control > button:hover { background: alpha(@view_fg_color, 0.09); }
+button.composer-control image, .composer-control > button image { -gtk-icon-size: 14px; }
+button.composer-control.suggested-action { background: @accent_bg_color; color: @accent_fg_color; border-color: transparent; }
+button.composer-control.suggested-action:hover { background: @mason_accent_hover; }
+button.composer-control.suggested-action:disabled { opacity: 0.5; }
+.mode-switch > button.composer-control { padding: 0 14px; }
+.mode-switch > button.composer-control:first-child { border-radius: 8px 0 0 8px; }
+.mode-switch > button.composer-control:last-child { border-radius: 0 8px 8px 0; border-left-width: 0; }
+.mode-switch > button.composer-control:checked { background: alpha(@accent_bg_color, 0.18); color: @accent_color; }
+.composer-footer .composer-hint { font-size: 12px; }
+.context-bar trough { min-height: 4px; min-width: 70px; border-radius: 2px; background: alpha(@view_fg_color, 0.10); }
+.context-bar progress { min-height: 4px; border-radius: 2px; background: @accent_bg_color; }
+.live-strip { font-size: 13px; color: @mason_muted; }
+.state-row > label { font-size: 13px; }
+/* The checks card (docs/design/run-screen.md §1). */
+.checks-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 14px 16px; }
+.check-tile { border-radius: 12px; min-width: 56px; min-height: 56px; }
+.check-tile.tone-good { background: alpha(@success_color, 0.14); color: @success_color; }
+.check-tile.tone-look { background: alpha(@warning_color, 0.16); color: @warning_color; }
+.check-tile.tone-bad { background: alpha(@error_color, 0.14); color: @error_color; }
+.check-tile.tone-idle { background: alpha(@view_fg_color, 0.07); color: @mason_muted; }
+.check-headline { font-size: 20px; font-weight: 600; }
+.check-subline { font-size: 13px; color: @mason_muted; }
+.check-pill { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+.check-group { font-size: 12px; color: @mason_muted; }
+.check-row { padding: 9px 0; border-top: 1px solid @mason_seam; }
+.check-row.first { border-top-width: 0; }
+.check-what { font-size: 14px; }
+.check-how { font-size: 12px; color: @mason_muted; }
+.check-value { font-size: 12px; }
+.mark-good { color: @success_color; }
+.mark-bad { color: @error_color; }
+.mark-muted { color: @mason_muted; }
+button.check-link { font-size: 12px; font-weight: normal; color: @mason_muted; padding: 0 4px; min-height: 0; }
+.check-more > title { font-size: 12px; color: @mason_muted; }
 )css";
 
 Glib::RefPtr<Gtk::CssProvider> palette() {

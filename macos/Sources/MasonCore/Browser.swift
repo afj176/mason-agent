@@ -43,6 +43,17 @@ public enum BrowserCheck {
 
     public static func findBrowser() -> String? { candidates.first { FileManager.default.isExecutableFile(atPath: $0) } }
 
+    /// The browser a path names, as a person says it: "Chrome", "Edge", "Chromium" or "Brave"; nil for anything else.
+    public static func browserName(_ path: String?) -> String? {
+        guard let path else { return nil }
+        let name = (path as NSString).lastPathComponent.lowercased()
+        if name.contains("edge") { return "Edge" }
+        if name.contains("brave") { return "Brave" }
+        if name.contains("chromium") { return "Chromium" }
+        if name.contains("chrome") { return "Chrome" }
+        return nil
+    }
+
     /// Added at the top of every HTML page the server sends, so errors are recorded from the first script on.
     static let recorder = """
         <script>window.__masonErrors=[];addEventListener('error',function(e){__masonErrors.push(String(e.message||e)+(e.filename?' at '+e.filename.split('/').pop()+':'+e.lineno:''))});\

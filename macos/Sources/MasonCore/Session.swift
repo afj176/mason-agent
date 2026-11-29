@@ -120,7 +120,7 @@ public struct RunEnding: Codable, Equatable {
     public static func style(_ code: String) -> Style? {
         switch code {
         case "done": return Style(glyph: "✓", tone: .success, headline: "Done", cause: "model finished")
-        case "unverified": return Style(glyph: "◐", tone: .warning, headline: "Needs a check", cause: "checks")
+        case "unverified": return Style(glyph: "◐", tone: .warning, headline: "Needs a look", cause: "checks")
         case "question": return Style(glyph: "?", tone: .accent, headline: "Needs your answer", cause: "model asked")
         case "model_loop": return Style(glyph: "↻", tone: .warning, headline: "Model looped", cause: "model")
         case "model_stuck": return Style(glyph: "⊘", tone: .warning, headline: "Model stuck", cause: "model")

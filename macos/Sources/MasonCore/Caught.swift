@@ -98,7 +98,30 @@ extension Agent {
 /// The strip beside the context counter: what Mason caught, how the checks stand, how fast the model writes and how
 /// full its context is. Each part is left out when there is nothing true to say.
 public enum LiveStrip {
-    public static func parts(_ session: Session, caught: Int? = nil) -> [String] {
+    /// 5,445 → "5.4k", 32,768 → "32k": the request box's context count.
+    public static func compact(_ tokens: Int) -> String {
+        if tokens < 1000 { return String(tokens) }
+        if tokens < 10000 {
+            let tenths = Int((Double(tokens) / 100).rounded())
+            return tenths % 10 == 0 ? "\(tenths / 10)k" : "\(tenths / 10).\(tenths % 10)k"
+        }
+        return "\(tokens / 1000)k"
+    }
+
+    /// The request box's footer count: "5.4k / 32k", or "none yet" before the server has said.
+    public static func contextCount(_ session: Session) -> String {
+        guard let used = session.promptTokens, let window = session.contextWindow, window > 0 else { return "none yet" }
+        return compact(used) + " / " + compact(window)
+    }
+
+    /// How full the context is, from 0 to 1.
+    public static func contextFraction(_ session: Session) -> Double {
+        guard let used = session.promptTokens, let window = session.contextWindow, window > 0 else { return 0 }
+        return min(1, Double(used) / Double(window))
+    }
+
+    /// - Parameter context: false leaves out the context count, which the request box's footer shows.
+    public static func parts(_ session: Session, caught: Int? = nil, context: Bool = true) -> [String] {
         var parts: [String] = []
         let count = caught ?? (session.turns.last?.caught?.count ?? 0)
         if count > 0 { parts.append("Mason caught \(count)") }
@@ -107,7 +130,7 @@ public enum LiveStrip {
             if !ran.isEmpty { parts.append("\(ran.filter { $0.state == "passed" }.count) of \(checks.results.count) checks pass") }
         }
         if let speed = session.tokensPerSecond, speed > 0 { parts.append(speed >= 10 ? "\(Int(speed.rounded())) tok/s" : String(format: "%.1f tok/s", speed)) }
-        if let used = session.promptTokens, let window = session.contextWindow, window > 0 {
+        if context, let used = session.promptTokens, let window = session.contextWindow, window > 0 {
             parts.append(ModelMemory.label(used) + " / " + ModelMemory.label(window))
         }
         return parts

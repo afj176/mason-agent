@@ -557,6 +557,7 @@ try
     }
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
+    CheckWordsChecks.Run(Check);
     ModelAbilityChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);

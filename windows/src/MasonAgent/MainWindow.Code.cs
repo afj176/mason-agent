@@ -21,6 +21,8 @@ public sealed partial class MainWindow
     Func<IEnumerable<TitleHit>>? codeSearchHits;
     Func<Task>? compactCodeContext;
 
+    /// <summary>5,445 → "5.4k", 32,768 → "32k".</summary>
+    static string CompactTokens(int n) => n < 1000 ? n.ToString() : n < 10000 ? (n / 1000.0).ToString("0.#") + "k" : (n / 1000) + "k";
     static TextBlock CodeNote(string text, double size = 12)
     {
         var label = Text(text, size); label.Opacity = .68; label.IsTextSelectionEnabled = true; return label;
@@ -64,7 +66,7 @@ public sealed partial class MainWindow
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
         Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
-        TextBlock backgroundCaption = null!;
+        TextBlock backgroundCaption = null!; ProgressBar contextBar = null!; StackPanel composerActions = null!;
         // B3: a background run's session is watched here while its worker runs; it takes messages once it has ended.
         bool BackgroundLive(CodeSession? s) => s is { BackgroundTask: not null, BackgroundSettled: false };
         ContentControl surfaceHome = null!; StackPanel surfaceShelf = null!;
@@ -240,12 +242,14 @@ public sealed partial class MainWindow
         spinner = BrandControl(new ProgressRing { Width = 15, Height = 15, Visibility = Visibility.Collapsed });
         stop = Button("Stop", (_, _) => codeOperation?.Cancel()); stop.Visibility = Visibility.Collapsed;
         send = ChatIcon("Send coding message", "\uE724", async (_, _) => await Send()); send.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; BrandAccent(send);
+        send.Content = Row(new FontIcon { Glyph = "\uE724", FontSize = 14 }, new TextBlock { Text = "Send", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
         ToolTipService.SetToolTip(send, "Run here · Enter");
         // B1: the second action. The request runs in its own worktree in the background; the caption says so.
         runBackground = Button("Run in the background", async (_, _) => await SendBackground());
-        runBackground.Content = Row(new FontIcon { Glyph = "\uE8F1", FontSize = 13 }, new TextBlock { Text = "Run in the background", FontSize = 12 });
-        runBackground.Padding = new Thickness(10, 6, 10, 6);
-        AutomationProperties.SetName(runBackground, "Run in the background"); ToolTipService.SetToolTip(runBackground, "Run in the background · Ctrl+Shift+Enter · right-click to run in the project folder");
+        runBackground.Content = Row(new FontIcon { Glyph = "\uE8F1", FontSize = 14 }, new TextBlock { Text = "Background", FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        AutomationProperties.SetName(runBackground, "Run in the background");
+        // The worktree caption lives here now, instead of a line of its own under the request box.
+        ToolTipService.SetToolTip(runBackground, "Run in the background · Ctrl+Shift+Enter\n" + CodeBackground.Caption + "\nRight-click to run in the project folder instead.");
         // B2: a same-folder run stays possible, as an option.
         var sameFolderItem = new MenuFlyoutItem { Text = "Run in the background in the project folder", Icon = new FontIcon { Glyph = "\uE8B7" } };
         sameFolderItem.Click += async (_, _) => await SendBackground(sameFolder: true);
@@ -328,39 +332,55 @@ public sealed partial class MainWindow
 // Composer: the message, then how the agent will work (mode, model, the Access chip and the Tools chip),
         // then a quiet footer with the keyboard hint, context use and Send.
         // The four choices sit on one line when there is room and fold into a 2 x 2 grid when there is not.
-        composerTools = new Grid { ColumnSpacing = 8, RowSpacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
+        // docs/design/run-screen.md §3: every control in this row is 32 px high, with the same font size and padding.
+        composerTools = new Grid { ColumnSpacing = 8, RowSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
+        agentMode.Fit(32);
+        followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
+        followUpButtons.Visibility=Visibility.Collapsed;
+        foreach (var control in new Control[] { profiles, accessChip, toolsChip, runBackground, send }.Concat(followUpButtons.Children.OfType<Control>()))
+        {
+            control.Height = 32; control.MinHeight = 0; control.FontSize = 13; control.VerticalAlignment = VerticalAlignment.Center;
+            if (control is Button) control.Padding = new Thickness(12, 0, 12, 0);
+        }
         foreach (var tool in new FrameworkElement[] { agentMode.View, profiles, accessChip, toolsChip })
         {
             tool.HorizontalAlignment = HorizontalAlignment.Stretch;
             composerTools.Children.Add(tool);
         }
+        composerActions = Row(followUpButtons, runBackground, send); composerActions.VerticalAlignment = VerticalAlignment.Center;
+        composerTools.Children.Add(composerActions);
         void ArrangeComposer()
         {
             bool folded = center.ActualWidth < 640;
             int columns = folded ? 2 : 4;
-            composerTools.HorizontalAlignment = folded ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
             composerTools.ColumnDefinitions.Clear(); composerTools.RowDefinitions.Clear();
             for (int i = 0; i < columns; i++) composerTools.ColumnDefinitions.Add(new() { Width = folded ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
-            for (int i = 0; i < 4 / columns; i++) composerTools.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            for (int i = 0; i < composerTools.Children.Count; i++)
+            // Wide: one row, a flexible gap, then Background and Send. Folded: an even 2 x 2 grid, then those two on a row of their own, right-aligned.
+            if (!folded) composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            for (int i = 0; i < (folded ? 3 : 1); i++) composerTools.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            for (int i = 0; i < 4; i++)
             {
                 var tool = (FrameworkElement)composerTools.Children[i];
                 Grid.SetColumn(tool, i % columns); Grid.SetRow(tool, i / columns);
             }
+            Grid.SetRow(composerActions, folded ? 2 : 0); Grid.SetColumn(composerActions, folded ? 0 : 4); Grid.SetColumnSpan(composerActions, folded ? 2 : 1);
+            composerActions.HorizontalAlignment = HorizontalAlignment.Right;
             // Folded cells share the width; on one line each control keeps its natural size.
             profiles.MaxWidth = folded ? double.PositiveInfinity : 210; accessChip.MaxWidth = folded ? double.PositiveInfinity : 260;
         }
-        var composerHint = CodeNote("Enter to send · Ctrl+Shift+Enter in the background · Shift+Enter for a new line", 11);
+        var composerHint = CodeNote("Enter to send · Ctrl+Shift+Enter in the background", 12);
         composerHint.IsTextSelectionEnabled = false; composerHint.VerticalAlignment = VerticalAlignment.Center;
         composerHint.MaxLines = 1; composerHint.TextTrimming = TextTrimming.CharacterEllipsis;
-        followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
-        followUpButtons.Visibility=Visibility.Collapsed;
         // C2: the live strip beside the context counter: problems Mason caught, checks passing and speed.
         liveStrip = new TextBlock { Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
-        var composerFooter = Toolbar(composerHint, Row(liveStrip, contextLink), Row(followUpButtons, runBackground, send));
+        // The quiet footer: the keyboard hint, then "Context", a 70 x 4 px bar and the count. The live strip sits on the status line.
+        contextBar = new ProgressBar { Width = 70, Height = 4, MinHeight = 4, Minimum = 0, Maximum = 100, VerticalAlignment = VerticalAlignment.Center };
+        var contextWord = CodeNote("Context", 12); contextWord.VerticalAlignment = VerticalAlignment.Center; contextWord.IsTextSelectionEnabled = false;
+        var contextGroup = Row(contextWord, contextBar, contextLink); contextGroup.Spacing = 8;
+        var composerFooter = Toolbar(composerHint, contextGroup);
         reviewButton.HorizontalAlignment = HorizontalAlignment.Left;
         reviewButton.Visibility = Visibility.Collapsed;
-        var composerBody = Stack(backgroundAsk, commandNotice, references, reviewButton, draft, composerTools, composerFooter, backgroundCaption);
+        var composerBody = Stack(backgroundAsk, commandNotice, references, reviewButton, draft, composerTools, composerFooter);
         composerBody.Spacing = 8;
         // The composer floats above the transcript, with the window's shared soft shadow beneath it.
         var composerSurface = Fluent.Float(ChatSurface(composerBody, new Thickness(12, 8, 10, 10)), 24);
@@ -411,14 +431,15 @@ public sealed partial class MainWindow
         }
         refreshStatusPose = ShowMood;
         state.VerticalAlignment = VerticalAlignment.Center;
-        state.TextWrapping = TextWrapping.Wrap;
+        // One line on the status strip; the full reason is in its tooltip and in the checks card.
+        state.TextWrapping = TextWrapping.NoWrap; state.MaxLines = 1; state.TextTrimming = TextTrimming.CharacterEllipsis;
         var progressRow = new Grid { ColumnSpacing = 8 };
         progressRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         progressRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         progressRow.Children.Add(Row(stateMood, spinner, endingHost));
         Grid.SetColumn(state, 1);
         progressRow.Children.Add(state);
-        stateRow = Toolbar(progressRow, stop); Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
+        stateRow = Toolbar(progressRow, liveStrip, stop); Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
         notesTray = new NotesTray(
             () => session == null ? null : new NotesPlace(store.SettingsRoot, new CodeWorkspace(session.Workspace), store.ProjectFor(session)?.Notes ?? []),
             () => codeOperation != null,
@@ -433,15 +454,17 @@ public sealed partial class MainWindow
             notesTray.Tray.Margin = new Thickness(10, 0, 10, Math.Max(0, composer.ActualHeight - 14));
             notesTray.Tray.MaxHeight = Math.Max(160, transcriptBody.ActualHeight - composer.ActualHeight - 24);
             notesTray.Tab.Margin = new Thickness(0, 0, 26, Math.Max(0, composer.ActualHeight - 1));
+            // The status line ends before the Notes tab, so its text never runs underneath it.
+            stateRow.Margin = new Thickness(0, 0, notesTray.Tab.Visibility == Visibility.Visible ? notesTray.Tab.ActualWidth + 34 : 0, 0);
         }
-        composer.SizeChanged += (_, _) => PlaceNotes(); transcriptBody.SizeChanged += (_, _) => PlaceNotes();
+        composer.SizeChanged += (_, _) => PlaceNotes(); transcriptBody.SizeChanged += (_, _) => PlaceNotes(); notesTray.Tab.SizeChanged += (_, _) => PlaceNotes();
         transcriptBody.Children.Add(notesTray.Tray);
         Grid.SetRow(composer, 3); transcriptBody.Children.Add(composer);
         transcriptBody.Children.Add(notesTray.Tab);
         notesTray.Changed += () => notesTray.Tab.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
-        void UpdateStatusRow() => stateRow.Visibility = session?.State == "Completed" && state.Text == session.Detail
+        void UpdateStatusRow() => stateRow.Visibility = session?.State == "Completed" && state.Text == CodeCheckWords.StatusLine(session.Detail)
             ? Visibility.Collapsed : Visibility.Visible;
-        state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => UpdateStatusRow());
+        state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { UpdateStatusRow(); ToolTipService.SetToolTip(state, string.IsNullOrEmpty(state.Text) ? null : state.Text); });
         var sessionTools=ChatIcon("Session settings","\uE713",(_,_)=>{});
         var attach=Button("Attach or detach a window",async (_,_)=>{
             if(session==null||codeOperation!=null||dialogOpen)return;
@@ -464,7 +487,7 @@ public sealed partial class MainWindow
             sessionTools.Flyout.Hide();
             var list=string.Join("\n",turn.Edits.Select(e=>(e.Before==null?"Remove created file · ":"Restore · ")+e.Path));
             if(await new ContentDialog{XamlRoot=root.XamlRoot,Title="Rewind this turn’s file edits?",Content=list,PrimaryButtonText="Rewind files",CloseButtonText="Cancel"}.ShowAsync()!=ContentDialogResult.Primary)return;
-            try{CodeRewind.Apply(store,session,turn.Id);restoredAt=DateTimeOffset.Now;state.Text=session.Detail;RenderTranscript();RenderTabs();}catch(Exception e){state.Text=e.Message;}
+            try{CodeRewind.Apply(store,session,turn.Id);restoredAt=DateTimeOffset.Now;state.Text=CodeCheckWords.StatusLine(session.Detail);RenderTranscript();RenderTabs();}catch(Exception e){state.Text=e.Message;}
         });
         // G3: undo or redo everything a request changed, including files changed by commands (workspace snapshots).
         async Task UndoRequest(bool redo)
@@ -490,7 +513,7 @@ public sealed partial class MainWindow
                 if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=redo?"Redo this request?":"Undo this request?",Content=content,PrimaryButtonText=redo?"Redo":"Undo",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
                 var result=redo?CodeRewind.Redo(store,session,turn.Id):CodeRewind.Undo(store,session,turn.Id);
                 restoredAt=DateTimeOffset.Now;
-                state.Text=session.Detail;RenderTranscript();RenderTabs();_=RefreshWorkspaceFiles(session);
+                state.Text=CodeCheckWords.StatusLine(session.Detail);RenderTranscript();RenderTabs();_=RefreshWorkspaceFiles(session);
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
         // G8: fork from an earlier request; export and import a session file.
@@ -507,7 +530,7 @@ public sealed partial class MainWindow
                 if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Fork this session",Content=Stack(Muted("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.",14),picker,restore),PrimaryButtonText="Fork",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
                 if(!TrySaveCurrent())return;
                 var (fork,_)=CodeSessionTransfer.Fork(store,session,requests[picker.SelectedIndex].Id,restore.IsOn);
-                Select(fork,store.ProjectFor(fork));state.Text=fork.Detail;
+                Select(fork,store.ProjectFor(fork));state.Text=CodeCheckWords.StatusLine(fork.Detail);
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
         async Task ExportSession()
@@ -535,7 +558,7 @@ public sealed partial class MainWindow
                 WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
                 var file=await picker.PickSingleFileAsync();if(file==null||!TrySaveCurrent())return;
                 var imported=CodeSessionTransfer.Import(store,await File.ReadAllTextAsync(file.Path),session.Workspace);
-                Select(imported,store.ProjectFor(imported));state.Text=imported.Detail;
+                Select(imported,store.ProjectFor(imported));state.Text=CodeCheckWords.StatusLine(imported.Detail);
             }catch(Exception e){state.Text="Could not import · "+e.Message;}
         }
         // G5: custom agents from .mason/agents, .agents/agents or .claude/agents.
@@ -741,6 +764,18 @@ public sealed partial class MainWindow
         // The session as the README and site show it: the conversation with Moments open beside it.
         extraCaptures.Add(("code-session", () => { CaptureViewer("activity"); if (session?.Tabs.FirstOrDefault(t => t.Kind == "activity") is { } moments) { moments.Location = null; moments.Scroll = 0; if (viewerEntries.TryGetValue(moments.Key, out var shown)) shown.Refresh?.Invoke(); } }));
         extraCaptures.Add(("code-changes", () => CaptureViewer("changes")));
+        // The latest checks card at the top of the transcript, to compare with docs/design/run-screen.md.
+        extraCaptures.Add(("code-checks", () =>
+        {
+            CaptureViewer(null);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (evidenceViews.Values.LastOrDefault().View?.Layout is not { } card) return;
+                followTail = false; transcriptScroll.UpdateLayout();
+                var top = card.TransformToVisual(transcript).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+                transcriptScroll.ChangeView(null, Math.Max(0, top - 12), null, true);
+            });
+        }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
         // The Live Viewer: the receipt it follows to when a run has ended, then one scene of each kind.
         extraCaptures.Add(("code-live", () => { CaptureViewer("activity"); if (session?.Tabs.FirstOrDefault(t => t.Kind == "activity") is { } live) { live.Location = null; if (viewerEntries.TryGetValue(live.Key, out var shown)) shown.Refresh?.Invoke(); } }));
@@ -1372,7 +1407,7 @@ public sealed partial class MainWindow
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
                 reasoning.SelectedItem = (selected?.Reasoning ?? "default") switch { "off" => "Off", "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Default" };
                 forcedPanel = null;
-                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? detail : "Ready · choose a model and describe the work";
+                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? CodeCheckWords.StatusLine(detail) : "Ready · choose a model and describe the work";
                 footerText.Text=project==null?"Sessions stay on this computer":project.Name+" · Sessions stay on this computer";
                 context.Text = ContextCaption(selected); ContextLabel(); allFiles = []; gitStatus = null; RenderFiles();
             }
@@ -1463,12 +1498,17 @@ public sealed partial class MainWindow
             void AddTurnEvidence()
             {
                 if (requestTurn?.Acceptance is not { Checks.Count: > 0 } plan) return;
-                bool checksRunning = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user") && session.State is "Running" or "Awaiting review";
-                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "");
+                bool latest = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user");
+                bool checksRunning = latest && session.State is "Running" or "Awaiting review";
+                // The latest request's card follows the run's state; an earlier one stands on its own results.
+                string cardState = latest ? session.State : "Completed", cardDetail = latest ? session.Detail : "";
+                var segment = session.Activities.Skip(segmentStart).Take(Math.Max(0, segmentEnd - segmentStart)).Select(a => a.Id).ToHashSet();
+                int caught = session.Caught.Count(c => c.ActivityId is { } id && segment.Contains(id));
+                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "") + "|" + cardState + "|" + cardDetail + "|" + caught;
                 if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != checksRevision ||
                     !plan.Checks.SequenceEqual(cached.Checks) || !plan.Results.SequenceEqual(cached.Results))
                     evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), checksRevision,
-                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning));
+                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning, cardState, cardDetail, caught));
                 transcript.Children.Add(cached.View.Layout);
             }
             for (int index = 0; index < session.Turns.Count; index++)
@@ -1476,7 +1516,7 @@ public sealed partial class MainWindow
                 var turn = session.Turns[index];
                 if (turn.Role == "user") { AddTurnEvidence(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
                 if (turn.Text.Length == 0 || (requestTurn?.Acceptance != null && turn.Role == "assistant" &&
-                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^Completed · \d+ feature checks? passed · \d+ files? changed$"))) continue;
+                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
                 if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
                 string viewKey = turn.Role + "|" + (turn.Role != previousRole) + "|" + turn.Text;
@@ -1726,11 +1766,13 @@ public sealed partial class MainWindow
         void ContextLabel()
         {
             if (liveOwner != null && liveOwner == session && session.PromptTokens is int seen) runPeakPrompt = Math.Max(runPeakPrompt, seen);
-            contextLink.Content = session?.PromptTokens is int used && session.ContextTokens is int limit ? $"{used:N0} / {limit:N0}" : "Context";
+            contextLink.Content = session?.PromptTokens is int used && session.ContextTokens is int limit ? $"{CompactTokens(used)} / {CompactTokens(limit)}" : "none yet";
+            contextBar.Value = session?.PromptTokens is int u && session.ContextTokens is int l && l > 0 ? Math.Min(100, 100.0 * u / l) : 0;
             try
             {
                 var strip = session == null ? [] : CodeRunStrip.Parts(session, CodeCaught.LatestRequest(session).Count, context: false);
-                liveStrip.Text = string.Join(" · ", strip); liveStrip.Visibility = strip.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                // While a run works the status line carries its live counts; afterwards the checks card says the same, in full.
+                liveStrip.Text = string.Join(" · ", strip); liveStrip.Visibility = strip.Length > 0 && session?.State is "Running" or "Awaiting review" ? Visibility.Visible : Visibility.Collapsed;
                 AutomationProperties.SetName(liveStrip, liveStrip.Text);
                 if (session != null && CodeCaught.LatestRequest(session) is { Count: > 0 } caught)
                     ToolTipService.SetToolTip(liveStrip, string.Join(Environment.NewLine, CodeCaught.Breakdown(caught).Select(b => CodeRunStrip.Phrase(b.Kind, b.Count))));
@@ -1769,7 +1811,7 @@ public sealed partial class MainWindow
                 ReflectRunState(session);
                 // A first run renames "New session"; the project tree binds a snapshot, so rebuild it when the title changes.
                 if (title.Text != session.Title) { title.Text = session.Title; RenderProjects(); }
-                state.Text = session.Detail; context.Text = ContextCaption(session); ContextLabel();
+                state.Text = CodeCheckWords.StatusLine(session.Detail); context.Text = ContextCaption(session); ContextLabel();
                 if (liveOwner == session && submittedDraft != null && session.Draft.Length == 0)
                 {
                     if (draft.Text == submittedDraft) { updating = true; draft.Text = ""; updating = false; }
@@ -1851,7 +1893,7 @@ public sealed partial class MainWindow
                 var key = aiSessionKeys.GetValueOrDefault(profile.Id) ?? Store.Unprotect(profile.Secret);
                 var model = new CodeLocalModel(profile, key, session.Reasoning, value => context.Text = value);
                 await new CodeEngine(store, model, Approve, RefreshRun).Compact(session, cancellation.Token);
-                context.Text = ContextCaption(session); state.Text = session.Detail; RenderTabs();
+                context.Text = ContextCaption(session); state.Text = CodeCheckWords.StatusLine(session.Detail); RenderTabs();
             }
             catch (Exception error) { state.Text = error.Message; }
             finally { codeOperation = aiOperation = null; Enable(); RenderTabs(); }
@@ -1929,7 +1971,7 @@ public sealed partial class MainWindow
                 liveEngine=engine;liveOwner=active;Enable();
                 submittedDraft = draft.Text;
                 var task = engine.Run(active, input, cancellation.Token, includeReview: true);
-                await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
+                await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = CodeCheckWords.StatusLine(active.Detail); title.Text = active.Title;
                 try
                 {
                     var listing = await Task.Run(() => new CodeWorkspace(active.Workspace).Files(".", 1000));

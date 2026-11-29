@@ -50,7 +50,7 @@ struct WindowMenu: View {
         } label: {
             Label(session.desktop?.app ?? "Window", systemImage: "macwindow").lineLimit(1)
         }
-        .menuStyle(.borderlessButton).fixedSize().chip()
+        .menuStyle(.borderlessButton).controlChip()
         .disabled(model.running)
         .help(session.desktop.map { "Mason can read \($0.label), and asks before pressing or changing anything in it." } ?? "Attach a window of another app so Mason can read its controls and, with your approval each time, operate it.")
         .accessibilityLabel(session.desktop.map { "Attached window: \($0.label)" } ?? "Attach a window")
