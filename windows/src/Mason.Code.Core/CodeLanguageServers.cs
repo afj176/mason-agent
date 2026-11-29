@@ -480,7 +480,7 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
     readonly Dictionary<string, int> versions = [];
     readonly Dictionary<string, string> texts = [];
     readonly CancellationTokenSource stop = new();
-    Process? child; Task? reading; int nextId = 1; bool ended, pulls;
+    Process? child; Task? reading; int nextId = 1, refreshes; bool ended, pulls, checkedOnce;
 
     public bool Ended { get { lock (gate) return ended; } }
 
@@ -497,7 +497,7 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         var capabilities = new JsonObject
         {
             ["textDocument"] = new JsonObject { ["publishDiagnostics"] = new JsonObject(), ["diagnostic"] = new JsonObject(), ["synchronization"] = new JsonObject { ["didSave"] = true } },
-            ["workspace"] = new JsonObject { ["workspaceFolders"] = true }
+            ["workspace"] = new JsonObject { ["workspaceFolders"] = true, ["diagnostics"] = new JsonObject { ["refreshSupport"] = true } }
         };
         var parameters = new JsonObject
         {
@@ -543,6 +543,8 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         {
             // The server asks something of its own. It gets an empty answer, so it does not wait for one.
             JsonNode? result = null;
+            // The server has finished reading the project, so what it said before may be out of date.
+            if (method == "workspace/diagnostic/refresh") lock (gate) refreshes++;
             if (method == "workspace/configuration") result = new JsonArray((message["params"]?["items"] as JsonArray ?? []).Select(_ => (JsonNode?)null).ToArray());
             await Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id.DeepClone(), ["result"] = result });
         }
@@ -611,27 +613,33 @@ internal sealed class CodeLanguageSession(CodeLanguageServer server) : IAsyncDis
         long deadline = Environment.TickCount64 + (long)(seconds * 1000);
         // A request for the file's symbols is answered once the server has read the file, which is when it publishes.
         await Request("textDocument/documentSymbol", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri } }, seconds, ct);
-        List<JsonNode?>? pulled = null; bool asks; lock (gate) asks = pulls;
-        if (asks)
+        List<JsonNode?>? pulled = null; bool asks, first; int seen;
+        lock (gate) { asks = pulls; first = !checkedOnce; checkedOnce = true; seen = refreshes; }
+        async Task<List<JsonNode?>?> Pull()
         {
             var answer = await Request("textDocument/diagnostic", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri } }, Math.Max(1, (deadline - Environment.TickCount64) / 1000.0), ct);
-            if (answer?["result"]?["items"] is JsonArray items) pulled = items.ToList();
+            return answer?["result"]?["items"] is JsonArray items ? items.ToList() : null;
         }
+        if (asks) pulled = await Pull();
         // What it publishes may come in more than one part; it is taken once it has been quiet for a moment.
         // A server that answered the request may publish nothing at all, so it is not waited on for long.
+        // A server that has only just started can answer "no errors" before it has read the project (sourcekit-lsp
+        // does), and asks to be asked again once it has. So on its first answer, an empty one waits for that.
         long grace = Environment.TickCount64 + 1500;
         while (true)
         {
-            List<JsonNode?>? fresh = null; bool quiet = false, gone;
+            List<JsonNode?>? fresh = null; bool quiet = false, gone; int now;
             lock (gate)
             {
                 if (published.TryGetValue(key, out var state) && state.Count > before) { fresh = [.. state.Items]; quiet = Environment.TickCount64 - state.At >= 400; }
-                gone = ended;
+                gone = ended; now = refreshes;
             }
+            if (asks && now > seen) { seen = now; pulled = await Pull() ?? pulled; grace = Environment.TickCount64 + 1500; continue; }
             bool late = Environment.TickCount64 >= deadline;
             if (fresh != null && (quiet || late)) { if (pulled != null) fresh.AddRange(pulled); return fresh; }
             if (gone || late || ct.IsCancellationRequested) return pulled;
-            if (fresh == null && pulled != null && Environment.TickCount64 >= grace) return pulled;
+            bool unread = first && now == 0 && pulled is { Count: 0 };
+            if (fresh == null && pulled != null && !unread && Environment.TickCount64 >= grace) return pulled;
             await Task.Delay(30, CancellationToken.None);
         }
     }
