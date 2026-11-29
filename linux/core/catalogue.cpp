@@ -39,7 +39,7 @@ const std::vector<CatalogueTool>& all() {
         {"inspect_symbol", "code", "Ask a language server about one position in a file.", false, false, false},
         {"git_status", "code", "Show the Git branch and changed files.", false, false, false},
         {"delegate_readonly", "code", "Ask about a few files in a separate, read-only context.", false, false, false},
-        {"delegate_task", "code", "Hand one task to a helper that may edit only the files it is given.", true, false, false},
+        {"delegate_task", "core", "Hand one task to a helper that may edit only the files it is given.", true, false, false},
         {"read_documentation", "docs", "Look things up in the project's and bundles' documentation.", false, false, false},
         {"read_skill", "workflows", "Read the instructions of one skill.", false, false, false},
         {"run_workflow", "workflows", "Run one of the project's named workflows.", true, false, false},

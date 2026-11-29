@@ -167,11 +167,25 @@ static class AgentRunChecks
         var reviewed = Directory.CreateDirectory(Path.Combine(area, "reviewed")).FullName;
         var built = store.New(reviewed);
         built.Mode = "build"; built.Permission = CodePermission.Auto;
-        await new CodeEngine(store, new BadReviewer("<!doctype html><title>Hello</title><h1>Hello</h1>"), (_, _) => throw new Exception("Unexpected approval"), () => { })
+        await new CodeEngine(store, new BadReviewer("<!doctype html><title>Hello</title><h1>Hello</h1><button>Wave</button>"), (_, _) => throw new Exception("Unexpected approval"), () => { })
             .Run(built, "show a heading \"Hello\"", default);
         check(built.State == "Needs verification" && built.Detail.Contains("could not design valid independent browser tests") &&
               built.Activities.Any(a => a.Tool == "independent_review" && a.State == "Failed"),
             "an invalid independent test design leaves passing work as needing verification instead of failing the run: " + built.State + " · " + built.Detail);
+
+        // 5. A page with no buttons, fields or links has nothing for the independent review to try: its own checks settle it.
+        // Both designs came from Gemma 4 on a static page: the file name as a target, and a click on the heading by Playwright text syntax.
+        BrowserStep[][] staticDesigns = [[new("capture", "about.html"), new("reload", "about.html"), new("text", "h1", "Hello")],
+                                         [new("click", "text=Hello"), new("text", "p", "Made with Mason")]];
+        foreach (var design in staticDesigns)
+        {
+            var still = store.New(Directory.CreateDirectory(Path.Combine(area, "still-" + design[0].Op)).FullName);
+            still.Mode = "build"; still.Permission = CodePermission.Auto;
+            await new CodeEngine(store, new BadReviewer("<!doctype html><title>Hello</title><h1>Hello</h1><p>Made with Mason</p>", design), (_, _) => throw new Exception("Unexpected approval"), () => { })
+                .Run(still, "show a heading \"Hello\"", default);
+            check(still.State == "Completed" && still.Activities.Any(a => a.Tool == "independent_review" && a.State == "Completed" && a.Result.StartsWith("No buttons")),
+                $"a page with no controls completes when the reviewer's design ({design[0].Op} {design[0].Target}) does not fit it: " + still.State + " · " + still.Detail);
+        }
 
         // 6. A page checked only by what its canvas draws has no page-structure tests to design: it is not sent to the independent review.
         var scene = store.New(Directory.CreateDirectory(Path.Combine(area, "scene")).FullName);
@@ -181,14 +195,16 @@ static class AgentRunChecks
             "a canvas-only page completes on its canvas check without an independent review: " + scene.State + " · " + scene.Detail);
     }
 
-    sealed class BadReviewer(string page) : ICodeModel, ICodeBrowserOperator
+    sealed class BadReviewer(string page, BrowserStep[]? design = null) : ICodeModel, ICodeBrowserOperator
     {
         int calls;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken ct) =>
             Task.FromResult(calls++ == 0 ? Tool("create_file", new { path = "index.html", content = page }) : Done());
         public Task<ComputerAction> ChooseAction(string task, ComputerObservation page, IReadOnlyList<string> history, CancellationToken ct) => throw new NotSupportedException();
-        public Task<BrowserScenario[]> DesignReview(string request, string path, ComputerObservation page, CancellationToken ct) =>
-            throw new InvalidDataException("Independent test design failed: A browser step needs a target.");
+        // design: steps a small model wrote for a static page; without one the design itself fails.
+        public Task<BrowserScenario[]> DesignReview(string request, string path, ComputerObservation page, CancellationToken ct) => design != null
+            ? Task.FromResult(new[] { new BrowserScenario("s1", "Heading stays", path, design) })
+            : throw new InvalidDataException("Independent test design failed: A browser step needs a target.");
     }
 
     sealed class NoisyPlanner : ICodeModel, ICodeAcceptancePlanner

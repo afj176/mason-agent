@@ -119,18 +119,29 @@ public static class CodeComputerUse
             try{
                 var input=observation;
                 for(int attempt=0;attempt<2;attempt++){
-                    scenarios=await model.DesignReview(request,path,input,token);
                     try{
+                        scenarios=await model.DesignReview(request,path,input,token);
                         foreach(var scenario in scenarios){
                             BrowserContract.Validate(scenario.Steps);
-                            foreach(var step in scenario.Steps.Where(s=>s.Op!="reload" && !BrowserContract.ApplicationStep(s.Op)))
-                                await page.Locator(step.Target).CountAsync();
+                            bool acted=false;
+                            foreach(var step in scenario.Steps.Where(s=>!BrowserContract.ApplicationStep(s.Op))){
+                                if(step.Op=="reload"){acted=true;continue;}
+                                // The same locator the runner uses: plain CSS, visible elements only.
+                                int found=await page.Locator("css="+step.Target).Filter(new(){Visible=true}).CountAsync();
+                                // Until something on the page changes, every step reads the page as observed, so its target must be there.
+                                if(!acted && step.Op!="empty" && found==0)
+                                    throw new InvalidDataException("No element on the observed page matches "+step.Target+"; targets are CSS selectors of elements listed above.");
+                                if(step.Op is "click" or "fill" or "double_click" or "click_if_enabled")acted=true;
+                            }
                             var first=scenario.Steps[0];
-                            if(first.Op is "click" or "fill" && await page.Locator(first.Target).CountAsync()!=1)
+                            if(first.Op is "click" or "fill" && await page.Locator(Controls).And(page.Locator("css="+first.Target)).CountAsync()!=1)
                                 throw new InvalidDataException("The first action must identify exactly one observed control: "+first.Target);
                         }
                         break;
                     }catch(Exception e) when(e is PlaywrightException or InvalidDataException){
+                        // A page with no buttons, fields or links has nothing to try: when no valid reading test comes back
+                        // either, its own heading, text and visual checks stand on their own.
+                        if(attempt==1 && handles.Length==0){scenarios=[];break;}
                         if(attempt==1)throw new InvalidDataException("Independent reviewer produced an unusable browser check: "+e.Message,e);
                         input=observation with{Text=observation.Text+"\nHost rejected the test design: "+e.Message};
                     }
@@ -139,6 +150,7 @@ public static class CodeComputerUse
             finally{foreach(var h in handles)await h.DisposeAsync();}
             return "Observed";
         },ct,application:application);
+        if(scenarios is {Length:0})return [];
         if(scenarios is not {Length:>0 and <=4} || scenarios.Any(s=>s.Page!=path))throw new InvalidDataException("Independent reviewer did not supply an executable check for the observed page.");
         return BrowserContract.Parse(scope,JsonSerializer.Serialize(new BrowserContract(1,application,scenarios))).Scenarios;
     }

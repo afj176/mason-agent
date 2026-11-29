@@ -241,6 +241,9 @@ public static class CodeAcceptance
                 }
                 if (browser && c.Kind is not ("browser_layout" or "browser_canvas") && Regex.IsMatch(c.Expected ?? "", @"^(?:visible|true|passed|successfully displayed)$",RegexOptions.IgnoreCase) &&
                     !unit.Contains("\""+c.Expected+"\"",StringComparison.OrdinalIgnoreCase)) valid = false;
+                // Text a heading or text check looks for must come from the request, as on macOS and Linux. Planners otherwise
+                // put commentary there ("About (dark blue and centred)", "unverified: colour cannot be checked") and fail working pages.
+                if (c.Kind is "browser_heading" or "browser_text" && !request.Contains(c.Expected ?? "", StringComparison.OrdinalIgnoreCase)) valid = false;
                 // Quoted text is what the page should say ("Tap counter"), not an action the user takes.
                 bool interaction = Regex.IsMatch(Regex.Replace(unit, @"""[^""]*""|“[^”]*”|'[^'\r\n]+'", ""), @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
                 if(browser && !exact.Contains(c) && !BrowserContract.CoversBehavior(unit,c.Steps??[]))valid=false;

@@ -690,7 +690,8 @@ extension Agent {
 extension Agent {
     /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start.
     static let toolGroups: [(name: String, summary: String, tools: [String])] = [
-        ("code", "the repository map, a language server's answer about one position, full Git status, a read-only helper, and a helper that changes named files", ["repository_map", "inspect_symbol", "git_status", "delegate_readonly", "delegate_task"]),
+        // delegate_task is not in a group: it is sent with every step a run can edit in, so a model never has to load it first.
+        ("code", "the repository map, a language server's answer about one position, full Git status, and a read-only helper", ["repository_map", "inspect_symbol", "git_status", "delegate_readonly"]),
         ("docs", "installed documentation", ["read_documentation"]),
         ("workflows", "the project's named workflows and skills", ["read_skill", "run_workflow"]),
         ("jobs", "background programs and terminals", ["start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"]),

@@ -5150,6 +5150,7 @@ static void test_helpers() {
             CHECK(fresh[1].content == "Make add return a + b.\nKeep the signature.");
             CHECK(fresh[1].content.find("Fix add with a helper.") == std::string::npos);  // nothing of the parent's conversation
             for (const std::string& name : model.seen_tools[1]) CHECK(name != "delegate_task" && name != "ask_user" && name != "suggest_note");
+            CHECK(std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "delegate_task") != model.seen_tools[0].end());  // the parent's first step offers it
             CHECK(model.seen[2].back().content == "Error: A helper cannot start another helper.");                         // depth 1
             CHECK(model.seen[3].back().content == "Error: Not written: this helper may only change calc.py.");             // the exact refusal
             CHECK(model.seen[5].back().role == "tool");  // the parent's next turn sees the report as a tool result
@@ -5211,7 +5212,8 @@ static void test_helpers() {
         CHECK(!offered);
         Session building = store.create(workspace.root(), Permission::Auto);
         for (const ToolSpec& tool : Agent::extra_tools(building, workspace, false, false, box.home)) offered = offered || tool.name == "delegate_task";
-        CHECK(offered && tool_groups::group_of("delegate_task") == "code");
+        // Always sent when the run can edit, never behind enable_tools, so a model sees it without loading a group.
+        CHECK(offered && tool_groups::group_of("delegate_task").empty());
         ScriptedModel refused;
         refused.replies = {call("delegate_task", {{"task", "Fix add"}, {"files", {"calc.py"}}}), say("Read only.")};
         Agent(store, refused, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(reading, "Fix add.");

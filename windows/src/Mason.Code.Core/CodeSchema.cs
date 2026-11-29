@@ -19,6 +19,9 @@ public static class CodeSchema
         if(session.Desktop!=null){names.Add("desktop_observe");if(session.Mode=="build"&&session.Permission!=CodePermission.ReadOnly)names.Add("desktop_act");}
         if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)return names;
         names.UnionWith(["edit_file","apply_edits","replace_file","create_file","create_directory","run_command"]);
+        // Helpers are offered directly whenever the run can edit: a tool hidden behind enable_tools is one a local model
+        // never finds (in a live run Gemma 4 wrote a note claiming it had delegated instead). A helper cannot start one.
+        if(session.EditScope==null)names.Add("delegate_task");
         if(session.Shell!=CodeShellKind.Direct&&CodeShells.Unavailable(session)==null)names.Add("run_shell");
         if(session.Permission!=CodePermission.Auto)names.Add("open_preview");
         if(session.Permission==CodePermission.Auto && session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance!=null)names.Add("verify_acceptance");

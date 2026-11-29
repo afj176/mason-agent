@@ -2332,7 +2332,7 @@ namespace mason::tool_groups {
 
 const std::vector<Group>& all() {
     static const std::vector<Group> groups = {
-        {"code", "the repository map, a language server's answer about one position, full Git status, a read-only helper, and a helper that edits files you name", {"repository_map", "inspect_symbol", "git_status", "delegate_readonly", "delegate_task"}},
+        {"code", "the repository map, a language server's answer about one position, full Git status, and a read-only helper", {"repository_map", "inspect_symbol", "git_status", "delegate_readonly"}},
         {"docs", "installed documentation", {"read_documentation"}},
         {"workflows", "the project's named workflows and skills", {"read_skill", "run_workflow"}},
         {"jobs", "background programs and terminals", {"start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"}},

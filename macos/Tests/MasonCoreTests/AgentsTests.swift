@@ -95,7 +95,9 @@ final class HelperTests: XCTestCase {
         XCTAssertTrue(first[0].content.hasPrefix("You are a helper of Mason Agent"))
         XCTAssertTrue(first[1].content.contains("You may change only: calc.py") && first[1].content.contains("2\t    return a - b") && first[1].content.contains("Check: python3"))
         XCTAssertFalse(model.seenTools[1].contains("delegate_task") || model.seenTools[1].contains("ask_user"))
-        XCTAssertTrue(model.seenTools[0].contains("enable_tools"), "delegate_task waits in the code group for the main run")
+        XCTAssertTrue(model.seenTools[0].contains("delegate_task"), "delegate_task is offered at once, not in a group to load first")
+        XCTAssertNil(Agent.group(of: "delegate_task"))
+        XCTAssertEqual(ToolCatalogue.entries.first { $0.name == "delegate_task" }?.group, "code", "still listed in the catalogue")
 
         // Its command asked through the main run's approvals, with the main run's permission (not Auto).
         XCTAssertEqual(asked, ["run_shell true"])

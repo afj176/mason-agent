@@ -842,7 +842,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 plan.Checks.AddRange(additional);
                 plan.IndependentReviewPage=pages[0].Path;
-                activity.Result=JsonSerializer.Serialize(additional);activity.State="Completed";Save();
+                activity.Result=additional.Count==0?"No buttons, fields or links to try on the page, so its own checks cover it.":JsonSerializer.Serialize(additional);
+                activity.State="Completed";Save();
+                if(additional.Count==0)return;
                 await CodeAcceptance.Verify(plan,scope,session.Permission,cancellation,approved);
             }catch(Exception e){activity.State="Failed";activity.Result=e.Message;Save();throw;}
         }
@@ -1214,7 +1216,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "delegate_task":
                 if (session.EditScope != null || session.HelperParent != null) throw new UnauthorizedAccessException("Helpers cannot start helpers.");
                 if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need a Build run that can edit files.");
-                if (!services.Enabled.Contains(tool)) throw new InvalidOperationException("Load helpers first with enable_tools group code.");
                 return await Delegate(scope, session, a, activity, ct);
             case "delegate_readonly":
                 CodeProtocol.Exact(a,"question","paths");
