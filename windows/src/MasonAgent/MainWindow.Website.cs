@@ -10,8 +10,11 @@ namespace Mason;
 
 public sealed partial class MainWindow
 {
-    void BuildCodeBrowser(CodeViewerEntry entry,ContentControl host,CodeTab tab,CodeWorkspace workspace,Action save,Action<string,string> open, CodeSession owner, Action<CodeSession,DeveloperEvidence>? attach)
+    // bare: a file tab's Preview shows only the page (and any problem), as on macOS and Linux; the browser bar and
+    // element picking belong to the Website tab.
+    void BuildCodeBrowser(CodeViewerEntry entry,ContentControl host,CodeTab tab,CodeWorkspace workspace,Action save,Action<string,string> open, CodeSession owner, Action<CodeSession,DeveloperEvidence>? attach, bool bare=false)
     {
+        if(bare)attach=null;
         var site=new CodeWebsite(workspace);
         bool project=tab.Kind=="site";
         var initial=project?site.Page(tab.Target):CodeProtocol.PreviewUri(tab.Target);
@@ -64,7 +67,7 @@ public sealed partial class MainWindow
             if(site.StartPage() is {} file)links.Children.Add(CodeLink("Open project page",(_,_)=>open("site",file)));
             controls.Children.Add(links);
         }
-        host.Content=Vertical(controls,view);
+        host.Content=bare?Vertical(status,view):Vertical(controls,view);
         entry.ReleaseBrowser=()=>view.Close();
         view.Loaded+=async (_,_)=>await Initialize();
 

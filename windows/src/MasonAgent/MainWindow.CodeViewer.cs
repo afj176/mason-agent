@@ -192,6 +192,7 @@ public sealed partial class MainWindow
                 text = string.Join("\n\n", xml.Descendants(ns + "p").Select(p => string.Concat(p.Descendants(ns + "t").Select(t => t.Value))));
             }
             else text = scope.Read(model.Target).Content;
+            bool webPage = extension is ".html" or ".htm";
             var contentHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
             bool previewSelected = !(model.ViewMode == "source" || model.ViewMode.Length == 0 && extension is not (".md" or ".markdown" or ".docx"));
             var previewMode = SegmentToggle(new ToggleButton { Content = "Preview", MinWidth = 72 });
@@ -225,6 +226,7 @@ public sealed partial class MainWindow
             void RenderDocument()
             {
                 searchSource = null;
+                entry.ReleaseBrowser?.Invoke(); entry.ReleaseBrowser = null;
                 if (findRow.Visibility == Visibility.Visible && find.Text.Length > 0)
                 {
                     // Search presents selectable source text; it never edits the workspace.
@@ -234,6 +236,13 @@ public sealed partial class MainWindow
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(searchSource, "Document source search results");
                     ScrollViewer.SetHorizontalScrollBarVisibility(searchSource, ScrollBarVisibility.Auto); ScrollViewer.SetVerticalScrollBarVisibility(searchSource, ScrollBarVisibility.Auto);
                     contentHost.Content = searchSource; Match(0);
+                }
+                else if (previewSelected && webPage)
+                {
+                    // An HTML page previews as the running page (scripts, canvas, WebGL), served from the project like the website tab.
+                    var pageHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
+                    BuildCodeBrowser(entry, pageHost, new CodeTab { Kind = "site", Target = model.Target }, scope, () => { }, open, session, null, bare: true);
+                    contentHost.Content = pageHost;
                 }
                 else if (previewSelected) contentHost.Content = CodeDocumentScroll(CodeMarkdown(text, document: true), model);
                 else
