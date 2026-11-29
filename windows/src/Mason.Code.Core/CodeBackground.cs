@@ -44,6 +44,10 @@ public static partial class CodeBackground
     /// <summary>Whether the folder is a Git checkout with at least one commit, which a worktree needs.</summary>
     public static async Task<bool> IsRepository(string project, CancellationToken ct)
     {
+        // The project must be the top of the repository, as on macOS and Linux: a folder inside a larger checkout is not
+        // one Mason can copy into a worktree, and runs in place with the warning instead.
+        var root = new CodeWorkspace(project).Root;
+        if (!Directory.Exists(Path.Combine(root, ".git")) && !File.Exists(Path.Combine(root, ".git"))) return false;
         try { await Git(project, ["rev-parse", "--verify", "--quiet", "HEAD"], ct, 20); return true; }
         catch (Exception e) when (e is InvalidDataException or IOException or FileNotFoundException or System.ComponentModel.Win32Exception) { return false; }
     }
