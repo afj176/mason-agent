@@ -49,6 +49,8 @@ struct FilesPanel: View {
 }
 
 /// One file with line numbers, for reading. A line the model pointed at is marked and brought into view.
+/// The header matches the other platforms: Preview | Source for an HTML page, find in the source, reload, and open
+/// in another app.
 struct FileReader: View {
     @EnvironmentObject var model: AppModel
     let session: Session
@@ -57,12 +59,33 @@ struct FileReader: View {
     @State private var lines: [String] = []
     @State private var problem: String?
     @State private var previewing = false
+    @State private var revision = 0
+    @State private var finding = false
+    @State private var needle = ""
+    @State private var matchIndex = 0
     @StateObject private var page = FilePage()
 
     /// An HTML page also runs: Preview shows it running (scripts, canvas, WebGL), Source shows its text.
     var isPage: Bool { ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) }
 
+    /// The lines holding a match, one entry per match, up to 2,000.
+    var matches: [Int] {
+        guard !needle.isEmpty else { return [] }
+        var found: [Int] = []
+        for (index, text) in lines.enumerated() {
+            var rest = text[...]
+            while let range = rest.range(of: needle, options: .caseInsensitive), found.count < 2000 {
+                found.append(index + 1)
+                rest = rest[range.upperBound...]
+            }
+            if found.count >= 2000 { break }
+        }
+        return found
+    }
+
     var body: some View {
+        let found = matches
+        let current = found.isEmpty ? 0 : found[min(matchIndex, found.count - 1)]
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button { model.fileShown = nil } label: { Image(systemName: "chevron.left") }
@@ -70,10 +93,6 @@ struct FileReader: View {
                 Text(path).font(.headline).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
                 if isPage {
-                    if previewing {
-                        Button { page.reload() } label: { Image(systemName: "arrow.clockwise") }
-                            .help("Reload the page").accessibilityLabel("Reload the page")
-                    }
                     Picker("Show", selection: $previewing) {
                         Text("Preview").tag(true)
                         Text("Source").tag(false)
@@ -81,8 +100,31 @@ struct FileReader: View {
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                     .accessibilityLabel("Page preview or source")
                 }
+                Button { finding.toggle(); if finding { previewing = false } } label: { Image(systemName: "magnifyingglass") }
+                    .help("Find in the source").accessibilityLabel("Find in the source")
+                Button { if previewing { page.reload() } else { revision += 1 } } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Reload").accessibilityLabel("Reload")
+                Button { NSWorkspace.shared.open(URL(fileURLWithPath: session.workspace).appendingPathComponent(path)) } label: { Image(systemName: "arrow.up.forward.app") }
+                    .help("Open in another app").accessibilityLabel("Open in another app")
             }
             .padding(12)
+            if finding {
+                HStack(spacing: 8) {
+                    TextField("Find in source…", text: $needle).textFieldStyle(.roundedBorder).frame(width: 175)
+                        .onSubmit { if !found.isEmpty { matchIndex = (matchIndex + 1) % found.count } }
+                        .accessibilityLabel("Find in the source")
+                    Button { if !found.isEmpty { matchIndex = (matchIndex - 1 + found.count) % found.count } } label: { Image(systemName: "chevron.up") }
+                        .help("Previous match").accessibilityLabel("Previous match").disabled(found.isEmpty)
+                    Button { if !found.isEmpty { matchIndex = (matchIndex + 1) % found.count } } label: { Image(systemName: "chevron.down") }
+                        .help("Next match").accessibilityLabel("Next match").disabled(found.isEmpty)
+                    if !needle.isEmpty {
+                        Text(found.isEmpty ? "No matches" : "\(min(matchIndex, found.count - 1) + 1) / \(found.count)\(found.count == 2000 ? "+" : "")")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding([.horizontal, .bottom], 12)
+            }
             Divider()
             if isPage && previewing {
                 if page.problem.isEmpty {
@@ -106,7 +148,8 @@ struct FileReader: View {
                                 }
                                 .font(.system(.callout, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(pointed > 1 && index + 1 == pointed ? Brand.caution.opacity(0.22) : Color.clear)
+                                .background(index + 1 == current ? Brand.accent.opacity(0.28)
+                                            : pointed > 1 && index + 1 == pointed ? Brand.caution.opacity(0.22) : Color.clear)
                                 .id(index + 1)
                             }
                         }
@@ -116,13 +159,16 @@ struct FileReader: View {
                     .onChange(of: lines.count) { _, _ in
                         if pointed > 1 { proxy.scrollTo(min(pointed, max(1, lines.count)), anchor: .center) }
                     }
+                    .onChange(of: current) { _, line in
+                        if line > 0 { proxy.scrollTo(line, anchor: .center) }
+                    }
                 }
                 Divider()
                 Text("\(lines.count) line\(lines.count == 1 ? "" : "s"). This is for reading; ask Mason to change the file.")
                     .font(.caption).foregroundStyle(.secondary).padding(8)
             }
         }
-        .task(id: path + "|\(pointed)") {
+        .task(id: path + "|\(pointed)|\(revision)") {
             do {
                 lines = try Workspace(path: session.workspace).read(path).components(separatedBy: "\n")
                 problem = nil
@@ -131,8 +177,12 @@ struct FileReader: View {
                 problem = model.describe(error)
             }
         }
+        .onChange(of: needle) { _, text in
+            matchIndex = 0
+            if !text.isEmpty { previewing = false }
+        }
         .onChange(of: previewing) { _, now in
-            if now { page.show(path, in: session.workspace) } else { page.stop() }
+            if now { finding = false; page.show(path, in: session.workspace) } else { page.stop() }
         }
         .onDisappear { page.stop() }
     }

@@ -64,7 +64,7 @@ GtkWidget* project_web_view(WebKitUserContentManager* manager) {
 
 void MainWindow::refresh_files() {
     const Session* session = controller_.session();
-    const std::string fingerprint = "files|" + (session ? session->id : "") + "|" + file_open_ + "|" + std::to_string(file_line_) + (file_preview_ ? "|preview" : "");
+    const std::string fingerprint = "files|" + (session ? session->id : "") + "|" + file_open_ + "|" + std::to_string(file_line_) + (file_preview_ ? "|preview" : "") + (file_finding_ ? "|find" : "");
     if (fingerprint == changes_shown_) return;
     changes_shown_ = fingerprint;
     clear(changes_);
@@ -112,6 +112,7 @@ void MainWindow::refresh_files() {
             file_open_ = (*paths)[static_cast<size_t>(index)];
             file_line_ = 1;
             file_preview_ = false;
+            file_finding_ = false;
             // Rebuilding the panel removes this list, so it happens after the click is over.
             Glib::signal_idle().connect_once([this] { refresh_changes(); });
         });
@@ -155,6 +156,7 @@ void MainWindow::refresh_files() {
         auto choose = [this](bool wanted) {
             if (wanted == file_preview_) return;
             file_preview_ = wanted;
+            if (wanted) file_finding_ = false;
             changes_shown_.clear();
             Glib::signal_idle().connect_once([this] { refresh_changes(); });
         };
@@ -164,6 +166,42 @@ void MainWindow::refresh_files() {
         modes->append(*source);
         bar->append(*modes);
     }
+    // The same tools on every platform: find in the source, reload, and open in another app.
+    auto icon = [bar](const char* name, const char* words) {
+        auto* button = Gtk::make_managed<Gtk::Button>();
+        button->set_icon_name(name);
+        button->set_tooltip_text(words);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(button->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, words, -1);
+        bar->append(*button);
+        return button;
+    };
+    icon("edit-find-symbolic", "Find in the source")->signal_clicked().connect([this] {
+        file_finding_ = !file_finding_;
+        if (file_finding_) file_preview_ = false;
+        changes_shown_.clear();
+        Glib::signal_idle().connect_once([this] { refresh_changes(); });
+    });
+    auto shown_page = std::make_shared<GtkWidget*>(nullptr);
+    icon("view-refresh-symbolic", "Reload")->signal_clicked().connect([this, shown_page] {
+#ifdef MASON_HAVE_WEBKIT
+        if (*shown_page) { webkit_web_view_reload(WEBKIT_WEB_VIEW(*shown_page)); return; }
+#endif
+        changes_shown_.clear();
+        Glib::signal_idle().connect_once([this] { refresh_changes(); });
+    });
+    const std::string full = (fs::path(session->workspace) / file_open_).string();
+    icon("document-open-symbolic", "Open in another app")->signal_clicked().connect([this, full] {
+        GFile* file = g_file_new_for_path(full.c_str());
+        GtkFileLauncher* launcher = gtk_file_launcher_new(file);
+        g_object_unref(file);
+        gtk_file_launcher_set_always_ask(launcher, TRUE);
+        gtk_file_launcher_launch(launcher, GTK_WINDOW(window_), nullptr, +[](GObject* source, GAsyncResult* result, gpointer) {
+            GError* error = nullptr;
+            gtk_file_launcher_launch_finish(GTK_FILE_LAUNCHER(source), result, &error);
+            if (error) g_error_free(error);
+            g_object_unref(source);
+        }, nullptr);
+    });
     changes_.append(*bar);
     if (page && file_preview_) {
         if (file_pages_root_ != session->workspace || !file_pages_) {
@@ -184,12 +222,7 @@ void MainWindow::refresh_files() {
         gtk_widget_set_vexpand(view, TRUE);
         gtk_widget_set_size_request(view, -1, 520);
         gtk_accessible_update_property(GTK_ACCESSIBLE(view), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Preview of " + file_open_).c_str(), -1);
-        auto* reload = Gtk::make_managed<Gtk::Button>();
-        reload->set_icon_name("view-refresh-symbolic");
-        reload->set_tooltip_text("Reload the page");
-        gtk_accessible_update_property(GTK_ACCESSIBLE(reload->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reload the page", -1);
-        reload->signal_clicked().connect([view] { webkit_web_view_reload(WEBKIT_WEB_VIEW(view)); });
-        bar->append(*reload);
+        *shown_page = view;
         auto* frame = Gtk::make_managed<Gtk::Frame>();
         gtk_frame_set_child(frame->gobj(), view);
         changes_.append(*frame);
@@ -235,6 +268,70 @@ void MainWindow::refresh_files() {
         end.forward_to_line_end();
         view->get_buffer()->apply_tag(mark, start, end);
     }
+    if (file_finding_) {
+        // Find in the source: every match is marked, the current one selected and brought into view.
+        auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        auto* entry = Gtk::make_managed<Gtk::SearchEntry>();
+        entry->set_placeholder_text("Find in source…");
+        entry->set_size_request(175, -1);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(entry->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Find in the source", -1);
+        auto* previous = Gtk::make_managed<Gtk::Button>();
+        previous->set_icon_name("go-up-symbolic");
+        previous->set_tooltip_text("Previous match");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(previous->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Previous match", -1);
+        auto* next = Gtk::make_managed<Gtk::Button>();
+        next->set_icon_name("go-down-symbolic");
+        next->set_tooltip_text("Next match");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(next->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Next match", -1);
+        auto* count = Gtk::make_managed<Gtk::Label>();
+        count->add_css_class("caption");
+        count->add_css_class("dim-label");
+        row->append(*entry);
+        row->append(*previous);
+        row->append(*next);
+        row->append(*count);
+        changes_.append(*row);
+        auto buffer = view->get_buffer();
+        auto found_tag = buffer->create_tag("found");
+        found_tag->property_background() = "rgba(232, 89, 12, 0.28)";
+        // Matches as (line, byte offset in the buffer line); the line number in front is skipped.
+        struct Match { int line; int at; };
+        auto matches = std::make_shared<std::vector<Match>>();
+        auto index = std::make_shared<size_t>(0);
+        auto text_lines = std::make_shared<std::vector<std::string>>(lines);
+        const int prefix = static_cast<int>(width) + 2;
+        auto show = [view, buffer, matches, index, entry, count, prefix](int step) {
+            const std::string needle = entry->get_text();
+            if (!matches->empty()) *index = (*index + matches->size() + step) % matches->size();
+            if (needle.empty()) { count->set_text(""); return; }
+            if (matches->empty()) { count->set_text("No matches"); return; }
+            count->set_text(std::to_string(*index + 1) + " / " + std::to_string(matches->size()) + (matches->size() >= 2000 ? "+" : ""));
+            const Match& m = (*matches)[*index];
+            auto start = buffer->get_iter_at_line_index(m.line, prefix + m.at);
+            auto end = buffer->get_iter_at_line_index(m.line, prefix + m.at + static_cast<int>(needle.size()));
+            buffer->select_range(start, end);
+            view->scroll_to(start, 0.0, 0.5, 0.5);
+        };
+        entry->signal_search_changed().connect([buffer, found_tag, matches, index, entry, text_lines, prefix, show] {
+            buffer->remove_tag(found_tag, buffer->begin(), buffer->end());
+            matches->clear();
+            *index = 0;
+            const std::string needle = to_lower(entry->get_text());
+            for (size_t i = 0; !needle.empty() && i < text_lines->size() && matches->size() < 2000; i++) {
+                const std::string hay = to_lower((*text_lines)[i]);
+                for (size_t at = hay.find(needle); at != std::string::npos && matches->size() < 2000; at = hay.find(needle, at + needle.size())) {
+                    matches->push_back({static_cast<int>(i), static_cast<int>(at)});
+                    buffer->apply_tag(found_tag, buffer->get_iter_at_line_index(static_cast<int>(i), prefix + static_cast<int>(at)),
+                                      buffer->get_iter_at_line_index(static_cast<int>(i), prefix + static_cast<int>(at + needle.size())));
+                }
+            }
+            show(0);
+        });
+        entry->signal_activate().connect([show] { show(1); });
+        next->signal_clicked().connect([show] { show(1); });
+        previous->signal_clicked().connect([show] { show(-1); });
+        Glib::signal_idle().connect_once([entry] { entry->grab_focus(); });
+    }
     auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
     scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::AUTOMATIC);
     scroll->set_min_content_height(520);
@@ -258,6 +355,7 @@ void MainWindow::show_file(const std::string& path, int line) {
     file_open_ = path;
     file_line_ = std::max(1, line);
     file_preview_ = false;
+    file_finding_ = false;
     if (!changes_toggle_.get_active()) changes_toggle_.set_active(true);
     changes_shown_.clear();
     refresh_changes();

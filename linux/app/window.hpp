@@ -334,6 +334,7 @@ private:
     std::string file_open_;
     int file_line_ = 1;
     bool file_preview_ = false;  ///< An open HTML file shows the running page instead of its source.
+    bool file_finding_ = false;  ///< The find row is open over the file's source.
     std::unique_ptr<browser::PageServer> file_pages_;  ///< Serves the project for an HTML file's Preview.
     std::string file_pages_root_;
     void refresh_files();
