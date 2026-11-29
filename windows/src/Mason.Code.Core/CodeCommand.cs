@@ -154,16 +154,47 @@ public static class CodeCommand
             var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();job.Dispose();
             await drain;
             using var read = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var bytes = new byte[(int)Math.Min(read.Length, 64 * 1024)]; int at = 0, count;
-            while (at < bytes.Length && (count = await read.ReadAsync(bytes.AsMemory(at), cancellation)) > 0) at += count;
-            var utf16 = at >= 2 && (bytes[0] == 255 && bytes[1] == 254 || at >= 8 && Enumerable.Range(0, Math.Min(at / 2, 30)).Count(i => bytes[i * 2 + 1] == 0) * 2 > Math.Min(at / 2, 30));
-            var text = utf16 ? Encoding.Unicode.GetString(bytes, bytes[0] == 255 && bytes[1] == 254 ? 2 : 0, at - (bytes[0] == 255 && bytes[1] == 254 ? 2 : 0)) : Encoding.UTF8.GetString(bytes, 0, at);
+            var (text, clipped) = await ReadHeadAndTail(read, cancellation);
             if(nativeDiagnostics.Length>0)text+="\n[Owned runtime diagnostics]\n"+nativeDiagnostics;
             if (sandbox != null && exit is unchecked((int)0xC0000022) or unchecked((int)0xC0000142)) text += "\nThe selected runtime could not initialize under Auto isolation. No unrestricted fallback was run.";
-            return new(exit, text + (read.Length > bytes.Length || truncated ? "\n[Output clipped; command output limit reached.]" : ""), read.Length > bytes.Length || truncated)
+            return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated)
                 {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null)};
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
+    }
+    /// <summary>How much of a command's output the model sees from each end: the first and the last 32 KiB.</summary>
+    internal const int OutputEnd = 32 * 1024;
+    /// <summary>All of a short output; for a longer one the first and last 32 KiB with "[… N KiB omitted …]" between, so a
+    /// test summary or final error at the end is never cut off. Returns the text and whether anything was omitted.</summary>
+    internal static async Task<(string Text, bool Clipped)> ReadHeadAndTail(Stream read, CancellationToken cancellation)
+    {
+        long length = read.Length;
+        async Task<byte[]> Bytes(long from, int size)
+        {
+            read.Position = from;
+            var buffer = new byte[size]; int at = 0, count;
+            while (at < size && (count = await read.ReadAsync(buffer.AsMemory(at), cancellation)) > 0) at += count;
+            return at == size ? buffer : buffer[..at];
+        }
+        var head = await Bytes(0, (int)Math.Min(length, 2L * OutputEnd));
+        bool bom = head.Length >= 2 && head[0] == 255 && head[1] == 254;
+        bool utf16 = bom || head.Length >= 8 && Enumerable.Range(0, Math.Min(head.Length / 2, 30)).Count(i => head[i * 2 + 1] == 0) * 2 > Math.Min(head.Length / 2, 30);
+        string Decode(byte[] bytes, int skip = 0) => utf16 ? Encoding.Unicode.GetString(bytes, skip, (bytes.Length - skip) & ~1) : Encoding.UTF8.GetString(bytes, skip, bytes.Length - skip);
+        if (length <= 2L * OutputEnd) return (Decode(head, bom ? 2 : 0), false);
+        head = head[..OutputEnd];
+        long tailStart = length - OutputEnd;
+        if (utf16 && (tailStart & 1) != 0) tailStart++;
+        var tail = await Bytes(tailStart, (int)(length - tailStart));
+        long omitted = tailStart - OutputEnd;
+        var text = Decode(head, bom ? 2 : 0);
+        var end = Decode(tail);
+        if (!utf16)
+        {
+            // Cut at line or character boundaries so neither end starts or stops inside a UTF-8 sequence.
+            text = text.TrimEnd('�');
+            end = end.TrimStart('�');
+        }
+        return (text + $"\n[… {Math.Max(1, (omitted + 512) / 1024):N0} KiB omitted …]\n" + end, true);
     }
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool IsProcessInJob(SafeProcessHandle process,SafeFileHandle job,out bool inside);

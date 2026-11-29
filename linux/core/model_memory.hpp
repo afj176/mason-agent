@@ -18,6 +18,10 @@ struct MemoryProfile {
     int max_context = 4096;
     bool context_declared = false;
     std::string architecture;
+    /// general.parameter_count from the header, or 0 when the file does not say.
+    int64_t parameters = 0;
+    /// tokenizer.chat_template from the header, or empty.
+    std::string chat_template;
     std::string basis;
     std::string unknown;
     bool estimated() const { return unknown.empty(); }

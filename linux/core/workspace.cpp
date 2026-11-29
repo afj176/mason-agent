@@ -20,6 +20,28 @@ Workspace::Workspace(const std::string& path) {
     if (failure || !fs::is_directory(real)) throw Error("Open an existing project folder.");
     root_ = real.string();
     while (root_.size() > 1 && root_.back() == '/') root_.pop_back();
+    given_ = path;
+    while (given_.size() > 1 && given_.back() == '/') given_.pop_back();
+}
+
+std::string Workspace::relative_form(const std::string& path, bool* corrected) const {
+    if (corrected) *corrected = false;
+    std::string text = path;
+    while (text.size() > 1 && text.back() == '/') text.pop_back();
+    const auto under = [&](const std::string& prefix) -> std::optional<std::string> {
+        if (prefix.empty()) return std::nullopt;
+        if (text == prefix) return std::string(".");
+        if (text.size() > prefix.size() + 1 && text.compare(0, prefix.size(), prefix) == 0 && text[prefix.size()] == '/') return text.substr(prefix.size() + 1);
+        return std::nullopt;
+    };
+    std::optional<std::string> found;
+    if (text == "/" || (text == "." && path != ".")) found = ".";
+    else if (auto rest = under(root_)) found = rest;
+    else if (auto given = given_ != root_ && starts_with(given_, "/") ? under(given_) : std::nullopt) found = given;
+    else if (auto inside = under("/workspace")) found = inside;
+    if (!found) return path;
+    if (corrected) *corrected = *found != path;
+    return *found;
 }
 
 bool Workspace::forbidden(const std::string& name) {
@@ -31,7 +53,8 @@ bool Workspace::forbidden(const std::string& name) {
     return false;
 }
 
-fs::path Workspace::resolve(const std::string& relative) const {
+fs::path Workspace::resolve(const std::string& given) const {
+    const std::string relative = relative_form(given);
     if (relative.empty() || relative.size() > 1000 || relative[0] == '/' || relative[0] == '~' ||
         std::any_of(relative.begin(), relative.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
         throw InvalidPath("Rejected path \"" + shown(relative) + "\". Use a path relative to the project folder.");
@@ -108,7 +131,7 @@ void Workspace::remove(const std::string& relative) const {
 
 FileListing Workspace::files(const std::string& under, size_t limit) const {
     FileListing listing;
-    std::vector<fs::path> pending = {under.empty() || under == "." ? fs::path(root_) : resolve(under)};
+    std::vector<fs::path> pending = {under.empty() || relative_form(under) == "." ? fs::path(root_) : resolve(under)};
     while (!pending.empty() && !listing.truncated) {
         const fs::path folder = pending.back();
         pending.pop_back();

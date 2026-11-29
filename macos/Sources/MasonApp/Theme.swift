@@ -282,7 +282,9 @@ struct StatusBar: View {
 
     var right: String {
         guard model.pane == .code, let session = model.session else { return "Everything stays on this Mac" }
-        return URL(fileURLWithPath: session.workspace).lastPathComponent + " · " + (session.askOnly ? Permission.readOnly : session.permission).label.lowercased() + " · Session saved on this Mac"
+        // Mason caught N · X of Y checks pass · tok/s · used / window, beside where the session lives.
+        let strip = LiveStrip.parts(session, caught: model.running ? model.liveCaught.count : nil)
+        return (strip.isEmpty ? "" : strip.joined(separator: " · ") + " · ") + URL(fileURLWithPath: session.workspace).lastPathComponent + " · " + (session.askOnly ? Permission.readOnly : session.permission).label.lowercased() + " · Session saved on this Mac"
     }
 }
 

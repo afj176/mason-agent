@@ -283,6 +283,12 @@ internal sealed partial class Interactive
             var c = all[i]; bool current = profile?.Id == c.Profile.Id;
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(c.Alive ? Term.Paint(Term.Green, "●") : Term.Paint(Term.Dim, "○"))} {(current ? Term.Paint(Term.Bold, c.Profile.DisplayName) : c.Profile.DisplayName)}" +
                 Term.Paint(Term.Dim, "  " + c.Profile.Endpoint + (c.Alive ? "" : "  not running") + (current ? "  ← current" : "")));
+            // What it declares and how it did here, in one line: "Calls tools · Up to 32K context · completed 3 of 4 runs".
+            var (groups, _) = ModelAbilities.Describe(c.Profile);
+            var record = ModelRecords.Find(host, ModelAbilities.KeyFor(c.Profile, host));
+            var chips = groups.SelectMany(g => g.Chips).Distinct().Take(4).ToArray();
+            string history = record is { Jobs.Coding.Runs: > 0 } r ? $"completed {r.Jobs.Coding.Completed} of {r.Jobs.Coding.Runs} runs" : "no runs yet";
+            Term.Line(Term.Paint(Term.Dim, "        " + (chips.Length > 0 ? string.Join(" · ", chips) : ModelDeclaration.NotDeclared) + " · " + history));
         }
         Term.Line(Term.Paint(Term.Dim, "  Choose with /model NUMBER or /model NAME."));
     }
@@ -320,7 +326,7 @@ internal sealed partial class Interactive
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
         }, () => { }, error => failure = error) { ModelName = profile!.DisplayName };
-        var clock = Stopwatch.StartNew(); int frame = 0; bool stopping = false;
+        var clock = Stopwatch.StartNew(); int frame = 0; bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
         Term.Line();
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
         var work = Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: session.ReviewComments.Count > 0 && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
@@ -339,15 +345,28 @@ internal sealed partial class Interactive
                 if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Flush(ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
                 Flush(ref shown);
-                Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Doing()}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to stop");
+                if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
+                Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Doing()}  ·  {clock.Elapsed.TotalSeconds:0}s{Strip(runStarted)}  ·  Esc to stop");
                 await Task.Delay(60);
             }
         }
         finally { run = null; Term.Status(""); lock (approvals) approvals.Clear(); }
         try { await work; } catch (OperationCanceledException) { } catch (Exception error) { failure ??= error; }
         Flush(ref shown);
+        ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
         Outcome(first, turns, clock.Elapsed, failure);
         OfferSuggestedNote();
+    }
+
+    /// <summary>The live strip on the status line: problems Mason caught, checks passing, speed and context use.</summary>
+    string Strip(DateTimeOffset since)
+    {
+        try
+        {
+            var parts = CodeRunStrip.Parts(session, ModelAbilities.CaughtSince(session, since).Count());
+            return parts.Length == 0 ? "" : "  ·  " + string.Join("  ·  ", parts);
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException) { return ""; }   // the engine changed a list while this thread read it
     }
 
     /// <summary>What the status line says: the model's streamed words, then the running tool, then the engine's own detail.</summary>
@@ -439,6 +458,8 @@ internal sealed partial class Interactive
         facts.Add(elapsed.TotalSeconds < 90 ? $"{elapsed.TotalSeconds:0}s" : $"{elapsed.TotalMinutes:0.#} min");
         if (context.Length > 0) facts.Add(context.Split(" · ")[0]);
         Term.Line("  " + state + Term.Paint(Term.Dim, "  ·  " + string.Join("  ·  ", facts)));
+        // What Mason caught during this request, per kind: "Mason caught 3: 2 loops stopped, 1 JavaScript error".
+        if (CodeRunStrip.CaughtLine(CodeCaught.LatestRequest(session).Select(c => c.Kind)) is { } caughtLine) Term.Line("  " + Term.Paint(Term.Accent, caughtLine));
         string detail = failure?.Message ?? (session.State == "Completed" || added.Any(t => t.Role == "assistant" && t.Text.Contains(session.Detail, StringComparison.Ordinal)) ? "" : session.Detail);
         void Explain(string text) { foreach (var line in Wrap(text, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line)); }
         // The model looped: the outcome line already says so; underneath, what happened and that it was the model's doing.
@@ -610,7 +631,7 @@ internal sealed partial class Interactive
             case "/import": Import(rest); return true;
             case "/schedule" or "/schedules": await Schedule(rest); return true;
             case "/generation": Generation(rest); return true;
-            case "/roles" or "/role": Roles(rest); return true;
+            case "/roles" or "/role": await Roles(rest); return true;
             case "/task" or "/tasks": TaskCommand(rest); return true;
             case "/experiment" or "/experiments": await Experiment(rest); return true;
             case "/milestone" or "/milestones": await Milestone(rest); return true;

@@ -6,8 +6,36 @@ using Mason.Code;
 
 namespace Mason;
 
-public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, IReviewPrediction, IProjectProbeReviewer
+public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, IReviewPrediction, IProjectProbeReviewer, ICodeVisualJudge
 {
+    bool? declaresVision;
+    /// <summary>Whether this model's server declares image input (llama.cpp GET /props → modalities.vision). Read once.</summary>
+    public async Task<bool> CanSeeImages(CancellationToken ct)
+    {
+        if (declaresVision is bool known) return known;
+        using var client = clientFactory?.Invoke() ?? new LocalAiClient();
+        var server = await client.ChatServer(profile, key, ct);
+        declaresVision = server.Vision;
+        return server.Vision;
+    }
+    public async Task<string?> VisualJudge(CancellationToken ct) => await CanSeeImages(ct) ? ModelIdentity : null;
+    sealed record JudgeReply(string Verdict, string Reason, string Missing);
+    /// <summary>A8: looks at the page picture and says whether it matches the request.</summary>
+    public async Task<CodeVisualVerdict> JudgePage(string request, IReadOnlyList<string> unverified, DesktopFrame frame, CancellationToken ct)
+    {
+        using var client = clientFactory?.Invoke() ?? new LocalAiClient();
+        var server = await client.ChatServer(profile, key, ct); Verify(server);
+        if (!server.Vision) throw new InvalidOperationException("The model's server does not declare image input.");
+        var schema = Shape(("verdict", EnumOf("yes", "no", "unsure")), ("reason", Str(300)), ("missing", Str(300)));
+        var messages = new[] { new AiMessage("system", CodeVisualCheck.System), new AiMessage("user", CodeVisualCheck.Prompt(request, unverified)) { Jpeg = frame.Image } };
+        var options = new ChatGenerationOptions { Temperature = 0, Reasoning = server.Reasoning ? "off" : "default", JsonOutput = true, ResponseSchema = JsonSerializer.SerializeToElement(schema), TimeoutMinutes = 3 };
+        var text = new StringBuilder();
+        var result = await client.StreamChat(profile, key, messages, 600, s => { text.Append(s); if (text.Length > 8000) throw new InvalidDataException("The visual check reply is too large."); }, ct, options: options, server: server);
+        InferenceCompleted?.Invoke(result);
+        if (result.FinishReason != "stop") throw new InvalidDataException("The visual check reply was incomplete.");
+        var reply = JsonSerializer.Deserialize<JudgeReply>(text.ToString(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? throw new InvalidDataException("The visual check returned nothing.");
+        return CodeVisualCheck.Normalize(new(reply.Verdict, reply.Reason, reply.Missing));
+    }
     public async Task<PixelDecision> See(string task,DesktopFrame frame,bool observeOnly,CancellationToken ct)
     {
         using var client=clientFactory?.Invoke()??new LocalAiClient();

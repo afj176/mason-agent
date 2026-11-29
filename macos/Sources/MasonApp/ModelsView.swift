@@ -8,6 +8,8 @@ struct ModelsView: View {
     @State private var graphicsNote: String?
     /// The model whose Ladder panel is open, in place of the page.
     @State private var opened: LocalModel?
+    /// Vision companion files are listed under their model; this shows them as rows of their own too.
+    @State private var showCompanions = false
 
     var body: some View {
         if let opened {
@@ -48,6 +50,7 @@ struct ModelsView: View {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
                 }
                 running
+                readiness
                 graphicsSection
                 runtime
                 local
@@ -113,6 +116,30 @@ struct ModelsView: View {
         }
     }
 
+    /// Per job, the best model here by its record, then by what it declares, and what is missing.
+    var readiness: some View {
+        Section2(title: "Agent readiness", note: "The best model on this Mac for each job, by how it has done here, then by what it declares.") {
+            ForEach(model.readiness, id: \.job) { row in
+                HStack {
+                    Text(row.job).frame(width: 130, alignment: .leading)
+                    if let best = row.best {
+                        Text(best).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text(row.missing ?? "").foregroundStyle(Brand.caution)
+                        Spacer()
+                        if row.missing == AgentReadiness.noImages {
+                            Button("Find one") { model.searchText = "vision"; model.search() }.disabled(model.modelBusy != nil)
+                                .help("Search Hugging Face for models that read images")
+                        }
+                    }
+                }
+                .font(.callout)
+            }
+        }
+    }
+
     var runtime: some View {
         Section2(title: "Runtime", note: "llama.cpp runs GGUF models. Mason can install the official build for this Mac, verified against its published SHA-256.") {
             HStack {
@@ -136,12 +163,16 @@ struct ModelsView: View {
                     Text("No model files were found. Search below, or let Mason suggest one that fits.").foregroundStyle(.secondary)
                 }
             }
-            ForEach(model.localModels) { item in
+            if model.localModels.contains(where: { $0.role == .projector }) {
+                Toggle("Show companion files", isOn: $showCompanions).toggleStyle(.checkbox).font(.callout)
+            }
+            ForEach(model.localModels.filter { showCompanions || $0.role != .projector }) { item in
                 HStack(alignment: .firstTextBaseline) {
                     Button { opened = item } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.name).fontWeight(item.startable ? .medium : .regular)
-                        Text(item.verdict).font(.caption).foregroundStyle(.secondary)
+                        // The card's specialty, when it declares one, says what the model is for ("OCR · reads images").
+                        Text(ModelAbilities.roleLabel(item, declared: model.fileDeclarations[item.path]) + (item.role == .vision ? " · + companion file" : "")).font(.caption).foregroundStyle(.secondary)
                         Text("\(item.size) · \(item.source)" + (item.startable && !MemoryFit.fits(weights: item.bytes) ? " · larger than the memory available" : ""))
                             .font(.caption).foregroundStyle(item.startable && !MemoryFit.fits(weights: item.bytes) ? Brand.caution : Color.secondary)
                     }
@@ -191,6 +222,11 @@ struct ModelsView: View {
                         Spacer()
                         Button("Back to Results") { model.repository = nil }
                     }
+                    if let declared = repository.declared {
+                        let group = ModelAbilities.hubGroup(declared)
+                        Text(group.source).font(.caption).foregroundStyle(.secondary)
+                        FlowChips(chips: group.chips)
+                    }
                     if repository.builds.isEmpty { Text("This repository has no single-file GGUF builds to download.").foregroundStyle(.secondary) }
                     ForEach(repository.builds, id: \.file) { build in
                         HStack {
@@ -212,6 +248,10 @@ struct ModelsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(result.id).fontWeight(result.isGGUF ? .medium : .regular)
                             Text(result.verdict).font(.caption).foregroundStyle(.secondary)
+                            if let declared = result.declared {
+                                let group = ModelAbilities.hubGroup(declared)
+                                Text(group.source + ": " + group.chips.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
                         }
                         Spacer()
                         Text("\(result.downloads) downloads").font(.caption).foregroundStyle(.secondary)

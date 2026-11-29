@@ -38,6 +38,10 @@ public sealed class CodeAcceptancePlan
     public int? FirstActivity { get; set; }
     public string? VerifiedRevision { get; set; }
     public string? VisualRevision { get; set; }
+    /// <summary>The visual check on <see cref="VisualRevision"/>: yes, no, unsure or skipped (no model reads images).</summary>
+    public string? VisualVerdict { get; set; }
+    public string? VisualReason { get; set; }
+    public string? VisualJudgeModel { get; set; }
     public bool LiteralRequirements {get;set;}
     public string? IndependentReviewPage {get;set;}
     public bool Storefront {get;set;}
@@ -51,8 +55,13 @@ public sealed class CodeAcceptancePlan
     public Dictionary<string,string> TestHashes { get; set; } = [];
     public List<AcceptanceResult> Results { get; set; } = [];
     public string? ContractHash { get; set; }
+    /// <summary>Requirements (1-based units) the newest request of this task added; empty when the task has one request.</summary>
+    public List<int> LatestUnits { get; set; } = [];
+    /// <summary>Earlier checks a later request replaced, shown in the receipt.</summary>
+    public List<string> Superseded { get; set; } = [];
     public CodeAcceptancePlan Continue() => new() { TaskId=TaskId,FirstActivity=FirstActivity,Request=Request,Units=[..Units],
-        Checks=[..Checks],ContractHash=ContractHash,LiteralRequirements=LiteralRequirements,IndependentReviewPage=IndependentReviewPage,Storefront=Storefront,ProjectTests=new(ProjectTests),TestHashes=new(TestHashes) };
+        Checks=[..Checks],ContractHash=ContractHash,LiteralRequirements=LiteralRequirements,IndependentReviewPage=IndependentReviewPage,Storefront=Storefront,ProjectTests=new(ProjectTests),TestHashes=new(TestHashes),
+        LatestUnits=[..LatestUnits],Superseded=[..Superseded] };
 
     public void Append(CodeAcceptancePlan next)
     {
@@ -61,10 +70,12 @@ public sealed class CodeAcceptancePlan
         if(ContractHash!=null && next.ContractHash!=null && ContractHash!=next.ContractHash) throw new InvalidOperationException("The pinned acceptance contract changed. Start a new task to adopt it.");
         foreach(var pair in next.TestHashes)
             if(TestHashes.TryGetValue(pair.Key,out var hash) && hash!=pair.Value) throw new InvalidOperationException("Pinned acceptance test changed: "+pair.Key);
+        LatestUnits=[];
         for(int i=0;i<next.Units.Length;i++)
         {
             var index=Array.IndexOf(Units,next.Units[i]);
             if(index<0) {index=Units.Length;Units=[..Units,next.Units[i]];}
+            LatestUnits.Add(index+1);
             var fresh=next.Checks.Where(c=>c.Unit==i+1).Select(c=>c with {Unit=index+1}).ToArray();
             if((next.LiteralRequirements || next.ContractHash!=null) && fresh.Length>0 && fresh.All(c=>c.Kind!="unverified"))
                 Checks.RemoveAll(c=>c.Unit==index+1 && c.Kind=="unverified");
@@ -230,7 +241,8 @@ public static class CodeAcceptance
                 }
                 if (browser && c.Kind is not ("browser_layout" or "browser_canvas") && Regex.IsMatch(c.Expected ?? "", @"^(?:visible|true|passed|successfully displayed)$",RegexOptions.IgnoreCase) &&
                     !unit.Contains("\""+c.Expected+"\"",StringComparison.OrdinalIgnoreCase)) valid = false;
-                bool interaction = Regex.IsMatch(unit, @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
+                // Quoted text is what the page should say ("Tap counter"), not an action the user takes.
+                bool interaction = Regex.IsMatch(Regex.Replace(unit, @"""[^""]*""|“[^”]*”|'[^'\r\n]+'", ""), @"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b", RegexOptions.IgnoreCase);
                 if(browser && !exact.Contains(c) && !BrowserContract.CoversBehavior(unit,c.Steps??[]))valid=false;
                 if (!valid || c.Application!=null || !(page || document || test) || interaction && c.Kind is not ("browser_click" or "browser_flow") || c.Kind == "browser_click" && string.IsNullOrWhiteSpace(c.Target))
                     plan.Checks.Add(new(i+1, c.Feature ?? unit, "unverified", "", "", c.Kind == "unverified" && !string.IsNullOrWhiteSpace(c.Expected) ? c.Expected : reason));
@@ -244,9 +256,21 @@ public static class CodeAcceptance
                     plan.Checks.Add(new(i+1, plan.Units[i],"unverified","","",$"No acceptance assertion covers the requested literal '{literal}'."));
             }
         }
+        // A requirement that already has a check Mason can run is covered: the planner's "needs a measurable criterion"
+        // placeholder for it would only fail a working page. Notes that name a specific gap stay.
+        for (int u = 1; u <= plan.Units.Length; u++)
+            if (plan.Checks.Any(c => c.Unit == u && c.Kind != "unverified"))
+                plan.Checks.RemoveAll(c => c.Unit == u && c.Kind == "unverified" && (c.Expected == reason || c.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal)));
+        // The same observation planned under several requirements is checked once.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        plan.Checks = plan.Checks.Where(c => c.Kind == "unverified" || seen.Add(c.Kind + "|" + c.Path + "|" + c.Target + "|" + c.Expected + "|" + JsonSerializer.Serialize(c.Steps))).ToList();
         plan.LiteralRequirements=exact.Count==plan.Units.Length && plan.Checks.Count==exact.Count && plan.Checks.All(exact.Contains);
         return plan;
     }
+
+    /// <summary>How many clicks a click check makes: a bare number 2–20 as the expected result is a count reached by that many clicks.</summary>
+    public static int ClicksFor(string expected) =>
+        int.TryParse(expected.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) && n is >= 2 and <= 20 ? n : 1;
 
     // For fully specified observable requirements bind the user's literal directly. Anchor the
     // entire clause so an additional condition can never disappear into a loosely matched prefix.
@@ -356,10 +380,63 @@ public static class CodeAcceptance
             plan.Results=plan.Checks.Select(c=>new AcceptanceResult(c,false,"Workspace inputs changed during verification. Rerun against the current revision.")).ToList();
             return;
         }
+        Supersede(plan);
         plan.VerifiedRevision=revision;
     }
-    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(r =>
-        $"{(r.Passed ? "PASS" : "UNVERIFIED")} · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}"));
+    /// <summary>One line per result. PASS and FAIL are checks that ran; FAIL says what was expected and what was observed.
+    /// UNVERIFIED is kept for a check that could not be run at all.</summary>
+    public static string Receipt(CodeAcceptancePlan plan) => string.Join("\n", plan.Results.Select(ReceiptLine).Concat(plan.Superseded.Select(s => "REPLACED · " + s + " · by a later request")));
+
+    /// <summary>A later request in the same task changed a requirement ("change the heading to …"): the earlier check of the
+    /// same kind, page and control now fails while the newer one passes. That is shown by observation, not guessed from words,
+    /// so the earlier check is retired instead of being handed back for repair (which would undo the requested change).
+    /// Only kinds a page answers once are covered: a heading, a click on one control, a document's text.</summary>
+    internal static void Supersede(CodeAcceptancePlan plan)
+    {
+        if (plan.LatestUnits.Count == 0) return;
+        bool Latest(AcceptanceCheck c) => plan.LatestUnits.Contains(c.Unit);
+        var passing = plan.Results.Where(r => r.Passed && Latest(r.Check)).Select(r => r.Check).ToArray();
+        var replaced = plan.Results.Where(r => !r.Passed && !Latest(r.Check) && Ran(r) && r.Check.Kind is "browser_heading" or "browser_click" or "document_text" &&
+            passing.Any(n => n.Kind == r.Check.Kind && n.Path.Equals(r.Check.Path, StringComparison.OrdinalIgnoreCase) && n.Target == r.Check.Target && n.Expected != r.Check.Expected))
+            .Select(r => r.Check).ToList();
+        if (replaced.Count == 0) return;
+        plan.Checks.RemoveAll(replaced.Contains);
+        plan.Results.RemoveAll(r => replaced.Contains(r.Check));
+        plan.Superseded.AddRange(replaced.Select(c => $"{c.Feature} [{c.Kind}] · expected: {c.Expected}"));
+    }
+    internal static string ReceiptLine(AcceptanceResult r)
+    {
+        if (r.Passed) return $"PASS · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}";
+        if (!Ran(r)) return $"UNVERIFIED · {r.Check.Feature} [{r.Check.Kind}] · {r.Detail}";
+        var expected = r.Check.Kind switch
+        {
+            "browser_click" => $"clicking '{r.Check.Target}' shows '{r.Check.Expected}'",
+            "browser_flow" => "every step of the scenario passes",
+            "python_test" => $"{r.Check.Expected} passes",
+            _ => r.Check.Expected
+        };
+        // A browser failure's detail starts "<path> · <expected> · <what happened>"; keep only what happened after the page.
+        var observed = r.Detail;
+        var lead = r.Check.Path + " · " + r.Check.Expected + " · ";
+        if (r.Check.Path.Length > 0 && observed.StartsWith(lead, StringComparison.Ordinal)) observed = r.Check.Path + " · " + observed[lead.Length..];
+        else if (r.Check.Kind == "browser_click" && observed.StartsWith(r.Check.Path + " · click '", StringComparison.Ordinal))
+        {
+            int cut = observed.IndexOf(" · ", r.Check.Path.Length + 3, StringComparison.Ordinal);
+            if (cut > 0) observed = r.Check.Path + observed[cut..];
+        }
+        return $"FAIL · {r.Check.Feature} [{r.Check.Kind}] · expected: {expected} · observed: {observed}";
+    }
+    /// <summary>False for a requirement no check covers and for a check that needs permission it did not get.</summary>
+    internal static bool Ran(AcceptanceResult r) => r.Check.Kind != "unverified" &&
+        !r.Detail.StartsWith("Browser verification requires Auto or approval", StringComparison.Ordinal) &&
+        !r.Detail.StartsWith("Use Auto to run this isolated Python acceptance check", StringComparison.Ordinal);
+    /// <summary>An unverified requirement a model that looked at the page can settle: the judge is given the whole request and
+    /// these requirements by name, so its "yes" covers them (as on macOS and Linux). A planning attempt that never reached a
+    /// model is not a requirement anyone looked at, so it stays.</summary>
+    internal static bool Visual(AcceptanceCheck check) => check.Kind == "unverified" && !check.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal);
+    /// <summary>The result for an unverified visual requirement that a model looked at and accepted.</summary>
+    internal static AcceptanceResult Looked(AcceptanceCheck check, string judge, string reason) =>
+        new(check, true, $"checked by looking · {judge} looked at the page at 1280px and said it matches: {reason}");
     internal static string Describe(AcceptanceCheck check)
     {
         if(check.Kind!="browser_flow" || check.Steps==null)return JsonSerializer.Serialize(check);

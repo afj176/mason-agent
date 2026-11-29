@@ -61,8 +61,31 @@ public struct Workspace {
             || secretSuffixes.contains { lower.hasSuffix($0) }
     }
 
+    /// The project-relative path for the ways small models name the project itself: "/", "/workspace",
+    /// "/workspace/<rest>", "./", the absolute project folder and "<project folder>/<rest>". nil for any other path,
+    /// which is then taken as written (and anything else absolute is refused).
+    public func alias(_ path: String) -> String? {
+        let given = path.trimmingCharacters(in: .whitespaces)
+        if given == "/" || given == "/workspace" || given == "/workspace/" || given == "./" { return "." }
+        if given.hasPrefix("/workspace/") { return Workspace.rest(given.dropFirst("/workspace/".count)) }
+        var bases = [root.path]
+        // macOS names temporary folders both with and without /private.
+        if root.path.hasPrefix("/private/") { bases.append(String(root.path.dropFirst("/private".count))) }
+        for base in bases {
+            if given == base || given == base + "/" { return "." }
+            if given.hasPrefix(base + "/") { return Workspace.rest(given.dropFirst(base.count + 1)) }
+        }
+        return nil
+    }
+
+    static func rest(_ rest: Substring) -> String {
+        let trimmed = rest.drop { $0 == "/" }
+        return trimmed.isEmpty ? "." : String(trimmed)
+    }
+
     /// The file URL for a project-relative path, or an error when the path leaves the project or names excluded content.
-    public func resolve(_ relative: String) throws -> URL {
+    public func resolve(_ given: String) throws -> URL {
+        let relative = alias(given) ?? given
         let shown = relative.count > 160 ? String(relative.prefix(160)) + "…" : relative
         guard !relative.isEmpty, relative.count <= 1000, !relative.hasPrefix("/"), !relative.hasPrefix("~"),
               !relative.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -126,7 +149,8 @@ public struct Workspace {
 
     /// Project-relative file paths in a stable order, skipping excluded folders. `truncated` is true when the limit cut the listing.
     public func files(under relative: String = ".", limit: Int = 2000) throws -> (paths: [String], truncated: Bool) {
-        let start = relative == "." || relative.isEmpty ? root : try resolve(relative)
+        let named = alias(relative) ?? relative
+        let start = named == "." || named.isEmpty ? root : try resolve(named)
         var found: [String] = []
         // Each folder travels with its project-relative prefix, so the result never depends on how the system spells the root.
         let startPrefix = start.path == root.path ? "" : String(start.path.dropFirst(root.path.count + 1)) + "/"

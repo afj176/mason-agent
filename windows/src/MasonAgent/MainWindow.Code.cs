@@ -49,7 +49,7 @@ public sealed partial class MainWindow
         CodeProject? project = store.SelectedProject;
         const double projectPanelWidth=232;
         ReviewDesk? reviewDesk = null;
-        HyperlinkButton contextLink = null!;
+        HyperlinkButton contextLink = null!; int runPeakPrompt = 0; TextBlock liveStrip = null!;
         TextBox draft = null!;
         ComboBox reasoning = null!; Segmented agentMode = null!;
         var approvalHost = new ContentControl();
@@ -337,7 +337,9 @@ public sealed partial class MainWindow
         composerHint.MaxLines = 1; composerHint.TextTrimming = TextTrimming.CharacterEllipsis;
         followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
         followUpButtons.Visibility=Visibility.Collapsed;
-        var composerFooter = Toolbar(composerHint, contextLink, Row(followUpButtons,send));
+        // C2: the live strip beside the context counter: problems Mason caught, checks passing and speed.
+        liveStrip = new TextBlock { Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
+        var composerFooter = Toolbar(composerHint, Row(liveStrip, contextLink), Row(followUpButtons,send));
         reviewButton.HorizontalAlignment = HorizontalAlignment.Left;
         reviewButton.Visibility = Visibility.Collapsed;
         var composerBody = Stack(commandNotice, references, reviewButton, draft, composerTools, composerFooter);
@@ -1040,6 +1042,7 @@ public sealed partial class MainWindow
                             try { CodeToolRows.Switch(Store.Root, owner.Workspace, row, toggle.IsOn); }
                             catch (Exception error) { state.Text = error.Message; }
                             DispatcherQueue.TryEnqueue(RenderTools);
+                            if (toggle.IsOn && row.Kind == CodeToolRowKind.BuiltIn && row.Tools?.Any(t => t is "computer_use" or "desktop_visual") == true) _ = ExplainLooking(owner, "computerUse");
                         };
                         control = toggle;
                     }
@@ -1049,6 +1052,14 @@ public sealed partial class MainWindow
                 }
             }
             AutomationProperties.SetName(toolsChip, "What Mason can use · Tools " + toolsCount.Text);
+        }
+        // B6: computer use and visual checks need a model that reads images. The one that looks is the session's visual
+        // role, else the coding model; "Use" makes another model the visual role for this session.
+        async Task ExplainLooking(CodeSession owner, string job)
+        {
+            List<AiEndpointProfile> saved; try { saved = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { saved = []; }
+            var looking = owner.VisualModel is { } id ? saved.FirstOrDefault(p => p.Id == id) ?? SelectedChatProfile(profiles) : SelectedChatProfile(profiles);
+            await ExplainImages(looking, job, chosen => { owner.VisualModel = chosen.Id; store.Save(owner); state.Text = chosen.DisplayName + " now looks at pages and windows for this session."; });
         }
         async Task OpenAddTools(MainWindow.AddToolsSection section)
         {
@@ -1085,7 +1096,10 @@ public sealed partial class MainWindow
                         switch (request.Verb)
                         {
                             case "list": Show(CodeToolRows.Render(CodeToolRows.Groups(Store.Root, owner))); break;
-                            case "on" or "off": Show(CodeToolRows.SwitchCommand(Store.Root, owner, request.Target!, request.Verb == "on")); CountTools(); break;
+                            case "on" or "off":
+                                Show(CodeToolRows.SwitchCommand(Store.Root, owner, request.Target!, request.Verb == "on")); CountTools();
+                                if (request.Verb == "on" && request.Target is "browser" or "computer_use" or "desktop" or "desktop_visual") _ = ExplainLooking(owner, "computerUse");
+                                break;
                             default:
                                 if (request.Target == null) { Show(CodeToolRows.AddList()); break; }
                                 Clear();
@@ -1360,10 +1374,12 @@ public sealed partial class MainWindow
             void AddTurnEvidence()
             {
                 if (requestTurn?.Acceptance is not { Checks.Count: > 0 } plan) return;
-                if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != plan.VerifiedRevision ||
+                bool checksRunning = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user") && session.State is "Running" or "Awaiting review";
+                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "");
+                if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != checksRevision ||
                     !plan.Checks.SequenceEqual(cached.Checks) || !plan.Results.SequenceEqual(cached.Results))
-                    evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), plan.VerifiedRevision,
-                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View()));
+                    evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), checksRevision,
+                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning));
                 transcript.Children.Add(cached.View.Layout);
             }
             for (int index = 0; index < session.Turns.Count; index++)
@@ -1616,7 +1632,18 @@ public sealed partial class MainWindow
         }
         void ContextLabel()
         {
+            if (liveOwner != null && liveOwner == session && session.PromptTokens is int seen) runPeakPrompt = Math.Max(runPeakPrompt, seen);
             contextLink.Content = session?.PromptTokens is int used && session.ContextTokens is int limit ? $"{used:N0} / {limit:N0}" : "Context";
+            try
+            {
+                var strip = session == null ? [] : CodeRunStrip.Parts(session, CodeCaught.LatestRequest(session).Count, context: false);
+                liveStrip.Text = string.Join(" · ", strip); liveStrip.Visibility = strip.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                AutomationProperties.SetName(liveStrip, liveStrip.Text);
+                if (session != null && CodeCaught.LatestRequest(session) is { Count: > 0 } caught)
+                    ToolTipService.SetToolTip(liveStrip, string.Join(Environment.NewLine, CodeCaught.Breakdown(caught).Select(b => CodeRunStrip.Phrase(b.Kind, b.Count))));
+                else ToolTipService.SetToolTip(liveStrip, null);
+            }
+            catch (InvalidOperationException) { /* the engine changed a list while the strip read it; the next refresh redraws it */ }
             ToolTipService.SetToolTip(contextLink, ContextCaption(session) + " · inspect retained checkpoints or compact manually");
         }
 
@@ -1757,6 +1784,8 @@ public sealed partial class MainWindow
             notesTray.Close();
             followTail = true; pendingTranscriptTail = true;
             var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable();
+            // The model's record (model-records.json) gets this run when it ends, however it ends.
+            int firstActivity = active.Activities.Count; var runStarted = DateTimeOffset.UtcNow; string? runFailure = null; runPeakPrompt = 0;
             try
             {
                 var model = SessionModels(active, profile, value => context.Text = value, value => { active.Detail = value; if (active == session) state.Text = value; });
@@ -1777,8 +1806,8 @@ public sealed partial class MainWindow
                 }
                 catch (Exception error) { fileState.Text = "File listing refresh failed · " + error.Message; }
             }
-            catch (Exception error) { state.Text = error.Message; }
-            finally { submittedDraft=null;liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (aiOperation == cancellation) aiOperation = null; Enable(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood(); footerText.Text = (project?.Name??Path.GetFileName(active.Workspace)) + " · Session saved locally"; Save(); }
+            catch (Exception error) { state.Text = error.Message; runFailure = error.Message; }
+            finally { var recordPeak = runPeakPrompt; _ = Task.Run(() => ModelAbilities.RecordRun(active, profile, firstActivity, runStarted, recordPeak, runFailure)); submittedDraft=null;liveEngine=null;liveOwner=null;RenderReferences();codeOperation = null; if (aiOperation == cancellation) aiOperation = null; Enable(); updating = true; draft.Text = active.Draft; RenderProjects(); updating = false; ShowMood(); footerText.Text = (project?.Name??Path.GetFileName(active.Workspace)) + " · Session saved locally"; Save(); }
         }
     }
 }

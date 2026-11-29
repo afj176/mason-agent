@@ -65,9 +65,9 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         job.Collected=true;
         try{
             var result=await job.Task;
-            if(result.ExitCode==0&&!result.Truncated)unverified.Remove(job.Key);
+            if(result.ExitCode==0)unverified.Remove(job.Key);
             else unverified[job.Key]="Command failed";
-            return new(JsonSerializer.Serialize(new{id,state="Exited",result.ExitCode,result.Output,result.Truncated}),Failed:result.ExitCode!=0||result.Truncated);
+            return new(JsonSerializer.Serialize(new{id,state="Exited",result.ExitCode,result.Output,result.Truncated}),Failed:result.ExitCode!=0);
         }catch(OperationCanceledException)when(stop&&!ct.IsCancellationRequested){if(unverified.GetValueOrDefault(job.Key)=="Outcome pending")unverified.Remove(job.Key);return new(JsonSerializer.Serialize(new{id,state="Stopped"}));}
     }
     public bool NeedsCollection=>jobs.Values.Any(j=>!j.Collected);

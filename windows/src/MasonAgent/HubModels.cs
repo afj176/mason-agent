@@ -15,6 +15,8 @@ public sealed record HubModel(string Id, string Task, string[] Tags, long Downlo
     public long Parameters { get; init; }
     public long Likes { get; init; }
     public bool Gated { get; init; }
+    /// <summary>What the Hugging Face entry declares (gguf.total, gguf.context_length, gguf.chat_template, pipeline tag, card tags).</summary>
+    public Mason.Code.ModelDeclaration? Declared { get; init; }
     public string Name => Id.Split('/').Last();
     public string Publisher => Id.Contains('/') ? Id.Split('/')[0] : "";
     public string Format => Tags.Contains("gguf") ? "GGUF" : Tags.Contains("mlx") || Library == "mlx" ? "MLX" : Tags.Contains("safetensors") ? "Safetensors" : Tags.Contains("onnx") ? "ONNX" : "Inspect files";
@@ -32,7 +34,12 @@ public sealed record HubVariant(string Name, string Format, HubFile[] Files, str
     public string Quality => ModelCompatibility.QuantQuality(Name);
     public override string ToString() => Name + " · " + HubFormat.Size(Bytes) + (Quality.Length > 0 ? " · " + Quality : "");
 }
-public sealed record HubRepository(string Id, string Revision, string License, bool Gated, HubVariant[] Variants);
+public sealed record HubRepository(string Id, string Revision, string License, bool Gated, HubVariant[] Variants)
+{
+    /// <summary>The card's pipeline_tag and tags, saved with a download so the library can show what the card declares.</summary>
+    public string PipelineTag { get; init; } = "";
+    public string[] Tags { get; init; } = [];
+}
 public static class HubFormat
 {
     public static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.0} GiB" : bytes >= 1L << 20 ? $"{bytes / 1048576d:0.0} MiB" : $"{bytes:N0} B";
@@ -160,7 +167,7 @@ public sealed class HubClient : IDisposable
         if (architecture.Length == 0 && config.ValueKind == JsonValueKind.Object) architecture = String(config, "model_type");
         bool gated = m.TryGetProperty("gated", out var gate) && gate.ValueKind is not (JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined);
         return new(m.GetProperty("id").GetString()!, String(m, "pipeline_tag"), tags, m.TryGetProperty("downloads", out var d) && d.ValueKind == JsonValueKind.Number ? d.GetInt64() : 0, String(m, "lastModified"))
-        { Library = String(m, "library_name"), Architecture = architecture, Parameters = Math.Max(Long(gguf, "total"), Long(tensors, "total")), Likes = m.TryGetProperty("likes", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt64() : 0, Gated = gated };
+        { Library = String(m, "library_name"), Architecture = architecture, Parameters = Math.Max(Long(gguf, "total"), Long(tensors, "total")), Likes = m.TryGetProperty("likes", out var l) && l.ValueKind == JsonValueKind.Number ? l.GetInt64() : 0, Gated = gated, Declared = Mason.Code.ModelDeclaration.FromHub(m) };
     }
     static string String(JsonElement e, string key) => e.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : "";
     /// <summary>Plain-text model card for the inspector. Front matter, HTML, images and link targets are dropped.</summary>
@@ -180,6 +187,14 @@ public sealed class HubClient : IDisposable
         text = Regex.Replace(text, @"\[([^\]]+)\]\([^)]*\)", "$1");
         text = Regex.Replace(text, @"\n{3,}", "\n\n");
         return text.Trim();
+    }
+    /// <summary>B1b: the entry's declarations before any download (GET /api/models/ID?expand[]=gguf&amp;expand[]=pipeline_tag&amp;expand[]=tags).</summary>
+    public async Task<Mason.Code.ModelDeclaration> Declared(string id, CancellationToken ct)
+    {
+        HubFormat.Repo(id);
+        var result = await Json(new Uri("https://huggingface.co/api/models/" + id + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags"), ct).ConfigureAwait(false);
+        using var doc = result.Document;
+        return Mason.Code.ModelDeclaration.FromHub(doc.RootElement);
     }
     public async Task<HubRepository> Inspect(string id, CancellationToken ct)
     {
@@ -218,7 +233,9 @@ public sealed class HubClient : IDisposable
             if(required.Length==0||required.Any(p=>p.Contains('/')||!p.EndsWith(".safetensors",StringComparison.Ordinal)||!files.Any(f=>f.Path==p)))throw new InvalidDataException("Safetensors index references missing or unsupported weight files.");
             variants=variants.Select(v=>v.Format!="Safetensors"?v:v with{Files=v.Files.Where(f=>!f.Path.EndsWith(".safetensors",StringComparison.OrdinalIgnoreCase)||required.Contains(f.Path)).ToArray()}).ToArray();
         }
-        return new(id,revision,string.IsNullOrEmpty(license)?"Not declared · review model card":license,gated,variants);
+        string pipeline = String(doc.RootElement, "pipeline_tag");
+        string[] tags = doc.RootElement.TryGetProperty("tags", out var tagList) && tagList.ValueKind == JsonValueKind.Array ? tagList.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.String).Select(t => t.GetString()!).Where(t => t.Length < 100).Take(80).ToArray() : [];
+        return new(id,revision,string.IsNullOrEmpty(license)?"Not declared · review model card":license,gated,variants){PipelineTag=pipeline,Tags=tags};
     }
     public static HubVariant[] Variants(IEnumerable<HubFile> source)
     {

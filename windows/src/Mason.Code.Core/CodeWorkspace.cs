@@ -60,8 +60,28 @@ public sealed class CodeWorkspace
     }
     [StructLayout(LayoutKind.Sequential)] struct FileInformation { public uint Attributes; public System.Runtime.InteropServices.ComTypes.FILETIME Created,Accessed,Written; public uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow; }
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(IntPtr file,out FileInformation information);
+    /// <summary>Paths small models send for the project: "/", "/workspace", "/workspace/REST", the absolute project folder and
+    /// "ABSOLUTE/REST". Returns the workspace-relative form ("." or REST), or null when the path is not one of these.</summary>
+    public string? Alias(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.Length > 1000) return null;
+        var p = path.Trim().Replace('\\', '/');
+        string? rest = null;
+        if (p is "/" or "/workspace" or "/workspace/") rest = ".";
+        else if (p.StartsWith("/workspace/", StringComparison.Ordinal)) rest = p["/workspace/".Length..];
+        else
+        {
+            var root = Root.Replace('\\', '/').TrimEnd('/');
+            if (p.Equals(root, comparison) || p.Equals(root + "/", comparison)) rest = ".";
+            else if (p.StartsWith(root + "/", comparison)) rest = p[(root.Length + 1)..];
+        }
+        if (rest == null) return null;
+        rest = rest.TrimStart('/');
+        return rest.Length == 0 ? "." : rest;
+    }
     public string Resolve(string relative, bool directory = false)
     {
+        relative = Alias(relative) ?? relative;
         string DisplayPath() => JsonSerializer.Serialize(relative is { Length: > 160 } ? relative[..160] + "…" : relative);
         if (string.IsNullOrWhiteSpace(relative) || relative.Length > 1000 || System.IO.Path.IsPathRooted(relative) || relative.Contains(':') || relative.Any(char.IsControl))
             throw new CodeWorkspacePathException($"Rejected workspace path {DisplayPath()}. Use a relative workspace path without a drive, stream or device prefix.");
@@ -80,6 +100,7 @@ public sealed class CodeWorkspace
     public string Relative(string full) => System.IO.Path.GetRelativePath(Root, full).Replace('\\', '/');
     internal string ResolveAgentCreate(string relative, bool directory)
     {
+        relative = Alias(relative) ?? relative;
         var full = Resolve(relative);
         var parts = relative.Replace('\\', '/').Split('/', 2);
         var first = parts[0];
@@ -110,7 +131,7 @@ public sealed class CodeWorkspace
             { throw new FileNotFoundException($"Workspace file {JsonSerializer.Serialize(Relative(full))} was not found. Consult the workspace inventory for its relative path.", relative, error); }
         }
         using var input = Open();
-        if (input.Length > FileLimit) throw new InvalidDataException("File exceeds the 128 KiB text-file limit. Open it in your editor.");
+        if (input.Length > FileLimit) throw new InvalidDataException($"{Relative(full)} is larger than 128 KiB, so read_file cannot return it whole. Read it in parts with read_lines start=1 count=200.");
         using var buffer = new MemoryStream(); input.CopyTo(buffer); var bytes = buffer.ToArray();
         if (bytes.Length > FileLimit || bytes.Contains((byte)0)) throw new InvalidDataException("File is too large or is binary.");
         var bom = bytes.AsSpan().StartsWith(new byte[] { 239, 187, 191 });
@@ -171,7 +192,10 @@ public sealed class CodeWorkspace
             page=search.Next(page.Cursor,default);
         }
     }
-    public string Instructions(string relative = "AGENTS.md")
+    /// <summary>AGENTS.md files in folders below the project root that apply to a path. The root file is already in the system prompt.</summary>
+    public string NestedInstructions(string relative) => Instructions(relative, includeRoot: false);
+    public string Instructions(string relative = "AGENTS.md") => Instructions(relative, includeRoot: true);
+    string Instructions(string relative, bool includeRoot)
     {
         var full = Resolve(relative); var current = Directory.Exists(full) ? full : System.IO.Path.GetDirectoryName(full)!;
         var folders = new List<string>();
@@ -179,6 +203,7 @@ public sealed class CodeWorkspace
         var text = new StringBuilder();
         foreach (var folder in folders.AsEnumerable().Reverse())
         {
+            if (!includeRoot && folder.Equals(Root, comparison)) continue;
             var path = System.IO.Path.Combine(folder, "AGENTS.md"); if (!File.Exists(path)) continue;
             var file = Read(Relative(path)); if (text.Length + file.Content.Length > 16_000) throw new InvalidDataException("Applicable AGENTS.md instructions exceed 16,000 characters; choose a smaller scope.");
             text.AppendLine("--- " + file.Path + " ---").AppendLine(file.Content);
@@ -195,7 +220,7 @@ public sealed class CodeWorkspace
     public CodeFile ApplyEdits(string relative, string expected, IReadOnlyList<CodeReplacement> edits, Action<CodeFile, string> beforeWrite,Action<CodeFile,string>? onCommit=null)
     {
         var file = Read(relative);
-        if (!file.Sha256.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new CodeStaleEditException("File changed since the last read. Read it again; nothing was overwritten.");
+        if (!file.Sha256.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new CodeStaleEditException(StaleMessage(file));
         if (edits.Count is < 1 or > 32) throw new ArgumentException("Apply 1–32 replacements per file.");
         var regions = new List<(int At, CodeReplacement Edit)>();
         // Models write "\n" line endings, but Windows checkouts are often CRLF. When a replacement only fails
@@ -208,8 +233,11 @@ public sealed class CodeWorkspace
         foreach (var edit in edits)
         {
             int at = file.Content.IndexOf(edit.OldText, StringComparison.Ordinal);
-            if (edit.OldText.Length == 0 && (file.Content.Length > 0 || edits.Count > 1) || at < 0 || edit.OldText.Length > 0 && file.Content.IndexOf(edit.OldText, at + edit.OldText.Length, StringComparison.Ordinal) >= 0)
-                throw new CodeSnippetMismatchException("Each old_text must match exactly once in the original file; use larger unique context.");
+            if (edit.OldText.Length == 0 && (file.Content.Length > 0 || edits.Count > 1))
+                throw new CodeSnippetMismatchException($"old_text is empty, but {file.Path} is not. Copy the exact text to replace from the file.");
+            if (at < 0) throw new CodeSnippetMismatchException(NotFoundMessage(file.Path, edit.OldText));
+            if (edit.OldText.Length > 0 && Occurrences(file.Content, edit.OldText) is > 1 and var places)
+                throw new CodeSnippetMismatchException($"old_text matches {places} places in {file.Path}. Include more of the surrounding lines so it matches exactly one place.");
             regions.Add((at, edit));
         }
         regions.Sort((a, b) => a.At.CompareTo(b.At));
@@ -228,6 +256,23 @@ public sealed class CodeWorkspace
         stream.Position = 0; stream.Write(bytes); stream.SetLength(bytes.Length); stream.Flush(true);
         return new(file.Path, content, CodeProtocol.Hash(bytes), file.Bom);
     }
+    static int Occurrences(string text, string part)
+    {
+        int count = 0;
+        for (int i = text.IndexOf(part, StringComparison.Ordinal); i >= 0; i = text.IndexOf(part, i + part.Length, StringComparison.Ordinal)) count++;
+        return count;
+    }
+    /// <summary>True when every nonblank line of a snippet starts with a line number such as "12\t" or "12: ", copied from a numbered read.</summary>
+    internal static bool LineNumbered(string text)
+    {
+        var lines = text.ReplaceLineEndings("\n").Split('\n').Where(l => l.Trim().Length > 0).ToArray();
+        return lines.Length > 0 && lines.All(l => System.Text.RegularExpressions.Regex.IsMatch(l, @"^\s*\d+(?:\t|: |\s*\|\s)"));
+    }
+    internal static string NotFoundMessage(string path, string oldText) => LineNumbered(oldText)
+        ? $"old_text was not found in {path}: old_text starts with line numbers from read_file; copy the text without them."
+        : $"old_text was not found in {path}. Read the file again and copy the exact text to replace, including spaces and line breaks.";
+    internal static string StaleMessage(CodeFile current) =>
+        $"{current.Path} changed since you read it, so expected_sha256 no longer matches. Its current sha256 is {current.Sha256}. Read it again before editing; nothing was overwritten.";
     public string CreateDirectory(string relative) => CreateDirectory(relative, out _);
 
     internal string CreateDirectory(string relative, out bool created)
@@ -242,7 +287,9 @@ public sealed class CodeWorkspace
     public CodeFile Create(string relative, string content,Action? onCommit=null)
     {
         var path = Resolve(relative); var parent = System.IO.Path.GetDirectoryName(path)!;
-        if (!Directory.Exists(parent)) throw new DirectoryNotFoundException("Create files in an existing directory in this first release.");
+        // Missing parent folders inside the workspace are created, as macOS and Linux write_file do. Resolve has already
+        // refused excluded names, links and anything outside the workspace.
+        if (!Directory.Exists(parent)) { Directory.CreateDirectory(parent); CheckLinks(parent); }
         if (File.Exists(path))
             throw new IOException($"File {JsonSerializer.Serialize(Relative(path))} already exists. Its contents were preserved. If the file still needs changes, use read_file and edit the current version. Otherwise continue or finish the request.");
         var bytes = Bytes(content, false);

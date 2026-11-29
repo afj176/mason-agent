@@ -8,7 +8,20 @@ internal static class ModelBenchmark
     static readonly JsonSerializerOptions Json=new(){WriteIndented=true};
     static readonly string[] Cases=["working","products","discount","order","fresh","existing","multifile","interrupted"];
     sealed record Trial(string Scenario,int Repetition,string State,bool OraclePass,bool Completed,bool Correct,int Calls,
-        long? PromptTokens,long? OutputTokens,double Seconds,int Tools,string[] FailedFeatures,string Detail);
+        long? PromptTokens,long? OutputTokens,double Seconds,int Tools,string[] FailedFeatures,string Detail)
+    {
+        public bool Assists {get;init;}=true;
+        public int Caught {get;init;}
+    }
+    /// <summary>MASON_BENCHMARK_ASSISTS: on (default), off, or both to measure what Mason's assists add for this model.</summary>
+    internal static bool[] AssistModes(string? setting)=>(setting??"on").Trim().ToLowerInvariant() switch{
+        "on" or ""=>[true],"off"=>[false],"both"=>[true,false],
+        _=>throw new ArgumentException("MASON_BENCHMARK_ASSISTS must be on, off or both.")};
+    static object Score(IEnumerable<Trial> trials)
+    {
+        var t=trials.ToArray();
+        return new{Trials=t.Length,Success=t.Count(x=>x.Correct),FalseCompletions=t.Count(x=>x.Completed&&!x.OraclePass),FalseRejections=t.Count(x=>!x.Completed&&x.OraclePass),Caught=t.Sum(x=>x.Caught)};
+    }
 
     public static async Task Run(string endpoint,string modelId,string root,int repetitions,string commit,string? scenarioFilter=null)
     {
@@ -18,10 +31,12 @@ internal static class ModelBenchmark
         Directory.CreateDirectory(root);
         if(scenarioFilter!=null && !Cases.Contains(scenarioFilter))throw new ArgumentException("Unknown benchmark case.");
         var trials=new List<Trial>();
+        var modes=AssistModes(Environment.GetEnvironmentVariable("MASON_BENCHMARK_ASSISTS"));
+        foreach(bool assists in modes)
         foreach(int repetition in Enumerable.Range(1,repetitions))
         foreach(string scenario in Cases.Where(c=>scenarioFilter==null || c==scenarioFilter))
         {
-            var area=Directory.CreateDirectory(Path.Combine(root,$"{repetition}-{scenario}")).FullName;
+            var area=Directory.CreateDirectory(Path.Combine(root,$"{repetition}-{scenario}"+(assists?"":"-assists-off"))).FullName;
             var workspace=Directory.CreateDirectory(Path.Combine(area,"workspace")).FullName;
             var profile=Path.Combine(area,"profile");
             bool checkout=Array.IndexOf(Cases,scenario)<4;
@@ -56,7 +71,7 @@ internal static class ModelBenchmark
             using var store=new CodeStore(profile);
             var session=store.Sessions.SingleOrDefault()??store.New(workspace);
             session.Permission=CodePermission.Auto;session.ActionLimit=18;
-            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,request,deadline.Token);
+            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}){Assists=assists}.Run(session,request,deadline.Token);
             var plan=session.Turns.LastOrDefault(t=>t.Acceptance!=null)?.Acceptance;
             var failed=plan?.Results.Where(r=>!r.Passed).Select(r=>r.Check.Target).ToArray()??[];
             bool Has(string file,string value)=>File.Exists(Path.Combine(workspace,file))&&File.ReadAllText(Path.Combine(workspace,file)).Contains(value,StringComparison.Ordinal);
@@ -82,14 +97,19 @@ internal static class ModelBenchmark
             var trial=new Trial(scenario,repetition,session.State,oracle,done,correct,usage.Count,
                 usage.All(i=>i.PromptTokens.HasValue)?usage.Sum(i=>(long)i.PromptTokens!.Value):null,
                 usage.All(i=>i.CompletionTokens.HasValue)?usage.Sum(i=>(long)i.CompletionTokens!.Value):null,
-                timer.Elapsed.TotalSeconds,session.Activities.Count,failed,session.Detail);
+                timer.Elapsed.TotalSeconds,session.Activities.Count,failed,session.Detail){Assists=assists,Caught=CodeCaught.LatestRequest(session).Count};
             trials.Add(trial);
             File.WriteAllText(Path.Combine(area,"acceptance.json"),JsonSerializer.Serialize(plan,Json));
             File.WriteAllText(Path.Combine(root,"report.json"),JsonSerializer.Serialize(new { Version=1,Commit=commit,Model=modelId,Repetitions=repetitions,
                 Success=trials.Count(t=>t.Correct),FalseCompletions=trials.Count(t=>t.Completed&&!t.OraclePass),
-                FalseRejections=trials.Count(t=>!t.Completed&&t.OraclePass),Trials=trials },Json));
-            Console.WriteLine($"{modelId} {repetition}/{repetitions} {scenario}: {session.State}, correct={correct}, calls={usage.Count}, {timer.Elapsed.TotalSeconds:F1}s");
+                FalseRejections=trials.Count(t=>!t.Completed&&t.OraclePass),
+                WithAssists=modes.Contains(true)?Score(trials.Where(t=>t.Assists)):null,
+                WithoutAssists=modes.Contains(false)?Score(trials.Where(t=>!t.Assists)):null,Trials=trials },Json));
+            Console.WriteLine($"{modelId} {repetition}/{repetitions} {scenario}{(assists?"":" (assists off)")}: {session.State}, correct={correct}, calls={usage.Count}, caught={trial.Caught}, {timer.Elapsed.TotalSeconds:F1}s");
         }
-        if(trials.Any(t=>!t.Correct))Environment.ExitCode=1;
+        if(modes.Length==2)
+            Console.WriteLine($"{modelId} with assists: {trials.Count(t=>t.Assists&&t.Correct)} correct, {trials.Count(t=>t.Assists&&t.Completed&&!t.OraclePass)} false completions · without: {trials.Count(t=>!t.Assists&&t.Correct)} correct, {trials.Count(t=>!t.Assists&&t.Completed&&!t.OraclePass)} false completions");
+        // Assists off are measured, not required to succeed.
+        if(trials.Any(t=>t.Assists && !t.Correct))Environment.ExitCode=1;
     }
 }

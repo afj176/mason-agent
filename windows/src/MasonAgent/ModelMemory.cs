@@ -84,12 +84,12 @@ public static class ModelMemory
 
     static ModelMemoryProfile ReadGguf(string file,CancellationToken ct)
     {
-        using var input=File.OpenRead(file);using var reader=new BinaryReader(input,Encoding.UTF8);
+        using var input=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read,1<<16);using var reader=new BinaryReader(input,Encoding.UTF8);long length=input.Length;
         if(reader.ReadUInt32()!=0x46554747 || reader.ReadUInt32() is not (2 or 3))throw new InvalidDataException();
         var tensors=reader.ReadUInt64();var count=reader.ReadUInt64();if(tensors==0 || tensors>200_000 || count>100_000)throw new InvalidDataException();
         var values=new Dictionary<string,object>();
-        void Bound(){ct.ThrowIfCancellationRequested();if(input.Position>HeaderLimit || input.Position>input.Length)throw new InvalidDataException();}
-        string Text(bool keep){Bound();var size=reader.ReadUInt64();if(size>(ulong)Math.Min(HeaderLimit,input.Length-input.Position))throw new InvalidDataException();if(keep&&size<=1024)return Encoding.UTF8.GetString(reader.ReadBytes((int)size));input.Seek((long)size,SeekOrigin.Current);Bound();return "";}
+        void Bound(){ct.ThrowIfCancellationRequested();if(input.Position>HeaderLimit || input.Position>length)throw new InvalidDataException();}
+        string Text(bool keep){Bound();var size=reader.ReadUInt64();if(size>(ulong)Math.Min(HeaderLimit,length-input.Position))throw new InvalidDataException();if(keep&&size<=1024)return Encoding.UTF8.GetString(reader.ReadBytes((int)size));input.Seek((long)size,SeekOrigin.Current);Bound();return "";}
         object? Value(uint type,bool keep)
         {
             Bound();if(type==8)return Text(keep);
@@ -157,17 +157,23 @@ public static class ModelMemory
         string state=high+reserve<=free?ModelFit.Fits:low+reserve<=free?ModelFit.Tight:ModelFit.TooLarge;
         return new(state,$"{range} {free:0.0} GiB free; {reserve:0.0} GiB kept spare. Estimate, not a guarantee.",low,high,free,reserve);
     }
-    public static (bool Gpu,int Context,string Text) Recommend(ModelMemoryProfile? profile,GpuSample? sample)
+    /// <summary>The suggested start (B5): the agent needs at least 16K, so 32K when it likely fits, else the largest size of
+    /// at least 16K that likely fits. A size the model already ran at counts by what happened there (<paramref name="record"/>).
+    /// Smaller sizes are "too small for the agent" unless the record shows a run there that did not run out of room.</summary>
+    public static (bool Gpu,int Context,string Text) Recommend(ModelMemoryProfile? profile,GpuSample? sample,Mason.Code.ModelRecord? record=null)
     {
-        // Largest ladder step that likely fits, up to the model's declared capacity. 32K is the ceiling: beyond it
-        // prompt processing on one consumer GPU gets slow enough that a bigger default would not help.
-        int cap=Math.Clamp(profile?.MaxContext??4096,64,32768);
-        foreach(var context in ModelLadder.Steps(profile).Where(c=>c<=cap).Reverse().Concat(new[]{1024,512}.Where(c=>c<=cap)))
-            if(Assess(profile,sample,context).State==ModelFit.Fits)return (true,context,$"Suggested: {ModelLadder.Label(context)} on GPU · largest likely fit");
-        int start=Math.Min(2048,cap);var fit=Assess(profile,sample,Math.Min(512,cap));
-        if(fit.State==ModelFit.TooLarge)return (false,start,fit.Estimated?"Suggested: CPU · GPU headroom is limited":"Suggested: CPU · weights exceed free memory");
-        if(fit.State==ModelFit.Tight)return (false,start,"Suggested: CPU · GPU headroom is limited");
-        return (true,start,$"Suggested starting point: GPU · {ModelLadder.Label(start)} · fit unverified");
+        var steps=ModelLadder.Steps(profile);
+        bool? Fits(int tokens)=>Assess(profile,sample,tokens).State switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
+        var (pick,known)=Mason.Code.ContextAdvice.Suggest(steps,Fits,record);
+        if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
+        // No size of at least 16K is known to fit on the GPU.
+        int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();
+        string small=floor<Mason.Code.ModelRecords.AgentMinimumContext&&!Mason.Code.ContextAdvice.Usable(floor,record)?" · "+Mason.Code.ContextAdvice.TooSmall:"";
+        var fit=Assess(profile,sample,floor);
+        if(fit.State==ModelFit.TooLarge)return (false,floor,(fit.Estimated?"Suggested: CPU · GPU headroom is limited":"Suggested: CPU · weights exceed free memory")+small);
+        if(fit.State==ModelFit.Tight)return (false,floor,"Suggested: CPU · GPU headroom is limited"+small);
+        if(fit.State==ModelFit.Fits)return (true,floor,$"Suggested: {ModelLadder.Label(floor)} on GPU · likely fits"+small);
+        return (true,floor,$"Suggested starting point: GPU · {ModelLadder.Label(floor)} · {Mason.Code.ContextAdvice.MeasuredWhenStarted}"+small);
     }
 }
 

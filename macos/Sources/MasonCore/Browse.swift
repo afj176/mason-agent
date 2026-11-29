@@ -33,7 +33,8 @@ public enum Browse {
     /// asked whether what it shows supports the answer. With `picture`, it is also given a picture of the page.
     static func check(_ outcome: BrowseOutcome, workspace: Workspace, page: String, task: String, reviewer: ChatModel, picture: Bool) async throws -> (supported: Bool, reason: String)? {
         let shot = picture ? FileManager.default.temporaryDirectory.appendingPathComponent("mason-page-" + UUID().uuidString + ".png") : nil
-        defer { if let shot { try? FileManager.default.removeItem(at: shot) } }
+        // The picture may never have been written, so cleaning up must not fail on a missing file.
+        defer { if let shot { BrowserCheck.removeIfPresent(shot) } }
         let result = try await BrowserCheck.run(workspace, page: page, steps: outcome.steps.map { $0 as [String: Any] }, screenshot: shot)
         // Built in steps: one long expression here is more than the compiler will type-check.
         var taken = "(none)"

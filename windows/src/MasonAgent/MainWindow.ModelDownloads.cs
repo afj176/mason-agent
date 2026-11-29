@@ -2,12 +2,18 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.Storage.Pickers;
+using Mason.Code;
 
 namespace Mason;
 
 public sealed partial class MainWindow
 {
     ModelDownloads? modelDownloads;
+    /// <summary>Finished downloads: the live queue when this window owns it, plus model-downloads.json read from disk, so
+    /// My models always scans them even when another window or the CLI holds the queue.</summary>
+    DownloadedFolder[] CompletedDownloads() => (modelDownloads?.Snapshot() ?? []).Where(j => j.State == "Ready in library")
+        .Select(j => new DownloadedFolder(j.Repository, j.Folder, j.Format, j.PipelineTag, j.Tags))
+        .Concat(ModelDownloadFolders.Completed(Store.Root)).DistinctBy(d => d.Folder, StringComparer.OrdinalIgnoreCase).ToArray();
     HubClient? modelHub;
     DownloadSettings downloadSettings = new(Path.Combine(Store.Root,"Models"));
     readonly ContentControl downloadTray = new() { HorizontalContentAlignment=HorizontalAlignment.Stretch,Visibility=Visibility.Collapsed };
@@ -145,7 +151,7 @@ public sealed partial class MainWindow
         var found=new ListView{SelectionMode=ListViewSelectionMode.Single,HorizontalContentAlignment=HorizontalAlignment.Stretch};Accessible(found,"Hugging Face search results");
         var catalog=ListTable(found,("Model","",2.1),("Agent use","",1.1),("Runs here?","",1.7),("Popularity","",1));found.ItemTemplate=null;
         var resultStatus=Text("Loading what's trending for agent work…",13);
-        var cTitle=Text("Find your next model",20);cTitle.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var cRepo=Text("Select a repository to inspect its downloadable files.",13);var cFacts=Text("",13);var cNote=Text("",12);
+        var cTitle=Text("Find your next model",20);cTitle.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var cRepo=Text("Select a repository to inspect its downloadable files.",13);var cFacts=Text("",13);var cNote=Text("",12);var cDeclared=new ContentControl{HorizontalContentAlignment=HorizontalAlignment.Stretch,HorizontalAlignment=HorizontalAlignment.Stretch};
         var cVerdictTitle=Text("",15);cVerdictTitle.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var cVerdictText=Text("",12);var cFit=Text("",13);cFit.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
         var variants=new ComboBox{Header="Variant / files",HorizontalAlignment=HorizontalAlignment.Stretch};var cPath=new TextBox{Header="Download storage",IsReadOnly=true,TextWrapping=TextWrapping.Wrap};
         var fixedVariant=new TextBox{Header="Selected variant",IsReadOnly=true,TextWrapping=TextWrapping.Wrap};
@@ -187,7 +193,7 @@ public sealed partial class MainWindow
         var access=Button("Hugging Face access",async(_,_)=>await HubCredentials());
         var cStages=StageRail("Download","Verify","Ready");
         var verdictBlock=Stack(cVerdictTitle,cVerdictText,verdictAction);
-        var inspectBody=Stack(cTitle,cRepo,verdictBlock,source,cFacts,variants,cFit,fixedVariant,cPath,storage,cNote,cStages.View,cState,cProgress,cBytes,FormGrid(170,cPrimary,cPause),another,cardExpander,access);
+        var inspectBody=Stack(cTitle,cRepo,verdictBlock,source,cFacts,cDeclared,variants,cFit,fixedVariant,cPath,storage,cNote,cStages.View,cState,cProgress,cBytes,FormGrid(170,cPrimary,cPause),another,cardExpander,access);
         search.Header="Search models";search.VerticalAlignment=VerticalAlignment.Bottom;publisher.HorizontalAlignment=format.HorizontalAlignment=roleFilter.HorizontalAlignment=sort.HorizontalAlignment=HorizontalAlignment.Stretch;
         var searchButton=Button("Search",async(_,_)=>await Search(),true);searchButton.VerticalAlignment=VerticalAlignment.Bottom;
         var searchTools=new Grid{ColumnSpacing=12,RowSpacing=10};foreach(var control in new FrameworkElement[]{search,roleFilter,format,publisher,sort,searchButton})searchTools.Children.Add(control);
@@ -218,6 +224,9 @@ public sealed partial class MainWindow
         {
             inspectCancel?.Cancel();inspectCancel=new();var ct=inspectCancel.Token;model=entry;inspected=null;pinned=null;variants.ItemsSource=null;recommended=null;card.Text="";cardExpander.IsExpanded=false;cFit.Text="";
             cTitle.Text=entry.Name;cRepo.Text=entry.Id;ShowVerdict();
+            // B1b: what the Hugging Face entry declares, shown before anything is downloaded; the full entry adds the chat template.
+            cDeclared.Content=DeclaredView(entry.Declared);
+            _=Task.Run(async()=>{try{var full=await hub.Declared(entry.Id,ct);DispatcherQueue.TryEnqueue(()=>{if(!ct.IsCancellationRequested&&model==entry)cDeclared.Content=DeclaredView(full);});}catch(Exception e) when(e is IOException or OperationCanceledException or HttpRequestException or System.Text.Json.JsonException or InvalidDataException or ArgumentException){}});
             cFacts.Text="Publisher: "+entry.Publisher+" · "+entry.Signals+(entry.Size.Length>0?"\nSize: "+entry.Size+" parameters":"")+(entry.Architecture.Length>0?"\nArchitecture: "+entry.Architecture:"")+"\nInputs: "+entry.Inputs;cNote.Text="Reading pinned files and integrity metadata…";
             try
             {
@@ -256,6 +265,7 @@ public sealed partial class MainWindow
                 var verdict=ModelCompatibility.Assess(entry,runtimeFacts);
                 var local=DownloadText("",11);catalogStatus[entry.Id]=local;
                 var reason=DownloadText(verdict.Reason,11);reason.Opacity=.8;var compat=Stack(Pill(verdict.Badge,ModelTones.For(verdict.Readiness,verdict.Role)),reason,local);compat.Spacing=4;
+                if(entry.Declared?.Chips() is {Length:>0} declaredChips){var said=DownloadText(string.Join(" · ",declaredChips),11);said.TextWrapping=TextWrapping.Wrap;compat.Children.Insert(1,said);}
                 var signals=DownloadText(entry.Signals,11);signals.Opacity=.8;
                 var item=new ListViewItem{Tag=entry,HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(0),Content=DownloadColumns([HubIdentity(entry.Name,entry.Publisher+(entry.Size.Length>0?" · "+entry.Size:"")+" · "+entry.Format),Pill(verdict.RoleLabel,ModelTones.For(verdict.Role)),compat,signals],[2.1,1.1,1.7,1])};
                 Accessible(item,entry.Id+" · "+verdict.RoleLabel+" · "+verdict.Summary);found.Items.Add(item);

@@ -312,6 +312,10 @@ std::string StreamAssembler::feed(const std::string& line) {
     if (object.contains("usage") && object["usage"].is_object() && object["usage"].contains("prompt_tokens") && object["usage"]["prompt_tokens"].is_number()) {
         reply_.prompt_tokens = object["usage"]["prompt_tokens"].get<int>();
     }
+    // llama.cpp reports how fast it generated in its last event.
+    if (object.contains("timings") && object["timings"].is_object() && object["timings"].contains("predicted_per_second") && object["timings"]["predicted_per_second"].is_number()) {
+        reply_.tokens_per_second = object["timings"]["predicted_per_second"].get<double>();
+    }
     if (!object.contains("choices") || !object["choices"].is_array() || object["choices"].empty()) return "";
     const json& choice = object["choices"][0];
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) reply_.finish_reason = choice["finish_reason"].get<std::string>();

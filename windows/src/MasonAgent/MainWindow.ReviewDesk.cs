@@ -64,12 +64,12 @@ public sealed partial class MainWindow
             permissions.Text = "Permissions    " + owner.Permission;
             network.Text = "Network    " + owner.Network;
             var plan = owner.Turns.LastOrDefault(t => t.Role == "user")?.Acceptance;
-            if (checks.Content == null || displayed != plan || revision != plan?.VerifiedRevision ||
+            if (checks.Content == null || displayed != plan || revision != plan?.VerifiedRevision + (owner.State is "Running" or "Awaiting review" ? "|running" : "") ||
                 !criteria.SequenceEqual(plan?.Checks ?? []) || !observations.SequenceEqual(plan?.Results ?? []))
             {
-                checks.Content = plan is { Checks.Count: > 0 } ? CheckEvidence(plan, true, CodeWorkspaceView.Review).Layout
+                checks.Content = plan is { Checks.Count: > 0 } ? CheckEvidence(plan, true, CodeWorkspaceView.Review, owner.State is "Running" or "Awaiting review").Layout
                     : Muted("This turn has no recorded feature checks.");
-                displayed = plan; revision = plan?.VerifiedRevision;
+                displayed = plan; revision = plan?.VerifiedRevision + (owner.State is "Running" or "Awaiting review" ? "|running" : "");
                 criteria = plan?.Checks.ToArray() ?? []; observations = plan?.Results.ToArray() ?? [];
             }
             if (pending == null || !pending.SequenceEqual(owner.ReviewComments))

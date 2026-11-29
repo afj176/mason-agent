@@ -444,7 +444,7 @@ extension Agent {
                                   parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
         if BrowserCheck.findBrowser() != nil {
-            tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
+            tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                                   parameters: schema(["path": text, "steps_json": text], required: ["path", "steps_json"])))
         }
         if BrowserCheck.findBrowser() != nil, Acceptance.exists(workspace) {
@@ -475,7 +475,7 @@ extension Agent {
             guard start <= lines.count else { throw MasonError("\(path) has \(lines.count) lines.") }
             let end = min(lines.count, start + count - 1)
             let shown = (start...end).map { "\($0)\t\(lines[$0 - 1].prefix(2000))" }.joined(separator: "\n")
-            return (.completed, shown + "\n[lines \(start)–\(end) of \(lines.count)]")
+            return (.completed, shown + "\n[lines \(start)–\(end) of \(lines.count)" + (end < lines.count ? ". " + Agent.readRest(from: end + 1) : "") + "]")
 
         case "repository_map":
             if let query = text("query")?.trimmingCharacters(in: .whitespaces), !query.isEmpty {
@@ -600,7 +600,7 @@ extension Agent {
                 if Agent.escapedTwice(path, new) { throw MasonError(Agent.escapedTwiceMessage) }
                 let occurrences = after.components(separatedBy: old).count - 1
                 guard occurrences == 1 else {
-                    throw MasonError("Edit \(index + 1): old_text " + (occurrences == 0 ? "was not found" : "matches \(occurrences) places") + " in \(path). Nothing was changed. Read the file again and make each old_text match exactly once.")
+                    throw MasonError("Edit \(index + 1): " + Agent.snippetProblem(old, occurrences: occurrences, path: path) + " Nothing was changed.")
                 }
                 after = after.replacingOccurrences(of: old, with: new)
             }

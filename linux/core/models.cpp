@@ -1,4 +1,5 @@
 #include "models.hpp"
+#include "abilities.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -315,6 +316,38 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         context = suggestion.context;
         cpu_only = cpu_only || !suggestion.gpu;
     }
+    // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
+    // when the GPU can be read before and after.
+    const std::string key = abilities::key_of_file(model.path);
+    const MemoryReading before = read_memory();
+    std::unique_ptr<ModelServer> server;
+    try {
+        server = start_process(model, runtime, context, cpu_only, progress, cancel, stage);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception& error) {
+        try {
+            records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
+        } catch (const std::exception&) {
+        }
+        throw;
+    }
+    std::optional<double> used;
+    if (before.gpu && !server->cpu_only) {
+        const MemoryReading after = read_memory();
+        if (after.gpu && after.device == before.device && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
+    }
+    abilities::register_server(server->endpoint, model.path);
+    try {
+        records::record_start(data_home(), key, model.name, server->context, true, "", used);
+        abilities::read_server(server->endpoint);
+    } catch (const std::exception&) {
+    }
+    return server;
+}
+
+std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
+                                                        const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
     for (int candidate = 18310; candidate < 18330 && port == 0; candidate++) {
@@ -668,10 +701,18 @@ std::optional<HubBuild> HubRepository::suggested(int64_t budget) const {
     return std::nullopt;
 }
 
+json hub_card(const std::string& id, const CancelToken& cancel) { return hub_get("models/" + checked_repository(id) + "?expand[]=pipeline_tag&expand[]=tags", cancel); }
+
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel) {
     const std::string text = trim(query);
     if (text.empty() || text.size() > 200) throw Error("Search for 1–200 characters.");
-    const json list = hub_get("models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40", cancel);
+    // "task:image-text-to-text" lists GGUF builds by the task their card declares, instead of by name.
+    // With expand the listing returns only the fields named (plus the id), so every field read below is named, and
+    // gguf brings parameters, context and the chat template into the list itself.
+    const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf";
+    const std::string address = (starts_with(text, "task:") ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
+                                                             : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
+    const json list = hub_get(address, cancel);
     std::vector<HubModel> gguf, other;
     if (!list.is_array()) return gguf;
     for (const json& item : list) {
@@ -688,6 +729,7 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
         }
         model.task = item.contains("pipeline_tag") && item["pipeline_tag"].is_string() ? item["pipeline_tag"].get<std::string>() : "";
         model.gated = gated_flag(item);
+        model.entry = item;
         (model.is_gguf() ? gguf : other).push_back(std::move(model));
     }
     gguf.insert(gguf.end(), other.begin(), other.end());
@@ -704,6 +746,20 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
         repository.license = info["cardData"]["license"].get<std::string>();
     }
     repository.gated = gated_flag(info);
+    // The entry with its gguf block: parameters, context length and chat template, read before any download.
+    try {
+        repository.entry = hub_get("models/" + checked_repository(id) + "?expand[]=gguf&expand[]=pipeline_tag&expand[]=tags", cancel);
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const std::exception&) {
+        repository.entry = nullptr;
+    }
+    if (info.is_object()) {
+        repository.pipeline_tag = info.value("pipeline_tag", "");
+        for (const json& tag : info.value("tags", json::array())) {
+            if (tag.is_string()) repository.tags.push_back(tag.get<std::string>());
+        }
+    }
     static const std::regex split_part(R"(-\d{5}-of-\d{5}\.gguf$)");
     for (const json& file : info.value("siblings", json::array())) {
         const std::string name = file.value("rfilename", "");
@@ -739,6 +795,11 @@ fs::path hub_download(const HubBuild& build, const HubRepository& repository, co
     }
     fs::rename(partial, target, failure);
     if (failure) throw Error("Could not save " + target.string() + ": " + failure.message());
+    // What the model card declares stays with the download, so the model can show it before it is ever started.
+    try {
+        abilities::save_download(data_home(), target, repository);
+    } catch (const std::exception&) {
+    }
     return target;
 }
 

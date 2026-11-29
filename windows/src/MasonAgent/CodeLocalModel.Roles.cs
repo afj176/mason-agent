@@ -8,8 +8,20 @@ namespace Mason;
 public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel reviewer, CodeLocalModel visual,
     string profileRoot, Action<string>? progress = null, string? traceDirectory = null, bool inspectBrowserFrames = false,Func<CodeLocalModel,CancellationToken,Task>? prepare = null,int roleLimit=64) :
     ICodeContextModel, ICodeAcceptancePlanner, ICodeCatalogPlanner, ICodeBrowserOperator, ICodeChangeReviewer, IReviewPrediction,
-    ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer
+    ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer, ICodeVisualJudge
 {
+    /// <summary>The judge for A8: the visual role model when one is set and its server reads images, otherwise the coding model when its server does.</summary>
+    async Task<CodeLocalModel?> Judge(CancellationToken ct)
+    {
+        if (inspectBrowserFrames && await visual.CanSeeImages(ct)) return visual;
+        return await implementer.CanSeeImages(ct) ? implementer : null;
+    }
+    public async Task<string?> VisualJudge(CancellationToken ct) => (await Judge(ct))?.ModelIdentity;
+    public async Task<CodeVisualVerdict> JudgePage(string request, IReadOnlyList<string> unverified, DesktopFrame frame, CancellationToken ct)
+    {
+        var judge = await Judge(ct) ?? throw new InvalidOperationException(CodeVisualCheck.NoJudge);
+        return await Invoke("Visual verifier", judge, () => judge.JudgePage(request, unverified, frame, ct), ct);
+    }
     readonly Dictionary<string,int> calls=new(StringComparer.Ordinal);
     public bool Enabled => inspectBrowserFrames;
     public string VisualModel => visual.ModelIdentity;

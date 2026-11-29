@@ -7,7 +7,12 @@ using System.Text.Json;
 namespace Mason;
 
 public enum AiCapability { Models, Chat, Embeddings, Reranking }
-public sealed record AiCheck(AiCapability Capability, string State, string Detail, DateTimeOffset At, string[]? Models = null);
+public sealed record AiCheck(AiCapability Capability, string State, string Detail, DateTimeOffset At, string[]? Models = null)
+{
+    /// <summary>The words for a check's state. A passed check only proves one tiny request worked, so it reads "Server answered".</summary>
+    public static string Label(string state) => state == "Passed" ? "Server answered" : state;
+    public string StateLabel => Label(State);
+}
 public sealed record ManagedEmbeddingProcessing(string QueryPrompt,string DocumentPrompt,bool IncludePrompt,string Fingerprint,int Dimensions,string Normalization)
 {
     [System.Text.Json.Serialization.JsonIgnore]
@@ -106,7 +111,7 @@ public sealed record AiEndpointProfile
             if (last == null) return "○ Not checked yet";
             var age = DateTimeOffset.UtcNow - last.At;
             var when = age.TotalMinutes < 1 ? "just now" : age.TotalHours < 1 ? $"{age.TotalMinutes:0} min ago" : age.TotalDays < 1 ? $"{age.TotalHours:0} h ago" : last.At.LocalDateTime.ToString("d");
-            return (last.State == "Passed" ? "● " : "○ ") + last.Capability + " " + (last.State == "Passed" ? "passed" : last.State.ToLowerInvariant()) + " · " + when;
+            return (last.State == "Passed" ? "● " : "○ ") + last.Capability + " · " + (last.State == "Passed" ? "server answered" : last.State.ToLowerInvariant()) + " · " + when;
         }
     }
     [System.Text.Json.Serialization.JsonIgnore] public string DisplayName => Name.Replace(" · managed chat", "", StringComparison.Ordinal);
@@ -202,7 +207,7 @@ public sealed partial class LocalAiClient : IDisposable
         {
             var text = root.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
             if (string.IsNullOrWhiteSpace(text)) throw new InvalidDataException();
-            return "Completed a bounded synthetic chat request. No user content was included.";
+            return "Server answered one small test request. No user content was included.";
         }
         if (capability == AiCapability.Embeddings)
         {

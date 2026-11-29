@@ -37,6 +37,7 @@ public static partial class CodeSessionTransfer
         fork.Turns = copy.Turns.Take(index).ToList();
         int activities = turn.FirstActivity;
         fork.Activities = copy.Activities.Take(Math.Min(activities, copy.Activities.Count)).ToList();
+        fork.Caught = copy.Caught.Take(Math.Clamp(turn.FirstCaught, 0, copy.Caught.Count)).ToList();
         fork.Checkpoints = [];
         fork.Draft = turn.Text;
         fork.State = "Ready";
@@ -57,6 +58,7 @@ public static partial class CodeSessionTransfer
             copy.Messages = copy.Messages.Select(m => m with { Content = Clean(m.Content), ReasoningContent = m.ReasoningContent is { } r ? Clean(r) : null }).ToList();
             foreach (var a in copy.Activities) { a.Arguments = Clean(a.Arguments); a.Result = Clean(a.Result); }
             foreach (var t in copy.Turns) t.Text = Clean(t.Text);
+            copy.Caught = copy.Caught.Select(c => c with { Detail = Clean(c.Detail) }).ToList();
             copy.Draft = Clean(copy.Draft);
         }
         return JsonSerializer.Serialize(new Exported(FormatVersion, "Mason Agent", DateTimeOffset.UtcNow, sanitize, copy), new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
@@ -71,7 +73,7 @@ public static partial class CodeSessionTransfer
         var target = store.New(workspace);
         var s = exported.Session;
         target.Title = s.Title + " · imported";
-        target.Messages = s.Messages; target.Activities = s.Activities; target.Changes = [];
+        target.Messages = s.Messages; target.Activities = s.Activities; target.Caught = s.Caught; target.Changes = [];
         target.Turns = s.Turns.Select(t => { t.SnapshotBefore = t.SnapshotAfter = null; t.Edits = []; return t; }).ToList();
         target.Mode = s.Mode; target.Reasoning = s.Reasoning; target.Agent = s.Agent;
         target.Detail = "Imported " + (exported.Sanitized ? "a sanitized" : "a") + " session from " + exported.At.ToLocalTime().ToString("g") + ". File history and undo stay with the original.";

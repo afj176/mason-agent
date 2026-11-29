@@ -116,7 +116,7 @@ struct TurnView: View {
                         let ran = receipt.results.contains { $0.state != "notRun" }
                         HStack(spacing: 10) {
                             if ran { PoseImage(pose: receipt.passed ? .runningChecks : .checkFailed, height: 40, meaning: receipt.passed ? "checks passed" : "a check failed") }
-                            Label(receipt.summary, systemImage: !ran ? "minus.circle" : receipt.passed ? "checkmark.seal.fill" : "xmark.seal.fill")
+                            Label(receipt.summary(running: live), systemImage: !ran ? "minus.circle" : receipt.passed ? "checkmark.seal.fill" : "xmark.seal.fill")
                                 .font(.callout)
                                 .foregroundStyle(!ran ? Brand.caution : receipt.passed ? Brand.success : Brand.critical)
                                 .help(receipt.report)

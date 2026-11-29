@@ -22,12 +22,27 @@ struct ApprovalRequest {
     std::string subject;  ///< What an always-allow rule would match: the command text or the file path.
 };
 
+/// Where a running request stands, for the live strip beside the context counter.
+struct RunProgress {
+    int caught = 0;                       ///< Entries on this request's "Mason caught" ledger.
+    int checks_passed = 0, checks_total = 0;  ///< Mason's own checks, when it planned any.
+    bool checked = false;                 ///< The checks have run at least once; until then they are only planned.
+    double tokens_per_second = 0;         ///< Of the latest reply, when the server reported it.
+    int prompt_tokens = 0, window = 0;    ///< Context used by the latest request, and the model's window (0 when unknown).
+    /// "Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K": the parts that are known.
+    std::vector<std::string> strip() const;
+};
+
 struct AgentEvent {
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp } kind;
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
     std::shared_ptr<const Session> session = nullptr;
+    /// For Caught: the ledger entry Mason just recorded.
+    Caught caught = {};
+    /// For Progress, and with Caught: where the request stands.
+    RunProgress progress = {};
 };
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -94,6 +109,22 @@ public:
     /// For tests: how web_fetch and web_search resolve names and read pages, instead of the network.
     void set_web(web::Resolve resolve, web::Fetch fetch) { web_resolve_ = std::move(resolve); web_fetch_ = std::move(fetch); }
     void set_reviewer(ChatModel* reviewer) { reviewer_ = reviewer; }
+    /// The model that looks at a picture of a page whose checks all passed, and its record key. Normally the visual
+    /// role, else the coding model when its server declares image input; a test supplies its own.
+    void set_judge(ChatModel* judge, std::string key = "") { judge_ = judge; judge_key_ = std::move(key); }
+    /// In Auto, after every check of a page passes, a model that reads images looks at the page. Tests may turn it off.
+    bool visual_checks = true;
+    /// Said when no model that reads images is set, so a page whose checks passed was not looked at.
+    static constexpr const char* kNoJudge = "No model that reads images is set, so the page was not looked at.";
+    /// What the judge is told before it looks.
+    static constexpr const char* kJudgeSystem = "You check a web page against a request. Reply with JSON only.";
+    /// The judge's reply as Mason reads it: verdict yes, no or unsure; anything else is unsure.
+    struct VisualVerdict {
+        std::string verdict = "unsure", reason, missing;
+    };
+    static VisualVerdict parse_verdict(const std::string& text);
+    /// What goes back to the coding model when the judge said no.
+    static std::string visual_hand_back(const VisualVerdict& verdict);
     void set_presenter(std::function<void(const std::string& kind, const std::string& path, int line)> present) { present_ = std::move(present); }
     /// In Auto, Mason works out checks from the request and runs them itself when the model says it is done.
     bool derives_checks = true;
@@ -149,6 +180,16 @@ private:
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
     bool allowed(const ApprovalRequest& request, Session& session);
+    /// Puts an entry on the session's and the request's "Mason caught" ledger and tells the app.
+    void note(Session& session, const std::string& kind, const std::string& detail, const std::string& activity_id = "");
+    /// After every check passed: a picture of each checked page at 1280 px, looked at by a model that reads images.
+    /// Returns what to hand back to the coding model when the judge said no, or an empty string.
+    std::string look_at_pages(Session& session, const Workspace& workspace, const std::string& request, const CancelToken& cancel);
+    ChatModel* judge_ = nullptr;
+    std::string judge_key_;
+    /// Sends where the request stands to the app: caught entries, checks, speed and context.
+    void report_progress(const Session& session);
+    int window_ = 0;
     /// Records what a command created, changed or deleted, and returns the paths.
     std::vector<std::string> record_command_changes(const snapshot::Map& before, const Workspace& workspace, Session& session);
 
@@ -210,6 +251,8 @@ private:
     std::atomic<bool> timed_out_{false};
     /// Set by perform when the latest tool call failed on a path the project does not allow.
     bool last_invalid_path_ = false;
+    /// Set by perform when it read a path such as "/workspace/app.js" as the project path it means: "given → relative".
+    std::string last_corrected_;
 };
 
 /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start, so the

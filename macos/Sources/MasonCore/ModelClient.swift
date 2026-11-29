@@ -15,6 +15,8 @@ public struct ModelReply {
     public var toolCalls: [ToolCall] = []
     public var promptTokens: Int?
     public var finishReason: String?
+    /// How many tokens the model wrote, when the server reports it.
+    public var completionTokens: Int?
 }
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
@@ -67,7 +69,10 @@ public struct StreamAssembler {
         guard payload != "[DONE]", let data = payload.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if let error = object["error"] as? [String: Any] { throw MasonError("The model server reported: \(error["message"] as? String ?? "an error")") }
-        if let usage = object["usage"] as? [String: Any], let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
+        if let usage = object["usage"] as? [String: Any] {
+            if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
+            if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
+        }
         guard let choice = (object["choices"] as? [[String: Any]])?.first else { return nil }
         if let finish = choice["finish_reason"] as? String { reply.finishReason = finish }
         guard let delta = choice["delta"] as? [String: Any] else { return nil }

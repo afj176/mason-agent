@@ -31,6 +31,10 @@ public:
     const std::string& root() const { return root_; }
 
     static bool forbidden(const std::string& name);
+    /// The paths small models use for the project itself, written as Mason reads them: "/", "/workspace", "./" and
+    /// the project's absolute folder are ".", and "/workspace/<rest>" or "<absolute folder>/<rest>" are "<rest>".
+    /// Any other path comes back unchanged; `corrected`, when given, says whether it was one of these.
+    std::string relative_form(const std::string& path, bool* corrected = nullptr) const;
     fs::path resolve(const std::string& relative) const;
     std::string read(const std::string& relative) const;
     bool exists(const std::string& relative) const;
@@ -46,6 +50,8 @@ public:
 
 private:
     std::string root_;
+    /// The folder as it was given, when that differs from the real one (a link to it).
+    std::string given_;
 };
 
 struct DiffLine {

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MasonCore
 
 // Moments: the side panel's feed of what the run did, newest first. A step that made something (a file, a change, a
@@ -208,9 +209,12 @@ struct MomentsFeed: View {
             MomentsEmpty(running: model.running)
         } else {
             let scenes = ActivityScenes.group(calls)
-            let items = Array(Moments.feed(scenes: scenes, requests: Moments.requests(session.turns, activityCount: calls.count)).prefix(Moments.feedLimit))
+            let ledger = (session.caught ?? []) + (model.running ? model.liveCaught.filter { entry in !(session.caught ?? []).contains { $0.id == entry.id } } : [])
+            let items = Array(Moments.feed(scenes: scenes, requests: Moments.requests(session.turns, activityCount: calls.count),
+                                           caught: Moments.caughtMoments(ledger, activities: calls)).prefix(Moments.feedLimit))
             let rows: [(id: String, item: MomentItem)] = items.enumerated().map { offset, item in
                 if case .scene(let scene) = item { return (scene.key, item) }
+                if case .caught(let entry) = item { return ("c" + entry.id.uuidString, item) }
                 return ("a\(offset)", item)
             }
             let changes = ActivityScenes.sessionChanges(session)
@@ -222,12 +226,35 @@ struct MomentsFeed: View {
                         switch row.item {
                         case .asked(let text): AskedLine(text: text)
                         case .scene(let scene): SceneMoments(scene: scene, calls: calls, changes: changes, newest: scene.key == newest)
+                        case .caught(let entry): CaughtMoment(entry: entry)
                         }
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
             }
         }
+    }
+}
+
+/// Something Mason caught and set right: a shield in the accent colour, what it did, and the detail.
+struct CaughtMoment: View {
+    let entry: Caught
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "shield.lefthalf.filled").foregroundStyle(Brand.accent).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Mason caught · " + CaughtKinds.label(entry.kind)).fontWeight(.semibold).foregroundStyle(Brand.accent).lineLimit(1)
+                if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(Brand.muted).lineLimit(2) }
+            }
+            Spacer(minLength: 0)
+            Text(Moments.ago(entry.at)).font(.caption).foregroundStyle(Brand.muted).fixedSize()
+        }
+        .font(.callout)
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(Brand.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Mason caught: " + CaughtKinds.label(entry.kind) + ". " + entry.detail)
     }
 }
 
@@ -484,7 +511,7 @@ struct PageMoment: View {
     let newest: Bool
 
     var body: some View {
-        let page = steps.last { ($0.tool == "check_page" || $0.tool == "open_preview") && !$0.subject.trimmingCharacters(in: .whitespaces).isEmpty }?.subject
+        let page = steps.last { ["check_page", "open_preview", "visual_check"].contains($0.tool) && !$0.subject.trimmingCharacters(in: .whitespaces).isEmpty }?.subject
         let subject = page ?? steps.last { !$0.subject.isEmpty }?.subject
         let said = steps.last { !$0.result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.result.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let failed = steps.contains { ActivityScenes.failed($0) }
@@ -496,6 +523,13 @@ struct PageMoment: View {
             if !said.isEmpty {
                 Text(said.count > 220 ? String(said.prefix(219)) + "…" : said)
                     .font(.callout).foregroundStyle(Brand.muted).lineLimit(3)
+            }
+            // The picture a visual check looked at.
+            if let shot = steps.last(where: { $0.screenshot != nil })?.screenshot, let picture = NSImage(contentsOfFile: shot) {
+                Image(nsImage: picture).resizable().scaledToFit().frame(maxHeight: 180)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Brand.seam, lineWidth: 1))
+                    .accessibilityLabel("The page the visual check looked at")
             }
             HStack(spacing: 10) {
                 if let page { MomentButton(title: "Open page", primary: newest) { model.openPage(page) } }
@@ -549,14 +583,28 @@ struct EndMoment: View {
     }
 
     var body: some View {
-        let facts = Moments.endFacts(session)
+        let facts = Moments.endFacts(session) + [Moments.endChecks(session)].compactMap { $0 }
         let changed = !ActivityScenes.sessionChanges(session).isEmpty
+        let caught = session.turns.last?.caught ?? []
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 if let style = session.ending?.style { ScenePill(text: style.glyph + " " + style.headline, color: Brand.tone(style.tone)).fixedSize() }
                 Text(request).font(.headline).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.tail)
             }
             Text(facts.joined(separator: " · ")).font(.callout).foregroundStyle(Brand.muted)
+            if !caught.isEmpty {
+                // Problems caught, with what each was when opened.
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(CaughtKinds.counts(caught), id: \.kind) { item in
+                            Text(CaughtKinds.phrase(item.kind, item.count)).font(.caption).foregroundStyle(Brand.muted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Label("Problems caught: \(caught.count)", systemImage: "shield.lefthalf.filled").font(.callout).foregroundStyle(Brand.accent)
+                }
+            }
             HStack(spacing: 10) {
                 if changed {
                     Button("Review all changes") { model.panel = "changes" }.controlSize(.small)

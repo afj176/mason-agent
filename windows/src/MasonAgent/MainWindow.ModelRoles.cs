@@ -82,6 +82,9 @@ public sealed partial class MainWindow
                 bool searchOff=embedChoice.SelectedIndex==offIndex;
                 Store.Write(CodeSearchSettings.File,new CodeSearchSettings(searchOff?search.Embeddings:embedChoice.SelectedIndex<=0?null:embedders[embedChoice.SelectedIndex-1].Id,rerankChoice.SelectedIndex<=0?null:rerankers[rerankChoice.SelectedIndex-1].Id,searchOff));
                 status.Text="Model roles saved. Code search settings apply to every session.";
+                // B6: the visual role needs a model that reads images.
+                var looking=session.VisualModel is {} chosenVisual?profiles.FirstOrDefault(p=>p.Id==chosenVisual):null;
+                if(looking!=null)_=ExplainImages(looking,"visual",use=>{var at=Array.FindIndex(profiles,p=>p.Id==use.Id);if(at>=0)vision.SelectedIndex=at+1;session.VisualModel=use.Id;codeStore!.Save(session);status.Text=use.DisplayName+" now looks at pages and windows for this session.";});
             }catch(Exception e){(session.ReviewerModel,session.VisualModel,session.RecordModelDecisions,session.ManageRoleMemory,session.RoleCallLimit)=prior;status.Text=e.Message;}
         });
         string folder=Path.Combine(Store.Root,"model-decisions",session.Id.ToString("N"));

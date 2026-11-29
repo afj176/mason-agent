@@ -1,5 +1,6 @@
 #include <thread>
 #include "window.hpp"
+#include "abilities.hpp"
 
 namespace mason::app {
 
@@ -117,8 +118,14 @@ void ModelsPage::read_gpu() {
 }
 
 std::string ModelsPage::local_subtitle(const LocalModel& model) const {
-    std::string text = model.verdict() + "\n" + byte_text(model.bytes) + " · " + model.source;
+    // A card that declares a specialty names it first ("OCR · reads images"); the header reading is cached by the scan.
+    const DeclaredAbilities declared = abilities::known(model);
+    const std::string specialty = abilities::card_specialty(declared).empty() ? "" : abilities::role_label(model, declared) + " \u00b7 ";
+    std::string text = specialty + model.verdict() + (model.role() == "vision" ? " · + companion file" : "") + "\n" + byte_text(model.bytes) + " · " + model.source;
     if (model.role() == "projector" || !memory_.usable()) return text;
+    // A model that is starting or running is already in the free memory reading, so its fit is not judged against it.
+    if (controller_.starting_path == model.path) return text + " · starting";
+    if (controller_.server() && controller_.server()->model.path == model.path) return text + " · running";
     const auto profile = controller_.profiles.find(model.path);
     if (profile == controller_.profiles.end()) return text;
     const FitSummary fit = summarize_fit(model, profile->second, memory_);
@@ -273,11 +280,40 @@ void ModelsPage::refresh() {
     AdwActionRow* runtime_row = row(runtime, c.runtime_path.empty() ? "llama.cpp is not installed" : "llama.cpp is installed", c.runtime_path.empty() ? "Needed to start a model from Mason." : c.runtime_path);
     button(runtime_row, c.runtime_path.empty() ? "Install llama.cpp" : "Update", !busy, [this] { controller_.install_runtime(); }, c.runtime_path.empty());
 
+    // ---- agent readiness ----
+    // Per job, the best model here by its record, then by what it declares, and what is missing.
+    if (!c.local_models.empty()) {
+        AdwPreferencesGroup* ready = group(content_, "Agent readiness", "The best model here for each job, by its record of runs on this computer, then by what it declares.");
+        for (const records::Readiness& job : records::readiness(c.local_models)) {
+            AdwActionRow* line = row(ready, job.job, job.best.empty() ? job.missing : job.best + " · " + job.why);
+            if (job.best.empty() && job.missing == "No model that reads images") {
+                button(line, "Find one", !busy, [this] {
+                    search_.set_text(records::kImageSearch);
+                    controller_.search(records::kImageSearch);
+                });
+            }
+        }
+        for (const std::string& special : records::specialties(c.local_models)) row(ready, "Other specialty", special + " · not counted as ready for coding");
+    }
+
     // ---- local models ----
     AdwPreferencesGroup* local = group(content_, "On this computer", "");
     local_group_ = local;
+    {
+        // Companion files belong to the model beside them; a switch lists them as rows of their own.
+        auto* companions = Gtk::make_managed<Gtk::ToggleButton>("Show companion files");
+        companions->set_valign(Gtk::Align::CENTER);
+        companions->set_active(show_companions_);
+        companions->signal_toggled().connect([this, companions] {
+            show_companions_ = companions->get_active();
+            shown_.clear();
+            Glib::signal_idle().connect_once([this] { refresh(); });
+        });
+        adw_preferences_group_set_header_suffix(local, GTK_WIDGET(companions->gobj()));
+    }
     if (c.local_models.empty()) row(local, "No model files were found", "Search below, or let Mason suggest one that fits.");
     for (const LocalModel& item : c.local_models) {
+        if (item.role() == "projector" && !show_companions_) continue;
         AdwActionRow* line = row(local, item.name, local_subtitle(item));
         if (c.server() && c.server()->model.path == item.path) button(line, "Stop", !busy, [this] { controller_.stop_server(); });
         auto* open = Gtk::make_managed<Gtk::Image>();
@@ -314,6 +350,8 @@ void ModelsPage::refresh() {
         const std::optional<HubBuild> best = repository.suggested();
         AdwActionRow* heading = row(find, repository.id, "license " + (repository.license.empty() ? "not stated" : repository.license) + (repository.gated ? " · access terms apply" : ""));
         button(heading, "Back to Results", true, [this] { controller_.repository.reset(); controller_.changed.emit(); });
+        // What the Hugging Face entry declares, before anything is downloaded.
+        if (!repository.entry.is_null()) row(find, "What it can do", join(abilities::chip_lines(abilities::parse_hub(repository.entry)), "\n"));
         if (repository.builds.empty()) row(find, "No single-file GGUF builds", "This repository has nothing Mason can download and run directly.");
         for (const HubBuild& build : repository.builds) {
             const std::string fit = build.is_projector() ? "vision companion file" : memory_fits(build.bytes) ? "fits · about " + byte_text(memory_needed_bytes(build.bytes)) : "needs about " + byte_text(memory_needed_bytes(build.bytes));
@@ -324,7 +362,8 @@ void ModelsPage::refresh() {
         size_t shown = 0;
         for (const HubModel& result : c.search_results) {
             if (++shown > 40) break;
-            AdwActionRow* line = row(find, result.id, result.verdict() + "\n" + std::to_string(result.downloads) + " downloads" + (result.gated ? " · access terms" : ""));
+            const DeclaredAbilities declared = abilities::parse_hub(result.entry.is_object() ? result.entry : json{{"pipeline_tag", result.task}, {"tags", result.tags}});
+            AdwActionRow* line = row(find, result.id, result.verdict() + "\n" + join(abilities::chip_lines(declared), "\n") + "\n" + std::to_string(result.downloads) + " downloads" + (result.gated ? " · access terms" : ""));
             Gtk::Button* builds = button(line, "Builds", !busy && result.is_gguf(), [this, result] { controller_.inspect(result.id); });
             builds->set_tooltip_text(result.is_gguf() ? "See this repository's builds and which fit" : "Mason runs GGUF builds; look for one of this model");
         }

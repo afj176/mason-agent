@@ -81,14 +81,15 @@ internal sealed partial class Interactive
         {
             switch (verb)
             {
-                case "" or "list": await ListLocal(); break;
+                case "" or "list": showCompanions = false; await ListLocal(); break;
+                case "all": showCompanions = true; await ListLocal(); break;
                 case "start": await StartNamed(argument); break;
                 case "stop": StopModel(say: true); break;
                 case "search": await Search(argument); break;
                 case "download": await Download(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models start, stop, search, download, setup or runtime.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models all, start, stop, search, download, setup or runtime.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
@@ -96,6 +97,7 @@ internal sealed partial class Interactive
 
     // ---- models on this computer -------------------------------------------------------------------------------
 
+    bool showCompanions;
     async Task Scan()
     {
         var settings = Library();
@@ -104,7 +106,12 @@ internal sealed partial class Interactive
             .Where(l => Directory.Exists(l.Path)).DistinctBy(l => l.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         var inventory = await Busy("Looking for models on this computer", (ct, _) => Task.Run(() => ModelDiscovery.Scan(roots, ct), ct));
         // Models this session can start come first; everything else is still listed with what it is for.
-        local = inventory.Models.OrderBy(m => Startable(m) ? 0 : 1).ThenBy(m => m.Role).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        local = inventory.Models.Where(m => showCompanions || m.Role != AgentRole.Projector).OrderBy(m => Startable(m) ? 0 : 1).ThenBy(m => m.Role).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept (model-cards.json).
+        var repos = ModelAbilities.ReposWithoutCards(local.Where(m => m.Task == "Chat"));
+        if (repos.Length > 0)
+            try { using var http = new HttpClient(); using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8)); await ModelCards.FetchMissing(http, Store.Root, repos, limit.Token); }
+            catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or UnauthorizedAccessException) { }
     }
     IEnumerable<ModelLocation> ReadyDownloads()
     {
@@ -169,7 +176,7 @@ internal sealed partial class Interactive
         }
         reading ??= await ReadMemory([model]);
         var memory = reading.Profiles.GetValueOrDefault(model.Path);
-        var suggested = ModelMemory.Recommend(memory, reading.Sample);
+        var suggested = ModelMemory.Recommend(memory, reading.Sample, RecordOf(model));
         bool onGpu = gpu ?? suggested.Gpu; int tokens = context ?? suggested.Context;
         StopModel(say: true);
         serving ??= new ModelServing();
@@ -292,6 +299,8 @@ internal sealed partial class Interactive
             var model = hubResults[i]; var verdict = ModelCompatibility.Assess(model, facts);
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {Term.Paint(Term.Bold, Term.Clip(model.Id, 60))}" + Term.Paint(Term.Dim, $"  {model.Format}{(model.Size.Length > 0 ? " · " + model.Size : "")} · {model.Signals}{(model.Gated ? " · access terms" : "")}"));
             Term.Line(Term.Paint(Term.Dim, "      " + Term.Clip(verdict.RoleLabel + " · " + verdict.Summary, Term.Width - 8)));
+            // B1b: what its Hugging Face entry declares, before anything is downloaded.
+            if (model.Declared?.Chips() is { Length: > 0 } chips) Term.Line(Term.Paint(Term.Dim, "      " + Term.Clip(ModelDeclaration.SourceLabel("hub") + ": " + string.Join(" · ", chips), Term.Width - 8)));
         }
         if (results.Length > hubResults.Length) Term.Line(Term.Paint(Term.Dim, $"      … {results.Length - hubResults.Length} more results. Narrow the search to see them."));
         Term.Line(Term.Paint(Term.Dim, "  See the builds of one with /models download NUMBER."));
@@ -306,6 +315,12 @@ internal sealed partial class Interactive
         using var hub = Hub();
         var (repository, sample) = await Busy("Reading " + id, async (ct, _) => (await hub.Inspect(id, ct), await GpuTelemetry.Read(ct)));
         double budget = QuickSetup.BudgetGiB(sample);
+        try
+        {
+            var declared = await hub.Declared(id, CancellationToken.None);
+            Term.Line(Term.Paint(Term.Dim, "  " + (declared.Chips() is { Length: > 0 } chips ? ModelDeclaration.SourceLabel("hub") + ": " + string.Join(" · ", chips) : ModelDeclaration.NotDeclared)));
+        }
+        catch (Exception e) when (e is IOException or HttpRequestException or System.Text.Json.JsonException or OperationCanceledException) { }
         var variants = repository.Variants;
         if (variants.Length == 0) { Term.Line(Term.Paint(Term.Yellow, "  " + id + " has no downloadable model files.")); return; }
         var best = QuickSetup.Fit(repository, budget)?.Variant;

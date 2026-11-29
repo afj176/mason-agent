@@ -639,13 +639,14 @@ Gtk::Widget* command_moment(const std::vector<Activity>& activities, const Scene
     return box;
 }
 
-/// A page check: what was checked, what it found, and the page. Linux keeps no screenshot with a check, so there is none here.
+/// A page check: what was checked, what it found, and the page; with the picture a visual check looked at, when there is one.
 Gtk::Widget* page_moment(const std::vector<Activity>& activities, const Scene& scene, bool newest, const Opener& open) {
-    std::string page, said;
+    std::string page, said, picture;
     for (size_t i = scene.first; i <= scene.last(); i++) {
         const Activity& call = activities[i];
-        if ((call.tool == "open_preview" || call.tool == "check_page") && !trim(call.subject).empty()) page = trim(call.subject);
+        if ((call.tool == "open_preview" || call.tool == "check_page" || call.tool == "visual_check") && !trim(call.subject).empty()) page = trim(call.subject);
         if (!trim(call.result).empty()) said = trim(call.result);
+        if (!call.image.empty()) picture = call.image;
     }
     const bool failed = scenes::failed(activities[scene.last()]);
     auto* box = moment_card(newest);
@@ -663,11 +664,35 @@ Gtk::Widget* page_moment(const std::vector<Activity>& activities, const Scene& s
         found->set_xalign(0);
         box->append(*found);
     }
+    std::error_code missing;
+    if (!picture.empty() && fs::exists(picture, missing)) {
+        auto* shot = Gtk::make_managed<Gtk::Picture>(picture);
+        shot->set_can_shrink(true);
+        shot->set_content_fit(Gtk::ContentFit::CONTAIN);
+        shot->set_size_request(-1, 160);
+        shot->set_alternative_text("The page as the visual check saw it");
+        box->append(*shot);
+    }
     auto* actions = row(8);
     if (!page.empty()) actions->append(*action_button("Open page", newest, [open, page] { open.page(page); }));
     const std::string id = activities[scene.last()].id;
     actions->append(*link_button("Details", [open, id] { open.moment(id); }));
     box->append(*actions);
+    return box;
+}
+
+/// Something Mason caught: its own moment in the accent colour with a shield, not a grey step.
+Gtk::Widget* caught_moment(const Caught& entry) {
+    auto* box = moment_card(false);
+    box->add_css_class("caught-moment");
+    box->append(*moment_title("\u26e8", "accent", "Mason caught: " + caught::label(entry.kind), {}));
+    if (!trim(entry.detail).empty()) {
+        auto* detail = dim_label(clip(replace_all(entry.detail, "\n", " "), 220));
+        detail->set_wrap(true);
+        detail->set_xalign(0);
+        box->append(*detail);
+    }
+    gtk_accessible_update_property(GTK_ACCESSIBLE(box->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Mason caught: " + caught::label(entry.kind) + ". " + entry.detail).c_str(), -1);
     return box;
 }
 
@@ -776,6 +801,22 @@ Gtk::Widget* end_moment(const Session& session, const std::vector<Activity>& act
     box->append(*top);
     const std::string facts = scenes::end_facts(changes.size(), added, removed, commands, activities.size() - start);
     box->append(*dim_label(facts));
+    if (!session.turns.empty()) {
+        const Turn& turn = session.turns.back();
+        // Checks: how many passed, or that they never ran because the request stopped first.
+        if (const std::string checks = scenes::checks_line(turn); !checks.empty()) box->append(*dim_label(checks));
+        // Problems caught, with each kind behind an expander.
+        if (!turn.caught.empty()) {
+            std::string headline = "Problems caught: " + std::to_string(turn.caught.size());
+            if (turn.steps_saved > 0) headline += " \u00b7 " + std::to_string(turn.steps_saved) + (turn.steps_saved == 1 ? " step saved" : " steps saved");
+            auto* kinds = column(4);
+            for (const auto& [kind, count] : caught::breakdown(turn.caught)) kinds->append(*dim_label(caught::counted(kind, count)));
+            auto* expander = Gtk::make_managed<Gtk::Expander>(headline);
+            expander->add_css_class("caught-strip");
+            expander->set_child(*kinds);
+            box->append(*expander);
+        }
+    }
     // A flow box puts the buttons side by side when they fit and one under the other when they do not.
     auto* actions = Gtk::make_managed<Gtk::FlowBox>();
     actions->set_selection_mode(Gtk::SelectionMode::NONE);
@@ -956,6 +997,7 @@ void MainWindow::refresh_activity() {
     for (const Activity& activity : activities) fingerprint += activity.id.substr(0, 8) + activity.state + std::to_string(activity.result.size()) + ",";
     if (session) {
         for (const Turn& turn : session->turns) fingerprint += turn.id.substr(0, 6) + (turn.undone ? "u" : "-") + std::to_string(turn.changes.size()) + std::to_string(turn.request.size());
+        fingerprint += "|caught" + std::to_string(session->caught.size() + (running ? controller_.live_caught.size() : 0));
     }
     if (fingerprint == changes_shown_) return;
     changes_shown_ = fingerprint;
@@ -1081,14 +1123,31 @@ void MainWindow::refresh_activity() {
         body->set_spacing(10);
         if (has_end) body->append(*end_moment(*session, activities, published, open));
         const std::vector<FileChange> changes = merged_changes(*session);
+        std::vector<Caught> caught = session->caught;
+        if (running) caught.insert(caught.end(), controller_.live_caught.begin(), controller_.live_caught.end());
+        // While a request runs, an entry that names no call shown yet goes on top of the feed so it is seen.
+        for (auto item = caught.rbegin(); item != caught.rend(); ++item) {
+            const bool placed = !item->activity_id.empty() && std::any_of(activities.begin(), activities.end(), [&](const Activity& activity) { return activity.id == item->activity_id; });
+            if (!placed && running) body->append(*caught_moment(*item));
+        }
         size_t shown = 0;
         for (const scenes::FeedEntry& entry : scenes::feed(run, asked)) {
             if (++shown > 120) {
                 body->append(*dim_label("Earlier moments are left out. Each request's steps are in the conversation."));
                 break;
             }
-            if (entry.asked) body->append(*asked_moment(asked[entry.index].text));
-            else scene_moments(*session, changes, activities, run[entry.index], running, running && entry.index + 1 == run.size(), *body, open);
+            if (entry.asked) {
+                body->append(*asked_moment(asked[entry.index].text));
+                continue;
+            }
+            // What Mason caught during this scene sits just above it, newest first, as its own moment.
+            const Scene& scene = run[entry.index];
+            for (auto item = caught.rbegin(); item != caught.rend(); ++item) {
+                const auto at = std::find_if(activities.begin(), activities.end(), [&](const Activity& activity) { return activity.id == item->activity_id; });
+                if (at == activities.end() || !scene.contains(static_cast<size_t>(at - activities.begin()))) continue;
+                body->append(*caught_moment(*item));
+            }
+            scene_moments(*session, changes, activities, scene, running, running && entry.index + 1 == run.size(), *body, open);
         }
     }
     changes_.append(*body);

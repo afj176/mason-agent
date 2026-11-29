@@ -2,6 +2,8 @@
 #include "acceptance.hpp"
 #include "browser.hpp"
 #include "derived.hpp"
+#include "abilities.hpp"
+#include "model_memory.hpp"
 #include "navigation.hpp"
 #include "planning.hpp"
 #include "roles.hpp"
@@ -103,8 +105,7 @@ namespace {
 
 std::string system_prompt(const Session& session) {
     const bool read_only = session.ask_only || session.permission == Permission::ReadOnly;
-    return "You are Mason Agent, a coding agent working in the project folder " + session.workspace +
-           " on Linux.\n"
+    return std::string("You are Mason Agent, a coding agent working in a project folder on Linux. Workspace root is '.': write every path relative to it, such as index.html or src/app.py.\n") +
            "Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.\n"
            "Make the smallest change that does what was asked, then check your work when a quick check exists.\n" +
            (read_only ? "This session is read-only: answer from what you read; do not edit files or run commands.\n" : "") +
@@ -117,6 +118,77 @@ size_t count_occurrences(const std::string& text, const std::string& part) {
     size_t count = 0;
     for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) count++;
     return count;
+}
+
+/// True when every non-empty line of old_text starts with a line number the way read_file and read_lines show them
+/// ("12\t" or "12: "): the model copied the numbers along with the text.
+bool numbered_lines(const std::string& text) {
+    static const std::regex numbered(R"(^\s*\d+(\t|: ))");
+    int lines = 0;
+    for (const std::string& line : split(text, '\n')) {
+        if (trim(line).empty()) continue;
+        if (!std::regex_search(line, numbered)) return false;
+        lines++;
+    }
+    return lines > 0;
+}
+
+/// What edit_file and apply_edits say when old_text does not match exactly once.
+std::string mismatch_message(const std::string& path, const std::string& old_text, size_t occurrences) {
+    if (occurrences == 0 && numbered_lines(old_text)) return "old_text starts with line numbers from read_file; copy the text without them. Nothing was changed in " + path + ".";
+    if (occurrences == 0) return "old_text was not found in " + path + ". Read the file again and copy the passage exactly.";
+    return "old_text matches " + std::to_string(occurrences) + " places in " + path + ". Include more surrounding lines so it matches once.";
+}
+
+/// Tool arguments a model wrote as almost-JSON: inside a code fence, with trailing commas, or with closing brackets
+/// missing. Returns the repaired object as JSON text, or nothing when it cannot be read as one.
+std::optional<std::string> repair_arguments(const std::string& written) {
+    std::string text = trim(written);
+    if (starts_with(text, "```")) {
+        const size_t line = text.find('\n');
+        const size_t fence = text.rfind("```");
+        if (line != std::string::npos && fence != std::string::npos && fence > line) text = trim(text.substr(line + 1, fence - line - 1));
+    }
+    const size_t open = text.find('{');
+    if (open == std::string::npos) return std::nullopt;
+    text = text.substr(open);
+    static const std::regex trailing(R"(,\s*([}\]]))");
+    text = std::regex_replace(text, trailing, "$1");
+    // Close what was left open, outside strings.
+    std::string closers;
+    bool quoted = false, escaped = false;
+    size_t end = text.size();
+    for (size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+            continue;
+        }
+        if (c == '"') quoted = true;
+        else if (c == '{') closers.push_back('}');
+        else if (c == '[') closers.push_back(']');
+        else if ((c == '}' || c == ']') && !closers.empty()) {
+            closers.pop_back();
+            if (closers.empty()) { end = i + 1; break; }
+        }
+    }
+    text = text.substr(0, end);
+    if (quoted) text += '"';
+    for (auto it = closers.rbegin(); it != closers.rend(); ++it) text += *it;
+    const json parsed = json::parse(text, nullptr, false);
+    if (!parsed.is_object()) return std::nullopt;
+    return parsed.dump();
+}
+
+/// The path arguments a call names, by argument name.
+std::vector<std::string> path_arguments(const json& arguments) {
+    std::vector<std::string> found;
+    for (const char* key : {"path", "directory"}) {
+        if (arguments.is_object() && arguments.contains(key) && arguments[key].is_string()) found.push_back(key);
+    }
+    return found;
 }
 
 }  // namespace
@@ -283,7 +355,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
                         schema({{"query", text}, {"path", {{"type", "string"}, {"description", "Folder to search, relative to the project. Use . for the whole project."}}}}, {"query", "path"})});
     }
     if (!browser::find().empty()) {
-        list.push_back({"check_page", "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
+        list.push_back({"check_page", "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                         schema({{"path", text}, {"steps_json", text}}, {"path", "steps_json"})});
     }
     if (!browser::find().empty() && acceptance::exists(workspace)) {
@@ -497,6 +569,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             const std::string old_text = edit["old_text"].get<std::string>(), new_text = edit["new_text"].get<std::string>();
             const size_t occurrences = count_occurrences(after, old_text);
             if (occurrences != 1) {
+                if (occurrences == 0 && numbered_lines(old_text)) throw Error("Edit " + std::to_string(index) + ": old_text starts with line numbers from read_file; copy the text without them. Nothing was changed in " + *path + ".");
                 throw Error("Edit " + std::to_string(index) + ": old_text " + (occurrences == 0 ? std::string("was not found") : "matches " + std::to_string(occurrences) + " places") + " in " + *path +
                             ". Nothing was changed. Read the file again and make each old_text match exactly once.");
             }
@@ -551,7 +624,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
                     given.push_back(item.get<std::string>());
                 }
             }
-            const std::string directory = text("directory").value_or(".");
+            const std::string directory = workspace.relative_form(text("directory").value_or("."));
             bool outside = !directory.empty() && directory[0] == '/';
             for (const std::string& part : split(directory, '/')) outside = outside || part == "..";
             if (outside) throw Error("directory must be a folder inside the project, written relative to it.");
@@ -1011,6 +1084,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         struct Failure { std::string tool; json arguments; std::string result; };
         std::vector<Failure> failures;
         int path_errors = 0;
+        int empty_replies = 0;
         std::string stuck;
         static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal"};
         pending_question_.reset();
@@ -1027,6 +1101,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             DerivedPlan made = derived::prepare(input, *workspace, &model_, cancel, true);
             if (!made.checks.empty()) {
                 session.messages.back().content += "\n\n" + made.brief();
+                session.turns.back().planned_checks = static_cast<int>(made.checks.size());
                 plan = std::move(made);
             }
         }
@@ -1034,6 +1109,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         const std::string planned = run_hooks("afterPlan", *workspace, session, cancel);
         if (!planned.empty()) session.messages.back().content += "\n\nThe project's afterPlan hook failed before work began:\n" + planned;
         const int window = model_.context_window();
+        window_ = window;
+        report_progress(session);
         for (int step = 0; step < action_limit; step++) {
             check_cancel(cancel);
             if (!session.automatic_compaction) {
@@ -1042,6 +1119,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             } else if (compaction::needed(session, window)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
                 if (compaction::compact(session, model_, 6, cancel)) {
+                    session.turns.back().compactions++;
+                    note(session, "compaction", "The conversation was summarized to make room.");
                     store_.save(session);
                     // The summary drops file contents, so reading a file again is now needed, not a loop.
                     unchanged_reads.clear();
@@ -1052,9 +1131,32 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             ModelReply reply = model_.complete(session.messages, sent, [this](const std::string& text) { emit_({AgentEvent::Kind::Text, text, {}}); }, cancel);
             // A call the model wrote as text instead of through the tool-call channel is recovered.
             if (reply.tool_calls.empty()) {
-                if (auto written = recover_tool_call(reply.text, sent)) reply.tool_calls.push_back(*written);
+                if (auto written = recover_tool_call(reply.text, sent)) {
+                    reply.tool_calls.push_back(*written);
+                    note(session, "recovered_call", "The model wrote a " + written->name + " call as text.");
+                }
+            }
+            // Arguments that are almost JSON (a code fence, a trailing comma, a missing bracket) are repaired.
+            for (ToolCall& written : reply.tool_calls) {
+                if (json::parse(written.arguments, nullptr, false).is_object()) continue;
+                if (const std::optional<std::string> repaired = repair_arguments(written.arguments)) {
+                    written.arguments = *repaired;
+                    note(session, "format", "The arguments of a " + written.name + " call were not valid JSON and were repaired.");
+                }
             }
             if (reply.prompt_tokens > 0) session.prompt_tokens = reply.prompt_tokens;
+            session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
+            if (reply.tokens_per_second > 0) session.tokens_per_second = reply.tokens_per_second;
+            report_progress(session);
+            // An empty reply is not an answer: the model is asked once more before it counts as one.
+            if (reply.tool_calls.empty() && trim(reply.text).empty() && empty_replies < 2) {
+                empty_replies++;
+                session.messages.push_back({"assistant", reply.text, {}, ""});
+                session.messages.push_back({"user", "Your reply was empty. Continue the request with a tool call, or answer in plain text.", {}, ""});
+                note(session, "format", "The model sent an empty reply and was asked again.");
+                store_.save(session);
+                continue;
+            }
             session.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
             if (reply.tool_calls.empty()) {
                 session.turns.back().answer = reply.text;
@@ -1063,6 +1165,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (!gate.empty()) {
                     if (repairs < kRepairLimit) {
                         repairs++;
+                        note(session, "check_failed", "The project's beforeVerify hook failed.");
                         session.messages.push_back({"user", "Before finishing, Mason ran the project's hooks and this failed:\n" + gate + "\nFix it, then answer again.", {}, ""});
                         store_.save(session);
                         continue;
@@ -1075,6 +1178,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     session.turns.back().verification = receipt;
                     if (receipt->verdict == "regression" && repairs < kRepairLimit) {
                         repairs++;
+                        note(session, "check_failed", "The verify workflow passed before the changes and fails now.");
                         session.messages.push_back({"user", "Mason ran the project's verify workflow (" + receipt->command + "). It passed before your changes and fails now:\n" + receipt->output +
                                                                 "\nFix what your changes broke, then answer again.", {}, ""});
                         store_.save(session);
@@ -1086,15 +1190,37 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     emit_({AgentEvent::Kind::Status, "Checking the result", {}});
                     DerivedReceipt receipt{derived::verify(*plan, *workspace, true, cancel), plan->unverified(), repairs};
                     session.turns.back().checks = receipt;
+                    report_progress(session);
                     if (!derived::passed(receipt) && repairs < kRepairLimit) {
                         repairs++;
                         std::string failed;
+                        int failing = 0;
+                        bool scripts = false;
                         for (const DerivedResult& result : receipt.results) {
-                            if (result.state == "failed") failed += "\n- " + derived::description(result.check) + ": " + result.detail;
+                            if (result.state != "failed") continue;
+                            failed += "\n- " + derived::description(result.check) + ": " + result.detail;
+                            failing++;
+                            scripts = scripts || contains_ci(result.detail, "script error") || contains_ci(result.detail, "Error:");
                         }
+                        // Done with nothing changed is an early finish; otherwise a failed check goes back.
+                        if (session.turns.back().changes.empty()) note(session, "early_finish", "The model said it was done before changing anything, and " + std::to_string(failing) + (failing == 1 ? " check fails." : " checks fail."));
+                        else note(session, "check_failed", std::to_string(failing) + (failing == 1 ? " check failed and was handed back." : " checks failed and were handed back."));
+                        if (scripts) note(session, "script_error", "The page raised a JavaScript error while Mason checked it.");
                         session.messages.push_back({"user", "Mason checked the result itself and this does not hold yet:" + failed + "\nFix it, then answer again.", {}, ""});
                         store_.save(session);
                         continue;
+                    }
+                    // Every check of a page passed: a model that reads images looks at it against the request.
+                    if (derived::passed(receipt) && visual_checks && session.permission == Permission::Auto) {
+                        const std::string said = look_at_pages(session, *workspace, input, cancel);
+                        store_.save(session);
+                        if (!said.empty() && repairs < kRepairLimit) {
+                            repairs++;
+                            session.turns.back().checks->repairs = repairs;
+                            session.messages.push_back({"user", said, {}, ""});
+                            store_.save(session);
+                            continue;
+                        }
                     }
                 }
                 // Last, when the user chose a separate reviewer: it reads what this session changed, once, and what it
@@ -1159,6 +1285,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     emit_({AgentEvent::Kind::ActivityFinished, "", skipped});
                     session.messages.push_back({"tool", skipped.result, {}, call.id});
                     session.repeat_stop = RepeatStop{call.name, skipped.subject, repeat_times, model_display_name(model_.name())};
+                    // The steps the loop would have used up to the step limit.
+                    session.turns.back().steps_saved = std::max(0, action_limit - step - 1);
+                    note(session, "loop", "Stopped " + call.name + " " + skipped.subject + " after " + std::to_string(repeat_times) + " identical calls.", skipped.id);
                     store_.save(session);
                     break;
                 }
@@ -1169,6 +1298,19 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     baseline = verify_run(*workspace, session, cancel);
                 }
                 std::string result = perform(call, *workspace, session, cancel);
+                {
+                    // What Mason caught in this call goes on the ledger.
+                    const Activity& made = session.activities.back();
+                    if (!last_corrected_.empty()) note(session, "path", "Read " + last_corrected_ + ".", made.id);
+                    if (last_invalid_path_) note(session, "path", made.result, made.id);
+                    if (made.result == kEscapedTwiceMessage) note(session, "escaped_write", "Refused a write to " + made.subject + " whose line breaks were escaped twice.", made.id);
+                    if (made.state == "failed" && (call.name == "edit_file" || call.name == "apply_edits") &&
+                        (made.result.find("old_text was not found") != std::string::npos || made.result.find("old_text matches") != std::string::npos ||
+                         made.result.find("old_text starts with line numbers") != std::string::npos || made.result.find(": old_text ") != std::string::npos)) {
+                        note(session, "stale_edit", "The passage to replace in " + made.subject + " did not match the file, so it has to read it again.", made.id);
+                    }
+                    if (call.name == "check_page" && made.result.find("\nScript errors:") != std::string::npos) note(session, "script_error", "A JavaScript error on " + made.subject + " went back to the model.", made.id);
+                }
                 // After an edit, the project's afterEdit hooks say at once whether it broke something.
                 if ((call.name == "edit_file" || call.name == "write_file" || call.name == "apply_edits") && result.rfind("Error:", 0) != 0 && session.activities.back().state == "completed") {
                     // The file's language server reads it again, and its errors go back with the result.
@@ -1178,6 +1320,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         if (!said.empty()) {
                             result += said;
                             session.activities.back().result += said;
+                            // A note that only says no server is installed, or that it could not check, reports no errors.
+                            if (said.find("[No language server") == std::string::npos && said.find("could not check") == std::string::npos) {
+                                note(session, "type_note", "The language server reported errors in " + session.activities.back().subject + ".", session.activities.back().id);
+                            }
                         }
                     }
                 }
@@ -1190,14 +1336,20 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 streak.push_back({session.activities.back().result, waited});
                 // Fair warning: the second identical call came back the same, so the model hears that a third will not run.
                 const bool consecutive_warning = looping(streak);
-                if (consecutive_warning) result += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                if (consecutive_warning) {
+                    result += "\n\n[Mason: this is the same result as your previous identical call. Use it, try something different, or finish. Mason will not run this exact call a third time.]";
+                    note(session, "loop", "Warned that " + call.name + " came back the same twice in a row.", session.activities.back().id);
+                }
                 if (session.activities.back().state == "completed") {
                     if (reading) {
                         const std::string& seen_result = session.activities.back().result;
                         const auto prior = unchanged_reads.find(read_key);
                         const int count = prior != unchanged_reads.end() && prior->second.first == seen_result ? prior->second.second + 1 : 1;
                         unchanged_reads[read_key] = {seen_result, count};
-                        if (count == 2 && !consecutive_warning) result += "\n\n" + std::string(kUnchangedReadWarning);
+                        if (count == 2 && !consecutive_warning) {
+                            result += "\n\n" + std::string(kUnchangedReadWarning);
+                            note(session, "loop", "Warned that " + call.name + " " + session.activities.back().subject + " came back unchanged.", session.activities.back().id);
+                        }
                     } else {
                         // Any completed change, command or other non-read step is progress: earlier reads may now differ.
                         unchanged_reads.clear();
@@ -1215,6 +1367,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         break;
                     }
                 }
+                // A path Mason corrected worked, so it does not count; only rejected ones do.
                 path_errors = last_invalid_path_ ? path_errors + 1 : 0;
                 if (path_errors >= 2) {
                     stuck = "The model could not produce a valid path after correction. Use a relative path or try another model.";
@@ -1284,6 +1437,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     }
     close_open_calls(session);
     store_.save(session);
+    // The run goes on the model's track record: its outcome, the tools it used, what Mason caught and the context.
+    try {
+        records::record_run(store_.home(), abilities::key_for(model_), model_display_name(model_.name()), session, model_.context_window());
+    } catch (const std::exception&) {
+        // A record that cannot be written never changes how the run ended.
+    }
 }
 
 void Agent::close_open_calls(Session& session) {
@@ -1419,7 +1578,17 @@ bool Agent::allowed(const ApprovalRequest& request, Session& session) {
 
 std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel) {
     const json parsed = json::parse(call.arguments, nullptr, false);
-    const json arguments = parsed.is_object() ? parsed : json::object();
+    json arguments = parsed.is_object() ? parsed : json::object();
+    // "/", "/workspace/app.js" or the project's absolute folder are read as the project-relative paths they mean.
+    last_corrected_.clear();
+    for (const std::string& key : path_arguments(arguments)) {
+        bool corrected = false;
+        const std::string given = arguments[key].get<std::string>();
+        const std::string relative = workspace.relative_form(given, &corrected);
+        if (!corrected) continue;
+        arguments[key] = relative;
+        last_corrected_ += (last_corrected_.empty() ? "" : "; ") + given + " → " + relative;
+    }
     auto text = [&](const char* key) -> std::optional<std::string> {
         if (arguments.contains(key) && arguments[key].is_string()) return arguments[key].get<std::string>();
         return std::nullopt;
@@ -1466,10 +1635,31 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         if (call.name == "read_file") {
             const auto path = text("path");
             if (!path) throw Error("read_file needs a path.");
-            const std::vector<std::string> lines = split(workspace.read(*path), '\n');
+            std::string content;
+            try {
+                content = workspace.read(*path);
+            } catch (const InvalidPath&) {
+                throw;
+            } catch (const Error& error) {
+                // Too large to read whole: it can still be read in parts.
+                if (std::string(error.what()).find("larger than") != std::string::npos) throw Error(std::string(error.what()) + " Read it in parts with read_lines start=1 count=200.");
+                throw;
+            }
+            const std::vector<std::string> lines = split(content, '\n');
             std::string numbered;
-            for (size_t i = 0; i < lines.size(); i++) numbered += std::to_string(i + 1) + "\t" + lines[i] + (i + 1 < lines.size() ? "\n" : "");
-            return finish("completed", numbered.size() > 60000 ? utf8_prefix(numbered, 60000) + "\n[File clipped.]" : numbered);
+            for (size_t i = 0; i < lines.size(); i++) {
+                std::string line = std::to_string(i + 1) + "\t" + lines[i] + (i + 1 < lines.size() ? "\n" : "");
+                // Whole lines only, so the model can go on from the next one with read_lines.
+                if (numbered.size() + line.size() > 60000) {
+                    if (i == 0) line = utf8_prefix(line, 60000) + "\n";
+                    else {
+                        numbered += "\n[Read the rest with read_lines start=" + std::to_string(i + 1) + " count=200. The file has " + std::to_string(lines.size()) + " lines.]";
+                        break;
+                    }
+                }
+                numbered += line;
+            }
+            return finish("completed", numbered);
         }
         if (call.name == "search_files" || call.name == "search_next") {
             std::string query;
@@ -1505,8 +1695,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 const auto old_text = text("old_text"), new_text = text("new_text");
                 if (!before || !old_text || !new_text || old_text->empty()) throw Error("edit_file needs an existing file, old_text and new_text.");
                 const size_t occurrences = count_occurrences(*before, *old_text);
-                if (occurrences == 0) throw Error("old_text was not found in " + *path + ". Read the file again and copy the passage exactly.");
-                if (occurrences > 1) throw Error("old_text matches " + std::to_string(occurrences) + " places in " + *path + ". Include more surrounding lines so it matches once.");
+                if (occurrences != 1) throw Error(mismatch_message(*path, *old_text, occurrences));
                 after = *before;
                 after.replace(after.find(*old_text), old_text->size(), *new_text);
             } else {
@@ -1707,6 +1896,195 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
 }  // namespace mason
 
 namespace mason {
+
+namespace {
+std::string encode_base64(const std::string& bytes) {
+    static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const unsigned a = static_cast<unsigned char>(bytes[i]), b = i + 1 < bytes.size() ? static_cast<unsigned char>(bytes[i + 1]) : 0, c = i + 2 < bytes.size() ? static_cast<unsigned char>(bytes[i + 2]) : 0;
+        text += alphabet[a >> 2];
+        text += alphabet[((a & 3) << 4) | (b >> 4)];
+        text += i + 1 < bytes.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        text += i + 2 < bytes.size() ? alphabet[c & 63] : '=';
+    }
+    return text;
+}
+}  // namespace
+
+std::vector<std::string> RunProgress::strip() const {
+    std::vector<std::string> parts;
+    parts.push_back("Mason caught " + std::to_string(caught));
+    if (checks_total > 0 && checked) parts.push_back(std::to_string(checks_passed) + " of " + std::to_string(checks_total) + " checks pass");
+    else if (checks_total > 0) parts.push_back(std::to_string(checks_total) + (checks_total == 1 ? " check planned" : " checks planned"));
+    if (tokens_per_second > 0) {
+        char speed[32];
+        std::snprintf(speed, sizeof speed, "%.1f tok/s", tokens_per_second);
+        parts.push_back(speed);
+    }
+    if (prompt_tokens > 0) parts.push_back(records::thousands(prompt_tokens) + (window > 0 ? " / " + context_label(window) : ""));
+    return parts;
+}
+
+void Agent::report_progress(const Session& session) {
+    AgentEvent event{AgentEvent::Kind::Progress, "", {}};
+    if (!session.turns.empty()) {
+        const Turn& turn = session.turns.back();
+        event.progress.caught = static_cast<int>(turn.caught.size());
+        event.progress.checks_total = turn.planned_checks;
+        if (turn.checks) {
+            event.progress.checks_total = static_cast<int>(turn.checks->results.size());
+            event.progress.checked = true;
+            event.progress.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
+        }
+    }
+    event.progress.tokens_per_second = session.tokens_per_second;
+    event.progress.prompt_tokens = session.prompt_tokens;
+    event.progress.window = window_;
+    emit_(event);
+}
+
+void Agent::note(Session& session, const std::string& kind, const std::string& detail, const std::string& activity_id) {
+    Caught entry{kind, activity_id, now_iso(), utf8_length(detail) > 300 ? utf8_prefix(detail, 300) : detail};
+    session.caught.push_back(entry);
+    if (!session.turns.empty()) session.turns.back().caught.push_back(entry);
+    AgentEvent event{AgentEvent::Kind::Caught, caught::label(kind), {}};
+    event.caught = entry;
+    emit_(event);
+    report_progress(session);
+}
+
+Agent::VisualVerdict Agent::parse_verdict(const std::string& text) {
+    VisualVerdict found;
+    const size_t start = text.find('{'), end = text.rfind('}');
+    const json object = start != std::string::npos && end != std::string::npos && start < end ? json::parse(text.substr(start, end - start + 1), nullptr, false) : json();
+    if (!object.is_object()) return found;
+    const auto field = [&](const char* key) {
+        const std::string value = object.contains(key) && object[key].is_string() ? trim(object[key].get<std::string>()) : "";
+        return utf8_length(value) > 300 ? utf8_prefix(value, 300) : value;
+    };
+    const std::string verdict = to_lower(field("verdict"));
+    found.verdict = verdict == "yes" || verdict == "no" ? verdict : "unsure";
+    found.reason = field("reason");
+    found.missing = field("missing");
+    return found;
+}
+
+std::string Agent::visual_hand_back(const VisualVerdict& verdict) {
+    return "A model that looked at the page says it does not match yet: " + (verdict.reason.empty() ? std::string("it gave no reason.") : verdict.reason) +
+           " Missing: " + (verdict.missing.empty() ? std::string("not said") : verdict.missing);
+}
+
+std::string Agent::look_at_pages(Session& session, const Workspace& workspace, const std::string& request, const CancelToken& cancel) {
+    Turn& turn = session.turns.back();
+    if (!turn.checks) return "";
+    // Only pages whose browser checks really ran and all passed are looked at.
+    std::vector<std::string> pages;
+    for (const DerivedResult& result : turn.checks->results) {
+        if (!starts_with(result.check.kind, "browser_") || result.state != "passed" || result.check.path.empty()) continue;
+        if (std::find(pages.begin(), pages.end(), result.check.path) == pages.end()) pages.push_back(result.check.path);
+    }
+    if (pages.empty()) return "";
+    // The judge: the visual role, else the coding model when its server declares image input.
+    std::unique_ptr<ChatModel> owned;
+    ChatModel* judge = judge_;
+    std::string key = judge_key_;
+    if (!judge) {
+        if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) {
+            owned = std::make_unique<OpenAIClient>(*visual);
+            judge = owned.get();
+            key = abilities::key_for(*visual);
+        } else if (const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model_)) {
+            std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*endpoint), store_.home());
+            if (!declared) declared = abilities::read_server(*endpoint, store_.home());
+            if (declared->reads_images()) {
+                judge = &model_;
+                key = abilities::key_for(*endpoint);
+            }
+        }
+    }
+    const auto record = [&](Activity activity) {
+        session.activities.push_back(activity);
+        emit_({AgentEvent::Kind::ActivityStarted, "", activity});
+        emit_({AgentEvent::Kind::ActivityFinished, "", activity});
+    };
+    if (!judge) {
+        Activity skipped;
+        skipped.tool = "visual_check";
+        skipped.subject = join(pages, ", ");
+        skipped.state = "skipped";
+        skipped.result = kNoJudge;
+        record(skipped);
+        return "";
+    }
+    const std::vector<std::string> unverified = turn.checks->unverified;
+    std::string hand_back;
+    bool agreed = false, refused = false;
+    for (const std::string& page : pages) {
+        check_cancel(cancel);
+        emit_({AgentEvent::Kind::Status, "Looking at " + page, {}});
+        const fs::path folder = store_.home() / "screenshots";
+        std::error_code ignored;
+        fs::create_directories(folder, ignored);
+        const fs::path shot = folder / (session.id + "-" + new_id().substr(0, 8) + ".png");
+        Activity looked;
+        looked.tool = "visual_check";
+        looked.subject = page;
+        looked.judge = key;
+        try {
+            browser::run(workspace, page, json::array(), cancel, nullptr, shot);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& error) {
+            looked.state = "failed";
+            looked.result = std::string("The page could not be captured: ") + error.what();
+            record(looked);
+            continue;
+        }
+        std::error_code failure;
+        if (!fs::exists(shot, failure) || fs::file_size(shot, failure) == 0 || fs::file_size(shot, failure) > 8 * 1024 * 1024) {
+            looked.state = "failed";
+            looked.result = "The browser made no picture of the page.";
+            record(looked);
+            continue;
+        }
+        looked.image = shot.string();
+        std::string asked = "The request:\n" + request + "\n\nRequirements still marked unverified:";
+        if (unverified.empty()) asked += "\n(none)";
+        for (const std::string& unit : unverified) asked += "\n- " + unit;
+        asked += "\n\nThe picture is " + page + " at 1280 px wide. Does the page match the request? Reply with JSON only: {\"verdict\":\"yes|no|unsure\",\"reason\":\"<=300 chars\",\"missing\":\"<=300 chars\"}";
+        ChatMessage message{"user", asked, {}, ""};
+        message.images.push_back("data:image/png;base64," + encode_base64(read_file(shot)));
+        VisualVerdict verdict;
+        try {
+            verdict = parse_verdict(judge->complete({ChatMessage{"system", kJudgeSystem, {}, ""}, message}, {}, [](const std::string&) {}, cancel).text);
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const std::exception& error) {
+            looked.state = "failed";
+            looked.result = std::string("The model that reads images could not look: ") + error.what();
+            record(looked);
+            continue;
+        }
+        looked.verdict = verdict.verdict;
+        looked.state = verdict.verdict == "no" ? "failed" : "completed";
+        looked.result = (verdict.verdict == "yes" ? "Looks right" : verdict.verdict == "no" ? "Does not match yet" : "Not sure") + (verdict.reason.empty() ? std::string() : ": " + verdict.reason) +
+                        (verdict.missing.empty() ? std::string() : " · Missing: " + verdict.missing);
+        record(looked);
+        if (verdict.verdict == "yes") agreed = true;
+        if (verdict.verdict == "no" && !refused) {
+            refused = true;
+            hand_back = visual_hand_back(verdict);
+            note(session, "visual_no", page + ": " + verdict.reason, looked.id);
+        }
+    }
+    // A yes, with no page refused, checks the remaining requirements by looking.
+    if (agreed && !refused && !turn.checks->unverified.empty()) {
+        turn.checks->looked.insert(turn.checks->looked.end(), turn.checks->unverified.begin(), turn.checks->unverified.end());
+        turn.checks->unverified.clear();
+    }
+    return hand_back;
+}
 
 std::string Agent::language_note(const std::string& path, const Workspace& workspace, Session& session, const CancelToken& cancel) {
     const std::string kind = language_servers::kind_of(path);

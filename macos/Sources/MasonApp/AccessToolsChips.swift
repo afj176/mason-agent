@@ -205,6 +205,8 @@ struct ToolsPopover: View {
     let changed: () -> Void
     @State private var rows: [ToolRows.Row] = []
     @State private var filter = ""
+    /// Set when browser or desktop tools were just switched on, to say whether the model can look at what they show.
+    @State private var adviseImages = false
 
     var current: Session { model.session ?? fallback }
     var workspace: Workspace? { try? Workspace(path: current.workspace) }
@@ -243,6 +245,7 @@ struct ToolsPopover: View {
                 .padding(.trailing, 4)
             }
             .frame(height: 340)
+            if adviseImages { ImageAdviceView() }
             HStack {
                 Button("Add tools…") {
                     close()
@@ -292,8 +295,61 @@ struct ToolsPopover: View {
     func set(_ row: ToolRows.Row, _ on: Bool) {
         guard let workspace else { return }
         do { try ToolRows.set(row, on: on, workspace: workspace, home: model.dataHome) } catch { model.notice = model.describe(error) }
+        if on, row.kind == .builtIn, ["browser", "desktop"].contains(row.id) { adviseImages = true }
         load()
         changed()
+    }
+}
+
+/// One of the user's models that declares image input, with its record for looking at pages and windows.
+struct ImageChoice: Identifiable {
+    let model: LocalModel
+    let record: String
+    var id: String { model.path }
+}
+
+/// When the coding model does not read images: why computer use and visual checks need one, and the user's models
+/// that do, each with its record and a Use button. Shows nothing when the model reads images.
+struct ImageAdviceView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var problem: String?
+    @State private var choices: [ImageChoice] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let problem {
+                Text(problem).font(.callout).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
+                if choices.isEmpty {
+                    Text("None of your models declares image input.").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(choices) { choice in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(choice.model.name).lineLimit(1).truncationMode(.middle)
+                            Text(choice.record).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Use") { model.start(choice.model) }.disabled(model.modelBusy != nil)
+                    }
+                }
+            }
+        }
+        .task { await check() }
+    }
+
+    @MainActor func check() async {
+        let home = model.dataHome
+        let name: String, reads: Bool
+        if let server = model.server, server.isRunning {
+            name = server.model.name; reads = ModelAbilities.readsImages(server.model, home: home)
+        } else if let endpoint = model.endpoint, let client = try? OpenAIClient(endpoint) {
+            name = endpoint.model; reads = await ModelAbilities.declared(for: client, home: home)?.vision == true
+        } else { return }
+        problem = ModelJobs.needsImages(model: name, readsImages: reads)
+        guard problem != nil else { return }
+        // Reading every model's header is file work: it is done off the main thread.
+        let models = model.localModels
+        choices = await Task.detached { ModelAbilities.imageModels(models, home: home).map { ImageChoice(model: $0.model, record: $0.record) } }.value
     }
 }
 

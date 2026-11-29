@@ -99,7 +99,9 @@ try{
     if(trace!=null && CodeSandbox.ContainsHost(scope.Root,Path.GetFullPath(trace)))throw new ArgumentException("Keep decision traces outside the project.");
     var roles=new RoleModels(model,Role("review"),Role("visual"),host,traceDirectory:trace,inspectBrowserFrames:values.ContainsKey("visual-model"));
     var engine=new CodeEngine(store,roles,(approval,_)=>{Event("approval.required",approval);return Task.FromResult(false);},Progress);
-    await engine.Run(session,prompt,ct);Progress();
+    int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
+    try{await engine.Run(session,prompt,ct);}catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
+    finally{Progress();ModelAbilities.RecordRun(session,new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model")},firstActivity,runStarted,failure:runFailure,dataRoot:host,visualProfile:values.TryGetValue("visual-model",out var visualId)?new AiEndpointProfile{Endpoint=values.GetValueOrDefault("visual-endpoint")??Get("endpoint"),Model=visualId}:null);}
     Event("run.finished",new{session.Id,session.State,session.Detail,answer=session.Turns.LastOrDefault(t=>t.Role=="assistant")?.Text});
     return session.State=="Completed"?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}

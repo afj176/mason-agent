@@ -113,6 +113,9 @@ public sealed class ModelServing : IDisposable
         File.WriteAllText(Path.Combine(folder,"launch.json"),System.Text.Json.JsonSerializer.Serialize(new { Runtime=runtime, Host=embed?"embedded":"process", ProcessReason=processReason, Arguments=argv, CudaLibraries=cudaLibraries, Python=settings.Python, SettingsRead=SettingsReadDiagnostics(), AppVersion=typeof(ModelServing).Assembly.GetName().Version?.ToString() },new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         ct.ThrowIfCancellationRequested();
         phase?.Invoke(ModelStartupPhase.Loading);
+        // Memory is measured, not estimated: the GPU's used memory before the load and after the server answers.
+        double? usedBefore = model.Task == "Chat" && gpu ? await UsedGpuMiB(ct) : null;
+        string recordKey = Mason.Code.ModelRecords.Key(model.Path, "", ""); int recordContext = options.ContextTokens;
         IModelHost owner = embed ? EmbeddedLlamaServer.Start(runtime, argv, log, cudaLibraries) : OwnedModelProcess.Start(runtime, argv, log,cudaLibraries);
         var profileId = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(model.Task + "\n" + Path.GetFullPath(model.Path).ToUpperInvariant()+(model.AdapterPath==null?"":"\n"+Path.GetFullPath(model.AdapterPath).ToUpperInvariant())))[..16]);
         var capability = model.Task switch { "Embeddings" => AiCapability.Embeddings, "Reranking" => AiCapability.Reranking, _ => AiCapability.Chat };
@@ -141,11 +144,28 @@ public sealed class ModelServing : IDisposable
                 try{File.WriteAllText(tmp,System.Text.Json.JsonSerializer.Serialize(new LaunchRecipe(model,gpu,served.Options!)));File.Move(tmp,path,true);}
                 finally{if(File.Exists(tmp))File.Delete(tmp);}
             }
-            running.Add(served);if(inference.State=="Passed")phase?.Invoke(ModelStartupPhase.Ready); return served;
+            running.Add(served);if(inference.State=="Passed")phase?.Invoke(ModelStartupPhase.Ready);
+            if(model.Task=="Chat")
+            {
+                double? usedAfter = usedBefore != null ? await UsedGpuMiB(CancellationToken.None) : null;
+                double? memory = usedBefore is { } before && usedAfter is { } after && after > before ? (after - before) / 1024 : null;
+                Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, inference.State == "Passed", inference.State == "Passed" ? "" : inference.Detail, memory);
+                // What llama.cpp declares about the loaded model (image input, tool calls, reasoning, trained context).
+                try { using var http = new HttpClient(); if (await Mason.Code.ModelDeclaration.Fetch(http, profile.Endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
+                catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException) { }
+            }
+            return served;
         }
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();throw new TimeoutException("Model startup exceeded five minutes. Try a smaller model or inspect the runtime log: "+log);}
-        catch { owner.Dispose(); throw; }
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested) {owner.Dispose();if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,"Startup took longer than five minutes.");throw new TimeoutException("Model startup exceeded five minutes. Try a smaller model or inspect the runtime log: "+log);}
+        catch (OperationCanceledException) { owner.Dispose(); throw; }
+        catch (Exception e) { owner.Dispose(); if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
     }
+    static async Task<double?> UsedGpuMiB(CancellationToken ct)
+    {
+        try { var sample = await GpuTelemetry.Read(ct); return sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0].UsedMiB : null; }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+    }
+    static string FirstLine(string text) { var line = text.ReplaceLineEndings(" ").Trim(); return line.Length > 300 ? line[..300] : line; }
     /// <summary>Loads the build into Mason and confirms it registered CUDA0, without starting a process.</summary>
     static string? CheckEmbeddedCuda(string runtime, string python, Action<string>? progress)
     {

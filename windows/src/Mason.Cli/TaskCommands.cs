@@ -89,7 +89,11 @@ internal static class TaskCommands
                 options?.Visual is {} visual?Connect(visual):model,home,
                 traceDirectory:options?.Trace==true?Path.Combine(home,"model-decisions",session.Id.ToString("N")):null,
                 inspectBrowserFrames:options?.Visual!=null,roleLimit:options?.RoleLimit??64);
-            await new CodeEngine(store,roles,Approve,Progress).Run(session,spec.Prompt,stop.Token); Progress();
+            int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
+            AiEndpointProfile Profile(TaskModelConnection binding)=>new(){Endpoint=binding.Endpoint,Model=binding.Model};
+            try{await new CodeEngine(store,roles,Approve,Progress).Run(session,spec.Prompt,stop.Token);}
+            catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
+            finally{Progress();ModelAbilities.RecordRun(session,Profile(main),firstActivity,runStarted,failure:runFailure,dataRoot:home,visualProfile:options?.Visual is {} seen?Profile(seen):null);}
             Update(stop.IsCancellationRequested?"Stopped":session.State,session.Detail);
             return session.State=="Completed"?0:2;
         } catch(OperationCanceledException) when(stop.IsCancellationRequested) {Update("Stopped","Task cancelled.");return 2;}

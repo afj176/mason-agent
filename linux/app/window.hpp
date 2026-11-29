@@ -12,12 +12,17 @@
 #include "controller.hpp"
 #include "browser.hpp"
 #include "chat.hpp"
+#include "abilities.hpp"
 #include "derived.hpp"
 #include "notes.hpp"
 #include "preview.hpp"
 #include "style.hpp"
 
 namespace mason::app {
+
+/// When the coding model does not declare image input, says so and offers the models here that do, each with its
+/// record for `job` ("visual" or "computerUse") and a Use button that starts it. Nothing when the model reads images.
+void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job);
 
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
@@ -63,6 +68,8 @@ private:
     std::vector<AdwActionRow*> gpu_rows_;  ///< Owned by the page; reset whenever the page is rebuilt.
     std::vector<std::pair<AdwActionRow*, LocalModel>> local_rows_;
     AdwPreferencesGroup* local_group_ = nullptr;
+    /// Vision companion files are listed under their model; this shows them as rows of their own too.
+    bool show_companions_ = false;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     sigc::connection gpu_timer_;
     void read_gpu();
@@ -84,6 +91,8 @@ private:
         Gtk::ToggleButton *gpu = nullptr, *cpu = nullptr;
         Gtk::Button *start = nullptr, *use = nullptr, *chat = nullptr, *trash = nullptr;
         Gtk::Label *start_label = nullptr, *use_note = nullptr;
+        /// What the record or an estimate says about the chosen context size.
+        Gtk::Label* context_note = nullptr;
     };
     Detail detail_;
     AdwNavigationPage* detail_page_ = nullptr;

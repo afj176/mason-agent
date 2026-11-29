@@ -151,28 +151,45 @@ public enum Shell {
         if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest); onOutput?(rest) }
         try Task.checkCancellation()
         let (text, truncated, timedOut) = collected.snapshot()
-        return CommandResult(exitCode: process.terminationStatus, output: text + (truncated ? "\n[Output clipped at 64 KiB.]" : "") + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
+        // Clipped output is not a failure: only the exit code (and the time limit) says that.
+        return CommandResult(exitCode: process.terminationStatus, output: text + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
                              truncated: truncated, timedOut: timedOut)
     }
 }
 
+/// A command's output, kept as its first half-limit and its last half-limit: the start says what ran, the end says
+/// how it finished. What falls between is counted and named by one line.
 final class OutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var data = Data()
-    private var truncated = false
+    private var head = Data()
+    private var tail = Data()
+    private var omitted = 0
     private var timedOut = false
-    private let limit: Int
-    init(limit: Int) { self.limit = limit }
+    private let headLimit: Int
+    private let tailLimit: Int
+    init(limit: Int) { headLimit = limit / 2; tailLimit = limit - limit / 2 }
     func append(_ more: Data) {
         lock.lock(); defer { lock.unlock() }
-        let room = limit - data.count
-        if more.count > room { truncated = true }
-        if room > 0 { data.append(more.prefix(room)) }
+        var rest = more
+        let room = headLimit - head.count
+        if room > 0 { head.append(rest.prefix(room)); rest = rest.dropFirst(min(room, rest.count)) }
+        guard !rest.isEmpty else { return }
+        tail.append(rest)
+        if tail.count > tailLimit {
+            let extra = tail.count - tailLimit
+            omitted += extra
+            tail = Data(tail.dropFirst(extra))
+        }
     }
     func markTimedOut() { lock.lock(); timedOut = true; lock.unlock() }
+    /// The line put where output was left out: "[… 12 KiB omitted …]".
+    static func omittedLine(_ bytes: Int) -> String { "[… \(max(1, (bytes + 1023) / 1024)) KiB omitted …]" }
+    /// The text, whether anything was left out, and whether the command ran out of time.
     func snapshot() -> (String, Bool, Bool) {
         lock.lock(); defer { lock.unlock() }
-        return (String(decoding: data, as: UTF8.self), truncated, timedOut)
+        if omitted == 0 { return (String(decoding: head + tail, as: UTF8.self), false, timedOut) }
+        let text = String(decoding: head, as: UTF8.self) + "\n" + OutputBuffer.omittedLine(omitted) + "\n" + String(decoding: tail, as: UTF8.self)
+        return (text, true, timedOut)
     }
 }
 

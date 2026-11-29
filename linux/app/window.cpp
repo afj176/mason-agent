@@ -673,7 +673,22 @@ void MainWindow::refresh() {
     if (controller_.running) doing = controller_.live_status.empty() ? "Working" : controller_.live_status;
     else if (session && session->state != "Ready") doing = session->state + (session->detail.empty() ? "" : " · " + session->detail);
     status_left_.set_text(utf8_prefix(replace_all(doing, "\n", " "), 160));
-    status_right_.set_text(session ? fs::path(session->workspace).filename().string() + " · " + permission_label(session->ask_only ? Permission::ReadOnly : session->permission) + " · Session saved on this computer" : "Everything stays on this computer");
+    // The live strip beside the context counter: what Mason caught, the checks, speed and context used.
+    std::string strip;
+    if (session && controller_.running) {
+        strip = join(controller_.live_progress.strip(), " · ") + " · ";
+    } else if (session && !session->turns.empty()) {
+        const Turn& turn = session->turns.back();
+        RunProgress last;
+        last.caught = static_cast<int>(turn.caught.size());
+        last.checks_total = turn.checks ? static_cast<int>(turn.checks->results.size()) : turn.planned_checks;
+        last.checked = turn.checks.has_value();
+        if (turn.checks) last.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
+        last.tokens_per_second = session->tokens_per_second;
+        last.prompt_tokens = session->prompt_tokens;
+        strip = join(last.strip(), " · ") + " · ";
+    }
+    status_right_.set_text(session ? strip + fs::path(session->workspace).filename().string() + " · " + permission_label(session->ask_only ? Permission::ReadOnly : session->permission) + " · Session saved on this computer" : "Everything stays on this computer");
     model_button_.set_tooltip_text(controller_.endpoint ? "Running at " + controller_.endpoint->url : "No model is running. Open Models to start one.");
     updating_ = false;
 }

@@ -73,11 +73,11 @@ public enum ActivityScenes {
     static let edits: Set<String> = ["edit_file", "write_file", "apply_edits"]
     static let commands: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input",
                                         "terminal_status", "terminal_stop", "verify_acceptance"]
-    static let pages: Set<String> = ["check_page", "open_preview", "desktop_observe", "desktop_visual", "desktop_act"]
+    static let pages: Set<String> = ["check_page", "open_preview", "visual_check", "desktop_observe", "desktop_visual", "desktop_act"]
     static let searches: Set<String> = ["search_files", "search_next", "semantic_search", "list_files"]
     /// The tools whose activity subject is a path in the project.
     static let pathTools: Set<String> = ["read_file", "read_lines", "list_files", "repository_map", "inspect_symbol", "navigate_code", "open_file", "semantic_search",
-                                         "edit_file", "write_file", "apply_edits", "check_page", "open_preview"]
+                                         "edit_file", "write_file", "apply_edits", "check_page", "open_preview", "visual_check"]
 
     public static func kind(of tool: String) -> ActivitySceneKind {
         if reads.contains(tool) { return .read }
@@ -226,7 +226,7 @@ public enum ActivityScenes {
             exit = Int(firstLine[range])
             output = String(output.dropFirst(firstLine.count).drop { $0 == "\n" })
         }
-        let truncated = activity.result.count >= 8000 || output.contains("[… earlier output omitted]")
+        let truncated = activity.result.count >= 8000 || output.contains("[… earlier output omitted]") || output.contains(" KiB omitted …]")
         var passed = lastCount(output, passedCount), failed = lastCount(output, failedCount)
         // Python's unittest prints "Ran 6 tests" then "OK" or "FAILED (failures=1, errors=1)".
         if passed == nil, let ran = lastCount(output, unittestRan) {

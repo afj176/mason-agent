@@ -35,8 +35,14 @@ final class RunFeed: @unchecked Sendable {
         case .activityFinished(let activity): finished.append(activity); running = ""
         case .status(let text): note = text
         case .followUp(_, let text): started.append(text); live = ""
+        case .caught(let entry): caught.append(entry)
         }
     }
+    /// What Mason caught so far in this request, for the status line and the feed.
+    var caught: [Caught] = []
+    func takeCaught() -> [Caught] { lock.lock(); defer { fresh = caught.count; lock.unlock() }; return Array(caught.dropFirst(fresh)) }
+    private var fresh = 0
+    var caughtCount: Int { lock.lock(); defer { lock.unlock() }; return caught.count }
     /// Follow-ups that have begun since the last look, so the terminal can say so.
     var started: [String] = []
     func takeStarted() -> [String] { lock.lock(); defer { started = []; lock.unlock() }; return started }
@@ -271,6 +277,7 @@ final class CLI {
         while true {
             Term.line()
             if text.isEmpty, let footer = modelStatusLine() { Term.line(footer) }
+            if text.isEmpty, !session.turns.isEmpty, case let strip = LiveStrip.parts(session), !strip.isEmpty { Term.line("  " + Term.paint(Term.dim, strip.joined(separator: " · "))) }
             let seed = text.isEmpty ? typeAhead : ""
             typeAhead = ""
             Term.write((text.isEmpty ? prompt : Term.paint(Term.dim, "  … ")) + seed)
@@ -304,6 +311,7 @@ final class CLI {
         var typed: [UInt8] = []
         while !feed.done {
             for activity in feed.takeFinished() { show(activity) }
+            for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.setStatus(""); Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); answer.resume(returning: approve(request)); continue }
             if let key = Term.key() {
@@ -331,13 +339,15 @@ final class CLI {
             let spinner = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]
             let room = max(20, Term.width - 36), doing = feed.doing
             let draft = String(decoding: typed, as: UTF8.self)
-            if draft.isEmpty { Term.setStatus("  \(spinner) \(doing.count > room ? "…" + doing.suffix(room - 1) : doing)  ·  \(Int(Date().timeIntervalSince(started)))s  ·  Esc to stop · type to queue") }
+            let caughtSoFar = feed.caughtCount
+            if draft.isEmpty { Term.setStatus("  \(spinner) \(doing.count > room ? "…" + doing.suffix(room - 1) : doing)  ·  \(Int(Date().timeIntervalSince(started)))s" + (caughtSoFar > 0 ? "  ·  Mason caught \(caughtSoFar)" : "") + "  ·  Esc to stop · type to queue") }
             else { Term.setStatus("  \(spinner) " + Term.paint(Term.dim, "Enter queues · start with ! to steer  › ") + Term.clip(String(draft.suffix(max(10, Term.width - 50))), max(10, Term.width - 48))) }
         }
         await task.value
         current.value = nil
         Term.setStatus(""); Term.raw(false)
         for activity in feed.takeFinished() { show(activity) }
+        for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
         outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started))
         offerSuggestedNote(turnsBefore: turnsBefore)
@@ -381,6 +391,11 @@ final class CLI {
         } catch { Term.line(Term.paint(Term.red, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
     }
 
+    /// A "Mason caught" line: what Mason caught and set right, in the accent colour.
+    func showCaught(_ entry: Caught) {
+        Term.line("  " + Term.paint(Term.accent, "◈ " + CaughtKinds.label(entry.kind)) + Term.paint(Term.dim, "  " + Term.clip(entry.detail.replacingOccurrences(of: "\n", with: " "), max(10, Term.width - 40))))
+    }
+
     func show(_ activity: Activity) {
         let mark: String
         switch activity.state {
@@ -393,6 +408,12 @@ final class CLI {
         let label = Activity.label(activity.tool)
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : ""
         Term.line("  \(mark) \(Term.paint(Term.bold, label)) \(Term.clip(activity.subject.replacingOccurrences(of: "\n", with: " "), max(10, Term.width - label.count - 8 - (activity.state == .skipped ? note.count : 0))))" + Term.paint(Term.dim, note))
+        // A visual check says what the model that looked at the page said, and where the picture is.
+        if activity.tool == "visual_check" {
+            for line in activity.result.split(separator: "\n").prefix(2) { Term.line(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
+            if let picture = activity.screenshot { Term.line(Term.paint(Term.dim, "    │ Picture: " + picture)) }
+            return
+        }
         guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return }
         let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let limit = activity.state == .failed ? 10 : 6
@@ -456,9 +477,12 @@ final class CLI {
         if skipped > 0 { facts.append("\(skipped) repeat\(skipped == 1 ? "" : "s") skipped") }
         if let ended = session.ending, style != nil, ended.code != "done", ended.kept > 0 { facts.append(RunEnding.keptText(ended.kept)) }
         facts.append(seconds < 90 ? "\(Int(seconds))s" : String(format: "%.1f min", seconds / 60))
-        if let tokens = session.promptTokens { facts.append("\(tokens) tokens of context") }
+        let strip = LiveStrip.parts(session, caught: 0)
+        if !strip.isEmpty { facts += strip } else if let tokens = session.promptTokens { facts.append("\(tokens) tokens of context") }
         if let waiting = session.pendingInput, !waiting.isEmpty { facts.append("\(waiting.count) queued, /queue runs them") }
         Term.line("  " + state + Term.paint(Term.dim, "  ·  " + facts.joined(separator: "  ·  ")))
+        // What Mason caught and set right in this request: "Mason caught 3: 2 loops stopped, 1 JavaScript error".
+        if let caught = CaughtKinds.summary(turn?.caught ?? []) { Term.line("  " + Term.paint(Term.accent, "◈ " + caught)) }
         guard let ending = session.ending, style != nil else {
             if !session.detail.isEmpty { Term.line("  " + Term.paint(Term.dim, session.detail)) }
             return
@@ -736,6 +760,8 @@ final class CLI {
             // "/tools add KIND" runs the existing command for that kind.
             if case .add(let command, let more) = ToolRows.parse(rest) { return try await self.command(command + " " + more) }
             for line in try ToolRows.command(rest, session: session, workspace: workspace, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            // Computer use and page checks by looking need a model that reads images.
+            if case .set(let name, true) = ToolRows.parse(rest), ["browser", "desktop", "browser preview", "desktop windows"].contains(name.lowercased()) { try await adviseImages() }
         case "/update":
             for line in await UpdateCheck.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/languages", "/language":
@@ -761,7 +787,14 @@ final class CLI {
             for line in try NetworkSettings.sessionCommand(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
         case "/roles", "/role":
+            let words = rest.split(separator: " ").map(String.init)
+            // "/roles visual" alone: which of your models can look at pages and windows.
+            if words.count == 1, words[0].lowercased() == "visual" { try await adviseImages(force: true); break }
             for line in try Roles.command(rest).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            if words.count == 3, words[0].lowercased() == "visual", let chosen = Roles.load(home: home).visual {
+                let declared = await ModelAbilities.fromServer(chosen)
+                if declared?.vision == false { try await adviseImages(name: chosen.model, readsImages: false) }
+            }
         case "/task", "/tasks":
             for line in try BackgroundTasks.command(rest, workspace: workspace, endpoint: endpoint, auto: session.permission == .auto && !session.askOnly, program: ScriptOperations.ownProgram).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/deliver":
@@ -900,6 +933,7 @@ final class CLI {
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/model [number]", "List running model servers, or switch to one"),
             ("/models", "List the models on this computer and what each is for"),
+            ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
@@ -1077,6 +1111,11 @@ final class CLI {
         let verb = parts.first?.lowercased() ?? "", argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         switch verb {
         case "", "list": try await listModels()
+        case "all": try await listModels(companions: true)
+        case "record", "info":
+            if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
+            guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
+            describe(listed[number - 1])
         case "start": try await startNamed(argument)
         case "stop":
             guard let running = server else { Term.line(Term.paint(Term.dim, "  This session has not started a model.")); break }
@@ -1102,7 +1141,7 @@ final class CLI {
         case "download": try await download(argument)
         case "setup": try await setup()
         case "runtime": if let path = try await installRuntime(force: true) { Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path)) }
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models start, stop, search, download, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models all, info, start, stop, search, download, setup or runtime."))
         }
     }
 
@@ -1133,21 +1172,31 @@ final class CLI {
     }
 
     /// What the agent does with a model, in the list's words.
+    func agentUse(_ model: LocalModel, declared: DeclaredAbilities?) -> String {
+        // A card that declares a specialty says what the model is for: "OCR · reads images".
+        if let specialty = ModelAbilities.specialty(declared) { return specialty + (ModelAbilities.readsImages(server: nil, file: declared) ? " · reads images" : "") }
+        return agentUse(model)
+    }
+
     func agentUse(_ model: LocalModel) -> String {
         switch model.role {
         case .coding: return "coding"
-        case .vision: return "coding · vision"
+        case .vision: return "coding + companion file"
         case .projector: return "vision companion"
         case .embeddings, .reranker: return "code search"
         }
     }
 
-    func listModels() async throws {
-        let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?) in
-            let models = ModelLibrary.scan()
+    func listModels(companions: Bool = false) async throws {
+        let found = try await busy("Looking for models on this computer") { progress -> (models: [LocalModel], profiles: [ModelMemoryProfile], build: String?, declared: [String: DeclaredAbilities]) in
+            // A vision companion file is shown with its model ("+ companion file"); /models all lists it on its own too.
+            let models = ModelLibrary.scan().filter { companions || $0.role != .projector }
             progress("Reading model metadata")
             let profiles = models.prefix(40).map { $0.role == .projector ? ModelMemoryProfile(weightBytes: Double($0.bytes), kvBytesPerToken: 0, workspaceBytes: 0, maxContext: 4096) : ModelMemory.read($0) }
-            return (models, profiles, LlamaRuntime.find().flatMap { LlamaRuntime.build(at: $0) })
+            let home = DataHome.url
+            await HubCards.refresh(models, home: home)
+            let declared = Dictionary(models.prefix(40).map { ($0.path, ModelAbilities.fromFile($0, home: home)) }, uniquingKeysWith: { first, _ in first })
+            return (models, profiles, LlamaRuntime.find().flatMap { LlamaRuntime.build(at: $0) }, declared)
         }
         listed = found.models
         guard !listed.isEmpty else {
@@ -1169,7 +1218,7 @@ final class CLI {
             let running = server?.model.path == model.path && server?.isRunning == true
             let summary = running ? FitSummary(marks: [("●", .likelyFits)], note: "running here") : ModelMemory.summary(found.profiles[index], memory: memory, role: model.role)
             let number = String(index + 1).leftPad(4), name = Term.clip(model.name, nameWidth).padding(toLength: nameWidth, withPad: " ", startingAt: 0)
-            let size = model.size.leftPad(9), use = agentUse(model).padding(toLength: 18, withPad: " ", startingAt: 0)
+            let size = model.size.leftPad(9), use = Term.clip(agentUse(model, declared: found.declared[model.path]), 18).padding(toLength: 18, withPad: " ", startingAt: 0)
             let gap = String(repeating: " ", count: max(2, 7 - summary.marks.count))
             let lead = number + "  " + name + size + "  " + use
             let note = Term.clip(summary.note, max(8, Term.width - 1 - lead.count - summary.marks.count - gap.count))
@@ -1190,6 +1239,14 @@ final class CLI {
             Term.line(Term.paint(Term.dim, "  ↑↓ choose  ⏎ open  · or type ") + "/models start 1 16k" + Term.paint(Term.dim, " to skip the picker"))
         } else {
             Term.line(Term.paint(Term.dim, "  Start one with ") + "/models start NUMBER" + Term.paint(Term.dim, ", adding a size such as 16k or cpu to skip the picker."))
+        }
+        Term.line(Term.paint(Term.dim, "  /models info NUMBER shows what a model declares and its track record here" + (companions ? "." : " · /models all shows companion files.")))
+        below += 1
+        // Agent readiness: per job, the best model here by its record, then by what it declares.
+        for row in AgentReadiness.rows(listed, home: home) {
+            let what = row.best.map { $0 + Term.paint(Term.dim, " · " + row.detail) } ?? Term.paint(Term.yellow, row.missing ?? "") + (row.missing == AgentReadiness.noImages ? Term.paint(Term.dim, " · /models search vision finds one") : "")
+            Term.line("  " + Term.paint(Term.dim, row.job.padding(toLength: 15, withPad: " ", startingAt: 0)) + what)
+            below += 1
         }
         below += 1
         guard choosing else { return }
@@ -1281,7 +1338,11 @@ final class CLI {
     /// The context picker. Not a terminal: it prints once and takes the suggestion without asking.
     func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?) -> (context: Int, cpu: Bool)? {
         let steps = ModelMemory.ladder(profile), suggestion = ModelMemory.recommend(profile, memory: memory)
-        var index = steps.lastIndex(where: { $0 <= suggestion.context }) ?? 0
+        let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
+        // The agent's own rule: 32K when it fits, else the largest size of 16K or more that fits.
+        let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
+        var index = steps.lastIndex(where: { $0 <= (agentSize ?? suggestion.context) }) ?? 0
+        let about = modelLines(model)
         var cpu = startOnCpu ?? !suggestion.gpu, explained = false
         func lines() -> [String] {
             let fits = steps.map { ModelMemory.assess(profile, memory: memory, context: $0) }
@@ -1308,8 +1369,9 @@ final class CLI {
                 }
                 return cell(symbol, cpu ? Term.dim : tone(item.element.state), selected: item.offset == index && Term.styled, width: 6)
             }.joined()
-            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · ")), "",
-                       "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks, ""]
+            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + about + ["",
+                       "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks,
+                       "  " + Term.paint(Term.dim, "Here    ") + (steps[index] == agentSize ? Term.paint(Term.accent, "suggested · ") : "") + ContextAdvice.note(steps[index], profile: profile, memory: memory, record: record), ""]
             let fit = fits[index]
             if cpu {
                 out += ["  " + Term.paint(Term.dim, "CPU      ") + "runs from system RAM · not checked here", ""]
@@ -1358,6 +1420,74 @@ final class CLI {
             Term.redraw(next, previous: drawn.count)
             drawn = next
         }
+    }
+
+    /// What a model declares, the jobs it can take, and its track record here, as lines.
+    func modelLines(_ model: LocalModel) -> [String] {
+        let key = ModelRecords.key(file: model.path)
+        let server = ModelAbilities.cached(key, home: home).flatMap { $0.source == "file" ? nil : $0 }, file = ModelAbilities.fromFile(model, home: home)
+        let record = ModelRecords.record(key, home: home)
+        var lines: [String] = [""]
+        for group in ModelAbilities.groups(server: server, file: file) {
+            lines.append("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
+        }
+        if model.role == .embeddings || model.role == .reranker { lines.append("  " + Term.paint(Term.dim, "Use: \(model.roleLabel) · " + ModelAbilities.guessedFromName)) }
+        let jobs = ModelJobs.states(readsImages: ModelAbilities.readsImages(server: server, file: file), toolCalls: server?.toolCalls ?? file.toolCalls, record: record)
+        lines.append("  " + Term.paint(Term.dim, "Jobs: ") + jobs.map { "\($0.name): " + ($0.possible ? $0.state : Term.paint(Term.dim, $0.state)) }.joined(separator: " · "))
+        lines.append("  " + Term.paint(Term.dim, TrackRecord.title(record)))
+        for row in TrackRecord.rows(record) {
+            let bar = row.fraction.map { String(repeating: "█", count: Int(($0 * 12).rounded())) + String(repeating: "░", count: 12 - Int(($0 * 12).rounded())) } ?? String(repeating: " ", count: 12)
+            lines.append("    " + row.label.padding(toLength: 22, withPad: " ", startingAt: 0) + Term.paint(Term.accent, bar) + "  " + Term.paint(Term.dim, row.text))
+        }
+        return lines
+    }
+
+    /// /models info NUMBER: what the model declares, its jobs, its record and each context size.
+    func describe(_ model: LocalModel) {
+        Term.line()
+        Term.line("  " + Term.paint(Term.bold, model.name) + Term.paint(Term.dim, " · \(model.size)"))
+        modelLines(model).forEach { Term.line($0) }
+        guard model.startable else { return }
+        let profile = ModelMemory.read(model), memory = MemoryReading.unified()
+        let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
+        Term.line()
+        for row in ContextAdvice.rows(ModelMemory.ladder(profile), profile: profile, memory: memory, record: record) {
+            Term.line("  " + ModelMemory.label(row.tokens).leftPad(6) + "  " + (row.suggested ? Term.paint(Term.accent, "suggested · ") : "") + Term.paint(row.tooSmall ? Term.dim : "", row.note))
+        }
+    }
+
+    /// The model this session codes with and whether it declares image input.
+    func codingModelReadsImages() async -> (name: String, reads: Bool)? {
+        if let running = server, running.isRunning { return (running.model.name, ModelAbilities.readsImages(running.model, home: home)) }
+        guard let endpoint, let client = try? OpenAIClient(endpoint) else { return nil }
+        let declared = await ModelAbilities.declared(for: client, home: home)
+        return (endpointName.isEmpty ? endpoint.model : endpointName, declared?.vision == true)
+    }
+
+    /// When the model does not read images: why computer use and visual checks need one, and the user's models that
+    /// do, each with its record, as numbered choices.
+    func adviseImages(name given: String? = nil, readsImages known: Bool? = nil, force: Bool = false) async throws {
+        var name = given ?? "", reads = known ?? false
+        if given == nil {
+            guard let found = await codingModelReadsImages() else {
+                if force { Term.line(Term.paint(Term.dim, "  No model is running. Computer use and visual checks need a model that reads images.")) }
+                return
+            }
+            (name, reads) = found
+        }
+        let choices = ModelAbilities.imageModels(ModelLibrary.scan(), home: home)
+        if let problem = ModelJobs.needsImages(model: name, readsImages: reads) { Term.line(); Term.line("  " + Term.paint(Term.yellow, problem)) }
+        else if force { Term.line("  " + Term.paint(Term.green, "✓ ") + "\(name) reads images, so it can look at pages and windows.") }
+        else { return }
+        guard !choices.isEmpty else { Term.line(Term.paint(Term.dim, "  None of your models declares image input. /models search vision looks on Hugging Face.")); return }
+        Term.line(Term.paint(Term.dim, "  Your models that declare image input:"))
+        for (offset, choice) in choices.prefix(9).enumerated() {
+            Term.line("  " + Term.paint(Term.accent, "\(offset + 1)") + "  " + choice.model.name + Term.paint(Term.dim, "  · " + choice.record))
+        }
+        guard Term.interactive else { return }
+        Term.write("  Use one? Type its number, or press Enter to keep \(name) › ")
+        let answer = readLine()?.trimmingCharacters(in: .whitespaces) ?? ""
+        if let number = Int(answer), number >= 1, number <= min(9, choices.count) { try await choose(choices[number - 1].model, context: nil, cpu: nil) }
     }
 
     /// The stage line of step 3: done stages ticked, the current one spinning (or crossed out when it failed).
@@ -1445,6 +1575,10 @@ final class CLI {
         for (index, model) in found.enumerated() {
             Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, Term.clip(model.id, 60)))" + Term.paint(Term.dim, "  \(model.downloads) downloads\(model.gated ? " · access terms" : "")"))
             Term.line(Term.paint(Term.dim, "      " + model.verdict))
+            if let declared = model.declared {
+                let group = ModelAbilities.hubGroup(declared)
+                Term.line(Term.paint(Term.dim, "      \(group.source): ") + group.chips.joined(separator: " · "))
+            }
         }
         if results.count > found.count { Term.line(Term.paint(Term.dim, "      … \(results.count - found.count) more results. Narrow the search to see them.")) }
         Term.line(Term.paint(Term.dim, "  See the builds of one with /models download NUMBER."))
@@ -1461,6 +1595,10 @@ final class CLI {
         guard words.count > 1 else {
             Term.line()
             Term.line("  " + Term.paint(Term.bold, repository.id) + Term.paint(Term.dim, "  license \(repository.license.isEmpty ? "not stated" : repository.license)\(repository.gated ? " · access terms apply" : "") · \(ByteText.size(MemoryFit.budgetBytes)) of memory available for a model"))
+            if let declared = repository.declared {
+                let group = ModelAbilities.hubGroup(declared)
+                Term.line("  " + Term.paint(Term.dim, group.source + ": ") + group.chips.joined(separator: " · "))
+            }
             for (index, build) in repository.builds.prefix(40).enumerated() {
                 let fit = build.isProjector ? Term.paint(Term.dim, "vision companion file") : MemoryFit.fits(weights: build.bytes) ? Term.paint(Term.green, "fits · about \(ByteText.size(MemoryFit.neededBytes(weights: build.bytes)))") : Term.paint(Term.yellow, "needs about \(ByteText.size(MemoryFit.neededBytes(weights: build.bytes)))")
                 Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.clip(build.file, 46).padding(toLength: 46, withPad: " ", startingAt: 0)) \(Term.paint(Term.dim, ByteText.size(build.bytes).padding(toLength: 12, withPad: " ", startingAt: 0))) \(fit)\(build == best ? Term.paint(Term.accent, "  ← suggested") : "")")

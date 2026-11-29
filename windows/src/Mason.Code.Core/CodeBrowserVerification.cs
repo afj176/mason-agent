@@ -99,7 +99,7 @@ internal static class CodeBrowserVerification
         return frame??throw new InvalidDataException("No visual evidence was captured.");
     }
 
-    internal static async Task<string> Interact(CodeWorkspace scope,string path,Func<IPage,CancellationToken,Task<string>> act,CancellationToken ct,CodePreviewServer? live=null,string? application=null)
+    internal static async Task<string> Interact(CodeWorkspace scope,string path,Func<IPage,CancellationToken,Task<string>> act,CancellationToken ct,CodePreviewServer? live=null,string? application=null,List<string>? scriptErrors=null)
     {
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromMinutes(4));
@@ -107,7 +107,7 @@ internal static class CodeBrowserVerification
         using var stop=deadline.Token.Register(driver.Dispose);
         await using var browser=await Launch(driver);
         var url=live!=null && path=="/"?Origin+"/":Url(scope,path);
-        return await Observe(browser,scope,new AcceptanceCheck(1,"Interactive project browser","browser_flow",path,"",""){Application=application},url,1280,deadline.Token,act,live);
+        return await Observe(browser,scope,new AcceptanceCheck(1,"Interactive project browser","browser_flow",path,"",""){Application=application},url,1280,deadline.Token,act,live,scriptErrors:scriptErrors);
     }
 
     static Task<IBrowser> Launch(IPlaywright driver)
@@ -127,8 +127,10 @@ internal static class CodeBrowserVerification
         return new(c,false,$"{c.Path} · {assertion} · {reason[..Math.Min(350,reason.Length)]}") {ScriptPath=script?.Path,ScriptLine=script?.Line,ScriptError=script?.Error};
     }
 
-    static async Task<string> Observe(IBrowser browser, CodeWorkspace scope, AcceptanceCheck check, string url, int width,CancellationToken ct,Func<IPage,CancellationToken,Task<string>>? interact=null,CodePreviewServer? live=null,Candidate? candidate=null,Action<DesktopFrame>? capture=null)
+    static async Task<string> Observe(IBrowser browser, CodeWorkspace scope, AcceptanceCheck check, string url, int width,CancellationToken ct,Func<IPage,CancellationToken,Task<string>>? interact=null,CodePreviewServer? live=null,Candidate? candidate=null,Action<DesktopFrame>? capture=null,List<string>? scriptErrors=null)
     {
+        // With scriptErrors, errors are collected and reported instead of ending the observation (check_page reports them).
+        var allScript=new ConcurrentQueue<string>();
         await using var app=check.Application==null?null:await CodeVerificationApp.Start(scope,check.Application,ct,candidate);
         await using var context = await browser.NewContextAsync(new() { Offline = true, ServiceWorkers = ServiceWorkerPolicy.Block,
             AcceptDownloads = false, ViewportSize = new() { Width = width, Height = 850 } });
@@ -176,7 +178,7 @@ internal static class CodeBrowserVerification
                 try { await route.AbortAsync(); } catch (PlaywrightException) { }
             }
         });
-        if (check.Kind == "browser_canvas") await context.AddInitScriptAsync(CanvasReadback);
+        if (check.Kind == "browser_canvas" || interact != null) await context.AddInitScriptAsync(CanvasReadback);
         var page = await context.NewPageAsync();
         string? dialogMessage=null;
         string? suppressedDialog=null;
@@ -206,6 +208,7 @@ internal static class CodeBrowserVerification
             var message=details.TryGetProperty("exception",out var ex) && ex.TryGetProperty("description",out var description)
                 ? description.GetString() : details.GetProperty("text").GetString();
             var reason=(message??"Uncaught error").Split('\n')[0].Trim();
+            allScript.Enqueue($"JavaScript error at {where}: {reason}");
             Interlocked.CompareExchange(ref scriptFailure,new ScriptFailure($"JavaScript error at {where}: {reason}",path??(app==null?check.Path:null),sourceLine,reason[..Math.Min(240,reason.Length)]),null);
         };
         await runtime.SendAsync("Runtime.enable");
@@ -216,8 +219,10 @@ internal static class CodeBrowserVerification
         catch(PlaywrightException e) when(errors.TryPeek(out var cause)) {
             throw new InvalidDataException("Page load failed: "+cause,e);
         }
-        if(scriptFailure!=null)throw scriptFailure;
-        if (errors.TryPeek(out var loadError)) throw new InvalidDataException(loadError);
+        if(scriptErrors==null){
+            if(scriptFailure!=null)throw scriptFailure;
+            if (errors.TryPeek(out var loadError)) throw new InvalidDataException(loadError);
+        }
         ILocator VisibleText() => page.GetByText(check.Expected, new() { Exact = true }).Filter(new() { Visible = true });
         string observed=check.Expected;
         if(interact!=null) observed=await interact(page,ct);
@@ -240,13 +245,15 @@ internal static class CodeBrowserVerification
                 if (await VisibleText().CountAsync() != 0) throw new InvalidDataException($"The expected result '{check.Expected}' was already visible before the click.");
                 var control = page.GetByRole(AriaRole.Button, new() { Name = check.Target, Exact = true })
                     .Or(page.GetByRole(AriaRole.Link, new() { Name = check.Target, Exact = true }));
-                try { await control.ClickAsync(); }
+                // A bare number n (2–20) after clicking is a count: click n times, then look. "Click Add → 2" means two clicks.
+                int clicks = CodeAcceptance.ClicksFor(check.Expected);
+                try { for (int n = 0; n < clicks; n++) await control.ClickAsync(); }
                 catch (Exception e) when (e is TimeoutException or PlaywrightException) { throw new InvalidDataException($"No unique clickable button or link named '{check.Target}' at {width}px."); }
                 try { await VisibleText().First.WaitForAsync(); }
                 catch (TimeoutException) {
                     if(scriptFailure!=null)throw scriptFailure;
                     var body=System.Text.RegularExpressions.Regex.Replace(await page.Locator("body").InnerTextAsync(),@"\s+"," ").Trim();
-                    throw new InvalidDataException($"Clicked '{check.Target}' at {width}px. The page never displayed '{check.Expected}'."+
+                    throw new InvalidDataException($"Clicked '{check.Target}' {(clicks == 1 ? "once" : clicks + " times")} at {width}px. The page never displayed '{check.Expected}'."+
                     (dialogMessage!=null?$" JavaScript dialog: '{dialogMessage}'. The check requires visible text in the page.":
                      suppressedDialog!=null?" JavaScript dialog blocked by browser: "+suppressedDialog:"")+
                     (errors.TryPeek(out var scriptError)?" Page error: "+scriptError:"")+
@@ -263,8 +270,14 @@ internal static class CodeBrowserVerification
             default: throw new InvalidDataException("Unknown browser acceptance operation.");
         }
         if (page.Url != url && (check.Kind!="browser_flow" || !Uri.TryCreate(page.Url,UriKind.Absolute,out var final) || final.GetLeftPart(UriPartial.Authority)!=Origin)) throw new InvalidDataException("The page navigated away from the verification target.");
-        if(scriptFailure!=null)throw scriptFailure;
-        if (errors.TryPeek(out var error)) throw new InvalidDataException(error);
+        if(scriptErrors!=null){
+            scriptErrors.AddRange(allScript.Distinct().Take(20));
+            scriptErrors.AddRange(errors.Where(e=>allScript.IsEmpty || !e.StartsWith("JavaScript error",StringComparison.Ordinal)));
+        }
+        else{
+            if(scriptFailure!=null)throw scriptFailure;
+            if (errors.TryPeek(out var error)) throw new InvalidDataException(error);
+        }
         if(capture!=null){
             var bytes=await page.ScreenshotAsync(new(){Type=ScreenshotType.Jpeg,Quality=70,Timeout=6000});
             if(bytes.Length>2*1024*1024)throw new InvalidDataException("Visual evidence exceeds 2 MiB.");

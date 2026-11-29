@@ -1,4 +1,5 @@
 using Mason;
+using Mason.Code;
 
 /// <summary>
 /// The terminal version of the Library's context ladder: /models lists each model with how much of the ladder fits
@@ -85,6 +86,11 @@ internal sealed partial class Interactive
         var shown = local.Take(40).ToArray();
         var reading = await ReadMemory(shown);
         var columns = shown.Select(m => FitColumn(m, reading)).ToArray();
+        // A vision companion file is shown under its model, not as a row of its own (/models all lists it).
+        var companions = shown.Select(m => m.Format == "GGUF" && m.Task == "Chat" && Companion(m)).ToArray();
+        // Agent use follows the card: a model whose card declares a non-coding specialty reads "OCR · reads images".
+        var uses = await Task.Run(() => shown.Select(m => m.Task == "Chat" && m.Launchable && ModelAbilities.Describe(m) is { Specialty: { } specialty } about
+            ? ModelDeclaration.UseLabel("", specialty, about.Merged?.ReadsImages == true) : AgentUse(m)).ToArray());
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "On this computer") + Term.Paint(Term.Dim, $" · llama.cpp {facts.BuildLabel} · ") + MemoryLine(reading.Sample));
         Term.Line();
@@ -97,8 +103,8 @@ internal sealed partial class Interactive
                 bool running = served is { Owner.IsRunning: true } && served.Model.Path.Equals(model.Path, StringComparison.OrdinalIgnoreCase);
                 string name = Term.Clip(model.Name, 28).PadRight(28);
                 string marker = i == selected ? Term.Paint(Term.Accent + Term.Bold, "›") : " ";
-                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {AgentUse(model).PadRight(16)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
-                         (running ? Term.Paint(Term.Green, "● running here") : Term.Paint(Term.Dim, note)));
+                rows.Add($"{marker}{Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(3))}  {(Startable(model) ? Term.Paint(Term.Bold, name) : name)}  {model.Size.PadLeft(9)}  {Term.Clip(uses[i], 16).PadRight(16)}  {symbols}{new string(' ', Math.Max(1, 7 - width))}" +
+                         (running ? Term.Paint(Term.Green, "● running here") : Term.Paint(Term.Dim, note)) + (companions[i] ? Term.Paint(Term.Dim, " · + companion file") : ""));
             }
             if (local.Length > shown.Length) rows.Add(Term.Paint(Term.Dim, $"       … and {local.Length - shown.Length} more files"));
             rows.Add("");
@@ -126,6 +132,7 @@ internal sealed partial class Interactive
             return;
         }
     }
+    static bool Companion(LocalModel model) { try { return ModelServing.Projector(model.Path) != null; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; } }
     static int SafeHeight() { try { return Console.WindowHeight; } catch (IOException) { return 0; } }
 
     // ---- step 2: the picker ------------------------------------------------------------------------------------
@@ -135,7 +142,9 @@ internal sealed partial class Interactive
     {
         var profile = reading.Profiles.GetValueOrDefault(model.Path);
         var steps = ModelLadder.Steps(profile);
-        var suggested = ModelMemory.Recommend(profile, reading.Sample);
+        var record = RecordOf(model);
+        var suggested = ModelMemory.Recommend(profile, reading.Sample, record);
+        var abilities = AbilityLines(model);
         int at = Array.IndexOf(steps, suggested.Context); if (at < 0) at = Math.Max(0, Array.FindLastIndex(steps, t => t <= suggested.Context));
         bool gpu = suggested.Gpu, explain = false; int draft = 0;
         var drafts = new LocalModel?[] { null }.Concat(local.Where(x => x.Format == "GGUF" && x.Path != model.Path && (x.Role == AgentRole.Draft || x.Role == AgentRole.Implementer && x.Architecture.Length > 0 && x.Architecture == model.Architecture && x.Bytes * 4 <= model.Bytes))).ToArray();
@@ -148,12 +157,18 @@ internal sealed partial class Interactive
             var facts = new[] { ModelLadder.Quant(model), model.Format, model.Architecture, profile is { ContextDeclared: true } ? "max " + ModelLadder.Label(profile.MaxContext) : "", model.Size + " on disk" }.Where(x => !string.IsNullOrEmpty(x));
             var lines = new List<string>
             {
-                "", "  " + Term.Paint(Term.Bold, model.Name), Term.Paint(Term.Dim, "  " + string.Join(" · ", facts)), "",
+                "", "  " + Term.Paint(Term.Bold, model.Name), Term.Paint(Term.Dim, "  " + string.Join(" · ", facts))
+            };
+            lines.AddRange(abilities);
+            lines.AddRange(new[]
+            {
+                "",
                 Term.Paint(Term.Dim, "  Context ") + string.Concat(steps.Select((t, i) => Cell(ModelLadder.Label(t), i, ""))),
                 Term.Paint(Term.Dim, "  GiB     ") + string.Concat(fits.Select((f, i) => Cell(f.LowGiB is { } low ? (f.Estimated ? $"{low:0.0}" : $"{low:0.0}+") : "—", i, gpu ? ToneColor(ModelLadder.Tone(f)) : Term.Dim))),
                 Term.Paint(Term.Dim, "  Fit     ") + string.Concat(fits.Select((f, i) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + Symbol(f) + " " : "[" + Symbol(f) + "]").PadLeft(8)) : (gpu ? Paint(f, Symbol(f).PadLeft(8)) : Term.Paint(Term.Dim, Symbol(f).PadLeft(8))))),
+                Term.Paint(Term.Dim, "  At " + ModelLadder.Label(steps[at]) + "  ") + SizeNote(steps[at], record, fit) + (steps[at] == suggested.Context ? Term.Paint(Term.Dim, " · suggested") : ""),
                 "", BarLine(fit, reading.Sample, gpu)
-            };
+            });
             if (gpu && fit.LowGiB.HasValue && reading.Sample is { Error: null, Adapters.Length: 1 }) lines.Add(Term.Paint(Term.Dim, "           other apps  model + cache   margin  spare"));
             if (drafts.Length > 1) lines.Add(Term.Paint(Term.Dim, "  Draft   ") + (drafts[draft] is { } d ? d.Name + Term.Paint(Term.Dim, " · " + d.Size) : "none"));
             if (explain)
@@ -232,7 +247,7 @@ internal sealed partial class Interactive
         string label = ModelLadder.Label(tokens);
         string needed = fit.LowGiB is { } low ? (fit.Estimated ? $"{low:0.0}–{fit.HighGiB:0.0} GiB needed" : $"{low:0.0}+ GiB needed") : "";
         Term.Line("  " + Paint(fit, (fit.State == ModelFit.Tight ? "◐ Tight fit at " : "✕ Too large at ") + label) + Term.Paint(Term.Dim, $" · {needed}, {fit.FreeGiB:0.0} GiB free, {fit.SpareGiB:0.0} kept spare"));
-        var suggested = ModelMemory.Recommend(profile, reading.Sample);
+        var suggested = ModelMemory.Recommend(profile, reading.Sample, ModelRecords.Find(Store.Root, ModelAbilities.KeyFor(model)));
         if (!Term.Interactive) { Term.Line(Term.Paint(Term.Dim, "    Starting anyway: there is no terminal to ask.")); return (tokens, true); }
         string Key(string key, string what) => Term.Paint(Term.Accent, key) + " " + what;
         Term.Write("    " + Key("y", "start anyway") + "   " + (suggested.Gpu ? Key("s", $"use {ModelLadder.Label(suggested.Context)} instead") : Key("c", "use CPU")) + "   " + Key("n", "cancel") + "  " + Term.Paint(Term.Accent, "› "));

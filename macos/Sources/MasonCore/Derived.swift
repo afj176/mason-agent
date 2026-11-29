@@ -49,7 +49,9 @@ public struct DerivedCheck: Codable, Equatable {
         case "document_text": return "\(path) contains “\(expected)”"
         case "browser_heading": return "\(path) shows a heading that reads “\(expected)”"
         case "browser_text": return "\(path) shows “\(expected)”"
-        case "browser_click": return "in \(path), clicking “\(target)” makes “\(expected)” appear"
+        case "browser_click":
+            let times = Derived.clicks(for: expected)
+            return "in \(path), clicking “\(target)”" + (times > 1 ? " \(times) times" : "") + " makes “\(expected)” appear"
         case "browser_canvas": return "\(path) has a visible canvas that draws at least two colours"
         case "project_test": return "the project's test “\(target)” passes when the workflow \(path) runs (its test files are pinned: they must stay as they are)"
         default: return "\(path): \(feature)"
@@ -71,19 +73,42 @@ public struct DerivedReceipt: Codable, Equatable {
     public var unverified: [String]
     /// How many times the model was handed a failed check to fix.
     public var repairs: Int
+    /// Requirements no check covered that a model which reads images looked at on the page and agreed with.
+    public var lookedAt: [String]? = nil
+    /// True while the checks are worked out but not run yet; still true when the request stopped before checking.
+    public var waiting: Bool? = nil
     public var passed: Bool { results.allSatisfy { $0.state != "failed" } }
 
+    /// The checks of a plan before Mason has run them.
+    public static func waiting(_ plan: DerivedPlan) -> DerivedReceipt {
+        var receipt = DerivedReceipt(results: plan.checks.map { DerivedResult(check: $0, state: "notRun", detail: "") }, unverified: plan.unverified, repairs: 0)
+        receipt.waiting = true
+        return receipt
+    }
+
     public var summary: String {
+        if waiting == true { return "\(results.count) check\(results.count == 1 ? "" : "s") not run · the request stopped before checking" }
+        return finishedSummary
+    }
+
+    /// While the request still runs, planned checks are not yet "not run".
+    public func summary(running: Bool) -> String {
+        if running, waiting == true { return "\(results.count) check\(results.count == 1 ? "" : "s") planned · run when the work is done" }
+        return summary
+    }
+
+    var finishedSummary: String {
         let failed = results.filter { $0.state == "failed" }.count, ran = results.filter { $0.state != "notRun" }.count
         var text = ran == 0 ? "Mason's own checks could not run here" : failed == 0 ? "Mason checked \(ran) requirement\(ran == 1 ? "" : "s") itself: all hold" : "Mason checked \(ran) requirement\(ran == 1 ? "" : "s") itself: \(failed) failed"
         if !unverified.isEmpty { text += " · \(unverified.count) had no check it could run" }
+        if let looked = lookedAt, !looked.isEmpty { text += " · \(looked.count) checked by looking" }
         if repairs > 0 { text += " · handed back \(repairs) time\(repairs == 1 ? "" : "s")" }
         return text
     }
 
     public var report: String {
         ([summary + "."] + results.map { "\($0.state == "passed" ? "PASSED" : $0.state == "failed" ? "FAILED" : "NOT RUN") \($0.check.description)" + ($0.detail.isEmpty ? "" : "\n  " + $0.detail) }
-            + unverified.map { "NO CHECK \($0)" }).joined(separator: "\n")
+            + unverified.map { "NO CHECK \($0)" } + (lookedAt ?? []).map { "BY LOOKING \($0)" }).joined(separator: "\n")
     }
 }
 
@@ -98,6 +123,22 @@ public struct DerivedPlan: Equatable {
 }
 
 public enum Derived {
+    /// How many times a click check clicks: a bare whole number from 2 to 20 as the expected text is a count the
+    /// clicks have to reach ("click Add twice and the count shows 2"); anything else is one click.
+    public static func clicks(for expected: String) -> Int {
+        guard let count = Int(expected.trimmingCharacters(in: .whitespaces)), (2...20).contains(count) else { return 1 }
+        return count
+    }
+
+    /// The browser steps of a click check: the text must not be there before, appear after the clicks. A count is
+    /// clicked that many times, and is not required to be absent first (a counter may show it elsewhere).
+    static func clickSteps(_ check: DerivedCheck) -> [[String: Any]] {
+        let times = clicks(for: check.expected)
+        let click: [String: Any] = ["action": "click", "text": check.target]
+        let before: [[String: Any]] = times > 1 ? [] : [["action": "expect_no_text", "text": check.expected]]
+        return before + Array(repeating: click, count: times) + [["action": "expect_text", "text": check.expected]]
+    }
+
     static let pagePattern = #"(?<![\w/\\:.-])(?:[\w-]+/)*[\w-]+\.html?\b"#
 
     /// The request without a contract block at its end.
@@ -172,7 +213,9 @@ public enum Derived {
         } else if !browser { return false }
         // "visible" or "true" is not something a page shows unless the request quotes it.
         if browser, !canvas, Rx.found(#"^(?:visible|true|passed|successfully displayed)$"#, in: check.expected), !unit.lowercased().contains("\"" + check.expected.lowercased() + "\"") { return false }
-        let interaction = Rx.found(#"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b"#, in: unit)
+        // Quoted text is what the page should show ("Tap counter"), not something to do on it.
+        let unquoted = unit.replacingOccurrences(of: #""[^"]*"|“[^”]*”|'[^'\r\n]+'"#, with: " ", options: .regularExpression)
+        let interaction = Rx.found(#"\b(click(?:ing|ed)?|press(?:ing|ed)?|tapp?(?:ing|ed)?|toggl(?:e|ing))\b"#, in: unquoted)
         if interaction, check.kind != "browser_click" { return false }
         if check.kind == "browser_click", check.target.trimmingCharacters(in: .whitespaces).isEmpty { return false }
         // What a canvas draws is described, not quoted: there is no text to find.
@@ -256,14 +299,21 @@ public enum Derived {
             case "browser_text": steps = [["action": "expect_text", "text": check.expected]]
             case "browser_canvas": steps = [["action": "expect_canvas"]]
             // The text has to appear because of the click, so it must not be there before it.
-            default: steps = [["action": "expect_no_text", "text": check.expected], ["action": "click", "text": check.target], ["action": "expect_text", "text": check.expected]]
+            default: steps = clickSteps(check)
             }
             do {
                 let result = try await BrowserCheck.run(workspace, page: check.path, steps: steps)
                 var detail = ""
                 if let failed = result.steps.firstIndex(where: { !$0.ok }) {
                     let step = result.steps[failed]
-                    detail = check.kind == "browser_click" && failed == 0 ? "“\(check.expected)” is already shown before the click." : "\(step.action): \(step.detail)"
+                    let times = clicks(for: check.expected)
+                    if check.kind == "browser_click", times > 1 {
+                        let done = result.steps.prefix(failed).filter { $0.action == "click" }.count
+                        detail = step.action == "click" ? "Clicked '\(check.target)' \(done) times, then the next click failed: \(step.detail)"
+                                                        : "Clicked '\(check.target)' \(times) times and the page does not show “\(check.expected)”."
+                    } else {
+                        detail = check.kind == "browser_click" && failed == 0 ? "“\(check.expected)” is already shown before the click." : "\(step.action): \(step.detail)"
+                    }
                 } else if !result.errors.isEmpty { detail = "The page raised: " + result.errors.prefix(3).joined(separator: "; ") }
                 // A canvas that draws says how much it draws.
                 let passing = check.kind == "browser_canvas" ? (result.steps.first?.detail ?? "") : ""
