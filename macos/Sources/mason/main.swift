@@ -549,9 +549,10 @@ final class CLI {
             }
             Term.line(Term.paint(Term.dim, "  /diff shows the changes · /undo puts the files back"))
         }
-        if let receipt = turn?.checks {
-            // What Mason found when it ran the checks it worked out from the request, in the checks card's words.
-            let card = CheckWords.build(receipt, state: CheckWords.state(of: session), detail: session.detail, running: false)
+        if turn?.checks != nil || turn?.testProof != nil {
+            // What Mason found when it ran the checks it worked out from the request and the project's tests, in the
+            // checks card's words.
+            let card = CheckWords.build(turn?.checks, proof: turn?.testProof, state: CheckWords.state(of: session), detail: session.detail, running: false)
             Term.line()
             CLI.checksCard(card, caught: turn?.caught?.count ?? 0)
         }

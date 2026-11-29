@@ -48,6 +48,12 @@ public enum CheckWords {
     ///   - detail: the session detail; its reason clause becomes the subline when the run needs a look.
     ///   - superseded: checks replaced by a later request, as "Feature [kind] · expected: X".
     public static func build(_ receipt: DerivedReceipt, state: String, detail: String, running: Bool, superseded: [String] = []) -> Card {
+        build(receipt, proof: nil, state: state, detail: detail, running: running, superseded: superseded)
+    }
+
+    /// The card for a request's checks and its test proof (docs/design/test-proof.md §5); either may be missing.
+    public static func build(_ given: DerivedReceipt?, proof: TestProofResult?, state: String, detail: String, running: Bool, superseded: [String] = []) -> Card {
+        let receipt = given ?? DerivedReceipt(results: [], unverified: [], repairs: 0)
         let units = receipt.units ?? []
         let waiting = receipt.waiting == true
         // Each check, then each requirement nothing could check or a model looked at, in the order of the request.
@@ -81,6 +87,10 @@ public enum CheckWords {
         // and when a group's row already says the same thing.
         if groups.count == 1 { groups[0].label = "" }
         for index in groups.indices where groups[index].rows.contains(where: { same(groups[index].label, $0.what) }) { groups[index].label = "" }
+        if let proof {
+            let group = tests(proof)
+            if !group.rows.isEmpty { groups.append(group); ran += 1 }
+        }
         let rows = groups.flatMap(\.rows)
         let passed = rows.filter { $0.mark == .passed || $0.mark == .looked }.count
         let failed = rows.filter { $0.mark == .failed }.count
@@ -90,7 +100,78 @@ public enum CheckWords {
                     groups: groups, replaced: superseded.map(replaced))
     }
 
-    static func headline(_ rows: [Row], passed: Int, failed: Int, ran: Int, state: String, detail: String, running: Bool, notRun: String?) -> (tone: Tone, headline: String, subline: String) {
+    /// The Tests group: one row per test that matters, and one row for the rest (docs/design/test-proof.md §5).
+    public static func tests(_ proof: TestProofResult) -> Group {
+        var rows: [Row] = []
+        var names: [String] = []
+        for suite in proof.suites where !names.contains(suite.name) { names.append(suite.name) }
+        func place(_ suite: ProofSuite) -> String { suite.name + (suite.folder.isEmpty ? "" : " in " + suite.folder) }
+        func details(_ t: ProofTest) -> String {
+            var parts: [String] = []
+            if !t.id.isEmpty { parts.append(t.id) }
+            if let suite = proof.suites.first(where: { $0.key == t.suite }) { parts.append(place(suite)) }
+            return parts.joined(separator: " · ")
+        }
+        func first(_ message: String) -> String {
+            let line = message.replacingOccurrences(of: "\r", with: "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+            if line.count > 140 { return String(line.prefix(137)).trimmingCharacters(in: .whitespaces) + "…" }
+            return line.isEmpty ? "It failed" : line
+        }
+        func name(_ t: ProofTest) -> String { TestProof.display(t) }
+        func with(_ verdict: String) -> [ProofTest] { proof.tests.filter { $0.verdict == verdict } }
+        for t in with(TestVerdicts.broke) {
+            rows.append(Row(mark: .failed, what: "\(name(t)) broke", how: "Passed before your change", expected: "Passes, as before", saw: first(t.message), details: details(t)))
+        }
+        for t in with(TestVerdicts.fails) {
+            rows.append(Row(mark: .failed, what: t.id.isEmpty ? "The project's tests fail" : "\(name(t)) fails", how: "Ran after your change", expected: "Passes", saw: first(t.message), details: details(t)))
+        }
+        for t in with(TestVerdicts.proven) {
+            rows.append(Row(mark: .passed, what: t.id.isEmpty ? "The project's tests prove the change" : "\(name(t)) proves the change",
+                            how: t.before == "missing" ? "Couldn't run before your change, passes now" : "Failed before your change, passes now", details: details(t)))
+        }
+        for t in with(TestVerdicts.new) { rows.append(Row(mark: .passed, what: "\(name(t)) passes", how: "Added with the change", details: details(t))) }
+        for t in with(TestVerdicts.doesntProve) {
+            rows.append(Row(mark: .notChecked, what: "\(name(t)) passes with or without your change", how: "So it doesn't show the change works", details: details(t)))
+        }
+        for t in with(TestVerdicts.flaky) { rows.append(Row(mark: .notChecked, what: "\(name(t)) is flaky", how: "It has passed and failed on the same code", details: details(t))) }
+        for t in with(TestVerdicts.alreadyFailing) {
+            rows.append(Row(mark: .notChecked, what: t.id.isEmpty ? "The project's tests were already failing" : "\(name(t)) was already failing", how: "It failed before your change too", details: details(t)))
+        }
+        let still = proof.suites.reduce(0) { $0 + $1.stillPassing }
+        if still > 0 {
+            let compared = proof.suites.contains { $0.comparedBefore }
+            let others = rows.contains { $0.mark == .passed }
+            var what = still == 1 && proof.tests.isEmpty && proof.suites.allSatisfy({ $0.reader == "exit" }) ? "The project's tests pass"
+                : "\(still) \(others ? "other " : "")\(still == 1 ? "test still passes" : "tests still pass")"
+            if proof.onlyTestsChanged { what = "\(still) \(still == 1 ? "test passes" : "tests pass")" }
+            rows.append(Row(mark: .passed, what: what, how: proof.onlyTestsChanged ? "Only tests changed, so there's nothing to compare" : compared ? "Ran before and after your change" : "Ran after your change",
+                            details: proof.suites.map(place).joined(separator: " · ")))
+        }
+        for suite in proof.suites {
+            if !suite.problem.isEmpty {
+                rows.append(Row(mark: .notChecked, what: "The tests couldn't run", how: problem(suite.problem), details: place(suite)))
+            } else if suite.uncompared > 0 {
+                rows.append(Row(mark: .notChecked, what: "The tests don't run on the old code", how: suite.beforeProblem.isEmpty ? "Nothing to compare" : "Usually because they use something the change adds",
+                                details: place(suite) + (suite.beforeProblem.isEmpty ? "" : " · " + suite.beforeProblem)))
+            }
+        }
+        if !proof.conflicts.isEmpty {
+            rows.append(Row(mark: .notChecked, what: "Some files changed while the tests ran", how: "They were left as they were: " + proof.conflicts.prefix(3).joined(separator: ", ")))
+        }
+        return Group(label: names.count == 1 ? "Tests · " + names[0] : "Tests", rows: rows)
+    }
+
+    /// Why a suite couldn't run, in plain words.
+    static func problem(_ problem: String) -> String {
+        if problem.hasPrefix("timed out") { return "They ran for more than 10 minutes" }
+        if let range = problem.range(of: "No module named") {
+            return "A module they need isn't installed: " + String(problem[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
+        }
+        if problem.contains("not recognized") || problem.contains("not found") { return "Their program isn't installed" }
+        return problem.count > 120 ? String(problem.prefix(117)) + "…" : problem
+    }
+
+    static func headline(_ rows: [Row],passed: Int, failed: Int, ran: Int, state: String, detail: String, running: Bool, notRun: String?) -> (tone: Tone, headline: String, subline: String) {
         let total = rows.count
         if running { return (.running, "Checking…", "\(passed + failed) of \(total) done") }
         if total == 0 { return (.idle, "No checks for this request", "Nothing in it could be checked automatically.") }

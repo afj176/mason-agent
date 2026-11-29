@@ -13,9 +13,9 @@ public sealed partial class MainWindow
     const int RowsBeforeMore = 6;
 
     static EvidenceView CheckEvidence(CodeAcceptancePlan plan, bool expanded, CodeWorkspaceView view, bool running = false,
-        string state = "Completed", string detail = "", int caught = 0)
+        string state = "Completed", string detail = "", int caught = 0, TestProofResult? proof = null)
     {
-        var card = Words.Build(plan, state, detail, running);
+        var card = Words.Build(plan, proof, state, detail, running);
         bool review = view == CodeWorkspaceView.Review;
 
         // Header: 56 px tile, headline and second line, pills on the right.

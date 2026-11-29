@@ -72,7 +72,7 @@ public enum ActivityScenes {
                                      "navigate_code", "read_documentation", "read_skill", "git_status", "delegate_readonly", "open_file", "mcp_read", "mcp_resources", "mcp_tools", "web_fetch", "web_search"]
     static let edits: Set<String> = ["edit_file", "write_file", "apply_edits"]
     static let commands: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input",
-                                        "terminal_status", "terminal_stop", "verify_acceptance"]
+                                        "terminal_status", "terminal_stop", "verify_acceptance", "test_proof"]
     static let pages: Set<String> = ["check_page", "open_preview", "visual_check", "desktop_observe", "desktop_visual", "desktop_act"]
     static let searches: Set<String> = ["search_files", "search_next", "semantic_search", "list_files"]
     /// The tools whose activity subject is a path in the project.
@@ -154,6 +154,7 @@ public enum ActivityScenes {
             switch call.tool {
             case "run_workflow": return "Ran the \(call.subject) workflow"
             case "verify_acceptance": return "Ran the acceptance checks"
+            case "test_proof": return "Ran " + call.subject
             case "poll_job", "terminal_status": return "Checked \(call.tool == "poll_job" ? "job" : "terminal") \(call.subject)"
             case "stop_job", "terminal_stop": return "Stopped \(call.tool == "stop_job" ? "job" : "terminal") \(call.subject)"
             case "terminal_input": return "Typed into terminal \(call.subject)"

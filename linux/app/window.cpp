@@ -1178,7 +1178,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
     } else if (!turn.answer.empty()) {
         reply->append(*answer_widget(turn.answer));
     }
-    if (turn.checks || turn.planned_checks > 0) {
+    if (turn.checks || turn.planned_checks > 0 || turn.test_proof) {
         // The checks card (docs/design/run-screen.md §1). The latest request's card follows the session's state; an
         // earlier one stands on its own results.
         const Session* session = controller_.session();

@@ -37,6 +37,12 @@ struct Card {
 /// The card for one request's checks. `units` are the request's parts (derived::units), which group the rows;
 /// `state` and `detail` are the session's, `judge` names the model that looked at the page (a served alias says "The model").
 Card build(const DerivedReceipt& receipt, const std::vector<std::string>& units, const std::string& state, const std::string& detail, bool running, const std::string& judge = "");
+/// The card for a request's checks and its test proof (docs/design/test-proof.md §5); either may be missing.
+Card build(const DerivedReceipt* receipt, const std::vector<std::string>& units, const TestProofResult* proof, const std::string& state, const std::string& detail, bool running, const std::string& judge = "");
+/// The Tests group: one row per test that matters, and one row for the rest.
+Group tests(const TestProofResult& proof);
+/// Why a suite couldn't run, in plain words.
+std::string problem(const std::string& problem);
 /// The card for a request: its receipt when the checks ran, else the planned checks as still to run (while running) or
 /// as not run. Nothing when the request planned no checks.
 std::optional<Card> for_turn(const Turn& turn, const std::string& state, const std::string& detail, bool running, const std::string& judge = "");

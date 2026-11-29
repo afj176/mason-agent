@@ -12,6 +12,7 @@
 #include "notes.hpp"
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
+#include "test_proof.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -734,6 +735,90 @@ std::optional<Verification> Agent::verify(const Workspace& workspace, const Sess
     return receipt;
 }
 
+std::optional<TestProofResult> Agent::prove_with_tests(const Workspace& workspace, Session& session, std::optional<bool>& approved, const CancelToken& cancel) {
+    if (depth_ > 0 || session.ask_only || session.permission == Permission::ReadOnly || !request_start_ || session.turns.empty()) return std::nullopt;
+    std::vector<std::string> changed;
+    for (const FileChange& change : session.turns.back().changes) changed.push_back(change.path);
+    if (changed.empty()) return std::nullopt;
+    const auto has_workflow = [&workspace](const std::string& name) {
+        try {
+            return workflows::load(workspace).count(name) > 0;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    const std::vector<TestSuite> preview = test_frameworks::detect(workspace.root(), changed, has_workflow);
+    if (preview.empty()) return std::nullopt;
+    const bool sandboxed = session.permission == Permission::Auto;
+    if (sandboxed && hooks_need_sandbox_ && !shell::sandbox_available()) return std::nullopt;  // no unrestricted fallback
+    if (!sandboxed) {
+        if (!approved) {
+            std::string detail = "Mason runs the tests on your change, then puts back the original source for a moment (keeping the new tests), runs them again, "
+                                 "and restores your change. A test that fails before and passes after proves the change works.\n";
+            for (const TestSuite& suite : preview) detail += "\n" + suite.label() + ": " + test_proof::command(suite, "<report>", "<reports>");
+            detail += "\n\nThey run in " + workspace.root() + " with your account and environment. They are not sandboxed.";
+            approved = allowed({"test_proof", "Run the project's tests before and after the change?", detail, "test_proof"}, session);
+        }
+        if (!*approved) return std::nullopt;
+    }
+    Activity activity;
+    activity.tool = "test_proof";
+    activity.subject = test_proof::subject(preview);
+    session.activities.push_back(activity);
+    emit_({AgentEvent::Kind::ActivityStarted, "", activity});
+    store_.save(session);
+    const auto finish = [&](const std::string& state, const std::string& result) {
+        session.activities.back().state = state;
+        session.activities.back().result = result;
+        emit_({AgentEvent::Kind::ActivityFinished, "", session.activities.back()});
+        // Whatever the runs left behind is not part of the request's changes.
+        try {
+            snapshot_ = snapshot::capture(workspace, snapshot_);
+        } catch (const std::exception&) {
+        }
+        store_.save(session);
+    };
+    NetworkRelay* through = sandboxed ? relay(session) : nullptr;
+    test_proof::Context context;
+    context.root = workspace.root();
+    context.home = store_.home();
+    context.start = *request_start_;
+    context.start_complete = request_start_complete_;
+    context.has_workflow = has_workflow;
+    const auto run_line = [&workspace, sandboxed, through](const std::string& line, const std::string& folder, double seconds, const CancelToken& stop) {
+        const CommandResult run = shell::run("cd -- " + shell::quote(folder) + " && " + line, workspace, sandboxed, seconds, stop, nullptr, -1, through);
+        return TestCommandResult{run.exit_code, run.output, run.timed_out, run.truncated};
+    };
+    context.run = [run_line](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& stop) {
+        return run_line(line, folder, static_cast<double>(limit.count()), stop);
+    };
+    context.workflow = [&workspace, run_line](const std::string& name, const CancelToken& stop) {
+        const std::map<std::string, ProjectWorkflow> known = workflows::load(workspace);
+        const auto found = known.find(name);
+        if (found == known.end()) throw Error("No workflow named " + name + " in mason.workflows.json.");
+        return run_line(workflows::command_line(found->second), workspace.root(), 600, stop);
+    };
+    context.progress = [this](const std::string& text) { emit_({AgentEvent::Kind::Status, text, {}}); };
+    std::optional<TestProofResult> proof;
+    try {
+        proof = test_proof::prove(context, cancel);
+    } catch (const Cancelled&) {
+        finish("failed", "The test run was stopped. Your change is in place.");
+        throw;
+    } catch (const std::exception& error) {
+        // The proof is evidence, not a gate: a failure to run it never fails the request.
+        finish("failed", std::string("The tests couldn't run: ") + error.what());
+        return std::nullopt;
+    }
+    if (!proof) {
+        finish("skipped", "No test covers this change.");
+        return std::nullopt;
+    }
+    session.turns.back().test_proof = proof;
+    finish(proof->blocking().empty() ? "completed" : "failed", test_proof::receipt(*proof));
+    return proof;
+}
+
 void Agent::send_while_running(const std::string& text, bool steer) {
     const std::string trimmed = trim(text);
     if (trimmed.empty() || utf8_length(trimmed) > 16000) throw Error("Write a message of 1–16,000 characters.");
@@ -946,6 +1031,7 @@ bool same_failure(const std::string& tool, const json& arguments, const std::str
 std::string finished_code(const Turn& turn) {
     if (turn.checks && !derived::passed(*turn.checks)) return "unverified";
     if (turn.verification && (turn.verification->verdict == "regression" || turn.verification->verdict == "failed")) return "unverified";
+    if (turn.test_proof && !turn.test_proof->blocking().empty()) return "unverified";
     return "done";
 }
 
@@ -1059,9 +1145,24 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     session.state = "Running";
     session.detail.clear();
     store_.save(session);
+    // A test proof that was stopped while the original code was back is put back first, then the project is read as
+    // the request finds it: the "before" of the test proof.
+    request_start_.reset();
+    if (depth_ == 0 && !session.ask_only && session.permission != Permission::ReadOnly) {
+        try {
+            test_proof::recover(store_.home(), workspace->root());
+            request_start_complete_ = true;
+            snapshot_ = snapshot::capture(*workspace, snapshot_, &request_start_complete_);
+            request_start_ = snapshot_;
+        } catch (const std::exception&) {
+            request_start_.reset();
+        }
+    }
 
     try {
         bool finished = false, asked = false, baseline_taken = false;
+        bool proof_dirty = true, weak_tests_told = false, proof_blocked = false;
+        std::optional<bool> tests_approved;
         std::optional<CommandResult> baseline;
         int repairs = 0;
         std::string blocked;
@@ -1181,6 +1282,39 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         continue;
                     }
                 }
+                // Then the project's own tests, before and after the change (docs/design/test-proof.md). A test that
+                // broke, or a new one that fails, goes back to the model; one that proves nothing is mentioned once.
+                if (proof_dirty) {
+                    proof_dirty = false;
+                    const std::optional<TestProofResult> proof = prove_with_tests(*workspace, session, tests_approved, cancel);
+                    if (proof) {
+                        if (const std::optional<std::string> back = test_proof::handback(*proof)) {
+                            if (repairs < kRepairLimit) {
+                                repairs++;
+                                const ProofTest first = proof->blocking().front();
+                                std::string activity_id;
+                                for (auto it = session.activities.rbegin(); it != session.activities.rend(); ++it) {
+                                    if (it->tool == "test_proof") { activity_id = it->id; break; }
+                                }
+                                note(session, first.verdict == "broke" ? "regression" : "check_failed", "Handed back: " + test_proof::display(first) + (first.verdict == "broke" ? " broke" : " fails"), activity_id);
+                                session.messages.push_back({"user", *back, {}, ""});
+                                store_.save(session);
+                                continue;
+                            }
+                            proof_blocked = true;
+                            finished = true;
+                            break;
+                        }
+                        if (!weak_tests_told) {
+                            if (const std::optional<std::string> weak = test_proof::weak_tests(*proof)) {
+                                weak_tests_told = true;
+                                session.messages.push_back({"user", *weak, {}, ""});
+                                store_.save(session);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // Then the checks Mason worked out from the request itself. A failed one goes back to the model.
                 if (plan) {
                     emit_({AgentEvent::Kind::Status, "Checking the result", {}});
@@ -1294,6 +1428,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     baseline = verify_run(*workspace, session, cancel);
                 }
                 std::string result = perform(call, *workspace, session, cancel);
+                // Anything that can change the project means the tests run again when the model next finishes.
+                if (changing.count(call.name)) proof_dirty = true;
                 {
                     // What Mason caught in this call goes on the ledger.
                     const Activity& made = session.activities.back();
@@ -1403,6 +1539,13 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         } else if (finished) {
             session.state = "Completed";
             session.detail.clear();
+            // The status line carries the proof: "Completed · 3 files changed · proven by 2 tests".
+            if (const std::optional<TestProofResult>& proof = session.turns.back().test_proof) {
+                const size_t failing = proof->blocking().size();
+                const size_t files = session.turns.back().changes.size();
+                if (proof_blocked && failing > 0) session.detail = failing == 1 ? "1 test fails. See activity." : std::to_string(failing) + " tests fail. See activity.";
+                else if (proof->proven() > 0) session.detail = std::to_string(files) + (files == 1 ? " file changed" : " files changed") + " · proven by " + std::to_string(proof->proven()) + (proof->proven() == 1 ? " test" : " tests");
+            }
             end_run(session, finished_code(session.turns.back()));
         } else if (!blocked.empty()) {
             session.state = "Stopped";

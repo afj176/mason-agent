@@ -22,7 +22,7 @@ endif
 
 core_sources = files(
   'core/util.cpp', 'core/workspace.cpp', 'core/session.cpp', 'core/model.cpp',
-  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/acceptance.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/project_tests.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/derived.cpp', 'core/check_words.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp',
+  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/acceptance.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/project_tests.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/derived.cpp', 'core/check_words.cpp', 'core/test_reports.cpp', 'core/test_proof.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
 core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11], cpp_args: core_args + [version_define])
@@ -43,7 +43,8 @@ if fs.is_dir('language-tools/typescript')
   install_subdir('language-tools/typescript', install_dir: get_option('datadir') / 'mason-agent' / 'language-tools')
 endif
 
-tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep)
+# The tests read the shared fixtures (shared/test-proof) from the source tree, wherever the build folder is.
+tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep, cpp_args: '-DMASON_SOURCE_DIR="' + meson.project_source_root() + '"')
 test('engine', tests, timeout: 120)
 
 if get_option('app')

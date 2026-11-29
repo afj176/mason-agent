@@ -223,6 +223,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var checks: DerivedReceipt?
     /// What Mason caught and set right during this request.
     public var caught: [Caught]?
+    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
+    public var testProof: TestProofResult?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }
@@ -271,6 +273,8 @@ public struct Session: Codable, Identifiable {
     public var compactsAutomatically: Bool { automaticCompaction ?? true }
     /// Everything Mason caught and set right in this session, oldest first.
     public var caught: [Caught]?
+    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
+    public var testProof: TestProofResult?
     /// The context window the model had loaded during the latest request, when the server said.
     public var contextWindow: Int?
     /// How fast the model wrote its latest reply, from the tokens it reported and the time it took.
@@ -317,6 +321,8 @@ public final class SessionStore {
             sessions.append(session)
         }
         sessions.sort { $0.updated > $1.updated }
+        // A test proof stopped while the original code was back is put back as Mason starts (docs/design/test-proof.md).
+        TestProof.recoverAll(home: home, workspaces: sessions.map { $0.workspace })
     }
 
     public func sessions(in workspace: String) -> [Session] { sessions.filter { $0.workspace == workspace } }

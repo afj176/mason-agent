@@ -1497,26 +1497,29 @@ public sealed partial class MainWindow
             CodeTurn? requestTurn = null;
             void AddTurnEvidence()
             {
-                if (requestTurn?.Acceptance is not { Checks.Count: > 0 } plan) return;
+                var proof = requestTurn?.TestProof;
+                if (requestTurn == null || (requestTurn.Acceptance is not { Checks.Count: > 0 } && proof == null)) return;
+                var plan = requestTurn.Acceptance ?? new CodeAcceptancePlan();
                 bool latest = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user");
                 bool checksRunning = latest && session.State is "Running" or "Awaiting review";
                 // The latest request's card follows the run's state; an earlier one stands on its own results.
                 string cardState = latest ? session.State : "Completed", cardDetail = latest ? session.Detail : "";
                 var segment = session.Activities.Skip(segmentStart).Take(Math.Max(0, segmentEnd - segmentStart)).Select(a => a.Id).ToHashSet();
                 int caught = session.Caught.Count(c => c.ActivityId is { } id && segment.Contains(id));
-                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "") + "|" + cardState + "|" + cardDetail + "|" + caught;
+                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "") + "|" + cardState + "|" + cardDetail + "|" + caught +
+                    "|" + (proof == null ? "" : System.Text.Json.JsonSerializer.Serialize(proof));
                 if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != checksRevision ||
                     !plan.Checks.SequenceEqual(cached.Checks) || !plan.Results.SequenceEqual(cached.Results))
                     evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), checksRevision,
-                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning, cardState, cardDetail, caught));
+                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning, cardState, cardDetail, caught, proof));
                 transcript.Children.Add(cached.View.Layout);
             }
             for (int index = 0; index < session.Turns.Count; index++)
             {
                 var turn = session.Turns[index];
                 if (turn.Role == "user") { AddTurnEvidence(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
-                if (turn.Text.Length == 0 || (requestTurn?.Acceptance != null && turn.Role == "assistant" &&
-                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
+                if (turn.Text.Length == 0 || ((requestTurn?.Acceptance != null || requestTurn?.TestProof != null) && turn.Role == "assistant" &&
+                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
                 if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
                 string viewKey = turn.Role + "|" + (turn.Role != previousRole) + "|" + turn.Text;

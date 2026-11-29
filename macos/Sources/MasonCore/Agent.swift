@@ -113,6 +113,10 @@ public final class Agent {
     var policy: ProjectPolicy?
     /// Hooks run only inside the sandbox. Tests on a computer without one turn this off.
     var hooksNeedSandbox = true
+    /// In Auto the test proof runs inside the sandbox. Tests on a computer without one turn this off.
+    var testsNeedSandbox = true
+    /// The snapshot taken before the current request, the "before" of the test proof; nil when the project has no tests.
+    var requestStart: UUID?
     /// Set on a helper's own loop: the only files it may change. A helper's session is never saved on its own, it
     /// cannot start another helper, and its run is recorded under the job "helper".
     var helperScope: [String]?
@@ -451,9 +455,21 @@ public final class Agent {
         session.turns.append(Turn(request: input, firstActivity: session.activities.count))
         session.state = "Running"; session.detail = ""
         persist(session)
+        // A test proof that was stopped while the original code was back is put back first; then, when the project has
+        // tests, its files are recorded so the proof can compare against them (docs/design/test-proof.md).
+        requestStart = nil
+        if helperScope == nil, !session.askOnly, session.permission != .readOnly {
+            TestProof.recover(home: home, workspace: workspace)
+            let workflows = (try? ProjectWorkflows.load(workspace))?.workflows ?? [:]
+            if !TestFrameworks.suites(workspace.root.path, hasWorkflow: { workflows[$0] != nil }).isEmpty {
+                requestStart = try? StoredSnapshots.capture(home: home, workspace: workspace).id
+            }
+        }
         do {
             var finished = false, asked = false
             var baselineTaken = false, baseline: CommandResult?, repairs = 0
+            // The test proof runs again only after something changed; the note about tests that prove nothing is sent once.
+            var proofDirty = true, weakTestsTold = false, testsApproved: Bool?
             pendingQuestion = nil
             noteSuggested = false
             // In Auto, Mason works out what it can check for itself before the work starts.
@@ -549,6 +565,29 @@ public final class Agent {
                             continue
                         }
                     }
+                    // Then the project's own tests, before and after the change. A test that broke, or a new test that
+                    // fails, goes back to the model within the same repair attempts.
+                    if proofDirty, session.turns[session.turns.count - 1].changes.isEmpty == false {
+                        proofDirty = false
+                        if let proof = try await proveWithTests(workspace, session: &session, approved: &testsApproved) {
+                            if let handback = TestProof.handback(proof) {
+                                if repairs < Agent.repairLimit {
+                                    repairs += 1
+                                    let first = proof.blocking[0], broke = first.verdict == TestVerdicts.broke
+                                    caught(broke ? "regression" : "check_failed", "Handed back: " + TestProof.display(first) + (broke ? " broke" : " fails"),
+                                           activity: session.activities.last { $0.tool == "test_proof" }?.id, session: &session)
+                                    session.messages.append(ChatMessage(role: "user", content: handback))
+                                    persist(session)
+                                    continue
+                                }
+                            } else if !weakTestsTold, let weak = TestProof.weakTests(proof) {
+                                weakTestsTold = true
+                                session.messages.append(ChatMessage(role: "user", content: weak))
+                                persist(session)
+                                continue
+                            }
+                        }
+                    }
                     // Then the checks Mason worked out from the request itself. A failed one goes back to the model.
                     if let plan {
                         emit(.status("Checking the result"))
@@ -636,6 +675,7 @@ public final class Agent {
                     }
                     let started = Date(), row = session.activities.count
                     var result = await perform(call, in: workspace, session: &session)
+                    if Agent.changing.contains(call.name) { proofDirty = true }
                     let state = row < session.activities.count ? session.activities[row].state : .completed
                     if row < session.activities.count { noteCaught(call, session.activities[row], session: &session) }
                     if let problem = Agent.stuckProblem(call, key: key, state: state,
@@ -693,7 +733,16 @@ public final class Agent {
                 end("question", &session)
             } else if finished {
                 session.state = "Completed"; session.detail = ""
-                end(Agent.finishedCode(session.turns[session.turns.count - 1]), &session)
+                let turn = session.turns[session.turns.count - 1]
+                if let proof = turn.testProof {
+                    let failing = proof.blocking.count, proven = proof.proven
+                    if failing > 0 { session.detail = (failing == 1 ? "1 test fails." : "\(failing) tests fail.") + " See activity." }
+                    else if proven > 0 {
+                        let files = turn.changes.count
+                        session.detail = "Completed · \(files) \(files == 1 ? "file" : "files") changed · proven by \(proven) \(proven == 1 ? "test" : "tests")"
+                    }
+                }
+                end(Agent.finishedCode(turn), &session)
             } else if let blocked {
                 session.state = "Stopped"; session.detail = String(blocked.prefix(600))
                 end("blocked", &session)
@@ -843,6 +892,7 @@ public final class Agent {
 
     /// A request the model finished is done, unless what Mason checked failed or could not be checked.
     static func finishedCode(_ turn: Turn) -> String {
+        if let proof = turn.testProof, !proof.blocking.isEmpty { return "unverified" }
         if let receipt = turn.verification, receipt.verdict != .passed, receipt.verdict != .fixed { return "unverified" }
         if let receipt = turn.checks, !receipt.passed || (!receipt.results.isEmpty && !receipt.results.contains(where: { $0.state != "notRun" })) { return "unverified" }
         return "done"

@@ -49,6 +49,7 @@
 #include "abilities.hpp"
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
+#include "test_proof.hpp"
 
 using namespace mason;
 
@@ -5469,6 +5470,337 @@ static void test_background_without_git() {
     CHECK(shell::run("git status --porcelain", fresh, false).output.find("?? calc.py") != std::string::npos);  // the user's files are left as they were
 }
 
+// ---- the before-and-after test proof (docs/design/test-proof.md), as Windows' TestProofChecks -------------------
+
+/// shared/test-proof in the repository, found from the source folder meson names (the tests may be built elsewhere).
+static fs::path shared_test_proof() {
+#ifdef MASON_SOURCE_DIR
+    const fs::path from_source = fs::path(MASON_SOURCE_DIR).parent_path() / "shared" / "test-proof";
+    if (fs::exists(from_source / "frameworks.json")) return from_source;
+#endif
+    for (fs::path dir = fs::absolute(fs::path(__FILE__)).parent_path(); !dir.empty() && dir != dir.parent_path(); dir = dir.parent_path()) {
+        if (fs::exists(dir / "shared" / "test-proof" / "frameworks.json")) return dir / "shared" / "test-proof";
+    }
+    return {};
+}
+
+static std::string json_text(const json& item, const char* key) { return item.contains(key) && item[key].is_string() ? item[key].get<std::string>() : ""; }
+
+static TestRun proof_run_of(const json& results, bool usable = true) {
+    TestRun run{usable, usable ? "" : "it didn't build", {}, 0};
+    for (const json& r : results) {
+        TestOutcome outcome{r[0].get<std::string>(), r[1].get<std::string>(), "", std::nullopt};
+        if (r.size() > 2) outcome.file = r[2].get<std::string>();
+        run.results.push_back(outcome);
+    }
+    return run;
+}
+
+static void test_test_proof() {
+    const fs::path shared = shared_test_proof();
+    CHECK(!shared.empty());
+    if (shared.empty()) return;
+    Sandbox box;
+
+    // The catalog: the build carries the shared file byte for byte (as Git stores it, with LF line endings).
+    {
+        const std::string file = replace_all(read_file(shared / "frameworks.json"), "\r\n", "\n");
+        CHECK(std::string(test_frameworks::catalog_text()) == file);
+        const std::vector<TestFramework>& rows = test_frameworks::catalog();
+        const std::vector<TestFramework> parsed = test_frameworks::parse(file);
+        CHECK(rows.size() == parsed.size() && rows.size() >= 45);
+        const std::set<std::string> readers = {"junit", "trx", "tap", "go-json", "dart-json", "jest-json", "rspec-json", "cargo-text", "nextest-text", "unittest-text", "minitest-text", "exit"};
+        std::set<std::string> keys;
+        for (const TestFramework& row : rows) {
+            CHECK(readers.count(row.reader) && !row.markers.empty() && !row.program.empty() && !row.command.empty() && !row.report.empty());
+            CHECK(keys.insert(row.key).second);
+            if (row.command.find("{report}") != std::string::npos) CHECK(row.report.find("{report}") != std::string::npos);
+            if (row.build_dirs) CHECK(row.command.find("{buildDir}") != std::string::npos);
+        }
+        const auto glob = [](const std::string& pattern, const std::string& path) { return std::regex_match(path, test_frameworks::glob_regex(pattern)); };
+        CHECK(glob("**/test_*.py", "test_a.py") && glob("**/test_*.py", "a/b/test_a.py") && !glob("**/test_*.py", "a/b/atest_a.py"));
+        CHECK(glob("src/*.ts", "src/a.ts") && !glob("src/*.ts", "src/x/a.ts") && glob("**/__tests__/**", "src/__tests__/a/b.js"));
+    }
+
+    // Readers: every shared case.
+    {
+        const json document = json::parse(read_file(shared / "fixtures" / "readers.json"));
+        for (const json& c : document["cases"]) {
+            std::vector<std::string> documents;
+            for (const json& d : c["documents"]) documents.push_back(d.get<std::string>());
+            const std::vector<TestOutcome> results = test_reports::read(c["reader"].get<std::string>(), documents);
+            bool ok = results.size() == c["expected"].size();
+            for (const json& e : c["expected"]) {
+                const auto found = std::find_if(results.begin(), results.end(), [&](const TestOutcome& r) { return r.id == e["id"].get<std::string>(); });
+                ok = ok && found != results.end() && found->outcome == e["outcome"].get<std::string>() &&
+                     (!e.contains("file") || found->file == std::optional<std::string>(e["file"].get<std::string>())) &&
+                     (!e.contains("message") || found->message.find(e["message"].get<std::string>()) != std::string::npos);
+            }
+            if (!ok) {
+                std::cerr << "  reader case: " << c["name"].get<std::string>() << " →";
+                for (const TestOutcome& r : results) std::cerr << " " << r.id << "=" << r.outcome << (r.file ? "@" + *r.file : "") << ";";
+                std::cerr << "\n";
+            }
+            CHECK(ok);
+        }
+    }
+
+    // Detection: every shared case, with every program counted as installed unless the case lists it as missing.
+    {
+        const json document = json::parse(read_file(shared / "fixtures" / "detection.json"));
+        int n = 0;
+        for (const json& c : document["cases"]) {
+            const fs::path project = box.base / "detect" / std::to_string(++n);
+            fs::create_directories(project);
+            for (const auto& [name, content] : c["files"].items()) {
+                fs::create_directories((project / name).parent_path());
+                std::ofstream(project / name, std::ios::binary) << content.get<std::string>();
+            }
+            std::set<std::string> missing;
+            if (c.contains("missing")) for (const json& m : c["missing"]) missing.insert(m.get<std::string>());
+            std::vector<std::string> changed;
+            for (const json& x : c["changed"]) changed.push_back(x.get<std::string>());
+            const std::vector<TestSuite> suites = test_frameworks::detect(project.string(), changed, [](const std::string&) { return true; },
+                                                                          [&](const TestFramework& framework, const std::string&) { return missing.count(framework.key) ? std::nullopt : std::optional<std::string>(framework.key); });
+            std::vector<std::string> expected, found;
+            for (const json& e : c["expected"]) expected.push_back(e["key"].get<std::string>() + "@" + e["folder"].get<std::string>());
+            for (const TestSuite& suite : suites) found.push_back(suite.framework.key + "@" + suite.relative);
+            bool ok = found == expected;
+            if (ok && !suites.empty() && c.contains("tests")) for (const json& t : c["tests"]) ok = ok && test_frameworks::is_test_file(suites[0], project.string(), t.get<std::string>());
+            if (ok && !suites.empty() && c.contains("sources")) for (const json& t : c["sources"]) ok = ok && !test_frameworks::is_test_file(suites[0], project.string(), t.get<std::string>());
+            if (!ok) std::cerr << "  detection case: " << c["name"].get<std::string>() << " → " << join(found, ", ") << "\n";
+            CHECK(ok);
+        }
+    }
+
+    // Verdicts: every shared case.
+    {
+        const json document = json::parse(read_file(shared / "fixtures" / "verdicts.json"));
+        const auto pytest = std::find_if(test_frameworks::catalog().begin(), test_frameworks::catalog().end(), [](const TestFramework& f) { return f.key == "pytest"; });
+        CHECK(pytest != test_frameworks::catalog().end());
+        const std::string folder = fs::absolute(box.base).lexically_normal().string();
+        const TestSuite suite{*pytest, folder, "python", std::nullopt, ""};
+        for (const json& c : document["cases"]) {
+            const TestRun after = proof_run_of(c["after"]);
+            std::optional<TestRun> before, confirm;
+            if (!c["before"].is_null()) before = proof_run_of(c["before"]["results"], c["before"]["usable"].get<bool>());
+            if (c.contains("confirm")) confirm = proof_run_of(c["confirm"]);
+            std::set<std::string> tests, sources, flaky, fresh;
+            for (const json& x : c["testFiles"]) tests.insert(x.get<std::string>());
+            for (const json& x : c["sourceFiles"]) sources.insert(x.get<std::string>());
+            if (c.contains("flaky")) for (const json& x : c["flaky"]) flaky.insert(x.get<std::string>());
+            if (c.contains("newTests")) for (const json& x : c["newTests"]) fresh.insert(x.get<std::string>());
+            const test_proof::Judged judged = test_proof::judge(suite, after, before ? &*before : nullptr, confirm ? &*confirm : nullptr, tests, sources, folder,
+                                                                [&](const std::string& id) { return flaky.count(id) > 0; }, [&](const TestOutcome& t) { return fresh.count(t.id) > 0; });
+            bool ok = judged.tests.size() == c["expected"].size() && judged.still_passing == c["still"].get<int>() && judged.uncompared == c["uncompared"].get<int>();
+            for (size_t i = 0; ok && i < judged.tests.size(); i++) {
+                const json& e = c["expected"][i];
+                ok = judged.tests[i].id == json_text(e, "id") && judged.tests[i].verdict == json_text(e, "verdict") && judged.tests[i].before == json_text(e, "before");
+            }
+            if (!ok) {
+                std::cerr << "  verdict case: " << c["name"].get<std::string>() << " →";
+                for (const ProofTest& t : judged.tests) std::cerr << " " << t.id << "=" << t.verdict << "/" << t.before << ";";
+                std::cerr << " still " << judged.still_passing << " uncompared " << judged.uncompared << "\n";
+            }
+            CHECK(ok);
+        }
+    }
+
+    // The flaky record: passed and failed on the same code, kept across a reload; unusable runs are not recorded.
+    {
+        const std::string project = box.project.string();
+        TestRecords records = TestRecords::load(box.home, project);
+        records.add("pytest", TestRun{true, "", {{"a", "passed"}, {"b", "passed"}}, 0}, "fp1");
+        records.add("pytest", TestRun{true, "", {{"a", "failed"}, {"b", "failed"}}, 1}, "fp2");
+        records.save();
+        TestRecords again = TestRecords::load(box.home, project);
+        CHECK(!again.is_flaky("pytest", "a"));
+        again.add("pytest", TestRun{true, "", {{"a", "passed"}}, 0}, "fp2");
+        CHECK(again.is_flaky("pytest", "a") && !again.is_flaky("pytest", "b"));
+        again.add("pytest", TestRun{false, "it didn't run", {{"b", "passed"}}, 1}, "fp2");
+        CHECK(!again.is_flaky("pytest", "b"));
+    }
+
+    // The card: a Tests group in plain words, no verdict codes or reader names.
+    {
+        namespace words = check_words;
+        TestProofResult proof;
+        ProofSuite suite{"pytest", "pytest", "", "python -m pytest", "junit"};
+        suite.compared_before = true;
+        suite.still_passing = 41;
+        proof.suites = {suite};
+        proof.tests = {ProofTest{"pytest", "tests.test_calc.test_total", "proven", "", std::string("tests/test_calc.py"), "failed"},
+                       ProofTest{"pytest", "tests.test_calc.test_weak", "doesnt-prove", "", std::string("tests/test_calc.py"), ""},
+                       ProofTest{"pytest", "tests.test_cart.test_add", "broke", "AssertionError: assert 2 == 3\nmore", std::string("tests/test_cart.py"), "passed"}};
+        const words::Card card = words::build(nullptr, {}, &proof, "Needs verification", "1 test fails. See activity.", false);
+        CHECK(card.groups.size() == 1);
+        if (card.groups.size() == 1) {
+            const std::vector<words::Row>& rows = card.groups[0].rows;
+            CHECK(card.groups[0].label == "Tests · pytest" && rows.size() == 4);
+            if (rows.size() == 4) {
+                CHECK(rows[0].what == "`test_add` broke" && rows[0].saw == std::optional<std::string>("AssertionError: assert 2 == 3") && rows[0].expected == std::optional<std::string>("Passes, as before"));
+                CHECK(rows[1].what == "`test_total` proves the change" && rows[1].how == "Failed before your change, passes now");
+                CHECK(rows[2].what == "`test_weak` passes with or without your change" && rows[3].what == "41 other tests still pass" && rows[3].how == "Ran before and after your change");
+            }
+        }
+        CHECK(card.headline == "1 of 4 checks failed" && card.tone == words::Tone::Bad);
+        const std::string text = words::text(card);
+        CHECK(text.find("doesnt-prove") == std::string::npos && text.find("junit") == std::string::npos && text.find("Tests · pytest") != std::string::npos);
+        TestProofResult only;
+        ProofSuite zig{"zig", "zig build test", "", "zig build test", "exit"};
+        zig.compared_before = true;
+        only.suites = {zig};
+        only.tests = {ProofTest{"zig", "", "proven", "", std::nullopt, "failed"}};
+        const words::Card whole = words::build(nullptr, {}, &only, "Completed", "", false);
+        CHECK(whole.groups.size() == 1 && whole.groups[0].rows.size() == 1 && whole.groups[0].rows[0].what == "The project's tests prove the change" && whole.headline == "The check passed");
+        // A request with a proof and no other checks still has a card, and the proof survives a save.
+        Turn turn;
+        turn.request = "Fix total";
+        turn.test_proof = proof;
+        CHECK(words::for_turn(turn, "Completed", "", false).has_value());
+        const TestProofResult round = test_proof_from_json(json::parse(test_proof_json(proof).dump()));
+        CHECK(round.tests.size() == 3 && round.tests[2].before == "passed" && round.tests[0].file == std::optional<std::string>("tests/test_calc.py") && round.suites[0].still_passing == 41);
+        CHECK(test_proof::short_name("lib::tests::sums") == "sums" && test_proof::short_name("CartTest#test_totals") == "test_totals" && test_proof::short_name("cart adds an item") == "cart adds an item");
+        CHECK(test_proof::mentions("it('adds an item', ...)", "cart adds an item") && !test_proof::mentions("def test_old", "t.test_new"));
+    }
+
+    // A real Python project: the proof puts the original code back, runs unittest, and restores the change.
+    const auto unittest = std::find_if(test_frameworks::catalog().begin(), test_frameworks::catalog().end(), [](const TestFramework& f) { return f.key == "unittest"; });
+    const fs::path project = box.base / "python";
+    fs::create_directories(project);
+    if (!test_frameworks::find_program(*unittest, project.string())) {
+        std::cout << "  (no python3 on this computer: the test proof was not run end to end)\n";
+        return;
+    }
+    const Workspace workspace(project.string());
+    const fs::path home = box.home;
+    int runs = 0;
+    const auto run = [&](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& cancel) {
+        runs++;
+        const CommandResult result = shell::run("cd -- " + shell::quote(folder) + " && " + line, workspace, false, static_cast<double>(limit.count()), cancel);
+        return TestCommandResult{result.exit_code, result.output, result.timed_out, result.truncated};
+    };
+    const auto write = [&](const std::string& name, const std::string& content) { std::ofstream(project / name, std::ios::binary) << content; };
+    const auto read = [&](const std::string& name) { return read_file(project / name); };
+    const auto calc = [](const std::string& body) { return "def total(xs):\n    " + body + "\n"; };
+    const std::string old_tests = "import unittest\nfrom calc import total\n\nclass CalcTest(unittest.TestCase):\n    def test_type(self):\n        self.assertIsInstance(total([1]), int)\n";
+    const std::string new_tests = old_tests + "\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n";
+    write("calc.py", calc("return sum(xs) - 1"));
+    write("test_calc.py", old_tests);
+    const auto context = [&](const snapshot::Map& start) {
+        test_proof::Context c;
+        c.root = project.string();
+        c.home = home;
+        c.start = start;
+        c.run = run;
+        return c;
+    };
+    const auto ends = [](const std::string& id, const std::string& name) { return ends_with(id, name); };
+
+    // 1. The fix and a new test: the new test failed on the original code and passes now.
+    snapshot::Map start = snapshot::capture(workspace);
+    write("calc.py", calc("return sum(xs)"));
+    write("test_calc.py", new_tests);
+    std::optional<TestProofResult> proof = test_proof::prove(context(start));
+    CHECK(proof && proof->tests.size() == 1 && ends(proof->tests[0].id, "test_total") && proof->tests[0].verdict == "proven" && proof->tests[0].before == "failed" &&
+          proof->suites.size() == 1 && proof->suites[0].still_passing == 1 && proof->blocking().empty());
+    if (proof && !proof->suites.empty() && (proof->tests.size() != 1 || !proof->suites[0].problem.empty())) std::cerr << "  proof: " << proof->suites[0].problem << proof->suites[0].before_problem << "\n";
+    CHECK(read("calc.py") == calc("return sum(xs)") && read("test_calc.py") == new_tests && fs::is_empty(project / ".mason-sandbox"));
+
+    // 2. A change that breaks a passing test is a break, confirmed by one more run.
+    start = snapshot::capture(workspace);
+    write("calc.py", calc("return sum(xs) * 2"));
+    runs = 0;
+    proof = test_proof::prove(context(start));
+    const std::vector<ProofTest> blocking = proof ? proof->blocking() : std::vector<ProofTest>{};
+    CHECK(blocking.size() == 1 && ends(blocking[0].id, "test_total") && blocking[0].verdict == "broke" && runs == 3);
+    CHECK(proof && test_proof::handback(*proof) && test_proof::handback(*proof)->find("passed before your change and fails now") != std::string::npos);
+
+    // 3. Stopped while the original code is back: the change is restored anyway.
+    start = snapshot::capture(workspace);
+    write("calc.py", calc("return sum(xs) + 0"));
+    {
+        const CancelToken stop = make_cancel();
+        int calls = 0;
+        test_proof::Context stopping = context(start);
+        stopping.run = [&](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& cancel) {
+            if (++calls == 2) {
+                stop->store(true);
+                throw Cancelled();
+            }
+            return run(line, folder, limit, cancel);
+        };
+        bool stopped = false;
+        try {
+            test_proof::prove(stopping, stop);
+        } catch (const Cancelled&) {
+            stopped = true;
+        }
+        CHECK(stopped && read("calc.py") == calc("return sum(xs) + 0"));
+    }
+
+    // 4. A crash while the original code is back: the next run's recovery puts the change back, and never overwrites a
+    // file that changed since Mason left it.
+    {
+        const snapshot::Stored from = snapshot::store(home, workspace, start);
+        const snapshot::Stored after = snapshot::store(home, workspace, snapshot::capture(workspace));
+        write("calc.py", calc("return 42"));
+        const fs::path journal = test_proof::journal_path(home, project.string());
+        fs::create_directories(journal.parent_path());
+        write_file_atomic(journal, json{{"after", after.id}, {"from", from.id}}.dump());
+        const std::vector<std::string> conflicts = test_proof::recover(home, project.string());
+        CHECK(read("calc.py") == calc("return 42") && conflicts == std::vector<std::string>{"calc.py"} && !fs::exists(journal));
+        write("calc.py", calc("return sum(xs) * 2"));
+        write_file_atomic(journal, json{{"after", after.id}, {"from", from.id}}.dump());
+        test_proof::recover(home, project.string());
+        CHECK(read("calc.py") == calc("return sum(xs) + 0") && !fs::exists(journal));
+    }
+
+    // 5. Only tests changed: nothing to compare, the tests just run.
+    start = snapshot::capture(workspace);
+    write("test_calc.py", old_tests + "\n    def test_empty(self):\n        self.assertEqual(total([]), 0)\n");
+    runs = 0;
+    proof = test_proof::prove(context(start));
+    CHECK(proof && proof->only_tests_changed && runs == 1 && proof->suites.size() == 1 && proof->suites[0].still_passing == 2);
+
+    // Through the agent: outside Auto Mason asks once with the commands, runs the proof when the model finishes, and the
+    // status line and the activity say what it proved.
+    {
+        Sandbox agent_box;
+        agent_box.write("calc.py", calc("return sum(xs) - 1"));
+        agent_box.write("test_calc.py", old_tests);
+        SessionStore store(agent_box.home);
+        Session session = store.create(agent_box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs)")}}), call("write_file", {{"path", "test_calc.py"}, {"content", new_tests}}), say("Fixed total.")};
+        std::vector<std::string> titles;
+        Agent agent(store, model, [&](const ApprovalRequest& request) { titles.push_back(request.title); return true; }, [](const AgentEvent&) {});
+        agent.run(session, "Fix total and add a test.");
+        CHECK(titles == std::vector<std::string>{"Run the project's tests before and after the change?"});
+        const Turn& turn = session.turns.back();
+        CHECK(turn.test_proof && turn.test_proof->proven() == 1);
+        CHECK(session.state == "Completed" && session.detail == "2 files changed · proven by 1 test" && session.ending && session.ending->code == "done");
+        const auto activity = std::find_if(session.activities.begin(), session.activities.end(), [](const Activity& a) { return a.tool == "test_proof"; });
+        CHECK(activity != session.activities.end() && activity->subject == "unittest before and after your change" && activity->state == "completed" && activity->result.find("proves the change") != std::string::npos);
+        CHECK(scenes::label(scenes::group(session.activities).back(), session.activities) == "Ran unittest before and after your change");
+        const std::optional<Session> saved = store.reload(session.id);
+        CHECK(saved && saved->turns.back().test_proof && saved->turns.back().test_proof->proven() == 1);
+
+        // A change that breaks the test goes back to the model, as a regression on the ledger.
+        ScriptedModel breaking;
+        breaking.replies = {call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs) * 2")}}), say("Done."), say("Done.")};
+        Agent(store, breaking, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, "Double it.");
+        const bool handed = std::any_of(session.messages.begin(), session.messages.end(), [](const ChatMessage& m) { return m.role == "user" && m.content.find("passed before your change and fails now") != std::string::npos; });
+        CHECK(handed && std::any_of(session.turns.back().caught.begin(), session.turns.back().caught.end(), [](const Caught& c) { return c.kind == "regression"; }));
+        CHECK(session.ending && session.ending->code == "unverified");
+        // Declined: the proof does not run.
+        ScriptedModel declined;
+        declined.replies = {call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs)")}}), say("Done.")};
+        Agent(store, declined, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {}).run(session, "Put it back.");
+        CHECK(!session.turns.back().test_proof);
+    }
+}
+
 // The checks card in plain words (docs/design/run-screen.md §1), as Windows' CheckWordsChecks: headlines follow the
 // run's state, rows say what was checked and how, failures show Expected / Saw, and no internal identifiers reach the text.
 static void test_check_words() {
@@ -5543,7 +5875,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words},
+        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };

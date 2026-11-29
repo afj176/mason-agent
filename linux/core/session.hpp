@@ -161,6 +161,47 @@ struct DerivedReceipt {
     std::vector<std::string> looked = {};
 };
 
+/// What one test showed in the before-and-after test proof (docs/design/test-proof.md §3). `verdict` is proven, new,
+/// doesnt-prove, broke, fails, already-failing or flaky; `before` is "failed", "passed", "missing" or "".
+struct ProofTest {
+    std::string suite, id, verdict, message;
+    std::optional<std::string> file;
+    std::string before = "";
+};
+
+/// One suite's runs. `problem` says why the after run could not be used; `before_problem` why the before run could not.
+struct ProofSuite {
+    std::string key, name, folder, command, reader;
+    bool compared_before = false;
+    int still_passing = 0, uncompared = 0;
+    std::string problem = "", before_problem = "";
+};
+
+/// The before-and-after test proof of a request: the project's own suites, run on the change and on the original source.
+struct TestProofResult {
+    std::vector<ProofSuite> suites;
+    std::vector<ProofTest> tests;
+    /// Files someone changed while Mason had the original code back; they were left as they were.
+    std::vector<std::string> conflicts;
+    bool only_tests_changed = false;
+
+    std::vector<ProofTest> blocking() const {
+        std::vector<ProofTest> found;
+        for (const ProofTest& test : tests) {
+            if (test.verdict == "broke" || test.verdict == "fails") found.push_back(test);
+        }
+        return found;
+    }
+    int proven() const {
+        int count = 0;
+        for (const ProofTest& test : tests) count += test.verdict == "proven";
+        return count;
+    }
+};
+/// The proof as a session saves it, in the same camelCase fields as Windows.
+json test_proof_json(const TestProofResult& proof);
+TestProofResult test_proof_from_json(const json& saved);
+
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
@@ -173,6 +214,8 @@ struct Turn {
     std::optional<DerivedReceipt> checks;
     /// How many checks Mason planned for this request; set before the work starts, so an ending can say they never ran.
     int planned_checks = 0;
+    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
+    std::optional<TestProofResult> test_proof;
     /// What Mason caught during this request.
     std::vector<Caught> caught;
     /// Steps a stopped loop would have used up to the step limit; 0 when none was stopped.
