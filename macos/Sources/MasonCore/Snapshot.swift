@@ -4,16 +4,22 @@ import Foundation
 /// created, changed or deleted can be recorded and undone. Excluded folders (dependencies, build output, .git) are
 /// not followed, the same as for the file tools.
 public enum Snapshot {
-    public struct Entry { let size: Int; let modified: Date; let data: Data }
+    /// `settled` is false when the file was written so close to the capture that it could change again without its
+    /// modification time moving; such an entry is always read again.
+    public struct Entry { let size: Int; let modified: Date; let data: Data; var settled = true }
     public struct Change { public let path: String; public let before: Data?; public let after: Data? }
 
     public static let maxFileBytes = 8 * 1024 * 1024
     public static let maxTotalBytes = 256 * 1024 * 1024
     public static let maxFiles = 5000
 
-    /// Reads the project. A file whose size and modification time match `previous` is taken from there instead of
-    /// being read again. `complete` is false when a limit left some files out; those are not tracked.
+    /// How long before a capture a file must have been written for its size and modification time to be trusted.
+    static let settle: TimeInterval = 2
+
+    /// Reads the project. A file whose size and modification time match a settled entry in `previous` is taken from
+    /// there instead of being read again. `complete` is false when a limit left some files out; those are not tracked.
     public static func capture(_ workspace: Workspace, previous: [String: Entry] = [:]) -> (entries: [String: Entry], complete: Bool) {
+        let started = Date()
         var entries: [String: Entry] = [:]
         var total = 0
         guard let listing = try? workspace.files(limit: maxFiles) else { return ([:], false) }
@@ -23,9 +29,9 @@ public enum Snapshot {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   let size = (attributes[.size] as? NSNumber)?.intValue, let modified = attributes[.modificationDate] as? Date else { continue }
             if size > maxFileBytes || total + size > maxTotalBytes { complete = false; continue }
-            if let known = previous[path], known.size == size, known.modified == modified { entries[path] = known; total += size; continue }
+            if let known = previous[path], known.settled, known.size == size, known.modified == modified { entries[path] = known; total += size; continue }
             guard let data = try? Data(contentsOf: url) else { continue }
-            entries[path] = Entry(size: data.count, modified: modified, data: data)
+            entries[path] = Entry(size: data.count, modified: modified, data: data, settled: modified < started.addingTimeInterval(-settle))
             total += data.count
         }
         return (entries, complete)

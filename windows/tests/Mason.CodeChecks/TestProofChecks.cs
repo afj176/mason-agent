@@ -239,6 +239,14 @@ static class TestProofChecks
         proof = await CodeTestProof.Prove(new() { Root = project, SettingsRoot = settings, StartSnapshot = start.Id, Run = run }, CancellationToken.None);
         check(proof is { OnlyTestsChanged: true } && runs == 1 && proof.Suites.Single().StillPassing == 2, "when only tests changed they run once, with nothing to compare");
 
+        // A test program that stops with an error and prints nothing (one that can't start, say) is a problem with a reason.
+        start = CodeSnapshots.Capture(settings, project);
+        File.WriteAllText(Path.Combine(project, "calc.py"), Calc("return sum(xs) + 1"));
+        proof = await CodeTestProof.Prove(new() { Root = project, SettingsRoot = settings, StartSnapshot = start.Id,
+            Run = (_, _, _, _) => Task.FromResult(new TestCommandResult(-1073741562, "", false, false)) }, CancellationToken.None);
+        check(proof != null && proof.Suites.Single().Problem == "it stopped without printing anything" && proof.Tests.Count == 0,
+            "a test run that stops without printing anything says so instead of reading as no checks: " + proof?.Suites.FirstOrDefault()?.Problem);
+
         await Engine(root, check);
     }
 

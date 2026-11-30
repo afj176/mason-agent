@@ -474,6 +474,21 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("made.txt"), encoding: .utf8), "mine now")
     }
 
+    /// File times move in clock ticks: an edit of the same size in the same tick as a capture keeps size and
+    /// modification time, so a capture must not trust a file written that close to the previous one.
+    func testASameSizeEditInTheSameClockTickIsStillSeen() throws {
+        let file = folder.appendingPathComponent("a.txt")
+        try "two".write(to: file, atomically: false, encoding: .utf8)
+        let workspace = try Workspace(path: folder.path)
+        let first = Snapshot.capture(workspace).entries
+        let tick = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        try "TWO".write(to: file, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: tick], ofItemAtPath: file.path)
+        let second = Snapshot.capture(workspace, previous: first).entries
+        XCTAssertEqual(second["a.txt"].map { String(decoding: $0.data, as: UTF8.self) }, "TWO")
+        XCTAssertEqual(Snapshot.changes(from: first, to: second).map(\.path), ["a.txt"])
+    }
+
     func testAnEditThenACommandOnTheSameFileUndoesToTheStart() async throws {
         var (store, session) = try session(.workspaceEdits)
         let original = try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8)

@@ -34,6 +34,13 @@ static class GapFeatureChecks
         Check(File.ReadAllText(Path.Combine(workspace, "src", "a.txt")) == "two" && !File.Exists(Path.Combine(workspace, "keep.txt")), "redo reapplies the turn");
         var again = CodeSnapshots.Capture(settings, workspace);
         Check(again.Files.Single(f => f.Path == "src/a.txt").Hash == after.Files.Single(f => f.Path == "src/a.txt").Hash, "an unchanged file reuses its recorded hash");
+        // File times move in clock ticks: an edit of the same size in the same tick as a capture keeps size and write time.
+        var racy = Path.Combine(workspace, "src", "a.txt"); var tick = File.GetLastWriteTimeUtc(racy);
+        File.WriteAllText(racy, "TWO"); File.SetLastWriteTimeUtc(racy, tick);
+        var raced = CodeSnapshots.Capture(settings, workspace);
+        Check(raced.Files.Single(f => f.Path == "src/a.txt").Hash == CodeProtocol.Hash(System.Text.Encoding.UTF8.GetBytes("TWO")),
+            "a same-size edit in the same clock tick as the last snapshot is still seen");
+        File.WriteAllText(racy, "two");
 
         // G4: approval rules. Deny wins, prefix match, broad suggestions.
         CodeApprovalRules.Add(settings, workspace, new("run_command", "npm test", true, DateTimeOffset.UtcNow));

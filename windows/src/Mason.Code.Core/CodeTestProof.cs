@@ -279,10 +279,11 @@ public static class CodeTestProof
         }
         var results = CodeTestReports.Read(framework.Reader, documents)
             .Select(r => r.File == null ? r with { File = GuessFile(suite, r.Id) } : r).ToList();
-        if (results.Count == 0 && run.ExitCode != 0)
-            return new(false, documents.Count == 0 && framework.Report != "stdout" ? "it wrote no results · " + LastLine(run.Output) : LastLine(run.Output), [], run.ExitCode);
+        // A run that stops with an error and prints nothing still says so, never an empty reason that reads as "no checks".
+        string reason = LastLine(run.Output) is { Length: > 0 } line ? line : "it stopped without printing anything";        if (results.Count == 0 && run.ExitCode != 0)
+            return new(false, documents.Count == 0 && framework.Report != "stdout" ? "it wrote no results · " + reason : reason, [], run.ExitCode);
         if (results.Count > 0 && run.ExitCode != 0 && !results.Any(r => r.Outcome == "failed"))
-            return new(false, LastLine(run.Output), [], run.ExitCode);
+            return new(false, reason, [], run.ExitCode);
         return new(true, "", results, run.ExitCode);
     }
 

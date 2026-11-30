@@ -17,6 +17,9 @@ struct Entry {
     uintmax_t size = 0;
     fs::file_time_type modified;
     std::shared_ptr<const std::string> data;
+    /// False when the file was written so close to the capture that it could change again without its
+    /// modification time moving; such an entry is always read again.
+    bool settled = true;
 };
 using Map = std::map<std::string, Entry>;
 
