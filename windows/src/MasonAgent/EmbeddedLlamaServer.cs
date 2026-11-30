@@ -43,7 +43,9 @@ public sealed class EmbeddedLlamaServer : IModelHost
     public static IReadOnlyList<string> Devices { get { lock (gate) return devices; } }
     public static string? LoadedFolder { get { lock (gate) return loadedFolder; } }
 
-    EmbeddedLlamaServer(string log) { this.log = log; thread = new Thread(Run, 16 * 1024 * 1024) { IsBackground = true, Name = "Mason embedded llama.cpp" }; }
+    // llama.cpp writes its log into this pipe; Mason copies it to the log file and keeps that file under the cap.
+    readonly PipedModelLog piped;
+    EmbeddedLlamaServer(string log) { this.log = log; piped = new PipedModelLog(log); thread = new Thread(Run, 16 * 1024 * 1024) { IsBackground = true, Name = "Mason embedded llama.cpp" }; }
 
     static string Folder(string server) => Path.GetDirectoryName(Path.GetFullPath(server))!;
     public static string ImplPath(string server) => Path.Combine(Folder(server), "llama-server-impl.dll");
@@ -153,7 +155,7 @@ public sealed class EmbeddedLlamaServer : IModelHost
         {
             if (Unavailable(server) is { } reason) throw new InvalidOperationException(reason);
             var host = new EmbeddedLlamaServer(logPath);
-            host.argv = ["llama-server", .. arguments, "--log-file", logPath];
+            host.argv = ["llama-server", .. arguments, "--log-file", host.piped.PipePath];
             active = host;
             host.thread.Start();
             return host;
@@ -175,7 +177,7 @@ public sealed class EmbeddedLlamaServer : IModelHost
         catch (Exception e)
         {
             result = -1;
-            try { File.AppendAllText(log, "\nE embedded server failed: " + e.Message + "\n"); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            piped.Note("\nE embedded server failed: " + e.Message + "\n");
         }
         finally
         {
@@ -183,21 +185,14 @@ public sealed class EmbeddedLlamaServer : IModelHost
             foreach (var pointer in pointers) Marshal.FreeCoTaskMem(pointer);
             Marshal.FreeHGlobal(vector);
             finished = true;
+            // llama.cpp has logged its shutdown by the time it returns; give the pipe a moment to drain, then close it.
+            _ = Task.Delay(1000).ContinueWith(_ => piped.Dispose());
             exited.TrySetResult();
         }
     }
 
     /// <summary>True once the log shows the server listening. Its shutdown handler is assigned just before that line.</summary>
-    bool Listening()
-    {
-        try
-        {
-            using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream);
-            return reader.ReadToEnd().Contains("listening on ", StringComparison.Ordinal);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
-    }
+    bool Listening() => piped.Listening;
 
     /// <summary>Requests shutdown and returns at once; <see cref="Exited"/> completes when the model is unloaded.</summary>
     public void Stop()

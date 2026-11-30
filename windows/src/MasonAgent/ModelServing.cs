@@ -90,6 +90,8 @@ public sealed class ModelServing : IDisposable
         var id = Guid.NewGuid(); var alias = "mason-" + model.Task.ToLowerInvariant() + "-" + id.ToString("N")[..12];
         int port = Enumerable.Range(18310,20).FirstOrDefault(Available);
         if (port == 0) throw new InvalidOperationException("Managed server ports 18310–18329 are occupied.");
+        // Server folders are kept to the newest ten, this one included (ModelLog); running servers' folders stay.
+        ModelLog.Prune(Path.Combine(Store.Root, "model-servers"), ModelLog.Kept - 1);
         var folder = Path.Combine(Store.Root, "model-servers", id.ToString("N"));
         Directory.CreateDirectory(folder); var log = Path.Combine(folder, "runtime.log");
         var argv = Arguments(model, alias, port, gpu, scriptDirectory, Path.Combine(folder, "manifest.json"),options);

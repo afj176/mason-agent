@@ -2,13 +2,16 @@
 
 #include "network.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -225,10 +228,68 @@ std::string OutputKeeper::text() const {
     return head + (head.empty() || head.back() == '\n' ? "" : "\n") + "[\u2026 " + std::to_string(kib) + " KiB omitted \u2026]\n" + tail;
 }
 
-int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log) {
+void trim_log(const char* path, char* buffer, const LogCap& limits) {
+    static const char note[] = "[Mason kept the newest 1 MB of this log; older lines were removed.]\n";
+    const int fd = open(path, O_RDWR);
+    if (fd < 0) return;
+    struct stat info {};
+    if (fstat(fd, &info) == 0 && info.st_size > limits.cap && lseek(fd, info.st_size - limits.tail, SEEK_SET) >= 0) {
+        long long got = 0;
+        while (got < limits.tail) {
+            const ssize_t n = read(fd, buffer + got, static_cast<size_t>(limits.tail - got));
+            if (n <= 0) break;
+            got += n;
+        }
+        // The kept part starts at a whole line.
+        long long start = 0;
+        while (start < got && buffer[start] != '\n') start++;
+        if (start < got) start++;
+        if (ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0) {
+            auto put = [fd](const char* data, long long size) {
+                while (size > 0) {
+                    const ssize_t n = write(fd, data, static_cast<size_t>(size));
+                    if (n <= 0) return;
+                    data += n;
+                    size -= n;
+                }
+            };
+            put(note, static_cast<long long>(sizeof note - 1));
+            put(buffer + start, got - start);
+        }
+    }
+    close(fd);
+}
+
+void prune_server_logs(const fs::path& folder, size_t keep) {
+    std::error_code ignored;
+    std::vector<std::pair<fs::file_time_type, fs::path>> logs;
+    for (const auto& entry : fs::directory_iterator(folder, ignored)) {
+        if (entry.path().extension() != ".log") continue;
+        logs.emplace_back(entry.last_write_time(ignored), entry.path());
+    }
+    std::sort(logs.begin(), logs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = keep; i < logs.size(); i++) {
+        fs::path base = logs[i].second;
+        base.replace_extension();
+        if (fs::exists(fs::path(base.string() + ".run"), ignored)) continue;  // still running
+        // A running server's watcher holds a shared lock on its log.
+        const int fd = open(logs[i].second.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            const bool unlocked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+            close(fd);
+            if (!unlocked) continue;
+        }
+        fs::remove(logs[i].second, ignored);
+        fs::remove(fs::path(base.string() + ".json"), ignored);
+    }
+}
+
+int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, LogCap limits) {
     if (arguments.empty()) throw Error("Nothing to start.");
     std::vector<char*> argv = to_argv(arguments);
     const std::string log_path = log.string();
+    // Allocated before the fork: the watcher may not allocate memory.
+    std::vector<char> tail(static_cast<size_t>(std::max(1LL, limits.tail)));
     const pid_t parent = getpid();
     const pid_t child = fork();
     if (child < 0) throw Error(std::string("The program could not start: ") + std::strerror(errno));
@@ -238,16 +299,20 @@ int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log) 
         // Mason starts models from short-lived worker threads.)
         setsid();
         reset_signals();
+        // Appending: every write lands at the current end, so the watcher can cut the log back while it runs. The
+        // shared lock is held by this watcher and the program for as long as either runs, so pruning leaves it alone.
+        const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+        if (out >= 0) flock(out, LOCK_SH);
         const pid_t program = fork();
         if (program == 0) {
             const int null = open("/dev/null", O_RDONLY);
-            const int out = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
             dup2(null, 0); dup2(out, 1); dup2(out, 2);
             execv(argv[0], argv.data());
             _exit(127);
         }
         if (program < 0) _exit(126);
-        while (true) {
+        for (int tick = 1;; tick++) {
+            if (limits.every > 0 && tick % limits.every == 0) trim_log(log_path.c_str(), tail.data(), limits);
             int status = 0;
             if (waitpid(program, &status, WNOHANG) == program) _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
             if (getppid() != parent) {

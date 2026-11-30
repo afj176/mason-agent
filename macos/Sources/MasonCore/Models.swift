@@ -279,8 +279,26 @@ public final class ModelServer {
 
     /// The watcher shell the server runs under. It stops the server within half a second when the run file is removed
     /// (a normal stop) or when the app or command line that owns it goes away, and writes the server's process id
-    /// beside the run file so its memory can be measured.
-    static let watcher = "run=\"$1\"; shift; \"$@\" & child=$!; echo $child > \"$run.pid\"; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; done; kill -9 $child 2>/dev/null; rm -f \"$run\" \"$run.pid\"; wait $child 2>/dev/null"
+    /// beside the run file so its memory can be measured. Arguments: the run file, the log, then the server's command.
+    /// The server appends to the log, and every 30 seconds a log past 10 MB is cut back to its newest megabyte, starting
+    /// at a whole line, as on Windows and Linux (MASON_LOG_CAP, MASON_LOG_TAIL and MASON_LOG_EVERY change that for tests).
+    public static let watcher = "run=\"$1\"; log=\"$2\"; shift 2; cap=${MASON_LOG_CAP:-10485760}; keep=${MASON_LOG_TAIL:-1048576}; every=${MASON_LOG_EVERY:-60}; \"$@\" >> \"$log\" 2>&1 & child=$!; echo $child > \"$run.pid\"; n=0; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null && [ -e \"$run\" ]; do sleep 0.5; n=$((n+1)); if [ $((n % every)) -eq 0 ] && [ $(( $(wc -c < \"$log\") )) -gt $cap ]; then tail -c $keep \"$log\" | tail -n +2 > \"$log.cut\"; { echo \"[Mason kept the newest 1 MB of this log; older lines were removed.]\"; cat \"$log.cut\"; } > \"$log\"; rm -f \"$log.cut\"; fi; done; kill -9 $child 2>/dev/null; rm -f \"$run\" \"$run.pid\"; wait $child 2>/dev/null"
+
+    /// Removes all but the newest `keep` server logs in `folder` (alias.log, with the alias's .json manifest). A server
+    /// still running (its alias.run file exists) is left alone.
+    public static func pruneLogs(in folder: URL, keep: Int = 10) {
+        let files = FileManager.default
+        let logs = ((try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.pathExtension == "log" }
+            .map { ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+            .sorted { $0.1 > $1.1 }
+        for (log, _) in logs.dropFirst(keep) {
+            let base = log.deletingPathExtension()
+            if files.fileExists(atPath: base.path + ".run") { continue }
+            try? files.removeItem(at: log)
+            try? files.removeItem(at: URL(fileURLWithPath: base.path + ".json"))
+        }
+    }
 
     /// Measures a process's memory in bytes. Tests set their own.
     public static var measureBytes: (Int32) -> UInt64? = ModelServer.footprint
@@ -351,6 +369,7 @@ public final class ModelServer {
         let alias = "mason-" + UUID().uuidString.prefix(8).lowercased()
         let folder = DataHome.url.appendingPathComponent("model-servers")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        pruneLogs(in: folder, keep: 9)  // the newest ten, this one included; running servers' logs stay
         let log = folder.appendingPathComponent(alias + ".log")
         _ = FileManager.default.createFile(atPath: log.path, contents: nil)
         let process = Process()
@@ -361,13 +380,13 @@ public final class ModelServer {
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
         let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        var arguments = ["-c", watcher, "mason-model", runFile.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
+        var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
         if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
             arguments += ["--mmproj", URL(fileURLWithPath: model.path).deletingLastPathComponent().appendingPathComponent(projector).path]
         }
         process.arguments = arguments
-        let output = try FileHandle(forWritingTo: log)
-        process.standardOutput = output; process.standardError = output; process.standardInput = FileHandle.nullDevice
+        // The watcher appends the server's output to the log itself.
+        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("llama-server could not start: \(error.localizedDescription)") }
         stage(.load)
         let server = ModelServer(model: model, endpoint: ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias), context: tokens, log: log, runFile: runFile, process: process)
@@ -395,15 +414,16 @@ public final class ModelServer {
         let alias = "mason-" + UUID().uuidString.prefix(8).lowercased()
         let folder = DataHome.url.appendingPathComponent("model-servers")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        pruneLogs(in: folder, keep: 9)  // the newest ten, this one included; running servers' logs stay
         let log = folder.appendingPathComponent(alias + ".log"), manifest = folder.appendingPathComponent(alias + ".json"), runFile = folder.appendingPathComponent(alias + ".run")
         _ = FileManager.default.createFile(atPath: log.path, contents: nil)
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
         let watcher = ModelServer.watcher
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", watcher, "mason-model", runFile.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: context ?? 8192, manifest: manifest)
-        let output = try FileHandle(forWritingTo: log)
-        process.standardOutput = output; process.standardError = output; process.standardInput = FileHandle.nullDevice
+        process.arguments = ["-c", watcher, "mason-model", runFile.path, log.path] + TransformersRuntime.command(model, python: python, script: script, alias: alias, device: TransformersRuntime.device(cpuOnly: cpuOnly), port: port, context: context ?? 8192, manifest: manifest)
+        // The watcher appends the server's output to the log itself.
+        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { throw MasonError("Python could not start: \(error.localizedDescription)") }
         stage(.load)
         let endpoint = ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias)
