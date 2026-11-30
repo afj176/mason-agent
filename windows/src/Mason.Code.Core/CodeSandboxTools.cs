@@ -64,7 +64,10 @@ public static class CodeSandboxTools
                 byte[]? bootstrap=kind=="git"&&HandoffCandidate?File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,"native-handoff","Mason.BashBootstrap.exe")):null;
                 string handoffKey=facade==null?"":"handoff-abi"+CodeHandoffRequest.AbiVersion+"-schema2:"+CodeHandoffPlan.Hash(facade)+":"+CodeHandoffPlan.Hash(bootstrap!)+":";
                 var key=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("runtime-v2:"+handoffKey+(kind=="git"?"git-config-8-dependent-high-aslr-1:"+userSid+":"+workspaceBinding+":"+compatibilityHash:"")+source+"\n"+stamp)));
-                var target=Path.Combine(CacheRoot,kind+"-"+key);
+                // The folder carries a 64-bit prefix of the key (the whole key is in snapshot.json). Every runtime path sits
+                // under this folder, and Python inside the sandbox fails to start once its folder nears the 260-character
+                // limit, so a long data folder plus the whole 64-character key was enough to break it.
+                var target=Path.Combine(CacheRoot,kind+"-"+key[..16]);
                 if(!Directory.Exists(target))
                 {
                     Directory.CreateDirectory(CacheRoot);var stage=target+".staging-"+Guid.NewGuid().ToString("N");Directory.CreateDirectory(stage);
