@@ -11,6 +11,8 @@ namespace mason {
 namespace snapshot {
 
 Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
+    // A file written within this window of the capture is read again next time instead of trusted by size and time.
+    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     Map entries;
     bool all = true;
     uintmax_t total = 0;
@@ -34,7 +36,7 @@ Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
             continue;
         }
         const auto known = previous.find(path);
-        if (known != previous.end() && known->second.size == size && known->second.modified == modified) {
+        if (known != previous.end() && known->second.settled && known->second.size == size && known->second.modified == modified) {
             entries[path] = known->second;
             total += size;
             continue;
@@ -42,7 +44,8 @@ Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
         try {
             auto data = std::make_shared<const std::string>(read_file(file));
             total += data->size();
-            entries[path] = Entry{data->size(), modified, std::move(data)};
+            const size_t length = data->size();
+            entries[path] = Entry{length, modified, std::move(data), modified < settled_before};
         } catch (const std::exception&) {
             // Unreadable right now (removed meanwhile, or no permission): not tracked.
         }

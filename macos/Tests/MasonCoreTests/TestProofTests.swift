@@ -242,6 +242,14 @@ final class TestProofTests: XCTestCase {
         XCTAssertEqual(proof?.onlyTestsChanged, true)
         XCTAssertEqual(counter.runs, 1, "when only tests changed they run once, with nothing to compare")
         XCTAssertEqual(proof?.suites.first?.stillPassing, 2)
+
+        // A test program that stops with an error and prints nothing (one that can't start, say) is a problem with a reason.
+        start = try StoredSnapshots.capture(home: home, workspace: workspace)
+        try write(Self.calc("return sum(xs) + 1"), "calc.py", in: workspace)
+        let silent: (String, String, TimeInterval) async throws -> TestCommandResult = { _, _, _ in TestCommandResult(exitCode: 139, output: "", timedOut: false, truncated: false) }
+        proof = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: start.id, run: silent))
+        XCTAssertEqual(proof?.suites.first?.problem, "it stopped without printing anything", "a silent failure says so instead of reading as no checks")
+        XCTAssertEqual(proof?.tests.count, 0)
     }
 
     /// The agent's finish path: approval once in an edit mode, a broken test handed back, then the fix proven.

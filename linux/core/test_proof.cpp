@@ -475,10 +475,13 @@ TestRun run_suite(const Context& c, const TestSuite& suite, const fs::path& fold
         if (!result.file) result.file = guess_file(suite, result.id);
     }
     const bool any_failed = std::any_of(results.begin(), results.end(), [](const TestOutcome& r) { return r.outcome == "failed"; });
+    // A run that stops with an error and prints nothing still says so, never an empty reason that reads as "no checks".
+    std::string said = last_line(run.output);
+    if (said.empty()) said = "it stopped without printing anything";
     if (results.empty() && run.exit_code != 0) {
-        return {false, documents.empty() && framework.report != "stdout" ? "it wrote no results · " + last_line(run.output) : last_line(run.output), {}, run.exit_code};
+        return {false, documents.empty() && framework.report != "stdout" ? "it wrote no results · " + said : said, {}, run.exit_code};
     }
-    if (!results.empty() && run.exit_code != 0 && !any_failed) return {false, last_line(run.output), {}, run.exit_code};
+    if (!results.empty() && run.exit_code != 0 && !any_failed) return {false, said, {}, run.exit_code};
     return {true, "", std::move(results), run.exit_code};
 }
 

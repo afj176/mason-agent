@@ -60,6 +60,21 @@ static class CodingProjectChecks
         }
         using(var empty=new CodeStore(profile))check(empty.SelectedProject!.Id==aProject&&empty.SelectedSession==null&&empty.Sessions.Count==1,"a saved project with no sessions remains selected after restart");
 
+        // A background agent runs in its own worktree but is listed under the
+        // project it came from; it must still open after a restart.
+        string listedProfile=Path.Combine(area,"listed"),worktree=Path.Combine(area,"worktrees","site-task");Directory.CreateDirectory(worktree);Guid listedProject,listedSession;
+        using(var store=new CodeStore(listedProfile))
+        {
+            // Built the way background-task sync copies a run into the app's store.
+            listedProject=store.AddProject(a).Id;
+            var task=new CodeSession{Workspace=new CodeWorkspace(worktree).Root,ListedUnder=a,BackgroundTask=Guid.NewGuid(),Title="Background task"};
+            store.Sessions.Insert(0,task);store.Save(task);listedSession=task.Id;
+            store.ActivateProject(listedProject,task.Id);
+        }
+        bool listedOpened=true;CodeStore? listed=null;
+        try{listed=new CodeStore(listedProfile);}catch(InvalidDataException){listedOpened=false;}
+        using(listed)check(listedOpened&&listed!.SelectedProject!.Id==listedProject&&listed.SelectedSession!.Id==listedSession&&listed.Projects.Count==1,"a project whose last session runs in a worktree reopens after restart with that session selected");
+
         string removal = Path.Combine(area, "removal");
         Guid removedId, lastId, keptId;
         Guid noteId;

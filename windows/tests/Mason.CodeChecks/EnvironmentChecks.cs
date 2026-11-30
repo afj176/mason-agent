@@ -16,6 +16,16 @@ static class EnvironmentChecks
                 check(CodeSandboxTools.CacheRoot==Path.Combine(testRoot,"sandbox-tools-v2"),"sandbox runtime cache follows Mason's isolated data root");
             }
             finally { Environment.SetEnvironmentVariable("MASON_DATA_HOME",previousRoot); }
+            // Runtime folders stay short: sandboxed Python fails to start once its folder nears 260 characters. This uses the
+            // suite's own data folder, which the sandboxed checks fill anyway.
+            var python=(Environment.GetEnvironmentVariable("PATH")??"").Split(';').Select(p=>p.Trim('"')).Where(Path.IsPathFullyQualified).Select(p=>Path.Combine(p,"python.exe"))
+                .FirstOrDefault(p=>File.Exists(p)&&!p.Contains(@"\Microsoft\WindowsApps",StringComparison.OrdinalIgnoreCase));
+            if(python!=null)
+            {
+                var prepared=CodeSandboxTools.Prepare(python,Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"mason-cache-root-workspace")).FullName);
+                var folder=Path.GetFileName(prepared.Roots.Single(r=>Path.GetFileName(r).StartsWith("python-",StringComparison.Ordinal)));
+                check(folder.Length=="python-".Length+16,"a runtime's cache folder name stays short, so a long data folder leaves room under the path limit: "+folder);
+            }
         }
         static bool Denied(Action action){try{action();return false;}catch(InvalidDataException){return true;}}
         var budget=new CodePrivateObjectBudget();

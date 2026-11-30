@@ -27,9 +27,16 @@ public static class CodeSnapshots
     static string Manifest(string folder, Guid id) => Path.Combine(folder, "manifests", id.ToString("N") + ".json");
     static string Blob(string folder, string hash) => Path.Combine(folder, "objects", hash[..2], hash + ".gz");
 
-    /// <summary>Records the workspace. Unchanged files (same size and write time as the last capture) are not re-read.</summary>
+    /// <summary>
+    /// A file written this close to a capture can be written again without its write time changing (file times move
+    /// in clock ticks), so a later capture must read it again rather than trust size and write time.
+    /// </summary>
+    static readonly long Settle = TimeSpan.FromSeconds(2).Ticks;
+
+    /// <summary>Records the workspace. Unchanged files (same size and write time as the last capture, written well before it) are not re-read.</summary>
     public static WorkspaceSnapshot Capture(string settingsRoot, string workspace, CancellationToken ct = default)
     {
+        long started = DateTime.UtcNow.Ticks;
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         var folder = Folder(settingsRoot, root);
         Directory.CreateDirectory(Path.Combine(folder, "manifests"));
@@ -67,7 +74,8 @@ public static class CodeSnapshots
         }
         var snapshot = new WorkspaceSnapshot(Guid.NewGuid(), DateTimeOffset.UtcNow, files.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToArray(), truncated);
         WriteJson(Manifest(folder, snapshot.Id), snapshot);
-        WriteJson(indexPath, snapshot.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase));
+        // A file written within the settle window is marked so the next capture reads it again.
+        WriteJson(indexPath, snapshot.Files.ToDictionary(f => f.Path, f => f.Written >= started - Settle ? f with { Written = -1 } : f, StringComparer.OrdinalIgnoreCase));
         Prune(folder);
         return snapshot;
     }

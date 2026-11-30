@@ -402,9 +402,10 @@ public enum BrowserCheck {
         result.controls = object["controls"] as? [String] ?? []
         result.steps = (object["steps"] as? [[String: Any]] ?? []).map { Step(action: $0["action"] as? String ?? "", ok: $0["ok"] as? Bool ?? false, detail: $0["detail"] as? String ?? "") }
         if let screenshot {
-            // A picture that hangs the same way gets one fresh browser too, on the same terms as above.
-            for _ in 0..<(backend == nil ? 2 : 1) {
-                await capture(browser: browser, address: address, to: screenshot)
+            // A picture that hangs the same way gets one fresh browser too, on the same terms as above. That second browser
+            // runs on real time instead of virtual time: a headless screenshot can wait without end for a virtual-time budget.
+            for attempt in 0..<(backend == nil ? 2 : 1) {
+                await capture(browser: browser, address: address, to: screenshot, realTime: attempt > 0)
                 if FileManager.default.fileExists(atPath: screenshot.path) { break }
             }
         }
@@ -467,13 +468,16 @@ public enum BrowserCheck {
     }
 
     /// Takes a picture of the page after the same steps, in a browser run of its own with a fresh profile. It waits up
-    /// to 30 seconds; a picture that does not come is simply missing.
-    static func capture(browser: String, address: String, to picture: URL) async {
+    /// to 30 seconds; a picture that does not come is simply missing. With `realTime`, the browser takes the picture
+    /// after eight seconds of real time rather than at the end of the virtual-time budget.
+    static func capture(browser: String, address: String, to picture: URL, realTime: Bool = false) async {
         let profile = FileManager.default.temporaryDirectory.appendingPathComponent("mason-browser-" + UUID().uuidString)
         defer { removeIfPresent(profile) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: browser)
-        process.arguments = browserArguments(profile: profile) + ["--screenshot=" + picture.path, address]
+        var arguments = browserArguments(profile: profile)
+        if realTime { arguments = arguments.filter { !$0.hasPrefix("--virtual-time-budget=") } + ["--timeout=8000"] }
+        process.arguments = arguments + ["--screenshot=" + picture.path, address]
         process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return }
         let deadline = Date().addingTimeInterval(30)

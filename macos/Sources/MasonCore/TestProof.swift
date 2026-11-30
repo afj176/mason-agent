@@ -279,11 +279,14 @@ public enum TestProof {
         let results = TestReports.read(framework.reader, documents).map { r -> TestOutcome in
             var r = r; if r.file == nil { r.file = guessFile(suite, r.id) }; return r
         }
+        // A run that stops with an error and prints nothing still says so, never an empty reason that reads as "no checks".
+        let line = lastLine(run.output)
+        let said = line.isEmpty ? "it stopped without printing anything" : line
         if results.isEmpty, run.exitCode != 0 {
-            return TestRun(usable: false, problem: documents.isEmpty && framework.report != "stdout" ? "it wrote no results · " + lastLine(run.output) : lastLine(run.output), results: [], exitCode: run.exitCode)
+            return TestRun(usable: false, problem: documents.isEmpty && framework.report != "stdout" ? "it wrote no results · " + said : said, results: [], exitCode: run.exitCode)
         }
         if !results.isEmpty, run.exitCode != 0, !results.contains(where: { $0.outcome == "failed" }) {
-            return TestRun(usable: false, problem: lastLine(run.output), results: [], exitCode: run.exitCode)
+            return TestRun(usable: false, problem: said, results: [], exitCode: run.exitCode)
         }
         return TestRun(usable: true, problem: "", results: results, exitCode: run.exitCode)
     }

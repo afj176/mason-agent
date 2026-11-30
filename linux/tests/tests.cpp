@@ -580,6 +580,22 @@ static void test_model_memory() {
     CHECK(fit_explanation(qwen).rfind("Model capacity: 32,768 tokens. GGUF file size, FP16 KV cache and bounded prompt batching. Based on", 0) == 0);
 }
 
+/// File times move in clock ticks: an edit of the same size in the same tick as a capture keeps size and write time,
+/// so a capture must not trust a file written that close to the previous one.
+static void test_snapshot_same_tick_edit() {
+    Sandbox box;
+    box.write("a.txt", "two");
+    const Workspace workspace(box.project.string());
+    const snapshot::Map first = snapshot::capture(workspace);
+    const fs::path file = box.project / "a.txt";
+    const fs::file_time_type tick = fs::last_write_time(file);
+    box.write("a.txt", "TWO");
+    fs::last_write_time(file, tick);
+    const snapshot::Map second = snapshot::capture(workspace, first);
+    CHECK(second.count("a.txt") && *second.at("a.txt").data == "TWO");
+    CHECK(snapshot::changes(first, second).size() == 1);
+}
+
 static void test_undo_of_command_changes() {
     Sandbox box;
     box.write("keep.txt", "keep me\n");
@@ -5763,6 +5779,16 @@ static void test_test_proof() {
     proof = test_proof::prove(context(start));
     CHECK(proof && proof->only_tests_changed && runs == 1 && proof->suites.size() == 1 && proof->suites[0].still_passing == 2);
 
+    // A test program that stops with an error and prints nothing (one that can't start, say) is a problem with a reason.
+    start = snapshot::capture(workspace);
+    write("calc.py", calc("return sum(xs) + 1"));
+    {
+        test_proof::Context silent = context(start);
+        silent.run = [](const std::string&, const std::string&, std::chrono::seconds, const CancelToken&) { return TestCommandResult{139, "", false, false}; };
+        proof = test_proof::prove(silent);
+        CHECK(proof && proof->suites.size() == 1 && proof->suites[0].problem == "it stopped without printing anything" && proof->tests.empty());
+    }
+
     // Through the agent: outside Auto Mason asks once with the commands, runs the proof when the model finishes, and the
     // status line and the activity say what it proved.
     {
@@ -5875,7 +5901,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
