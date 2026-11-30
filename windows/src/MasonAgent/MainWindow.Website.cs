@@ -59,7 +59,8 @@ public sealed partial class MainWindow
         bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         bar.Children.Add(Row(back,forward,reload));Grid.SetColumn(address,1);bar.Children.Add(address);
         Grid.SetColumn(go,2);bar.Children.Add(go);
-        var controls=Stack(bar,status);
+        // In bare mode the status line stands alone: an element can have only one parent.
+        var controls=bare?Stack(bar):Stack(bar,status);
         if(attach!=null)controls.Children.Add(Row(pick,check));
         if(!project){
             var external=CodeLink("Open in browser",async (_,_)=>{try{await Launcher.LaunchUriAsync(current);}catch(Exception e){Status(e.Message);}});
