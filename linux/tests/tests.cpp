@@ -295,6 +295,47 @@ static void test_commands_and_rules() {
     CHECK(cut.messages.size() == 4 && cut.messages[3].tool_call_id == "b");
 }
 
+/// Model server logs stay bounded, as on Windows and macOS: old logs are pruned (a running server's is kept) and a
+/// running program's log is cut back while it keeps appending.
+static void test_model_logs() {
+    Sandbox box;
+    const fs::path servers = box.base / "model-servers";
+    fs::create_directories(servers);
+    for (int i = 0; i < 12; i++) {
+        const fs::path log = servers / ("mason-old" + std::to_string(100 + i) + ".log");
+        std::ofstream(log) << "line\n";
+        std::ofstream(servers / ("mason-old" + std::to_string(100 + i) + ".json")) << "{}";
+        fs::last_write_time(log, fs::file_time_type::clock::now() - std::chrono::minutes(100 - i));
+    }
+    std::ofstream(servers / "mason-old100.run") << "";  // the oldest is still running
+    shell::prune_server_logs(servers, 10);
+    CHECK(fs::exists(servers / "mason-old100.log"));
+    CHECK(!fs::exists(servers / "mason-old101.log") && !fs::exists(servers / "mason-old101.json"));
+    CHECK(fs::exists(servers / "mason-old111.log") && fs::exists(servers / "mason-old102.log"));
+
+    // A real program appending to its log; the watcher cuts it every tick past 200 KB.
+    const fs::path log = box.base / "running.log";
+    const int pid = shell::spawn_owned({"/bin/sh", "-c", "i=0; while [ $i -lt 6000 ]; do printf 'line %d %0200d\n' $i 0; i=$((i+1)); done; sleep 1"},
+                                       log, shell::LogCap{200'000, 50'000, 1});
+    const fs::path second = box.base / "held.log";
+    const int held = shell::spawn_owned({"/bin/sh", "-c", "sleep 60"}, second);
+    for (int i = 0; i < 200 && shell::is_running(pid); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const std::string text = read_file(log);
+    CHECK(text.find('\0') == std::string::npos);  // the program carried on at the new end
+    CHECK(text.rfind("[Mason kept the newest", 0) == 0);
+    CHECK(text.find("line 5999 ") != std::string::npos);
+    CHECK(fs::file_size(log) < 260'000);
+    // A running program's log is never pruned.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    shell::prune_server_logs(box.base, 0);
+    CHECK(fs::exists(second));
+    shell::stop_owned(held);
+    // Once it has stopped, its log is pruned like any other.
+    for (int i = 0; i < 50 && shell::is_running(held); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    shell::prune_server_logs(box.base, 0);
+    CHECK(!fs::exists(second));
+}
+
 static void test_shell() {
     Sandbox box;
     Workspace workspace(box.project.string());
@@ -5903,7 +5944,7 @@ int main(int argc, char** argv) {
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
         {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
-        {"shell", test_shell}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
+        {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

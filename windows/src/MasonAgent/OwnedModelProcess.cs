@@ -60,7 +60,10 @@ public sealed class OwnedModelProcess : IModelHost
         var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = 0x2000 } };
         if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>())) { job.Dispose(); throw new Win32Exception(); }
         var security = new Security { Length = Marshal.SizeOf<Security>(), Inherit = true };
-        using var output = CreateFile(logPath, 0x40000000, 3, ref security, 2, 0x80, IntPtr.Zero);
+        // The log is opened for appending only (FILE_APPEND_DATA | SYNCHRONIZE): every write lands at the current end,
+        // so Mason can cut the file back while the server runs and the server carries on after the cut.
+        try { File.Delete(logPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        using var output = CreateFile(logPath, 0x00100004, 3, ref security, 2, 0x80, IntPtr.Zero);
         using var input = CreateFile("NUL", 0x80000000, 3, ref security, 3, 0x80, IntPtr.Zero);
         if (output.IsInvalid || input.IsInvalid) { job.Dispose(); throw new Win32Exception(); }
         var startup = new Startup { Size = Marshal.SizeOf<Startup>(), Flags = 0x100, Input = input.DangerousGetHandle(), Output = output.DangerousGetHandle(), Error = output.DangerousGetHandle() };
@@ -82,14 +85,18 @@ public sealed class OwnedModelProcess : IModelHost
         {
             if (!AssignProcessToJobObject(job, info.Process)) throw new Win32Exception();
             if (ResumeThread(info.Thread) == uint.MaxValue) throw new Win32Exception();
-            return new(id, job, Process.GetProcessById((int)info.Id),new SafeFileHandle(info.Process,true));
+            var owned = new OwnedModelProcess(id, job, Process.GetProcessById((int)info.Id),new SafeFileHandle(info.Process,true));
+            // Every 30 seconds the log is kept under the cap (ModelLog).
+            owned.trimmer = new Timer(_ => ModelLog.Trim(logPath), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+            return owned;
         }
         catch { TerminateProcess(info.Process, 1); CloseHandle(info.Process); job.Dispose(); throw; }
         finally { CloseHandle(info.Thread); }
     }
     [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern SafeFileHandle OpenJobObject(uint access,bool inherit,string name);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateJobObject(SafeFileHandle job,uint exit);
-    public void Dispose() { if (disposed) return; disposed = true; job.Dispose(); Process.Dispose(); nativeProcess.Dispose(); }
+    Timer? trimmer;
+    public void Dispose() { if (disposed) return; disposed = true; trimmer?.Dispose(); job.Dispose(); Process.Dispose(); nativeProcess.Dispose(); }
     public static string Quote(string argument)
     {
         // Windows CommandLineToArgvW convention; no shell interprets this string.

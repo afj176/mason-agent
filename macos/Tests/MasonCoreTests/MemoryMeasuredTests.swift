@@ -38,7 +38,7 @@ final class MemoryMeasuredTests: XCTestCase {
         _ = FileManager.default.createFile(atPath: run.path, contents: nil)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", ModelServer.watcher, "mason-model", run.path, "/bin/sleep", "30"]
+        process.arguments = ["-c", ModelServer.watcher, "mason-model", run.path, run.path + ".log", "/bin/sleep", "30"]
         try process.run()
         let pidFile = URL(fileURLWithPath: run.path + ".pid")
         let deadline = Date().addingTimeInterval(5)

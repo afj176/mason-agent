@@ -56,9 +56,25 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
 /// One argument as the shell reads it literally: nothing inside is expanded or interpreted.
 std::string quote(const std::string& argument);
 
+/// How a long-running program's log is kept bounded: past `cap` bytes it is cut back to its newest `tail` bytes,
+/// checked every `every` watcher ticks (0.3 s each). The defaults match Windows and macOS: 10 MB, 1 MB, 30 s.
+struct LogCap {
+    long long cap = 10LL << 20;
+    long long tail = 1LL << 20;
+    int every = 100;
+};
+
 /// Starts a long-running program with its output in a log file. It is killed when the calling process exits.
-/// Returns its process id.
-int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log);
+/// The program appends to the log, and its watcher keeps the log under `limits`. Returns its process id.
+int spawn_owned(const std::vector<std::string>& arguments, const fs::path& log, LogCap limits = {});
+
+/// Cuts a log back to its newest part once it passes the cap; the writer must append. Uses only calls that are safe
+/// in a forked child. `buffer` holds at least `limits.tail` bytes.
+void trim_log(const char* path, char* buffer, const LogCap& limits);
+
+/// Removes all but the newest `keep` model server logs in `folder` (alias.log, with the alias's .json manifest).
+/// A server still running (its alias.run file exists) is left alone.
+void prune_server_logs(const fs::path& folder, size_t keep = 10);
 bool is_running(int pid);
 void stop_owned(int pid);
 

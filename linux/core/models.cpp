@@ -358,6 +358,7 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     const std::string alias = "mason-" + new_id().substr(0, 8);
     const fs::path folder = data_home() / "model-servers";
     fs::create_directories(folder);
+    shell::prune_server_logs(folder, 9);  // the newest ten, this one included; running servers' logs stay
 
     std::unique_ptr<ModelServer> server(new ModelServer());
     server->model = model;
@@ -551,6 +552,7 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
     const std::string alias = "mason-" + new_id().substr(0, 8);
     const fs::path folder = data_home() / "model-servers";
     fs::create_directories(folder);
+    shell::prune_server_logs(folder, 9);  // the newest ten, this one included; running servers' logs stay
     const fs::path manifest = folder / (alias + ".json");
     std::unique_ptr<ModelServer> server(new ModelServer());
     server->model = model;
