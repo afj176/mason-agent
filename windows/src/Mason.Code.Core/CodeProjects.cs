@@ -137,7 +137,7 @@ public sealed partial class CodeStore
             {
                 if(project==null||project.Id==Guid.Empty||!ids.Add(project.Id)||!folders.Add(ProjectFolder(project.Workspace)))throw new InvalidDataException("Duplicate or invalid project identity.");
                 if(project.PreferredShell.HasValue&&!Enum.IsDefined(project.PreferredShell.Value))throw new InvalidDataException("Unknown project shell.");
-                if(project.LastSessionId is Guid id&&Sessions.FirstOrDefault(s=>s.Id==id) is {} session&&!SameProject(session.Workspace,project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
+                if(project.LastSessionId is Guid id&&Sessions.FirstOrDefault(s=>s.Id==id) is {} session&&!SameProject(Home(session),project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
             }
             if(projectState.SelectedProjectId.HasValue && SelectedProject == null)throw new InvalidDataException("The saved selected project is not registered.");
         }
@@ -146,9 +146,9 @@ public sealed partial class CodeStore
         var removedFolders = projectState.RemovedProjects.Select(p => ProjectFolder(p.Workspace)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach(var session in Sessions.OrderByDescending(s=>s.Updated))
         {
-            if(removedFolders.Contains(ProjectFolder(session.Workspace)) || ProjectFor(session)!=null)continue;
+            if(removedFolders.Contains(ProjectFolder(Home(session))) || ProjectFor(session)!=null)continue;
             if(projectState.Projects.Count>=512)throw new InvalidDataException("The saved project list exceeds 512 folders.");
-            projectState.Projects.Add(new(){Workspace=ProjectFolder(session.Workspace),LastSessionId=session.Id});changed=true;
+            projectState.Projects.Add(new(){Workspace=ProjectFolder(Home(session)),LastSessionId=session.Id});changed=true;
         }
         foreach(var project in projectState.Projects)
         {
