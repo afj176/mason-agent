@@ -9,6 +9,12 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <atomic>
+#include <mutex>
 
 #include "notes.hpp"
 #include "palette.hpp"
@@ -4609,14 +4615,15 @@ static void test_update_notices() {
     CHECK(updates::newer("2.10.0", "2.9.0") && !updates::newer("2.9.0", "2.10.0"));
     CHECK(updates::parse("2.9.0") == updates::parse("v2.9.0") && !updates::newer("v2.9.0", "2.9.0") && !updates::newer("2.9.0", "v2.9.0"));
     CHECK(updates::newer("2.9.1", "2.9.0") && updates::newer("v3.0.0", "2.99.99"));
-    for (const char* junk : {"", "junk", "2.9", "2.9.0.1", "2.x.0", "v", "2..0", "-1.0.0", "2.10.0-beta"}) CHECK(!updates::newer(junk, "2.9.0") && !updates::parse(junk));
+    CHECK(updates::parse("2.9") == updates::parse("2.9.0") && updates::parse("3") == updates::parse("v3.0.0") && updates::newer("2.10", "2.9.5") && !updates::newer("2.9", "2.9.0"));
+    for (const char* junk : {"", "junk", "2.9.0.1", "2.", ".9", "2.x.0", "v", "2..0", "-1.0.0", "2.10.0-beta"}) CHECK(!updates::newer(junk, "2.9.0") && !updates::parse(junk));
     CHECK(!updates::newer("9.9.9", "junk"));
     CHECK(updates::parse(updates::current()).has_value());
     // GitHub's answer.
     const auto release = updates::read_release(R"({"tag_name": "v2.10.0", "html_url": "https://github.com/afj176/mason-agent/releases/tag/v2.10.0", "body": "Notes"})");
     CHECK(release && release->first == "2.10.0" && release->second == "https://github.com/afj176/mason-agent/releases/tag/v2.10.0");
     CHECK(!updates::read_release(R"({"tag_name": "nightly"})") && !updates::read_release("not json") && !updates::read_release("[]"));
-    CHECK(updates::read_release(R"({"tag_name": "3.0.0", "html_url": "https://elsewhere.example/x"})")->second == "https://github.com/afj176/mason-agent/releases/latest");
+    CHECK(updates::read_release(R"({"tag_name": "3.0.0", "html_url": "https://elsewhere.example/x"})")->second == "https://github.com/afj176/mason-agent/releases/tag/3.0.0");
 
     // The 24-hour throttle, with the cache file.
     int asked = 0;
@@ -4657,10 +4664,322 @@ static void test_update_notices() {
     CHECK(asked == 4 && updates::notice(updates::load(box.home), false).empty());
     CHECK(updates::command("", box.home, github) == "Update checks are off. /update on switches them back on." && asked == 4);
     CHECK(updates::command("on", box.home, github).find(updates::kNote) != std::string::npos && updates::load(box.home).enabled);
-    CHECK(updates::command("", box.home, github) == "Mason 99.0.0 is available: https://github.com/afj176/mason-agent/releases/tag/v99.0.0" && asked == 5);
+    CHECK(updates::command("", box.home, github) == "Mason 99.0.0 is available: https://github.com/afj176/mason-agent/releases/tag/v99.0.0\n/update install downloads, verifies and installs it." && asked == 5);
     const std::string current_tag = "{\"tag_name\": \"v" + updates::current() + "\", \"html_url\": \"https://github.com/afj176/mason-agent/releases/latest\"}";
     CHECK(updates::command("", box.home, [&] { return current_tag; }) == "Mason " + updates::current() + " is the latest release.");
     CHECK(updates::command("", box.home, []() -> std::string { throw Error("timed out"); }) == "Mason could not reach GitHub: timed out");
+}
+
+/// A small HTTP server on 127.0.0.1 that answers each request with what `answer` says, one connection at a time.
+struct FakeHttp {
+    using Answer = std::function<std::pair<int, std::string>(const std::string& method, const std::string& path)>;
+    int listener = -1, port = 0;
+    std::atomic<bool> stopping{false};
+    std::mutex lock;
+    std::vector<std::string> seen;
+    Answer answer;
+    std::thread thread;
+    explicit FakeHttp(Answer handler) : answer(std::move(handler)) {
+        listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int yes = 1;
+        ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(listener, 16);
+        socklen_t length = sizeof address;
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+        port = ntohs(address.sin_port);
+        thread = std::thread([this] {
+            while (!stopping) {
+                pollfd ready{listener, POLLIN, 0};
+                if (::poll(&ready, 1, 50) <= 0) continue;
+                const int client = ::accept(listener, nullptr, nullptr);
+                if (client >= 0) serve(client);
+            }
+        });
+    }
+    void serve(int client) {
+        std::string request;
+        char buffer[4096];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+            if (count <= 0) break;
+            request.append(buffer, static_cast<size_t>(count));
+        }
+        const size_t head_end = request.find("\r\n\r\n");
+        size_t length = 0;
+        if (const size_t at = to_lower(request).find("content-length:"); at != std::string::npos && at < head_end) length = std::stoul(request.substr(at + 15));
+        while (head_end != std::string::npos && request.size() < head_end + 4 + length) {
+            const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+            if (count <= 0) break;
+            request.append(buffer, static_cast<size_t>(count));
+        }
+        const std::vector<std::string> words = split(request.substr(0, request.find("\r\n")), ' ');
+        const std::string method = words.size() > 0 ? words[0] : "", path = words.size() > 1 ? words[1] : "";
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            seen.push_back(method + " " + path);
+        }
+        const auto [status, body] = answer(method, path);
+        const std::string type = starts_with(body, "data:") ? "text/event-stream" : "application/json";
+        const std::string reply = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+        ::close(client);
+    }
+    std::vector<std::string> requests() {
+        std::lock_guard<std::mutex> hold(lock);
+        return seen;
+    }
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
+    ~FakeHttp() {
+        stopping = true;
+        thread.join();
+        ::close(listener);
+    }
+};
+
+/// In-app updates, llama.cpp notices and gating, and models that count as loaded only after a real reply.
+static void test_updates_and_models() {
+    Sandbox box;
+    setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
+
+    // ---- A: a release's files, pinned to this project's own downloads, with their checksums ----
+    const std::string body = R"({"tag_name": "v2.14.0", "html_url": "https://github.com/afj176/mason-agent/releases/tag/v2.14.0",
+        "body": "## Thread-first layout, keep automatically, faster reviews.\n\nMore below.",
+        "assets": [
+          {"name": "mason-agent-2.14.0-linux-amd64.tar.gz", "size": 64000000, "digest": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+           "browser_download_url": "https://github.com/afj176/mason-agent/releases/download/v2.14.0/mason-agent-2.14.0-linux-amd64.tar.gz"},
+          {"name": "mason-agent_2.14.0_amd64.deb", "size": 50000000, "browser_download_url": "https://github.com/afj176/mason-agent/releases/download/v2.14.0/mason-agent_2.14.0_amd64.deb"},
+          {"name": "SHA256SUMS.txt", "size": 400, "browser_download_url": "https://github.com/afj176/mason-agent/releases/download/v2.14.0/SHA256SUMS.txt"},
+          {"name": "evil.tar.gz", "size": 10, "browser_download_url": "https://github.com/someone/else/releases/download/v2.14.0/evil.tar.gz"},
+          {"name": "other.tar.gz", "size": 10, "browser_download_url": "https://github.com/afj176/mason-agent/releases/download/v2.13.0/other.tar.gz"},
+          {"name": "plain.tar.gz", "size": 10, "browser_download_url": "http://github.com/afj176/mason-agent/releases/download/v2.14.0/plain.tar.gz"},
+          {"name": "huge.tar.gz", "size": 9000000000, "browser_download_url": "https://github.com/afj176/mason-agent/releases/download/v2.14.0/huge.tar.gz"}]})";
+    const auto release = updates::parse_release(body);
+    CHECK(release && release->version == "2.14.0" && release->notes == "Thread-first layout, keep automatically, faster reviews." && release->assets.size() == 3);
+    CHECK(release && release->assets[0].sha256 == std::string(64, 'a') && release->assets[1].sha256.empty());
+    CHECK(updates::pinned("https://github.com/afj176/mason-agent/releases/download/v1.0.0/x.deb", "v1.0.0", "x.deb"));
+    CHECK(!updates::pinned("https://github.com/afj176/mason-agent/releases/download/v1.0.0/../x.deb", "v1.0.0", "../x.deb") &&
+          !updates::pinned("https://github.com.evil.example/afj176/mason-agent/releases/download/v1.0.0/x.deb", "v1.0.0", "x.deb") &&
+          !updates::pinned("https://github.com/afj176/mason-agent/releases/download/v1.0.1/x.deb", "v1.0.0", "x.deb"));
+    CHECK(updates::sum_for("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB  mason-agent_2.14.0_amd64.deb\n" + std::string(64, 'c') + " *other.txt\n", "mason-agent_2.14.0_amd64.deb") == std::string(64, 'b'));
+    CHECK(updates::sum_for(std::string(64, 'c') + " *other.txt\n", "other.txt") == std::string(64, 'c') && updates::sum_for("junk", "other.txt").empty());
+    // A release without notes leaves the body empty, and its page is always this project's.
+    const auto bare = updates::parse_release(R"j({"tag_name": "2.15", "html_url": "javascript:alert(1)"})j");
+    CHECK(bare && bare->version == "2.15" && bare->notes.empty() && bare->url == "https://github.com/afj176/mason-agent/releases/tag/2.15" && bare->assets.empty());
+    // The cache keeps the notes and files, and the automatic setting.
+    updates::State checked = updates::check(box.home, true, 1'900'000'000, [&] { return body; });
+    CHECK(checked.notes == release->notes && checked.assets.size() == 3 && !checked.automatic);
+    updates::set_automatic(true, box.home);
+    const updates::State reloaded = updates::load(box.home);
+    CHECK(reloaded.automatic && reloaded.assets.size() == 3 && reloaded.latest == "2.14.0");
+    CHECK(updates::asset_for(reloaded, updates::Kind::Tarball)->name == "mason-agent-2.14.0-linux-amd64.tar.gz" && updates::asset_for(reloaded, updates::Kind::Deb)->name == "mason-agent_2.14.0_amd64.deb");
+    CHECK(!updates::asset_for(reloaded, updates::Kind::None) && updates::downloaded(reloaded, updates::Kind::Tarball, box.home).empty());
+    // Downloads only from the pinned file: anything else is refused before the network is used.
+    updates::Asset foreign{"x.tar.gz", "https://example.com/x.tar.gz", std::string(64, 'a'), 10};
+    CHECK_THROWS(updates::download(reloaded, foreign, box.home, nullptr, nullptr));
+    // How this copy was installed.
+    fs::create_directories(box.base / "prefix" / "bin");
+    fs::create_directories(box.base / "prefix" / "share" / "mason-agent");
+    CHECK(updates::install_kind("/usr/bin/mason-agent") == updates::Kind::Deb && updates::install_kind(box.base / "prefix" / "bin" / "mason-agent") == updates::Kind::Tarball);
+    CHECK(updates::install_kind(box.base / "build" / "mason-agent") == updates::Kind::None && updates::prefix_of(box.base / "prefix" / "bin" / "mason-agent") == box.base / "prefix");
+    CHECK(updates::relaunch_target(updates::Kind::Tarball, box.base / "prefix" / "bin" / "mason") == box.base / "prefix" / "bin" / "mason");
+
+    // ---- B: llama.cpp builds by number, the user's own build first, and the newer release ----
+    const fs::path managed = llama::managed_folder();
+    auto fake_build = [&](const std::string& tag) {
+        const fs::path server = managed / tag / "build" / "bin" / "llama-server";
+        fs::create_directories(server.parent_path());
+        std::ofstream(server) << "#!/bin/sh\n";
+        fs::permissions(server, fs::perms::owner_all);
+        return server;
+    };
+    fake_build("b999");
+    fake_build("b10000");
+    fake_build("b9999");
+    const std::vector<fs::path> builds = llama::managed_builds();
+    CHECK(builds.size() == 3 && builds[0].filename() == "b10000" && builds[1].filename() == "b9999" && builds[2].filename() == "b999");
+    const std::string newest = llama::find();
+    CHECK(llama::build_of(newest) == 10000 && llama::managed(newest) && llama::backend_of(newest) == "CPU");
+    CHECK(llama::build_number("b7102") == 7102 && llama::build_number("b7102-2") == 7102 && llama::build_number("v1.0") == 0 && llama::build_number("b") == 0);
+    const fs::path own = box.base / "own" / "llama-server";
+    fs::create_directories(own.parent_path());
+    std::ofstream(own) << "#!/bin/sh\n";
+    fs::permissions(own, fs::perms::owner_all);
+    Preferences preferences = Preferences::load();
+    preferences.runtime = own.string();
+    preferences.save();
+    CHECK(llama::find() == own.string() && !llama::managed(own.string()) && llama::build_of(own.string()) == 0);
+    preferences.runtime.clear();
+    preferences.save();
+    CHECK(llama::find() == newest);
+    // GitHub's list: drafts and prereleases are skipped, the newest with this computer's file wins, and links are pinned.
+    const std::string listing = R"([
+      {"tag_name": "b10300", "prerelease": true, "assets": [{"name": "llama-b10300-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10300/llama-b10300-bin-ubuntu-x64.tar.gz"}]},
+      {"tag_name": "b10200", "assets": [{"name": "llama-b10200-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://evil.example/llama-b10200-bin-ubuntu-x64.tar.gz"}]},
+      {"tag_name": "b10100", "assets": [{"name": "llama-b10100-bin-ubuntu-x64.tar.gz", "size": 7, "digest": "sha256:)" + std::string(64, 'd') + R"(", "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b10100/llama-b10100-bin-ubuntu-x64.tar.gz"}]},
+      {"tag_name": "b9000", "assets": [{"name": "llama-b9000-bin-ubuntu-x64.tar.gz", "size": 5, "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b9000/llama-b9000-bin-ubuntu-x64.tar.gz"}]}])";
+    const auto picked = llama::parse_releases(listing, "bin-ubuntu-x64.tar.gz");
+    CHECK(picked && picked->tag == "b10100" && picked->sha256 == std::string(64, 'd') && picked->size == 7 && picked->page == "https://github.com/ggml-org/llama.cpp/releases/tag/b10100");
+    CHECK(!llama::parse_releases(listing, "bin-ubuntu-vulkan-x64.tar.gz") && !llama::parse_releases("junk", "x"));
+    // The daily check, cached beside update-check.json; only a managed build with a known number is ever outdated.
+    int llama_asked = 0;
+    const llama::CheckState runtime_state = llama::check(box.home, false, 1'900'000'000, [&] { llama_asked++; return picked; });
+    llama::check(box.home, false, 1'900'000'000 + 3600, [&] { llama_asked++; return picked; });
+    CHECK(llama_asked == 1 && fs::exists(box.home / "runtime-check.json") && llama::load_check(box.home).latest->tag == "b10100");
+    CHECK(llama::update_for(newest, runtime_state)->tag == "b10100" && !llama::update_for(own.string(), runtime_state) && !llama::update_for("", runtime_state));
+    CHECK(!llama::update_for((managed / "b10100" / "build" / "bin" / "llama-server").string(), runtime_state));
+
+    // ---- C: what a build can load, from the bytes of its libllama ----
+    const std::string table = std::string("\x7f" "ELF junk", 9) + std::string("llama\0qwen2\0gemma\0qwen3moe\0gemma3\0", 34);
+    llama::Library library{table};
+    CHECK(library.valid() && llama::loads(library, "gemma3") == true && llama::loads(library, "qwen3moe") == true);
+    CHECK(llama::loads(library, "qwen3") == false && llama::loads(library, "qwen4next") == false && !llama::loads(library, ""));
+    CHECK(!llama::loads(llama::Library{"just some bytes"}, "qwen4next").has_value());
+    std::ofstream(fs::path(newest).parent_path() / "libllama.so", std::ios::binary) << table;
+    CHECK(llama::library_path(newest).filename() == "libllama.so" && llama::read_library(newest).valid());
+    CHECK(llama::library_path(own.string()) == fs::weakly_canonical(own));
+    // Failures in plain words.
+    std::string architecture;
+    CHECK(load_failure("llama_model_load: error loading model architecture: unknown model architecture: 'qwen4next'\n", &architecture) ==
+              "This llama.cpp can't run qwen4next models yet. Update llama.cpp and try again." && architecture == "qwen4next");
+    CHECK(load_failure("ggml_vulkan: Device memory allocation failed\nErrorOutOfDeviceMemory\n") == "Not enough GPU memory");
+    CHECK(load_failure("main: loading\nterminate called after throwing\n\n") == "llama.cpp stopped while loading: terminate called after throwing" && load_failure("").empty());
+    CHECK(load_percent("llama_model_load: 62% loaded") == 62 && load_percent("load_tensors: loading") == -1 && load_percent("900%") == -1);
+
+    // ---- D: a port is free only when nothing listens on it ----
+    {
+        FakeHttp anything([](const std::string&, const std::string&) { return std::make_pair(404, std::string("{}")); });
+        CHECK(!port_free(anything.port));
+    }
+
+    // Loaded means ready: listed while loading, /health 503 then 200, then a warm-up that is retried on 503.
+    {
+        std::atomic<int> health{0}, chat{0};
+        FakeHttp server([&](const std::string& method, const std::string& path) -> std::pair<int, std::string> {
+            if (path == "/v1/models") return {200, R"({"data": [{"id": "mason-test"}]})"};
+            if (path == "/health") return {++health < 3 ? 503 : 200, R"({"status": "loading model"})"};
+            if (method == "POST" && path == "/v1/chat/completions") return {++chat < 2 ? 503 : 200, chat < 2 ? R"({"error": {"message": "Loading model"}})" : R"({"choices": [{"message": {"content": "OK"}}]})"};
+            return {404, "{}"};
+        });
+        int warmed_at = -1;
+        wait_until_ready({server.url(), "mason-test", ""}, std::chrono::steady_clock::now() + std::chrono::seconds(20), nullptr, [&] { warmed_at = health; });
+        const std::vector<std::string> asked = server.requests();
+        CHECK(health == 3 && chat == 2 && warmed_at == 3);
+        CHECK(asked.size() == 5 && asked[0] == "GET /health" && asked[2] == "GET /health" && asked[3] == "POST /v1/chat/completions" && asked[4] == "POST /v1/chat/completions");
+    }
+    {
+        // An older build without /health goes straight to the warm-up; a refused warm-up is an error, not a retry.
+        std::atomic<int> chat{0};
+        FakeHttp server([&](const std::string& method, const std::string& path) -> std::pair<int, std::string> {
+            if (method == "POST") { chat++; return {500, R"({"error": {"message": "failed to load"}})"}; }
+            return {404, "{}"};
+        });
+        bool refused = false;
+        try {
+            wait_until_ready({server.url(), "m", ""}, std::chrono::steady_clock::now() + std::chrono::seconds(20), nullptr);
+        } catch (const ModelUnavailable& error) {
+            refused = std::string(error.what()).find("failed to load") != std::string::npos;
+        }
+        CHECK(refused && chat == 1);
+    }
+    {
+        // Still loading at the deadline is an error; cancelling stops at once.
+        FakeHttp server([](const std::string&, const std::string&) { return std::make_pair(503, std::string("{}")); });
+        CHECK_THROWS(wait_until_ready({server.url(), "m", ""}, std::chrono::steady_clock::now() + std::chrono::milliseconds(700), nullptr));
+        const CancelToken cancel = make_cancel();
+        cancel->store(true);
+        bool cancelled = false;
+        try { wait_until_ready({server.url(), "m", ""}, std::chrono::steady_clock::now() + std::chrono::seconds(20), cancel); } catch (const Cancelled&) { cancelled = true; }
+        CHECK(cancelled);
+    }
+    {
+        // Chat and agent clients wait out a 503 "Loading model" instead of failing.
+        std::atomic<int> chat{0};
+        FakeHttp server([&](const std::string& method, const std::string&) -> std::pair<int, std::string> {
+            if (method != "POST") return {404, "{}"};
+            if (++chat < 3) return {503, R"({"error": {"message": "Loading model"}})"};
+            return {200, "data: {\"choices\": [{\"delta\": {\"content\": \"Hello\"}}]}\n\ndata: [DONE]\n\n"};
+        });
+        OpenAIClient client({server.url(), "m", ""});
+        const ModelReply reply = client.complete({ChatMessage{"user", "Hi"}}, {}, nullptr, nullptr);
+        CHECK(reply.text == "Hello" && chat == 3);
+    }
+
+    // The whole start, against a stand-in llama-server: stages tick only when they really pass.
+    const fs::path fake = box.base / "fake" / "bin" / "llama-server";
+    fs::create_directories(fake.parent_path());
+    std::ofstream(fake) << R"py(#!/usr/bin/env python3
+import sys, json, os, http.server
+args = sys.argv
+port = int(args[args.index('--port') + 1]); alias = args[args.index('--alias') + 1]
+mode = os.environ.get('MASON_FAKE_SERVER', 'ok')
+if mode == 'arch':
+    print("llama_model_load: error loading model architecture: unknown model architecture: 'qwen9'", flush=True); sys.exit(1)
+if mode == 'memory':
+    print("ggml_vulkan: Device memory allocation of size 123 failed. ErrorOutOfDeviceMemory", flush=True); sys.exit(1)
+state = {'health': 0, 'chat': 0}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, value):
+        data = json.dumps(value).encode()
+        self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path == '/v1/models': self.reply(200, {'data': [{'id': alias}]})
+        elif self.path == '/health':
+            state['health'] += 1; self.reply(503 if state['health'] < 3 else 200, {'status': 'ok'})
+        else: self.reply(404, {})
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        state['chat'] += 1
+        if state['chat'] < 2: self.reply(503, {'error': {'message': 'Loading model'}})
+        else: self.reply(200, {'choices': [{'message': {'content': 'OK'}}]})
+http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+)py";
+    fs::permissions(fake, fs::perms::owner_all);
+    const fs::path file = box.base / "models" / "Coder-7B-Q4_K_M.gguf";
+    GgufHeader().text("general.architecture", "qwen3moe").write(file, 4096);
+    const LocalModel coder{"Coder-7B-Q4_K_M", file.string(), 4096, "Test"};
+    if (program_output({"python3", "-c", "print(1)"}).empty()) {
+        std::cerr << "  (python3 is missing: the stand-in server checks were skipped)\n";
+    } else {
+        std::vector<int> stages;
+        setenv("MASON_FAKE_SERVER", "ok", 1);
+        auto started = ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr, [&](int stage) { stages.push_back(stage); });
+        CHECK(started && started->running() && stages == std::vector<int>({0, 1, 2, 3}));
+        started.reset();
+        // The server stops on failure and the reason is the plain one.
+        stages.clear();
+        setenv("MASON_FAKE_SERVER", "arch", 1);
+        std::string said;
+        try {
+            ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr, [&](int stage) { stages.push_back(stage); });
+        } catch (const RuntimeTooOld& error) {
+            said = error.what() + std::string("|") + error.architecture;
+        } catch (const std::exception& error) {
+            said = error.what();
+        }
+        CHECK(said == "This llama.cpp can't run qwen9 models yet. Update llama.cpp and try again.|qwen9" && stages == std::vector<int>({0, 1}));
+        setenv("MASON_FAKE_SERVER", "memory", 1);
+        said.clear();
+        try { ModelServer::start(coder, fake.string(), 4096, false, nullptr, nullptr); } catch (const std::exception& error) { said = error.what(); }
+        CHECK(said == "Not enough GPU memory to load Coder-7B-Q4_K_M." || starts_with(said, "Not enough GPU memory: needs "));
+        unsetenv("MASON_FAKE_SERVER");
+    }
+    // A build whose libllama doesn't name the architecture is not even started.
+    std::ofstream(fake.parent_path() / "libllama.so", std::ios::binary) << table;
+    GgufHeader().text("general.architecture", "qwen4next").write(file, 4096);
+    std::vector<int> gated;
+    bool too_old = false;
+    try {
+        ModelServer::start(coder, fake.string(), 4096, true, nullptr, nullptr, [&](int stage) { gated.push_back(stage); });
+    } catch (const RuntimeTooOld& error) {
+        too_old = error.architecture == "qwen4next" && error.runtime == fake.string();
+    }
+    CHECK(too_old && gated == std::vector<int>({0}));
+    unsetenv("MASON_DATA_HOME");
 }
 
 /// Paths small models use for the project, command output kept at both ends, and errors that say what to do next.
@@ -5942,7 +6261,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
     };

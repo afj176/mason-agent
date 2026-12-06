@@ -1,6 +1,9 @@
 // Models on this computer: the files, the llama.cpp runtime that runs them, a server process for one of them,
 // and the Hugging Face hub for finding more. Mason reaches the internet only for these, and only when asked.
 #pragma once
+#include <chrono>
+#include <ctime>
+
 #include "model.hpp"
 
 namespace mason {
@@ -45,18 +48,83 @@ int context_for(int64_t weights);
 
 namespace llama {
 fs::path managed_folder();
-/// llama-server from a build Mason installed, else from PATH. Empty when there is none.
+/// llama-server the user chose in settings, else from the newest build Mason installed (by build number), else from
+/// PATH. A build the user chose is never shadowed by a managed one. Empty when there is none.
 std::string find();
+/// The managed build folders, newest build number first.
+std::vector<fs::path> managed_builds();
+/// The build number in a tag or folder name ("b7102", "b7102-2"), or 0 when it has none.
+int build_number(const std::string& tag);
+/// The build number of a runtime path Mason installed (…/llama.cpp/b7102/…), or 0 for any other path.
+int build_of(const std::string& runtime);
+/// Whether the runtime is one Mason installed and manages.
+bool managed(const std::string& runtime);
+/// "Vulkan" or "CPU" for a managed build, from the libraries beside it.
+std::string backend_of(const std::string& runtime);
 struct Release {
     std::string tag, asset, url, sha256;
     int64_t size = 0;
+    /// The release page on GitHub.
+    std::string page;
+    int build() const { return build_number(tag); }
 };
 /// The release asset for this computer: the Vulkan build when a GPU and the Vulkan loader are present, else the CPU build.
 std::string asset_suffix();
+/// The newest non-draft, non-prerelease release in GitHub's list that has a pinned asset with `suffix`. Nothing when none has.
+std::optional<Release> parse_releases(const std::string& body, const std::string& suffix);
 Release latest(const CancelToken& cancel = nullptr);
-/// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it and returns the llama-server path.
+/// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it into a folder of its own (a fresh
+/// name when the build's folder is in use) and returns the llama-server path. Older builds are kept.
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel = nullptr);
+/// Removes managed builds older than `kept` that no running process uses, once the new build has served a reply.
+void prune_older(const std::string& kept);
+
+/// The architectures a llama.cpp build can load, read from the bytes of its libllama (or llama-server when it is
+/// linked in one piece): every architecture name llama.cpp knows is stored there as text.
+struct Library {
+    std::string bytes;
+    /// The bytes look like a llama.cpp library (they name the common architectures).
+    bool valid() const;
+    bool names(const std::string& architecture) const;
+};
+/// The libllama beside a llama-server (or in ../lib), else the server itself.
+fs::path library_path(const std::string& runtime);
+Library read_library(const std::string& runtime);
+/// Whether this build can load the architecture: nothing when it can't be told.
+std::optional<bool> loads(const Library& library, const std::string& architecture);
+
+/// The daily check for a newer llama.cpp, cached in `runtime-check.json` beside `update-check.json`.
+struct CheckState {
+    std::time_t checked_at = 0;
+    std::optional<Release> latest;
+};
+CheckState load_check(const fs::path& home);
+/// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws.
+CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get = nullptr);
+/// The newer release for this runtime: only for a managed build whose number is known.
+std::optional<Release> update_for(const std::string& runtime, const CheckState& state);
 }  // namespace llama
+
+/// A model's architecture is newer than the llama.cpp build: loading is not tried.
+struct RuntimeTooOld : Error {
+    RuntimeTooOld(const std::string& architecture, const std::string& runtime);
+    std::string architecture, runtime;
+};
+/// `This llama.cpp can't run <arch> models yet. Update llama.cpp and try again.`
+std::string runtime_too_old_text(const std::string& architecture);
+/// Reads why llama-server stopped from its log: an architecture it doesn't know, out of GPU memory, or its last line.
+/// Empty when the log says nothing useful. `architecture` receives the unknown architecture when that was the cause.
+std::string load_failure(const std::string& log_tail, std::string* architecture = nullptr);
+
+/// After a server lists the model: poll /health until 200 (503 is still loading; 404 is an older build, which goes on),
+/// then send one warm-up reply (`Reply with OK.`, 8 tokens) and retry it on 503 or a timeout, until `deadline`.
+/// `warming` is told when the warm-up starts. Throws Error with the reason when it fails, Cancelled when cancelled.
+void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::time_point deadline, const CancelToken& cancel,
+                      const std::function<void()>& warming = nullptr, const std::function<bool()>& alive = nullptr);
+/// Whether nothing on this computer listens on the port (it can be bound on 127.0.0.1).
+bool port_free(int port);
+/// The first loading percentage in a llama-server log line ("… 62%"), or -1.
+int load_percent(const std::string& line);
 
 /// Models kept as Hugging Face Transformers folders (config.json, a tokenizer and .safetensors weights). They are
 /// served by a small Python program that ships with Mason, in a Python environment the user already has with PyTorch
@@ -125,6 +193,8 @@ struct Preferences {
     bool last_cpu = false;
     /// The Python that serves Transformers models, when the user chose one.
     std::string python;
+    /// The user's own llama-server, when they chose one; it is used before any build Mason installed.
+    std::string runtime;
     static Preferences load();
     void save() const;
 };

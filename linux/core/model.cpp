@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <regex>
+#include <thread>
 #include <curl/curl.h>
 
 namespace mason {
@@ -394,12 +396,24 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
     if (!endpoint_.key.empty()) headers.push_back("Authorization: Bearer " + endpoint_.key);
     StreamAssembler assembler;
     std::string error_body;
-    const long status = http_post_lines(base_ + "v1/chat/completions", headers, body.dump(-1, ' ', false, json::error_handler_t::replace),
-                                        [&](const std::string& line) {
-                                            const std::string text = assembler.feed(line);
-                                            if (!text.empty() && on_text) on_text(text);
-                                        },
-                                        cancel, &error_body);
+    const std::string payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
+    // A server still loading its model answers 503 ("Loading model"): asked again for up to two minutes instead of failing.
+    const auto patience = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    long status = 0;
+    while (true) {
+        error_body.clear();
+        status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
+                                 [&](const std::string& line) {
+                                     const std::string text = assembler.feed(line);
+                                     if (!text.empty() && on_text) on_text(text);
+                                 },
+                                 cancel, &error_body);
+        if (status != 503 || std::chrono::steady_clock::now() >= patience) break;
+        for (int waited = 0; waited < 10; waited++) {
+            check_cancel(cancel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
     if (status != 200) {
         const std::string detail = trim(error_body);
         throw ModelUnavailable("The model server returned HTTP " + std::to_string(status) + "." + (detail.empty() ? "" : " " + utf8_prefix(detail, 600)), static_cast<int>(status));
