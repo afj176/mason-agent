@@ -1,0 +1,305 @@
+import AppKit
+import Foundation
+import MasonCore
+
+// Updates, llama.cpp notices and models that are ready for real (docs/design/updates-models.md). The shell reads
+// `UpdateCard`, `runtimeUpdate`, `modelChip`, `modelReady`, `pickState(_:)` and `updateRuntimeAndLoad(_:)`.
+
+/// A load that failed: the chip's Why? shows the reason; a model too new for llama.cpp offers Update and load.
+struct ModelFailure: Equatable {
+    let model: LocalModel?
+    let name: String
+    let reason: String
+    /// Set when llama.cpp did not know the model's architecture.
+    let tooOld: RuntimeTooOld?
+    static func == (a: ModelFailure, b: ModelFailure) -> Bool { a.model == b.model && a.name == b.name && a.reason == b.reason }
+}
+
+/// A message sent while the model loads, sent when it is ready.
+struct HeldMessage: Equatable {
+    let text: String
+    /// True for the Chat page, false for a session.
+    let chat: Bool
+    let conversation: UUID?
+}
+
+/// After a llama.cpp install with a model running on the old build.
+struct ReloadAsk: Equatable {
+    let model: LocalModel
+    let context: Int
+    let tag: String
+    let newRuntime: String
+    let oldRuntime: String
+    var question: String { RuntimeCheck.reloadQuestion(model.name, tag: tag) }
+}
+
+extension AppModel {
+    // MARK: the model chip
+
+    /// The title-bar model chip: Loading, Warming up, Ready or Failed.
+    var modelChip: ModelChipState {
+        if let path = startingPath {
+            let name = localModels.first { $0.path == path }?.name ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            return startStage == .warmUp ? .warmingUp(model: name) : .loading(model: name, percent: loadPercent)
+        }
+        if let adopting { return .warmingUp(model: adopting.model) }
+        if let modelFailure { return .failed(model: modelFailure.name, reason: modelFailure.reason) }
+        guard let endpoint else { return .none }
+        if let own = server, own.endpoint == endpoint { return .ready(model: own.model.name, source: "local") }
+        let found = servers.first { $0.endpoint == endpoint }
+        let source = found.map { $0.name == "Mason" ? "local" : $0.name } ?? "local"
+        return .ready(model: endpoint.model, source: source)
+    }
+
+    /// True when a model has answered a real reply and is in use; a message sent otherwise waits (while loading) or
+    /// says no model is running.
+    var modelReady: Bool { if case .ready = modelChip { return true }; return false }
+
+    /// Clears a failed load from the chip.
+    func dismissModelFailure() { modelFailure = nil }
+
+    func loadFailed(_ model: LocalModel, _ error: Error) {
+        modelFailure = ModelFailure(model: model, name: model.name, reason: describe(error), tooOld: error as? RuntimeTooOld)
+        cancelHeldMessage()
+    }
+
+    // MARK: held messages
+
+    func hold(_ text: String, chat: Bool) {
+        guard !text.isEmpty else { return }
+        heldMessage = HeldMessage(text: text, chat: chat, conversation: chat ? chatSelection : selection)
+        if chat { chatDraft = "" } else { draft = "" }
+    }
+
+    /// Sends the held message now that the model is ready.
+    func sendHeld() {
+        guard let held = heldMessage else { return }
+        heldMessage = nil
+        if held.chat {
+            if let id = held.conversation { chatSelection = id }
+            chatDraft = held.text
+            sendChat()
+        } else {
+            if let id = held.conversation { selection = id }
+            draft = held.text
+            send()
+        }
+    }
+
+    /// The composer's Cancel: the held message goes back into the box, unsent.
+    func cancelHeldMessage() {
+        guard let held = heldMessage else { return }
+        heldMessage = nil
+        if held.chat { if chatDraft.isEmpty { chatDraft = held.text } } else if draft.isEmpty { draft = held.text }
+    }
+
+    // MARK: picking a model
+
+    /// Whether a model can be picked: selectable, or why not (Needs a newer llama.cpp…).
+    func pickState(_ model: LocalModel) -> ModelPickState {
+        guard model.startable, !model.transformers else { return .selectable }
+        return pickStates[model.path] ?? .selectable
+    }
+
+    /// Update and load: installs the newest llama.cpp, then loads the model on it. With the user's own llama-server
+    /// there is nothing Mason can update, so its release page opens.
+    func updateRuntimeAndLoad(_ model: LocalModel) {
+        if case .ownRuntimeTooOld = pickState(model) { NSWorkspace.shared.open(LlamaRuntime.releasesPage); return }
+        if let failure = modelFailure, failure.tooOld?.managed == false { NSWorkspace.shared.open(LlamaRuntime.releasesPage); return }
+        modelFailure = nil
+        installRuntime(then: model)
+    }
+
+    // MARK: llama.cpp
+
+    /// The llama.cpp notice from the last check, for the runtime in use.
+    func refreshRuntimeNotice() {
+        runtimeUpdate = RuntimeCheck.notice(RuntimeCheck.load(home: dataHome), runtime: runtimePath)
+    }
+
+    /// Reload: starts the running model again on the new build; if that fails it goes back to the old one.
+    func reloadOnNewRuntime() {
+        guard let ask = reloadAsk else { return }
+        reloadAsk = nil
+        start(ask.model, context: ask.context, cpuOnly: Preferences.load().lastCpuOnly ?? false, runtime: ask.newRuntime, fallback: ask.oldRuntime)
+    }
+
+    /// Settings on the Models page: use a llama-server of your own instead of Mason's.
+    func chooseOwnRuntime() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+        panel.prompt = "Use"
+        panel.message = "Choose the llama-server program Mason should use."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try LlamaRuntime.choose(url.path) } catch { notice = describe(error); return }
+        runtimePath = LlamaRuntime.find()
+        Task { await refreshModels() }
+    }
+
+    /// Goes back to the llama.cpp Mason installs.
+    func useMasonRuntime() {
+        try? LlamaRuntime.choose(nil)
+        runtimePath = LlamaRuntime.find()
+        Task { await refreshModels() }
+    }
+
+    /// True when the user chose their own llama-server.
+    var ownRuntimeChosen: Bool { Preferences.load().llamaServer != nil }
+
+    // MARK: Mason updates
+
+    /// At start: reopens the session an update restart left, tidies old downloads, shows what the last checks found,
+    /// then checks in the background when due, and again every hour while the app is open (each check asks GitHub at
+    /// most once a day). Failures are silent.
+    func startUpdateCheck() {
+        let home = dataHome
+        if let id = AppUpdate.sessionToReopen(home: home), sessions.contains(where: { $0.id == id }) { selection = id }
+        AppUpdate.prune(home: home)
+        refreshUpdateNotice()
+        refreshRuntimeNotice()
+        guard !updateLoopStarted else { checkNow(); return }
+        updateLoopStarted = true
+        checkNow()
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_600_000_000_000)
+                self?.checkNow()
+            }
+        }
+    }
+
+    private func checkNow() {
+        let home = dataHome
+        guard UpdateCheck.load(home: home).enabled else { return }
+        // The checks are not tied to the main actor, so the requests and the file work happen off it.
+        Task { [weak self] in
+            _ = await UpdateCheck.refresh(home: home)
+            _ = await RuntimeCheck.refresh(home: home)
+            self?.refreshUpdateNotice()
+            self?.refreshRuntimeNotice()
+        }
+    }
+
+    /// Reads the cache again, after /update or the settings changed it, and moves the card to match. A download in
+    /// progress, a verified one and a failure keep their state.
+    func refreshUpdateNotice() {
+        let cache = UpdateCheck.load(home: dataHome)
+        updateChecks = cache.enabled
+        autoInstallUpdates = cache.autoInstall
+        let release = UpdateCheck.notice(cache)
+        updateRelease = release
+        switch updateCard {
+        case .downloading, .ready: return
+        case .failed(let version, _) where release?.version == version: return
+        default: break
+        }
+        guard let release else { updateCard = .hidden; return }
+        // Install updates automatically: the download starts on its own and the card opens on Ready.
+        if cache.autoInstall { startUpdateDownload(automatic: true); return }
+        updateCard = .available(release)
+    }
+
+    /// Update: downloads and verifies the release in the background.
+    func startUpdateDownload(automatic: Bool = false) {
+        guard let release = updateRelease ?? UpdateCheck.available(UpdateCheck.load(home: dataHome)), updateTask == nil else { return }
+        // The running app; outside an app bundle (a development build) the installer package is used.
+        let home = dataHome, app: URL? = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.bundleURL : nil
+        if !automatic { updateCard = .downloading(version: release.version, done: 0, total: 0) }
+        updateTask = Task { [weak self] in
+            do {
+                let prepared = try await AppUpdate.prepare(release, home: home, app: app) { done, total in
+                    Task { @MainActor in
+                        guard let self, !automatic, case .downloading = self.updateCard else { return }
+                        self.updateCard = .downloading(version: release.version, done: done, total: total)
+                    }
+                }
+                self?.preparedUpdate = prepared
+                self?.updateCard = .ready(version: release.version)
+            } catch is CancellationError {
+                self?.updateCard = .available(release)
+            } catch {
+                self?.updateCard = .failed(version: release.version, reason: AppUpdate.reason(error))
+            }
+            self?.updateTask = nil
+        }
+    }
+
+    /// Cancel while downloading.
+    func cancelUpdateDownload() {
+        updateTask?.cancel()
+    }
+
+    /// Later: hides the card for this version.
+    func dismissUpdate() {
+        if let release = updateRelease { UpdateCheck.dismiss(release.version, home: dataHome) }
+        updateRelease = nil
+        updateCard = .hidden
+    }
+
+    /// The release page (What's new, Download page).
+    func openUpdatePage() {
+        let version: String?
+        switch updateCard {
+        case .available(let release): if let url = URL(string: release.url) { NSWorkspace.shared.open(url) }; return
+        case .downloading(let v, _, _), .ready(let v), .failed(let v, _): version = v
+        case .hidden: version = updateRelease?.version
+        }
+        if let url = URL(string: version.map(UpdateCheck.page) ?? UpdateCheck.releasesPage) { NSWorkspace.shared.open(url) }
+    }
+
+    /// True while a request or a chat answer is working, so Restart now waits for it.
+    var runWorking: Bool { running || chatRunning }
+
+    /// Restart now: stops the models this app started, puts the update in place and reopens Mason on this session.
+    /// While a run is working it waits for the run to end.
+    func restartForUpdate() {
+        guard preparedUpdate != nil else { return }
+        if runWorking {
+            guard !restartPending else { return }
+            restartPending = true
+            Task { [weak self] in
+                while let self, self.runWorking, self.restartPending { try? await Task.sleep(nanoseconds: 500_000_000) }
+                guard let self, self.restartPending else { return }
+                self.restartPending = false
+                self.restartForUpdate()
+            }
+            return
+        }
+        guard let prepared = preparedUpdate else { return }
+        AppUpdate.rememberSession(selection, home: dataHome)
+        server?.stop()
+        do {
+            try AppUpdate.installNow(prepared, waitFor: ProcessInfo.processInfo.processIdentifier, relaunch: true, home: dataHome)
+        } catch {
+            updateCard = .failed(version: prepared.version, reason: AppUpdate.reason(error))
+            return
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// When I quit: the update goes in place as Mason quits, without reopening it.
+    func installUpdateWhenQuitting() {
+        guard preparedUpdate != nil else { return }
+        installOnQuit = true
+        guard quitObserver == nil else { return }
+        quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.installOnQuit, let prepared = self.preparedUpdate else { return }
+                try? AppUpdate.installNow(prepared, waitFor: ProcessInfo.processInfo.processIdentifier, relaunch: false, home: self.dataHome)
+            }
+        }
+    }
+
+    /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
+    func setUpdateChecks(_ on: Bool) {
+        UpdateCheck.setEnabled(on, home: dataHome)
+        refreshUpdateNotice()
+        if on { startUpdateCheck() }
+    }
+
+    /// Settings, General: Install updates automatically.
+    func setAutoInstallUpdates(_ on: Bool) {
+        UpdateCheck.setAutoInstall(on, home: dataHome)
+        refreshUpdateNotice()
+    }
+}

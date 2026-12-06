@@ -166,6 +166,7 @@ struct ModelPanel: View {
         if starting { return "Starting · \(model.startStage?.rawValue ?? "inspect")" }
         if !item.startable { return item.verdict }
         if !item.transformers, model.runtimePath == nil { return "Install llama.cpp to start · \(item.roleLabel)" }
+        if let why = model.pickState(item).text { return why }
         return "Ready to start · \(item.roleLabel)"
     }
 
@@ -256,6 +257,18 @@ struct ModelPanel: View {
             .disabled(starting || running != nil)
             if starting {
                 Button("Cancel startup") { model.cancelModelWork() }.frame(maxWidth: .infinity)
+            } else if running == nil, let why = model.pickState(item).text {
+                // This llama.cpp cannot load the model: say so, and offer the update (Mason's own build) or the release page.
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(why).font(.callout).foregroundStyle(Brand.caution)
+                    if case .needsRuntime = model.pickState(item) {
+                        Button(RuntimeGate.updateAndLoad) { model.updateRuntimeAndLoad(item) }.buttonStyle(.borderedProminent)
+                            .disabled(model.modelBusy != nil)
+                    } else {
+                        Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(.link)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else if !item.transformers, model.runtimePath == nil {
                 Button("Install llama.cpp") { model.installRuntime() }.buttonStyle(.borderedProminent).frame(maxWidth: .infinity)
                     .disabled(model.modelBusy != nil)
@@ -318,7 +331,9 @@ struct ModelPanel: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(model.runtimePath ?? "llama.cpp is not installed").font(.caption).textSelection(.enabled)
                         Button(model.runtimePath == nil ? "Install llama.cpp" : "Update llama.cpp") { model.installRuntime(); showingRuntime = false }
-                            .disabled(model.modelBusy != nil)
+                            .disabled(model.modelBusy != nil || model.ownRuntimeChosen)
+                        Button("Use my own llama-server…") { showingRuntime = false; model.chooseOwnRuntime() }.disabled(model.modelBusy != nil)
+                        if model.ownRuntimeChosen { Button("Use Mason's llama.cpp") { showingRuntime = false; model.useMasonRuntime() }.disabled(model.modelBusy != nil) }
                     }
                     .padding(14).frame(width: 320, alignment: .leading)
                 }

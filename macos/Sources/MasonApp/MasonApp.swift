@@ -87,7 +87,6 @@ struct RootView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 340)
         } detail: {
             VStack(spacing: 0) {
-                if let release = model.updateRelease { UpdateBanner(release: release) }
                 Group {
                     switch model.pane {
                     case .code: SessionView(showChanges: $model.showChanges)
@@ -114,10 +113,10 @@ struct RootView: View {
                             .help("Show what Mason did, as moments you can open (⌥⌘V)")
                     }
                     Button { model.pane = .models } label: {
-                        Label(model.endpoint == nil ? "No model" : model.endpointName, systemImage: model.endpoint == nil ? "exclamationmark.triangle" : "cpu")
+                        Label(model.modelChip.text, systemImage: model.modelChip.isLoading ? "hourglass" : model.modelReady ? "cpu" : "exclamationmark.triangle")
                             .labelStyle(.titleAndIcon)
                     }
-                    .help(model.endpoint == nil ? "No model is running. Open Models to start one." : "Running at \(model.endpoint?.url ?? "")")
+                    .help(model.modelChip.reason ?? (model.modelReady ? "Running at \(model.endpoint?.url ?? "")" : "No model is running. Open Models to start one."))
                 }
             }
         }
@@ -206,9 +205,13 @@ struct Sidebar: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            Button { model.openFolder() } label: { Label("Open Project…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading) }
-                .buttonStyle(.borderless)
-                .padding(10)
+            VStack(alignment: .leading, spacing: 0) {
+                // A new Mason release: the card hides itself when there is nothing to say.
+                UpdateCard().padding(.horizontal, 8).padding(.top, 8)
+                Button { model.openFolder() } label: { Label("Open Project…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading) }
+                    .buttonStyle(.borderless)
+                    .padding(10)
+            }
         }
     }
 }
@@ -264,6 +267,9 @@ struct GeneralPane: View {
             Section("Updates") {
                 Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
                 Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
+                Toggle(UpdateCheck.autoInstallTitle, isOn: Binding(get: { model.autoInstallUpdates }, set: { model.setAutoInstallUpdates($0) }))
+                    .disabled(!model.updateChecks)
+                Text(UpdateCheck.autoInstallNote).font(.callout).foregroundStyle(.secondary)
             }
             Section("Storage") {
                 LabeledContent("Sessions and settings", value: DataHome.url.path)
@@ -271,7 +277,7 @@ struct GeneralPane: View {
                 Button("Show in Finder") { NSWorkspace.shared.open(DataHome.url) }
             }
             Section("Privacy") {
-                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, and once a day for the latest release number while Check for updates is on.")
+                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, once a day for the latest Mason and llama.cpp releases while Check for updates is on, and to download an update when you choose Update or turn on Install updates automatically.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

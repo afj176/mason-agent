@@ -1,8 +1,8 @@
 import SwiftUI
 import MasonCore
 
-// The request box's Access and Tools chips, their popovers, the Add tools dialog and the update banner. The words come
-// from MasonCore (Access, ToolRows, AddTools, UpdateCheck), so the app says what /access, /tools and /update say.
+// The request box's Access and Tools chips, their popovers and the Add tools dialog. The words come from MasonCore
+// (Access, ToolRows, AddTools), so the app says what /access and /tools say.
 
 extension AppModel {
     var dataHome: URL { store?.folder.deletingLastPathComponent() ?? DataHome.url }
@@ -20,38 +20,7 @@ extension AppModel {
         addToolsShown = true
     }
 
-    /// At start: the notice the last check left, then a check in the background when one is due. Failures are silent.
-    func startUpdateCheck() {
-        let home = dataHome
-        let cache = UpdateCheck.load(home: home)
-        updateChecks = cache.enabled
-        updateRelease = UpdateCheck.notice(cache)
-        guard cache.enabled else { return }
-        // refresh is not tied to the main actor, so the request and the file work happen off it.
-        Task { [weak self] in
-            let fresh = await UpdateCheck.refresh(home: home)
-            self?.updateRelease = UpdateCheck.notice(fresh)
-        }
-    }
-
-    /// Reads the cache again, after /update or the setting changed it.
-    func refreshUpdateNotice() {
-        let cache = UpdateCheck.load(home: dataHome)
-        updateChecks = cache.enabled
-        updateRelease = UpdateCheck.notice(cache)
-    }
-
-    func dismissUpdate() {
-        if let release = updateRelease { UpdateCheck.dismiss(release.version, home: dataHome) }
-        updateRelease = nil
-    }
-
-    /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
-    func setUpdateChecks(_ on: Bool) {
-        UpdateCheck.setEnabled(on, home: dataHome)
-        refreshUpdateNotice()
-        if on { startUpdateCheck() }
-    }
+    // The update check, its settings and the update card's actions are in AppModel+Models.swift.
 }
 
 /// A switch-like count pill, as the Tools chips show.
@@ -695,29 +664,5 @@ struct AddLanguageSection: View {
             installing = nil
             load()
         }
-    }
-}
-
-// MARK: update notice
-
-/// The banner strip at the top of the window when a newer release is out. Closing it hides it for that version.
-struct UpdateBanner: View {
-    @EnvironmentObject var model: AppModel
-    let release: UpdateCheck.Release
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle").foregroundStyle(Brand.accent)
-            Text(UpdateCheck.noticeText(release)).foregroundStyle(Brand.ink)
-            Spacer()
-            Button("What's new") { if let url = URL(string: release.url) { NSWorkspace.shared.open(url) } }
-            Button { model.dismissUpdate() } label: { Image(systemName: "xmark") }
-                .buttonStyle(.borderless)
-                .help("Close")
-                .accessibilityLabel("Close")
-        }
-        .padding(.horizontal, 14).padding(.vertical, 7)
-        .background(Brand.accent.opacity(0.12))
-        .overlay(alignment: .bottom) { Divider() }
     }
 }

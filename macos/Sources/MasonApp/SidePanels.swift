@@ -466,6 +466,13 @@ extension AppModel {
                     notice = Access.command(rest, session: &current, home: home)
                     save(current)
                 case "/update":
+                    // In the app, installing goes through the update card at the foot of the sidebar.
+                    if rest.trimmingCharacters(in: .whitespaces).lowercased() == "install" {
+                        _ = await UpdateCheck.refresh(home: home, force: true)
+                        refreshUpdateNotice()
+                        if updateRelease == nil, case .hidden = updateCard { notice = "Mason \(MasonVersion.current) is the latest release." } else { startUpdateDownload() }
+                        return
+                    }
                     notice = await UpdateCheck.command(rest, home: home)
                     refreshUpdateNotice()
                 case "/notes", "/note":

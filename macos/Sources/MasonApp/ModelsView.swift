@@ -22,6 +22,8 @@ struct ModelsView: View {
     var page: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                if let release = model.runtimeUpdate { RuntimeUpdateCard(release: release) }
+                if let failure = model.modelFailure, model.startingPath == nil { failureRow(failure) }
                 if let busy = model.modelBusy {
                     HStack(spacing: 10) {
                         if model.startingPath != nil { PoseImage(pose: .loadingModel, height: 56) }
@@ -63,6 +65,13 @@ struct ModelsView: View {
         .navigationTitle("Models")
         .navigationSubtitle("\(ByteText.size(MemoryFit.budgetBytes)) of memory available for a model")
         .task { await model.refreshModels() }
+        // After a llama.cpp install with a model running: Reload <model> on b<new>?
+        .alert(model.reloadAsk?.question ?? "", isPresented: Binding(get: { model.reloadAsk != nil }, set: { if !$0 { model.reloadAsk = nil } })) {
+            Button(RuntimeCheck.reload) { model.reloadOnNewRuntime() }
+            Button(RuntimeCheck.later, role: .cancel) { model.reloadAsk = nil }
+        } message: {
+            Text("The old build stays installed until the new one has served a reply.")
+        }
         .task {
             // A reading every two seconds while the page is open.
             while !Task.isCancelled {
@@ -141,18 +150,46 @@ struct ModelsView: View {
     }
 
     var runtime: some View {
-        Section2(title: "Runtime", note: "llama.cpp runs GGUF models. Mason can install the official build for this Mac, verified against its published SHA-256.") {
+        Section2(title: "Runtime", note: "llama.cpp runs GGUF models. Mason can install the official build for this Mac, verified against its published SHA-256, or use a llama-server of your own.") {
             HStack {
                 if let path = model.runtimePath {
-                    Label("llama.cpp is installed", systemImage: "checkmark.seal.fill").foregroundStyle(Brand.success)
+                    Label(model.ownRuntimeChosen ? "Your llama-server" : "llama.cpp is installed", systemImage: "checkmark.seal.fill").foregroundStyle(Brand.success)
                     Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 } else {
                     Label("llama.cpp is not installed", systemImage: "exclamationmark.triangle").foregroundStyle(Brand.caution)
                 }
                 Spacer()
-                Button(model.runtimePath == nil ? "Install llama.cpp" : "Update") { model.installRuntime() }.disabled(model.modelBusy != nil)
+                Button(model.runtimePath == nil ? "Install llama.cpp" : "Update") { model.installRuntime() }.disabled(model.modelBusy != nil || model.ownRuntimeChosen)
             }
+            HStack {
+                Button("Use my own llama-server…") { model.chooseOwnRuntime() }.disabled(model.modelBusy != nil)
+                if model.ownRuntimeChosen { Button("Use Mason's llama.cpp") { model.useMasonRuntime() }.disabled(model.modelBusy != nil) }
+            }
+            .controlSize(.small)
         }
+    }
+
+    /// The last load that failed, with Update and load when llama.cpp was too old for the model.
+    func failureRow(_ failure: ModelFailure) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Circle().fill(Brand.critical).frame(width: 6, height: 6).padding(.top, 6)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ModelChipState.failed(model: failure.name, reason: failure.reason).text).fontWeight(.semibold)
+                Text(failure.reason).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if let tooOld = failure.tooOld, let item = failure.model {
+                if tooOld.managed {
+                    Button(RuntimeGate.updateAndLoad) { model.updateRuntimeAndLoad(item) }.controlSize(.small).disabled(model.modelBusy != nil)
+                } else {
+                    Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(.link)
+                }
+            }
+            Button { model.dismissModelFailure() } label: { Image(systemName: "xmark") }.buttonStyle(.borderless).accessibilityLabel("Close")
+        }
+        .padding(12)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.seam))
     }
 
     var local: some View {
@@ -167,10 +204,14 @@ struct ModelsView: View {
                 Toggle("Show companion files", isOn: $showCompanions).toggleStyle(.checkbox).font(.callout)
             }
             ForEach(model.localModels.filter { showCompanions || $0.role != .projector }) { item in
+                let pick = model.pickState(item)
                 HStack(alignment: .firstTextBaseline) {
                     Button { opened = item } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name).fontWeight(item.startable ? .medium : .regular)
+                        Text(item.name).fontWeight(item.startable && pick.isSelectable ? .medium : .regular)
+                            .foregroundStyle(pick.isSelectable ? Brand.ink : Brand.muted)
+                        // A model this llama.cpp cannot load says so instead of failing to start.
+                        if let why = pick.text { Text(why).font(.caption).foregroundStyle(Brand.caution) }
                         // The card's specialty, when it declares one, says what the model is for ("OCR · reads images").
                         Text(ModelAbilities.roleLabel(item, declared: model.fileDeclarations[item.path]) + (item.role == .vision ? " · + companion file" : "")).font(.caption).foregroundStyle(.secondary)
                         Text("\(item.size) · \(item.source)" + (item.startable && !MemoryFit.fits(weights: item.bytes) ? " · larger than the memory available" : ""))
@@ -185,6 +226,8 @@ struct ModelsView: View {
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                         .accessibilityLabel("Show details for \(item.name)")
                     if model.server?.model.path == item.path { Button("Stop") { model.stopServer() } }
+                    else if case .needsRuntime = pick { Button(RuntimeGate.updateAndLoad) { model.updateRuntimeAndLoad(item) }.disabled(model.modelBusy != nil) }
+                    else if case .ownRuntimeTooOld = pick { Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(.link) }
                     else if item.startable { Button("Start") { model.start(item) }.disabled(model.modelBusy != nil) }
                 }
                 Divider()
@@ -261,6 +304,38 @@ struct ModelsView: View {
                     Divider()
                 }
             }
+        }
+    }
+}
+
+/// "A newer llama.cpp is out" (updates-models.md, B), at the top of the Models page: only for the build Mason manages.
+struct RuntimeUpdateCard: View {
+    @EnvironmentObject var model: AppModel
+    let release: LlamaRuntime.Release
+    @State private var current = ""
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(RuntimeCheck.title(release)).font(.system(size: 13, weight: .semibold))
+                Text(RuntimeCheck.detail(current: current.isEmpty ? "an older build" : current)).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            }
+            Spacer()
+            Button(RuntimeCheck.releaseNotes) { NSWorkspace.shared.open(release.page) }.buttonStyle(.link).font(.system(size: 12))
+            Button { model.installRuntime() } label: {
+                Text(RuntimeCheck.updateButton).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.onAccent)
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .background(Brand.accent, in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.modelBusy != nil)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Brand.seam))
+        .task(id: model.runtimePath) {
+            guard let path = model.runtimePath else { return }
+            current = await Task.detached { LlamaRuntime.build(at: path) ?? "" }.value
         }
     }
 }

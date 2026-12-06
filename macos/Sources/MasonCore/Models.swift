@@ -94,9 +94,11 @@ public struct LocalModel: Equatable, Identifiable {
     }
 }
 
-/// The steps of starting a model, as the app and command line show them.
+/// The steps of starting a model, as the app and command line show them: inspect (the file and a port), load (the
+/// runtime reads the weights), check (the server lists the model and its /health says ok), warm up (a first real
+/// reply) and ready. A model is ready only after the warm-up reply.
 public enum ModelStartStage: String, CaseIterable {
-    case inspect, load, check, ready
+    case inspect, load, check, warmUp = "warm up", ready
 }
 
 public enum ByteText {
@@ -167,99 +169,7 @@ public enum MemoryFit {
     }
 }
 
-/// Finds or installs llama.cpp's server, which runs GGUF models.
-public enum LlamaRuntime {
-    public static var managedFolder: URL { DataHome.url.appendingPathComponent("runtimes/llama.cpp") }
-
-    /// The llama.cpp build of a runtime, such as "b12716": the release folder Mason installed it in, else what it reports.
-    public static func build(at path: String) -> String? {
-        let managed = managedFolder.standardizedFileURL.pathComponents, parts = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        if parts.count > managed.count, Array(parts.prefix(managed.count)) == managed { return parts[managed.count] }
-        let process = Process(), pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["--version"]
-        process.standardOutput = pipe; process.standardError = pipe; process.standardInput = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
-        let deadline = Date().addingTimeInterval(5)
-        while process.isRunning, Date() < deadline { usleep(50_000) }
-        if process.isRunning { process.terminate(); return nil }
-        let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard let range = text.range(of: #"version: \d+"#, options: .regularExpression) else { return nil }
-        return "b" + text[range].dropFirst(9)
-    }
-
-    public static func find() -> String? {
-        var candidates = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server"]
-        candidates += (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map { $0 + "/llama-server" }
-        // Builds Mason installed come first, newest first. Release archives have changed their inner layout over time, so look for the program by name.
-        var managed: [String] = []
-        for build in ((try? FileManager.default.contentsOfDirectory(at: managedFolder, includingPropertiesForKeys: nil)) ?? []).sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
-            guard let walker = FileManager.default.enumerator(at: build, includingPropertiesForKeys: nil) else { continue }
-            for case let file as URL in walker where file.lastPathComponent == "llama-server" { managed.append(file.path) }
-        }
-        return (managed + candidates).first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
-
-    /// The release asset name suffix for this computer, as published by ggml-org.
-    public static var assetSuffix: String {
-        #if os(macOS)
-        #if arch(arm64)
-        return "bin-macos-arm64.tar.gz"
-        #else
-        return "bin-macos-x64.tar.gz"
-        #endif
-        #elseif arch(arm64)
-        return "bin-ubuntu-arm64.tar.gz"
-        #else
-        return "bin-ubuntu-x64.tar.gz"
-        #endif
-    }
-
-    public struct Release { public let tag: String; public let asset: String; public let url: URL; public let size: Int64; public let sha256: String? }
-
-    public static func latest() async throws -> Release {
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5")!)
-        request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let data = try await Net.data(request)
-        guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw MasonError("GitHub did not return the llama.cpp releases.") }
-        for release in releases {
-            guard let tag = release["tag_name"] as? String else { continue }
-            for asset in release["assets"] as? [[String: Any]] ?? [] {
-                guard let name = asset["name"] as? String, name == "llama-\(tag)-\(assetSuffix)", let link = asset["browser_download_url"] as? String, let url = URL(string: link),
-                      url.host == "github.com" else { continue }
-                let digest = (asset["digest"] as? String).flatMap { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : nil }
-                return Release(tag: tag, asset: name, url: url, size: (asset["size"] as? NSNumber)?.int64Value ?? 0, sha256: digest)
-            }
-        }
-        throw MasonError("No llama.cpp release has a build for this computer (\(assetSuffix)).")
-    }
-
-    /// Downloads the release, checks its SHA-256 when GitHub publishes one, unpacks it and returns the llama-server path.
-    public static func install(_ release: Release, progress: @escaping (String) -> Void) async throws -> String {
-        try FileManager.default.createDirectory(at: managedFolder, withIntermediateDirectories: true)
-        let archive = managedFolder.appendingPathComponent(release.asset + ".partial")
-        try? FileManager.default.removeItem(at: archive)
-        defer { try? FileManager.default.removeItem(at: archive) }
-        let digest = try await Downloader(allowedHosts: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]).download(release.url, to: archive, expectedBytes: release.size) { done, total in
-            progress("Downloading \(release.asset) · \(ByteText.size(done)) of \(ByteText.size(total))")
-        }
-        if let expected = release.sha256, expected.lowercased() != digest { throw MasonError("SHA-256 check failed for \(release.asset). The file was discarded.") }
-        let target = managedFolder.appendingPathComponent(release.tag)
-        try? FileManager.default.removeItem(at: target)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        progress("Unpacking \(release.asset)")
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        unzip.arguments = ["-xzf", archive.path, "-C", target.path]
-        try unzip.run(); unzip.waitUntilExit()
-        guard unzip.terminationStatus == 0, let server = find(), server.hasPrefix(target.path) else {
-            try? FileManager.default.removeItem(at: target)
-            throw MasonError("The llama.cpp release did not unpack to a usable llama-server.")
-        }
-        return server
-    }
-}
+// LlamaRuntime (finding, checking and installing llama.cpp) is in LlamaRuntime.swift.
 
 /// One llama-server process owned by this app or command line session. It stops when `stop` is called or the owner exits.
 public final class ModelServer {
@@ -328,14 +238,15 @@ public final class ModelServer {
     public func stop() { try? FileManager.default.removeItem(at: runFile) }
     deinit { stop() }
 
+    /// The first of Mason's ports that can really be bound: a port held by anything, an OpenAI server or not, is skipped.
     static func freePort() async -> Int? {
-        for port in 18310..<18330 where await OpenAIClient.models(at: "http://127.0.0.1:\(port)", timeout: 0.4) == nil { return port }
-        return nil
+        (18310..<18330).first { Ports.canBind($0) }
     }
 
-    /// Starts the model and waits until the server lists it, up to five minutes. Progress carries the last log line while it loads.
-    /// `stage` reports inspect (choosing a port and files), load (the runtime is reading the weights), check (loaded,
-    /// waiting for the server to list the model) and ready.
+    /// Starts the model and waits until it has answered a real reply, up to five minutes (fifteen for Transformers).
+    /// Progress carries the last log line while it loads. `stage` reports inspect (the file, its architecture against
+    /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
+    /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
     public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path), size = context ?? (model.transformers ? 8192 : MemoryFit.context(weights: model.bytes))
@@ -364,6 +275,8 @@ public final class ModelServer {
             stage(.ready)
             return server
         }
+        // A build that does not know the model's architecture is not started at all.
+        try RuntimeGate.require(model, runtime: runtime)
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
         let tokens = context ?? MemoryFit.context(weights: model.bytes)
         let alias = "mason-" + UUID().uuidString.prefix(8).lowercased()
@@ -390,19 +303,27 @@ public final class ModelServer {
         do { try process.run() } catch { throw MasonError("llama-server could not start: \(error.localizedDescription)") }
         stage(.load)
         let server = ModelServer(model: model, endpoint: ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias), context: tokens, log: log, runFile: runFile, process: process)
-        let deadline = Date().addingTimeInterval(300)
-        var loaded = false
-        while Date() < deadline {
-            if Task.isCancelled { server.stop(); throw CancellationError() }
-            guard process.isRunning else { throw MasonError("llama-server stopped while loading \(model.name). " + lastLines(of: log)) }
-            if let listed = await OpenAIClient.models(at: server.endpoint.url, timeout: 1), listed.contains(alias) { stage(.ready); return server }
-            // llama-server says "model loaded" once the weights are in memory; after that it only has to answer.
-            if !loaded, lastLines(of: log, count: 40).contains("model loaded") { loaded = true; stage(.check) }
-            progress(lastLines(of: log, count: 1))
-            try? await Task.sleep(nanoseconds: 700_000_000)
+        let managed = LlamaRuntime.isManaged(runtime), stoppedWord = "llama-server stopped"
+        do {
+            try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(300), interval: 0.7,
+                                          stopped: { process.isRunning ? nil : stoppedWord },
+                                          stage: stage, tick: { progress(lastLines(of: log, count: 1)) })
+        } catch is CancellationError {
+            server.stop()
+            throw CancellationError()
+        } catch {
+            server.stop()
+            if !process.isRunning || (error as? MasonError)?.description == stoppedWord {
+                // Give the watcher a moment to write the server's last words, then say why it stopped.
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                throw ModelReadiness.failure(log: lastLines(of: log, count: 60), managed: managed,
+                                             neededBytes: cpuOnly ? nil : MemoryFit.neededBytes(weights: model.bytes), freeBytes: cpuOnly ? nil : MemoryFit.budgetBytes)
+            }
+            if (error as? MasonError)?.description == ModelReadiness.timedOut { throw MasonError("\(model.name) did not get ready in five minutes. Log: \(log.path)") }
+            throw error
         }
-        server.stop()
-        throw MasonError("\(model.name) did not finish loading in five minutes. Log: \(log.path)")
+        stage(.ready)
+        return server
     }
 
     /// Serves a folder of Transformers weights with the Python program that ships with Mason. Loading large weights can
@@ -436,6 +357,15 @@ public final class ModelServer {
                 throw MasonError(status.text.isEmpty ? "Python stopped while loading \(model.name). " + lastLines(of: log) : status.text)
             }
             if let listed = await OpenAIClient.models(at: endpoint.url, timeout: 1), listed.contains(alias) {
+                // Listed: now /health and a first real reply, in the time that is left.
+                do {
+                    try await ModelReadiness.wait(endpoint, deadline: deadline, listed: true, interval: 0.7,
+                                                  stopped: { process.isRunning ? nil : "Python stopped while loading \(model.name). " + lastLines(of: log) },
+                                                  stage: stage, tick: { progress(TransformersRuntime.status(manifest).text) })
+                } catch {
+                    try? FileManager.default.removeItem(at: runFile)
+                    throw error
+                }
                 return ModelServer(model: model, endpoint: endpoint, context: status.context ?? context ?? 8192, log: log, runFile: runFile, process: process)
             }
             progress(status.text)
@@ -479,6 +409,8 @@ public struct Preferences: Codable {
     public var lastCpuOnly: Bool?
     /// The Python that serves Transformers models, when the user chose one.
     public var python: String?
+    /// The llama-server the user chose over Mason's own (`/models runtime PATH`, or Choose on the Models page).
+    public var llamaServer: String?
 
     static var file: URL { DataHome.url.appendingPathComponent("preferences.json") }
     public static func load() -> Preferences {
