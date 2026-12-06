@@ -15,6 +15,7 @@
   <Copy SourceFiles="$(TargetDir)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" />
   <Copy SourceFiles="$(TargetDir)App.xbf" DestinationFolder="$(PublishDir)" />
  </Target>
+ <ItemGroup><EmbeddedResource Include="../../../shared/model-test/*" Exclude="../../../shared/model-test/README.md" LogicalName="Mason.ModelTest.%(Filename)%(Extension)"/></ItemGroup>
 </Project>
 
 

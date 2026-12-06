@@ -81,7 +81,12 @@ internal sealed partial class Interactive
         {
             switch (verb)
             {
-                case "" or "list": showCompanions = false; await ListLocal(); break;
+                case "": showCompanions = false; await InUseSummary(); break;
+                case "list": showCompanions = false; await ListLocal(); break;
+                case "picks": await PicksTable(); break;
+                case "library": await LibraryTable(argument); break;
+                case "test": await TestCommand(argument); break;
+                case "connections": await ConnectionsTable(); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "start": await StartNamed(argument); break;
                 case "stop": StopModel(say: true); break;
@@ -89,7 +94,7 @@ internal sealed partial class Interactive
                 case "download": await Download(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models all, start, stop, search, download, setup or runtime.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, test, start, stop, search, download, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
@@ -178,9 +183,23 @@ internal sealed partial class Interactive
         try { await ModelServing.CheckArchitecture(model, settings.LlamaServer, CancellationToken.None); }
         catch (ModelLoadException error)
         {
-            Term.Line(Term.Paint(Term.Red, "  ✗ ") + error.Message);
-            Term.Line(Term.Paint(Term.Dim, LlamaRuntime.IsManaged(settings.LlamaServer) ? "  /models runtime installs the newest llama.cpp, then start it again." : "  Your llama-server at " + Path.GetDirectoryName(settings.LlamaServer) + " is too old for it: update it, or run /models runtime for one Mason manages."));
-            return false;
+            if (LlamaRuntime.IsManaged(settings.LlamaServer))
+            {
+                // The picker's "Update and load", as in the app: install the newest llama.cpp for this build, then load.
+                var have = (await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None))?.Build;
+                Term.Line(Term.Paint(Term.Yellow, "  Needs a newer llama.cpp" + (have is { } b ? " · you have b" + b : "")));
+                if (!Confirm("Update llama.cpp and load " + model.Name + "?")) return false;
+                if (await InstallRuntime(force: true) == null) return false;
+                settings = Library() with { EmbedGguf = false };
+                try { await ModelServing.CheckArchitecture(model, settings.LlamaServer, CancellationToken.None); }
+                catch (ModelLoadException still) { Term.Line(Term.Paint(Term.Red, "  ✗ ") + still.Message); return false; }
+            }
+            else
+            {
+                Term.Line(Term.Paint(Term.Red, "  ✗ ") + error.Message);
+                Term.Line(Term.Paint(Term.Dim, "  Needs a newer llama.cpp than the one at " + Path.GetDirectoryName(settings.LlamaServer) + ": https://github.com/ggml-org/llama.cpp/releases/latest · or run /models runtime for one Mason manages."));
+                return false;
+            }
         }
         reading ??= await ReadMemory([model]);
         var memory = reading.Profiles.GetValueOrDefault(model.Path);

@@ -31,8 +31,9 @@ public sealed partial class MainWindow
             ("code", () => Navigate("Code")),
             ("chat", () => Navigate("Chat")),
         };
-        foreach (var (name, page) in new[] { ("models-library", 0), ("models-discover", 3), ("models-downloads", 4), ("models-runtimes", 2), ("models-connections", 5) })
-            shots.Add((name, () => { Navigate("Models and connections"); selectModelView?.Invoke(page); }));
+        // The Models page's five tabs (boards M1–M5).
+        foreach (var (name, tab) in new[] { ("models-inuse", 0), ("models-picks", 1), ("models-library", 2), ("models-discover", 3), ("models-engines", 4) })
+            shots.Add((name, () => { Navigate("Models and connections"); selectModelsTab?.Invoke(tab); }));
         foreach (var (name, open) in extraCaptures) shots.Add((name, open));
         // MASON_UI_CAPTURE_ONLY ("code-session,code-changes") captures just those screens. Some captures change the session
         // (a new empty session, an opened settings tab), so the README and site shots are taken on their own.

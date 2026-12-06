@@ -1,0 +1,287 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Mason.Code;
+
+namespace Mason;
+
+/// <summary>The job a model does for Mason, as the Models page's Library and Picks name it.</summary>
+public enum ModelJob { WritesCode, CodeAndPages, LooksAtPages, SearchesCode, NotForMason, Companion }
+
+/// <summary>How a model fits this PC at a 16k context: all on the graphics card with room for 32k or more, just fits at
+/// 16k, split between graphics and system memory, too large, or a tiny file (code-search models).</summary>
+public enum PcFitKind { OnGraphicsCard, JustFits, GraphicsAndMemory, TooLarge, Tiny, Unknown }
+
+/// <summary>This PC as the Models page sizes models: the graphics card's total memory (one adapter), system memory, names.</summary>
+public sealed record PcMemory(double? GpuGiB, double SystemGiB, string GpuName = "", string Backend = "")
+{
+    /// <summary>Graphics memory models can use: the total less a 6% reserve for the desktop and the driver.</summary>
+    public double? UsableGiB => GpuGiB is > 0 ? GpuGiB * .94 : null;
+    public static PcMemory From(GpuSample? sample, double systemGiB, string backend = "")
+    {
+        var gpu = sample is { Error: null, Adapters.Length: 1 } ? sample.Adapters[0] : null;
+        return new(gpu?.TotalMiB is > 0 ? gpu.TotalMiB / 1024 : null, systemGiB, gpu?.Name ?? "", backend);
+    }
+}
+
+/// <summary>One row of Picks for this PC: a repository's largest file that fits with a 16k context.</summary>
+public sealed record PickOption(string Repository, HubVariant Variant, double NeededGiB, PcFitKind Fit, int? Room, bool ToolCalls, bool Thinking)
+{
+    public string Publisher => Repository.Contains('/') ? Repository.Split('/')[0] : "";
+    public string Name => Regex.Replace(Repository.Split('/').Last(), "(?i)-GGUF$", "");
+    public bool PictureReader => Variant.Files.Any(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// The words and numbers of the Models page (docs/design/models-page.md) that do not need a window: jobs and their
+/// filter counts, fit against this PC, sizes, the three picks, the best-fit file, run records and the coding-test row.
+/// Shared by the app and the mason CLI so both say the same thing.
+/// </summary>
+public static class ModelsPage
+{
+    public const double GiB = 1073741824d;
+    /// <summary>Picks and fit sentences are sized with this context.</summary>
+    public const int PickContext = 16384;
+    /// <summary>Context memory per 1,000 tokens for a file whose shape is unknown (a Hugging Face file not yet on this PC).</summary>
+    public const double UnknownGiBPerThousand = .08;
+    public static readonly string[] JobFilters = ["All", "Writes code", "Looks at pages", "Searches code", "Not for Mason"];
+    public static readonly string[] Tabs = ["In use", "Picks for this PC", "Library", "Discover", "Engines"];
+
+    // ---- jobs ------------------------------------------------------------------------------------------------------
+
+    /// <summary>A coding model that declares image input does code and pages; one that reads images but doesn't declare
+    /// tool calls looks at pages; a card that names another specialty (OCR, speech) is not for Mason.</summary>
+    public static ModelJob Job(LocalModel model, ModelDeclaration? declared, string? specialty) => model.Role switch
+    {
+        AgentRole.CodeSearch or AgentRole.Reranker => ModelJob.SearchesCode,
+        AgentRole.Draft or AgentRole.Adapter or AgentRole.Projector => ModelJob.Companion,
+        AgentRole.NotUsed or AgentRole.Unknown => ModelJob.NotForMason,
+        _ when specialty != null => ModelJob.NotForMason,
+        _ when declared?.ReadsImages == true => declared.ToolCalls == false ? ModelJob.LooksAtPages : ModelJob.CodeAndPages,
+        _ => ModelJob.WritesCode
+    };
+    public static string JobLabel(ModelJob job) => job switch
+    {
+        ModelJob.WritesCode => "Writes code", ModelJob.CodeAndPages => "Code and pages", ModelJob.LooksAtPages => "Looks at pages",
+        ModelJob.SearchesCode => "Searches code", ModelJob.Companion => "Goes with a model", _ => "Not for Mason"
+    };
+    public static bool Codes(ModelJob job) => job is ModelJob.WritesCode or ModelJob.CodeAndPages;
+    public static bool LooksAtPages(ModelJob job) => job is ModelJob.LooksAtPages or ModelJob.CodeAndPages;
+    /// <summary>Whether a job is shown under a Library filter (0 All … 4 Not for Mason). Companion files are never rows.</summary>
+    public static bool InFilter(ModelJob job, int filter) => job != ModelJob.Companion && filter switch
+    {
+        1 => Codes(job), 2 => LooksAtPages(job), 3 => job == ModelJob.SearchesCode, 4 => job == ModelJob.NotForMason, _ => true
+    };
+    /// <summary>The count beside each filter: All, Writes code, Looks at pages, Searches code, Not for Mason.</summary>
+    public static int[] Counts(IEnumerable<ModelJob> jobs)
+    {
+        var list = jobs.ToArray();
+        return Enumerable.Range(0, JobFilters.Length).Select(f => list.Count(j => InFilter(j, f))).ToArray();
+    }
+    /// <summary>"All 6", "Writes code 3".</summary>
+    public static string FilterLabel(int filter, int count) => JobFilters[filter] + " " + count.ToString(CultureInfo.InvariantCulture);
+
+    // ---- names and sizes -------------------------------------------------------------------------------------------
+
+    /// <summary>The model's name from its file, without the quantization and shard suffix: "Qwen4-35B-A3B".</summary>
+    public static string Name(LocalModel model)
+    {
+        var file = Directory.Exists(model.Path) ? Path.GetFileName(model.Path.TrimEnd('\\', '/')) : Path.GetFileNameWithoutExtension(model.Path);
+        if (file.Length == 0) file = model.Name;
+        file = Regex.Replace(file, @"-\d{5}-of-\d{5}$", "", RegexOptions.IgnoreCase);
+        if (ModelLadder.Quant(model) is { } quant) file = Regex.Replace(file, @"[-_. ]*" + Regex.Escape(quant) + @"$", "", RegexOptions.IgnoreCase);
+        return file.Trim('-', '_', '.', ' ').Length > 0 ? file.Trim('-', '_', '.', ' ') : model.Name;
+    }
+    /// <summary>"19.8 GB", "908 MB", "35 MB" (binary units, as Windows shows them).</summary>
+    public static string Size(long bytes) => bytes >= 1L << 30 ? (bytes / GiB).ToString("0.0", CultureInfo.InvariantCulture) + " GB"
+        : (bytes / 1048576d).ToString("0", CultureInfo.InvariantCulture) + " MB";
+    public static string Gb(double gib) => gib.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+    /// <summary>"8k", "32k", "128k", "1M".</summary>
+    public static string K(int tokens) => tokens >= 1_000_000 ? (tokens / 1_048_576d).ToString("0.#", CultureInfo.InvariantCulture) + "M" : (tokens / 1024).ToString(CultureInfo.InvariantCulture) + "k";
+    /// <summary>"35B · 3B active" for a mixture of experts, else "35B".</summary>
+    public static string Shape(long? parameters, long? active)
+    {
+        static string B(long p) => p >= 1_000_000_000 ? (p / 1e9).ToString("0.#", CultureInfo.InvariantCulture) + "B" : (p / 1e6).ToString("0", CultureInfo.InvariantCulture) + "M";
+        if (parameters is not > 0) return "";
+        return active is > 0 && active < parameters ? B(parameters.Value) + ", " + B(active.Value) + " active" : B(parameters.Value);
+    }
+
+    // ---- fit on this PC --------------------------------------------------------------------------------------------
+
+    /// <summary>The high memory estimate for a model on this PC at a context: weights, context cache and working memory,
+    /// with the same margins as <see cref="ModelMemory.Assess"/>. Null when the file's metadata couldn't be read.</summary>
+    public static double? NeededGiB(ModelMemoryProfile? profile, int tokens)
+    {
+        if (profile == null || profile.WeightBytes <= 0) return null;
+        if (profile.Unknown != null) return profile.WeightBytes * 1.12 / GiB + tokens / 1000d * UnknownGiBPerThousand;
+        tokens = Math.Min(tokens, Math.Max(64, profile.MaxContext));
+        return (profile.WeightBytes * 1.12 + profile.KvBytesPerToken * tokens * 1.15 + (profile.WorkspaceBytes + profile.WorkspacePerToken * tokens) * 1.5) / GiB;
+    }
+    /// <summary>The estimate for a file Mason has only the size of: the weights with a margin, plus context memory.</summary>
+    public static double NeededGiB(long bytes, int tokens) => bytes * 1.04 / GiB + .4 + tokens / 1000d * UnknownGiBPerThousand;
+
+    static readonly int[] Rooms = [8192, 16384, 32768, 65536, 131072, 262144];
+    /// <summary>The largest context (8k … 256k, up to the model's own maximum) that still fits all on the graphics card.</summary>
+    public static int? Room(Func<int, double?> needed, double? usable, int? max = null)
+    {
+        if (usable is not > 0) return null;
+        int? best = null;
+        foreach (var tokens in Rooms.Where(t => max is not > 0 || t <= max))
+            if (needed(tokens) is { } need && need <= usable) best = tokens;
+        return best;
+    }
+    /// <summary>All on the graphics card when 32k fits; just fits when only 16k does; graphics + memory when the weights fit
+    /// in graphics and half the system memory; else too large. Files under 512 MB are tiny.</summary>
+    public static PcFitKind Fit(Func<int, double?> needed, long bytes, PcMemory pc)
+    {
+        if (bytes > 0 && bytes < 512L << 20) return PcFitKind.Tiny;
+        if (needed(PickContext) is not { } at16) return PcFitKind.Unknown;
+        if (pc.UsableGiB is { } usable)
+        {
+            if (needed(32768) is { } at32 && at32 <= usable) return PcFitKind.OnGraphicsCard;
+            if (at16 <= usable) return PcFitKind.JustFits;
+        }
+        return at16 <= (pc.UsableGiB ?? 0) + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge;
+    }
+    public static PcFitKind Fit(ModelMemoryProfile? profile, long bytes, PcMemory pc) => Fit(t => NeededGiB(profile, t), bytes, pc);
+    public static PcFitKind Fit(long bytes, PcMemory pc) => Fit(t => NeededGiB(bytes, t), bytes, pc);
+
+    /// <summary>The Library's Fits column.</summary>
+    public static string FitCell(PcFitKind fit, bool gpu = true) => fit switch
+    {
+        PcFitKind.OnGraphicsCard or PcFitKind.JustFits => "● On graphics card",
+        PcFitKind.GraphicsAndMemory => gpu ? "◐ Graphics + memory" : "◐ System memory",
+        PcFitKind.TooLarge => "● Too large",
+        PcFitKind.Tiny => "● Tiny",
+        _ => "—"
+    };
+    /// <summary>The fit sentence under a pick: "All on the graphics card, room for 64k tokens", "Just fits · keep the context
+    /// near 16k", "Graphics + memory · slower than all on the graphics card", "Too large for this PC".</summary>
+    public static string FitSentence(PcFitKind fit, int? room) => fit switch
+    {
+        PcFitKind.OnGraphicsCard or PcFitKind.Tiny => "All on the graphics card" + (room is { } r ? ", room for " + K(r) + " tokens" : ""),
+        PcFitKind.JustFits => "Just fits · keep the context near 16k",
+        PcFitKind.GraphicsAndMemory => "Graphics + memory · slower than all on the graphics card",
+        PcFitKind.TooLarge => "Too large for this PC",
+        _ => "Fit is checked when it loads"
+    };
+    /// <summary>A Discover file row: "● All on graphics card · 16k context · about 130 tok/s", "◐ Just fits · keep context
+    /// near 16k", "◐ Graphics + memory · about 40 tok/s", "● Too large for this PC".</summary>
+    public static string FileFit(PcFitKind fit, int? room, double? tokensPerSecond)
+    {
+        string speed = tokensPerSecond is > 0 ? " · about " + tokensPerSecond.Value.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : "";
+        return fit switch
+        {
+            PcFitKind.OnGraphicsCard or PcFitKind.Tiny => "● All on graphics card" + (room is { } r ? " · " + K(r) + " context" : "") + speed,
+            PcFitKind.JustFits => "◐ Just fits · keep context near 16k",
+            PcFitKind.GraphicsAndMemory => "◐ Graphics + memory" + speed,
+            PcFitKind.TooLarge => "● Too large for this PC",
+            _ => "Fit is checked when it loads"
+        };
+    }
+    /// <summary>A measured speed for a file of about this size on this PC (within a quarter of its size), else null.</summary>
+    public static double? SimilarSpeed(long bytes, IEnumerable<(long Bytes, double TokensPerSecond)> measured) =>
+        measured.Where(m => m.Bytes > 0 && m.TokensPerSecond > 0 && Math.Abs(m.Bytes - bytes) <= bytes * .25).OrderBy(m => Math.Abs(m.Bytes - bytes)).Select(m => (double?)m.TokensPerSecond).FirstOrDefault();
+
+    // ---- picks -----------------------------------------------------------------------------------------------------
+
+    static bool Weights(HubVariant v) => v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && !Path.GetFileName(v.Files[0].Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase);
+    /// <summary>The repository's largest GGUF chat file that fits this PC with a 16k context (all on the graphics card or
+    /// just fitting), with its projector when the repository bundles one. Null when none fits.</summary>
+    public static HubVariant? LargestThatFits(IEnumerable<HubVariant> variants, PcMemory pc) =>
+        variants.Where(Weights).Where(v => Fit(v.Bytes, pc) is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).OrderByDescending(v => v.Bytes).FirstOrDefault();
+    /// <summary>Discover's BEST FIT: the largest file that fits all on the graphics card at 16k.</summary>
+    public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc) =>
+        variants.Where(Weights).Where(v => pc.UsableGiB is { } usable && NeededGiB(v.Bytes, PickContext) <= usable).OrderByDescending(v => v.Bytes).FirstOrDefault();
+    public static PickOption Option(string repository, HubVariant variant, PcMemory pc, ModelDeclaration? declared) =>
+        new(repository, variant, NeededGiB(variant.Bytes, PickContext), Fit(variant.Bytes, pc), Room(t => NeededGiB(variant.Bytes, t), pc.UsableGiB),
+            declared?.ToolCalls == true, declared?.Thinks == true || declared?.Reasoning.Length > 0);
+    /// <summary>
+    /// The three picks from options that declare tool calls and fit: MOST CAREFUL is the largest that fits; BALANCED is the
+    /// largest all on the graphics card with room for 32k (else the largest all on the graphics card); QUICK is the
+    /// smallest all on the graphics card. Each is a different repository; a slot with nothing left is null.
+    /// </summary>
+    public static (PickOption? Quick, PickOption? Balanced, PickOption? Careful) Choose(IEnumerable<PickOption> options)
+    {
+        var fitting = options.Where(o => o.ToolCalls && o.Fit is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).DistinctBy(o => o.Repository, StringComparer.OrdinalIgnoreCase).OrderByDescending(o => o.NeededGiB).ToList();
+        var balanced = fitting.FirstOrDefault(o => o.Fit == PcFitKind.OnGraphicsCard && o.Room >= 32768) ?? fitting.FirstOrDefault(o => o.Fit == PcFitKind.OnGraphicsCard);
+        var careful = fitting.FirstOrDefault(o => o != balanced && o.NeededGiB > (balanced?.NeededGiB ?? 0));
+        var quick = fitting.Where(o => o != balanced && o != careful && o.Fit == PcFitKind.OnGraphicsCard && o.NeededGiB < (balanced?.NeededGiB ?? double.MaxValue)).LastOrDefault();
+        return (quick, balanced ?? fitting.FirstOrDefault(o => o != careful && o != quick), careful);
+    }
+    /// <summary>The pick's button: "Download and use · 15.3 GB" (the recommended one), "Download · 9.1 GB", or "On this PC · Use".</summary>
+    public static string PickButton(PickOption pick, bool recommended, bool onThisPc) =>
+        onThisPc ? "On this PC · Use" : (recommended ? "Download and use · " : "Download · ") + Size(pick.Variant.Bytes);
+    /// <summary>"Declares tool calls · thinking".</summary>
+    public static string Declares(bool toolCalls, bool thinking) => toolCalls ? "Declares tool calls" + (thinking ? " · thinking" : "") : "Tool calls not declared";
+
+    // ---- records ---------------------------------------------------------------------------------------------------
+
+    /// <summary>"11 of 14 finished" (bad when under half finished) or "not used yet".</summary>
+    public static (string Text, bool Bad) Runs(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 } r
+        ? ($"{r.Jobs.Coding.Completed} of {r.Jobs.Coding.Runs} finished", r.Jobs.Coding.Completed * 2 < r.Jobs.Coding.Runs)
+        : ("not used yet", false);
+    /// <summary>Tool calls in the record: right and wrong summed over every family.</summary>
+    public static (int Right, int Wrong) Tools(ModelRecord? record) => record == null ? (0, 0) : (record.Tools.Values.Sum(t => t.Ok), record.Tools.Values.Sum(t => t.Failed));
+    /// <summary>The largest context size the model has run at here, or null.</summary>
+    public static int? ProvenContext(ModelRecord? record) => record?.Contexts.Where(c => c.Value.Runs > c.Value.RanOutOfRoom).Select(c => int.TryParse(c.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out var t) ? (int?)Math.Max(t, c.Value.PeakPromptTokens) : null).Max();
+
+    /// <summary>WHAT IT CAN DO: ability, declared, proven, and whether the proven value is good (green).</summary>
+    public static (string Ability, string Declared, string Proven, bool Good)[] CanDo(ModelDeclaration? declared, ModelRecord? record, int? maxContext, bool pictureReader)
+    {
+        var coding = record?.Jobs.Coding; var (right, wrong) = Tools(record);
+        string tools = declared?.ToolCalls == true ? "declared" : declared?.ToolCalls == false ? "not declared" : "—";
+        string thinking = declared?.Thinks == true || declared?.Reasoning.Length > 0 ? "declared" : "not declared";
+        int? max = maxContext ?? (declared?.TrainContext is { } t && t > 0 ? (int)Math.Min(int.MaxValue, t) : null);
+        bool images = pictureReader || declared?.ReadsImages == true;
+        var proven = ProvenContext(record);
+        var looks = record?.Jobs.Visual.Looks ?? 0;
+        return
+        [
+            ("Calls tools", tools, right + wrong > 0 ? $"proven · {coding?.Runs ?? 0} runs" : "not yet used", right + wrong > 0),
+            ("Finishes coding requests", "—", coding is { Runs: > 0 } c ? $"{c.Completed} of {c.Runs}" : "not yet used", coding is { Runs: > 0 } d && d.Completed * 2 >= d.Runs),
+            ("Long context", max is { } m ? K(m) + " declared" : "not declared", proven is { } p ? "proven to " + K(p) : "not yet used", proven != null),
+            ("Thinking", thinking, "not yet used", false),
+            ("Looks at pages", images ? "declared" : "no picture reader", looks > 0 ? $"proven · {looks} pages" : images ? "not yet used" : "Pick a helper", looks > 0)
+        ];
+    }
+    public const string CanDoFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.";
+    public const string PicksFootnote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list.";
+    public const string TestCaption = "The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it.";
+
+    // ---- the coding test row ---------------------------------------------------------------------------------------
+
+    /// <summary>Finished, Tool calls, Tests and Speed for a test record: ("yes · 3m 10s", "21 right · 1 fixed", "4 of 4 pass", "131 tok/s").</summary>
+    public static (string Finished, string Tools, string Tests, string Speed, bool Good) TestRow(TestRecord test)
+    {
+        var time = TimeSpan.FromSeconds(Math.Max(0, test.Seconds));
+        string took = time.TotalMinutes >= 1 ? $"{(int)time.TotalMinutes}m {time.Seconds}s" : $"{time.Seconds}s";
+        var tools = new List<string> { test.ToolsRight + " right" };
+        if (test.ToolsWrong > 0) tools.Add(test.ToolsWrong + " wrong");
+        if (test.ToolsFixed > 0) tools.Add(test.ToolsFixed + " fixed");
+        return (test.Finished ? "yes · " + took : "no · stuck", string.Join(" · ", tools), $"{test.Passing} of {test.Of} pass",
+            test.TokensPerSecond is > 0 ? test.TokensPerSecond.Value.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : "", test.Finished);
+    }
+    /// <summary>"Test · ~2 min": from a measured speed when there is one (about 6,000 generated tokens), else from the file
+    /// size. Always said with "~".</summary>
+    public static string TestButton(long bytes, double? tokensPerSecond)
+    {
+        double minutes = tokensPerSecond is > 0 ? 6000 / tokensPerSecond.Value / 60 + 1 : Math.Max(2, bytes / GiB / 3 + 1);
+        return "Test · ~" + Math.Max(1, (int)Math.Round(minutes)).ToString(CultureInfo.InvariantCulture) + " min";
+    }
+
+    // ---- In use ----------------------------------------------------------------------------------------------------
+
+    /// <summary>"WRITES CODE · READY · ANSWERED IN 0.4 S".</summary>
+    public static string StateLine(ModelJob job, double? answeredSeconds) =>
+        (Codes(job) ? "WRITES CODE" : JobLabel(job).ToUpperInvariant()) + " · READY" + (answeredSeconds is { } s ? " · ANSWERED IN " + s.ToString("0.0", CultureInfo.InvariantCulture) + " S" : "");
+    /// <summary>"21.1 of 23.9 GB graphics memory" and the spare or spill line.</summary>
+    public static (string Used, string Spare, bool Spills) MemoryLine(double usedGiB, double totalGiB) =>
+        ($"{Gb(usedGiB)[..^3]} of {Gb(totalGiB)}", usedGiB <= totalGiB ? $"{Gb(totalGiB - usedGiB)} to spare" : $"Spills {Gb(usedGiB - totalGiB)} to memory", usedGiB > totalGiB);
+    /// <summary>The Library line: "6 models on this PC" and "45.1 GB · found in 2 places · checked 1 min ago, nothing new".</summary>
+    public static (string Count, string Detail) LibraryLine(int models, long bytes, int places, DateTimeOffset? checkedAt, int added, DateTimeOffset now)
+    {
+        string when = checkedAt is not { } at ? "not checked yet" : (now - at).TotalMinutes < 1 ? "checked just now" : (now - at).TotalMinutes < 60 ? $"checked {(int)(now - at).TotalMinutes} min ago" : $"checked {at.ToLocalTime():t}";
+        string what = checkedAt == null ? "" : added > 0 ? $", {added} new" : ", nothing new";
+        return ($"{models} {(models == 1 ? "model" : "models")} on this PC", $"{Size(bytes)} · found in {places} {(places == 1 ? "place" : "places")} · {when}{what}");
+    }
+}
