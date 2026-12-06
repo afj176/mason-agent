@@ -7,7 +7,7 @@ namespace Mason;
 /// Mason's coding test (shared/model-test, the same on every platform): a tiny chores page with three bugs and a
 /// one-paragraph request. Mason copies it to a temp folder, sends the request as a normal Build request in Auto with
 /// the normal agent loop, then runs the four scenarios of the fixture's mason.acceptance.json in a real browser. The
-/// score is Mason's own checks, not the model's opinion, and goes into model-records.json under "test".
+/// score is Mason's own checks, not the model's opinion, and goes into model-records.json at models[key].jobs.test.
 /// </summary>
 public static class ModelCodingTest
 {
@@ -106,7 +106,7 @@ public static class ModelCodingTest
                 result = Score(session, 0, clock.Elapsed, passing, timedOut, DateTimeOffset.UtcNow);
             }
             var saved = ModelRecords.RecordTest(dataRoot, key, name, result);
-            return saved.Test!;
+            return saved.Jobs.Test!;
         }
         finally { Remove(area); }
     }

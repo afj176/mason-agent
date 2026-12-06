@@ -54,6 +54,8 @@ internal static class ModelsPageChecks
         check(ModelsPage.LargestThatFits(repo, pc)?.Name == "Q4_K_XL" || ModelsPage.LargestThatFits(repo, pc)?.Name == "Q3_K_XL", "the largest quant that fits with 16k is picked");
         check(ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "BEST FIT is the largest that fits all on the graphics card at 16k");
         check(ModelsPage.LargestThatFits([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
+        var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
+        check(ModelsPage.LargestThatFits([head, Gguf("Q2_K", 12)], pc)?.Name == "Q2_K", "a multi-token prediction head (mtp-) is never a pick");
         var declared = new ModelDeclaration { ToolCalls = true, Thinks = true };
         var options = new[]
         {
@@ -69,6 +71,25 @@ internal static class ModelsPageChecks
         check(ModelsPage.PickButton(balanced, true, false) == "Download and use · 15.3 GB" && ModelsPage.PickButton(quick!, false, false) == "Download · 9.1 GB" && ModelsPage.PickButton(careful!, false, true) == "On this PC · Use", "pick buttons");
         check(ModelsPage.Declares(true, true) == "Declares tool calls · thinking", "pick checklist line");
         check(ModelsPage.Choose([]) == (null, null, null), "no options, no picks");
+        // BALANCED is the most-downloaded fitting one between the smallest and the largest; the user's own family moves up.
+        var middle = new[]
+        {
+            ModelsPage.Option("a/Small-GGUF", Gguf("Q4_K_M", 4), pc, declared) with { Downloads = 10 },
+            ModelsPage.Option("a/MidLess-GGUF", Gguf("Q4_K_M", 12), pc, declared) with { Downloads = 500 },
+            ModelsPage.Option("a/MidMore-GGUF", Gguf("Q4_K_M", 14), pc, declared) with { Downloads = 900 },
+            ModelsPage.Option("a/Large-GGUF", Gguf("Q4_K_M", 19.4), pc, declared) with { Downloads = 5 },
+        };
+        check(ModelsPage.Choose(middle) is ({ Name: "Small" }, { Name: "MidMore" }, { Name: "Large" }), "quick is the smallest, careful the largest, balanced the most downloaded in between");
+        middle[1] = middle[1] with { OwnRecord = true };
+        check(ModelsPage.Choose(middle).Balanced?.Name == "MidLess", "the user's own family record moves a pick up for balanced");
+        check(ModelsPage.Choose(middle.Take(1)) is (null, { Name: "Small" }, null) && ModelsPage.Choose([middle[0], middle[3]]) is (null, { Name: "Small" }, { Name: "Large" }), "with one or two that fit, balanced is still filled");
+        // Candidates: the 30 most downloaded updated within 12 months, then only those declaring tool calls.
+        var pickDay = new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        HubModel Hub(string id, long downloads, string updated, bool? tools) => new(id, "text-generation", ["gguf"], downloads, updated) { Declared = new ModelDeclaration { ToolCalls = tools } };
+        var hubs = Enumerable.Range(0, 35).Select(i => Hub("unsloth/M" + i + "-GGUF", 1000 - i, "2026-10-01T00:00:00Z", i % 2 == 0)).Append(Hub("unsloth/Old-GGUF", 99999, "2025-06-01T00:00:00Z", true)).ToArray();
+        var candidates = ModelsPage.PickCandidates(hubs, pickDay);
+        check(candidates.Length == 15 && candidates.All(c => c.Declared!.ToolCalls == true) && !candidates.Any(c => c.Id == "unsloth/Old-GGUF") && !candidates.Any(c => c.Id == "unsloth/M30-GGUF"), "pick candidates: the 30 most downloaded of the last 12 months, keeping those that declare tool calls");
+        check(ModelsPage.PickQuery("bartowski") == "https://huggingface.co/api/models?author=bartowski&filter=gguf&sort=downloads&direction=-1&limit=20" && ModelsPage.PickPublishers.SequenceEqual(["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]), "picks are read live from the five publishers, never a hand-kept list");
         var vision = Gguf("Q4_K_M", 9, projector: true);
         check(ModelsPage.Option("x/y-GGUF", vision, pc, declared).PictureReader, "a bundled projector is a picture reader");
 
@@ -116,20 +137,20 @@ internal static class ModelsPageChecks
         var data = Path.Combine(area, "data"); Directory.CreateDirectory(data);
         var first = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = true, Seconds = 190.04, ToolsRight = 21, ToolsFixed = 1, Passing = 4, TokensPerSecond = 131.26, At = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) });
         var second = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = false, Seconds = 300, ToolsRight = 6, ToolsWrong = 4, Passing = 1, At = DateTimeOffset.UtcNow });
-        check(first.Test!.Runs == 1 && second.Test!.Runs == 2 && !second.Test.Finished && second.Test.Passing == 1, "each test run counts and the latest result is kept");
+        check(first.Jobs.Test!.Runs == 1 && second.Jobs.Test!.Runs == 2 && !second.Jobs.Test.Finished && second.Jobs.Test.Passing == 1, "each test run counts and the latest result is kept");
         using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, ModelRecords.FileName))))
         {
-            var test = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("test");
+            var test = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("jobs").GetProperty("test");
             string[] keys = ["runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"];
-            check(keys.All(k => test.TryGetProperty(k, out _)) && test.GetProperty("of").GetInt32() == 4 && test.GetProperty("runs").GetInt32() == 2, "model-records.json keeps the test under \"test\" with the shared keys");
+            check(keys.All(k => test.TryGetProperty(k, out _)) && test.GetProperty("of").GetInt32() == 4 && test.GetProperty("runs").GetInt32() == 2, "model-records.json keeps the test at models[key].jobs.test with the shared keys");
         }
         ModelRecords.Change(data, "other.gguf", "Other", r => r.Jobs.Coding.Runs = 1);
         check(!File.ReadAllText(Path.Combine(data, ModelRecords.FileName)).Contains("\"test\": null"), "an untested model has no test entry");
-        File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"test\":{\"runs\":3,\"finished\":true,\"seconds\":95.5,\"toolsRight\":12,\"toolsWrong\":0,\"toolsFixed\":2,\"passing\":4,\"of\":4,\"tokensPerSecond\":88,\"at\":\"2026-12-06T09:00:00Z\"}}}}");
-        var read = ModelRecords.Find(data, "mac.gguf")?.Test;
+        File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"jobs\":{\"test\":{\"runs\":3,\"finished\":true,\"seconds\":95.5,\"toolsRight\":12,\"toolsWrong\":0,\"toolsFixed\":2,\"passing\":4,\"of\":4,\"tokensPerSecond\":88,\"at\":\"2026-12-06T09:00:00Z\"}}}}}");
+        var read = ModelRecords.Find(data, "mac.gguf")?.Jobs.Test;
         check(read is { Runs: 3, Finished: true, ToolsFixed: 2, Passing: 4, TokensPerSecond: 88 }, "a test record written by another platform reads back");
         check(ModelsPage.TestRow(read!) == ("yes · 1m 35s", "12 right · 2 fixed", "4 of 4 pass", "88 tok/s", true), "the test row words");
-        check(ModelsPage.TestRow(second.Test!) is { Finished: "no · stuck", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
+        check(ModelsPage.TestRow(second.Jobs.Test!) is { Finished: "no · stuck", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
         check(ModelsPage.TestButton(2L << 30, null) == "Test · ~2 min" && ModelsPage.TestButton(20L << 30, 100) == "Test · ~2 min", "the test button says about how long");
 
         // Scoring from a recorded run: the model's tool calls, Mason's repairs, the server's speed and the four checks.

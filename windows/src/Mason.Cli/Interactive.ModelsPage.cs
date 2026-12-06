@@ -89,20 +89,8 @@ internal sealed partial class Interactive
     {
         var (rows, pc) = await PageRows();
         using var hub = Hub();
-        var options = await Busy("Finding models that fit this PC…", async (ct, say) =>
-        {
-            var found = (await hub.Search("coder", "", "GGUF", ct)).Concat(await hub.Search("instruct", "", "GGUF", ct))
-                .Where(m => QuickSetup.Trusted(m.Id) && QuickSetup.Suggestible(m.Id) && m.Role is AgentRole.Implementer or AgentRole.Vision && m.Declared?.ToolCalls == true && !m.Gated)
-                .DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase).OrderByDescending(m => m.Downloads).Take(10).ToArray();
-            var list = new List<PickOption>();
-            foreach (var m in found)
-            {
-                say("Reading " + m.Id);
-                try { var repo = await hub.Inspect(m.Id, ct); if (!repo.Gated && ModelsPage.LargestThatFits(repo.Variants, pc) is { } v) list.Add(ModelsPage.Option(m.Id, v, pc, m.Declared)); }
-                catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException) { }
-            }
-            return list;
-        });
+        bool Own(string id) => rows.Any(r => r.Record is { Jobs.Coding.Completed: > 0 } && id.Split('/').Last().StartsWith(ModelsPage.Name(r.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
+        var options = (await Busy("Finding models that fit this PC…", (ct, say) => ModelsPage.Picks(hub, host, pc, Own, say, ct))).Select(o => o.Option).ToList();
         var (quick, balanced, careful) = ModelsPage.Choose(options);
         Term.Line();
         Term.Line(Term.Paint(Term.Dim, "  THIS PC  ") + (pc.GpuName.Length > 0 ? pc.GpuName : "No graphics card reading") + Term.Paint(Term.Dim, pc.UsableGiB is { } u ? $" · graphics memory models can use about {u:0.0} GB" : ""));
@@ -130,7 +118,7 @@ internal sealed partial class Interactive
         {
             string name = $"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);
             if (!ModelsPage.Codes(r.Job)) { Term.Line(name + Term.Paint(Term.Dim, "not for coding")); continue; }
-            if (r.Record?.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + (Array.IndexOf(local, r.Model) + 1) + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
+            if (r.Record?.Jobs.Test is not { } t) { Term.Line(name + Term.Paint(Term.Dim, Cell("not tested", 16)) + Term.Paint(Term.Dim, "/models test " + (Array.IndexOf(local, r.Model) + 1) + " · " + ModelsPage.TestButton(r.Model.Bytes, null)[7..])); continue; }
             var (finished, tools, tests, speed, good) = ModelsPage.TestRow(t);
             Term.Line(name + Term.Paint(good ? Term.Green : Term.Red, Cell(finished, 16)) + Cell(tools, 24) + Cell(tests, 14) + Term.Paint(Term.Dim, speed));
         }
@@ -153,9 +141,21 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, $"  Recorded in model-records.json · run {result.Runs}."));
     }
 
-    /// <summary>/models connections: servers found on this PC's usual ports and the saved connections.</summary>
-    async Task ConnectionsTable()
+    /// <summary>/models connections [add URL]: servers found on this PC's usual ports and the saved connections; add saves
+    /// a loopback server the desktop app's Connections editor then lists too.</summary>
+    async Task ConnectionsTable(string argument)
     {
+        if (argument.StartsWith("add", StringComparison.OrdinalIgnoreCase))
+        {
+            var url = argument[3..].Trim();
+            if (url.Length == 0) throw new ArgumentException("Use /models connections add http://127.0.0.1:PORT/");
+            var endpoint = LocalAiClient.ValidateEndpoint(url).AbsoluteUri;
+            List<AiEndpointProfile> list; try { list = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { list = []; }
+            if (list.Any(p => p.Endpoint.TrimEnd('/').Equals(endpoint.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))) { Term.Line(Term.Paint(Term.Dim, "  Already saved: " + endpoint)); return; }
+            Store.Write("ai-connections.json", list.Append(new AiEndpointProfile { Name = new Uri(endpoint).Authority, Endpoint = endpoint }).ToList());
+            Term.Line(Term.Paint(Term.Green, "  ✓ Saved ") + endpoint + Term.Paint(Term.Dim, " · choose its model with /model"));
+            return;
+        }
         using var client = new LocalAiClient();
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var found = await Busy("Looking for model servers on this PC…", (ct, _) => client.Detect(ct));

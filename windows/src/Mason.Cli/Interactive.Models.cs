@@ -86,7 +86,7 @@ internal sealed partial class Interactive
                 case "picks": await PicksTable(); break;
                 case "library": await LibraryTable(argument); break;
                 case "test": await TestCommand(argument); break;
-                case "connections": await ConnectionsTable(); break;
+                case "connections": await ConnectionsTable(argument); break;
                 case "all": showCompanions = true; await ListLocal(); break;
                 case "start": await StartNamed(argument); break;
                 case "stop": StopModel(say: true); break;

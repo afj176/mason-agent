@@ -316,6 +316,13 @@ public sealed partial class MainWindow
         {
             var items = Items(); var pc = Pc(); var chat = Live().FirstOrDefault(s => s.Model.Task == "Chat");
             if (picksState == null && modelHub != null) _ = LoadPicks();
+            if (picksState is { Error: null })
+            {
+                // Sized to this PC as it is now (the graphics card reading can arrive after the candidates).
+                bool Own(string id) => items.Any(i => i.Record is { Jobs.Coding.Completed: > 0 } && id.Split('/').Last().StartsWith(ModelsPage.Name(i.Model).Split('-')[0], StringComparison.OrdinalIgnoreCase));
+                var sized = ModelsPage.PickOptions(picksCache, pc, Own);
+                picksState = new(ModelsPage.Choose(sized.Select(o => o.Option)), sized.ToDictionary(o => o.Option, o => o.Repository), null);
+            }
             var usable = pc.UsableGiB;
             var thisPc = Down(8, Caps("THIS PC"), Txt(pc.GpuName.Length > 0 ? pc.GpuName : "No graphics card reading", 15, strong: true),
                 Txt(string.Join(" · ", new[] { pc.GpuGiB is { } g ? $"{g:0.0} GB graphics memory" : null, $"{systemGiB:0.0} GB system memory", llamaBuild?.Backend }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted));
@@ -356,7 +363,7 @@ public sealed partial class MainWindow
             }
             // The coding test table: every model on this PC that could write code.
             var rows = Down(0, TableHead("* 120 150 90 90 120", "MODEL", "FINISHED", "TOOL CALLS", "TESTS", "SPEED", ""));
-            foreach (var i in items.Where(i => i.Job is not ModelJob.Companion and not ModelJob.SearchesCode && i.Model.Task == "Chat").OrderByDescending(i => LiveFor(i.Model) != null).ThenByDescending(i => i.Record?.Test != null))
+            foreach (var i in items.Where(i => i.Job is not ModelJob.Companion and not ModelJob.SearchesCode && i.Model.Task == "Chat").OrderByDescending(i => LiveFor(i.Model) != null).ThenByDescending(i => i.Record?.Jobs.Test != null))
             {
                 var name = Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.Quant(i.Model) ?? "", 11, Ink.Muted, mono: true));
                 if (LiveFor(i.Model) != null) name.Children.Add(Txt("· in use", 12, Ink.Muted));
@@ -370,9 +377,9 @@ public sealed partial class MainWindow
                 {
                     bool running = testRunning == i.Model.Path;
                     var item = i;
-                    var go = Act(running ? testProgress : i.Record?.Test == null ? ModelsPage.TestButton(i.Model.Bytes, measuredSpeed.GetValueOrDefault(i.Model.Path).Tps) : "Run again", () => _ = CodingTest(item.Model));
+                    var go = Act(running ? testProgress : i.Record?.Jobs.Test == null ? ModelsPage.TestButton(i.Model.Bytes, measuredSpeed.GetValueOrDefault(i.Model.Path).Tps) : "Run again", () => _ = CodingTest(item.Model));
                     go.IsEnabled = testRunning == null && i.Pick.CanPick && i.Model.Launchable;
-                    if (i.Record?.Test is { } t)
+                    if (i.Record?.Jobs.Test is { } t)
                     {
                         var (finished, tools, tests, tps, good) = ModelsPage.TestRow(t);
                         cells = [name, Txt(finished, 12, good ? Ink.Good : Ink.Bad), Txt(tools, 12), Txt(tests, 12, t.Passing == t.Of ? Ink.Good : Ink.Warn), Txt(tps, 12, Ink.Muted), go];
@@ -397,19 +404,9 @@ public sealed partial class MainWindow
             picksLoading = true;
             try
             {
-                using var ct = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-                var pc = Pc();
-                var found = (await modelHub.Search("coder", "", "GGUF", ct.Token)).Concat(await modelHub.Search("instruct", "", "GGUF", ct.Token))
-                    .Where(m => QuickSetup.Trusted(m.Id) && QuickSetup.Suggestible(m.Id) && m.Role is AgentRole.Implementer or AgentRole.Vision && m.Declared?.ToolCalls == true && !m.Gated)
-                    .DistinctBy(m => m.Id, StringComparer.OrdinalIgnoreCase).OrderByDescending(m => m.Downloads).Take(10).ToArray();
-                var options = new List<(PickOption Option, HubRepository Repo)>();
-                foreach (var m in found)
-                {
-                    try { var repo = await modelHub.Inspect(m.Id, ct.Token); if (!repo.Gated && ModelsPage.LargestThatFits(repo.Variants, pc) is { } v) options.Add((ModelsPage.Option(m.Id, v, pc, m.Declared), repo)); }
-                    catch (Exception e) when (e is IOException or InvalidDataException or HttpRequestException) { }
-                }
-                var picks = ModelsPage.Choose(options.Select(o => o.Option));
-                picksState = new(picks, options.ToDictionary(o => o.Option, o => o.Repo), null);
+                using var ct = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                picksCache = await ModelsPage.ReadPicks(modelHub, Store.Root, null, ct.Token);
+                picksState = new((null, null, null), [], null);
             }
             catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException or InvalidDataException) { picksState = new((null, null, null), [], "Picks need Hugging Face, which didn't answer: " + e.Message); }
             finally { picksLoading = false; }
@@ -811,7 +808,7 @@ public sealed partial class MainWindow
 
     sealed record ModelItem(LocalModel Model, ModelJob Job, ModelDeclaration? Declared, string? Specialty, ModelRecord? Record, ModelMemoryProfile? Profile, PcFitKind Fit, int? Room, ModelPick Pick, LocalModel? Projector);
     sealed record PicksResult((PickOption? Quick, PickOption? Balanced, PickOption? Careful) Picks, Dictionary<PickOption, HubRepository> Repos, string? Error);
-    PicksResult? picksState; bool picksLoading;
+    PicksResult? picksState; bool picksLoading; ModelsPage.PicksCache? picksCache;
     string? testRunning; string testProgress = "";
     int libraryFilter; string libraryText = ""; string? librarySelected;
     string discoverQuery = ""; int discoverJob; HubModel[]? discoverFound; bool discoverBusy; string? discoverError; string? discoverSelected; HubRepository? discoverRepo; bool discoverReader;

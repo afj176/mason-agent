@@ -14,6 +14,8 @@ public sealed class ModelJobRecords
     public VisualJobRecord Visual { get; set; } = new();
     public ComputerUseJobRecord ComputerUse { get; set; } = new();
     public HelperJobRecord Helper { get; set; } = new();
+    /// <summary>Mason's coding test (shared/model-test): the latest result and how many runs, or null when never tested.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TestRecord? Test { get; set; }
 }
 public sealed class ToolRecord { public int Ok { get; set; } public int Failed { get; set; } }
 public sealed class ContextRecord
@@ -46,13 +48,11 @@ public sealed class ModelRecord
 {
     public string Name { get; set; } = "";
     public ModelJobRecords Jobs { get; set; } = new();
-    /// <summary>The coding test's latest result, or null when the model was never tested.</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TestRecord? Test { get; set; }
     public Dictionary<string, ToolRecord> Tools { get; set; } = [];
     public Dictionary<string, int> Caught { get; set; } = [];
     public Dictionary<string, ContextRecord> Contexts { get; set; } = [];
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
-    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0;
+    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
 /// <summary>One row of the image-model chooser. Local means a library file that "Use" starts first.</summary>
@@ -334,8 +334,8 @@ public static class ModelRecords
     public static ModelRecord RecordTest(string dataRoot, string key, string name, TestRecord result) =>
         Change(dataRoot, key, name, record =>
         {
-            int runs = (record.Test?.Runs ?? 0) + 1;
-            record.Test = new()
+            int runs = (record.Jobs.Test?.Runs ?? 0) + 1;
+            record.Jobs.Test = new()
             {
                 Runs = runs, Finished = result.Finished, Seconds = Math.Round(result.Seconds, 1), ToolsRight = result.ToolsRight, ToolsWrong = result.ToolsWrong,
                 ToolsFixed = result.ToolsFixed, Passing = result.Passing, Of = result.Of, TokensPerSecond = result.TokensPerSecond is { } t ? Math.Round(t, 1) : null, At = result.At
