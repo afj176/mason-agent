@@ -1,0 +1,1 @@
+In this chores page: the count at the bottom should only count chores that aren't done yet. Add a "Clear done" button (id "clear") next to the count that removes every finished chore. When no chores are left, show "Nothing to do" in the empty message.
