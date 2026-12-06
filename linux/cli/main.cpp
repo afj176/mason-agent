@@ -214,6 +214,12 @@ public:
             const updates::State cached = updates::load(store_.home());
             if (const std::string version = updates::notice(cached, false); !version.empty()) term::line("  " + paint(term::dim, "Mason " + version + " is available: " + cached.url));
             std::thread([home = store_.home()] { updates::check(home, false, std::time(nullptr)); }).detach();
+            // A newer llama.cpp for the build Mason manages, from the last daily check.
+            const std::string runtime = llama::find();
+            if (const auto newer = llama::update_for(runtime, llama::load_check(data_home()))) {
+                term::line("  " + paint(term::dim, "llama.cpp " + newer->tag + " is out (you have b" + std::to_string(llama::build_of(runtime)) + ") · /models runtime"));
+            }
+            std::thread([] { llama::check(data_home(), false, std::time(nullptr)); }).detach();
         }
         if (!endpoint) first_run();
         announce_background();
@@ -1103,6 +1109,7 @@ private:
             return true;
         }
         if (name == "/update" || name == "/updates") {
+            if (to_lower(trim(rest)) == "install") { install_update(); return true; }
             if (rest.empty()) term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
             for (const std::string& line : split(updates::command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
@@ -1154,6 +1161,7 @@ private:
             {"/tools on|off NAME", "Switch a row on or off for this project, by its short id or name"},
             {"/tools add [skill|connector|extension|language]", "Add a skill, connector (MCP), extension or language support"},
             {"/update [on|off]", "Check for a newer Mason release now, or switch the daily check"},
+            {"/update install", "Download, verify and install the newer release"},
             {"/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"},
             {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
             {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
@@ -1183,7 +1191,7 @@ private:
             {"/models search TEXT", "Search Hugging Face"},
             {"/models download REPO [BUILD]", "List a repository's builds, or download one"},
             {"/models setup", "Suggest coding models that fit this computer and download one"},
-            {"/models runtime", "Install or update llama.cpp"},
+            {"/models runtime [PATH|managed]", "Install or update llama.cpp, or use your own llama-server"},
             {"/status", "Session, model, permission and storage"},
             {"/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"},
             {"/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"},
@@ -1550,6 +1558,20 @@ private:
         else if (verb == "download") download(argument);
         else if (verb == "setup") setup();
         else if (verb == "runtime") {
+            // /models runtime PATH uses the user's own llama-server; /models runtime managed goes back to Mason's build.
+            if (!argument.empty()) {
+                Preferences preferences = Preferences::load();
+                if (to_lower(argument) == "managed") preferences.runtime.clear();
+                else {
+                    std::error_code failure;
+                    const fs::path chosen = fs::weakly_canonical(starts_with(argument, "~") ? fs::path(home_dir()) / argument.substr(argument.size() > 1 ? 2 : 1) : fs::path(argument), failure);
+                    if (failure || ::access(chosen.c_str(), X_OK) != 0 || fs::is_directory(chosen, failure)) throw Error(argument + " is not a llama-server Mason can run.");
+                    preferences.runtime = chosen.string();
+                }
+                preferences.save();
+                term::line(paint(term::green, "  ✓ ") + (preferences.runtime.empty() ? "Using the llama.cpp Mason manages" : "Using your own llama-server") + paint(term::dim, "  " + llama::find()));
+                return;
+            }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
         } else term::line(paint(term::yellow, "  Use /models, /models start, stop, search, download, setup or runtime."));
@@ -2018,9 +2040,21 @@ private:
         } catch (const Cancelled&) {
             finish(stage_line(stage, false, true, 0, 0));
             throw;
+        } catch (const RuntimeTooOld& error) {
+            finish(stage_line(stage, false, true, 0, 0));
+            // This llama.cpp can't run the model's architecture: the build Mason manages can be updated first.
+            if (llama::managed(runtime)) {
+                term::line(paint(term::yellow, "  Needs a newer llama.cpp · you have b" + std::to_string(llama::build_of(runtime))) + paint(term::dim, std::string("  (") + error.what() + ")"));
+                if (!confirm("Update llama.cpp and load " + model.name + "?")) return false;
+                if (install_runtime(true).empty()) return false;
+                return start(model, context, cpu_only);
+            }
+            term::line(paint(term::yellow, "  Needs a newer llama.cpp than the one at " + fs::path(runtime).parent_path().string()) +
+                       paint(term::dim, "  https://github.com/ggml-org/llama.cpp/releases/latest"));
+            return false;
         } catch (const Error& error) {
             finish(stage_line(stage, false, true, 0, 0));
-            term::line(paint(term::red, "  ✗ " + model.name + " did not start. ") + error.what());
+            term::line(paint(term::red, "  ✗ Couldn't load " + model.name + ": ") + error.what());
             return false;
         }
         finish(stage_line(4, true, false, 0, 0));
@@ -2038,6 +2072,39 @@ private:
         term::line("  " + paint(term::green, "✓ Ready") + paint(term::dim, " · " + host + " · ") + "this session now codes with " + model.name +
                    paint(term::dim, "  ·  stops when you leave mason"));
         return true;
+    }
+
+    /// /update install: downloads the release file for this kind of install, checks it, and installs it.
+    void install_update() {
+        const fs::path home = store_.home();
+        std::string problem;
+        term::line(paint(term::dim, "  Asking GitHub for the latest release…"));
+        const updates::State state = updates::check(home, true, std::time(nullptr), nullptr, &problem);
+        if (!problem.empty()) throw Error("Mason could not reach GitHub: " + problem);
+        if (updates::notice(state, false).empty()) { term::line("  Mason " + updates::current() + " is the latest release."); return; }
+        const fs::path program = updates::self();
+        const updates::Kind kind = updates::install_kind(program);
+        if (kind == updates::Kind::None) {
+            term::line("  This copy of Mason was not installed from a release, so it can't replace itself.");
+            term::line(paint(term::dim, "  Download Mason " + state.latest + " from " + state.url));
+            return;
+        }
+        const std::optional<updates::Asset> asset = updates::asset_for(state, kind);
+        if (!asset) throw Error("Mason " + state.latest + " has no " + updates::asset_name(kind, state.latest) + " to download.");
+        term::line("  Mason " + state.latest + " · " + asset->name + " · " + byte_text(asset->size));
+        term::line(paint(term::dim, "  From Mason's release on GitHub, SHA-256 checked before it installs" + std::string(kind == updates::Kind::Deb ? "; apt-get installs it with your administrator password" : ", installed under " + updates::prefix_of(program).string())));
+        if (!confirm("Download and install it?")) return;
+        fs::path file = updates::downloaded(state, kind, home);
+        if (file.empty()) {
+            file = busy<fs::path>("Downloading " + asset->name, [&](const auto& progress, const CancelToken& cancel) {
+                return updates::download(state, *asset, home, [&](int64_t done, int64_t total) {
+                    progress("Downloading " + std::to_string(done / 1'000'000) + " of " + std::to_string(std::max<int64_t>(1, (total + 999'999) / 1'000'000)) + " MB");
+                }, cancel);
+            });
+        }
+        term::line(paint(term::green, "  ✓ ") + "Verified " + asset->name);
+        const std::string said = updates::install(file, kind, program);
+        term::line(paint(term::green, "  ✓ ") + said + paint(term::dim, "  Start mason again to use " + state.latest + "."));
     }
 
     std::string install_runtime(bool force) {

@@ -1,6 +1,9 @@
 #include <thread>
+#include <unistd.h>
+#include <gtkmm/cssprovider.h>
 #include "window.hpp"
 #include "abilities.hpp"
+#include "updates.hpp"
 
 namespace mason::app {
 
@@ -83,6 +86,82 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
         if (get_mapped()) read_gpu();
         return true;
     }, 2000);
+    controller_.reload_asked.connect([this](const std::string& model, const std::string& build) { ask_reload(model, build); });
+    static bool styled = false;
+    if (!styled) {
+        styled = true;
+        // The llama.cpp card at the top of the page: a card (12 px radius, hairline, 12–14 px padding) with one accent button.
+        auto provider = Gtk::CssProvider::create();
+        provider->load_from_data(R"css(
+.runtime-card { background: @card_bg_color; border: 1px solid alpha(@view_fg_color, 0.12); border-radius: 12px; padding: 12px 14px; }
+.runtime-card-title { font-weight: 600; }
+.runtime-card-body { font-size: 12px; color: alpha(@view_fg_color, 0.62); }
+.runtime-card button { min-height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; box-shadow: none; }
+.runtime-card button.runtime-link { background: none; color: @accent_color; font-weight: normal; }
+)css");
+        Gtk::StyleProvider::add_provider_for_display(Gdk::Display::get_default(), provider, GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    }
+}
+
+void ModelsPage::choose_own_runtime() {
+    GtkFileDialog* dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Choose your llama-server");
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(gobj()));
+    struct Request {
+        ModelsPage* page;
+        std::shared_ptr<bool> alive;
+    };
+    gtk_file_dialog_open(dialog, root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : nullptr, nullptr, +[](GObject* source, GAsyncResult* result, gpointer data) {
+        std::unique_ptr<Request> request(static_cast<Request*>(data));
+        GError* error = nullptr;
+        GFile* file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, &error);
+        if (error) g_error_free(error);
+        g_object_unref(source);
+        if (!file) return;
+        char* path = g_file_get_path(file);
+        g_object_unref(file);
+        if (!path) return;
+        const std::string chosen = path;
+        g_free(path);
+        if (!*request->alive) return;
+        if (::access(chosen.c_str(), X_OK) != 0) {
+            request->page->controller_.notice.emit(chosen + " is not a program Mason can run.");
+            return;
+        }
+        request->page->controller_.choose_runtime(chosen);
+    }, new Request{this, alive_});
+}
+
+void ModelsPage::ask_reload(const std::string& model, const std::string& build) {
+    const std::string heading = "Reload " + model + " on " + build + "?";
+    struct Request {
+        Controller* controller;
+        std::shared_ptr<bool> alive;
+    };
+    auto* request = new Request{&controller_, alive_};
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* asked = static_cast<Request*>(data);
+        if (*asked->alive && std::string(response) == "reload") asked->controller->reload_on_new_runtime();
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<Request*>(data); };
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(heading.c_str(), nullptr);
+    adw_alert_dialog_add_responses(ADW_ALERT_DIALOG(dialog), "later", "Later", "reload", "Reload", nullptr);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "reload", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "reload");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "later");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(gobj()));
+#else
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(gobj()));
+    GtkWidget* dialog = adw_message_dialog_new(root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : nullptr, heading.c_str(), nullptr);
+    adw_message_dialog_add_responses(ADW_MESSAGE_DIALOG(dialog), "later", "Later", "reload", "Reload", nullptr);
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "reload", ADW_RESPONSE_SUGGESTED);
+    adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "reload");
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "later");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), request, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
 }
 
 ModelsPage::~ModelsPage() {
@@ -124,6 +203,7 @@ std::string ModelsPage::local_subtitle(const LocalModel& model) const {
     std::string text = specialty + model.verdict() + (model.role() == "vision" ? " · + companion file" : "") + "\n" + byte_text(model.bytes) + " · " + model.source;
     if (model.role() == "projector" || !memory_.usable()) return text;
     // A model that is starting or running is already in the free memory reading, so its fit is not judged against it.
+    if (const Controller::PickState pick = controller_.pick_state(model.path); pick.kind != Controller::PickState::Kind::Selectable) return pick.text + "\n" + text;
     if (controller_.starting_path == model.path) return text + " · starting";
     if (controller_.server() && controller_.server()->model.path == model.path) return text + " · running";
     const auto profile = controller_.profiles.find(model.path);
@@ -163,7 +243,9 @@ void ModelsPage::refresh() {
     // Rebuilding on every progress tick would reset scrolling and focus, so the page is rebuilt only when what it lists changes.
     std::string fingerprint = std::to_string(c.servers.size()) + "|" + std::to_string(c.local_models.size()) + "|" + c.runtime_path + "|" + (busy ? "busy" : "idle") + "|" +
                               (c.endpoint ? c.endpoint->url + c.endpoint->model : "") + "|" + (c.server() ? c.server()->model.path : "") + "|" + std::to_string(c.search_results.size()) + "|" +
-                              (c.repository ? c.repository->id : "") + "|" + std::to_string(c.suggestions.size()) + "|" + (c.download ? "dl" : "");
+                              (c.repository ? c.repository->id : "") + "|" + std::to_string(c.suggestions.size()) + "|" + (c.download ? "dl" : "") + "|" +
+                              (c.runtime_update ? c.runtime_update->tag : "") + "|" + Preferences::load().runtime;
+    for (const LocalModel& item : c.local_models) fingerprint += std::to_string(static_cast<int>(c.pick_state(item.path).kind));
     for (const RunningServer& item : c.servers) fingerprint += item.endpoint.url + item.endpoint.model;
     if (fingerprint == shown_) {
         // Only the progress text and bar change while work runs.
@@ -248,6 +330,38 @@ void ModelsPage::refresh() {
         content_.append(*banner);
     }
 
+    // ---- a newer llama.cpp (docs/design/updates-models.md §B): only for the build Mason manages ----
+    if (c.runtime_update && !c.runtime_path.empty()) {
+        const llama::Release release = *c.runtime_update;
+        auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
+        card->add_css_class("runtime-card");
+        auto* words = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+        words->set_hexpand(true);
+        words->set_valign(Gtk::Align::CENTER);
+        auto* title = Gtk::make_managed<Gtk::Label>("llama.cpp " + release.tag + " is out");
+        title->set_xalign(0);
+        title->add_css_class("runtime-card-title");
+        auto* body = Gtk::make_managed<Gtk::Label>("You have b" + std::to_string(llama::build_of(c.runtime_path)) + " · " + llama::backend_of(c.runtime_path));
+        body->set_xalign(0);
+        body->add_css_class("runtime-card-body");
+        words->append(*title);
+        words->append(*body);
+        card->append(*words);
+        auto* notes = Gtk::make_managed<Gtk::Button>("Release notes");
+        notes->add_css_class("runtime-link");
+        notes->set_valign(Gtk::Align::CENTER);
+        notes->signal_clicked().connect([page = release.page] { updates::open(page); });
+        card->append(*notes);
+        auto* install = Gtk::make_managed<Gtk::Button>("Update llama.cpp");
+        install->add_css_class("suggested-action");
+        install->add_css_class("runtime-button");
+        install->set_valign(Gtk::Align::CENTER);
+        install->set_sensitive(!busy);
+        install->signal_clicked().connect([this] { controller_.update_runtime(); });
+        card->append(*install);
+        content_.append(*card);
+    }
+
     // ---- running now ----
     AdwPreferencesGroup* running = group(content_, "Running now", "Mason uses any OpenAI-compatible server on this computer: its own, llama.cpp, LM Studio or Ollama.");
     if (c.servers.empty()) row(running, "Nothing is answering", "Start a model below, or start your own server and refresh.");
@@ -277,8 +391,17 @@ void ModelsPage::refresh() {
         content_.append(*notice);
     }
     AdwPreferencesGroup* runtime = group(content_, "Runtime", "llama.cpp runs GGUF models. Mason can install the official build for this computer, verified against its published SHA-256.");
-    AdwActionRow* runtime_row = row(runtime, c.runtime_path.empty() ? "llama.cpp is not installed" : "llama.cpp is installed", c.runtime_path.empty() ? "Needed to start a model from Mason." : c.runtime_path);
-    button(runtime_row, c.runtime_path.empty() ? "Install llama.cpp" : "Update", !busy, [this] { controller_.install_runtime(); }, c.runtime_path.empty());
+    const bool own_runtime = !c.runtime_path.empty() && !llama::managed(c.runtime_path);
+    const int build = llama::build_of(c.runtime_path);
+    const std::string installed = own_runtime ? "Your own llama.cpp" : "llama.cpp" + (build > 0 ? " b" + std::to_string(build) + " · " + llama::backend_of(c.runtime_path) : std::string()) + " is installed";
+    AdwActionRow* runtime_row = row(runtime, c.runtime_path.empty() ? "llama.cpp is not installed" : installed, c.runtime_path.empty() ? "Needed to start a model from Mason." : c.runtime_path);
+    if (!own_runtime) button(runtime_row, c.runtime_path.empty() ? "Install llama.cpp" : "Update", !busy, [this] { controller_.install_runtime(); }, c.runtime_path.empty());
+    // A llama-server the user built or installed is used instead of Mason's, and never shadowed by it.
+    if (!Preferences::load().runtime.empty()) {
+        button(runtime_row, "Use Mason's build", !busy, [this] { controller_.choose_runtime(""); });
+    } else {
+        button(runtime_row, "Use my own…", !busy, [this] { choose_own_runtime(); });
+    }
 
     // ---- agent readiness ----
     // Per job, the best model here by its record, then by what it declares, and what is missing.
@@ -316,6 +439,13 @@ void ModelsPage::refresh() {
         if (item.role() == "projector" && !show_companions_) continue;
         AdwActionRow* line = row(local, item.name, local_subtitle(item));
         if (c.server() && c.server()->model.path == item.path) button(line, "Stop", !busy, [this] { controller_.stop_server(); });
+        // A model this llama.cpp can't run says so, and offers the update instead of a load that would fail.
+        const Controller::PickState pick = c.pick_state(item.path);
+        if (pick.kind == Controller::PickState::Kind::NeedsRuntime) {
+            button(line, "Update and load", !busy, [this, path = item.path] { controller_.update_runtime_and_load(path); });
+        } else if (pick.kind == Controller::PickState::Kind::OwnRuntimeTooOld) {
+            button(line, "Release page", true, [] { updates::open("https://github.com/ggml-org/llama.cpp/releases/latest"); });
+        }
         auto* open = Gtk::make_managed<Gtk::Image>();
         open->set_from_icon_name("go-next-symbolic");
         adw_action_row_add_suffix(line, GTK_WIDGET(open->gobj()));

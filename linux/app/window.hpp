@@ -76,6 +76,10 @@ private:
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
     sigc::connection gpu_timer_;
     void read_gpu();
+    /// Picks the user's own llama-server, used instead of the build Mason manages.
+    void choose_own_runtime();
+    /// After a llama.cpp update: `Reload <model> on b<new>?` with Reload and Later.
+    void ask_reload(const std::string& model, const std::string& build);
     /// The memory note under each local model, updated in place with each reading.
     void update_local_rows();
     std::string local_subtitle(const LocalModel& model) const;
@@ -287,11 +291,17 @@ private:
     std::string add_tools_shown_;
     std::shared_ptr<bool> add_tools_alive_;
     void open_settings();
-    // ---- the update notice ----
-    GtkWidget* update_banner_ = nullptr;
-    Gtk::Button update_close_;
-    std::string update_shown_;
-    void refresh_update();
+    // ---- the update card (update_card.cpp, docs/design/updates-models.md §A) ----
+public:
+    /// The card at the foot of the sidebar: a new Mason, its download, Ready to install, or why it couldn't update.
+    /// It hides itself when there is nothing to say. Built once; the shell places it.
+    Gtk::Widget& update_card();
+private:
+    Gtk::Box* update_card_ = nullptr;
+    std::string update_card_shown_;
+    Gtk::ProgressBar* update_progress_ = nullptr;
+    Gtk::Label* update_progress_text_ = nullptr;
+    void refresh_update_card();
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     /// "Run in the background" beside Run here, and the line under it that says what that means.
     Gtk::Button background_{"Run in the background"};

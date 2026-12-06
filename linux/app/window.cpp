@@ -185,6 +185,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     GtkWidget* sidebar_view = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(sidebar_view), sidebar_header);
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(sidebar_view), GTK_WIDGET(sidebar_scroll->gobj()));
+    // The update card sits at the foot of the sidebar.
+    adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(sidebar_view), GTK_WIDGET(update_card().gobj()));
 
     // ---- session page ----
     transcript_.set_margin(24);
@@ -595,39 +597,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
 
     GtkWidget* content_view = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(content_view), header);
-    {
-        // The update notice: "Mason x.y.z is available." with What's new, and a close button that hides it for that
-        // version only. AdwBanner has one button, so the close button sits over its end.
-        update_banner_ = adw_banner_new("");
-        adw_banner_set_button_label(ADW_BANNER(update_banner_), "What's new");
-        gtk_widget_add_css_class(update_banner_, "update-banner");
-        g_signal_connect(update_banner_, "button-clicked", G_CALLBACK(+[](AdwBanner* banner, gpointer self) {
-            auto* window = static_cast<MainWindow*>(self);
-            const std::string url = window->controller_.update_url;
-            if (url.empty()) return;
-            GtkUriLauncher* launcher = gtk_uri_launcher_new(url.c_str());
-            gtk_uri_launcher_launch(launcher, GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(banner))), nullptr, +[](GObject* source, GAsyncResult* result, gpointer) {
-                GError* error = nullptr;
-                gtk_uri_launcher_launch_finish(GTK_URI_LAUNCHER(source), result, &error);
-                if (error) g_error_free(error);
-                g_object_unref(source);
-            }, nullptr);
-        }), this);
-        update_close_.set_icon_name("window-close-symbolic");
-        update_close_.add_css_class("flat");
-        update_close_.add_css_class("circular");
-        update_close_.set_halign(Gtk::Align::END);
-        update_close_.set_valign(Gtk::Align::CENTER);
-        update_close_.set_margin_end(8);
-        update_close_.set_tooltip_text("Hide this notice for this version");
-        gtk_accessible_update_property(GTK_ACCESSIBLE(update_close_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Close", -1);
-        update_close_.set_visible(false);
-        update_close_.signal_clicked().connect([this] { controller_.dismiss_update(); });
-        auto* notice_overlay = Gtk::make_managed<Gtk::Overlay>();
-        gtk_overlay_set_child(notice_overlay->gobj(), update_banner_);
-        notice_overlay->add_overlay(update_close_);
-        adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(notice_overlay->gobj()));
-    }
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(stack_));
     adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(status->gobj()));
 
@@ -848,16 +817,17 @@ void MainWindow::refresh() {
         set_pose(*welcome_pose_, welcome, 148, welcome == pose::first_launch ? "welcome" : "open a project");
     }
     refresh_state();
-    refresh_update();
+    refresh_update_card();
     refresh_add_tools();
     gtk_window_set_title(GTK_WINDOW(window_), session ? (session->title + " · Mason Agent").c_str() : "Mason Agent");
-    model_button_.set_label(controller_.endpoint ? controller_.endpoint_name : "No model running");
+    const Controller::ModelChip chip = controller_.model_chip();
+    model_button_.set_label(chip.state == Controller::ModelChip::State::None ? "No model running" : chip.text);
     std::string doing = "Ready";
     if (controller_.running) doing = controller_.live_status.empty() ? "Working" : controller_.live_status;
     else if (session && session->state != "Ready") doing = session->state + (session->detail.empty() ? "" : " · " + check_words::status_line(session->detail));
     status_left_.set_text(utf8_prefix(replace_all(doing, "\n", " "), 160));
     status_right_.set_text(session ? fs::path(session->workspace).filename().string() + " · " + permission_label(session->ask_only ? Permission::ReadOnly : session->permission) + " · Session saved on this computer" : "Everything stays on this computer");
-    model_button_.set_tooltip_text(controller_.endpoint ? "Running at " + controller_.endpoint->url : "No model is running. Open Models to start one.");
+    model_button_.set_tooltip_text(!chip.reason.empty() ? chip.reason : controller_.endpoint ? "Running at " + controller_.endpoint->url : "No model is running. Open Models to start one.");
     updating_ = false;
 }
 
@@ -1517,7 +1487,7 @@ void MainWindow::refresh_composer() {
     updating_ = true;
     // While a request runs, Enter queues and Steer, Queue and Stop take the room: the Window menu (which cannot change
     // mid-request) gives way, so the request box keeps its width and the side panel stays on screen.
-    composer_hint_.set_text(controller_.running ? "Enter to queue · Ctrl+Shift+Enter in the background" : "Enter to send · Ctrl+Shift+Enter in the background");
+    composer_hint_.set_text(!controller_.held_message.empty() ? Controller::kHeldNote : controller_.running ? "Enter to queue · Ctrl+Shift+Enter in the background" : "Enter to send · Ctrl+Shift+Enter in the background");
     window_button_.set_visible(!controller_.running);
     // Build or Ask follows the session's access; Build remembers what to go back to.
     if (session && !session->ask_only && session->permission != Permission::ReadOnly) build_permission_ = session->permission;

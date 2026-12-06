@@ -46,11 +46,8 @@ Gtk::Widget* spacer() {
 
 /// The llama.cpp build in a runtime path Mason installed (…/llama.cpp/b12716/…), or empty.
 std::string llama_build(const std::string& runtime) {
-    static const std::regex tag("b[0-9]+");
-    for (const fs::path& part : fs::path(runtime)) {
-        if (std::regex_match(part.string(), tag)) return part.string();
-    }
-    return "";
+    const int build = llama::build_of(runtime);
+    return build > 0 ? "b" + std::to_string(build) : "";
 }
 
 /// A full-width row in the action list: an icon, a label and optional muted text at the end.
@@ -365,6 +362,11 @@ void ModelsPage::build_detail() {
             controller_.install_runtime();
             return;
         }
+        // This llama.cpp can't run the model: Update and load installs the newer build first.
+        if (controller_.pick_state(detail_model_->path).kind == Controller::PickState::Kind::NeedsRuntime) {
+            controller_.update_runtime_and_load(detail_model_->path);
+            return;
+        }
         const auto selected = std::find_if(detail_.steps.begin(), detail_.steps.end(), [](const auto& s) { return s.first->get_active(); });
         controller_.start_model(*detail_model_, selected != detail_.steps.end() ? selected->second : detail_context_, detail_cpu_);
     });
@@ -555,8 +557,10 @@ void ModelsPage::update_detail() {
 
     // Start, or set up the runtime first.
     const bool needs_runtime = c.runtime_path.empty() && !model.transformers;
-    detail_.start_label->set_text(needs_runtime ? "Set up runtime" : "Start & connect · " + context_label(tokens));
-    detail_.start->set_sensitive(needs_runtime ? !busy : model.startable() && !running && !starting && !busy);
+    const Controller::PickState pick = c.pick_state(model.path);
+    const bool needs_update = pick.kind == Controller::PickState::Kind::NeedsRuntime, own_too_old = pick.kind == Controller::PickState::Kind::OwnRuntimeTooOld;
+    detail_.start_label->set_text(needs_runtime ? "Set up runtime" : needs_update ? "Update and load" : "Start & connect · " + context_label(tokens));
+    detail_.start->set_sensitive(needs_runtime || needs_update ? !busy : model.startable() && !running && !starting && !busy && !own_too_old);
 
     // Status.
     if (running) {
@@ -571,6 +575,12 @@ void ModelsPage::update_detail() {
     } else if (needs_runtime) {
         set_tone(*detail_.status_dot, Tone::Muted);
         detail_.status->set_text("Needs llama.cpp · " + model.role_label());
+    } else if (needs_update || own_too_old) {
+        set_tone(*detail_.status_dot, Tone::Tight);
+        detail_.status->set_text(pick.text);
+    } else if (c.load_failure_model == model.name && !c.load_failure.empty()) {
+        set_tone(*detail_.status_dot, Tone::Over);
+        detail_.status->set_text("Couldn't load " + model.name + " · " + c.load_failure);
     } else {
         set_tone(*detail_.status_dot, Tone::Good);
         detail_.status->set_text("Ready to start · " + model.role_label());

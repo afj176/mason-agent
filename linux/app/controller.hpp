@@ -20,6 +20,7 @@
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "background.hpp"
+#include "updates.hpp"
 
 namespace mason::app {
 
@@ -55,13 +56,37 @@ public:
     /// "skills", "connectors", "extensions" or "languages".
     sigc::signal<void(const std::string&)> add_tools_requested;
 
-    // ---- update notices ----
-    /// A newer release to tell the user about, and its page; empty when there is none or it was dismissed.
+    // ---- a new Mason (docs/design/updates-models.md §A; the card is update_card.cpp) ----
+    /// A newer release to tell the user about, and its page; empty when there is none or it was put off with Later.
     std::string update_version, update_url;
-    /// Reads the cache, then checks GitHub in the background when a check is due (never more than once a day).
+    enum class UpdateStage { Hidden, Available, Downloading, Ready, Failed };
+    struct UpdateCard {
+        UpdateStage stage = UpdateStage::Hidden;
+        std::string version, notes, reason;
+        int64_t done = 0, total = 0;
+        /// Restart now was pressed while a run works: it restarts when the run ends.
+        bool restart_waiting = false;
+        /// When I quit was chosen: the update installs as Mason closes.
+        bool on_quit = false;
+    };
+    UpdateCard update;
+    /// Reads the cache, then checks GitHub in the background when a check is due (never more than once a day). With
+    /// "Install updates automatically" on, a new release downloads by itself.
     void check_updates();
-    /// Hides the notice for this version only.
+    /// Later: hides the card for this version only.
     void dismiss_update();
+    /// Update / Try again: downloads and verifies the release file for this kind of install. A copy not installed
+    /// from a release opens the release page instead.
+    void start_update();
+    void cancel_update();
+    /// Restart now: installs and reopens Mason, after the run that is working ends.
+    void restart_to_update();
+    /// When I quit: installs as Mason closes.
+    void update_when_quit();
+    /// What's new / Download page.
+    void open_update_page();
+    /// Asks the window to close Mason so the new version can start.
+    sigc::signal<void()> quit_requested;
 
     // ---- running a request ----
     bool running = false;
@@ -240,7 +265,69 @@ public:
     void suggest();
     void fetch(const HubBuild& build, const HubRepository& from);
 
+    // ---- a newer llama.cpp (§B) ----
+    /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
+    std::optional<llama::Release> runtime_update;
+    /// Checks at start and once a day, cached in runtime-check.json.
+    void check_runtime();
+    /// Update llama.cpp: installs the newer build beside the old one, then offers to reload a running model on it.
+    void update_runtime();
+    /// The model to reload on the new build, and that build: the window asks `Reload <model> on b<new>?`.
+    sigc::signal<void(const std::string& model, const std::string& build)> reload_asked;
+    void reload_on_new_runtime();
+    /// The user's own llama-server, or empty to go back to the build Mason manages.
+    void choose_runtime(const std::string& path);
+
+    // ---- a model that needs a newer llama.cpp (§C) ----
+    struct PickState {
+        enum class Kind { Selectable, NeedsRuntime, OwnRuntimeTooOld };
+        Kind kind = Kind::Selectable;
+        /// `Needs a newer llama.cpp · you have b<old>` or `Needs a newer llama.cpp than the one at <folder>`.
+        std::string text;
+    };
+    /// Whether the picker may load this model with the runtime in use.
+    PickState pick_state(const std::string& path) const;
+    /// Update and load: installs the latest llama.cpp, then loads the model.
+    void update_runtime_and_load(const std::string& path);
+
+    // ---- loaded means ready (§D) ----
+    struct ModelChip {
+        enum class State { None, Loading, WarmingUp, Ready, Failed };
+        State state = State::None;
+        std::string text, reason;
+    };
+    /// The title-bar chip: `Loading <model> · <n>%`, `Warming up <model>`, `<model> · local`, `Couldn't load <model>`.
+    ModelChip model_chip() const;
+    /// A model is in use and has answered a real reply.
+    bool model_ready() const;
+    /// Stops a load at once (Cancel in the composer, or Esc in the chip).
+    void cancel_load();
+    /// The message sent while a model loads, held until it is ready, and the words the composer shows meanwhile.
+    std::string held_message;
+    static constexpr const char* kHeldNote = "Your message will send when the model is ready.";
+    /// Why the last load failed, and which model; cleared by the next load.
+    std::string load_failure, load_failure_model;
+    /// The loading percentage from the server log, or -1.
+    int load_percent = -1;
+
 private:
+    /// What the library of the runtime in use can load, read with the model scan.
+    std::shared_ptr<const llama::Library> runtime_library_;
+    std::string runtime_library_path_;
+    /// The update being downloaded, and what Restart now installs.
+    CancelToken update_cancel_;
+    std::thread update_thread_;
+    fs::path update_file_;
+    updates::Kind update_kind_ = updates::Kind::None;
+    /// Installs the downloaded update, and reopens Mason when `relaunch`.
+    bool install_update(bool relaunch);
+    sigc::connection update_wait_, runtime_timer_;
+    /// The model the last runtime update left running on the old build.
+    std::string reload_path_;
+    bool held_in_chat_ = false;
+    /// Runs after a load succeeds: sends a held message and removes older managed builds.
+    void model_ready_now();
+
     /// Runs `work` on the main thread soon. Safe to call from any thread.
     void post(std::function<void()> work);
     void drain();
