@@ -53,7 +53,10 @@ public sealed partial class MainWindow
         {
             if (family != ThemePalette.Current) ApplyThemeFamily(family);
             root.RequestedTheme = theme;
-            foreach (var (name, go) in shots.Append(("appearance", () => { if (appearancePanel != null) appearancePanel.RequestedTheme = theme; appearanceButton?.Flyout?.ShowAt(appearanceButton); })))
+            // Settings opens in the centre now, so it is captured as a page.
+            var settingsShot = Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_ONLY") is { Length: > 0 } listed && !listed.Contains("settings", StringComparison.OrdinalIgnoreCase)
+                ? shots : shots.Append(("settings", () => Navigate("Settings")));
+            foreach (var (name, go) in settingsShot)
             {
                 try { go(); } catch (Exception error) { File.WriteAllText(Path.Combine(folder, name + "-error.txt"), error.ToString()); continue; }
                 await Task.Delay(900);

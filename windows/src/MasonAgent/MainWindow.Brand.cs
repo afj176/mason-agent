@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -172,13 +172,13 @@ public sealed partial class MainWindow
     /// <summary>Kept for call sites: controls take the accent ramp from App.xaml.</summary>
     static T BrandControl<T>(T control) where T : FrameworkElement => control;
 
-    /// <summary>Title bar lockup, sized for the 48 px caption: the app icon and the name in the display face and the theme's text colour.</summary>
+    /// <summary>Title bar lockup for the 40 px caption (thread-first.md §1): the 20 px app icon and the name at 13 semibold.</summary>
     FrameworkElement BrandHeader()
     {
         var name = new TextBlock { Text = "Mason Agent", Style = Token("MasonBody"), VerticalAlignment = VerticalAlignment.Center };
-        name.FontFamily = DisplayFont; name.FontSize = 15; name.FontWeight = Microsoft.UI.Text.FontWeights.Bold;
-        var lockup = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(2, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
-        lockup.Children.Add(AppIconImage(24));
+        name.FontSize = 13; name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var lockup = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+        lockup.Children.Add(AppIconImage(20));
         lockup.Children.Add(name);
         AutomationProperties.SetName(lockup, "Mason Agent");
         ToolTipService.SetToolTip(lockup, "Mason Agent · Make the next move clear.");
