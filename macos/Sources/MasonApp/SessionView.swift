@@ -1,32 +1,7 @@
 import SwiftUI
 import MasonCore
 
-/// One session: the conversation, the composer, and optionally the files it changed.
-struct SessionView: View {
-    @EnvironmentObject var model: AppModel
-    @Binding var showChanges: Bool
-
-    var body: some View {
-        if let session = model.session {
-            HSplitView {
-                VStack(spacing: 0) {
-                    Transcript(session: session)
-                    // The approval card has its own pose, so the status pose steps aside while it shows.
-                    if let pending = model.approval { ApprovalCard(pending: pending) }
-                    else if let run = model.backgroundRun(of: session), let asked = run.status.approval { BackgroundApprovalCard(task: run.task, approval: asked) }
-                    else { StatusPose(session: session) }
-                    Composer(session: session)
-                }
-                .frame(minWidth: 420)
-                if showChanges { ChangesView(session: session).frame(minWidth: 380, idealWidth: 480) }
-            }
-            .navigationTitle(session.title)
-            .navigationSubtitle(URL(fileURLWithPath: session.workspace).lastPathComponent)
-        } else {
-            WelcomeView()
-        }
-    }
-}
+// The thread-first session view lives in Thread.swift; these are the older transcript pieces still used by it.
 
 struct Transcript: View {
     @EnvironmentObject var model: AppModel
@@ -41,7 +16,7 @@ struct Transcript: View {
                     }
                     if session.turns.isEmpty {
                         VStack(spacing: 14) {
-                            PoseImage(pose: .listening, height: 104)
+                            PoseImage(pose: .listening, height: 88)
                             Text("Ask a question about this project, or describe a change.")
                                 .foregroundStyle(.secondary)
                         }
@@ -124,7 +99,7 @@ struct TurnView: View {
                         let good = receipt.verdict == .passed || receipt.verdict == .fixed
                         let quiet = receipt.verdict == .notRun || receipt.verdict == .failingBefore
                         HStack(spacing: 10) {
-                            if !quiet { PoseImage(pose: good ? .runningChecks : .checkFailed, height: 40, meaning: good ? "checks passed" : "a check failed") }
+                            if !quiet { PoseImage(pose: good ? .runningChecks : .checkFailed, height: 28, meaning: good ? "checks passed" : "a check failed") }
                             Label("Verified by Mason: \(receipt.summary)" + (receipt.repairs > 0 ? " · after \(receipt.repairs) repair\(receipt.repairs == 1 ? "" : "s")" : ""),
                                   systemImage: good ? "checkmark.seal.fill" : quiet ? "minus.circle" : "xmark.seal.fill")
                                 .font(.callout)
@@ -329,7 +304,7 @@ struct ApprovalCard: View {
         let tool = pending.request.tool.replacingOccurrences(of: "_", with: " ")
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
-                PoseImage(pose: .awaitingApproval, height: 70)
+                PoseImage(pose: .awaitingApproval, height: 28)
                 Label("Review \(tool)", systemImage: "hand.raised.fill").font(.headline)
             }
             // Asked by a request in another session: say which, and offer to go there before answering.

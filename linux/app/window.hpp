@@ -19,6 +19,9 @@
 #include "preview.hpp"
 #include "style.hpp"
 #include "models_page.hpp"
+#include "keep.hpp"
+
+#include <set>
 
 namespace mason::app {
 
@@ -92,6 +95,8 @@ public:
 private:
     /// Settings › General: whether Mason checks for a newer release once a day.
     void build_general();
+    /// Settings › When Mason changes files: the default for new sessions, and committing after each run.
+    void build_changes();
     GtkWidget* updates_row_ = nullptr;
     /// Shows a file's text, read-only.
     void show_text(const std::string& title, const std::string& path, const std::string& text);
@@ -157,11 +162,88 @@ private:
     void show_palette();
     void open_palette_item(const PaletteItem& item);
     Gtk::Widget* turn_widget(const Turn& turn, const std::vector<Activity>& activities, bool live);
-    /// The checks card (checks_card.cpp, docs/design/run-screen.md §1). `key` keeps its "Show N more" open across rebuilds.
-    Gtk::Widget* checks_card(const check_words::Card& card, int caught, const std::string& key);
-    std::set<std::string> checks_expanded_;
     Gtk::Widget* activity_widget(const Activity& activity);
     Gtk::Widget* answer_widget(const std::string& text);
+
+    // ---- the thread-first window (docs/design/thread-first.md) ----
+    /// The centre: "session" (a session, or the new-session screen), "chat", "models" or "settings".
+    void show_center(const std::string& page);
+    std::string center_ = "code";
+    /// The sidebar: New session, Search, Models; one group per project with its sessions, then Chats; Add project and
+    /// Settings at the foot. Folds to a 52 px rail while the review panel is open, or when the user folds it.
+    Gtk::ListBox nav_, foot_;
+    Gtk::Box sidebar_box_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Widget* models_dot_ = nullptr;
+    bool rail_ = false, rail_chosen_ = false;
+    void set_rail(bool rail);
+    Gtk::Button rail_toggle_;
+    void new_session_here();
+    /// The title bar's model chip: a dot and "<model> · local".
+    Gtk::Box model_chip_box_{Gtk::Orientation::HORIZONTAL, 6};
+    Gtk::Widget* model_dot_ = nullptr;
+    Gtk::Label model_chip_label_;
+    void refresh_model_chip();
+    /// `Why?` beside a model that couldn't load, and the reason it opens.
+    Gtk::MenuButton model_why_;
+    Gtk::Label model_why_text_;
+    /// While a model loads: `Your message will send when the model is ready.` and Cancel, over the request box.
+    Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label held_text_;
+    /// The session header (48 px): title, "<project> · <branch>", Changes +N, Preview and ⋯.
+    Gtk::Box session_header_{Gtk::Orientation::HORIZONTAL, 10};
+    Gtk::Label header_title_, header_where_, header_added_;
+    Gtk::Button header_changes_, header_preview_;
+    Gtk::MenuButton header_more_;
+    std::string header_shown_;
+    void refresh_header();
+    void rename_session();
+    /// The thread and request box columns: 720 px, 520 px while the side panel is open.
+    GtkWidget* thread_clamp_ = nullptr;
+    GtkWidget* composer_clamp_ = nullptr;
+    /// The new-session screen: an 88 px pose, "What should we build in <project>?", the request box and suggestions.
+    Gtk::Box new_hero_{Gtk::Orientation::VERTICAL, 14};
+    Gtk::Label new_title_;
+    Gtk::Box new_suggestions_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Box new_top_, new_bottom_;
+    Gtk::MenuButton project_chip_;
+    Gtk::Popover project_popover_;
+    Gtk::Box project_list_{Gtk::Orientation::VERTICAL, 2};
+    void fill_project_list();
+    int new_screen_ = -1;  ///< 1 while the new-session screen shows, 0 while the thread does, -1 before either.
+    /// One request in the thread: the request bubble, the folded "Worked …" line, the reply and the result card.
+    Gtk::Widget* worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live);
+    Gtk::Widget* result_card(const Turn& turn, const std::vector<Activity>& activities);
+    Gtk::Widget* try_items(const Turn& turn);
+    std::set<std::string> worked_open_;
+    /// Acts on a result card's button.
+    void card_action(const std::string& action, const Turn& turn, const check_words::Result& result);
+    /// Opens the side panel on a tab: "changes", "website" (Preview), "files", "moments" or "plan".
+    void open_panel(const std::string& panel);
+    /// The composer's "+" menu (Notes, Access, Tools, a window, Run in the background) and the "When Mason changes
+    /// files" chip with its menu.
+    Gtk::MenuButton plus_;
+    Gtk::Popover plus_popover_;
+    Gtk::MenuButton changes_chip_;
+    Gtk::Popover changes_popover_;
+    std::array<Gtk::CheckButton*, 3> mode_checks_{};
+    Gtk::Switch commit_switch_;
+    Gtk::MenuButton comments_pill_;
+    Gtk::Popover comments_popover_;
+    Gtk::Box comments_list_{Gtk::Orientation::VERTICAL, 4};
+    void build_changes_chip();
+    void refresh_changes_chip();
+    // ---- the review panel (review_panel.cpp, docs/design/thread-first.md §3) ----
+    Gtk::Stack side_stack_;
+    Gtk::Box review_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Box review_files_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Box review_file_{Gtk::Orientation::VERTICAL, 0};
+    std::string review_path_;    ///< The file shown, or empty for the first.
+    std::string review_shown_;
+    std::string comment_at_;     ///< The line with an open comment box: "<path>|<kind>|<number>".
+    void refresh_review();
+    void review_step(int step);
+    /// Asks Mason to fix the thing a line comment says, now, or with the next message while a run is going.
+    void ask_to_fix(const std::string& path, const DiffLine& row, const std::string& note);
     Gtk::Widget* approval_widget(const ApprovalRequest& request);
     /// A background run's "Needs your OK": named for the run, with Allow, Deny and Go to it when another session is in view.
     Gtk::Widget* background_approval_widget(const BackgroundTask& task, const TaskStatus& status, bool in_view);
@@ -171,8 +253,6 @@ private:
     AdwToastOverlay* toasts_ = nullptr;
     AdwViewStack* stack_ = nullptr;
     GtkWidget* split_ = nullptr;
-    Gtk::Label status_left_, status_right_;
-    Gtk::Label composer_hint_;
 
     Gtk::ListBox sidebar_;
     Gtk::Box transcript_{Gtk::Orientation::VERTICAL, 18};
@@ -232,18 +312,10 @@ private:
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     /// "Run in the background" beside Run here, and the line under it that says what that means.
     Gtk::Button background_{"Run in the background"};
-    /// The request box's control row (docs/design/run-screen.md §3): Build/Ask, model, Access and Tools, a flexible gap,
-    /// then Background and Send, every control 32 px high. Under 640 px the four choices fold into a 2 x 2 grid and the
-    /// actions take a row of their own.
+    /// Build or Ask, a segmented control in the request box's row.
     Gtk::ToggleButton build_mode_{"Build"}, ask_mode_{"Ask"};
     Permission build_permission_ = Permission::ReviewEdits;  ///< What Build goes back to after Ask.
-    Gtk::Grid controls_, choices_;
-    Gtk::Box actions_{Gtk::Orientation::HORIZONTAL, 8};
-    int folded_ = -1;  ///< 1 when the row is folded, 0 when not, -1 before the first layout.
-    void arrange_composer(bool folded);
-    /// The quiet footer: the keyboard hint, then "Context", a 70 x 4 bar and the count.
-    Gtk::Label context_word_{"Context"}, context_count_;
-    Gtk::ProgressBar context_bar_;
+    Gtk::Label context_count_;  ///< "16k / 32k" in the request box's row.
     int context_window_ = 0;  ///< The model's context window, when the latest run reported it.
     /// Asks, once per project without Git, whether to initialise one or run in the project folder.
     void ask_git(const std::string& text);
@@ -328,18 +400,6 @@ private:
     Gtk::Label* live_label_ = nullptr;  ///< Shows the model's streamed words; owned by the transcript and reset when it is rebuilt.
     /// The welcome page's pose: first launch until a project exists, then the open-project pose.
     PoseView* welcome_pose_ = nullptr;
-    std::string welcome_shown_;
-    /// The session's state row above the request box: a pose for the state, and the state in words.
-    Gtk::Box state_row_{Gtk::Orientation::HORIZONTAL, 10};
-    PoseView* state_pose_ = nullptr;
-    Gtk::Label state_label_;
-    /// How the latest request ended: the ending's glyph and headline in its tone, in front of the status text.
-    Gtk::Label ending_pill_;
-    /// While a request runs: what Mason caught, the checks and the speed, at the end of the status line.
-    Gtk::Label live_strip_;
-    std::string state_shown_;
-    sigc::connection restored_timer_;
-    void refresh_state();
 
     // ---- Notes (notes_tray.cpp): a tab on the request box, and the tray that slides up from behind it ----
     Gtk::Overlay conversation_overlay_;
@@ -385,6 +445,11 @@ private:
     Gtk::Widget* suggestion_widget(const std::string& text);
     bool updating_ = false;
     std::string sidebar_shown_, transcript_shown_, changes_shown_;
+    /// Whether each session waits for review, by session id: the fingerprint it was read for, and the answer.
+    std::map<std::string, std::pair<std::string, bool>> review_cache_;
+    bool has_review_cached(const Session& item);
+    /// The latest request showed a result card, so no ending card follows it.
+    bool last_card_ = false;
 };
 
 }  // namespace mason::app

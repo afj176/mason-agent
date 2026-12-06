@@ -24,6 +24,7 @@
 #include "agent.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
+#include "keep.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
@@ -6205,8 +6206,8 @@ static void test_check_words() {
         "mason-chat-2ab9a710f231");
     std::vector<words::Row> rows;
     for (const words::Group& group : card.groups) rows.insert(rows.end(), group.rows.begin(), group.rows.end());
-    // A run that passed its checks but needs verification says so instead of celebrating.
-    CHECK(card.headline == "Works, but take a look" && card.subline == "3 checks passed · the extra review couldn't run on this page" && card.tone == words::Tone::Look);
+    // The headline comes from the checks, never from the session's state on its own (docs/design/thread-first.md §4).
+    CHECK(card.headline == "All 3 checks passed" && card.tone == words::Tone::Good);
     // Rows say what was checked and how, and a repeated check shows once.
     CHECK(rows.size() == 3 && rows[0].what == "Heading reads “About”" && rows[0].how == "Opened about.html in Chromium · desktop width" && rows[1].what == "Page says “Made with Mason”");
     // A model's look is named plainly, never by its served alias.
@@ -6437,13 +6438,222 @@ static void test_models_page_coding_test() {
     }
 }
 
+// The result card and its honest status (docs/design/thread-first.md §4): the headline comes only from the checks, a
+// requirement with no automatic check is for you to try, Mason's own page checks count, and nothing says "0/5".
+static void test_honest_status() {
+    namespace words = check_words;
+    const auto page_check = [](const std::string& page, const std::string& state, const std::string& result) {
+        Activity activity;
+        activity.tool = "check_page";
+        activity.subject = page;
+        activity.state = state;
+        activity.result = result;
+        return activity;
+    };
+    words::RunFacts six;
+    six.files = 6;
+    six.added = 620;
+    six.undecided = 6;
+
+    // Only for-you-to-try items: never failed, never "0 passed".
+    Turn untried;
+    untried.request = "Make each page feel like its part of the Earth, and make it fun";
+    DerivedReceipt nothing;
+    nothing.unverified = {"Make each page feel like its part of the Earth", "make it fun"};
+    untried.checks = nothing;
+    std::optional<words::Result> card = words::result(untried, {}, six);
+    CHECK(card && card->outcome == words::Outcome::Couldnt && card->headline == "Couldn't check this one" && card->failed == 0 &&
+          card->count == "Nothing here had an automatic check · 2 for you to try" && card->actions == std::vector<std::string>{"Open preview"} && card->pose == "running-checks");
+    CHECK(card->files == "6 files +620 −0" && card->rows.size() == 2 && card->rows[0].mark == words::Mark::ToTry && card->rows[0].how == "Try it");
+    CHECK(words::result_text(*card).find("0 passed") == std::string::npos && words::result_text(*card).find("0/") == std::string::npos);
+
+    // Mason's own page checks count: one row per page, newest result wins; clicks say how many were tried.
+    const std::vector<Activity> steps = {
+        page_check("atmosphere.html", "failed", "FAILED: atmosphere.html\n1. click Next: FAILED (nothing on the page matches)"),
+        page_check("atmosphere.html", "completed", "PASSED: atmosphere.html\n1. click Next: ok\n2. click Next: ok\nWhat the page shows:\n  Layers"),
+        page_check("index.html", "completed", "PASSED: index.html  ·  title: Earth\nWhat the page shows:\n  Home"),
+        page_check("biosphere.html", "running", ""),
+    };
+    const std::vector<words::ResultRow> rows = words::page_rows(steps);
+    CHECK(rows.size() == 2 && rows[0].what == "Clicking “Next” works" && rows[0].how == "2 clicks tried" && rows[0].mark == words::Mark::Passed);
+    CHECK(rows[1].what == "index.html opens with no errors" && rows[1].how == "browser");
+    card = words::result(untried, steps, six);
+    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->count == "2 checked · 2 for you to try" && card->primary &&
+          card->actions == std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"} && card->pose == "ready-to-review");
+    // A failing page check is a failed row, with what was expected and what was seen.
+    const std::vector<Activity> broken = {page_check("biosphere.html", "failed", "FAILED: biosphere.html\n1. click Desert: ok\nScript errors:\n  TypeError: climate is undefined\nWhat the page shows:\n  Tundra"),
+                                          page_check("index.html", "completed", "PASSED: index.html")};
+    card = words::result(untried, broken, six);
+    CHECK(card && card->outcome == words::Outcome::Failed && card->headline == "1 check failed" && card->count == "1 passed" && card->actions == std::vector<std::string>{"Fix it", "Review anyway"} &&
+          card->pose == "needs-attention");
+    CHECK(card->rows[0].mark == words::Mark::Failed && card->rows[0].saw && card->rows[0].saw->find("climate is undefined") != std::string::npos && card->rows[0].expected);
+
+    // Keep automatically: "Kept N files" with See changes and Undo run; a request's checks and tried items count.
+    Turn built;
+    built.request = "Add a heading \"About\", and make it look calm";
+    DerivedReceipt receipt;
+    receipt.results = {{DerivedCheck{1, "About", "browser_heading", "about.html", "", "About", {}, ""}, "passed", ""}};
+    receipt.unverified = {"make it look calm"};
+    built.checks = receipt;
+    words::RunFacts kept;
+    kept.files = 2;
+    kept.mode = "keep";
+    kept.undecided = 2;
+    card = words::result(built, {}, kept);
+    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 2 files" && card->count == "1 checked · 1 for you to try" && card->actions == std::vector<std::string>{"See changes", "Undo run"});
+    built.looked_right = {"make it look calm"};
+    card = words::result(built, {}, kept);
+    CHECK(card && card->count == "2 checked" && card->to_try == 0);
+    // Review when done, every file decided: it reads as kept.
+    words::RunFacts decided;
+    decided.files = 2;
+    decided.kept = 1;
+    decided.undone = 1;
+    card = words::result(built, {}, decided);
+    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 1 file");
+    // No files changed; and an answer that changed and checked nothing gets no card at all.
+    Turn answered;
+    answered.request = "What does this do?";
+    CHECK(!words::result(answered, {}, words::RunFacts{}));
+    card = words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, words::RunFacts{});
+    CHECK(card && card->outcome == words::Outcome::Nothing && card->headline == "Nothing changed" && card->pose == "connected");
+    // An Ask request gets no card.
+    words::RunFacts asking;
+    asking.ask_only = true;
+    CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, asking));
+
+    // The detail's raw counts never reach the status line.
+    CHECK(words::status_line("0/5 feature checks passed.").find("0/5") == std::string::npos && words::status_line("0/5 feature checks passed.").find("0 ") == std::string::npos);
+    CHECK(words::status_line("0 feature checks passed. Mason stopped a loop.") == "Mason stopped a loop");
+    CHECK(words::reason("3/5 feature checks passed. The page did not load.") == "the page did not load");
+    // The old card counts a for-you-to-try requirement neither as failed nor as checked.
+    DerivedReceipt only_try;
+    only_try.unverified = {"It feels right"};
+    const words::Card old = words::build(only_try, {"It feels right"}, "Completed", "", false);
+    CHECK(old.total == 0 && old.failed == 0 && old.headline.find("0") == std::string::npos);
+
+    // verify_acceptance reads as "Checked the request" in Moments.
+    Activity acceptance;
+    acceptance.tool = "verify_acceptance";
+    acceptance.state = "completed";
+    CHECK(scenes::label(scenes::group({acceptance}).back(), {acceptance}) == "Checked the request");
+}
+
+// Keeping and undoing (docs/design/thread-first.md §4): Keep, Keep all, Undo of a file, of one part and of a run, each
+// leaving a file the user changed since alone; decisions saved with the session; and "When Mason changes files".
+static void test_keep_and_undo() {
+    Sandbox box;
+    SessionStore store(box.home);
+    Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+    const std::string before = "def add(a, b):\n    return a - b\n\n\n\n\n\ndef greet():\n    return 'hi'\n";
+    const std::string after = "def add(a, b):\n    return a + b\n\n\n\n\n\ndef greet():\n    return 'hello'\n";
+    box.write("calc.py", after);
+    box.write("new.txt", "made by Mason\n");
+    box.write("notes.md", "two\n");
+    Turn first;
+    first.request = "Fix add and greet, and make a note";
+    first.changes = {FileChange{"calc.py", before, after}, FileChange{"new.txt", std::nullopt, "made by Mason\n"}};
+    Turn second;
+    second.request = "Rewrite the notes";
+    second.changes = {FileChange{"notes.md", std::string("one\n"), "two\n"}};
+    session.turns = {first, second};
+
+    std::vector<keep::File> files = keep::files(session, box.home);
+    CHECK(files.size() == 3 && files[0].path == "calc.py" && files[0].added == 2 && files[0].removed == 2 && files[1].created && files[0].state.empty());
+    CHECK(keep::tally(files) == "0 kept · 0 undone · 3 to go. Nothing is final until you commit.");
+
+    // Parts: two functions, each its own part with a header that says what it is.
+    const std::vector<keep::Hunk> parts = keep::hunks(before, after);
+    CHECK(parts.size() == 2 && parts[0].title == "Function add · line 2" && parts[1].title == "Function greet · line 9");
+
+    // Keep marks the change decided and touches nothing.
+    CHECK(keep::keep_file(session, box.home, "notes.md").ok() && box.read("notes.md") == "two\n");
+    // Undo this part: only the greet part goes back.
+    keep::Outcome done = keep::undo_part(session, box.home, "calc.py", 1);
+    CHECK(done.ok() && box.read("calc.py") == "def add(a, b):\n    return a + b\n\n\n\n\n\ndef greet():\n    return 'hi'\n" && done.message == "Undid “Function greet” in calc.py.");
+    files = keep::files(session, box.home);
+    CHECK(files[0].added == 1 && keep::hunks(files[0].before, *files[0].after).size() == 1);
+    // A file the user changed since is a conflict and is left alone, with a plain message.
+    box.write("calc.py", "def add(a, b):\n    return 0\n");
+    done = keep::undo_file(session, box.home, "calc.py");
+    CHECK(!done.ok() && done.message == "calc.py changed after Mason edited it, so it was left alone." && box.read("calc.py") == "def add(a, b):\n    return 0\n");
+    box.write("calc.py", *files[0].after);
+    // Undo file puts it back as before the session; a file Mason created is removed.
+    CHECK(keep::undo_file(session, box.home, "calc.py").ok() && box.read("calc.py") == before);
+    CHECK(keep::undo_file(session, box.home, "new.txt").ok() && !fs::exists(box.project / "new.txt"));
+    files = keep::files(session, box.home);
+    CHECK(files[0].state == "undone" && files[1].state == "undone" && files[2].state == "kept");
+    CHECK(keep::tally(files) == "1 kept · 2 undone · 0 to go. Nothing is final until you commit.");
+    CHECK(!keep::has_review(session, box.home));
+
+    // Decisions are saved with the session.
+    session.changes_mode = "review";
+    session.commit_after_run = true;
+    const Session reread = session_from_json(to_json(session));
+    CHECK(reread.decisions.size() == 3 && reread.changes_mode == "review" && reread.commit_after_run == std::optional<bool>(true));
+    CHECK(keep::files(reread, box.home)[2].state == "kept");
+
+    // A later change to a kept file asks again.
+    Turn third;
+    third.request = "Add three";
+    third.changes = {FileChange{"notes.md", std::string("two\n"), "two\nthree\n"}};
+    session.turns.push_back(third);
+    box.write("notes.md", "two\nthree\n");
+    CHECK(keep::files(session, box.home)[2].state.empty() && keep::has_review(session, box.home));
+    CHECK(keep::keep_all(session, box.home).done == std::vector<std::string>{"notes.md"});
+
+    // Undo run: the request-level undo for one run's card; a file changed since is left alone.
+    box.write("notes.md", "two\nthree\nmine\n");
+    done = keep::undo_run(session, box.home, session.turns.back().id);
+    CHECK(!done.ok() && done.conflicts == std::vector<std::string>{"notes.md"} && session.turns.back().undone && box.read("notes.md") == "two\nthree\nmine\n");
+    box.write("notes.md", "two\n");
+    done = keep::undo_run(session, box.home, session.turns[1].id);
+    CHECK(done.ok() && box.read("notes.md") == "one\n" && session.turns[1].undone && done.message == "Undid the run: put back 1 file.");
+
+    // When Mason changes files: Ask is the review-edits permission; Review and Keep let edits land.
+    Session other = store.create(box.project.string(), Permission::ReviewEdits);
+    CHECK(keep::mode_of(other, box.home) == keep::Mode::Ask);
+    keep::set_mode(other, keep::Mode::Keep);
+    CHECK(other.permission == Permission::WorkspaceEdits && keep::mode_of(other, box.home) == keep::Mode::Keep);
+    other.permission = Permission::Auto;
+    keep::set_mode(other, keep::Mode::Review);
+    CHECK(other.permission == Permission::Auto);
+    keep::set_mode(other, keep::Mode::Ask);
+    CHECK(other.permission == Permission::ReviewEdits);
+    // The default comes from Settings.
+    keep::save_defaults(box.home, {keep::Mode::Keep, true});
+    Session fresh = store.create(box.project.string(), Permission::WorkspaceEdits);
+    CHECK(keep::mode_of(fresh, box.home) == keep::Mode::Keep && keep::commits(fresh, box.home));
+    // The CLI's /changes.
+    CHECK(keep::command("review", fresh, box.home) == "When Mason changes files: Review when done. Edits land, then you keep or undo each file." && fresh.changes_mode == "review");
+    CHECK(keep::command("commit off", fresh, box.home) == "Also commit after each run: off." && !keep::commits(fresh, box.home));
+    CHECK(keep::command("nonsense words here", fresh, box.home) == keep::kHelp);
+    CHECK(keep::command("", session, box.home).find("Nothing is final until you commit.") != std::string::npos);
+
+    // Through the agent: the turn says when it started and ended, and "Also commit after each run" commits.
+    if (shell::run("git --version", Workspace(box.project.string()), false, 10).exit_code == 0) {
+        Sandbox repo;
+        shell::run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m start", Workspace(repo.project.string()), false, 20);
+        shell::run("git config user.email t@t && git config user.name t", Workspace(repo.project.string()), false, 20);
+        SessionStore repo_store(repo.home);
+        Session committing = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
+        committing.commit_after_run = true;
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "hello.txt"}, {"content", "hello\n"}}), say("Done.")};
+        Agent(repo_store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(committing, "Say hello in a file");
+        const CommandResult log = shell::run("git log --oneline -1 --name-only", Workspace(repo.project.string()), false, 20);
+        CHECK(log.output.find("Say hello in a file") != std::string::npos && log.output.find("hello.txt") != std::string::npos);
+        CHECK(!committing.turns.back().started.empty() && !committing.turns.back().finished.empty());
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},

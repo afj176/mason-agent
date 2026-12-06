@@ -919,7 +919,7 @@ Gtk::Widget* empty_moments(bool running) {
     page->set_halign(Gtk::Align::CENTER);
     page->set_vexpand(true);
     page->set_margin_top(24);
-    page->append(*pose_picture(running ? pose::planning : pose::reading, 132, running ? "planning the first step" : "waiting to read the project"));
+    page->append(*pose_picture(running ? pose::planning : pose::reading, 88, running ? "planning the first step" : "waiting to read the project"));
     auto* title = Gtk::make_managed<Gtk::Label>(running ? "Working out the first step" : "Moments show up here");
     title->add_css_class("moments-empty-title");
     title->set_wrap(true);
@@ -970,91 +970,6 @@ void MainWindow::show_moments(const std::string& location) {
     else refresh_changes();
 }
 
-void MainWindow::refresh_surface() {
-    const Session* session = controller_.session();
-    const bool running = controller_.running;
-    const bool home = panel_ == "moments" && activity_scene_.empty();
-    // What the latest run made, each with the id of the call that made it.
-    std::vector<std::pair<scenes::Made, std::string>> made;
-    if (session) {
-        std::vector<Activity> activities = session->activities;
-        if (running) activities.insert(activities.end(), controller_.live_activities.begin(), controller_.live_activities.end());
-        for (const scenes::Made& item : scenes::made_so_far(activities, scenes::request_start(*session), scenes::kept_changes(*session))) made.emplace_back(item, activities[item.activity].id);
-    }
-    std::string print = panel_ + (home ? "|home|" : "|back|") + (running ? "run|" : "idle|") + (session ? session->id : "");
-    for (const auto& [item, call] : made) print += "|" + item.label + item.target + call + (item.created ? "+" : "");
-    if (print == surface_shown_) return;
-    surface_shown_ = print;
-    clear(surface_);
-
-    // Left: Moments itself, or the way back to it from anything else.
-    if (home) {
-        auto* title = Gtk::make_managed<Gtk::Label>("Moments");
-        title->add_css_class("surface-title");
-        surface_.append(*title);
-        if (running) {
-            auto* live = pill("● Live", "ready");
-            live->set_tooltip_text("Showing each step as it happens");
-            surface_.append(*live);
-        }
-    } else {
-        auto* back = Gtk::make_managed<Gtk::Button>("← Moments");
-        back->add_css_class("surface-back");
-        back->set_valign(Gtk::Align::CENTER);
-        back->set_tooltip_text("Back to Moments");
-        gtk_accessible_update_property(GTK_ACCESSIBLE(back->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Back to Moments", -1);
-        back->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { show_moments(""); }); });
-        surface_.append(*back);
-    }
-
-    // Middle: the shelf. The other panels, the shown one outlined, then what the latest run made.
-    auto* shelf = row(6);
-    const auto chip = [shelf](const std::string& label, bool selected, const std::string& tip, const std::function<void()>& show, bool made_here) {
-        auto* button = Gtk::make_managed<Gtk::Button>();
-        // Clipped here rather than ellipsized, so a chip keeps its width and the shelf scrolls instead of squeezing it.
-        button->set_child(*Gtk::make_managed<Gtk::Label>(clip(label, 24)));
-        button->add_css_class("shelf-chip");
-        if (made_here) button->add_css_class("shelf-made");
-        if (selected) button->add_css_class("shelf-selected");
-        button->set_valign(Gtk::Align::CENTER);
-        button->set_tooltip_text(tip);
-        gtk_accessible_update_property(GTK_ACCESSIBLE(button->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ((selected ? "Showing " : "Show ") + label).c_str(), -1);
-        button->signal_clicked().connect([show] { Glib::signal_idle().connect_once(show); });
-        shelf->append(*button);
-    };
-    const std::vector<std::array<std::string, 3>> panels = {
-        {"changes", "Changes", "The files this session changed"},
-        {"plan", "Plan", "Milestones: the steps of the work, the files each covers and how each is checked"},
-        {"files", "Files", "The project's files, to read"},
-        {"website", "Website", "The project's pages: look at one, and pick an element to tell Mason about"},
-    };
-    for (const auto& panel : panels) {
-        const std::string id = panel[0];
-        chip(panel[1], panel_ == id, panel[2], [this, id] {
-            panel_ = id;
-            changes_shown_.clear();
-            refresh_changes();
-        }, false);
-    }
-    for (const auto& [item, call] : made) {
-        const std::string target = item.target;
-        if (item.page) chip(item.label, false, "Open " + target, [this, target] { show_page(target); }, true);
-        else if (item.created) chip(item.label, false, "Open " + target + ", which this run created", [this, target] { show_file(target, 1); }, true);
-        else {
-            const std::string location = call + "|" + scenes::normalize(target);
-            chip(item.label, false, "Show what this run changed in " + target, [this, location] { show_moments(location); }, true);
-        }
-    }
-    auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-    scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::NEVER);
-    scroll->set_propagate_natural_height(true);
-    scroll->set_hexpand(true);
-    scroll->set_child(*shelf);
-    scroll->add_css_class("surface-shelf");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(scroll->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Panels, and what this run made", -1);
-    surface_.append(*scroll);
-}
-
 void MainWindow::refresh_activity() {
     const Session* session = controller_.session();
     const bool running = controller_.running;
@@ -1095,7 +1010,7 @@ void MainWindow::refresh_activity() {
         refresh_changes();
     };
     open.settings = [this](const std::string& section) {
-        adw_view_stack_set_visible_child_name(stack_, "settings");
+        show_center("settings");
         settings_.show_section(section);
     };
     open.moment = [this](const std::string& location) { show_moments(location); };

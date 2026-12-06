@@ -393,6 +393,9 @@ void Controller::new_session(const std::string& folder) {
             }
         }
         Session created = store_->create(workspace.root(), current ? current->permission : Permission::ReviewEdits);
+        // A new session follows Settings for when Mason changes files (docs/design/thread-first.md §5).
+        mason::keep::set_mode(created, mason::keep::defaults(store_->home()).mode);
+        store_->save(created);
         replace(created);
         selection = created.id;
     } catch (const std::exception& error) {
