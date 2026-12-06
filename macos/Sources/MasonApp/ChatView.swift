@@ -69,7 +69,7 @@ struct ChatView: View {
                                     ChatStepRow(step: step).messageBody()
                                 }
                                 HStack(spacing: 8) {
-                                    PoseImage(pose: .planning, height: 34, meaning: "working on the answer")
+                                    PoseImage(pose: .planning, height: 20, meaning: "working on the answer")
                                     if model.chatLive.isEmpty { ProgressView().controlSize(.small); Text("Thinking").foregroundStyle(.secondary) }
                                 }
                                 if !model.chatLive.isEmpty {
@@ -78,15 +78,16 @@ struct ChatView: View {
                             }
                             Color.clear.frame(height: 1).id("end")
                         }
-                        .padding(20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: Size.thread, alignment: .leading)
+                        .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 12)
+                        .frame(maxWidth: .infinity)
                     }
                     .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end") }
                     .onChange(of: model.chatLive) { _, _ in proxy.scrollTo("end") }
                     .onChange(of: model.chatSteps.count) { _, _ in proxy.scrollTo("end") }
                 }
                 if chat.messages.count <= 1, !model.chatRunning {
-                    PoseImage(pose: .listening, height: 104)
+                    PoseImage(pose: .listening, height: 88)
                     Text("Ask anything. With Tools on, Chat can search and read the web, read your skills and use your MCP servers, asking before each new host or call. It cannot read your project, edit files or run commands. Use Code for that.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 60).padding(.bottom, 12)
                 }
@@ -132,9 +133,9 @@ struct ChatView: View {
                 }
             }
             TextEditor(text: $model.chatDraft)
-                .font(.body)
+                .font(.system(size: Size.chat))
                 .focused($focused)
-                .frame(height: 62)
+                .frame(height: 52)
                 .scrollContentBackground(.hidden)
                 .overlay(alignment: .topLeading) {
                     if model.chatDraft.isEmpty {
@@ -157,8 +158,8 @@ struct ChatView: View {
                     Button(role: .cancel) { model.stopChat() } label: { Label("Stop", systemImage: "stop.fill") }
                 } else {
                     Button { model.sendChat() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)).foregroundStyle(Brand.onAccent)
-                            .frame(width: 34, height: 34).background(Brand.accent, in: Circle())
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(Brand.onAccent)
+                            .frame(width: Size.control, height: Size.control).background(Brand.accent, in: RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
                     .disabled(model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.chatAttachments.isEmpty)
@@ -168,11 +169,11 @@ struct ChatView: View {
             }
         }
         .padding(12)
-        .card(radius: 18)
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
-        .frame(maxWidth: 900)
+        .card(radius: 14)
+        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .frame(maxWidth: Size.thread)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 6)
+        .padding(.horizontal, 24).padding(.bottom, 16).padding(.top, 6)
         // The message box takes the keyboard whenever a chat is shown. The short wait lets the pane finish appearing;
         // asking for focus in the same pass as the switch is ignored.
         .task(id: model.chatSelection) {
