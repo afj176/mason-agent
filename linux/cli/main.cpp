@@ -17,6 +17,7 @@
 #include "agent.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
+#include "keep.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
 #include "planning.hpp"
@@ -614,17 +615,34 @@ private:
             for (size_t i = turn->first_activity; i < session_.activities.size(); i++) {
                 if (session_.activities[i].tool == "visual_check" && session_.activities[i].verdict == "yes") judge = session_.activities[i].judge;
             }
-            if (const std::optional<check_words::Card> card = check_words::for_turn(*turn, session_.state, session_.detail, false, judge)) {
-                const std::string tone = card->tone == check_words::Tone::Good ? term::green : card->tone == check_words::Tone::Bad ? term::red : card->tone == check_words::Tone::Look ? term::yellow : term::dim;
+            (void)judge;
+            // The result card (docs/design/thread-first.md §4): the same headline and count line as the app, then the rows.
+            std::vector<Activity> steps(session_.activities.begin() + static_cast<std::ptrdiff_t>(std::min(turn->first_activity, session_.activities.size())), session_.activities.end());
+            check_words::RunFacts facts;
+            for (const keep::File& file : keep::files_of(session_, store_.home(), turn->id)) {
+                facts.files++;
+                facts.added += file.added;
+                facts.removed += file.removed;
+                if (file.state == "kept") facts.kept++;
+                else if (file.state == "undone") facts.undone++;
+                else facts.undecided++;
+            }
+            facts.mode = keep::key(keep::mode_of(session_, store_.home()));
+            facts.ask_only = session_.ask_only || session_.permission == Permission::ReadOnly;
+            if (const std::optional<check_words::Result> card = check_words::result(*turn, steps, facts)) {
+                const std::string tone = card->outcome == check_words::Outcome::Failed ? term::red : card->outcome == check_words::Outcome::Couldnt || card->outcome == check_words::Outcome::Nothing ? term::yellow : term::green;
                 bool first = true;
-                for (const std::string& line : split(check_words::text(*card), '\n')) {
+                for (const std::string& line : split(check_words::result_text(*card), '\n')) {
                     if (first) term::line("  " + paint(tone, line));
                     else if (starts_with(line, "      ")) term::line("  " + paint(term::dim, line));
-                    else if (starts_with(line, "  ✓ ") || starts_with(line, "  ◉ ")) term::line("  " + paint(term::green, line.substr(0, 5)) + line.substr(5));
+                    else if (starts_with(line, "  ✓ ")) term::line("  " + paint(term::green, line.substr(0, 5)) + line.substr(5));
                     else if (starts_with(line, "  ✗ ")) term::line("  " + paint(term::red, line.substr(0, 5)) + line.substr(5));
+                    else if (starts_with(line, "  ○ ")) term::line("  " + paint(term::accent, line.substr(0, 5)) + line.substr(5));
                     else term::line(line.empty() ? std::string() : "  " + line);
                     first = false;
                 }
+                if (card->outcome == check_words::Outcome::Ready) term::line(paint(term::dim, "  /changes keep all · /changes undo <file> · /changes to list them"));
+                else if (card->outcome == check_words::Outcome::Kept) term::line(paint(term::dim, "  /changes undo run puts the run back"));
                 term::line();
             }
         }
@@ -846,7 +864,14 @@ private:
         }
         if (name == "/status") { status(); return true; }
         if (name == "/theme") { theme_command(rest); return true; }
-        if (name == "/diff" || name == "/changes") { diff(rest); return true; }
+        if (name == "/diff") { diff(rest); return true; }
+        if (name == "/changes") {
+            // When Mason changes files, and keeping or undoing what it changed (docs/design/thread-first.md §4–5).
+            const std::string said = keep::command(rest, session_, store_.home());
+            store_.save(session_);
+            for (const std::string& line : split(said, '\n')) term::line("  " + line);
+            return true;
+        }
         if (name == "/undo" || name == "/redo") {
             const bool redo = name == "/redo";
             const std::optional<UndoResult> result = Agent::undo_latest(session_, store_, redo);
@@ -1125,6 +1150,9 @@ private:
             {"/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"},
             {"/diff [path]", "Show what this session changed"},
             {"/undo · /redo", "Put back, or reapply, everything the latest request changed"},
+            {"/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"},
+            {"/changes commit on|off", "Also commit after each run"},
+            {"/changes keep|undo FILE", "Keep or undo one file (also keep all, undo all, undo FILE PART, undo run)"},
             {"/compact", "Replace the conversation so far with a summary to free context"},
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
@@ -2667,7 +2695,12 @@ int main(int argc, char** argv) {
             if (item.turns.empty() != resume) { session = item; break; }
         }
         if (resume && !session) throw Error("No saved session to resume in this folder.");
-        if (!session) session = store.create(workspace.root());
+        if (!session) {
+            session = store.create(workspace.root());
+            // A new session follows Settings for when Mason changes files.
+            keep::set_mode(*session, keep::defaults(store.home()).mode);
+            store.save(*session);
+        }
 
         struct sigaction interrupt {};
         interrupt.sa_handler = on_interrupt;  // no SA_RESTART: a blocked read returns, so the prompt can react
