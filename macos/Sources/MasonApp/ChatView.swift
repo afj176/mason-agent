@@ -119,6 +119,7 @@ struct ChatView: View {
 
     var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine(inset: 2) }
             if !model.chatAttachments.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(model.chatAttachments, id: \.name) { file in

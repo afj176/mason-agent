@@ -363,6 +363,10 @@ struct ThreadComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // While the model loads, a message sent waits and goes when it is ready; Cancel puts it back in the box.
+            if model.modelChip.isLoading || (model.heldMessage.map { !$0.chat } ?? false) {
+                HoldLine()
+            }
             TextEditor(text: $model.draft)
                 .font(.system(size: Size.chat))
                 .focused($focused)
@@ -416,6 +420,26 @@ struct ThreadComposer: View {
         .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, newSession ? 0 : 18)
         .onAppear { focused = true }
         .onChange(of: model.approval == nil) { _, answered in focused = answered }
+    }
+}
+
+/// "Your message will send when the model is ready." with Cancel, at the top of a composer while the model loads.
+struct HoldLine: View {
+    @EnvironmentObject var model: AppModel
+    var inset: CGFloat = 14
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text(ModelChipState.holdLine).lineLimit(1)
+            Spacer(minLength: 6)
+            if model.heldMessage != nil {
+                Button("Cancel") { model.cancelHeldMessage() }.buttonStyle(LinkButtonStyle())
+            }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(Brand.muted)
+        .padding(.horizontal, inset).padding(.top, inset == 14 ? 8 : 0)
     }
 }
 

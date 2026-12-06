@@ -71,35 +71,60 @@ struct LinkButtonStyle: ButtonStyle {
 /// The model chip in the title bar: a dot and `<model> · local`, or the connection name. It opens Models.
 struct TitleModelChip: View {
     @EnvironmentObject var model: AppModel
-
-    var local: Bool {
-        guard let url = model.endpoint.flatMap({ URL(string: $0.url) }), let host = url.host?.lowercased() else { return false }
-        return ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
-    }
-    var text: String {
-        if let busy = model.modelBusy { return busy }
-        guard model.endpoint != nil else { return "No model" }
-        return model.endpointName + (local ? " · local" : "")
-    }
-    var dot: Color { model.modelBusy != nil ? Brand.caution : model.endpoint == nil ? Brand.muted : Brand.success }
+    @State private var showWhy = false
 
     var body: some View {
-        Button { model.pane = .models } label: {
-            HStack(spacing: 6) {
-                Circle().fill(dot).frame(width: 6, height: 6)
-                Text(text).lineLimit(1).truncationMode(.middle)
+        let chip = model.modelChip
+        let failed = chip.reason != nil
+        HStack(spacing: 6) {
+            Button { model.pane = .models } label: {
+                HStack(spacing: 6) {
+                    dot(chip.dot)
+                    Text(chip.text).lineLimit(1).truncationMode(.middle)
+                }
+                .contentShape(Rectangle())
             }
-            .font(.system(size: 12))
-            .foregroundStyle(Brand.muted)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .frame(maxWidth: 320)
-            .background(Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
-            .contentShape(RoundedRectangle(cornerRadius: Size.radius))
+            .buttonStyle(.plain)
+            .help(chip.reason ?? (model.modelReady ? "Running at \(model.endpoint?.url ?? ""). Open Models to choose another." : chip.isLoading ? chip.text : "No model is running. Open Models to start one."))
+            .accessibilityLabel("Model: " + chip.text)
+            if let reason = chip.reason {
+                Button(ModelChipState.why) { showWhy = true }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Brand.critical)
+                    .popover(isPresented: $showWhy) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(chip.text).font(.system(size: Size.ui, weight: .semibold))
+                            Text(reason).font(.system(size: 12)).foregroundStyle(Brand.ink)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            HStack {
+                                Button("Open Models") { showWhy = false; model.pane = .models }.buttonStyle(ShellButtonStyle(primary: true, height: 26))
+                                Button("Dismiss") { showWhy = false; model.dismissModelFailure() }.buttonStyle(ShellButtonStyle(height: 26))
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 320, alignment: .leading)
+                    }
+            }
         }
-        .buttonStyle(.plain)
-        .help(model.endpoint == nil ? "No model is running. Open Models to start one." : "Running at \(model.endpoint?.url ?? ""). Open Models to choose another.")
-        .accessibilityLabel("Model: " + text)
+        .font(.system(size: 12))
+        .foregroundStyle(Brand.muted)
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .frame(maxWidth: 360)
+        .background(failed ? Brand.critical.opacity(0.10) : Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
+    }
+
+    /// The 6 point dot: an accent ring while loading, amber while warming up, green when ready, red when it failed.
+    @ViewBuilder
+    func dot(_ dot: ModelChipState.Dot) -> some View {
+        switch dot {
+        case .none: Circle().fill(Brand.muted.opacity(0.5)).frame(width: 6, height: 6)
+        case .accentRing: Circle().stroke(Brand.accent, lineWidth: 1.5).frame(width: 6, height: 6)
+        case .amber: Circle().fill(Brand.caution).frame(width: 6, height: 6)
+        case .green: Circle().fill(Brand.success).frame(width: 6, height: 6)
+        case .red: Circle().fill(Brand.critical).frame(width: 6, height: 6)
+        }
     }
 }
 
