@@ -44,6 +44,8 @@ public sealed class CodeTurn
     public CodeAcceptancePlan? Acceptance { get; set; }
     /// <summary>The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.</summary>
     public TestProofResult? TestProof { get; set; }
+    /// <summary>The project pages Mason checked in a browser during this request (check_page), newest result per page.</summary>
+    public List<CodePageResult> PageChecks { get; set; } = [];
 }
 public sealed record CodeFollowUp(Guid Id,string Text,bool Steer)
 {
@@ -159,6 +161,10 @@ public sealed class CodeChange
     public string After { get; set; } = "";
     public string AfterHash { get; set; } = "";
     public bool Restored { get; set; }
+    /// <summary>The user's decision on this change (docs/design/thread-first.md §4): null while undecided, then
+    /// <see cref="CodeChangeDecisions.Kept"/> or <see cref="CodeChangeDecisions.Undone"/>. Saved with the session.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Decision { get; set; }
 }
 public sealed class CodeTab
 {
@@ -197,6 +203,10 @@ public sealed class CodeSession
     public bool RecordModelDecisions { get; set; }
     public Guid? Model { get; set; }
     public CodePermission Permission { get; set; } = CodePermission.ReadOnly;
+    /// <summary>When Mason changes files (thread-first.md §5): ask, review or keep. Null reads as the computer default.</summary>
+    public string? ChangesMode { get; set; }
+    /// <summary>Also commit after each run; null reads as the computer default.</summary>
+    public bool? CommitAfterRun { get; set; }
     public CodeNetworkMode Network { get; set; } = CodeNetworkMode.Default;
     // Missing legacy JSON fields retain their original routing; CodeStore.New chooses Recommended.
     public CodeShellKind Shell { get; set; } = CodeShellKind.Direct;
@@ -305,7 +315,9 @@ public sealed partial class CodeStore : IDisposable
         var preferred = Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).OrderByDescending(s => s.Updated).FirstOrDefault();
         var selectedProject = ProjectForWorkspace(scope.Root);
         var shell=selectedProject?.PreferredShell ?? preferred?.Shell ?? CodeShellKind.Recommended;
-        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = CodeNetworkSettings.Computer(SettingsRoot) };
+        var changes = CodeChangesSettings.Read(SettingsRoot);
+        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = CodeNetworkSettings.Computer(SettingsRoot),
+            ChangesMode = changes.Mode, CommitAfterRun = changes.CommitAfterRun };
         Save(session); Sessions.Insert(0, session);
         var project=AddProject(scope.Root); ActivateProject(project.Id,session.Id); return session;
     }

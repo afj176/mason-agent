@@ -12,7 +12,11 @@ public static class CodeCheckWords
     public enum Mark { Passed, Looked, Failed, NotChecked, Pending }
     public enum Tone { Good, Look, Bad, Running, Idle }
 
-    public sealed record Row(Mark Mark, string What, string How, string? Expected, string? Saw, string Details);
+    public sealed record Row(Mark Mark, string What, string How, string? Expected, string? Saw, string Details)
+    {
+        /// <summary>A requirement with no automatic check: for you to try. It never counts as failed.</summary>
+        public bool ToTry { get; init; }
+    }
     public sealed record Group(string Label, List<Row> Rows);
     public sealed record Card(Tone Tone, string Headline, string Subline, int Passed, int Failed, int Total, List<Group> Groups, List<string> Replaced);
 
@@ -131,12 +135,14 @@ public static class CodeCheckWords
             var first = groups.SelectMany(g => g.Rows).First(r => r.Mark == Mark.Failed);
             return (Tone.Bad, $"{failed} of {total} {checks} failed", first.What);
         }
-        if (state is "Needs verification" or "Stopped" or "Blocked" || passed < total)
+        int toTry = groups.Sum(g => g.Rows.Count(r => r.ToTry));
+        if (state is "Needs verification" or "Stopped" or "Blocked" || passed + toTry < total)
         {
             string why = Reason(detail);
             string lead = $"{passed} {(passed == 1 ? "check" : "checks")} passed";
             return (Tone.Look, "Works, but take a look", why.Length > 0 ? lead + " · " + why : lead);
         }
+        if (toTry > 0) return (Tone.Good, passed == 1 ? "1 check passed" : $"{passed} checks passed", CountLine(passed, toTry));
         bool allEdge = groups.SelectMany(g => g.Rows).All(r => r.How.Contains(" in Edge", StringComparison.Ordinal));
         return (Tone.Good, total == 1 ? "The check passed" : $"All {total} checks passed", allEdge ? "In Edge at phone and desktop width" : "Each one ran after the last change");
     }
@@ -149,8 +155,9 @@ public static class CodeCheckWords
         if (detail.Contains("could not design valid independent browser tests", StringComparison.Ordinal)) return "the extra review couldn't run on this page";
         if (detail.Contains("disagree", StringComparison.OrdinalIgnoreCase)) return "the model and Mason's checks disagree";
         if (detail.Contains("kept repeating", StringComparison.Ordinal)) return "Mason stopped a loop";
-        // Drop a leading "N feature checks passed." and keep the next sentence.
-        var text = Regex.Replace(detail, @"^\s*\d+ feature checks? passed\.\s*", "");
+        // Drop a leading "N feature checks passed." (or the older "N/M feature checks passed.") and keep the next sentence.
+        var text = Regex.Replace(detail, @"^\s*\d+(?:/\d+)? feature checks? passed\.?\s*", "");
+        if (Regex.IsMatch(text, @"^See activity( for each result)?\.?$")) return "";
         text = Regex.Replace(text, @"^(Completed|Needs verification)\s*·\s*", "");
         int stop = text.IndexOf(". ", StringComparison.Ordinal);
         if (stop > 0) text = text[..stop];
@@ -165,7 +172,7 @@ public static class CodeCheckWords
         string page = check.Path.TrimStart('.', '/');
         if (result == null)
             return check.Kind == "unverified"
-                ? new Row(Mark.NotChecked, what, "No automatic check for this", null, null, "")
+                ? Untried(check, what)
                 : new Row(running ? Mark.Pending : Mark.NotChecked, what, running ? "Waiting to run" : "Not run yet", null, null, "");
         var detail = result.Detail ?? "";
         if (detail.StartsWith("checked by looking · ", StringComparison.Ordinal))
@@ -177,9 +184,15 @@ public static class CodeCheckWords
         if (result.Passed)
             return new Row(Mark.Passed, what, How(check, detail), null, null, Details(check, detail));
         if (CodeCheckEvidence.Status(check, result) == "Unverified")
-            return new Row(Mark.NotChecked, what, check.Kind == "unverified" ? "No automatic check for this" : NotRunWhy(detail), null, null, "");
+            return check.Kind == "unverified" ? Untried(check, what) : new Row(Mark.NotChecked, what, NotRunWhy(detail), null, null, "");
         return new Row(Mark.Failed, what, How(check, detail), Expected(check), Saw(check, detail), Details(check, detail));
     }
+
+    /// <summary>A requirement with no automatic check is for you to try; one Mason could not plan a check for is a check
+    /// that couldn't run (it is not handed to you as a task).</summary>
+    static Row Untried(AcceptanceCheck check, string what) => check.Expected.StartsWith(CodeAcceptancePlan.PlanningFailed, StringComparison.Ordinal)
+        ? new Row(Mark.NotChecked, what, "Mason couldn't plan a check for this", null, null, "")
+        : new Row(Mark.NotChecked, what, "No automatic check for this", null, null, "") { ToTry = true };
 
     /// <summary>What was checked, as a sentence.</summary>
     public static string What(AcceptanceCheck c)
@@ -289,11 +302,108 @@ public static class CodeCheckWords
     /// "6 checks passed · the extra review couldn't run on this page". Other details are left as they are.</summary>
     public static string StatusLine(string detail)
     {
-        var m = Regex.Match(detail ?? "", @"^\s*(?<n>\d+) feature checks? passed\.\s*(?<rest>.+)$", RegexOptions.Singleline);
-        if (!m.Success) return detail ?? "";
+        detail ??= "";
+        // "Completed · 3 feature checks passed · 2 files changed" (older sessions): say "3 checked".
+        detail = Regex.Replace(detail, @"· (?<n>\d+) feature checks? passed ·", m => "· " + m.Groups["n"].Value + " checked ·");
+        var m = Regex.Match(detail, @"^\s*(?<n>\d+)(?:/(?<m>\d+))? feature checks? passed\.?\s*(?<rest>.*)$", RegexOptions.Singleline);
+        if (!m.Success) return detail;
         int n = int.Parse(m.Groups["n"].Value);
-        string why = Reason(detail!);
-        return $"{n} {(n == 1 ? "check" : "checks")} passed" + (why.Length > 0 ? " · " + why : "");
+        string why = Reason(detail);
+        // Never "0 passed" or "0/5": with nothing passing, the line points at the result card instead.
+        string lead = n == 0 ? "Nothing passed a check yet" : m.Groups["m"].Success ? $"{n} of {m.Groups["m"].Value} checked" : $"{n} {(n == 1 ? "check" : "checks")} passed";
+        return lead + (why.Length > 0 ? " · " + why : "");
+    }
+
+    /// <summary>The result card's count line: "3 checked · 1 for you to try". Zero parts are left out.</summary>
+    public static string CountLine(int checkedCount, int toTry)
+    {
+        var parts = new List<string>();
+        if (checkedCount > 0) parts.Add(checkedCount + " checked");
+        if (toTry > 0) parts.Add(toTry + " for you to try");
+        return parts.Count == 0 ? "No automatic checks" : string.Join(" · ", parts);
+    }
+
+    // ── The result card (docs/design/thread-first.md §2 and §4) ─────────────────────────────────────────────────
+
+    public enum Outcome { Kept, Review, Failed, CouldNotCheck, NothingChanged, Running }
+
+    /// <summary>One run's result: the pose, a headline that comes only from the checks, the count line, the rows and the
+    /// size of the change. The app's card and the CLI's text both read from it.</summary>
+    public sealed record Result(Outcome Outcome, string Pose, string Headline, string CountLine, List<Row> Rows, int Files, int Added, int Removed)
+    {
+        public int Checked => Rows.Count(r => r.Mark is Mark.Passed or Mark.Looked);
+        public int Failed => Rows.Count(r => r.Mark == Mark.Failed);
+        public int ToTry => Rows.Count(r => r.ToTry);
+        /// <summary>The actions for the state, in order; the first is the primary one where the state has one.</summary>
+        public string[] Actions => Outcome switch
+        {
+            Outcome.Kept => ["See changes", "Undo run"],
+            Outcome.Review => ["Review changes", "Keep all", "Undo all", "Commit…"],
+            Outcome.Failed => ["Fix it", "Review anyway"],
+            Outcome.CouldNotCheck => ["Open preview"],
+            _ => []
+        };
+        public bool PrimaryFirst => Outcome is Outcome.Review or Outcome.Failed;
+    }
+
+    /// <summary>Poses by name (the app maps them to images): ready-to-review, needs-attention, running-checks, connected.</summary>
+    public const string PoseReady = "ready-to-review", PoseAttention = "needs-attention", PoseChecking = "running-checks", PoseConnected = "connected";
+
+    /// <summary>The rows of a request: its acceptance checks, Mason's own page checks and its test proof, each once.</summary>
+    public static List<Row> Rows(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, bool running)
+    {
+        var rows = new List<Row>();
+        var seen = new HashSet<string>();
+        void Add(Row row) { if (seen.Add(row.Mark + "\n" + row.What)) rows.Add(row); }
+        foreach (var check in plan?.Checks ?? [])
+            Add(RowFor(check, CodeCheckEvidence.Result(plan!, check), running));
+        foreach (var page in pages ?? [])
+            Add(new Row(page.Passed ? Mark.Passed : Mark.Failed, page.What, page.How, page.Passed ? null : page.Expected, page.Passed ? null : page.Saw, page.Page));
+        if (proof != null) foreach (var row in Tests(proof).Rows) Add(row);
+        return rows;
+    }
+
+    /// <summary>The card for one run. <paramref name="keep"/> is "Keep automatically"; <paramref name="changes"/> are the
+    /// files the run left changed.</summary>
+    public static Result ResultFor(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, string state, string detail, bool running,
+        bool keep, (int Files, int Added, int Removed) changes)
+    {
+        var rows = Rows(plan, pages, proof, running);
+        int passed = rows.Count(r => r.Mark is Mark.Passed or Mark.Looked), failed = rows.Count(r => r.Mark == Mark.Failed), toTry = rows.Count(r => r.ToTry);
+        var notRun = rows.Where(r => r.Mark == Mark.NotChecked && !r.ToTry).ToList();
+        string Files(int n) => n == 1 ? "1 file" : n + " files";
+        if (running) return new(Outcome.Running, PoseChecking, "Working…", passed + failed > 0 ? CountLine(passed, toTry) : "", rows, changes.Files, changes.Added, changes.Removed);
+        if (failed > 0)
+            return new(Outcome.Failed, PoseAttention, failed == 1 ? "1 check failed" : $"{failed} checks failed", passed > 0 ? passed + " passed" : "", rows, changes.Files, changes.Added, changes.Removed);
+        if (changes.Files == 0)
+            return new(Outcome.NothingChanged, PoseConnected, "Nothing changed", "", rows, 0, 0, 0);
+        if (passed == 0 && (notRun.Count > 0 || toTry > 0))
+        {
+            string reason = notRun.Count > 0 ? notRun[0].How : "Nothing here has an automatic check";
+            if (reason == "Not checked automatically") reason = "No browser check could run";
+            return new(Outcome.CouldNotCheck, PoseChecking, "Couldn't check this one", toTry > 0 ? reason + " · " + toTry + " for you to try" : reason, rows, changes.Files, changes.Added, changes.Removed);
+        }
+        return keep
+            ? new(Outcome.Kept, PoseReady, "Kept " + Files(changes.Files), CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed)
+            : new(Outcome.Review, PoseReady, "Ready to review", CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed);
+    }
+
+    /// <summary>The result as text for the CLI: the headline, the count line, then the rows.</summary>
+    public static string Text(Result result)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(result.Headline);
+        if (result.CountLine.Length > 0) sb.Append(" · ").Append(result.CountLine);
+        if (result.Files > 0) sb.Append($"  ({(result.Files == 1 ? "1 file" : result.Files + " files")} +{result.Added} −{result.Removed})");
+        sb.AppendLine();
+        foreach (var row in result.Rows)
+        {
+            string mark = row.Mark switch { Mark.Passed => "✓", Mark.Looked => "◉", Mark.Failed => "✗", Mark.Pending => "…", _ => "·" };
+            sb.AppendLine($"  {mark} {row.What}" + (row.ToTry ? "  (for you to try)" : $"  · {row.How}"));
+            if (row.Expected != null) sb.AppendLine($"      Expected  {row.Expected}");
+            if (row.Saw != null) sb.AppendLine($"      Saw       {row.Saw}");
+        }
+        return sb.ToString().TrimEnd();
     }
 
     static string Sentence(string s)
