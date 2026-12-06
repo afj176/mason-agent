@@ -227,16 +227,28 @@ public enum Hub {
     public static func search(_ query: String) async throws -> [HubModel] {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty, text.count <= 200, let encoded = text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { throw MasonError("Search for 1–200 characters.") }
-        // With expand the API returns only the fields named, so every field the list uses is named.
-        let fields = ["downloads", "likes", "tags", "pipeline_tag", "gated", "gguf", "lastModified"].map { "expand%5B%5D=" + $0 }.joined(separator: "&")
-        guard let list = try await get("models?search=\(encoded)&sort=downloads&direction=-1&limit=40&" + fields) as? [[String: Any]] else { return [] }
-        let models = list.compactMap { item -> HubModel? in
+        guard let list = try await get("models?search=\(encoded)&sort=downloads&direction=-1&limit=40&" + listFields) as? [[String: Any]] else { return [] }
+        let models = parseList(list)
+        return models.filter(\.isGGUF) + models.filter { !$0.isGGUF }
+    }
+
+    // With expand the API returns only the fields named, so every field the list uses is named.
+    static let listFields = ["downloads", "likes", "tags", "pipeline_tag", "gated", "gguf", "lastModified"].map { "expand%5B%5D=" + $0 }.joined(separator: "&")
+
+    static func parseList(_ list: [[String: Any]]) -> [HubModel] {
+        list.compactMap { item -> HubModel? in
             guard let id = item["id"] as? String ?? item["modelId"] as? String else { return nil }
             let gated: Bool = { if let flag = item["gated"] as? Bool { return flag }; return item["gated"] is String }()
             return HubModel(id: id, downloads: item["downloads"] as? Int ?? 0, likes: item["likes"] as? Int ?? 0, tags: item["tags"] as? [String] ?? [], task: item["pipeline_tag"] as? String ?? "", gated: gated,
                             declared: ModelAbilities.parseHub(item), lastModified: item["lastModified"] as? String)
         }
-        return models.filter(\.isGGUF) + models.filter { !$0.isGGUF }
+    }
+
+    /// A publisher's 20 most-downloaded GGUF repositories.
+    public static func byAuthor(_ author: String) async throws -> [HubModel] {
+        guard author.range(of: #"^[A-Za-z0-9_.\-]+$"#, options: .regularExpression) != nil else { throw MasonError("Use a publisher name.") }
+        guard let list = try await get("models?author=\(author)&filter=gguf&sort=downloads&direction=-1&limit=20&" + listFields) as? [[String: Any]] else { return [] }
+        return parseList(list)
     }
 
     /// The repository's GGUF files with sizes and hashes, pinned to its current commit.

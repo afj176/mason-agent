@@ -65,14 +65,26 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertNil(ModelPicks.sized(builds, graphics: 6 * gb))
     }
 
+    func candidate(_ id: String, _ builds: [HubBuild], downloads: Int = 100, tools: Bool = true, thinking: Bool = false) -> PickCandidate {
+        PickCandidate(repository(id, builds, tools: tools, thinking: thinking), downloads: downloads, lastModified: "2026-10-01T00:00:00.000Z")
+    }
+
+    func listed(_ id: String, downloads: Int, modified: String?, tools: Bool = true, gguf: Bool = true, gated: Bool = false) -> HubModel {
+        var declared = DeclaredAbilities(source: "Hugging Face")
+        declared.toolCalls = tools
+        return HubModel(id: id, downloads: downloads, likes: 0, tags: gguf ? ["gguf"] : [], task: "text-generation", gated: gated, declared: declared, lastModified: modified)
+    }
+
     func testThreePicksQuickBalancedCareful() {
-        let repositories = [
-            repository("unsloth/Small-4B-GGUF", [build("s-Q8_0.gguf", 4.5)]),
-            repository("unsloth/Mid-14B-GGUF", [build("m-Q6_K.gguf", 12), build("m-Q8_0.gguf", 15.5)], thinking: true),
-            repository("unsloth/Big-27B-GGUF", [build("b-Q5_K_M.gguf", 19.4), build("b-Q8_0.gguf", 29)], thinking: true),
-            repository("someone/NoTools-GGUF", [build("n-Q4_K_M.gguf", 8)], tools: false),
+        let candidates = [
+            candidate("unsloth/Small-4B-GGUF", [build("s-Q8_0.gguf", 4.5)]),
+            candidate("unsloth/Mid-14B-GGUF", [build("m-Q6_K.gguf", 12), build("m-Q8_0.gguf", 15.5)], downloads: 900, thinking: true),
+            candidate("bartowski/Other-12B-GGUF", [build("o-Q8_0.gguf", 13)], downloads: 300),
+            candidate("unsloth/Big-27B-GGUF", [build("b-Q5_K_M.gguf", 19.4), build("b-Q8_0.gguf", 29)], thinking: true),
+            candidate("someone/NoTools-GGUF", [build("n-Q4_K_M.gguf", 8)], downloads: 5000, tools: false),
+            candidate("someone/TooBig-70B-GGUF", [build("t-Q4_K_M.gguf", 40)], downloads: 9000),
         ]
-        let picks = ModelPicks.choose(repositories, graphics: 24 * gb, memory: 64 * gb)
+        let picks = ModelPicks.choose(candidates, graphics: 24 * gb, memory: 64 * gb)
         XCTAssertEqual(picks.map(\.kind), [.quick, .balanced, .careful])
         XCTAssertEqual(picks.map(\.repository), ["unsloth/Small-4B-GGUF", "unsloth/Mid-14B-GGUF", "unsloth/Big-27B-GGUF"])
         XCTAssertEqual(picks[1].name, "Mid-14B")
@@ -87,9 +99,59 @@ final class ModelsPageTests: XCTestCase {
     }
 
     func testOnePickWhenOnlyOneFits() {
-        let picks = ModelPicks.choose([repository("unsloth/Only-GGUF", [build("o-Q4_K_M.gguf", 5)])], graphics: 24 * gb, memory: 64 * gb)
+        let picks = ModelPicks.choose([candidate("unsloth/Only-GGUF", [build("o-Q4_K_M.gguf", 5)])], graphics: 24 * gb, memory: 64 * gb)
         XCTAssertEqual(picks.map(\.kind), [.balanced])
         XCTAssertTrue(ModelPicks.choose([], graphics: 24 * gb, memory: 64 * gb).isEmpty)
+        let two = ModelPicks.choose([candidate("a/A-4B-GGUF", [build("a-Q8_0.gguf", 4)]), candidate("b/B-9B-GGUF", [build("b-Q8_0.gguf", 9)])], graphics: 24 * gb, memory: 64 * gb)
+        XCTAssertEqual(two.map(\.kind), [.quick, .balanced])
+        XCTAssertEqual(two.map(\.repository), ["a/A-4B-GGUF", "b/B-9B-GGUF"])
+    }
+
+    func testTheUsersOwnFamilyRecordMovesBalancedUp() {
+        let candidates = [
+            candidate("unsloth/Small-4B-GGUF", [build("s-Q8_0.gguf", 4.5)]),
+            candidate("unsloth/Popular-14B-GGUF", [build("p-Q8_0.gguf", 15)], downloads: 900),
+            candidate("unsloth/Qwen9-8B-GGUF", [build("q-Q8_0.gguf", 9)], downloads: 50),
+            candidate("unsloth/Big-27B-GGUF", [build("b-Q5_K_M.gguf", 19.4)]),
+        ]
+        XCTAssertEqual(ModelPicks.choose(candidates, graphics: 24 * gb, memory: 64 * gb)[1].repository, "unsloth/Popular-14B-GGUF")
+        // Qwen9 models here finished 3 of 4 runs: that family comes first.
+        let path = "/models/Qwen9-8B-Q4_K_M.gguf"
+        var record = ModelRecord(name: "Qwen9-8B")
+        record.jobs.coding.runs = 4; record.jobs.coding.completed = 3
+        let families = ModelPicks.familyRecords([LocalModel(name: "Qwen9-8B-Q4_K_M", path: path, bytes: 5 * gb, source: "test")], records: [ModelRecords.key(file: path): record])
+        XCTAssertEqual(families["qwen9"]?.runs, 4)
+        XCTAssertEqual(ModelPicks.choose(candidates, graphics: 24 * gb, memory: 64 * gb, families: families)[1].repository, "unsloth/Qwen9-8B-GGUF")
+        // A family that finished fewer than half its runs does not.
+        var poor = families; poor["qwen9"]?.completed = 1
+        XCTAssertEqual(ModelPicks.choose(candidates, graphics: 24 * gb, memory: 64 * gb, families: poor)[1].repository, "unsloth/Popular-14B-GGUF")
+    }
+
+    func testTheShortlistIsFreshTop30WithToolCalls() {
+        let now = ISO8601DateFormatter().date(from: "2026-12-06T00:00:00Z")!
+        var all = (0..<40).map { listed("p/Model\($0)-GGUF", downloads: 1000 - $0, modified: "2026-06-01T00:00:00.000Z") }
+        all.append(listed("p/Old-GGUF", downloads: 99_999, modified: "2025-11-01T00:00:00.000Z"))
+        all.append(listed("p/Gated-GGUF", downloads: 99_998, modified: "2026-06-01T00:00:00.000Z", gated: true))
+        all.append(listed("p/NotGGUF", downloads: 99_997, modified: "2026-06-01T00:00:00.000Z", gguf: false))
+        all.append(listed("p/Undated-GGUF", downloads: 99_996, modified: nil))
+        all.append(listed("p/Model0-GGUF", downloads: 1000, modified: "2026-06-01T00:00:00.000Z"))
+        all[3] = listed("p/Model3-GGUF", downloads: 997, modified: "2026-06-01T00:00:00Z", tools: false)
+        let shortlist = ModelPicks.shortlist(all, now: now)
+        XCTAssertEqual(shortlist.count, 29, "the 30 most downloaded, less the one without tool calls")
+        XCTAssertEqual(shortlist.first?.id, "p/Model0-GGUF")
+        XCTAssertEqual(shortlist.last?.id, "p/Model29-GGUF")
+        XCTAssertFalse(shortlist.contains { ["p/Old-GGUF", "p/Gated-GGUF", "p/NotGGUF", "p/Undated-GGUF", "p/Model3-GGUF"].contains($0.id) })
+        XCTAssertEqual(ModelPicks.publishers, ["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"])
+    }
+
+    func testPicksAreCachedForADay() {
+        let read = [candidate("unsloth/Only-GGUF", [build("o-Q4_K_M.gguf", 5)], downloads: 7)]
+        let at = Date()
+        XCTAssertNil(ModelPicks.cached(home: home, now: at))
+        ModelPicks.store(read, home: home, at: at)
+        XCTAssertEqual(ModelPicks.cached(home: home, now: at.addingTimeInterval(23 * 3600)), read)
+        XCTAssertNil(ModelPicks.cached(home: home, now: at.addingTimeInterval(25 * 3600)))
+        XCTAssertEqual(ModelPicks.cached(home: home, now: at)?.first?.repository.builds.first?.file, "o-Q4_K_M.gguf")
     }
 
     func testFamilyAndTheSameFamilyLine() {

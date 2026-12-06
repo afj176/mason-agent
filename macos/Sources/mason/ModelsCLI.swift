@@ -98,9 +98,10 @@ extension CLI {
     /// /models picks: three models sized to this Mac, then how your models do on the coding test.
     func modelsPicks() async throws {
         let graphics = MemoryFit.budgetBytes, memory = Int64(ProcessInfo.processInfo.physicalMemory)
-        let repositories = try await busy("Reading Mason's picks on Hugging Face") { progress in await ModelPicks.read(progress: progress) }
-        let picks = ModelPicks.choose(repositories, graphics: graphics, memory: memory)
+        let candidates = try await busy("Reading Mason's picks on Hugging Face") { progress in await ModelPicks.read(progress: progress) }
         let local = ModelLibrary.scan()
+        let families = ModelPicks.familyRecords(local, records: ModelRecords.load().models)
+        let picks = ModelPicks.choose(candidates, graphics: graphics, memory: memory, families: families)
         Term.line()
         Term.line(Term.paint(Term.dim, "  THIS MAC · ") + "Unified memory · \(ModelsWords.gb(memory)) · \(LlamaRuntime.backend)" + Term.paint(Term.dim, " · graphics memory models can use about \(ModelsWords.gb(graphics))"))
         Term.line()

@@ -8,7 +8,7 @@ struct ModelsPicks: View {
     @ObservedObject var page: ModelsPage
     @State private var adapter = ""
 
-    var picks: [ModelPick] { ModelPicks.choose(page.repositories, graphics: model.graphicsBytes, memory: model.memoryBytes) }
+    var picks: [ModelPick] { model.picks }
 
     var body: some View {
         ScrollView {

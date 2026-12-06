@@ -32,7 +32,7 @@ final class ModelsPage: ObservableObject {
     @Published var allLayers = true
     @Published var thinking = "On"
     // Picks
-    @Published var repositories: [HubRepository] = []
+    @Published var candidates: [PickCandidate] = []
     @Published var picksBusy: String?
     @Published var picksRead = false
     @Published var testing: RunningTest?
@@ -143,13 +143,20 @@ extension AppModel {
 
     // MARK: Picks
 
-    /// Reads Mason's picks from Hugging Face once per visit; Look again reads them again.
+    /// The three picks for this computer, from the candidates read; the user's own family record moves Balanced.
+    var picks: [ModelPick] {
+        let families = ModelPicks.familyRecords(localModels, records: ModelRecords.load(home: dataHome).models)
+        return ModelPicks.choose(modelsPage.candidates, graphics: graphicsBytes, memory: memoryBytes, families: families)
+    }
+
+    /// Reads Mason's picks from Hugging Face (or the copy read within a day); Look again reads them live again.
     func loadPicks(force: Bool = false) {
         guard force || !modelsPage.picksRead, modelsPage.picksBusy == nil else { return }
         modelsPage.picksBusy = "Reading Mason's picks on Hugging Face"
+        let home = dataHome
         Task {
-            let read = await ModelPicks.read { text in Task { @MainActor in self.modelsPage.picksBusy = text } }
-            self.modelsPage.repositories = read
+            let read = await ModelPicks.read(home: home, force: force) { text in Task { @MainActor in self.modelsPage.picksBusy = text } }
+            self.modelsPage.candidates = read
             self.modelsPage.picksRead = true
             self.modelsPage.picksBusy = nil
         }
@@ -165,8 +172,8 @@ extension AppModel {
     /// pick, start it.
     func takePick(_ pick: ModelPick) {
         if let local = localFile(for: pick.build) { start(local); return }
-        guard let repository = modelsPage.repositories.first(where: { $0.id == pick.repository }) else { return }
-        downloadModel(pick.build, from: repository, projector: nil, startAfter: pick.kind == .balanced)
+        guard let candidate = modelsPage.candidates.first(where: { $0.id == pick.repository }) else { return }
+        downloadModel(pick.build, from: candidate.repository, projector: nil, startAfter: pick.kind == .balanced)
     }
 
     // MARK: Library

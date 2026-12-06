@@ -86,7 +86,7 @@ struct ModelsInUse: View {
     }
 
     var bestPick: ModelPick? {
-        ModelPicks.choose(page.repositories, graphics: model.graphicsBytes, memory: model.memoryBytes).first { $0.kind == .balanced }
+        model.picks.first { $0.kind == .balanced }
     }
 
     var stateLine: (text: String, color: Color) {

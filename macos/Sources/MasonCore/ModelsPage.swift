@@ -374,11 +374,29 @@ public enum PickSizing {
 
 // MARK: picks
 
-/// A repository in Mason's built-in list, with what it is for.
-public struct PickSource: Equatable {
-    public let repository: String
-    public init(_ repository: String) { self.repository = repository }
-    public var publisher: String { String(repository.split(separator: "/").first ?? "") }
+/// A GGUF repository read live from Hugging Face for the picks, kept in the 24 h cache (model-picks.json).
+public struct PickCandidate: Codable, Equatable {
+    public struct Build: Codable, Equatable { public var file: String; public var bytes: Int64; public var sha256: String }
+    public var id: String
+    public var downloads: Int
+    public var lastModified: String?
+    public var revision: String
+    public var license: String
+    public var gated: Bool
+    public var builds: [Build]
+    public var declared: DeclaredAbilities?
+
+    public init(_ repository: HubRepository, downloads: Int, lastModified: String?) {
+        id = repository.id; self.downloads = downloads; self.lastModified = lastModified; revision = repository.revision
+        license = repository.license; gated = repository.gated; declared = repository.declared
+        builds = repository.builds.map { Build(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) }
+    }
+
+    public var hubBuilds: [HubBuild] { builds.map { HubBuild(file: $0.file, bytes: $0.bytes, sha256: $0.sha256) } }
+    /// The repository as Hub.download takes it, pinned to the commit that was read.
+    public var repository: HubRepository {
+        HubRepository(id: id, revision: revision, license: license, gated: gated, builds: hubBuilds, declared: declared)
+    }
 }
 
 /// One of the three pick cards.
@@ -392,6 +410,7 @@ public struct ModelPick: Equatable {
     public var fit: DownloadFit
     public var toolCalls: Bool
     public var thinking: Bool
+    public var downloads: Int = 0
 
     public var purpose: String {
         switch kind {
@@ -414,23 +433,13 @@ public struct ModelPick: Equatable {
 }
 
 public enum ModelPicks {
-    /// Repositories whose GGUF conversions are widely used. Each is read from Hugging Face when the tab opens; only
-    /// those that declare tool calls in their chat template become picks, sized to this computer.
-    public static let catalogue: [PickSource] = [
-        "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-        "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
-        "unsloth/Devstral-Small-2507-GGUF",
-        "ggml-org/gpt-oss-20b-GGUF",
-        "unsloth/Qwen3-14B-GGUF",
-        "unsloth/Qwen3-8B-GGUF",
-        "unsloth/Qwen3-4B-Instruct-2507-GGUF",
-        "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
-        "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF",
-        "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
-        "unsloth/gemma-3-27b-it-GGUF",
-        "unsloth/gemma-3-12b-it-GGUF",
-        "ggml-org/gpt-oss-120b-GGUF",
-    ].map(PickSource.init)
+    /// Publishers whose GGUF conversions are widely used. Picks are read live from their repositories on Hugging
+    /// Face; there is no hand-kept list of models.
+    public static let publishers = ["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]
+    /// How many repositories, by downloads, are looked at; how recently each must have changed; how long a read lasts.
+    public static let considered = 30
+    public static let freshDays = 365
+    public static let cacheHours = 24.0
 
     /// Best quality first; the largest of these that fits with a 16k context is the one sized for this computer.
     static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q2_K"]
@@ -454,42 +463,105 @@ public enum ModelPicks {
         return name
     }
 
-    /// The three picks from the repositories read: each sized to this computer, then Balanced is the largest that sits
-    /// on the graphics card with room for 32k; Most careful the largest beyond it that still fits; Quick the smallest
-    /// at most three quarters of Balanced. A repository that does not declare tool calls is never a pick.
-    public static func choose(_ repositories: [HubRepository], graphics: Int64, memory: Int64) -> [ModelPick] {
-        var candidates: [ModelPick] = []
-        for repository in repositories {
-            guard repository.declared?.toolCalls == true, let build = sized(repository.builds, graphics: graphics) else { continue }
-            let fit = PickSizing.fit(weights: build.bytes, graphics: graphics, memory: memory, maxContext: repository.declared?.contextTrain)
-            candidates.append(ModelPick(kind: .balanced, repository: repository.id, name: name(repository.id), build: build, projector: projector(repository.builds),
-                                        fit: fit, toolCalls: true, thinking: repository.declared?.reasoning == true))
+    /// The repositories worth reading: GGUF, not gated, changed in the last 12 months, the 30 with the most
+    /// downloads, and of those only the ones whose chat template declares tool calls.
+    public static func shortlist(_ listed: [HubModel], now: Date = Date()) -> [HubModel] {
+        let parser = ISO8601DateFormatter(); parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let since = now.addingTimeInterval(-Double(freshDays) * 86_400)
+        var seen = Set<String>()
+        let fresh = listed.filter { model in
+            guard model.isGGUF, !model.gated, seen.insert(model.id.lowercased()).inserted, let text = model.lastModified,
+                  let date = parser.date(from: text) ?? ISO8601DateFormatter().date(from: text) else { return false }
+            return date >= since
         }
-        guard !candidates.isEmpty else { return [] }
-        let bySize = candidates.sorted { $0.build.bytes < $1.build.bytes }
-        guard var balanced = bySize.last(where: { $0.fit.green }) ?? bySize.last else { return [] }
-        balanced.kind = .balanced
-        var picks: [ModelPick] = []
-        let small = bySize.filter { Double($0.build.bytes) <= Double(balanced.build.bytes) * 0.75 && $0.repository != balanced.repository }
-        if var quick = small.first(where: { $0.build.bytes >= 2_000_000_000 }) ?? small.first { quick.kind = .quick; picks.append(quick) }
-        picks.append(balanced)
-        if var careful = bySize.last(where: { $0.build.bytes > balanced.build.bytes }) { careful.kind = .careful; picks.append(careful) }
-        return picks
+        return Array(fresh.sorted { $0.downloads > $1.downloads }.prefix(considered)).filter { $0.declared?.toolCalls == true }
     }
 
-    /// Reads every repository in the list from Hugging Face, four at a time. One that cannot be read is left out.
-    public static func read(_ sources: [PickSource] = catalogue, progress: @escaping (String) -> Void = { _ in }) async -> [HubRepository] {
-        var read: [(Int, HubRepository)] = []
-        for start in stride(from: 0, to: sources.count, by: 4) {
-            if Task.isCancelled { break }
-            let batch = Array(sources.enumerated())[start..<min(sources.count, start + 4)]
-            progress("Reading \(batch.map { name($0.element.repository) }.joined(separator: ", "))")
-            await withTaskGroup(of: (Int, HubRepository?).self) { group in
-                for (index, source) in batch { group.addTask { (index, try? await Hub.inspect(source.repository)) } }
-                for await (index, repository) in group { if let repository { read.append((index, repository)) } }
+    /// What the user's own runs say per family: every coding run of local files of that family, added up.
+    public static func familyRecords(_ models: [LocalModel], records: [String: ModelRecord]) -> [String: ModelRecord.Coding] {
+        var families: [String: ModelRecord.Coding] = [:]
+        for model in models {
+            guard let coding = records[ModelRecords.key(file: model.path)]?.jobs.coding, coding.runs > 0 else { continue }
+            let key = family(model.name)
+            guard !key.isEmpty else { continue }
+            var total = families[key] ?? ModelRecord.Coding()
+            total.runs += coding.runs; total.completed += coding.completed
+            families[key] = total
+        }
+        return families
+    }
+
+    /// The three picks: each candidate sized to this computer (largest quant that fits with 16k context); QUICK the
+    /// smallest that fits, MOST CAREFUL the largest that fits, BALANCED the most-downloaded fitting one in between,
+    /// where a family that finished at least half of the user's own runs comes first. With two that fit: Quick and
+    /// Balanced; with one: Balanced. A repository that does not declare tool calls is never a pick.
+    public static func choose(_ candidates: [PickCandidate], graphics: Int64, memory: Int64, families: [String: ModelRecord.Coding] = [:]) -> [ModelPick] {
+        var fitting: [ModelPick] = []
+        for candidate in candidates {
+            let builds = candidate.hubBuilds
+            guard candidate.declared?.toolCalls == true, let build = sized(builds, graphics: graphics) else { continue }
+            let fit = PickSizing.fit(weights: build.bytes, graphics: graphics, memory: memory, maxContext: candidate.declared?.contextTrain)
+            fitting.append(ModelPick(kind: .balanced, repository: candidate.id, name: name(candidate.id), build: build, projector: projector(builds),
+                                     fit: fit, toolCalls: true, thinking: candidate.declared?.reasoning == true, downloads: candidate.downloads))
+        }
+        let bySize = fitting.sorted { $0.build.bytes != $1.build.bytes ? $0.build.bytes < $1.build.bytes : $0.downloads > $1.downloads }
+        guard var smallest = bySize.first, var largest = bySize.last else { return [] }
+        if bySize.count == 1 { return [smallest] }
+        smallest.kind = .quick
+        if bySize.count == 2 { return [smallest, largest] }
+        largest.kind = .careful
+        func proven(_ pick: ModelPick) -> Int { families[family(pick.name)].map { $0.runs > 0 && $0.completed * 2 >= $0.runs ? 1 : 0 } ?? 0 }
+        let between = bySize.dropFirst().dropLast()
+        guard var balanced = between.max(by: { proven($0) != proven($1) ? proven($0) < proven($1) : $0.downloads < $1.downloads }) else { return [smallest, largest] }
+        balanced.kind = .balanced
+        return [smallest, balanced, largest]
+    }
+
+    // MARK: reading Hugging Face, cached a day
+
+    struct Cache: Codable { var at: Date; var candidates: [PickCandidate] }
+    static func cacheFile(_ home: URL) -> URL { home.appendingPathComponent("model-picks.json") }
+
+    /// The candidates read within the last 24 hours, or nil.
+    public static func cached(home: URL = DataHome.url, now: Date = Date()) -> [PickCandidate]? {
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: cacheFile(home)), let cache = try? decoder.decode(Cache.self, from: data),
+              now >= cache.at, now.timeIntervalSince(cache.at) < cacheHours * 3600 else { return nil }
+        return cache.candidates
+    }
+
+    public static func store(_ candidates: [PickCandidate], home: URL = DataHome.url, at: Date = Date()) {
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.sortedKeys]
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? encoder.encode(Cache(at: at, candidates: candidates)) { try? data.write(to: cacheFile(home), options: .atomic) }
+    }
+
+    /// The candidates: from the cache when it is under a day old, otherwise read live (each publisher's 20 most
+    /// downloaded GGUF repositories, the shortlist, then each one's files) and cached.
+    public static func read(home: URL = DataHome.url, force: Bool = false, progress: @escaping (String) -> Void = { _ in }) async -> [PickCandidate] {
+        if !force, let cached = cached(home: home) { return cached }
+        var listed: [HubModel] = []
+        for publisher in publishers {
+            if Task.isCancelled { return [] }
+            progress("Reading \(publisher) on Hugging Face")
+            listed += (try? await Hub.byAuthor(publisher)) ?? []
+        }
+        let shortlist = shortlist(listed)
+        var read: [(Int, PickCandidate)] = []
+        for start in stride(from: 0, to: shortlist.count, by: 4) {
+            if Task.isCancelled { return [] }
+            let batch = Array(shortlist.enumerated())[start..<min(shortlist.count, start + 4)]
+            progress("Sizing \(batch.map { name($0.element.id) }.joined(separator: ", "))")
+            await withTaskGroup(of: (Int, PickCandidate?).self) { group in
+                for (index, model) in batch {
+                    group.addTask { (index, (try? await Hub.inspect(model.id)).map { PickCandidate($0, downloads: model.downloads, lastModified: model.lastModified) }) }
+                }
+                for await (index, candidate) in group { if let candidate { read.append((index, candidate)) } }
             }
         }
-        return read.sorted { $0.0 < $1.0 }.map(\.1)
+        let candidates = read.sorted { $0.0 < $1.0 }.map(\.1)
+        if !candidates.isEmpty { store(candidates, home: home) }
+        return candidates
     }
 
     /// A model's family for "Same family you use now": the name up to its size ("qwen3-coder" from Qwen3-Coder-30B-A3B).
