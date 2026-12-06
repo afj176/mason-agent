@@ -522,7 +522,18 @@ public sealed partial class MainWindow
         {
             ServedModel? startedServed=null;
             if((list.SelectedItem as LibraryEntry)?.File is not ModelLibraryCard card || aiOperation!=null)return startedServed;var m=card.Model;
-            if(m.Format=="GGUF"&&runtimeFacts.Loads(m.Architecture)==false){activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Message=$"llama.cpp {runtimeFacts.BuildLabel} can't load the “{m.Architecture}” architecture. Update llama.cpp in Runtimes, then start again.";ShowView(2);selectRuntime?.Invoke(0);return startedServed;}
+            // Gated before anything starts: a build Mason manages offers "Update and load"; the user's own build points at the release page.
+            if(ModelPickState(m) is {CanPick:false} pick)
+            {
+                activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Title="";
+                activity.Message=ModelCompatibility.CantRun(m.Architecture)+" "+pick.Text+".";
+                var picked=m;
+                activity.ActionButton=pick.Kind==ModelPickKind.NeedsRuntime
+                    ?Button("Update and load",async(_,_)=>{activity.ActionButton=null;await UpdateRuntimeAndLoad(picked);},true)
+                    :Button("Release page",async(_,_)=>await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/ggml-org/llama.cpp/releases/latest")));
+                return startedServed;
+            }
+            activity.ActionButton=null;
             try{ReloadRuntimePaths();}catch(Exception error){await Notice("Model settings","Could not reload saved runtime paths: "+error.Message);return startedServed;}
             if(!readable){await Notice("Model settings","Repair the unreadable model settings before starting a server.");return startedServed;}
             if (!ModelServing.HasRuntime(m, settings))
@@ -738,44 +749,145 @@ public sealed partial class MainWindow
         // llama.cpp: which build is selected, what it can load, and a verified one-click update.
         var llamaVersion=Text("",15);llamaVersion.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var llamaDetail=Text("",12);var llamaLatest=Text("",12);var llamaProgress=Text("",12);
         var llamaBackend=new ComboBox{Header="Build for",ItemsSource=LlamaRuntime.Backends.Select(LlamaRuntime.BackendLabel).ToArray(),SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};
-        LlamaRelease? llamaRelease=null;Button? installLlama=null;
+        LlamaRelease? llamaRelease=null;Button? installLlama=null;bool llamaBackendChosen=false;
+        // Top of the Models page: "llama.cpp b<new> is out" for the build Mason manages, with Release notes and Update llama.cpp.
+        var llamaNoticeTitle=new TextBlock{FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap};
+        var llamaNoticeDetail=Muted("",12);llamaNoticeDetail.FontSize=12;llamaNoticeDetail.TextWrapping=TextWrapping.Wrap;
+        var llamaNoticeNotes=new HyperlinkButton{Content="Release notes",FontSize=12,Height=28,MinHeight=28,Padding=new Thickness(6,0,6,0),VerticalAlignment=VerticalAlignment.Center};
+        llamaNoticeNotes.Click+=async(_,_)=>{if(llamaNotice is {} n)await Windows.System.Launcher.LaunchUriAsync(n.Page);};
+        var llamaNoticeUpdate=Button("Update llama.cpp",async(_,_)=>{if(installLatestLlama!=null)await installLatestLlama(true);},true);
+        llamaNoticeUpdate.Height=28;llamaNoticeUpdate.MinHeight=28;llamaNoticeUpdate.Padding=new Thickness(10,0,10,0);llamaNoticeUpdate.FontSize=12;llamaNoticeUpdate.CornerRadius=new CornerRadius(6);
+        var llamaNoticeGrid=new Grid{ColumnSpacing=12};foreach(var w in new[]{new GridLength(1,GridUnitType.Star),GridLength.Auto,GridLength.Auto})llamaNoticeGrid.ColumnDefinitions.Add(new(){Width=w});
+        var llamaNoticeText=Stack2(llamaNoticeTitle,llamaNoticeDetail);llamaNoticeText.VerticalAlignment=VerticalAlignment.Center;
+        llamaNoticeGrid.Children.Add(llamaNoticeText);Grid.SetColumn(llamaNoticeNotes,1);llamaNoticeGrid.Children.Add(llamaNoticeNotes);Grid.SetColumn(llamaNoticeUpdate,2);llamaNoticeGrid.Children.Add(llamaNoticeUpdate);
+        var llamaNoticeCard=new Border{Child=llamaNoticeGrid,Padding=new Thickness(14,12,14,12),CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),Visibility=Visibility.Collapsed};
+        llamaNoticeCard.SetValue(Microsoft.UI.Xaml.Automation.AutomationProperties.NameProperty,"llama.cpp update");
+        void NoticeTint(){if(BrandHighContrast)return;bool dark=root.ActualTheme==ElementTheme.Dark;llamaNoticeCard.Background=new SolidColorBrush(ThemePalette.Card(dark));llamaNoticeCard.BorderBrush=new SolidColorBrush(ThemePalette.Line(dark));}
+        NoticeTint();root.ActualThemeChanged+=(_,_)=>NoticeTint();
+        void ShowLlamaNotice()
+        {
+            llamaNoticeCard.Visibility=llamaNotice!=null?Visibility.Visible:Visibility.Collapsed;
+            if(llamaNotice is not {} n)return;
+            llamaNoticeTitle.Text=$"llama.cpp b{n.New} is out";
+            if(aiOperation==null)llamaNoticeDetail.Text=$"You have b{n.Old} · {n.Label}";
+        }
+        RuntimeNoticeChanged+=ShowLlamaNotice;
+        // Checked at start and once a day (runtime-check.json); only the build Mason manages gets a notice.
+        async Task RefreshLlamaNotice(bool force)
+        {
+            try{var check=await Task.Run(()=>LlamaRuntime.CheckDaily(Store.Root,llama.Text,force,CancellationToken.None));SetLlamaNotice(LlamaRuntime.Notice(llamaBuild,check));}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or OperationCanceledException){}
+        }
+        extraCaptures.Add(("models-llama-notice",()=>{Navigate("Models and connections");selectModelView?.Invoke(0);SetLlamaNotice(new(7240,7102,"Vulkan","b7240",new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b7240"),"vulkan"));ShowLlamaNotice();}));
         void ShowLlama()
         {
             var blocked=discovered.Where(x=>x.Format=="GGUF"&&x.Architecture.Length>0&&runtimeFacts.Loads(x.Architecture)==false).GroupBy(x=>x.Architecture).Select(g=>g.Key+" ("+string.Join(", ",g.Select(x=>ModelLibraryCard.FriendlyName(x.Name)).Distinct().Take(2))+")").ToArray();
             llamaVersion.Text=llamaBuild==null?(File.Exists(llama.Text)?"llama.cpp · version unknown":"llama.cpp isn't set up"):$"llama.cpp {(llamaBuild.Build is {} b?"b"+b:"build unknown")} · {llamaBuild.Backend}";
             llamaDetail.Text=llamaBuild==null?"Install a build below, or choose an existing llama-server.exe.":(llamaBuild.Architectures.Count>0?"Mason reads which model architectures this build can load from its library, and flags models it can't run.":"Architecture support couldn't be read from this build; it is checked when a model starts.")+(blocked.Length>0?"\nCan't load: "+string.Join("; ",blocked)+". Update to run these.":"");
-            llamaLatest.Text=llamaRelease==null?"":llamaRelease.Build>(llamaBuild?.Build??0)?$"Update available: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":$"Up to date with {llamaRelease.Tag}.";
-            if(installLlama!=null){installLlama.Visibility=llamaRelease!=null&&llamaRelease.Build>(llamaBuild?.Build??0)?Visibility.Visible:Visibility.Collapsed;installLlama.Content=llamaRelease==null?"Install":"Install "+llamaRelease.Tag;}
+            // An unknown build is never called outdated; it can still be replaced by installing the latest.
+            bool newer=LlamaRuntime.Outdated(llamaBuild?.Build,llamaRelease);
+            llamaLatest.Text=llamaRelease==null?"":newer?$"Update available: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":llamaBuild?.Build==null?$"Latest release: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":$"Up to date with {llamaRelease.Tag}.";
+            if(installLlama!=null){installLlama.Visibility=llamaRelease!=null&&(newer||llamaBuild?.Build==null)?Visibility.Visible:Visibility.Collapsed;installLlama.Content=llamaRelease==null?"Install":"Install "+llamaRelease.Tag;}
         }
+        // Build for: the backend the current build uses, else the one this GPU suggests; never blindly the first entry.
+        void PreselectBackend()
+        {
+            var key=File.Exists(llama.Text)?LlamaRuntime.BackendKey(llama.Text):QuickSetup.Backend(gpuSample);
+            llamaBackend.SelectedIndex=Math.Max(0,Array.IndexOf(LlamaRuntime.Backends,key));
+        }
+        string SelectedBackend()=>LlamaRuntime.Backends[Math.Max(0,llamaBackend.SelectedIndex)];
+        llamaBackend.SelectionChanged+=async(_,_)=>{if(llamaBackendChosen&&llamaRelease!=null&&llamaRelease.For(SelectedBackend())==null)await CheckLlama();};
         runtimeFactsChanged+=()=>{ShowLlama();refreshRuntimeInventory?.Invoke();};
         async Task CheckLlama()
         {
             llamaProgress.Text="Checking ggml-org/llama.cpp releases…";
-            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};llamaRelease=await LlamaRuntime.Latest(http,CancellationToken.None);llamaProgress.Text=llamaRelease==null?"No Windows release was found.":"";}
+            if(!llamaBackendChosen){llamaBackendChosen=true;PreselectBackend();}
+            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};llamaRelease=await LlamaRuntime.Latest(http,SelectedBackend(),CancellationToken.None);llamaProgress.Text=llamaRelease==null?"No Windows release has a "+LlamaRuntime.BackendLabel(SelectedBackend())+" build.":"";}
             catch(Exception e) when(e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){llamaProgress.Text="Couldn't check for updates: "+e.Message;}
-            if(gpuSample?.Adapters.Length>0&&llamaBackend.SelectedIndex<0)llamaBackend.SelectedIndex=0;
             ShowLlama();
+        }
+        // Installs a release into a fresh folder (a loaded build is never deleted), switches new starts to it, and asks
+        // whether to reload a running GGUF model on it. Returns whether the install worked.
+        async Task<bool> InstallLlama(LlamaRelease release,string backend,bool askReload)
+        {
+            if(aiOperation!=null)return false;
+            var assets=release.For(backend);
+            if(assets==null){await Notice("llama.cpp",$"{release.Tag} has no {LlamaRuntime.BackendLabel(backend)} build for Windows x64. Choose another build.");return false;}
+            var dialog=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Install llama.cpp "+release.Tag,PrimaryButtonText="Download and install",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary,
+                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the SHA-256 the release publishes before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current build stays on disk; a running model keeps using it until you reload it.",12)))};
+            if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return false;
+            var oldPath=llama.Text;var oldLabel=runtimeFacts.BuildLabel;
+            using var ct=new CancellationTokenSource();aiOperation=ct;installLlama!.IsEnabled=false;llamaNoticeUpdate.IsEnabled=false;runtimeBusy?.Invoke(true);setupStages.Set(1);
+            void Say(string message){llamaProgress.Text=message;llamaNoticeDetail.Text=message;}
+            bool installed=false;
+            try
+            {
+                using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=Timeout.InfiniteTimeSpan};
+                var path=await LlamaRuntime.Install(http,release,backend,message=>DispatcherQueue.TryEnqueue(()=>Say(message)),ct.Token);
+                llama.Text=path;Save(0);ShowLocations();await RefreshRuntimeFacts(true);setupStages.Set(3);
+                llamaProgress.Text=$"Installed {release.Tag}. New starts use it.";installed=true;
+            }
+            catch(Exception e){llamaProgress.Text=e is OperationCanceledException?"Install cancelled. Your previous runtime is unchanged.":"Install failed: "+e.Message+" Your previous runtime is unchanged.";}
+            finally{aiOperation=null;installLlama.IsEnabled=true;llamaNoticeUpdate.IsEnabled=true;runtimeBusy?.Invoke(false);ShowLlama();}
+            await RefreshLlamaNotice(true);ShowLlamaNotice();
+            if(installed&&askReload)await ReloadOnNewBuild(oldPath,oldLabel,release.Tag);
+            return installed;
+        }
+        // "Reload <model> on b<new>?": the old build stays selected for that model until the new one has served a reply.
+        async Task ReloadOnNewBuild(string oldPath,string oldLabel,string tag)
+        {
+            var served=modelServing.Running.FirstOrDefault(s=>s.Owner.IsRunning&&!ModelAdapters.UsesPython(s.Model));
+            if(served==null||aiOperation!=null)return;
+            var name=ModelLibraryCard.FriendlyName(served.Model.Name);
+            var ask=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=$"Reload {name} on {tag}?",PrimaryButtonText="Reload",CloseButtonText="Later",DefaultButton=ContentDialogButton.Primary,
+                Content=Text("It keeps running on "+oldLabel+" until you reload it. If "+tag+" can't serve it, Mason goes back to "+oldLabel+".",13)};
+            if(await ask.ShowAsync()!=ContentDialogResult.Primary)return;
+            ModelServing.LaunchRecipe? recipe=null;
+            try{var path=ModelServing.RecipePath(served.Profile.Id);if(File.Exists(path))recipe=System.Text.Json.JsonSerializer.Deserialize<ModelServing.LaunchRecipe>(await File.ReadAllTextAsync(path));}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException){}
+            recipe??=new(served.Model,true,served.Options??new(4096));
+            using var ct=new CancellationTokenSource();aiOperation=ct;
+            activity.IsOpen=true;activity.Severity=InfoBarSeverity.Informational;activity.Message=$"Reloading {name} on {tag}…";
+            async Task<ServedModel> Launch()=>await modelServing.Start(recipe.Model,settings,recipe.Gpu,Path.Combine(AppContext.BaseDirectory,"model-runtime"),ct.Token,message=>activity.Message=name+" · "+message,recipe.Options);
+            void Keep(ServedModel again)
+            {
+                var saved=Store.Read<List<AiEndpointProfile>>("ai-connections.json")??[];
+                Store.Write("ai-connections.json",saved.Where(x=>x.Id!=again.Profile.Id).Append(again.Profile).ToList());
+                aiSessionKeys[again.Profile.Id]="";ProfilesChanged();
+            }
+            try
+            {
+                modelServing.Stop(served);
+                var again=await Launch();Keep(again);
+                activity.Severity=InfoBarSeverity.Success;activity.Message=$"{name} answered on {tag}.";
+            }
+            catch(OperationCanceledException){activity.Severity=InfoBarSeverity.Warning;activity.Message="Reload cancelled. "+name+" is stopped; start it again from My models.";}
+            catch(Exception e)
+            {
+                // The new build couldn't serve it: go back to the old one for every start, and bring the model back on it.
+                llama.Text=oldPath;try{Save(0);}catch(Exception){}
+                await RefreshRuntimeFacts(true);
+                activity.Severity=InfoBarSeverity.Error;activity.Message=$"{tag} couldn't run {name}: {e.Message} Mason went back to {oldLabel}.";
+                try{var back=await Launch();Keep(back);}catch(Exception){}
+                await RefreshLlamaNotice(true);ShowLlamaNotice();
+            }
+            finally{aiOperation=null;Render();Selection();}
         }
         installLlama=Button("Install",async(_,_)=>
         {
             if(aiOperation!=null||llamaRelease is not {} release)return;
-            var backend=LlamaRuntime.Backends[Math.Max(0,llamaBackend.SelectedIndex)];
-            var assets=release.For(backend);
-            if(assets==null){await Notice("llama.cpp",$"{release.Tag} has no {LlamaRuntime.BackendLabel(backend)} build for Windows x64. Choose another build.");return;}
-            var dialog=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Install llama.cpp "+release.Tag,PrimaryButtonText="Download and install",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary,
-                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the SHA-256 the release publishes before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current runtime stays on disk; running models keep using it until restarted.",12)))};
-            if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return;
-            using var ct=new CancellationTokenSource();aiOperation=ct;installLlama!.IsEnabled=false;runtimeBusy?.Invoke(true);setupStages.Set(1);
-            try
-            {
-                using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=Timeout.InfiniteTimeSpan};
-                var path=await LlamaRuntime.Install(http,release,backend,message=>DispatcherQueue.TryEnqueue(()=>{llamaProgress.Text=message;}),ct.Token);
-                llama.Text=path;Save(0);ShowLocations();await RefreshRuntimeFacts(true);setupStages.Set(3);
-                llamaProgress.Text=$"Installed {release.Tag}. New starts use it; restart running GGUF models to switch.";
-            }
-            catch(Exception e){llamaProgress.Text=e is OperationCanceledException?"Install cancelled. Your previous runtime is unchanged.":"Install failed: "+e.Message+" Your previous runtime is unchanged.";}
-            finally{aiOperation=null;installLlama.IsEnabled=true;runtimeBusy?.Invoke(false);ShowLlama();}
+            await InstallLlama(release,SelectedBackend(),askReload:true);
         },true);
+        // The picker's "Update and load", the Models card and the chip's "Why?" all install the newest build for the one in use.
+        installLatestLlama=async askReload=>
+        {
+            var backend=llamaNotice?.Backend??(File.Exists(llama.Text)?LlamaRuntime.BackendKey(llama.Text):QuickSetup.Backend(gpuSample??await GpuTelemetry.Read(CancellationToken.None)));
+            LlamaRelease? release;
+            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};release=await LlamaRuntime.Latest(http,backend,CancellationToken.None);}
+            catch(Exception e) when(e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){await Notice("llama.cpp","Couldn't reach GitHub to find the newest llama.cpp: "+e.Message);return false;}
+            if(release==null){await Notice("llama.cpp","No llama.cpp release has a "+LlamaRuntime.BackendLabel(backend)+" build for Windows yet.");return false;}
+            return await InstallLlama(release,backend,askReload);
+        };
         var llamaCard=Card(Stack(llamaVersion,llamaDetail,llamaLatest,llamaBackend,Row(Button("Check for updates",async(_,_)=>await CheckLlama()),installLlama),llamaProgress));
         bool llamaChecked=false;
         llamaCard.Loaded+=async(_,_)=>{if(llamaChecked)return;llamaChecked=true;ShowLlama();await CheckLlama();};
@@ -862,10 +974,19 @@ public sealed partial class MainWindow
                 var backend=QuickSetup.Backend(gpuSample);var budget=QuickSetup.BudgetGiB(gpuSample);
                 bool needRuntime=!File.Exists(llama.Text)||EmbeddedLlamaServer.Unavailable(llama.Text)?.Contains("llama-server-impl")==true;
                 LlamaRelease? release=null;
-                using(var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)})
-                    if(needRuntime){Progress("Finding the current llama.cpp release…");release=await LlamaRuntime.Latest(http,ct.Token)??throw new InvalidOperationException("No llama.cpp release for Windows was found.");}
                 Progress("Finding coding models that fit "+budget.ToString("0.0")+" GiB…");
                 var found=await modelHub.Search("coder","","GGUF",ct.Token);
+                // A build that can't run the recommended architecture counts as missing: the plan installs the newest one.
+                var architectures=found.Where(m=>m.Role==AgentRole.Implementer&&QuickSetup.Suggestible(m.Id)).Select(m=>m.Architecture).Where(a=>a.Length>0).Distinct().ToList();
+                if(!needRuntime&&architectures.Count>0&&architectures.All(a=>runtimeFacts.Loads(a)==false))needRuntime=true;
+                if(needRuntime)
+                {
+                    Progress("Finding the current llama.cpp release…");
+                    using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};
+                    release=await LlamaRuntime.Latest(http,backend,ct.Token);
+                    if(release==null&&backend!="cpu"){backend="cpu";release=await LlamaRuntime.Latest(http,backend,ct.Token);}
+                    if(release==null)throw new InvalidOperationException("No llama.cpp release for Windows was found.");
+                }
                 var picks=new List<QuickSetup.Choice>();
                 foreach(var candidate in found.Where(m=>m.Role==AgentRole.Implementer&&QuickSetup.Suggestible(m.Id)).OrderByDescending(m=>QuickSetup.Trusted(m.Id)).Take(10))
                 {
@@ -989,7 +1110,7 @@ public sealed partial class MainWindow
             List<AiEndpointProfile> endpoints; try { endpoints = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { endpoints = []; }
             var live = modelServing.Running.Where(s => s.Owner.IsRunning).ToArray();
             var jobs = modelDownloads?.Snapshot() ?? [];
-            bool update = llamaRelease != null && llamaRelease.Build > (llamaBuild?.Build ?? 0);
+            bool update = llamaNotice != null || LlamaRuntime.Outdated(llamaBuild?.Build, llamaRelease);
             rail.Entries[0].Count.Text = discovered.Length > 0 ? discovered.Length.ToString() : "";
             rail.Entries[2].Count.Text = endpoints.Count > 0 ? endpoints.Count.ToString() : "";
             rail.Entries[3].Count.Text = jobs.Count(j => !j.Terminal) is > 0 and var active ? active + " active" : "";
@@ -1042,7 +1163,7 @@ public sealed partial class MainWindow
         var railBody = Stack(rail.View, railDivider, railLabel, readiness); railBody.Spacing = 2;
         var railSurface = BrandSurface(ScrollPage(railBody), new Thickness(8, 10, 8, 10), 12);
         libraryActions = headerActions;
-        var intro = Stack(header, bandSurface, scanProgress, activity); intro.Spacing = 12;
+        var intro = Stack(header, llamaNoticeCard, bandSurface, scanProgress, activity); intro.Spacing = 12;
         var main = Vertical(intro, host);
         var layout = new Grid { ColumnSpacing = 16 };
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(248) }); layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -1084,7 +1205,10 @@ public sealed partial class MainWindow
         });
         layout.Loaded+=async(_,_)=>{if(layout.Visibility==Visibility.Visible){gpuTimer.Start();await RefreshGpu();}};
         Closed+=(_,_)=>{gpuClosed=true;gpuTimer.Stop();gpuRead?.Cancel();};
-        layout.Loaded+=async(_,_)=>{if(scanned)return;scanned=true;await RefreshRuntimeFacts();await Scan();};
+        layout.Loaded+=async(_,_)=>{if(scanned)return;scanned=true;await RefreshRuntimeFacts();_=RefreshLlamaNotice(false);await Scan();};
+        // The llama.cpp check is due once a day; looking every hour keeps a long-running window current.
+        var llamaNoticeTimer=new DispatcherTimer{Interval=TimeSpan.FromHours(1)};llamaNoticeTimer.Tick+=async(_,_)=>await RefreshLlamaNotice(false);llamaNoticeTimer.Start();Closed+=(_,_)=>llamaNoticeTimer.Stop();
+        RuntimeNoticeChanged+=UpdateShell;
         root.Unloaded+=(_,_)=>{scan?.Cancel();modelServing.Dispose();};
         return layout;
     }

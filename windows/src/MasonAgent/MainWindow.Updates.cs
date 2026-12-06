@@ -2,74 +2,277 @@ using Mason.Code;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace Mason;
 
 /// <summary>
-/// Update notices: an InfoBar under the title bar when a newer Mason release is out, and the Check for updates switch in
-/// Settings › General. The check itself (once a day, in the background, silent on failure) is CodeUpdates, shared with the CLI.
+/// "A new Mason is out": the update card at the foot of the sidebar and Settings › General. The daily check (silent on
+/// failure) is CodeUpdates, shared with the CLI. Update downloads the installer from the pinned GitHub release and
+/// checks its SHA-256; Restart now stops owned models, hands over to a relauncher that runs Setup silently once Mason
+/// has exited, and opens Mason again through Explorer. A portable copy has no installer: Update opens the release page.
 /// </summary>
 public sealed partial class MainWindow
 {
-    readonly InfoBar updateBar = new() { IsOpen = false, IsClosable = true, Severity = InfoBarSeverity.Informational, Margin = new Thickness(12, 0, 12, 6) };
-    string? updateShown;
+    enum UpdateStage { None, Available, Downloading, Ready, Failed }
+    UpdateStage updateStage;
+    string? updateVersion, updateNotes;
+    string updateReason = "";
+    long updateDone, updateTotal;
+    CancellationTokenSource? updateDownload;
+    /// <summary>A download started by "Install updates automatically": the card stays closed until it is Ready.</summary>
+    bool updateQuiet;
+    /// <summary>"restart" or "quit": run the installer when the window closes, reopening Mason for "restart".</summary>
+    string? installOnClose;
+    bool restartWhenIdle;
+    Border? updateCard;
+    StackPanel? updateCardBody;
+    readonly DispatcherTimer updateIdle = new() { Interval = TimeSpan.FromSeconds(1) };
+    // Set only by review captures, so the card can be drawn in each state without a real release.
+    bool updatePreview;
 
     /// <summary>A stack with 2 px between title and subtitle.</summary>
     static StackPanel Stack2(params UIElement[] items) { var p = new StackPanel { Spacing = 2 }; foreach (var i in items) p.Children.Add(i); return p; }
 
-    /// <summary>Adds the notice under the title bar, shows the cached result at once, then checks in the background.</summary>
-    void StartUpdateNotice(int row)
+    static bool PortableCopy => CodeUpdates.Portable(AppContext.BaseDirectory);
+
+    /// <summary>
+    /// The update card (shared contract with the window shell, which places it at the sidebar foot above Add project and
+    /// Settings). 236 px, sidebar-tinted, hairline, 10 px radius and padding; it hides itself when there is nothing to
+    /// say. The first call starts the checks.
+    /// </summary>
+    public FrameworkElement UpdateCard()
     {
-        AutomationProperties.SetName(updateBar, "Update available");
-        var whatsNew = new HyperlinkButton { Content = "What's new" };
-        whatsNew.Click += async (_, _) =>
+        if (updateCard != null) return updateCard;
+        updateCardBody = new StackPanel { Spacing = 8 };
+        updateCard = new Border { Width = 236, Padding = new Thickness(10), CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1), Child = updateCardBody, Visibility = Visibility.Collapsed, HorizontalAlignment = HorizontalAlignment.Left };
+        AutomationProperties.SetName(updateCard, "Mason update");
+        AutomationProperties.SetLiveSetting(updateCard, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        void Tint()
         {
-            var url = CodeUpdates.Load(Store.Root).Url;
-            if (url != null && Uri.TryCreate(url, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps) await Windows.System.Launcher.LaunchUriAsync(link);
-        };
-        updateBar.ActionButton = whatsNew;
-        updateBar.CloseButtonClick += (_, _) =>
+            bool dark = root.ActualTheme == ElementTheme.Dark;
+            if (BrandHighContrast) { updateCard.ClearValue(Border.BackgroundProperty); updateCard.BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"]; return; }
+            updateCard.Background = new SolidColorBrush(ThemePalette.Pane(dark));
+            updateCard.BorderBrush = new SolidColorBrush(ThemePalette.Line(dark));
+        }
+        root.ActualThemeChanged += (_, _) => { Tint(); RenderUpdateCard(); };
+        Tint();
+        updateIdle.Tick += (_, _) =>
         {
-            if (updateShown != null) try { CodeUpdates.Dismiss(Store.Root, updateShown); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            if (updateStage != UpdateStage.Ready) { updateIdle.Stop(); return; }
+            if (restartWhenIdle && codeOperation == null) { updateIdle.Stop(); RestartToUpdate(); return; }
+            RenderUpdateCard();
         };
-        Grid.SetRow(updateBar, row); root.Children.Add(updateBar);
+        Closed += (_, _) => { updateIdle.Stop(); updateDownload?.Cancel(); if (installOnClose != null) LaunchInstaller(installOnClose == "restart"); };
+        extraCaptures.Add(("update-available", () => PreviewUpdate(UpdateStage.Available)));
+        extraCaptures.Add(("update-downloading", () => PreviewUpdate(UpdateStage.Downloading)));
+        extraCaptures.Add(("update-ready", () => PreviewUpdate(UpdateStage.Ready)));
+        extraCaptures.Add(("update-failed", () => PreviewUpdate(UpdateStage.Failed)));
         ShowUpdateNotice();
         _ = CheckForUpdates();
+        return updateCard;
     }
 
-    async Task CheckForUpdates()
+    /// <summary>Until the window shell places <see cref="UpdateCard"/> in the sidebar, it sits under the title bar.</summary>
+    void StartUpdateNotice(int row)
     {
-        try { await Task.Run(() => CodeUpdates.Check(Store.Root)); } catch (Exception) { return; }
+        var card = UpdateCard();
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (card.Parent != null) return;
+            card.Margin = new Thickness(12, 0, 12, 6);
+            Grid.SetRow(card, row); root.Children.Add(card);
+        });
+    }
+
+    async Task CheckForUpdates(bool force = false)
+    {
+        try { await Task.Run(() => CodeUpdates.Check(Store.Root, force)); } catch (Exception) { return; }
         DispatcherQueue.TryEnqueue(ShowUpdateNotice);
     }
 
-    /// <summary>Shows or hides the notice from update-check.json: newer than this build, checks on, not dismissed.</summary>
+    /// <summary>Works out the card's state from update-check.json: newer than this build, checks on, not dismissed;
+    /// Ready when its installer is already downloaded and verified. With automatic installs on, a download starts.</summary>
     void ShowUpdateNotice()
     {
-        var latest = CodeUpdates.Notice(CodeUpdates.Load(Store.Root), CodeUpdates.CurrentVersion());
-        updateShown = latest;
-        if (latest == null) { updateBar.IsOpen = false; return; }
-        updateBar.Message = "Mason " + latest + " is available.";
-        updateBar.IsOpen = true;
+        if (updateCard == null || updatePreview) return;
+        if (updateStage is UpdateStage.Downloading) return;
+        var state = CodeUpdates.Load(Store.Root);
+        var latest = CodeUpdates.Notice(state, CodeUpdates.CurrentVersion());
+        if (latest == null) { updateStage = UpdateStage.None; RenderUpdateCard(); return; }
+        if (updateStage == UpdateStage.Failed && updateVersion == latest) { RenderUpdateCard(); return; }
+        updateVersion = latest; updateNotes = state.Notes;
+        updateStage = CodeUpdates.ReadyInstaller(state) != null ? UpdateStage.Ready : UpdateStage.Available;
+        RenderUpdateCard();
+        if (updateStage == UpdateStage.Available && state.AutoInstall && !PortableCopy && CodeUpdates.SetupAsset(state) != null) _ = DownloadUpdate(quiet: true);
     }
 
-    /// <summary>Settings › General: Check for updates, shared with the CLI's /update on and /update off.</summary>
+    async Task DownloadUpdate(bool quiet)
+    {
+        if (updateDownload != null) return;
+        using var cancel = new CancellationTokenSource(); updateDownload = cancel;
+        updateQuiet = quiet; updateStage = UpdateStage.Downloading; updateDone = 0; updateTotal = CodeUpdates.SetupAsset(CodeUpdates.Load(Store.Root))?.Size ?? 0;
+        RenderUpdateCard();
+        try
+        {
+            await Task.Run(() => CodeUpdates.DownloadInstaller(Store.Root, (done, total) => DispatcherQueue.TryEnqueue(() => { updateDone = done; updateTotal = total; RenderUpdateCard(); }), cancel.Token));
+            updateStage = UpdateStage.Ready;
+        }
+        catch (OperationCanceledException) { updateStage = UpdateStage.Available; }
+        catch (Exception error) when (error is IOException or InvalidDataException or HttpRequestException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            updateStage = UpdateStage.Failed; updateReason = error.Message;
+        }
+        finally { updateDownload = null; updateQuiet = false; RenderUpdateCard(); }
+    }
+
+    async Task OpenReleasePage()
+    {
+        var url = CodeUpdates.Load(Store.Root).Url ?? CodeUpdates.ReleasePages + "latest";
+        if (Uri.TryCreate(url, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.Host == "github.com") await Windows.System.Launcher.LaunchUriAsync(link);
+    }
+
+    /// <summary>Restart now: check the installer once more, then close; the window's Closed event starts the relauncher.</summary>
+    void RestartToUpdate()
+    {
+        if (updatePreview) return;
+        if (codeOperation != null) { restartWhenIdle = true; updateIdle.Start(); RenderUpdateCard(); return; }
+        var state = CodeUpdates.Load(Store.Root);
+        if (CodeUpdates.ReadyInstaller(state) is not { } path || CodeUpdates.SetupAsset(state) is not { } asset || !CodeUpdates.Verify(path, asset))
+        {
+            updateStage = UpdateStage.Failed; updateReason = "The downloaded installer changed on disk, so it wasn't run. Try again to download it fresh.";
+            RenderUpdateCard(); return;
+        }
+        installOnClose = "restart";
+        Close();
+    }
+
+    /// <summary>Stops models Mason owns and starts the relauncher, which waits for this process to exit.</summary>
+    void LaunchInstaller(bool reopen)
+    {
+        try
+        {
+            var state = CodeUpdates.Load(Store.Root);
+            if (CodeUpdates.ReadyInstaller(state) is not { } path || CodeUpdates.SetupAsset(state) is not { } asset || !CodeUpdates.Verify(path, asset)) return;
+            try { modelServing.Dispose(); } catch (Exception e) when (e is InvalidOperationException or IOException) { }
+            CodeUpdates.StartInstaller(Store.Root, path, Environment.ProcessId, reopen ? Path.Combine(AppContext.BaseDirectory, "MasonAgent.exe") : null);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+    }
+
+    void PreviewUpdate(UpdateStage stage)
+    {
+        UpdateCard();
+        updatePreview = true; updateStage = stage; updateVersion = "2.14.0"; updateNotes = "Thread-first layout, keep automatically, faster reviews.";
+        updateDone = 38L << 20; updateTotal = 61L << 20; updateReason = "The download didn't match its published SHA-256, so it was discarded.";
+        RenderUpdateCard();
+    }
+
+    void RenderUpdateCard()
+    {
+        if (updateCard == null || updateCardBody == null) return;
+        bool show = updateStage switch { UpdateStage.None => false, UpdateStage.Downloading => !updateQuiet, _ => true };
+        updateCard.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        updateCardBody.Children.Clear();
+        if (!show) return;
+        bool dark = root.ActualTheme == ElementTheme.Dark;
+        TextBlock Title(string text) => new() { Text = text, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+        TextBlock Body(string text) { var t = Muted(text, 12); t.FontSize = 12; t.TextWrapping = TextWrapping.Wrap; t.LineHeight = 17; return t; }
+        Button Accent(string text, RoutedEventHandler click) { var b = Button(text, click, true); b.Height = 28; b.MinHeight = 28; b.Padding = new Thickness(10, 0, 10, 0); b.FontSize = 12; b.CornerRadius = new CornerRadius(6); return b; }
+        Button Plain(string text, RoutedEventHandler click)
+        {
+            var b = Button(text, click); b.Height = 28; b.MinHeight = 28; b.Padding = new Thickness(8, 0, 8, 0); b.FontSize = 12; b.CornerRadius = new CornerRadius(6);
+            b.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); b.BorderThickness = new Thickness(0);
+            if (!BrandHighContrast) b.Foreground = new SolidColorBrush(ThemePalette.Muted(dark));
+            return b;
+        }
+        HyperlinkButton Link(string text, RoutedEventHandler click) { var l = new HyperlinkButton { Content = text, FontSize = 12, Height = 28, MinHeight = 28, Padding = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center }; l.Click += click; return l; }
+        StackPanel Actions(params UIElement[] items) { var p = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 }; foreach (var i in items) p.Children.Add(i); return p; }
+        var v = updateVersion ?? "";
+        switch (updateStage)
+        {
+            case UpdateStage.Available:
+            {
+                updateCardBody.Children.Add(Title($"Mason {v} is out"));
+                if (!string.IsNullOrWhiteSpace(updateNotes)) updateCardBody.Children.Add(Body(updateNotes));
+                var row = new Grid(); row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                var update = Accent("Update", async (_, _) => { if (updatePreview) return; if (PortableCopy) await OpenReleasePage(); else await DownloadUpdate(quiet: false); });
+                if (PortableCopy) ToolTipService.SetToolTip(update, "This is a portable copy: Update opens the release page to download it.");
+                row.Children.Add(Actions(update, Link("What's new", async (_, _) => await OpenReleasePage())));
+                var later = Plain("Later", (_, _) =>
+                {
+                    if (updatePreview || updateVersion == null) return;
+                    try { CodeUpdates.Dismiss(Store.Root, updateVersion); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    updateStage = UpdateStage.None; RenderUpdateCard();
+                });
+                AutomationProperties.SetName(later, "Later · hide Mason " + v);
+                Grid.SetColumn(later, 1); row.Children.Add(later);
+                updateCardBody.Children.Add(row);
+                break;
+            }
+            case UpdateStage.Downloading:
+            {
+                updateCardBody.Children.Add(Title($"Downloading {v}"));
+                var bar = new ProgressBar { Height = 4, MinHeight = 4, Minimum = 0, Maximum = Math.Max(1, updateTotal), Value = Math.Min(updateDone, Math.Max(1, updateTotal)), CornerRadius = new CornerRadius(2), IsIndeterminate = updateTotal <= 0 };
+                AutomationProperties.SetName(bar, "Download progress");
+                updateCardBody.Children.Add(BrandControl(bar));
+                var row = new Grid(); row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                var amount = Body($"{updateDone / 1048576d:0} of {updateTotal / 1048576d:0} MB"); amount.VerticalAlignment = VerticalAlignment.Center;
+                row.Children.Add(amount);
+                var cancel = Link("Cancel", (_, _) => updateDownload?.Cancel()); cancel.Padding = new Thickness(6, 0, 0, 0);
+                Grid.SetColumn(cancel, 1); row.Children.Add(cancel);
+                updateCardBody.Children.Add(row);
+                break;
+            }
+            case UpdateStage.Ready:
+            {
+                updateCardBody.Children.Add(Title("Ready to install"));
+                updateCardBody.Children.Add(Body(installOnClose == "quit" ? $"Verified. Mason {v} installs when you quit." : restartWhenIdle ? "Verified. Mason restarts when this run ends and reopens this session." : "Verified. Mason restarts and reopens this session."));
+                bool working = codeOperation != null;
+                var restart = Accent(working || restartWhenIdle ? "Restart when this run ends" : "Restart now", (_, _) => RestartToUpdate());
+                restart.IsEnabled = !restartWhenIdle;
+                var quit = Plain("When I quit", (_, _) => { if (updatePreview) return; installOnClose = "quit"; restartWhenIdle = false; RenderUpdateCard(); });
+                updateCardBody.Children.Add(installOnClose == "quit" ? Actions(restart) : Actions(restart, quit));
+                if (working && !updatePreview) updateIdle.Start();
+                break;
+            }
+            case UpdateStage.Failed:
+            {
+                updateCardBody.Children.Add(Title("Couldn't update"));
+                updateCardBody.Children.Add(Body(updateReason));
+                var retry = Button("Try again", async (_, _) => { if (updatePreview) return; updateStage = UpdateStage.Available; await DownloadUpdate(quiet: false); });
+                retry.Height = 28; retry.MinHeight = 28; retry.Padding = new Thickness(10, 0, 10, 0); retry.FontSize = 12; retry.CornerRadius = new CornerRadius(6);
+                updateCardBody.Children.Add(Actions(retry, Link("Download page", async (_, _) => await OpenReleasePage())));
+                break;
+            }
+        }
+    }
+
+    /// <summary>Settings › General: Check for updates and Install updates automatically, shared with the CLI's /update.</summary>
     FrameworkElement GeneralSettings()
     {
         var panel = new StackPanel { Spacing = 4 };
         panel.Children.Add(new TextBlock { Text = "General", Style = Token("MasonBodyStrong"), Margin = new Thickness(0, 8, 0, 0) });
-        var check = new ToggleSwitch { Header = "Check for updates", IsOn = CodeUpdates.Load(Store.Root).Enabled };
+        var saved = CodeUpdates.Load(Store.Root);
+        var check = new ToggleSwitch { Header = "Check for updates", IsOn = saved.Enabled };
+        var automatic = new ToggleSwitch { Header = "Install updates automatically", IsOn = saved.AutoInstall, IsEnabled = saved.Enabled };
+        ToolTipService.SetToolTip(automatic, PortableCopy ? "A portable copy has no installer; the card links to the release page instead." : "Downloads a new release on its own and shows Ready to install when it is verified.");
         check.Toggled += async (_, _) =>
         {
             try
             {
-                CodeUpdates.SetEnabled(Store.Root, check.IsOn);
-                if (check.IsOn) await CheckForUpdates(); else updateBar.IsOpen = false;
+                CodeUpdates.SetEnabled(Store.Root, check.IsOn); automatic.IsEnabled = check.IsOn;
+                if (check.IsOn) await CheckForUpdates(); else { updateDownload?.Cancel(); updateStage = UpdateStage.None; RenderUpdateCard(); }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
         };
+        automatic.Toggled += async (_, _) =>
+        {
+            try { CodeUpdates.SetAutoInstall(Store.Root, automatic.IsOn); if (automatic.IsOn) ShowUpdateNotice(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
+        };
         var note = Muted(CodeUpdates.SettingNote, 12); note.TextWrapping = TextWrapping.Wrap; note.MaxWidth = 300;
-        panel.Children.Add(check); panel.Children.Add(note);
+        panel.Children.Add(check); panel.Children.Add(automatic); panel.Children.Add(note);
         return panel;
     }
 }

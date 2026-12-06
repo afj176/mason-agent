@@ -31,7 +31,7 @@ internal static class AccessToolsUpdateChecks
         check(CodeUpdates.IsNewer("2.10.0", "2.9.0") && !CodeUpdates.IsNewer("2.9.0", "2.10.0"), "Update check: 2.9.0 < 2.10.0, compared numerically");
         check(CodeUpdates.Compare("2.9.0", "v2.9.0") == 0 && !CodeUpdates.IsNewer("v2.9.0", "2.9.0"), "Update check: 2.9.0 = v2.9.0");
         check(CodeUpdates.IsNewer("2.9.1", "2.9.0") && CodeUpdates.IsNewer("v3.0.0", "2.99.99"), "Update check: 2.9.1 > 2.9.0");
-        check(CodeUpdates.Compare("junk", "2.9.0") == null && !CodeUpdates.IsNewer("junk", "2.9.0") && !CodeUpdates.IsNewer("2.10", "2.9.0") && !CodeUpdates.IsNewer("", "2.9.0") && !CodeUpdates.IsNewer(null, "2.9.0") && !CodeUpdates.IsNewer("3.0.0", "junk"),
+        check(CodeUpdates.Compare("junk", "2.9.0") == null && !CodeUpdates.IsNewer("junk", "2.9.0") && CodeUpdates.IsNewer("2.10", "2.9.0") && CodeUpdates.Compare("3", "3.0.0") == 0 &&!CodeUpdates.IsNewer("", "2.9.0") && !CodeUpdates.IsNewer(null, "2.9.0") && !CodeUpdates.IsNewer("3.0.0", "junk"),
             "Update check: junk gives no notice");
         check(CodeUpdates.Compare("2.9.0+abc123", "2.9.0") == 0, "Update check: build metadata after + is ignored");
 

@@ -55,8 +55,37 @@ public sealed record RuntimeFacts(bool LlamaServer, int? LlamaBuild, IReadOnlySe
     public string BuildLabel => LlamaBuild is { } b ? "b" + b : "your build";
 }
 
+/// <summary>How a row in the model picker behaves: selectable, or held back until llama.cpp is updated.</summary>
+public enum ModelPickKind { Selectable, NeedsRuntime, OwnRuntimeTooOld }
+/// <summary>The picker's verdict for one model, with the second line it shows when the row can't be picked.</summary>
+public sealed record ModelPick(ModelPickKind Kind, string Text)
+{
+    public static readonly ModelPick Selectable = new(ModelPickKind.Selectable, "");
+    public bool CanPick => Kind == ModelPickKind.Selectable;
+}
+
 public static partial class ModelCompatibility
 {
+    /// <summary>
+    /// Whether the picker may load <paramref name="model"/> with the selected llama.cpp. A GGUF whose architecture the build
+    /// doesn't contain is held back: with a build Mason manages it offers "Update and load"; with the user's own
+    /// llama-server it names that folder instead.
+    /// </summary>
+    public static ModelPick Pick(LocalModel model, RuntimeFacts runtime, string? llamaServer, bool managed)
+    {
+        if (model.Format != "GGUF" || runtime.Loads(model.Architecture) != false) return ModelPick.Selectable;
+        if (managed) return new(ModelPickKind.NeedsRuntime, "Needs a newer llama.cpp · you have " + runtime.BuildLabel);
+        var folder = string.IsNullOrWhiteSpace(llamaServer) ? "your llama-server" : Path.GetDirectoryName(llamaServer) ?? llamaServer;
+        return new(ModelPickKind.OwnRuntimeTooOld, "Needs a newer llama.cpp than the one at " + folder);
+    }
+
+    /// <summary>The words when a build can't run an architecture, before a load or after llama.cpp refused it.</summary>
+    public static string CantRun(string architecture) => $"This llama.cpp can't run {architecture} models yet. Update llama.cpp and try again.";
+
+    /// <summary>The architecture in llama.cpp's "unknown model architecture: 'x'" failure, or null.</summary>
+    public static string? UnknownArchitecture(string log) => UnknownArchitecturePattern().Match(log) is { Success: true } m ? m.Groups[1].Value : null;
+    [GeneratedRegex(@"unknown model architecture:\s*'([^'\r\n]{1,64})'")] private static partial Regex UnknownArchitecturePattern();
+
     static readonly HashSet<string> ChatTasks = ["text-generation", "text2text-generation", "image-text-to-text", "audio-text-to-text", "video-text-to-text", "any-to-any", "conversational"];
     static readonly HashSet<string> VisionTasks = ["image-text-to-text", "video-text-to-text", "any-to-any"];
 

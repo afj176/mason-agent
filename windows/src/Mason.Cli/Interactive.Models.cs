@@ -174,6 +174,14 @@ internal sealed partial class Interactive
             if (await InstallRuntime(force: false) == null) return false;
             settings = Library() with { EmbedGguf = false };
         }
+        // Checked before the running model is stopped: a build that can't run this architecture loads nothing.
+        try { await ModelServing.CheckArchitecture(model, settings.LlamaServer, CancellationToken.None); }
+        catch (ModelLoadException error)
+        {
+            Term.Line(Term.Paint(Term.Red, "  ✗ ") + error.Message);
+            Term.Line(Term.Paint(Term.Dim, LlamaRuntime.IsManaged(settings.LlamaServer) ? "  /models runtime installs the newest llama.cpp, then start it again." : "  Your llama-server at " + Path.GetDirectoryName(settings.LlamaServer) + " is too old for it: update it, or run /models runtime for one Mason manages."));
+            return false;
+        }
         reading ??= await ReadMemory([model]);
         var memory = reading.Profiles.GetValueOrDefault(model.Path);
         var suggested = ModelMemory.Recommend(memory, reading.Sample, RecordOf(model));
@@ -266,10 +274,20 @@ internal sealed partial class Interactive
         var settings = Library();
         if (!force && File.Exists(settings.LlamaServer)) return settings.LlamaServer;
         using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(30) };
-        var (sample, release) = await Busy("Finding the current llama.cpp release", async (ct, _) => (await GpuTelemetry.Read(ct), await LlamaRuntime.Latest(http, ct)));
+        // The build already in use decides the backend; a first install follows the GPU.
+        var (backend, release) = await Busy("Finding the current llama.cpp release", async (ct, _) =>
+        {
+            string wanted = File.Exists(settings.LlamaServer) ? LlamaRuntime.BackendKey(settings.LlamaServer) : QuickSetup.Backend(await GpuTelemetry.Read(ct));
+            var found = await LlamaRuntime.Latest(http, wanted, ct);
+            if (found == null && wanted != "cpu") { wanted = "cpu"; found = await LlamaRuntime.Latest(http, wanted, ct); }
+            return (wanted, found);
+        });
         if (release == null) { Term.Line(Term.Paint(Term.Red, "  No llama.cpp release for Windows was found.")); return null; }
-        string backend = QuickSetup.Backend(sample);
-        if (release.For(backend) == null) backend = "cpu";
+        if (force && LlamaRuntime.IsManaged(settings.LlamaServer) && await LlamaRuntime.Inspect(settings.LlamaServer, CancellationToken.None) is { Build: { } have } && have >= release.Build)
+        {
+            Term.Line(Term.Paint(Term.Dim, $"  llama.cpp b{have} is the newest release for {LlamaRuntime.BackendLabel(backend)}."));
+            return settings.LlamaServer;
+        }
         var assets = release.For(backend);
         if (assets == null) { Term.Line(Term.Paint(Term.Red, "  Release " + release.Tag + " has no Windows x64 build.")); return null; }
         Term.Line($"  llama.cpp {release.Tag} · {LlamaRuntime.BackendLabel(backend)} · {HubFormat.Size(assets.Sum(a => a.Size))}");
@@ -421,6 +439,67 @@ internal sealed partial class Interactive
         var answer = Console.ReadLine()?.Trim();
         if (!int.TryParse(answer, out var number) || number < 1 || number > picks.Count) return;
         await DownloadVariant(hub, picks[number - 1].Repository, picks[number - 1].Variant);
+    }
+
+    // ---- updates -----------------------------------------------------------------------------------------------
+
+    /// <summary>Startup line when the llama.cpp Mason manages has a newer release (from runtime-check.json), then a
+    /// refresh in the background for next time. Never blocks the start.</summary>
+    void RuntimeNotice()
+    {
+        string server;
+        try { server = Library().LlamaServer; } catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return; }
+        if (LlamaRuntime.CachedNotice(LlamaRuntime.LoadCheck(host), server) is { } notice)
+            Term.Line("  " + Term.Paint(Term.Dim, $"llama.cpp b{notice.New} is out (you have b{notice.Old}) · /models runtime"));
+        _ = Task.Run(async () => { try { await LlamaRuntime.CheckDaily(host, server, false, CancellationToken.None); } catch (Exception) { } });
+    }
+
+    /// <summary>/update, /update on|off, and /update install: download, verify and run the Windows installer. The
+    /// installer runs once this session has ended, so the session ends here and mason is started again after.</summary>
+    async Task<bool> UpdateCommand(string rest)
+    {
+        if (!rest.Trim().Equals("install", StringComparison.OrdinalIgnoreCase))
+        {
+            Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion(), canInstall: true));
+            return true;
+        }
+        var current = CodeUpdates.CurrentVersion();
+        var state = await Busy("Checking GitHub for the latest Mason", (ct, _) => CodeUpdates.Check(host, force: true, cancellation: ct));
+        if (!state.Enabled) { Term.Line(Term.Paint(Term.Yellow, "  Update checks are off. /update on switches them back on.")); return true; }
+        if (CodeUpdates.Newer(state, current) is not { } latest)
+        {
+            Term.Line(state.Latest == null ? "  Could not reach GitHub to check for updates. This is Mason " + current + "." : "  Mason " + current + " is the latest release.");
+            return true;
+        }
+        var program = AppContext.BaseDirectory;
+        if (CodeUpdates.Portable(program) || CodeUpdates.Portable(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(program)) ?? program))
+        {
+            Term.Line($"  This is a portable copy, so it has no installer. Mason {latest} is on its release page: {state.Url}");
+            return true;
+        }
+        if (CodeUpdates.SetupAsset(state) is not { } setup) { Term.Line(Term.Paint(Term.Yellow, $"  Mason {latest} has no Windows installer yet. Its release page: {state.Url}")); return true; }
+        if (Mutex.TryOpenExisting(@"Local\MasonAgent.Desktop.App", out var open)) { open.Dispose(); Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open. Close it first (or update from its sidebar card), then run /update install again.")); return true; }
+        Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", SHA-256 checked"));
+        if (!Confirm("Download and install it? This session ends while it installs.")) return true;
+        string path;
+        try
+        {
+            path = await Busy("Downloading Mason " + latest, (ct, progress) => CodeUpdates.DownloadInstaller(host, (done, total) => progress($"Downloading {latest} · {done / 1048576d:0} of {total / 1048576d:0} MB"), ct));
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or HttpRequestException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            Term.Line(Term.Paint(Term.Red, "  ✗ Couldn't update. ") + error.Message + Term.Paint(Term.Dim, "  Download page: " + state.Url));
+            return true;
+        }
+        Term.Line(Term.Paint(Term.Green, "  ✓ Verified") + Term.Paint(Term.Dim, " · SHA-256 matches the release"));
+        try { StopAllModels(); CodeUpdates.StartInstaller(host, path, Environment.ProcessId, relaunch: null); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            Term.Line(Term.Paint(Term.Red, "  ✗ Couldn't start the installer. ") + error.Message + Term.Paint(Term.Dim, "  It is saved at " + path));
+            return true;
+        }
+        Term.Line($"  Installing Mason {latest} now. Start mason again in a minute.");
+        return false;
     }
 
     // ---- first run ---------------------------------------------------------------------------------------------

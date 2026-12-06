@@ -155,6 +155,7 @@ internal sealed partial class Interactive
         var cached = CodeUpdates.Load(host);
         if (CodeUpdates.Newer(cached, CodeUpdates.CurrentVersion()) is { } latest) Term.Line("  " + Term.Paint(Term.Dim, "Mason " + latest + " is available: " + cached.Url));
         _ = Task.Run(() => CodeUpdates.Check(host));
+        RuntimeNotice();
     }
     static void NoModelHelp()
     {
@@ -658,7 +659,7 @@ internal sealed partial class Interactive
                 return true;
             case "/tools": await Tools(rest); return true;
             case "/access": Access(rest); return true;
-            case "/update": Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion())); return true;
+            case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;

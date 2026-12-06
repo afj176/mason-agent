@@ -37,7 +37,8 @@ public sealed partial class MainWindow
                 if(fit.State!="Likely fits")throw new InvalidOperationException("Model handoff paused: "+fit.Detail);
             }
             var server=await modelServing.Start(recipe.Model,settings,recipe.Gpu,Path.Combine(AppContext.BaseDirectory,"model-runtime"),token,status,recipe.Options);
-            if(!server.Profile.Checks.Any(c=>c.Capability==AiCapability.Chat&&c.State=="Passed"))throw new InvalidOperationException("The selected role failed its live chat check.");
+            // A server that never answered is not left running.
+            if(!server.Profile.Checks.Any(c=>c.Capability==AiCapability.Chat&&c.State=="Passed")){modelServing.Stop(server);throw new InvalidOperationException("The selected role failed its live chat check.");}
             requested.RouteTo(server.Profile);
         }
         var mainModel=Connect(null);
