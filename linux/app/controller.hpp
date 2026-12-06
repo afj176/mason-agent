@@ -21,12 +21,23 @@
 #include "model_memory.hpp"
 #include "background.hpp"
 #include "updates.hpp"
+#include "models_view.hpp"
 
 namespace mason::app {
 
 struct DownloadState {
     std::string title, detail;
     double fraction = 0;
+    /// For the downloads strip: the name, bytes done and in all, the speed, and the seconds left (-1 when not known).
+    std::string name;
+    int64_t done = 0, total = 0;
+    double bytes_per_second = 0, seconds_left = -1;
+};
+
+/// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
+struct FinishedDownload {
+    std::string name, path;
+    std::chrono::steady_clock::time_point at;
 };
 
 class Controller {
@@ -263,7 +274,41 @@ public:
     void search(const std::string& query);
     void inspect(const std::string& id);
     void suggest();
-    void fetch(const HubBuild& build, const HubRepository& from);
+    /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
+    void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
+
+    // ---- the Models page (docs/design/models-page.md) ----
+    /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
+    std::vector<models_view::Candidate> pick_candidates;
+    bool picks_searched = false;
+    void find_picks();
+    /// The download that finished last, for `Ready · Use`.
+    std::optional<FinishedDownload> finished_download;
+    /// When the library was last scanned, and what changed: "nothing new", "1 new", "2 gone".
+    std::time_t models_checked_at = 0;
+    std::string models_change;
+    /// Adds a folder or drive to the library and scans again.
+    void add_model_folder(const std::string& path);
+    /// How long the loaded model took to answer its warm-up reply, in seconds, or 0 when not measured here.
+    double ready_seconds = 0;
+    /// Test speed: one short reply from the model in use, timed.
+    struct SpeedReading {
+        double tokens_per_second = 0, first_token = 0;
+        std::string model;
+    };
+    std::optional<SpeedReading> last_speed;
+    bool speed_testing = false;
+    void test_speed();
+    /// The Thinking choice ("off", "planning", "on"), saved with the preferences and sent with each request.
+    std::string thinking() const;
+    void set_thinking(const std::string& choice);
+    /// Mason's coding test: the model being tested (its path), and what it is doing.
+    std::string testing_path, testing_status;
+    /// Runs the coding test on a local model: loads it first when it isn't the one running.
+    void run_test(const LocalModel& model);
+    void cancel_test();
+    /// Uses a model for Looks at pages: loads it, then names it the visual model once it answers.
+    void use_for_pages(const LocalModel& model);
 
     // ---- a newer llama.cpp (§B) ----
     /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
@@ -324,6 +369,11 @@ private:
     sigc::connection update_wait_, runtime_timer_;
     /// The model the last runtime update left running on the old build.
     std::string reload_path_;
+    /// After a load: run the coding test on it, or name it the visual model.
+    std::string test_after_load_, pages_after_load_;
+    std::thread test_thread_, speed_thread_;
+    CancelToken test_cancel_;
+    void start_test_now(const LocalModel& model);
     bool held_in_chat_ = false;
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();

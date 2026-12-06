@@ -56,6 +56,8 @@
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
 #include "test_proof.hpp"
+#include "models_view.hpp"
+#include "model_test.hpp"
 
 using namespace mason;
 
@@ -6255,6 +6257,186 @@ static void test_check_words() {
     CHECK(listed.find("  ✗ Clicking “Add” shows “1 item”\n      Opened index.html in Chromium · desktop width\n      Expected  1 item\n      Saw       Not on the page") != std::string::npos);
 }
 
+// ---- the Models page (docs/design/models-page.md) ------------------------------------------------------------------
+
+static models_view::Machine card_machine(double gib) {
+    models_view::Machine machine;
+    machine.gpu = "Test GPU";
+    machine.gpu_total = gib * kGiB;
+    machine.ram_total = 64 * kGiB;
+    return machine;
+}
+
+static void test_models_page_picks() {
+    using namespace models_view;
+    const Machine machine = card_machine(24);  // about 22.6 GB models can use
+    CHECK(gb_text(usable_bytes(machine)) == "22.6 GB" && gb_text(0.5 * kGiB) == "512 MB" && k_text(65536) == "64k" && tokens_text(16384) == "16,384 tokens");
+    // Sizing: the largest build that fits all on the card with a 16k context; picture readers are never picked.
+    HubRepository mid{"Qwen/Mid-GGUF", "main", "apache-2.0", false, {{"Mid-Q4_K_M.gguf", static_cast<int64_t>(9 * kGiB), ""}, {"Mid-Q8_0.gguf", static_cast<int64_t>(16 * kGiB), ""}, {"mmproj-Mid-F16.gguf", static_cast<int64_t>(2 * kGiB), ""}}};
+    HubRepository big{"bartowski/Big-GGUF", "main", "", false, {{"Big-Q4_K_M.gguf", static_cast<int64_t>(19 * kGiB), ""}, {"Big-Q8_0.gguf", static_cast<int64_t>(30 * kGiB), ""}}};
+    HubRepository small{"unsloth/Small-GGUF", "main", "", false, {{"Small-Q4_K_M.gguf", static_cast<int64_t>(4 * kGiB), ""}}};
+    CHECK(sized_build(mid, usable_bytes(machine))->file == "Mid-Q8_0.gguf" && sized_build(big, usable_bytes(machine))->file == "Big-Q4_K_M.gguf");
+    CHECK(!sized_build(big, usable_bytes(card_machine(12))));
+    // A part of a split model is never picked by its size; quantisations outside the short list still get a name.
+    HubRepository split{"unsloth/Huge-GGUF", "main", "", false, {{"Q8_0/Huge-Q8_0-00001-of-00004.gguf", static_cast<int64_t>(2 * kGiB), ""}, {"Huge-UD-Q2_K_XL.gguf", static_cast<int64_t>(12 * kGiB), ""}}};
+    CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q2_K_XL.gguf");
+    CHECK(quant_of(split.builds[1]) == "UD-Q2_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
+    CHECK(best_fit(mid, machine) == std::optional<std::string>("Mid-Q8_0.gguf") && !best_fit(big, card_machine(12)));
+    // Fit sentences.
+    CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 64k tokens");
+    CHECK(fit_sentence(19 * kGiB, machine) == "Just fits · keep the context near 16k");
+    CHECK(fit_sentence(30 * kGiB, machine) == "Graphics + memory · slower");
+    CHECK(fit_sentence(90 * kGiB, machine) == "Too large for this PC");
+    Machine no_card;
+    no_card.ram_total = 32 * kGiB;
+    CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 128k tokens");
+    CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
+    CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 64k context");
+    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 64k context · about 41 tok/s");
+    CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
+    {
+        MemoryProfile profile;
+        const std::vector<FitRow> rows = fit_rows(profile, 16 * kGiB, machine);
+        CHECK(rows.size() == 3 && rows[0].label == "8k" && rows[0].words == "fits" && rows[2].label == "128k" && rows[2].words == "spills to RAM");
+    }
+    // The three picks: QUICK the smallest, BALANCED the largest with room for 32k, MOST CAREFUL the largest that fits.
+    Candidate a{small, false, ""}, b{mid, true, "qwen3"}, c{big, false, ""};
+    Sandbox box;
+    const std::string here = (box.base / "Small-Q4_K_M.gguf").string();
+    const std::vector<LocalModel> local = {{"Small-Q4_K_M", here, static_cast<int64_t>(4 * kGiB), "test"}, {"Older-Q4_K_M", (box.base / "older.gguf").string(), static_cast<int64_t>(8 * kGiB), "test"}};
+    std::map<std::string, ModelRecord> records;
+    records[abilities::key_of_file(local[1].path)].coding.runs = 4;
+    records[abilities::key_of_file(local[1].path)].coding.completed = 3;
+    const std::vector<Pick> picks = choose_picks({c, a, b}, machine, local, {{local[1].path, "qwen3"}}, records, "qwen3", {});
+    CHECK(picks.size() == 3);
+    if (picks.size() == 3) {
+        CHECK(picks[0].kind == "QUICK" && picks[0].name == "Small" && picks[0].button == "On this PC · Use" && picks[0].local_path == here);
+        CHECK(picks[1].kind == "BALANCED · RECOMMENDED" && picks[1].recommended && picks[1].name == "Mid" && picks[1].publisher == "Qwen" && picks[1].quant == "Q8_0");
+        CHECK(picks[1].purpose == "The best fit for coding on this PC" && picks[1].button == "Download and use · 16.0 GB" && !picks[1].tight);
+        CHECK(picks[1].checklist == (std::vector<std::pair<bool, std::string>>{{true, "Declares tool calls · thinking"}, {true, "Picture reader · 2.0 GB"}, {true, "Same family you use now: 3 of 4 runs finished"}}));
+        CHECK(picks[2].kind == "MOST CAREFUL" && picks[2].button == "Download · 19.0 GB" && picks[2].tight && picks[2].fit == "Just fits · keep the context near 16k");
+        CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
+    }
+    CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
+    // Candidates: only GGUF releases from widely used publishers that declare tool calls are read.
+    const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{% if tools %}{{ tools }}{% endif %}"}})");
+    std::vector<std::string> inspected;
+    const std::vector<Candidate> found = find_candidates(5, nullptr, make_cancel(), [&](const std::string&) {
+        return std::vector<HubModel>{{"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, {"someone/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry},
+                                     {"bartowski/Plain-GGUF", 10, 0, {"gguf"}, "text-generation", false, json::parse(R"({"gguf":{"chat_template":"{{ bos_token }}"}})")},
+                                     {"Qwen/Coder-abliterated-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}};
+    }, [&](const std::string& id) {
+        inspected.push_back(id);
+        HubRepository repository{id, "main", "", false, {{"Coder-Q4_K_M.gguf", static_cast<int64_t>(5 * kGiB), ""}}};
+        repository.entry = tools_entry;
+        return repository;
+    });
+    CHECK(found.size() == 1 && found[0].repository.id == "unsloth/Coder-GGUF" && inspected == std::vector<std::string>{"unsloth/Coder-GGUF"});
+    // Discover's facts, counts and dates.
+    CHECK(downloads_text(11200000) == "11.2M" && downloads_text(908000) == "908k" && downloads_text(4120) == "4,120");
+    const std::time_t now = 1765022400;  // 2025-12-06 12:00 UTC
+    CHECK(date_text("2025-12-03T08:00:00.000Z", now) == "3 days ago" && date_text("2025-08-26", now) == "26 Aug" && date_text("2024-12-02", now) == "2 Dec 2024" && date_text("", now).empty());
+    const std::vector<Fact> facts = result_facts({"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, 2);
+    CHECK(facts.size() == 2 && facts[0].text == "tool calls" && facts[0].tone == Tone::Good && facts[1].text == "2 on this PC");
+    CHECK(result_facts({"x/y", 1, 0, {}, "text-generation", false, nullptr}, 0)[0].text == "tool calls not declared");
+    CHECK(discover_note(machine) == "Only GGUF releases that fit in 64 GB of memory");
+    // Thinking: planning thinks only for requests that can't change files.
+    CHECK(thinking_level("off", Permission::Auto, false) == "off" && thinking_level("on", Permission::Auto, false) == "medium");
+    CHECK(thinking_level("planning", Permission::Auto, false) == "off" && thinking_level("planning", Permission::ReadOnly, true) == "medium" && thinking_level("", Permission::Auto, false).empty());
+}
+
+static void test_models_page_library() {
+    using namespace models_view;
+    DeclaredAbilities tools;
+    tools.tool_calls = true;
+    DeclaredAbilities no_tools;
+    no_tools.tool_calls = false;
+    DeclaredAbilities sees = tools;
+    sees.vision = true;
+    const LocalModel coder{"Coder-Q4_K_M", "/m/coder.gguf", 1, "test"}, embed{"nomic-embed-text-v1.5", "/m/nomic-embed-text.gguf", 1, "test"}, reader{"mmproj-Coder-F16", "/m/mmproj-coder.gguf", 1, "test"};
+    CHECK(jobs_of(coder, tools) == std::vector<std::string>{"code"} && jobs_of(coder, DeclaredAbilities{}) == std::vector<std::string>{"code"});
+    CHECK(jobs_of(coder, sees) == (std::vector<std::string>{"code", "pages"}) && jobs_of(coder, no_tools) == std::vector<std::string>{"none"});
+    CHECK(jobs_of(embed, tools) == std::vector<std::string>{"search"} && jobs_of(reader, tools).empty());
+    CHECK(job_column({"code", "pages"}) == "Code and pages" && job_column({"code"}) == "Writes code" && job_column({"search"}) == "Searches code" && job_column({"none"}) == "Not for Mason");
+    CHECK(in_job({"code", "pages"}, "pages") && in_job({"code"}, "all") && !in_job({}, "all") && !in_job({"search"}, "code") && in_job({"none"}, "none"));
+    CHECK(parse_job("code") == "code" && parse_job("Writes code") == "code" && parse_job("pages") == "pages" && parse_job("search") == "search" && parse_job("none") == "none" && parse_job("all") == "all" && parse_job("fish").empty());
+    CHECK(job_keys() == (std::vector<std::string>{"all", "code", "pages", "search", "none"}) && job_title("pages") == "Looks at pages");
+    // Your runs and WHAT IT CAN DO.
+    ModelRecord record;
+    CHECK(runs_text(nullptr) == "not used yet" && runs_text(&record) == "not used yet");
+    record.coding.runs = 14;
+    record.coding.completed = 11;
+    CHECK(runs_text(&record) == "11 of 14 finished" && !runs_poor(&record));
+    record.coding.completed = 6;
+    CHECK(runs_poor(&record));
+    const std::vector<AbilityRow> rows = ability_rows(tools, nullptr, 32768);
+    CHECK(rows.size() == 5 && rows[0].ability == "Calls tools" && rows[0].declared == "declared" && rows[0].proven == "not yet used");
+    CHECK(rows[2].declared == "33K declared" && rows[4].declared == "no picture reader" && rows[4].pick_helper);
+    CHECK(std::string(kAbilityNote) == "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.");
+}
+
+static void test_models_page_coding_test() {
+    using namespace models_view;
+    Sandbox box;
+    // Read and write: the record sits with the model's other job records, and later record writes keep it.
+    CHECK(!load_test("coder.gguf", box.home));
+    TestRecord first;
+    first.finished = false;
+    first.seconds = 600;
+    first.tools_right = 6;
+    first.tools_wrong = 4;
+    first.passing = 1;
+    first.tokens_per_second = 31.26;
+    save_test("coder.gguf", "Coder", first, box.home);
+    records::update(box.home, "coder.gguf", [](ModelRecord& record) { record.coding.runs++; });
+    std::optional<TestRecord> kept = load_test("coder.gguf", box.home);
+    CHECK(kept && kept->runs == 1 && kept->tools_wrong == 4 && kept->passing == 1 && kept->of == 4 && kept->tokens_per_second == 31.3 && !kept->at.empty());
+    const json stored = json::parse(read_file(box.home / "model-records.json"));
+    CHECK(stored["models"]["coder.gguf"]["jobs"]["test"].is_object());
+    const json& shape = stored["models"]["coder.gguf"]["jobs"]["test"];
+    for (const char* key : {"runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}) CHECK(shape.contains(key));
+    CHECK(records::find("coder.gguf", box.home)->coding.runs == 1);
+    TestRecord second;
+    second.finished = true;
+    second.seconds = 190;
+    second.tools_right = 21;
+    second.tools_fixed = 1;
+    second.passing = 4;
+    second.tokens_per_second = 131;
+    save_test("coder.gguf", "Coder", second, box.home);
+    kept = load_test("coder.gguf", box.home);
+    CHECK(kept && kept->runs == 2 && kept->finished && kept->passing == 4);
+    CHECK(test_finished(*kept) == "yes · 3m 10s" && test_tools(*kept) == "21 right · 1 fixed" && test_tests(*kept) == "4 of 4 pass" && test_speed(*kept) == "131 tok/s");
+    CHECK(test_finished(first) == "no · stuck" && test_tools(first) == "6 right · 4 wrong" && test_tests(first) == "1 of 4 pass");
+    CHECK(test_button(4 * kGiB) == "Test · ~2 min" && test_button(20 * kGiB) == "Test · ~3 min" && duration_text(45) == "45s");
+    // Scoring from a recorded run: a failed call put right by a later call of the same tool counts as fixed.
+    Session session;
+    session.tokens_per_second = 44;
+    auto step = [&](const std::string& tool, const std::string& state) {
+        Activity activity;
+        activity.tool = tool;
+        activity.state = state;
+        session.activities.push_back(activity);
+    };
+    step("read_file", "completed");
+    step("edit_file", "failed");
+    step("edit_file", "completed");
+    step("run_command", "denied");
+    step("write_file", "completed");
+    step("run_checks", "running");
+    const TestRecord scored = score(session, 3, 4, 250);
+    CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 1 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
+    CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
+    // The fixture: Mason's coding test ships with four scenarios and a request; the copy leaves out the README.
+    const fs::path fixture = model_test::fixture_folder();
+    CHECK(!fixture.empty());
+    if (!fixture.empty()) {
+        const fs::path copy = model_test::prepare(fixture, box.base);
+        CHECK(fs::exists(copy / "request.txt") && fs::exists(copy / acceptance::kFilename) && !fs::exists(copy / "README.md"));
+        CHECK(acceptance::read(Workspace(copy.string())).scenarios.size() == 4);
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -6264,6 +6446,7 @@ int main(int argc, char** argv) {
         {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
+        {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

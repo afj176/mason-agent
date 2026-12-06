@@ -195,6 +195,10 @@ struct Preferences {
     std::string python;
     /// The user's own llama-server, when they chose one; it is used before any build Mason installed.
     std::string runtime;
+    /// Folders and drives the user added to the library (Models › Library › Add a folder or drive…).
+    std::vector<std::string> model_folders;
+    /// The Thinking choice on Models › In use: "off", "planning" or "on"; empty sends nothing.
+    std::string thinking;
     static Preferences load();
     void save() const;
 };
@@ -209,6 +213,8 @@ struct HubModel {
     bool gated = false;
     /// The search listing's own entry (its gguf block, task and tags), so declared abilities show in the list itself.
     json entry = nullptr;
+    /// When the repository last changed (ISO), when the listing says.
+    std::string modified = "";
     bool is_gguf() const;
     /// What the agent could do with this repository. Shown for every result.
     std::string verdict() const;
@@ -235,6 +241,8 @@ struct HubRepository {
     std::optional<HubBuild> suggested(int64_t budget = memory_budget_bytes()) const;
 };
 
+/// A publisher whose GGUF conversions are widely used (Qwen, unsloth, bartowski, ggml-org …), from the repository id.
+bool widely_used_publisher(const std::string& id);
 /// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
 json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict.

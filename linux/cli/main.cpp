@@ -38,6 +38,8 @@
 #include "abilities.hpp"
 #include "scenes.hpp"
 #include "terminal.hpp"
+#include "models_view.hpp"
+#include "model_test.hpp"
 
 using namespace mason;
 using term::paint;
@@ -251,6 +253,7 @@ private:
     std::unique_ptr<ModelServer> server_;
     std::vector<LocalModel> listed_;
     std::vector<HubModel> found_;
+    std::vector<models_view::Pick> picks_;
     std::chrono::steady_clock::time_point last_interrupt_{};
     /// Memory needs read from each listed model's metadata, and the last memory reading.
     std::map<std::string, MemoryProfile> profiles_;
@@ -450,7 +453,7 @@ private:
 
     void send(const std::string& input) {
         if (!endpoint) {
-            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models lists the ones on this computer; /models setup finds one to download."));
+            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the ones on this computer; /models setup finds one to download."));
             return;
         }
         if (!OpenAIClient::models(endpoint->url)) {
@@ -458,6 +461,8 @@ private:
             return;
         }
         OpenAIClient model(*endpoint);
+        // The Thinking choice from Models › In use, the same as the app.
+        if (const std::string level = models_view::thinking_level(Preferences::load().thinking, session_.permission, session_.ask_only); !level.empty()) Agent::apply_reasoning(level, model);
         RunFeed feed;
         const CancelToken cancel = make_cancel();
         const size_t first_activity = session_.activities.size(), turns_before = session_.turns.size();
@@ -1015,7 +1020,7 @@ private:
             return true;
         }
         if (name == "/review") {
-            if (!endpoint) throw Error("No model is running. /models lists the ones on this computer.");
+            if (!endpoint) throw Error("No model is running. /models list shows the ones on this computer.");
             OpenAIClient model(*endpoint);
             const std::unique_ptr<RoleModel> reviewer = roles::reviewer(model, &workspace_, store_.home());
             const ReviewFindings found = busy<ReviewFindings>("Reviewing what this session changed", [&](const auto&, const CancelToken& cancel) { return review::findings(session_, workspace_, *reviewer, cancel); });
@@ -1181,10 +1186,15 @@ private:
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
             {"/rules [revoke NUMBER]", "Saved always-allow rules for this project"},
             {"/model [number]", "List running model servers, or switch to one"},
-            {"/models", "List the models on this computer and what each is for"},
+            {"/models", "The model in use: its state, memory, what it can do, and the jobs"},
+            {"/models list", "List the models on this computer and what each is for"},
             {"/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"},
             {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
             {"/models all", "The list with vision companion files as rows of their own"},
+            {"/models picks [NUMBER]", "Three picks sized to this PC and how your models did on Mason's coding test; a number downloads one"},
+            {"/models library [JOB]", "The models on this PC by job: code, pages, search or none"},
+            {"/models test [NAME]", "Mason's coding test with the model in use, or the named one"},
+            {"/models connections", "The model servers running on this computer"},
             {"/models stop", "Stop the model this session started"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
@@ -1206,7 +1216,7 @@ private:
 
     void compact() {
         if (session_.messages.size() <= 2) { term::line(paint(term::dim, "  There is nothing to compact yet.")); return; }
-        if (!endpoint) throw Error("Compaction needs a running model. /models lists the ones on this computer.");
+        if (!endpoint) throw Error("Compaction needs a running model. /models list shows the ones on this computer.");
         term::line(paint(term::dim, "  Compacting the conversation… the original messages are kept."));
         const size_t before = session_.messages.size();
         OpenAIClient model(*endpoint);
@@ -1506,7 +1516,7 @@ private:
 
     void choose_model(const std::string& rest) {
         const auto servers = busy<std::vector<RunningServer>>("Looking for running model servers", [](const auto&, const CancelToken&) { return detect_servers(); });
-        if (servers.empty()) { term::line(paint(term::dim, "  No model server is running on this computer. /models lists the models here and starts one.")); return; }
+        if (servers.empty()) { term::line(paint(term::dim, "  No model server is running on this computer. /models list shows the models here and starts one.")); return; }
         const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
         if (number >= 1 && static_cast<size_t>(number) <= servers.size()) {
             const RunningServer& chosen = servers[static_cast<size_t>(number) - 1];
@@ -1526,8 +1536,16 @@ private:
     void models(const std::string& rest) {
         const size_t space = rest.find(' ');
         const std::string verb = to_lower(rest.substr(0, space)), argument = space == std::string::npos ? "" : trim(rest.substr(space + 1));
-        if (verb.empty() || verb == "list") list_models();
+        if (verb.empty()) in_use();
+        else if (verb == "list") list_models();
         else if (verb == "all") list_models(true);
+        else if (verb == "picks") {
+            if (argument.empty()) picks();
+            else take_pick(static_cast<size_t>(std::max(0, std::atoi(argument.c_str()))));
+        }
+        else if (verb == "library") library(argument);
+        else if (verb == "connections") connections();
+        else if (verb == "test") coding_test(argument);
         else if (verb == "info") model_info(argument);
         else if (verb == "start") start_named(argument);
         else if (verb == "python") {
@@ -1574,7 +1592,311 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models start, stop, search, download, setup or runtime."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, setup, runtime or connections."));
+    }
+
+    // ---- the Models page's views (docs/design/models-page.md), with the same words ----
+
+    DeclaredAbilities declared_of(const LocalModel& model) { return abilities::known(model, store_.home()); }
+
+    static std::string table_cell(const std::string& text, size_t width) { return term::pad(term::clip(text, static_cast<int>(width)), width); }
+
+    /// The model on screen in In use: the one this session started, when it is the one in use.
+    std::optional<LocalModel> model_in_use() const {
+        if (server_ && endpoint && *endpoint == server_->endpoint) return server_->model;
+        return std::nullopt;
+    }
+
+    /// `/models`: the In use summary: the model, its state, memory, what it can do, and the jobs.
+    void in_use() {
+        using namespace models_view;
+        const Machine machine = read_machine();
+        const std::optional<LocalModel> model = model_in_use();
+        const bool answering = endpoint && OpenAIClient::models(endpoint->url).has_value();
+        term::line();
+        if (!endpoint) {
+            term::line("  " + paint(term::dim, "○ ") + paint(term::bold, "No model is loaded"));
+            term::line(paint(term::dim, "  /models picks suggests one for this PC · /models library lists the ones here."));
+        } else {
+            term::line("  " + (answering ? paint(term::green, "● WRITES CODE · READY") : paint(term::red, "● NOT ANSWERING")));
+            std::vector<std::string> facts;
+            if (model) {
+                if (const std::string quant = quant_in_name(fs::path(model->path).filename().string()); !quant.empty()) facts.push_back(quant);
+                if (const std::string repository = model->repository(); !repository.empty()) facts.push_back(repository.substr(0, repository.find('/')));
+            } else facts.push_back(endpoint_name);
+            term::line("  " + paint(term::bold, model ? model->name : endpoint->model) + "  " + paint(term::dim, join(facts, " · ")));
+            if (model) {
+                const DeclaredAbilities declared = declared_of(*model);
+                const MemoryProfile& profile = profile_of(*model);
+                std::vector<std::string> tags;
+                const std::string architecture = !declared.architecture.empty() ? declared.architecture : profile.architecture;
+                if (!architecture.empty()) tags.push_back(architecture);
+                const int64_t parameters = declared.parameters > 0 ? declared.parameters : profile.parameters;
+                if (parameters > 0) tags.push_back(abilities::parameter_words(parameters));
+                tags.push_back(gb_text(static_cast<double>(model->bytes)));
+                const int64_t context = declared.context_train > 0 ? declared.context_train : profile.context_declared ? profile.max_context : 0;
+                if (context > 0) tags.push_back(abilities::context_words(context) + " max context");
+                term::line("  " + paint(term::dim, join(tags, " · ")));
+                // The memory line: weights, context, other apps, and what is spare.
+                const double total = machine.has_gpu() ? machine.gpu_total : machine.ram_total;
+                const double used = machine.has_gpu() ? machine.gpu_used : machine.ram_used;
+                const double weights = static_cast<double>(model->bytes);
+                double context_bytes = profile.estimated() ? need_at(profile, weights, server_->context) - profile.weight_bytes : 0;
+                if (const auto record = records::find(abilities::key_of_file(model->path), store_.home()); record) {
+                    const auto at = record->contexts.find(server_->context);
+                    if (at != record->contexts.end() && at->second.memory_gib) context_bytes = std::max(0.0, *at->second.memory_gib * kGiB - weights);
+                }
+                const bool on_card = machine.has_gpu() && !server_->cpu_only;
+                const double mine = on_card ? std::min(used, weights + context_bytes) : 0;
+                const double other = on_card ? std::max(0.0, used - mine) : used;
+                if (total > 0) {
+                    std::string line = gb_number(used) + " of " + gb_number(total) + " GB " + (machine.has_gpu() ? "graphics memory" : "memory") + " · weights " + gb_number(weights);
+                    if (context_bytes > 0) line += " · context " + gb_number(context_bytes);
+                    line += " · other apps " + gb_number(other);
+                    const std::string spare = !on_card && machine.has_gpu() ? paint(term::yellow, "Spills " + gb_number(weights + context_bytes) + " GB to memory")
+                                                                            : paint(term::green, gb_number(std::max(0.0, total - used)) + " GB to spare");
+                    term::line("  " + line + "  " + spare);
+                }
+                std::string thinking = "Off";
+                const std::string chosen = Preferences::load().thinking.empty() ? "planning" : Preferences::load().thinking;
+                for (const auto& [key, words] : thinking_choices()) {
+                    if (key == chosen) thinking = words;
+                }
+                if (!(declared.reasons || !declared.reasoning.empty())) thinking = "Off";
+                term::line("  " + paint(term::dim, "Context window ") + tokens_text(server_->context) + paint(term::dim, " · On the graphics card ") + (server_->cpu_only || !machine.has_gpu() ? "No layers · memory only" : "All layers") +
+                           paint(term::dim, " · Thinking ") + thinking);
+                // WHAT IT CAN DO: declared and proven.
+                term::line();
+                term::line("  " + paint(term::dim, "WHAT IT CAN DO"));
+                const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model->path), store_.home());
+                for (const AbilityRow& row : ability_rows(declared, record ? &*record : nullptr, profile.context_declared ? profile.max_context : 0)) {
+                    term::line("  " + table_cell(row.ability, 26) + paint(term::dim, table_cell(row.declared, 22)) + (row.proven_good ? paint(term::green, row.proven) : paint(term::dim, row.proven)) +
+                               (row.pick_helper ? paint(term::dim, "  /models library pages") : ""));
+                }
+                term::line(paint(term::dim, std::string("  ") + kAbilityNote));
+            }
+        }
+        // Jobs: which model does what while Mason works.
+        term::line();
+        term::line("  " + paint(term::dim, "JOBS") + paint(term::dim, "  Which model does what while Mason works"));
+        auto job = [&](const std::string& title, const std::string& name, const std::string& note, const std::string& state, Tone tone) {
+            term::line("  " + table_cell(title, 18) + (name == "None" ? paint(term::dim, table_cell(name, 34)) : table_cell(name + (note.empty() ? "" : " " + note), 34)) + paint(tone_style(tone), state));
+        };
+        if (endpoint && answering) job("Writes code", model ? model->name : endpoint->model, "· loaded", "● Ready", Tone::Good);
+        else job("Writes code", "None", "", "○ Not loaded", Tone::Muted);
+        {
+            const ModelRoles roles = roles::load(store_.home());
+            if (roles.visual) {
+                const auto listed = OpenAIClient::models(roles.visual->url);
+                const bool ready = listed && std::find(listed->begin(), listed->end(), roles.visual->model) != listed->end();
+                job("Looks at pages", roles.visual->model, "· loads when a check needs it", ready ? "● Ready" : "○ Not running", ready ? Tone::Good : Tone::Muted);
+            } else if (model && answering && declared_of(*model).reads_images()) job("Looks at pages", model->name, "· loaded", "● Ready", Tone::Good);
+            else job("Looks at pages", "None", "", "○ Optional", Tone::Muted);
+        }
+        if (const auto settings = semantic::load()) job("Searches code", settings->model, "", "● Ready", Tone::Good);
+        else job("Searches code", "None", "", "○ Optional", Tone::Muted);
+        job("Drafts ahead", "None", "", "○ Optional", Tone::Muted);
+        term::line(paint(term::dim, "  /models picks · /models library [job] · /models search TEXT · /models test [NAME] · /models connections · /models list"));
+    }
+
+    /// Measured coding-test speeds by weight size, for "about <n> tok/s".
+    std::vector<std::pair<double, double>> measured_speeds() {
+        if (listed_.empty()) listed_ = scan_models();
+        const std::map<std::string, ModelRecord> all = records::load(store_.home());
+        std::vector<std::pair<double, double>> speeds;
+        for (const LocalModel& model : listed_) {
+            const auto record = all.find(abilities::key_of_file(model.path));
+            if (record == all.end()) continue;
+            if (const auto test = models_view::test_from_json(record->second.test); test && test->tokens_per_second > 0) speeds.push_back({static_cast<double>(model.bytes), test->tokens_per_second});
+        }
+        return speeds;
+    }
+
+    /// `/models picks`: three picks sized to this PC, then how the models here did on the coding test.
+    void picks() {
+        using namespace models_view;
+        const Machine machine = read_machine();
+        if (listed_.empty()) listed_ = scan_models();
+        const auto candidates = busy<std::vector<Candidate>>("Finding picks for this PC", [](const auto& progress, const CancelToken& cancel) { return find_candidates(8, progress, cancel); });
+        std::map<std::string, std::string> architectures;
+        for (const LocalModel& model : listed_) {
+            if (model.startable() && !profile_of(model).architecture.empty()) architectures[model.path] = profile_of(model).architecture;
+        }
+        std::string loaded;
+        if (const auto model = model_in_use()) {
+            if (const auto found = architectures.find(model->path); found != architectures.end()) loaded = found->second;
+        }
+        const std::map<std::string, ModelRecord> all = records::load(store_.home());
+        const std::vector<Pick> chosen = choose_picks(candidates, machine, listed_, architectures, all, loaded, measured_speeds());
+        term::line();
+        std::vector<std::string> facts;
+        if (machine.has_gpu()) facts.push_back(gb_number(machine.gpu_total) + " GB graphics memory");
+        if (machine.ram_total > 0) facts.push_back(gb_number(machine.ram_total) + " GB system memory");
+        term::line("  " + paint(term::dim, "THIS PC  ") + paint(term::bold, machine.has_gpu() ? machine.gpu : machine.cpu.empty() ? "This computer" : machine.cpu) + paint(term::dim, "  " + join(facts, " · ")));
+        term::line("  " + paint(term::dim, std::string(machine.has_gpu() ? "Graphics memory models can use" : "Memory models can use") + " · about " + gb_text(usable_bytes(machine))));
+        if (chosen.empty()) term::line(paint(term::yellow, "  No pick fits this PC. /models search TEXT looks on Hugging Face."));
+        picks_ = chosen;
+        for (size_t i = 0; i < chosen.size(); i++) {
+            const Pick& pick = chosen[i];
+            term::line();
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (pick.recommended ? paint(std::string(term::bold) + term::accent, pick.kind) : paint(term::dim, pick.kind)) + paint(term::dim, "  " + pick.purpose));
+            term::line("      " + paint(term::bold, pick.name) + paint(term::dim, "  " + pick.publisher + " · " + (pick.quant.empty() ? "" : pick.quant + " · ") + gb_text(static_cast<double>(pick.build.bytes))));
+            term::line("      " + paint(pick.tight ? term::yellow : term::green, pick.fit));
+            for (const auto& [done, words] : pick.checklist) term::line("      " + (done ? paint(term::green, "✓ ") : paint(term::dim, "○ ")) + words);
+            term::line("      " + paint(term::dim, "→ ") + pick.button);
+        }
+        if (!chosen.empty()) term::line(paint(term::dim, std::string("  ") + kPicksNote));
+        // How your models do on Mason's coding test.
+        term::line();
+        term::line("  " + paint(term::bold, "How your models do on Mason's coding test"));
+        term::line(paint(term::dim, "  The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it."));
+        term::line("  " + paint(term::dim, table_cell("MODEL", 40) + table_cell("FINISHED", 16) + table_cell("TOOL CALLS", 22) + table_cell("TESTS", 14) + "SPEED"));
+        size_t shown = 0;
+        for (const LocalModel& model : listed_) {
+            if (model.role() == "projector") continue;
+            shown++;
+            const std::vector<std::string> jobs = jobs_of(model, declared_of(model));
+            const bool in_use = model_in_use() && model_in_use()->path == model.path;
+            const std::string name = table_cell(model.name + (in_use ? " · in use" : ""), 40);
+            if (!in_job(jobs, "code")) {
+                term::line("  " + paint(term::dim, name + "not for coding"));
+                continue;
+            }
+            const auto record = all.find(abilities::key_of_file(model.path));
+            const std::optional<TestRecord> test = record == all.end() ? std::nullopt : test_from_json(record->second.test);
+            if (!test) {
+                term::line("  " + name + paint(term::dim, table_cell("not tested", 52) + test_button(static_cast<double>(model.bytes))));
+                continue;
+            }
+            term::line("  " + name + paint(test->finished ? term::green : term::red, table_cell(test_finished(*test), 16)) + table_cell(test_tools(*test), 22) +
+                       paint(test->passing == test->of ? term::green : term::red, table_cell(test_tests(*test), 14)) + test_speed(*test));
+        }
+        if (shown == 0) term::line(paint(term::dim, "  No models on this PC yet."));
+        term::line(paint(term::dim, "  Test one with /models test NAME") + (chosen.empty() ? "" : paint(term::dim, " · download a pick with /models picks NUMBER")));
+    }
+
+    /// `/models picks NUMBER`: download a pick (or use it when it is on this PC already).
+    void take_pick(size_t number) {
+        if (picks_.empty() || number < 1 || number > picks_.size()) throw Error("Use /models picks first, then /models picks NUMBER.");
+        const models_view::Pick pick = picks_[number - 1];
+        if (!pick.local_path.empty()) {
+            if (listed_.empty()) listed_ = scan_models();
+            for (const LocalModel& model : listed_) {
+                if (model.path == pick.local_path) { start(model); return; }
+            }
+        }
+        fetch(pick.build, pick.repository);
+    }
+
+    /// `/models library [job]`: every model on this PC with its job, fit, record and size.
+    void library(const std::string& argument) {
+        using namespace models_view;
+        const std::string job = argument.empty() ? "all" : parse_job(argument);
+        if (job.empty()) throw Error("Use /models library, or /models library code, pages, search or none.");
+        listed_ = scan_models();
+        const Machine machine = read_machine();
+        const std::map<std::string, ModelRecord> all = records::load(store_.home());
+        std::map<std::string, int> counts;
+        std::vector<std::vector<std::string>> jobs;
+        for (const LocalModel& model : listed_) {
+            jobs.push_back(model.role() == "projector" ? std::vector<std::string>{} : jobs_of(model, declared_of(model)));
+            for (const std::string& key : job_keys()) counts[key] += !jobs.back().empty() && in_job(jobs.back(), key) ? 1 : 0;
+        }
+        term::line();
+        std::vector<std::string> filters;
+        for (const std::string& key : job_keys()) {
+            const std::string text = job_title(key) + " " + std::to_string(counts[key]);
+            filters.push_back(key == job ? paint(term::bold, text) : paint(term::dim, text));
+        }
+        term::line("  " + join(filters, paint(term::dim, " · ")));
+        term::line("  " + paint(term::dim, "   " + table_cell("MODEL", 44) + table_cell("JOB", 18) + table_cell("FITS", 22) + table_cell("YOUR RUNS", 20) + "SIZE"));
+        size_t shown = 0;
+        for (size_t i = 0; i < listed_.size(); i++) {
+            const LocalModel& model = listed_[i];
+            if (jobs[i].empty() || !in_job(jobs[i], job)) continue;
+            shown++;
+            const bool not_for_mason = in_job(jobs[i], "none");
+            const bool searching = in_job(jobs[i], "search");
+            const MemoryProfile& profile = profile_of(model);
+            const double weights = static_cast<double>(model.bytes);
+            std::string fits = "—";
+            const char* fit_style = term::dim;
+            if (!not_for_mason) {
+                const Placement where = place(need_at(profile, weights, searching ? 2048 : 16384), machine);
+                fits = placement_text(where);
+                fit_style = tone_style(placement_tone(where));
+            }
+            const auto record = all.find(abilities::key_of_file(model.path));
+            const ModelRecord* runs = record == all.end() ? nullptr : &record->second;
+            const std::string runs_words = not_for_mason || searching ? "—" : runs_text(runs);
+            const char* runs_style = not_for_mason || searching || !runs || runs->coding.runs == 0 ? term::dim : runs_poor(runs) ? term::red : "";
+            const bool loaded = server_ && server_->model.path == model.path;
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + " " + (not_for_mason ? paint(term::dim, table_cell(model.name, 44)) : table_cell(model.name, 44)) +
+                       table_cell(job_column(jobs[i]), 18) + paint(fit_style, table_cell(fits, 22)) + (std::string(runs_style).empty() ? table_cell(runs_words, 20) : paint(runs_style, table_cell(runs_words, 20))) +
+                       term::right_align(gb_text(weights), 8) + (loaded ? paint(term::green, "  Loaded") : ""));
+        }
+        if (shown == 0) term::line(paint(term::dim, "  No model in your library fits this job."));
+        term::line(paint(term::dim, "  /models info NUMBER · /models start NUMBER · /models test NAME"));
+    }
+
+    /// `/models connections`: the model servers running on this computer, by address.
+    void connections() {
+        const auto servers = busy<std::vector<RunningServer>>("Looking for running model servers", [](const auto&, const CancelToken&) { return detect_servers(); });
+        term::line();
+        term::line("  " + paint(term::bold, "Connections"));
+        if (servers.empty()) { term::line(paint(term::dim, "  No model server is running on this computer. /models list shows the models here and starts one.")); return; }
+        std::vector<std::string> urls;
+        for (const RunningServer& server : servers) {
+            if (std::find(urls.begin(), urls.end(), server.endpoint.url) == urls.end()) urls.push_back(server.endpoint.url);
+        }
+        for (const std::string& url : urls) {
+            const auto began = std::chrono::steady_clock::now();
+            const bool answered = OpenAIClient::models(url).has_value();
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            std::string name;
+            std::vector<std::string> names;
+            for (const RunningServer& server : servers) {
+                if (server.endpoint.url != url) continue;
+                name = server.name;
+                names.push_back(server.endpoint.model + (endpoint && *endpoint == server.endpoint ? " (in use)" : ""));
+            }
+            char timing[16];
+            std::snprintf(timing, sizeof timing, "%.1f", seconds);
+            term::line("  " + paint(term::bold, table_cell(name, 18)) + table_cell(url, 30) + (answered ? paint(term::green, std::string("● Answered in ") + timing + " s") : paint(term::dim, "○ Not running")));
+            term::line(paint(term::dim, "      " + join(names, " · ")));
+        }
+        term::line(paint(term::dim, "  Use one for code with /model NUMBER."));
+    }
+
+    /// `/models test [name]`: Mason's coding test with the model in use, or the named model (started first).
+    void coding_test(const std::string& argument) {
+        std::optional<LocalModel> model = model_in_use();
+        if (!argument.empty()) {
+            if (listed_.empty()) listed_ = scan_models();
+            const LocalModel* found = nullptr;
+            const int number = std::atoi(argument.c_str());
+            if (number >= 1 && std::to_string(number) == argument && static_cast<size_t>(number) <= listed_.size()) found = &listed_[static_cast<size_t>(number) - 1];
+            for (const LocalModel& candidate : listed_) {
+                if (!found && candidate.startable() && contains_ci(candidate.name, argument)) found = &candidate;
+            }
+            if (!found) throw Error("No model on this computer matches \"" + argument + "\". /models library lists them.");
+            model = *found;
+        }
+        if (!model) throw Error("No model is loaded. Use /models test NAME to load one and test it.");
+        if (!models_view::in_job(models_view::jobs_of(*model, declared_of(*model)), "code")) throw Error(model->name + " is not for coding: Mason's coding test needs a model that calls tools.");
+        if (!(server_ && server_->model.path == model->path && endpoint && *endpoint == server_->endpoint)) {
+            if (!start(*model)) return;
+        }
+        if (!endpoint) return;
+        const ModelEndpoint target = *endpoint;
+        const LocalModel tested = *model;
+        const models_view::TestRecord result = busy<models_view::TestRecord>("Mason's coding test · " + tested.name, [&](const auto& progress, const CancelToken& cancel) {
+            OpenAIClient client(target);
+            return model_test::run(client, abilities::key_of_file(tested.path), tested.name, store_.home(), [&](const std::string& status) { progress("Mason's coding test · " + status); }, cancel);
+        });
+        term::line("  " + paint(term::bold, tested.name) + paint(term::dim, "  finished ") + paint(result.finished ? term::green : term::red, models_view::test_finished(result)) + paint(term::dim, " · tool calls ") +
+                   models_view::test_tools(result) + paint(term::dim, " · tests ") + paint(result.passing == result.of ? term::green : term::red, models_view::test_tests(result)) +
+                   paint(term::dim, " · ") + models_view::test_speed(result));
     }
 
     // ---- step 1: the list ----
@@ -1647,7 +1969,7 @@ private:
         for (const LocalModel& model : listed_) {
             if (!found && !argument.empty() && to_lower(model.name) == to_lower(argument)) found = &model;
         }
-        if (!found) throw Error("Use /models info NUMBER from /models.");
+        if (!found) throw Error("Use /models info NUMBER from /models list.");
         const LocalModel model = *found;
         const DeclaredAbilities declared = abilities::known(model, store_.home());
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
@@ -1952,7 +2274,7 @@ private:
             else if (tokens) { context = *tokens; words.erase(words.begin() + static_cast<std::ptrdiff_t>(i)); }
         }
         const std::string wanted = join(words, " ");
-        if (wanted.empty()) throw Error("Use /models start NUMBER or NAME. /models lists them.");
+        if (wanted.empty()) throw Error("Use /models start NUMBER or NAME. /models list shows them.");
         if (listed_.empty()) listed_ = scan_models();
         const LocalModel* model = nullptr;
         const int number = std::atoi(wanted.c_str());
@@ -1965,7 +2287,7 @@ private:
                 if (candidate.startable() && contains_ci(candidate.name, wanted)) { model = &candidate; break; }
             }
         }
-        if (!model) throw Error("No model on this computer matches \"" + wanted + "\". /models lists them.");
+        if (!model) throw Error("No model on this computer matches \"" + wanted + "\". /models list shows them.");
         if (!model->startable()) throw Error(model->name + " cannot be started here: " + model->verdict() + ".");
         const LocalModel chosen = *model;
         // No size: the picker, or the suggestion without a terminal. A typed size that may not fit asks first.
@@ -2124,13 +2446,19 @@ private:
         found_.assign(results.begin(), results.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(results.size(), 20)));
         if (found_.empty()) { term::line(paint(term::dim, "  Nothing on Hugging Face matches \"" + query + "\".")); return; }
         term::line();
+        if (listed_.empty()) listed_ = scan_models();
+        const std::time_t now = std::time(nullptr);
         for (size_t i = 0; i < found_.size(); i++) {
+            const std::string when = models_view::date_text(found_[i].modified, now);
             term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::bold, term::clip(found_[i].id, 60)) +
-                       paint(term::dim, "  " + std::to_string(found_[i].downloads) + " downloads" + (found_[i].gated ? " · access terms" : "")));
+                       paint(term::dim, "  ↓ " + models_view::downloads_text(found_[i].downloads) + (when.empty() ? "" : " · " + when) + (found_[i].gated ? " · access terms" : "")));
+            // What the Hugging Face entry declares, before anything is downloaded: the same facts as Discover.
+            int here = 0;
+            for (const LocalModel& model : listed_) here += model.repository() == found_[i].id && model.role() != "projector" ? 1 : 0;
+            std::vector<std::string> facts;
+            for (const models_view::Fact& fact : models_view::result_facts(found_[i], here)) facts.push_back(fact.plain ? fact.text : paint(tone_style(fact.tone), fact.text));
+            term::line("      " + join(facts, paint(term::dim, " · ")));
             term::line(paint(term::dim, "      " + found_[i].verdict()));
-            // What the Hugging Face entry declares, before anything is downloaded.
-            for (const std::string& line : abilities::chip_lines(abilities::parse_hub(found_[i].entry.is_object() ? found_[i].entry : json{{"pipeline_tag", found_[i].task}, {"tags", found_[i].tags}})))
-                term::line(paint(term::dim, "      " + line));
         }
         if (results.size() > found_.size()) term::line(paint(term::dim, "      … " + std::to_string(results.size() - found_.size()) + " more results. Narrow the search to see them."));
         term::line(paint(term::dim, "  See the builds of one with /models download NUMBER."));
@@ -2215,7 +2543,7 @@ private:
     /// Runs when nothing is answering at startup: restart the model used last, else offer the coding models here, else offer a download.
     void first_run() {
         if (!term::interactive) {
-            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models lists the models on this computer; /models setup finds one to download."));
+            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the models on this computer; /models setup finds one to download."));
             return;
         }
         try {
@@ -2246,7 +2574,7 @@ private:
             term::write("  Start which? Type a number, or press Enter to skip: ");
             const int number = std::atoi(trim(read_line().value_or("")).c_str());
             if (number >= 1 && static_cast<size_t>(number) <= choices.size()) start(choices[static_cast<size_t>(number) - 1]);
-            else term::line(paint(term::dim, "  Later: /models lists them · /models setup suggests a download · /model switches to a running server."));
+            else term::line(paint(term::dim, "  Later: /models list shows them · /models setup suggests a download · /model switches to a running server."));
         } catch (const Cancelled&) {
             term::line(paint(term::yellow, "  Cancelled.") + paint(term::dim, " /models continues when you are ready."));
         } catch (const std::exception& error) {

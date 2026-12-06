@@ -103,6 +103,11 @@ std::vector<std::pair<std::string, fs::path>> common_model_folders() {
         {"Models folder", home / "models"},
     };
     if (const char* custom = std::getenv("HF_HOME"); custom && *custom) folders.push_back({"Hugging Face cache", fs::path(custom) / "hub"});
+    // Folders and drives the user added to the library, named by their own folder name.
+    for (const std::string& added : Preferences::load().model_folders) {
+        const fs::path folder(added);
+        if (!added.empty()) folders.push_back({folder.filename().empty() ? folder.string() : folder.filename().string(), folder});
+    }
     return folders;
 }
 
@@ -950,6 +955,12 @@ Preferences Preferences::load() {
         preferences.last_cpu = saved.value("lastCpu", false);
         preferences.python = saved.value("python", "");
         preferences.runtime = saved.value("runtime", "");
+        preferences.thinking = saved.value("thinking", "");
+        if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
+            for (const json& folder : saved["modelFolders"]) {
+                if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
+            }
+        }
     } catch (const Error&) {
         // Nothing remembered yet.
     }
@@ -960,6 +971,8 @@ void Preferences::save() const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
     if (!python.empty()) saved["python"] = python;
     if (!runtime.empty()) saved["runtime"] = runtime;
+    if (!thinking.empty()) saved["thinking"] = thinking;
+    if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}
 }
@@ -999,6 +1012,10 @@ const char* const kQuality[] = {"Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q
 const char* const kTrusted[] = {"Qwen/", "unsloth/", "bartowski/", "ggml-org/", "lmstudio-community/", "mistralai/", "google/", "microsoft/", "deepseek-ai/", "ibm-granite/", "LiquidAI/", "openai/"};
 
 }  // namespace
+
+bool widely_used_publisher(const std::string& id) {
+    return std::any_of(std::begin(kTrusted), std::end(kTrusted), [&](const char* owner) { return starts_with(id, owner); });
+}
 
 bool HubModel::is_gguf() const { return has_tag(*this, "gguf"); }
 
@@ -1043,7 +1060,7 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
     // "task:image-text-to-text" lists GGUF builds by the task their card declares, instead of by name.
     // With expand the listing returns only the fields named (plus the id), so every field read below is named, and
     // gguf brings parameters, context and the chat template into the list itself.
-    const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf";
+    const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf&expand%5B%5D=lastModified";
     const std::string address = (starts_with(text, "task:") ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
                                                              : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
     const json list = hub_get(address, cancel);
@@ -1063,6 +1080,7 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
         }
         model.task = item.contains("pipeline_tag") && item["pipeline_tag"].is_string() ? item["pipeline_tag"].get<std::string>() : "";
         model.gated = gated_flag(item);
+        model.modified = item.contains("lastModified") && item["lastModified"].is_string() ? item["lastModified"].get<std::string>() : "";
         model.entry = item;
         (model.is_gguf() ? gguf : other).push_back(std::move(model));
     }
