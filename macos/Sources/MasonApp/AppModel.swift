@@ -846,7 +846,7 @@ final class AppModel: ObservableObject {
         modelFailure = nil; loadPercent = nil
         startingPath = model.path; startStage = .inspect
         modelTask = Task {
-            func done() { self.startingPath = nil; self.startStage = nil; self.loadPercent = nil; self.modelBusy = nil }
+            let done = { @MainActor in self.startingPath = nil; self.startStage = nil; self.loadPercent = nil; self.modelBusy = nil }
             if !model.transformers {
                 let gate = await Task.detached { RuntimeGate.check(model, runtime: runtime) }.value
                 if gate != .selectable {
