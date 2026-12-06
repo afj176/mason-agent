@@ -23,7 +23,6 @@ struct FinishedDownload: Equatable {
     let at: Date
 }
 
-@MainActor
 final class ModelsPage: ObservableObject {
     @Published var tab: ModelsTab = .inUse
     // In use
@@ -63,7 +62,7 @@ extension AppModel {
 
     /// The library rows: every file but companion files, with its job.
     var libraryRows: [(model: LocalModel, job: LibraryJob)] {
-        localModels.compactMap { item in LibraryJobs.job(item, declared: fileDeclarations[item.path]).map { (item, $0) } }
+        localModels.compactMap { item in LibraryJobs.job(item, declared: fileDeclarations[item.path]).map { (model: item, job: $0) } }
     }
 
     /// The model file in use, when Mason started it.
@@ -76,9 +75,11 @@ extension AppModel {
     /// Measured speeds of files here, for "about <n> tok/s".
     var measuredSpeeds: [(bytes: Int64, tokensPerSecond: Double)] {
         let records = ModelRecords.load(home: dataHome).models
-        return localModels.compactMap { item in
-            records[ModelRecords.key(file: item.path)]?.jobs.test.flatMap { $0.tokensPerSecond > 0 ? (bytes: item.bytes, tokensPerSecond: $0.tokensPerSecond) : nil }
+        var speeds: [(bytes: Int64, tokensPerSecond: Double)] = []
+        for item in localModels {
+            if let test = records[ModelRecords.key(file: item.path)]?.jobs.test, test.tokensPerSecond > 0 { speeds.append((bytes: item.bytes, tokensPerSecond: test.tokensPerSecond)) }
         }
+        return speeds
     }
 
     /// The fit of a library file at 16k context, as the Fits column says it.
@@ -165,7 +166,7 @@ extension AppModel {
     func takePick(_ pick: ModelPick) {
         if let local = localFile(for: pick.build) { start(local); return }
         guard let repository = modelsPage.repositories.first(where: { $0.id == pick.repository }) else { return }
-        download(pick.build, from: repository, projector: nil, startAfter: pick.kind == .balanced)
+        downloadModel(pick.build, from: repository, projector: nil, startAfter: pick.kind == .balanced)
     }
 
     // MARK: Library
@@ -221,7 +222,7 @@ extension AppModel {
 
     /// Downloads a file, with its picture reader first when asked, and verifies each against its published hash.
     /// The header chip and the downloads strip follow it; when it is done it reads `Ready · Use` for a minute.
-    func download(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?, startAfter: Bool = false) {
+    func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?, startAfter: Bool = false) {
         guard download == nil else { return }
         let name = ModelPicks.name(repository.id) + (build.quant.isEmpty ? "" : " " + build.quant)
         let total = build.bytes + (projector?.bytes ?? 0)

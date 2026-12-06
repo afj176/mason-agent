@@ -274,7 +274,7 @@ struct LibraryDetail: View {
     /// The model file, its other parts and its companion files, with sizes.
     var companions: [(name: String, bytes: Int64)] {
         let url = URL(fileURLWithPath: item.path)
-        var list: [(String, Int64)] = ModelMemory.parts(of: url).map { ($0.lastPathComponent, ModelMemory.size($0)) }
+        var list: [(name: String, bytes: Int64)] = ModelMemory.parts(of: url).map { (name: $0.lastPathComponent, bytes: ModelMemory.size($0)) }
         if list.isEmpty { list = [(url.lastPathComponent, item.bytes)] }
         if !item.transformers {
             let folder = url.deletingLastPathComponent()

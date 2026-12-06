@@ -105,7 +105,7 @@ struct ModelsDiscover: View {
     }
 
     func facts(_ result: HubModel) -> [(text: String, color: Color)] {
-        var list: [(String, Color)] = []
+        var list: [(text: String, color: Color)] = []
         let declared = result.declared
         if declared?.toolCalls == true { list.append(("tool calls", Brand.ink)) }
         else if result.verdict.hasPrefix("Coding agent") { list.append(("tool calls not declared", Brand.muted)) }
@@ -300,6 +300,6 @@ struct RepositoryPanel: View {
     }
 
     func fetch(_ build: HubBuild) {
-        model.download(build, from: repository, projector: page.includeProjector ? projector : nil)
+        model.downloadModel(build, from: repository, projector: page.includeProjector ? projector : nil)
     }
 }
