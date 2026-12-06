@@ -46,6 +46,9 @@ public sealed class CodeTurn
     public TestProofResult? TestProof { get; set; }
     /// <summary>The project pages Mason checked in a browser during this request (check_page), newest result per page.</summary>
     public List<CodePageResult> PageChecks { get; set; } = [];
+    /// <summary>For-you-to-try items the user tried and marked "Looks right" (the row's words).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? TriedOk { get; set; }
 }
 public sealed record CodeFollowUp(Guid Id,string Text,bool Steer)
 {

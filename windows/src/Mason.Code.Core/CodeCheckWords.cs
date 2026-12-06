@@ -350,11 +350,16 @@ public static class CodeCheckWords
     public const string PoseReady = "ready-to-review", PoseAttention = "needs-attention", PoseChecking = "running-checks", PoseConnected = "connected";
 
     /// <summary>The rows of a request: its acceptance checks, Mason's own page checks and its test proof, each once.</summary>
-    public static List<Row> Rows(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, bool running)
+    public static List<Row> Rows(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, bool running, IReadOnlyCollection<string>? triedOk = null)
     {
         var rows = new List<Row>();
         var seen = new HashSet<string>();
-        void Add(Row row) { if (seen.Add(row.Mark + "\n" + row.What)) rows.Add(row); }
+        // An item the user tried and marked "Looks right" counts as checked, by them.
+        void Add(Row row)
+        {
+            if (row.ToTry && triedOk?.Contains(row.What) == true) row = row with { Mark = Mark.Passed, How = "you tried it", ToTry = false };
+            if (seen.Add(row.Mark + "\n" + row.What)) rows.Add(row);
+        }
         foreach (var check in plan?.Checks ?? [])
             Add(RowFor(check, CodeCheckEvidence.Result(plan!, check), running));
         foreach (var page in pages ?? [])
@@ -366,9 +371,9 @@ public static class CodeCheckWords
     /// <summary>The card for one run. <paramref name="keep"/> is "Keep automatically"; <paramref name="changes"/> are the
     /// files the run left changed.</summary>
     public static Result ResultFor(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, string state, string detail, bool running,
-        bool keep, (int Files, int Added, int Removed) changes)
+        bool keep, (int Files, int Added, int Removed) changes, IReadOnlyCollection<string>? triedOk = null)
     {
-        var rows = Rows(plan, pages, proof, running);
+        var rows = Rows(plan, pages, proof, running, triedOk);
         int passed = rows.Count(r => r.Mark is Mark.Passed or Mark.Looked), failed = rows.Count(r => r.Mark == Mark.Failed), toTry = rows.Count(r => r.ToTry);
         var notRun = rows.Where(r => r.Mark == Mark.NotChecked && !r.ToTry).ToList();
         string Files(int n) => n == 1 ? "1 file" : n + " files";
@@ -386,6 +391,40 @@ public static class CodeCheckWords
         return keep
             ? new(Outcome.Kept, PoseReady, "Kept " + Files(changes.Files), CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed)
             : new(Outcome.Review, PoseReady, "Ready to review", CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed);
+    }
+
+    /// <summary>The folded activity line under a reply: "Worked 1m 12s · created 6 files · ran 1 command · checked in a browser".
+    /// Counts completed work only; a run with nothing to count reads "Worked 12s".</summary>
+    public static string Worked(IReadOnlyList<CodeActivity> items)
+    {
+        if (items.Count == 0) return "";
+        static string? PathOf(CodeActivity a)
+        {
+            try
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(a.Arguments);
+                return json.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && json.RootElement.TryGetProperty("path", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? p.GetString()!.Replace('\\', '/').ToLowerInvariant() : null;
+            }
+            catch (System.Text.Json.JsonException) { return null; }
+        }
+        var done = items.Where(a => a.State == "Completed").ToArray();
+        HashSet<string> Paths(params string[] tools) => done.Where(a => tools.Contains(a.Tool)).Select((a, i) => PathOf(a) ?? "\0" + a.Id).ToHashSet();
+        var created = Paths("create_file");
+        var changed = Paths("edit_file", "apply_edits", "replace_file"); changed.ExceptWith(created);
+        var read = Paths("read_file", "open_file");
+        int commands = done.Count(a => a.Tool is "run_command" or "run_shell");
+        bool browser = done.Any(a => a.Tool is "check_page" or "browser_load" or "visual_check" || a.Tool.StartsWith("browser_", StringComparison.Ordinal));
+        static string N(int n, string one, string many) => n + " " + (n == 1 ? one : many);
+        var span = items[^1].At - items[0].At;
+        string time = span.TotalMinutes >= 1 ? $"{(int)span.TotalMinutes}m {span.Seconds}s" : $"{Math.Max(1, (int)Math.Round(span.TotalSeconds))}s";
+        var parts = new List<string> { "Worked " + time };
+        if (created.Count > 0) parts.Add("created " + N(created.Count, "file", "files"));
+        if (changed.Count > 0) parts.Add("changed " + N(changed.Count, "file", "files"));
+        if (created.Count + changed.Count == 0 && read.Count > 0) parts.Add("read " + N(read.Count, "file", "files"));
+        if (commands > 0) parts.Add("ran " + N(commands, "command", "commands"));
+        if (browser) parts.Add("checked in a browser");
+        return string.Join(" · ", parts);
     }
 
     /// <summary>The result as text for the CLI: the headline, the count line, then the rows.</summary>

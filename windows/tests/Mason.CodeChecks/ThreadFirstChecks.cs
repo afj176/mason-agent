@@ -125,5 +125,18 @@ static class ThreadFirstChecks
         check(fresh.ChangesMode == CodeChangesSettings.Keep && fresh.CommitAfterRun == true, "a new session takes the default from Settings");
 
         check(CodeActivityText.Command(new CodeActivity { Tool = "verify_acceptance", Arguments = "{}" }) == "Checked the request", "verify_acceptance reads as Checked the request");
+
+        // "Looks right" on a for-you-to-try item makes it a checked row, by you.
+        var tried = Words.ResultFor(plan, null, null, "Completed", "", false, keep: false, (2, 40, 3), ["Each page feels like its part of the Earth"]);
+        check(tried.ToTry == 0 && tried.Checked == 2 && tried.CountLine == "2 checked" && tried.Rows.Any(r => r.How == "you tried it"),
+            "an item you marked Looks right counts as checked: " + tried.CountLine);
+
+        // The folded activity line.
+        var start = DateTimeOffset.UtcNow;
+        CodeActivity A(string tool, string args, int seconds, string state = "Completed") => new() { Tool = tool, Arguments = args, At = start.AddSeconds(seconds), State = state };
+        var worked = Words.Worked([A("read_file", "{\"path\":\"a.html\"}", 0), A("create_file", "{\"path\":\"a.html\"}", 10), A("create_file", "{\"path\":\"b.html\"}", 20),
+            A("edit_file", "{\"path\":\"a.html\"}", 30), A("run_command", "{}", 40), A("check_page", "{\"path\":\"a.html\"}", 72), A("create_file", "{\"path\":\"c.html\"}", 72, "Failed")]);
+        check(worked == "Worked 1m 12s · created 2 files · ran 1 command · checked in a browser", "the Worked line counts what was done: " + worked);
+        check(Words.Worked([A("read_file", "{\"path\":\"a.html\"}", 0), A("read_file", "{\"path\":\"b.html\"}", 5)]) == "Worked 5s · read 2 files", "a read-only run says what it read");
     }
 }
