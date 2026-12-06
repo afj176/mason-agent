@@ -153,7 +153,7 @@ public enum ActivityScenes {
             let call = items[0]
             switch call.tool {
             case "run_workflow": return "Ran the \(call.subject) workflow"
-            case "verify_acceptance": return "Ran the acceptance checks"
+            case "verify_acceptance": return "Checked the request"
             case "test_proof": return "Ran " + call.subject
             case "poll_job", "terminal_status": return "Checked \(call.tool == "poll_job" ? "job" : "terminal") \(call.subject)"
             case "stop_job", "terminal_stop": return "Stopped \(call.tool == "stop_job" ? "job" : "terminal") \(call.subject)"

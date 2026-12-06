@@ -20,6 +20,7 @@
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "background.hpp"
+#include "keep.hpp"
 
 namespace mason::app {
 
@@ -143,6 +144,50 @@ public:
     std::vector<std::pair<BackgroundTask, TaskStatus>> background_waiting;
     /// The mason program beside this app, which runs a background worker.
     std::string mason_program() const;
+
+    // ---- keeping and undoing (controller_keep.cpp, docs/design/thread-first.md §4–5) ----
+    /// When Mason changes files, for the session in view (or the default when none is).
+    mason::keep::Mode changes_mode() const;
+    bool commit_after_run() const;
+    void set_changes_mode(mason::keep::Mode mode);
+    void set_commit_after_run(bool on);
+    mason::keep::Defaults keep_defaults() const;
+    void set_keep_defaults(const mason::keep::Defaults& chosen);
+    /// The session's changed files with the user's decisions; one request's files.
+    std::vector<mason::keep::File> changed_files() const;
+    std::vector<mason::keep::File> changed_files(const std::string& turn_id) const;
+    bool has_review(const Session& session) const;
+    void keep_file(const std::string& path);
+    void keep_all();
+    void undo_file(const std::string& path);
+    void undo_all();
+    void undo_part(const std::string& path, size_t hunk);
+    void undo_run(const std::string& turn_id);
+    /// A for-you-to-try item the user tried and says looks right.
+    void looks_right(const std::string& turn_id, const std::string& item);
+    void rename_session(const std::string& id, const std::string& title);
+
+    // ---- the model chip and llama.cpp (docs/design/updates-models.md "Shared contracts") ----
+    // Stubbed in update_card_stub.cpp until the models work lands; the shell only reads them.
+    // The names and shapes match tf-linux-models (PR #84), which replaces these stubs.
+    struct ModelChip {
+        enum class State { None, Loading, WarmingUp, Ready, Failed };
+        State state = State::None;
+        std::string text, reason;
+    };
+    ModelChip model_chip() const;
+    bool model_ready() const;
+    void cancel_load();
+    std::string held_message;
+    static constexpr const char* kHeldNote = "Your message will send when the model is ready.";
+    struct PickState {
+        enum class Kind { Selectable, NeedsRuntime, OwnRuntimeTooOld };
+        Kind kind = Kind::Selectable;
+        std::string text;
+    };
+    PickState pick_state(const std::string& path) const;
+    /// A newer llama.cpp for the one Mason manages, when there is one: the Models row gets a dot.
+    std::optional<llama::Release> runtime_update;
 
     // ---- comments and milestones ----
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.

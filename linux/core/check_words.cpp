@@ -112,10 +112,10 @@ std::pair<Tone, std::pair<std::string, std::string>> headline(const std::vector<
             }
         }
     }
-    if (state == "Needs verification" || state == "Stopped" || state == "Blocked" || passed < total) {
+    if (state == "Stopped" || state == "Blocked" || passed < total) {
         const std::string why = reason(detail);
-        const std::string lead = std::to_string(passed) + (passed == 1 ? " check passed" : " checks passed");
-        return {Tone::Look, {"Works, but take a look", why.empty() ? lead : lead + " · " + why}};
+        const std::string lead = passed == 0 ? std::string("Not every check could run") : std::to_string(passed) + (passed == 1 ? " check passed" : " checks passed");
+        return {Tone::Look, {passed == 0 ? "Couldn't check this one" : "Some checks didn't run", why.empty() ? lead : lead + " · " + why}};
     }
     bool browser = true, both = true;
     for (const Group& group : groups) {
@@ -135,7 +135,8 @@ std::string reason(const std::string& detail) {
     if (detail.find("could not design valid independent browser tests") != std::string::npos) return "the extra review couldn't run on this page";
     if (contains_ci(detail, "disagree")) return "the model and Mason's checks disagree";
     if (detail.find("kept repeating") != std::string::npos) return "Mason stopped a loop";
-    std::string text = std::regex_replace(detail, std::regex(R"(^\s*\d+ feature checks? passed\.\s*)"), "");
+    // "N feature checks passed." and "N/M feature checks passed." are counts, not reasons: never shown raw.
+    std::string text = std::regex_replace(detail, std::regex(R"(^\s*\d+(?:\s*/\s*\d+)? feature checks? passed\.?\s*)"), "");
     text = std::regex_replace(text, std::regex(R"(^(Completed|Needs verification)\s*·\s*)"), "");
     text = replace_all(text, "\n", " ");
     const size_t stop = text.find(". ");
@@ -356,7 +357,8 @@ Card build(const DerivedReceipt* receipt_given, const std::vector<std::string>& 
         entries.push_back({unit_of(unit), row, true});
     }
     for (const std::string& unit : receipt.unverified) {
-        entries.push_back({unit_of(unit), Row{Mark::NotChecked, sentence(unit), "No automatic check for this", std::nullopt, std::nullopt, ""}, false});
+        // No automatic check: for you to try. It never counts as failed or as checked.
+        entries.push_back({unit_of(unit), Row{Mark::ToTry, sentence(unit), "For you to try", std::nullopt, std::nullopt, ""}, false});
     }
     std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.unit < b.unit; });
 
@@ -390,6 +392,7 @@ Card build(const DerivedReceipt* receipt_given, const std::vector<std::string>& 
     }
     for (const Group& group : card.groups) {
         for (const Row& row : group.rows) {
+            if (row.mark == Mark::ToTry) continue;
             card.total++;
             if (row.mark == Mark::Passed || row.mark == Mark::Looked) card.passed++;
             if (row.mark == Mark::Failed) card.failed++;
@@ -424,9 +427,11 @@ std::optional<Card> for_turn(const Turn& turn, const std::string& state, const s
 
 std::string status_line(const std::string& detail) {
     std::smatch match;
-    if (!std::regex_search(detail, match, std::regex(R"(^\s*(\d+) feature checks? passed\.\s*\S)"))) return detail;
+    if (!std::regex_search(detail, match, std::regex(R"(^\s*(\d+)(?:\s*/\s*\d+)? feature checks? passed\.?)"))) return detail;
     const int n = std::stoi(match[1].str());
     const std::string why = reason(detail);
+    // No count of zero: the reason alone, or nothing.
+    if (n == 0) return why.empty() ? "" : sentence(why);
     return std::to_string(n) + (n == 1 ? " check passed" : " checks passed") + (why.empty() ? "" : " · " + why);
 }
 
@@ -445,7 +450,7 @@ std::string text(const Card& card, bool show_details) {
         out += "\n";
         if (!group.label.empty()) out += group.label + "\n";
         for (const Row& row : group.rows) {
-            const char* mark = row.mark == Mark::Passed ? "✓" : row.mark == Mark::Looked ? "◉" : row.mark == Mark::Failed ? "✗" : row.mark == Mark::Pending ? "…" : "·";
+            const char* mark = row.mark == Mark::Passed ? "✓" : row.mark == Mark::Looked ? "◉" : row.mark == Mark::Failed ? "✗" : row.mark == Mark::Pending ? "…" : row.mark == Mark::ToTry ? "○" : "·";
             out += std::string("  ") + mark + " " + row.what + "\n";
             out += "      " + row.how + "\n";
             if (row.expected) out += "      Expected  " + *row.expected + "\n";
@@ -456,6 +461,214 @@ std::string text(const Card& card, bool show_details) {
     if (!card.replaced.empty()) {
         out += "\nReplaced by a later request (" + std::to_string(card.replaced.size()) + ")\n";
         for (const std::string& line : card.replaced) out += "  " + line + "\n";
+    }
+    return trim_end(out, "\n \t");
+}
+
+// ---- the result card ----
+
+namespace {
+
+/// How a check was done, in a word or two for the right of its row.
+std::string how_short(const DerivedCheck& check) {
+    if (check.kind == "browser_click" && derived::clicks_for(check) > 1) return std::to_string(derived::clicks_for(check)) + " clicks tried";
+    if (starts_with(check.kind, "browser_")) return "browser";
+    if (check.kind == "document_text") return "file";
+    if (check.kind == "python_test" || check.kind == "project_test") return "tests";
+    return "checked";
+}
+
+/// A check that could not run, as the card's reason: "No browser available".
+std::string not_run_short(const std::string& detail) {
+    if (detail.find("No Chrome, Chromium") != std::string::npos) return "No browser available";
+    if (detail.find("sandbox is unavailable") != std::string::npos) return "The sandbox isn't available here";
+    if (detail.find("requires Auto or approval") != std::string::npos) return "Opening the page needs Auto or your OK";
+    if (detail.find("changed during") != std::string::npos) return "Files changed while checking";
+    return "The checks couldn't run";
+}
+
+std::string plural(int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
+
+}  // namespace
+
+std::string files_figure(int files, int added, int removed) {
+    if (files <= 0) return "";
+    return plural(files, "file", "files") + " +" + std::to_string(added) + " −" + std::to_string(removed);
+}
+
+std::vector<ResultRow> page_rows(const std::vector<Activity>& activities) {
+    std::vector<std::pair<std::string, ResultRow>> pages;
+    for (const Activity& activity : activities) {
+        if (activity.tool != "check_page" || (activity.state != "completed" && activity.state != "failed")) continue;
+        std::string page = trim(replace_all(activity.subject, "\n", " "));
+        if (page.empty()) {
+            std::smatch named;
+            if (std::regex_search(activity.result, named, std::regex(R"(^(?:PASSED|FAILED): ([^\s]+))"))) page = named[1].str();
+        }
+        if (page.empty()) page = "The page";
+        // The steps the check carried out: "2. click Add: ok", "3. expect_text Saved: FAILED (…)".
+        int clicks = 0;
+        std::string clicked, failure;
+        std::smatch step;
+        std::string rest = activity.result;
+        const std::regex line(R"((?:^|\n)\d+\. ([a-z_]+)(?: ([^\n]*?))?: (ok|FAILED)(?: \(([^\n]*)\))?(?=\n|$))");
+        while (std::regex_search(rest, step, line)) {
+            if (step[1].str() == "click") {
+                clicks++;
+                if (clicked.empty()) clicked = trim(step[2].str());
+            }
+            if (step[3].str() == "FAILED" && failure.empty()) failure = step[4].matched && !step[4].str().empty() ? step[4].str() : step[1].str() + " " + step[2].str() + " didn't work";
+            rest = step.suffix().str();
+        }
+        std::smatch errors;
+        if (failure.empty() && std::regex_search(activity.result, errors, std::regex(R"(\nScript errors:\n\s*([^\n]+))"))) failure = "The page raised an error: " + shorten(trim(errors[1].str()), 110);
+        ResultRow row;
+        const bool clicking = clicks > 0 && !clicked.empty();
+        row.what = clicking ? "Clicking “" + clicked + "” works" : page + " opens with no errors";
+        row.how = clicking ? plural(clicks, "click tried", "clicks tried") : "browser";
+        row.details = "Mason opened " + page + " in a browser" + (clicks > 0 ? " and clicked " + plural(clicks, "time", "times") : "");
+        if (activity.state == "failed" || activity.result.rfind("FAILED", 0) == 0) {
+            row.mark = Mark::Failed;
+            row.expected = clicking ? std::string("Each click works, with no errors") : std::string("It opens with no errors");
+            row.saw = failure.empty() ? std::string("It didn't") : sentence(shorten(failure, 140));
+        }
+        auto existing = std::find_if(pages.begin(), pages.end(), [&](const auto& item) { return item.first == page; });
+        if (existing != pages.end()) existing->second = row;  // newest result wins
+        else pages.emplace_back(page, row);
+    }
+    std::vector<ResultRow> rows;
+    for (auto& [page, row] : pages) rows.push_back(std::move(row));
+    return rows;
+}
+
+std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& activities) {
+    std::vector<ResultRow> rows, not_run, to_try;
+    const auto tried = [&](const std::string& unit) {
+        return std::any_of(turn.looked_right.begin(), turn.looked_right.end(), [&](const std::string& item) { return same(item, unit); });
+    };
+    if (turn.checks) {
+        std::set<std::string> seen;
+        for (const DerivedResult& result : turn.checks->results) {
+            Row row = row_for(result, false);
+            if (!seen.insert(std::to_string(static_cast<int>(row.mark)) + row.what).second) continue;
+            ResultRow made{Mark::Passed, row.what, how_short(result.check), row.expected, row.saw, row.details};
+            if (result.state == "passed") rows.push_back(made);
+            else if (result.state == "failed") { made.mark = Mark::Failed; rows.push_back(made); }
+            else { made.mark = Mark::NotChecked; made.how = not_run_short(result.detail); not_run.push_back(made); }
+        }
+        for (const std::string& unit : turn.checks->looked) rows.push_back({Mark::Passed, sentence(unit), "looked at the page", std::nullopt, std::nullopt, "A model that reads images looked at the page"});
+    }
+    for (ResultRow& row : page_rows(activities)) rows.push_back(std::move(row));
+    if (turn.test_proof) {
+        for (const Row& row : tests(*turn.test_proof).rows) {
+            if (row.mark == Mark::Passed) rows.push_back({Mark::Passed, row.what, "tests", std::nullopt, std::nullopt, row.how});
+            else if (row.mark == Mark::Failed) rows.push_back({Mark::Failed, row.what, "tests", row.expected, row.saw, row.how});
+            else not_run.push_back({Mark::NotChecked, row.what, row.how, std::nullopt, std::nullopt, row.details});
+        }
+    }
+    if (turn.verification && turn.verification->verdict != "notRun" && turn.verification->verdict != "failingBefore") {
+        const Verification& run = *turn.verification;
+        const bool good = run.verdict == "passed" || run.verdict == "fixed";
+        ResultRow row{good ? Mark::Passed : Mark::Failed, "The project's " + run.workflow + " workflow passes", "workflow", std::nullopt, std::nullopt, run.command};
+        if (!good) {
+            row.expected = std::string("It passes");
+            row.saw = run.exit_code ? "It failed (exit code " + std::to_string(*run.exit_code) + ")" : std::string("It failed");
+        }
+        rows.push_back(row);
+    }
+    if (turn.checks) {
+        for (const std::string& unit : turn.checks->unverified) {
+            if (tried(unit)) rows.push_back({Mark::Passed, sentence(unit), "you tried it", std::nullopt, std::nullopt, ""});
+            else to_try.push_back({Mark::ToTry, sentence(unit), "Try it", std::nullopt, std::nullopt, ""});
+        }
+    }
+    // Failures first, then what passed, what couldn't run, and what is for you to try.
+    std::stable_partition(rows.begin(), rows.end(), [](const ResultRow& row) { return row.mark == Mark::Failed; });
+    rows.insert(rows.end(), not_run.begin(), not_run.end());
+    rows.insert(rows.end(), to_try.begin(), to_try.end());
+    return rows;
+}
+
+std::optional<Result> result(const Turn& turn, const std::vector<Activity>& activities, const RunFacts& facts) {
+    Result card;
+    card.rows = rows_for(turn, activities);
+    std::string why;
+    for (const ResultRow& row : card.rows) {
+        if (row.mark == Mark::Passed || row.mark == Mark::Looked) card.checked++;
+        else if (row.mark == Mark::Failed) card.failed++;
+        else if (row.mark == Mark::ToTry) card.to_try++;
+        else if (row.mark == Mark::NotChecked && why.empty()) why = row.how;
+    }
+    const int passed = card.checked;
+    card.files = files_figure(facts.files, facts.added, facts.removed);
+    const std::string to_try = card.to_try > 0 ? plural(card.to_try, "for you to try", "for you to try") : "";
+    const auto count_line = [&] {
+        std::vector<std::string> parts;
+        if (card.checked > 0) parts.push_back(plural(card.checked, "checked", "checked"));
+        if (!to_try.empty()) parts.push_back(to_try);
+        return join(parts, " · ");
+    };
+    if (turn.undone) {
+        card.outcome = Outcome::Undone;
+        card.pose = "restored";
+        card.headline = "Run undone";
+        card.count = "Its files were put back";
+        card.files.clear();
+        return card;
+    }
+    if (card.failed > 0) {
+        card.outcome = Outcome::Failed;
+        card.pose = "needs-attention";
+        card.headline = plural(card.failed, "check failed", "checks failed");
+        card.count = passed > 0 ? std::to_string(passed) + " passed" : "";
+        card.actions = {"Fix it", "Review anyway"};
+        card.primary = true;
+        return card;
+    }
+    if (facts.files == 0) {
+        // An answer that changed nothing and checked nothing gets no card; a run that set out to change things says so.
+        if (facts.ask_only || (card.checked == 0 && card.to_try == 0 && activities.empty())) return std::nullopt;
+        card.outcome = Outcome::Nothing;
+        card.pose = "connected";
+        card.headline = "Nothing changed";
+        return card;
+    }
+    if (card.checked == 0) {
+        card.outcome = Outcome::Couldnt;
+        card.pose = "running-checks";
+        card.headline = "Couldn't check this one";
+        if (why.empty()) why = card.to_try > 0 ? "Nothing here had an automatic check" : "No automatic check for this";
+        card.count = why + (to_try.empty() ? "" : " · " + to_try);
+        card.actions = {"Open preview"};
+        return card;
+    }
+    card.count = count_line();
+    card.pose = "ready-to-review";
+    const bool decided = facts.undecided == 0 && facts.kept + facts.undone > 0;
+    if (facts.mode == "review" && !decided) {
+        card.outcome = Outcome::Ready;
+        card.headline = "Ready to review";
+        card.actions = {"Review changes", "Keep all", "Undo all", "Commit…"};
+        card.primary = true;
+        return card;
+    }
+    card.outcome = Outcome::Kept;
+    const int kept = facts.mode == "review" ? facts.kept : facts.files - facts.undone;
+    card.headline = "Kept " + plural(std::max(kept, 0), "file", "files");
+    card.actions = {"See changes", "Undo run"};
+    return card;
+}
+
+std::string result_text(const Result& card) {
+    std::string out = card.headline;
+    if (!card.files.empty()) out += "  ·  " + card.files;
+    out += "\n";
+    if (!card.count.empty()) out += "  " + card.count + "\n";
+    for (const ResultRow& row : card.rows) {
+        const char* mark = row.mark == Mark::Passed || row.mark == Mark::Looked ? "✓" : row.mark == Mark::Failed ? "✗" : row.mark == Mark::ToTry ? "○" : "·";
+        out += std::string("  ") + mark + " " + row.what + (row.how.empty() ? "" : "  · " + (row.mark == Mark::ToTry ? std::string("for you to try") : row.how)) + "\n";
+        if (row.expected) out += "      Expected  " + *row.expected + "\n";
+        if (row.saw) out += "      Saw       " + *row.saw + "\n";
     }
     return trim_end(out, "\n \t");
 }

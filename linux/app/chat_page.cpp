@@ -62,6 +62,8 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     add->signal_clicked().connect([this] { controller_.new_chat(); draft_.grab_focus(); });
     side->append(*list_scroll);
     side->append(*add);
+    // The window's sidebar lists the chats (docs/design/thread-first.md §1), so this list stays out of view.
+    side->set_visible(false);
 
     // ---- the conversation ----
     transcript_.set_margin(24);
@@ -345,7 +347,7 @@ Gtk::Widget* ChatPage::approval_card(const ApprovalRequest& request) {
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     card->add_css_class("approval-card");
     auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
-    top->append(*pose_picture(pose::approval, 56, "waiting for your decision"));
+    top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
     auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
     heading->set_xalign(0);
     heading->set_wrap(true);
@@ -443,7 +445,7 @@ void ChatPage::refresh() {
             hint->set_wrap(true);
             hint->set_justify(Gtk::Justification::CENTER);
             hint->set_halign(Gtk::Align::CENTER);
-            auto* face = pose_picture(pose::listening, 120, "listening");
+            auto* face = pose_picture(pose::listening, 88, "listening");
             face->set_margin_top(60);
             transcript_.append(*face);
             transcript_.append(*hint);
@@ -493,7 +495,7 @@ void ChatPage::refresh() {
         if (controller_.chat_running) {
             // The answer being written: the planning pose beside the streamed words.
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-            auto* face = pose_picture(pose::planning, 34, "working on the answer");
+            auto* face = pose_picture(pose::planning, 28, "working on the answer");
             face->set_valign(Gtk::Align::START);
             auto* spinner = Gtk::make_managed<Gtk::Spinner>();
             spinner->start();
@@ -508,7 +510,7 @@ void ChatPage::refresh() {
         } else if (chat && !chat->messages.empty() && chat->messages.back().role == "user") {
             // The question was saved but no answer came back.
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-            row->append(*pose_picture(pose::failed, 40, "no answer"));
+            row->append(*pose_picture(pose::failed, 28, "no answer"));
             auto* note = wrapped(controller_.chat_problem.empty() ? "No answer arrived. Send the message again to retry." : "No answer arrived: " + controller_.chat_problem);
             note->add_css_class("error");
             note->set_hexpand(true);
