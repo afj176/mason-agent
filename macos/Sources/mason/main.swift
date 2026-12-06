@@ -1064,7 +1064,12 @@ final class CLI {
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/model [number]", "List running model servers, or switch to one"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
+            ("/models library [JOB]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
+            ("/models picks", "Three models sized to this Mac, and how yours do on Mason's coding test"),
+            ("/models test [NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
+            ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
+            ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
             ("/models stop", "Stop the model this session started"),
@@ -1275,8 +1280,13 @@ final class CLI {
         let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
         let verb = parts.first?.lowercased() ?? "", argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         switch verb {
-        case "", "list": try await listModels()
+        case "": try await modelsSummary()
+        case "list": try await listModels()
         case "all": try await listModels(companions: true)
+        case "library": try await modelsLibrary(argument)
+        case "picks": try await modelsPicks()
+        case "test": try await modelsTest(argument)
+        case "connections": try await modelsConnections(argument)
         case "record", "info":
             if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
@@ -1306,7 +1316,7 @@ final class CLI {
         case "download": try await download(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models all, info, start, stop, search, download, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, setup or runtime."))
         }
     }
 

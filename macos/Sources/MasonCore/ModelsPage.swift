@@ -1,0 +1,672 @@
+import Foundation
+
+// The Models page (docs/design/models-page.md): its words, and the decisions behind each tab that do not need a
+// window: which job a model file has, how a download would fit this computer, the three picks, the coding test's
+// record, and the abilities table. The app and the mason command line both read these, so they say the same thing.
+
+// MARK: words
+
+/// Words that appear on the page and in the command line exactly as the boards draw them.
+public enum ModelsWords {
+    public static let title = "Models"
+    public static let tabs = ["In use", "Picks for this PC", "Library", "Discover", "Engines"]
+    public static let abilitiesFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC."
+    public static let picksFootnote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list."
+    public static let noModel = "No model is loaded"
+    public static let bestForThisPC = "Best for this PC"
+    public static let reloadWithChanges = "Reload with changes", testSpeed = "Test speed", unload = "Unload"
+    public static let whatItCanDo = "WHAT IT CAN DO"
+    public static let pickAHelper = "Pick a helper"
+    public static let lookAgain = "Look again", addFolder = "Add a folder or drive…"
+    public static let usedWhereTheyAre = "used where they are, never copied", onlyOnesMasonCanDelete = "the only ones Mason can delete"
+    public static let notTested = "not tested", notForCoding = "not for coding", runAgain = "Run again"
+    public static let testTitle = "How your models do on Mason's coding test"
+    public static let testNote = "The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it."
+    public static let openOnHub = "Open on Hugging Face ↗"
+    public static let bestFit = "BEST FIT"
+    public static let onThisPC = "✓ On this PC"
+    public static let tooLargeForThisPC = "Too large for this PC"
+    public static let chooseMyOwn = "Choose my own…"
+    public static let addServer = "Add a server…"
+    public static let openLog = "Open log"
+    public static let managedByMason = "managed by Mason"
+    public static let notRunning = "○ Not running"
+    public static let useForCode = "Use for code", showModels = "Show models"
+    public static let seeCodeSearchModels = "See code-search models"
+    public static let thinkingChoices = ["Off", "On for planning only", "On"]
+
+    /// "Downloading <name> · <n>%", the header chip while a download runs.
+    public static func downloadingChip(_ name: String, fraction: Double) -> String { "Downloading \(name) · \(Int((fraction * 100).rounded()))%" }
+
+    /// "19.8 GB", "908 MB": sizes as the boards write them (binary units).
+    public static func gb(_ bytes: Int64) -> String {
+        let value = Double(bytes)
+        if value >= 1_073_741_824 { return String(format: "%.1f GB", value / 1_073_741_824) }
+        return "\(max(1, Int((value / 1_048_576).rounded()))) MB"
+    }
+
+    /// "16,384 tokens".
+    public static func tokens(_ count: Int) -> String { ModelMemory.grouped(count) + " tokens" }
+
+    /// "16k", "128k", "1M" for a context size.
+    public static func k(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 { return "\(tokens / 1_000_000)M" }
+        return "\(tokens / 1024)k"
+    }
+
+    /// "0.4" seconds, "3m 10s".
+    public static func seconds(_ value: Double) -> String { value < 10 ? String(format: "%.1f", value) : String(Int(value.rounded())) }
+    public static func duration(_ seconds: Int) -> String {
+        seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
+    }
+
+    /// "131 tok/s".
+    public static func speed(_ tokensPerSecond: Double) -> String {
+        tokensPerSecond >= 10 ? "\(Int(tokensPerSecond.rounded())) tok/s" : String(format: "%.1f tok/s", tokensPerSecond)
+    }
+
+    /// "WRITES CODE · READY · ANSWERED IN 0.4 S"; the answer time only when Mason measured one.
+    public static func stateLine(answered: Double?) -> String {
+        "WRITES CODE · READY" + (answered.map { " · ANSWERED IN \(seconds($0)) S" } ?? "")
+    }
+
+    /// "Last run 131 tok/s · first token 0.48 s", from what was measured; nil when nothing was.
+    public static func lastRun(tokensPerSecond: Double?, firstToken: Double?) -> String? {
+        var parts: [String] = []
+        if let tokensPerSecond, tokensPerSecond > 0 { parts.append(speed(tokensPerSecond)) }
+        if let firstToken { parts.append("first token " + String(format: "%.2f", firstToken) + " s") }
+        return parts.isEmpty ? nil : "Last run " + parts.joined(separator: " · ")
+    }
+
+    /// The graphics-memory line: "21.1 of 23.9 GB graphics memory · weights · context · other apps".
+    public static func memoryLine(usedBytes: Int64, totalBytes: Int64) -> String {
+        "\(number(usedBytes)) of \(gb(totalBytes)) graphics memory · weights · context · other apps"
+    }
+    /// "2.1 GB to spare", or "Spills 1.3 GB to memory" (amber) when the model needs more than the graphics memory.
+    public static func spare(usedBytes: Int64, totalBytes: Int64) -> (text: String, spills: Bool) {
+        usedBytes <= totalBytes ? ("\(gb(totalBytes - usedBytes)) to spare", false) : ("Spills \(gb(usedBytes - totalBytes)) to memory", true)
+    }
+    static func number(_ bytes: Int64) -> String { String(format: "%.1f", Double(bytes) / 1_073_741_824) }
+
+    /// "<a> of <b> GB · <speed> · <time> left" for a download in progress.
+    public static func downloadLine(done: Int64, total: Int64, bytesPerSecond: Double?) -> String {
+        var line = "\(number(done)) of \(gb(total))"
+        if let rate = bytesPerSecond, rate > 0 {
+            line += " · \(Int((rate / 1_048_576).rounded())) MB/s"
+            let left = Double(max(0, total - done)) / rate
+            line += " · " + (left >= 60 ? "\(Int((left / 60).rounded())) min left" : "\(Int(left.rounded())) s left")
+        }
+        return line
+    }
+
+    /// "<n> models on this PC".
+    public static func libraryCount(_ count: Int) -> String { "\(count) model\(count == 1 ? "" : "s") on this PC" }
+
+    /// "checked 1 min ago, nothing new".
+    public static func checked(secondsAgo: Int, added: Int, removed: Int) -> String {
+        let when: String
+        switch secondsAgo {
+        case ..<45: when = "just now"
+        case ..<3600: when = "\(max(1, (secondsAgo + 30) / 60)) min ago"
+        default: when = "\(secondsAgo / 3600) h ago"
+        }
+        var change: [String] = []
+        if added > 0 { change.append("\(added) new") }
+        if removed > 0 { change.append("\(removed) gone") }
+        return "checked \(when), " + (change.isEmpty ? "nothing new" : change.joined(separator: " · "))
+    }
+
+    /// "Only GGUF releases that fit in 64 GB of memory".
+    public static func discoverNote(memoryBytes: Int64) -> String { "Only GGUF releases that fit in \(Int((Double(memoryBytes) / 1_073_741_824).rounded())) GB of memory" }
+
+    /// "↓ 11.2M", "↓ 870K".
+    public static func downloads(_ count: Int) -> String {
+        if count >= 1_000_000 { var text = String(format: "%.1f", Double(count) / 1e6); if text.hasSuffix(".0") { text.removeLast(2) }; return "↓ \(text)M" }
+        if count >= 1000 { return "↓ \(count / 1000)K" }
+        return "↓ \(count)"
+    }
+
+    /// "3 days ago", "26 Aug", "26 Aug 2024" from an ISO date.
+    public static func date(_ iso: String, now: Date = Date()) -> String? {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = parser.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return nil }
+        let days = Int(now.timeIntervalSince(date) / 86_400)
+        if days < 1 { return "today" }
+        if days == 1 { return "yesterday" }
+        if days < 7 { return "\(days) days ago" }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_GB")
+        let calendar = Calendar(identifier: .gregorian)
+        format.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "d MMM" : "d MMM yyyy"
+        return format.string(from: date)
+    }
+}
+
+// MARK: jobs in the library
+
+/// The job a model file has on the Library tab.
+public enum LibraryJob: String, CaseIterable, Equatable {
+    case code = "Writes code", pages = "Looks at pages", codeAndPages = "Code and pages", search = "Searches code", notForMason = "Not for Mason"
+
+    /// True when the model counts under a filter.
+    public func counts(under filter: LibraryFilter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .code: return self == .code || self == .codeAndPages
+        case .pages: return self == .pages || self == .codeAndPages
+        case .search: return self == .search
+        case .notForMason: return self == .notForMason
+        }
+    }
+    public var writesCode: Bool { self == .code || self == .codeAndPages }
+}
+
+/// The segmented filter above the Library table.
+public enum LibraryFilter: String, CaseIterable, Equatable {
+    case all = "All", code = "Writes code", pages = "Looks at pages", search = "Searches code", notForMason = "Not for Mason"
+
+    /// The filter a CLI word names: code, pages, search, other; nil for anything else.
+    public init?(word: String) {
+        switch word.lowercased() {
+        case "", "all": self = .all
+        case "code", "writes", "coding": self = .code
+        case "pages", "looks", "vision": self = .pages
+        case "search", "searches", "embeddings": self = .search
+        case "other", "not", "none": self = .notForMason
+        default: return nil
+        }
+    }
+}
+
+public enum LibraryJobs {
+    /// What a file is for. Embedding and reranking files search code; a card that declares another specialty (OCR,
+    /// speech) is not for Mason; a model that reads pictures writes code too when it declares tool calls; anything
+    /// else that chats writes code. Companion files (projectors) are not rows; they belong to their model.
+    public static func job(_ model: LocalModel, declared: DeclaredAbilities?) -> LibraryJob? {
+        switch model.role {
+        case .projector: return nil
+        case .embeddings, .reranker: return .search
+        case .coding, .vision:
+            if ModelAbilities.specialty(declared) != nil { return .notForMason }
+            if ModelAbilities.readsImages(server: nil, file: declared) { return declared?.toolCalls == true ? .codeAndPages : .pages }
+            return .code
+        }
+    }
+
+    /// The counts beside each filter.
+    public static func counts(_ jobs: [LibraryJob]) -> [LibraryFilter: Int] {
+        Dictionary(uniqueKeysWithValues: LibraryFilter.allCases.map { filter in (filter, jobs.filter { $0.counts(under: filter) }.count) })
+    }
+
+    /// "11 of 14 finished" (red when under half), or "not used yet".
+    public static func runs(_ record: ModelRecord?) -> (text: String, poor: Bool) {
+        guard let coding = record?.jobs.coding, coding.runs > 0 else { return ("not used yet", false) }
+        return ("\(coding.completed) of \(coding.runs) finished", coding.completed * 2 < coding.runs)
+    }
+
+    /// The Fits column: "● On graphics card", "◐ Graphics + memory" or "● Too large".
+    public static func fits(_ state: FitState?) -> String? {
+        switch state {
+        case .likelyFits?: return "● On graphics card"
+        case .tight?: return "◐ Graphics + memory"
+        case .tooLarge?: return "● Too large"
+        default: return nil
+        }
+    }
+
+    /// The row's action for a file that is not running: Load, Use for pages, Update and load, or Why?.
+    public static func action(job: LibraryJob, pick: ModelPickState, loaded: Bool, inUse: Bool) -> String {
+        if loaded { return "Loaded" }
+        if inUse { return "In use" }
+        if job == .notForMason { return "Why?" }
+        if case .needsRuntime = pick { return RuntimeGate.updateAndLoad }
+        if job == .pages { return "Use for pages" }
+        if job == .search { return "Use for search" }
+        return "Load"
+    }
+
+    /// Why a file is not for Mason, in a plain sentence.
+    public static func why(_ declared: DeclaredAbilities?) -> String {
+        let specialty = ModelAbilities.specialty(declared) ?? "another task"
+        return "Its card says it is for \(specialty.lowercased()), and it doesn't declare tool calls, so it can't do Mason's jobs."
+    }
+}
+
+// MARK: places
+
+/// Folders the user added to the library and files they removed from it, kept in model-places.json.
+public struct LibraryPlaces: Codable, Equatable {
+    public var folders: [String] = []
+    public var hidden: [String] = []
+    public init() {}
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        folders = c.value(.folders, []); hidden = c.value(.hidden, [])
+    }
+
+    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-places.json") }
+    public static func load(home: URL = DataHome.url) -> LibraryPlaces {
+        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode(LibraryPlaces.self, from: $0) } ?? LibraryPlaces()
+    }
+    public func save(home: URL = DataHome.url) {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? encoder.encode(self) { try? data.write(to: LibraryPlaces.file(home), options: .atomic) }
+    }
+
+    /// Add a folder or drive…: its files are listed where they are.
+    public static func add(_ folder: String, home: URL = DataHome.url) {
+        var places = load(home: home)
+        guard !places.folders.contains(folder) else { return }
+        places.folders.append(folder); places.save(home: home)
+    }
+    /// Remove from library: the file stays on disk; Mason stops listing it.
+    public static func hide(_ path: String, home: URL = DataHome.url) {
+        var places = load(home: home)
+        guard !places.hidden.contains(path) else { return }
+        places.hidden.append(path); places.save(home: home)
+    }
+}
+
+/// One place models were found, as a chip on the Library tab.
+public struct LibraryPlace: Equatable {
+    public var name: String
+    public var count: Int
+    public var bytes: Int64
+    public var path: String
+    public var masonDownloads: Bool
+    /// "4 models · 44.3 GB · ~/.cache/huggingface/hub · used where they are, never copied".
+    public var line: String {
+        "\(count) model\(count == 1 ? "" : "s") · \(ModelsWords.gb(bytes))" + (masonDownloads ? "" : " · " + path)
+            + " · " + (masonDownloads ? ModelsWords.onlyOnesMasonCanDelete : ModelsWords.usedWhereTheyAre)
+    }
+
+    /// The places the models came from, in the order the scan reads them.
+    public static func group(_ models: [LocalModel], folders: [(name: String, url: URL)] = ModelLibrary.commonFolders()) -> [LibraryPlace] {
+        var places: [LibraryPlace] = []
+        let home = NSHomeDirectory()
+        for model in models where model.role != .projector {
+            let root = folders.first { model.path.hasPrefix($0.url.path + "/") }
+            let path = root.map { $0.url.path.hasPrefix(home) ? "~" + $0.url.path.dropFirst(home.count) : $0.url.path } ?? URL(fileURLWithPath: model.path).deletingLastPathComponent().path
+            if let index = places.firstIndex(where: { $0.name == model.source && $0.path == path }) {
+                places[index].count += 1; places[index].bytes += model.bytes
+            } else {
+                places.append(LibraryPlace(name: model.source, count: 1, bytes: model.bytes, path: path, masonDownloads: model.source == "Mason downloads"))
+            }
+        }
+        return places
+    }
+}
+
+// MARK: fit for a download
+
+/// How a file would sit on this computer before it is downloaded.
+public enum DownloadFit: Equatable {
+    /// All on the graphics card with room for this many tokens.
+    case fits(room: Int)
+    /// On the graphics card only with a small context.
+    case justFits(near: Int)
+    /// Part on the graphics card, part in memory.
+    case spills
+    case tooLarge
+
+    public var green: Bool { if case .fits = self { return true }; return false }
+}
+
+public enum PickSizing {
+    static let gib = 1_073_741_824.0
+    public static let ladder = [8192, 16384, 32768, 65536, 131072, 262144]
+
+    /// About how much memory a file needs at a context size: the weights, a working allowance, and a cache that grows
+    /// with the context. It is an estimate before the file's header can be read, so every sentence built on it says
+    /// "about" or names a fit, never an exact figure.
+    public static func needed(weights: Int64, context: Int) -> Int64 {
+        let w = Double(weights)
+        let perSixteenK = max(1.0 * gib, w * 0.1)
+        return Int64(w * 1.05 + 0.5 * gib + perSixteenK * Double(context) / 16384)
+    }
+
+    /// The fit of a file of `weights` bytes against `graphics` bytes models can use and `memory` bytes of the computer.
+    public static func fit(weights: Int64, graphics: Int64, memory: Int64, maxContext: Int? = nil) -> DownloadFit {
+        let sizes = ladder.filter { maxContext == nil || $0 <= max(16384, maxContext!) }
+        if let room = sizes.filter({ $0 >= 16384 && needed(weights: weights, context: $0) <= graphics }).max() {
+            return room >= 32768 ? .fits(room: room) : .justFits(near: 16384)
+        }
+        if needed(weights: weights, context: 8192) <= graphics { return .justFits(near: 8192) }
+        if needed(weights: weights, context: 16384) <= memory { return .spills }
+        return .tooLarge
+    }
+
+    /// The fit sentence a pick card shows.
+    public static func sentence(_ fit: DownloadFit) -> String {
+        switch fit {
+        case .fits(let room): return "All on the graphics card, room for \(ModelsWords.k(room)) tokens"
+        case .justFits(let near): return "Just fits · keep the context near \(ModelsWords.k(near))"
+        case .spills: return "Graphics + memory · slower"
+        case .tooLarge: return ModelsWords.tooLargeForThisPC
+        }
+    }
+
+    /// The fit cell on Discover's files table: "● All on graphics card · 32k context · about 40 tok/s".
+    public static func fileCell(_ fit: DownloadFit, aboutTokensPerSecond: Double?) -> String {
+        let speed = aboutTokensPerSecond.map { " · about \(Int($0.rounded())) tok/s" } ?? ""
+        switch fit {
+        case .fits(let room): return "● All on graphics card · \(ModelsWords.k(min(room, 32768))) context" + speed
+        case .justFits(let near): return "◐ Just fits · keep context near \(ModelsWords.k(near))" + speed
+        case .spills: return "◐ Graphics + memory" + speed
+        case .tooLarge: return "● " + ModelsWords.tooLargeForThisPC
+        }
+    }
+
+    /// The one row that gets BEST FIT: the largest file that sits all on the graphics card at 16k.
+    public static func bestFit(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
+        builds.filter { !$0.isProjector && needed(weights: $0.bytes, context: 16384) <= graphics }.max { $0.bytes < $1.bytes }
+    }
+
+    /// "about 40 tok/s" only from a measured rate here for a file of a similar size (within a quarter), scaled by size.
+    public static func aboutSpeed(bytes: Int64, measured: [(bytes: Int64, tokensPerSecond: Double)]) -> Double? {
+        let similar = measured.filter { $0.bytes > 0 && $0.tokensPerSecond > 0 && abs(Double($0.bytes - bytes)) <= Double($0.bytes) * 0.25 }
+        guard let nearest = similar.min(by: { abs($0.bytes - bytes) < abs($1.bytes - bytes) }) else { return nil }
+        return nearest.tokensPerSecond * Double(nearest.bytes) / Double(bytes)
+    }
+}
+
+// MARK: picks
+
+/// A repository in Mason's built-in list, with what it is for.
+public struct PickSource: Equatable {
+    public let repository: String
+    public init(_ repository: String) { self.repository = repository }
+    public var publisher: String { String(repository.split(separator: "/").first ?? "") }
+}
+
+/// One of the three pick cards.
+public struct ModelPick: Equatable {
+    public enum Kind: String, CaseIterable { case quick = "QUICK", balanced = "BALANCED · RECOMMENDED", careful = "MOST CAREFUL" }
+    public var kind: Kind
+    public var repository: String
+    public var name: String
+    public var build: HubBuild
+    public var projector: HubBuild?
+    public var fit: DownloadFit
+    public var toolCalls: Bool
+    public var thinking: Bool
+
+    public var purpose: String {
+        switch kind {
+        case .quick: return "Fast replies for small fixes and questions"
+        case .balanced: return "The best fit for coding on this PC"
+        case .careful: return "Slower; worth it for big changes across many files"
+        }
+    }
+    public var publisher: String { String(repository.split(separator: "/").first ?? "") }
+    /// "unsloth · Q4_K_M · 9.1 GB".
+    public var detail: String { [publisher, build.quant.isEmpty ? nil : build.quant, ModelsWords.gb(build.bytes)].compactMap { $0 }.joined(separator: " · ") }
+    public var declares: String { "Declares tool calls" + (thinking ? " · thinking" : "") }
+    public var pictureReader: String { projector == nil ? "○ No picture reader" : "✓ Picture reader · \(ModelsWords.gb(projector!.bytes))" }
+
+    /// The card's button: "On this PC · Use", "Download and use · <size>" on the recommended card, else "Download · <size>".
+    public func button(onThisPC: Bool) -> String {
+        if onThisPC { return "On this PC · Use" }
+        return (kind == .balanced ? "Download and use · " : "Download · ") + ModelsWords.gb(build.bytes)
+    }
+}
+
+public enum ModelPicks {
+    /// Repositories whose GGUF conversions are widely used. Each is read from Hugging Face when the tab opens; only
+    /// those that declare tool calls in their chat template become picks, sized to this computer.
+    public static let catalogue: [PickSource] = [
+        "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+        "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
+        "unsloth/Devstral-Small-2507-GGUF",
+        "ggml-org/gpt-oss-20b-GGUF",
+        "unsloth/Qwen3-14B-GGUF",
+        "unsloth/Qwen3-8B-GGUF",
+        "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
+        "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF",
+        "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "unsloth/gemma-3-27b-it-GGUF",
+        "unsloth/gemma-3-12b-it-GGUF",
+        "ggml-org/gpt-oss-120b-GGUF",
+    ].map(PickSource.init)
+
+    /// Best quality first; the largest of these that fits with a 16k context is the one sized for this computer.
+    static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q2_K"]
+
+    /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
+    /// or F16 releases) that sits on the graphics card at 16k context; nil when none does.
+    public static func sized(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
+        let models = builds.filter { !$0.isProjector }
+        let fitting = models.filter { PickSizing.needed(weights: $0.bytes, context: 16384) <= graphics }
+        for quant in quality { if let build = fitting.filter({ $0.quant == quant }).max(by: { $0.bytes < $1.bytes }) { return build } }
+        return fitting.max { $0.bytes < $1.bytes }
+    }
+
+    /// The projector of a repository, smallest first (F16 before F32), for the picture-reader line.
+    public static func projector(_ builds: [HubBuild]) -> HubBuild? { builds.filter(\.isProjector).min { $0.bytes < $1.bytes } }
+
+    /// "Qwen3-Coder-30B-A3B-Instruct" from "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF".
+    public static func name(_ repository: String) -> String {
+        var name = String(repository.split(separator: "/").last ?? "")
+        for suffix in ["-GGUF", "-gguf", "_GGUF"] where name.hasSuffix(suffix) { name.removeLast(suffix.count) }
+        return name
+    }
+
+    /// The three picks from the repositories read: each sized to this computer, then Balanced is the largest that sits
+    /// on the graphics card with room for 32k; Most careful the largest beyond it that still fits; Quick the smallest
+    /// at most three quarters of Balanced. A repository that does not declare tool calls is never a pick.
+    public static func choose(_ repositories: [HubRepository], graphics: Int64, memory: Int64) -> [ModelPick] {
+        var candidates: [ModelPick] = []
+        for repository in repositories {
+            guard repository.declared?.toolCalls == true, let build = sized(repository.builds, graphics: graphics) else { continue }
+            let fit = PickSizing.fit(weights: build.bytes, graphics: graphics, memory: memory, maxContext: repository.declared?.contextTrain)
+            candidates.append(ModelPick(kind: .balanced, repository: repository.id, name: name(repository.id), build: build, projector: projector(repository.builds),
+                                        fit: fit, toolCalls: true, thinking: repository.declared?.reasoning == true))
+        }
+        guard !candidates.isEmpty else { return [] }
+        let bySize = candidates.sorted { $0.build.bytes < $1.build.bytes }
+        guard var balanced = bySize.last(where: { $0.fit.green }) ?? bySize.last else { return [] }
+        balanced.kind = .balanced
+        var picks: [ModelPick] = []
+        let small = bySize.filter { Double($0.build.bytes) <= Double(balanced.build.bytes) * 0.75 && $0.repository != balanced.repository }
+        if var quick = small.first(where: { $0.build.bytes >= 2_000_000_000 }) ?? small.first { quick.kind = .quick; picks.append(quick) }
+        picks.append(balanced)
+        if var careful = bySize.last(where: { $0.build.bytes > balanced.build.bytes }) { careful.kind = .careful; picks.append(careful) }
+        return picks
+    }
+
+    /// Reads every repository in the list from Hugging Face, four at a time. One that cannot be read is left out.
+    public static func read(_ sources: [PickSource] = catalogue, progress: @escaping (String) -> Void = { _ in }) async -> [HubRepository] {
+        var read: [(Int, HubRepository)] = []
+        for start in stride(from: 0, to: sources.count, by: 4) {
+            if Task.isCancelled { break }
+            let batch = Array(sources.enumerated())[start..<min(sources.count, start + 4)]
+            progress("Reading \(batch.map { name($0.element.repository) }.joined(separator: ", "))")
+            await withTaskGroup(of: (Int, HubRepository?).self) { group in
+                for (index, source) in batch { group.addTask { (index, try? await Hub.inspect(source.repository)) } }
+                for await (index, repository) in group { if let repository { read.append((index, repository)) } }
+            }
+        }
+        return read.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    /// A model's family for "Same family you use now": the name up to its size ("qwen3-coder" from Qwen3-Coder-30B-A3B).
+    public static func family(_ name: String) -> String {
+        let lower = name.lowercased().replacingOccurrences(of: "_", with: "-")
+        var parts: [String] = []
+        for part in lower.split(separator: "-") {
+            if part.range(of: #"^\d+(\.\d+)?[bm]$"#, options: .regularExpression) != nil { break }
+            parts.append(String(part))
+        }
+        return parts.joined(separator: "-")
+    }
+
+    /// "✓ Same family you use now: 11 of 14 runs finished" when the model in use is of the pick's family and has runs.
+    public static func familyLine(pick: ModelPick, inUse: String?, record: ModelRecord?) -> String? {
+        guard let inUse, family(inUse) == family(pick.name), !family(inUse).isEmpty, let coding = record?.jobs.coding, coding.runs > 0 else { return nil }
+        return "✓ Same family you use now: \(coding.completed) of \(coding.runs) runs finished"
+    }
+}
+
+// MARK: what it can do
+
+/// One row of the WHAT IT CAN DO table: the ability, what is declared, and what Mason has seen.
+public struct AbilityRow: Equatable {
+    public var ability: String
+    public var declared: String
+    public var proven: String
+    /// True for the Looks at pages row of a model without a picture reader: it offers Pick a helper.
+    public var offersHelper = false
+}
+
+public enum AbilityTable {
+    public static func rows(declared: DeclaredAbilities?, readsImages: Bool, record: ModelRecord?) -> [AbilityRow] {
+        let coding = record?.jobs.coding ?? ModelRecord.Coding()
+        let toolsUsed = (record?.tools.values.reduce(0) { $0 + $1.ok + $1.failed }) ?? 0
+        let peak = record?.contexts.values.map(\.peakPromptTokens).max() ?? 0
+        let looks = record?.jobs.visual ?? ModelRecord.Visual()
+        func said(_ value: Bool?) -> String { value == true ? "declared" : value == false ? "not declared" : "—" }
+        var rows = [
+            AbilityRow(ability: "Calls tools", declared: said(declared?.toolCalls), proven: toolsUsed > 0 ? "proven · \(coding.runs) runs" : "not yet used"),
+            AbilityRow(ability: "Finishes coding requests", declared: "—", proven: coding.runs > 0 ? "\(coding.completed) of \(coding.runs)" : "not yet used"),
+            AbilityRow(ability: "Long context", declared: declared?.contextTrain.map { ModelsWords.k($0) + " declared" } ?? "—", proven: peak > 0 ? "proven to \(max(1, peak / 1000))k" : "not yet used"),
+            AbilityRow(ability: "Thinking", declared: said(declared?.reasoning), proven: coding.runs > 0 ? "—" : "not yet used"),
+        ]
+        if readsImages {
+            rows.append(AbilityRow(ability: "Looks at pages", declared: "declared", proven: looks.looks > 0 ? "\(looks.yes) of \(looks.looks)" : "not yet used"))
+        } else {
+            rows.append(AbilityRow(ability: "Looks at pages", declared: "no picture reader", proven: ModelsWords.pickAHelper, offersHelper: true))
+        }
+        return rows
+    }
+
+    /// The plain sentence at the top of the Library detail panel, from the record.
+    public static func sentence(_ record: ModelRecord?) -> String {
+        guard let record, record.jobs.coding.runs > 0 else { return "Not used yet. This fills in as you use the model." }
+        let coding = record.jobs.coding
+        var text = "Finished \(coding.completed) of your \(coding.runs) coding run\(coding.runs == 1 ? "" : "s")."
+        let wrong = record.tools.values.reduce(0) { $0 + $1.failed }
+        if wrong > 0 { text += " \(wrong) tool call\(wrong == 1 ? "" : "s") failed along the way." }
+        return text
+    }
+
+    /// The detail panel's capability lines: "✓ Tool calls · declared · 6 right, 4 wrong in your runs".
+    public static func lines(declared: DeclaredAbilities?, readsImages: Bool, record: ModelRecord?) -> [String] {
+        let ok = record?.tools.values.reduce(0) { $0 + $1.ok } ?? 0, failed = record?.tools.values.reduce(0) { $0 + $1.failed } ?? 0
+        let tools = declared?.toolCalls == true
+            ? "✓ Tool calls · declared · " + (ok + failed > 0 ? "\(ok) right, \(failed) wrong in your runs" : "not used yet")
+            : "○ Tool calls · not declared"
+        let looks = record?.jobs.visual.looks ?? 0
+        let pictures = readsImages ? "✓ Reads pictures · declared · " + (looks > 0 ? "\(record!.jobs.visual.yes) of \(looks) looks agreed" : "not used yet") : "○ Reads pictures · no picture reader"
+        let thinking = declared?.reasoning == true ? "✓ Thinking · declared" : "○ Thinking · not declared"
+        return [tools, pictures, thinking]
+    }
+}
+
+// MARK: fit rows in the detail panel
+
+public enum FitRows {
+    /// `FIT ON THIS PC` at 8k, 32k and 128k (or the model's max): "fits", "spills to RAM" or "too large".
+    public static func rows(_ profile: ModelMemoryProfile, memory: MemoryReading) -> [(size: String, text: String, state: FitState)] {
+        let top = profile.contextDeclared ? min(131072, profile.maxContext) : 131072
+        return Array(Set([8192, 32768, top].filter { $0 <= max(top, 8192) })).sorted().map { tokens in
+            let fit = ModelMemory.assess(profile, memory: memory, context: tokens)
+            let text: String
+            switch fit.state {
+            case .likelyFits: text = "fits"
+            case .tight: text = "spills to RAM"
+            case .tooLarge: text = "too large"
+            case .unverified, .waiting: text = "not known"
+            }
+            return (ModelsWords.k(tokens), text, fit.state)
+        }
+    }
+}
+
+// MARK: connections
+
+/// A server on Engines › Connections.
+public struct ConnectionRow: Equatable {
+    public var name: String
+    public var address: String
+    public var models: [String]
+    /// Seconds the server took to list its models; nil when it did not answer.
+    public var answered: Double?
+
+    /// "127.0.0.1:8099 · Qwen3 Coder 30B", "127.0.0.1:11434 · 3 models".
+    public var line: String { address + (models.isEmpty ? "" : " · " + (models.count == 1 ? models[0] : "\(models.count) models")) }
+    public var state: String { answered.map { "● Answered in \(ModelsWords.seconds($0)) s" } ?? ModelsWords.notRunning }
+    public var action: String? { answered == nil ? nil : models.count > 1 ? ModelsWords.showModels : ModelsWords.useForCode }
+
+    /// Only this computer can be reached: a server is added only at a loopback address.
+    public static func loopback(_ text: String) -> URL? {
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespaces)), ["http", "https"].contains(url.scheme ?? ""), let host = url.host?.lowercased(),
+              ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) else { return nil }
+        return url
+    }
+
+    /// The common servers and the ones the user added, each asked for its models now.
+    public static func read(added: [String] = Connections.load()) async -> [ConnectionRow] {
+        var targets = LocalServers.ports.filter { $0.name != "Mason" }.map { (name: $0.name, url: "http://127.0.0.1:\($0.port)") }
+        targets += added.compactMap { text in loopback(text).map { (name: "Added", url: $0.absoluteString) } }
+        return await withTaskGroup(of: (Int, ConnectionRow).self) { group in
+            for (index, target) in targets.enumerated() {
+                group.addTask {
+                    let started = Date()
+                    let listed = await OpenAIClient.models(at: target.url)
+                    let address = URL(string: target.url).map { ($0.host ?? "") + ($0.port.map { ":\($0)" } ?? "") } ?? target.url
+                    return (index, ConnectionRow(name: target.name, address: address, models: listed ?? [], answered: listed == nil ? nil : Date().timeIntervalSince(started)))
+                }
+            }
+            var rows: [(Int, ConnectionRow)] = []
+            for await row in group { rows.append(row) }
+            return rows.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+}
+
+/// Servers the user added on Engines (loopback only), kept in model-connections.json.
+public enum Connections {
+    static func file(_ home: URL) -> URL { home.appendingPathComponent("model-connections.json") }
+    public static func load(home: URL = DataHome.url) -> [String] {
+        (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+    }
+    public static func add(_ text: String, home: URL = DataHome.url) throws {
+        guard let url = ConnectionRow.loopback(text) else { throw MasonError("Only this computer can be reached: use an address such as http://127.0.0.1:8080.") }
+        var all = load(home: home)
+        guard !all.contains(url.absoluteString) else { return }
+        all.append(url.absoluteString)
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(all) { try? data.write(to: file(home), options: .atomic) }
+    }
+}
+
+// MARK: a measured reply
+
+/// Test speed: one short reply, timed. The first token and the rate come from the server's own stream.
+public struct SpeedReading: Equatable {
+    public var answered: Double
+    public var firstToken: Double?
+    public var tokensPerSecond: Double?
+}
+
+public enum ModelSpeed {
+    public static let prompt = "Write three sentences about rivers."
+
+    public static func measure(_ model: ChatModel) async throws -> SpeedReading {
+        if let client = model as? OpenAIClient { client.extraBody["max_tokens"] = 96 }
+        let started = Date()
+        var first: Date?
+        let reply = try await model.complete(messages: [ChatMessage(role: "user", content: prompt)], tools: []) { _ in if first == nil { first = Date() } }
+        let ended = Date()
+        let firstToken = first.map { $0.timeIntervalSince(started) }
+        var rate: Double?
+        if let written = reply.completionTokens, written > 0 {
+            let writing = ended.timeIntervalSince(first ?? started)
+            if writing > 0.05 { rate = Double(written) / writing }
+        }
+        return SpeedReading(answered: ended.timeIntervalSince(started), firstToken: firstToken, tokensPerSecond: rate)
+    }
+}
