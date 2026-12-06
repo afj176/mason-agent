@@ -74,8 +74,14 @@ final class AppModel: ObservableObject {
     }
     /// The observer that reloads chats when Mason becomes the active app.
     private var activeObserver: NSObjectProtocol?
-    /// Whether the files the session changed are shown beside the conversation.
+    /// Whether the side panel (Changes, Preview, Files) is open beside the thread. Closed by default.
     @Published var showChanges = false
+    /// The sidebar folded to its 52 point rail by the user. It also folds while the side panel is open.
+    @Published var railFolded = false
+    /// The file shown in the Changes panel.
+    @Published var reviewPath: String?
+    /// Bumped when files are kept or undone, so the Changes panel reads the files again.
+    @Published var reviewRevision = 0
     @Published var chats: [ChatConversation] = []
     @Published var chatSelection: UUID?
     @Published var chatDraft = ""
@@ -519,9 +525,13 @@ final class AppModel: ObservableObject {
         do {
             let workspace = try Workspace(path: path)
             // Reuse an untouched session rather than collecting empty ones.
-            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; return }
-            let created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
+            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; pane = .code; return }
+            var created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
+            // When Mason changes files: the default from Settings.
+            ChangesDefaults.load(home: store.folder.deletingLastPathComponent()).apply(to: &created)
+            try store.save(created)
             replace(created); selection = created.id
+            pane = .code
         } catch { notice = describe(error) }
     }
 

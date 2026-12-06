@@ -51,16 +51,20 @@ Library rows and the detail panel, context ladder → In use's context select an
 - **Three picks**: QUICK, BALANCED · RECOMMENDED (accent border, the one accent button), MOST CAREFUL. Each: one-line
   purpose, name, `<publisher> · <quant> · <size>`, fit bar (green fits / amber just fits), fit sentence, a checklist
   (`Declares tool calls · thinking`, picture reader, and the user's own record for that family when there is one),
-  button `Download and use · <size>`, `Download · <size>`, or `On this PC · Use`. Picks come from Mason's built-in
-  catalogue filtered to models that declare tool calls, then sized to this PC (largest quant that fits with 16k
-  context). Footnote exactly: `Picks are models that declare tool calls, from publishers whose conversions are widely
+  button `Download and use · <size>`, `Download · <size>`, or `On this PC · Use`. Picks are read live, never from a hand-kept model
+  list: Mason asks Hugging Face for the GGUF repositories of the publishers `ggml-org`, `unsloth`, `bartowski`, `Qwen`,
+  `lmstudio-community` (`/api/models?author=<p>&filter=gguf&sort=downloads&direction=-1&limit=20`), takes the 30 with
+  the most downloads updated in the last 12 months, keeps those whose chat template declares tool calls, sizes each to
+  this PC (largest quant that fits with 16k context), then QUICK = smallest that fits, MOST CAREFUL = largest that fits,
+  BALANCED = the most-downloaded fitting one in between (the user's own record for a family moves it up). Cached 24 h.
+  Footnote exactly: `Picks are models that declare tool calls, from publishers whose conversions are widely
   used. Sizes include a 16k context. Your own results below count for more than any list.`
 - **How your models do on Mason's coding test**: every coding-capable model on the PC, columns Finished, Tool calls,
   Tests, Speed, action. Untested rows: `not tested` + `Test · ~<n> min`. Models that can't code: `not for coding`, no
-  button. The test is new: a small fixed project in `shared/model-test/` (a tiny library with 4 failing tests and a
-  one-paragraph request) that Mason copies to a temp folder and runs with the normal agent loop in Auto, then records
-  finished (yes/no and time), tool calls right/wrong/fixed, tests passing, tok/s into `model-records.json` under
-  `test`. Same fixture and scoring on every platform; CLI `/models test [name]`.
+  button. The test is new: a small fixed project in `shared/model-test/` (the chores page and its 4 browser scenarios; see
+  its README) that Mason copies to a temp folder and runs with the normal agent loop in Auto, then records finished
+  (yes/no and time), tool calls right/wrong/fixed, scenarios passing, tok/s into `model-records.json` at
+  `models[<key>].jobs.test` (beside `jobs.coding`). Same fixture and scoring on every platform; CLI `/models test [name]`.
 - **Searches code** card: the code-search model, size, `<a> of <b> passages indexed in <project>`, `See code-search
   models` (Discover filtered to Searches code).
 

@@ -139,7 +139,12 @@ final class CLI {
                 guard let latest = mine.first(where: { !$0.turns.isEmpty }) else { throw MasonError("No saved session to resume in this folder.") }
                 session = latest
             } else {
-                session = try mine.first(where: { $0.turns.isEmpty && $0.background == nil }) ?? store.create(workspace: workspace.root.path)
+                if let empty = mine.first(where: { $0.turns.isEmpty && $0.background == nil }) { session = empty }
+                else {
+                    session = try store.create(workspace: workspace.root.path)
+                    ChangesDefaults.load().apply(to: &session)
+                    try store.save(session)
+                }
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let chosen = ["auto": Permission.auto, "edits": .workspaceEdits, "review": .reviewEdits, "read-only": .readOnly].first(where: { flags.contains($0.key) })?.value { cli.setPermission(chosen) }
@@ -245,6 +250,41 @@ final class CLI {
                 Term.line(line.isEmpty ? "" : "  " + line)
             }
         }
+    }
+
+    /// The result card as text: the headline in its state's colour with the files at the right, the count line, then
+    /// one line per row with ✓ / ✗ / ◌, and Expected / Saw under a failure.
+    static func resultCard(_ card: RunCard) {
+        let color: String
+        switch card.state {
+        case .failed: color = Term.red
+        case .couldntCheck: color = Term.yellow
+        case .nothingChanged: color = Term.dim
+        default: color = Term.green
+        }
+        Term.line("  " + Term.paint(Term.bold + color, card.headline) + (card.filesText.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + card.filesText)))
+        if !card.countLine.isEmpty { Term.line("  " + Term.paint(Term.dim, card.countLine)) }
+        for row in card.rows {
+            let mark = row.mark == .checked ? Term.paint(Term.green, "✓") : row.mark == .failed ? Term.paint(Term.red, "✗") : Term.paint(Term.dim, "◌")
+            let how = row.how.isEmpty ? (row.mark == .toTry ? "for you to try" : "") : row.how
+            Term.line("    \(mark) " + Term.clip(row.what, max(20, Term.width - 30)) + (how.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + how)))
+            if let expected = row.expected { Term.line(Term.paint(Term.dim, "        Expected  ") + expected) }
+            if let saw = row.saw { Term.line(Term.paint(Term.dim, "        Saw       ") + saw) }
+        }
+        let actions = card.actions.filter { $0 != .openPreview }.map { action -> String in
+            switch action {
+            case .seeChanges, .reviewChanges, .reviewAnyway: return "/diff"
+            case .undoRun: return "/undo"
+            case .keepAll: return "/keep all"
+            case .undoAll: return "/undo all"
+            case .commit: return "/deliver"
+            case .fixIt: return "say what to fix"
+            case .openPreview: return ""
+            }
+        }
+        var seen = Set<String>()
+        let unique = actions.filter { seen.insert($0).inserted }
+        if !unique.isEmpty { Term.line(Term.paint(Term.dim, "  " + unique.joined(separator: " · "))) }
     }
 
     static func checksColor(_ tone: CheckWords.Tone) -> String {
@@ -545,6 +585,13 @@ final class CLI {
             Term.line()
             for line in Term.markdown(answer) { Term.line("  " + line) }
         }
+        if let turn, !turn.changes.isEmpty || !RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes).rows.isEmpty {
+            // The run's result card in words (docs/design/thread-first.md §4): headline, count line, then the rows.
+            let card = RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes)
+            Term.line()
+            Term.line(Term.paint(Term.dim, "  " + WorkLine.text(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)))))
+            CLI.resultCard(card)
+        }
         if let changes = turn?.changes, !changes.isEmpty {
             Term.line()
             for change in changes.prefix(30) {
@@ -554,25 +601,7 @@ final class CLI {
                 let counts = Diff.counts(before: change.before, after: change.deleted ? "" : change.after)
                 Term.line("  \(mark) \(change.path)  \(Term.paint(Term.green, "+\(counts.added)")) \(Term.paint(Term.red, "−\(counts.removed)"))\(source)")
             }
-            Term.line(Term.paint(Term.dim, "  /diff shows the changes · /undo puts the files back"))
-        }
-        if turn?.checks != nil || turn?.testProof != nil {
-            // What Mason found when it ran the checks it worked out from the request and the project's tests, in the
-            // checks card's words.
-            let card = CheckWords.build(turn?.checks, proof: turn?.testProof, state: CheckWords.state(of: session), detail: session.detail, running: false)
-            Term.line()
-            CLI.checksCard(card, caught: turn?.caught?.count ?? 0)
-        }
-        if let receipt = turn?.verification {
-            // What Mason found when it ran the project's verify workflow itself.
-            let good = receipt.verdict == .passed || receipt.verdict == .fixed
-            let quiet = receipt.verdict == .notRun || receipt.verdict == .failingBefore
-            Term.line()
-            Term.line("  " + Term.paint(good ? Term.green : quiet ? Term.yellow : Term.red, (good ? "✓ " : quiet ? "· " : "✗ ") + "Verified by Mason: " + receipt.summary)
-                      + (receipt.repairs > 0 ? Term.paint(Term.dim, "  ·  after \(receipt.repairs) repair\(receipt.repairs == 1 ? "" : "s")") : ""))
-            if !good {
-                for line in receipt.output.split(separator: "\n").suffix(receipt.verdict == .notRun ? 2 : 6) { Term.line(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
-            }
+            Term.line(Term.paint(Term.dim, session.changes == .review ? "  /diff shows the changes · /keep FILE|all · /undo FILE|all · /undo puts the whole run back" : "  /diff shows the changes · /undo puts the whole run back"))
         }
         Term.line()
         // How the request ended, from the one table of endings. A session saved before endings existed shows its state.
@@ -778,7 +807,39 @@ final class CLI {
                 if !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  The macOS sandbox is not available here, so commands will be refused in Auto.")) }
             }
         case "/status": status()
+        case "/changes" where ["ask", "review", "keep"].contains(rest.lowercased()):
+            // When Mason changes files (docs/design/thread-first.md §5).
+            ChangesMode.apply(ChangesMode(rawValue: rest.lowercased()) ?? .review, to: &session)
+            try store.save(session)
+            Term.line(Term.paint(Term.dim, "  " + session.changes.title + ": " + session.changes.detail))
+        case "/changes" where rest.lowercased().hasPrefix("commit"):
+            let word = rest.lowercased().split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            guard ["on", "off"].contains(word) else { throw MasonError("Use /changes commit on or /changes commit off.") }
+            session.commitAfterRun = word == "on" ? true : nil
+            try store.save(session)
+            Term.line(Term.paint(Term.dim, word == "on" ? "  Also commit after each run: on. Each run's changes are committed when it ends." : "  Also commit after each run: off."))
+        case "/changes" where rest.isEmpty:
+            Term.line("  " + ChangesMode.menuTitle + ": " + Term.paint(Term.bold, session.changes.title) + Term.paint(Term.dim, "  ·  commit after each run " + (session.commitAfterRun == true ? "on" : "off")))
+            Term.line(Term.paint(Term.dim, "  /changes ask | review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
+            showKeeping()
         case "/diff", "/changes": diff(rest)
+        case "/keep":
+            // Keep(file) / KeepAll(): the change is decided; nothing on disk changes.
+            let outcome = rest.isEmpty || rest.lowercased() == "all" ? try Keeping.keepAll(&session, store: store) : try Keeping.keep(&session, path: try changedPath(rest), store: store)
+            Term.line(Term.paint(Term.green, "  ✓ ") + outcome.message)
+        case "/undo" where !rest.isEmpty && rest.lowercased() != "run":
+            // Undo(file), Undo all, or UndoPart(file, part) with a part number from /diff.
+            let words = rest.split(separator: " ").map(String.init)
+            let outcome: Keeping.Outcome
+            if rest.lowercased() == "all" { outcome = try Keeping.undoAll(&session, store: store) }
+            else if words.count >= 2, let number = Int(words[words.count - 1]) {
+                let path = try changedPath(words.dropLast().joined(separator: " "))
+                guard let file = Keeping.files(session, workspace: workspace).first(where: { $0.path == path }), !file.opaque else { throw MasonError("\(path) has no parts to undo. Use /undo \(path).") }
+                let parts = Keeping.hunks(before: file.before, current: file.current ?? "")
+                guard number >= 1, number <= parts.count else { throw MasonError("\(path) has \(parts.count) part\(parts.count == 1 ? "" : "s"). /diff \(path) numbers them.") }
+                outcome = try Keeping.undoPart(&session, path: path, hunk: parts[number - 1], store: store)
+            } else { outcome = try Keeping.undo(&session, path: try changedPath(rest), store: store) }
+            Term.line((outcome.conflicts.isEmpty ? Term.paint(Term.green, "  ✓ ") : Term.paint(Term.yellow, "  · ")) + outcome.message)
         case "/undo", "/redo":
             guard let result = try Agent.undoLatest(&session, store: store, redo: name == "/redo") else { Term.line(Term.paint(Term.dim, name == "/undo" ? "  Nothing to undo in this session." : "  Nothing to redo.")); break }
             Term.line(Term.paint(Term.green, "  ✓ \(result.restored.count) file\(result.restored.count == 1 ? "" : "s") \(name == "/undo" ? "put back" : "reapplied")") + (result.skipped.isEmpty ? "" : Term.paint(Term.yellow, "  ·  changed since, left alone: " + result.skipped.joined(separator: ", "))))
@@ -1020,6 +1081,10 @@ final class CLI {
             ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
+            ("/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"),
+            ("/changes commit on|off", "Also commit after each run"),
+            ("/keep FILE|all", "Keep a changed file, or every file still to decide. Nothing is final until you commit"),
+            ("/undo FILE [PART] · /undo all", "Put one file back as it was before this session, one part of it (numbered by /diff), or every file"),
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
@@ -1175,6 +1240,29 @@ final class CLI {
         row("Stored in", store.folder.path)
     }
 
+    /// The changed file a /keep or /undo names: its path, or the one changed file whose path ends with the name.
+    func changedPath(_ name: String) throws -> String {
+        let files = Keeping.files(session, workspace: workspace).map(\.path)
+        let wanted = name.trimmingCharacters(in: .whitespaces)
+        if files.contains(wanted) { return wanted }
+        let matching = files.filter { $0.hasSuffix("/" + wanted) || ($0 as NSString).lastPathComponent == wanted }
+        guard matching.count == 1 else { throw MasonError(matching.isEmpty ? "This session did not change \(wanted). /changes lists what it changed." : "\(wanted) matches more than one changed file: " + matching.joined(separator: ", ")) }
+        return matching[0]
+    }
+
+    /// The session's changed files with what you decided: kept, undone or still to decide.
+    func showKeeping() {
+        let files = Keeping.files(session, workspace: workspace)
+        guard !files.isEmpty else { Term.line(Term.paint(Term.dim, "  This session has not changed any files.")); return }
+        Term.line()
+        for file in files {
+            let mark = file.state == .kept ? Term.paint(Term.green, "✓") : file.state == .undone ? Term.paint(Term.red, "↺") : Term.paint(Term.dim, "•")
+            let counts = file.state == .undone ? Term.paint(Term.dim, "undone") : file.state == .kept ? Term.paint(Term.dim, "kept") : Term.paint(Term.green, "+\(file.added)") + " " + Term.paint(Term.red, "−\(file.removed)")
+            Term.line("  \(mark) \(file.path)  " + counts)
+        }
+        Term.line(Term.paint(Term.dim, "  " + Keeping.tally(files)))
+    }
+
     func diff(_ filter: String) {
         var merged: [String: FileChange] = [:]; var order: [String] = []
         for turn in session.turns where !turn.undone {
@@ -1207,6 +1295,11 @@ final class CLI {
                 case .removed: Term.line(number + Term.paint(Term.red, "- " + text))
                 case .same: Term.line(number + "  " + text)
                 }
+            }
+            // The parts of the file as it is now, numbered for /undo FILE PART.
+            if let file = Keeping.files(session, workspace: workspace).first(where: { $0.path == path }), file.state != .undone, let current = file.current {
+                let parts = Keeping.hunks(before: file.before, current: current)
+                if parts.count > 1 { Term.line(Term.paint(Term.dim, "  parts: " + parts.map { "\($0.index + 1) \($0.label)" }.joined(separator: "  ·  ") + "  ·  /undo \(path) PART")) }
             }
             if budget <= 0 { Term.line(Term.paint(Term.dim, "  … more changes not shown. Use /diff PATH for one file.")); return }
         }
