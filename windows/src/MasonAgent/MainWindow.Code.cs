@@ -552,7 +552,8 @@ public sealed partial class MainWindow
         transcriptBody.Children.Add(notesTray.Tray);
         Grid.SetRow(composer, 3); transcriptBody.Children.Add(composer);
         transcriptBody.Children.Add(notesTray.Tab);
-        notesTray.Changed += () => notesTray.Tab.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
+        // thread-first.md: Notes opens from the + menu and the ... menu (Ctrl+Shift+N); there is no floating tab.
+        notesTray.Tab.Visibility = Visibility.Collapsed;
         // The working line: the 28 px pose and the live counts while a run works; afterwards only a message the result card
         // does not already say (an error, a saved export). The result card carries the outcome.
         void UpdateStatusRow() => stateRow.Visibility = session != null && (session.State is "Running" or "Awaiting review" ||
@@ -1604,7 +1605,7 @@ public sealed partial class MainWindow
             foreach (var entry in viewerEntries.Values) entry.Dispose(); viewerEntries.Clear();
             reviewDesk?.Dispose(); reviewDesk = null; reviewHost.Content = null;
             session = selected;project=owner; updating = true; pendingTranscriptTail = true; followTail = true;
-            notesTray.Close(); notesTray.RefreshCount(); notesTray.Tab.Visibility = selected == null ? Visibility.Collapsed : Visibility.Visible;
+            notesTray.Close(); notesTray.RefreshCount();
             try
             {
                 RenderProjects();
@@ -1778,7 +1779,7 @@ public sealed partial class MainWindow
                 if (turn.Role == "user") { AddResultCard(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
                 // The card says what the engine's closing status line used to say, so that line is not repeated as a reply.
                 if (turn.Text.Length == 0 || (turn.Role == "assistant" &&
-                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.|(Ready to review|Kept \d+ files?|Couldn't check this one|\d+ checks? failed|Nothing changed)(\s*·.*)?)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
+                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Checking the requested features\.|Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.|(Ready to review|Kept \d+ files?|Couldn't check this one|\d+ checks? failed|Nothing changed)(\s*·.*)?)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
                 if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
                 string viewKey = turn.Role + "|" + turn.Text;

@@ -62,6 +62,22 @@ public sealed partial class MainWindow
         return stack;
     }
 
+    /// <summary>Check words with `code` in them: the code shows in the code font, without the backticks.</summary>
+    static void InlineCode(TextBlock block, string text)
+    {
+        block.Inlines.Clear();
+        var parts = text.Split('`');
+        // An unmatched backtick stays as typed.
+        if (parts.Length % 2 == 0) { block.Text = text; return; }
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (parts[i].Length == 0) continue;
+            var run = new Microsoft.UI.Xaml.Documents.Run { Text = parts[i] };
+            if (i % 2 == 1) { run.FontFamily = new FontFamily("Cascadia Mono, Consolas"); run.FontSize = 12.5; }
+            block.Inlines.Add(run);
+        }
+    }
+
     /// <summary>"6 files +620 −0" in the card header and on the Changes button.</summary>
     static StackPanel ChangeSize(int files, int added, int removed, bool withFiles = true)
     {
@@ -110,7 +126,8 @@ public sealed partial class MainWindow
                 var line = new Grid { ColumnSpacing = 10, MinHeight = 30 };
                 line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 line.Children.Add(CheckMark(row));
-                var what = new TextBlock { Text = row.What, FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
+                var what = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
+                InlineCode(what, row.What);
                 Grid.SetColumn(what, 1); line.Children.Add(what);
                 var holder = new StackPanel();
                 holder.Children.Add(line);
@@ -123,7 +140,7 @@ public sealed partial class MainWindow
                         else box.Visibility = box.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
                     });
                     tryIt.FontSize = 12; tryIt.Padding = new Thickness(0); tryIt.VerticalAlignment = VerticalAlignment.Center;
-                    AutomationProperties.SetName(tryIt, "Try it: " + row.What);
+                    AutomationProperties.SetName(tryIt, "Try it: " + row.What.Replace("`", ""));
                     Grid.SetColumn(tryIt, 2); line.Children.Add(tryIt);
                 }
                 else
@@ -138,7 +155,7 @@ public sealed partial class MainWindow
                     if (row.Saw != null) detail.Children.Add(new TextBlock { Text = "Saw  " + row.Saw, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
                     holder.Children.Add(detail);
                 }
-                AutomationProperties.SetName(holder, row.What + ", " + (row.ToTry ? "for you to try" : row.Mark == Words.Mark.Failed ? "failed" : row.Mark is Words.Mark.Passed or Words.Mark.Looked ? "checked, " + row.How : "not checked"));
+                AutomationProperties.SetName(holder, row.What.Replace("`", "") + ", " + (row.ToTry ? "for you to try" : row.Mark == Words.Mark.Failed ? "failed" : row.Mark is Words.Mark.Passed or Words.Mark.Looked ? "checked, " + row.How : "not checked"));
                 rows.Children.Add(holder);
             }
             card.Children.Add(new Border { Child = rows, Style = Token("MasonCardSection") });
@@ -170,7 +187,8 @@ public sealed partial class MainWindow
     {
         var stack = new StackPanel { Spacing = 8 };
         stack.Children.Add(new TextBlock { Text = "One thing for you to try", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        stack.Children.Add(new TextBlock { Text = row.What.TrimEnd('.') + "?", FontSize = 13, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodySecondary") });
+        var question = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodySecondary") };
+        InlineCode(question, row.What.TrimEnd('.') + "?"); stack.Children.Add(question);
         var open = new Button { Content = "Open preview", Style = Token("MasonToolButton") }; open.Click += (_, _) => preview();
         var good = new Button { Content = "Looks right", Style = Token("MasonGoodButton") }; good.Click += (_, _) => looksRight();
         var not = new Button { Content = "Not quite…", Style = Token("MasonToolButton") }; not.Click += (_, _) => notQuite();
