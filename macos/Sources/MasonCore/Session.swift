@@ -54,6 +54,8 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var screenshot: String? = nil
     /// For delegate_task: what the helper was given, what it did and what it reported.
     public var helper: HelperTrace? = nil
+    /// For check_page: the labels of the controls its steps clicked, in order, so the result card can say what was tried.
+    public var clicked: [String]? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }
@@ -225,6 +227,11 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var caught: [Caught]?
     /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
     public var testProof: TestProofResult?
+    /// When the request started and ended, for the "Worked 1m 12s" line; nil in sessions saved before they were kept.
+    public var started: Date?
+    public var finished: Date?
+    /// Things for you to try that you said look right, by their sentence.
+    public var confirmed: [String]?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }
@@ -285,6 +292,13 @@ public struct Session: Codable, Identifiable {
     public var project: String?
     /// The project the session belongs to in the session list.
     public var listedProject: String { project ?? workspace }
+    /// When Mason changes files (thread-first.md §5): review when done or keep automatically; nil follows the permission
+    /// (review edits is "Ask before each edit") and otherwise reads as review when done.
+    public var changesMode: ChangesMode?
+    /// Also commit after each run (off by default).
+    public var commitAfterRun: Bool?
+    /// What the user decided about each changed file: kept or undone, against the request that last changed it.
+    public var decisions: [FileDecision]?
     public init(workspace: String) { self.workspace = workspace }
 }
 

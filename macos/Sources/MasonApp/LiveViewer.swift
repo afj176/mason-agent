@@ -708,7 +708,7 @@ struct MomentsEmpty: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                PoseImage(pose: running ? .planning : .readingFiles, height: 132,
+                PoseImage(pose: running ? .planning : .readingFiles, height: 88,
                           meaning: running ? "planning the first step" : "waiting to read the project")
                 Text(running ? "Working out the first step" : "Moments show up here")
                     .font(.title2).fontWeight(.semibold).foregroundStyle(Brand.ink)

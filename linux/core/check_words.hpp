@@ -11,7 +11,8 @@
 
 namespace mason::check_words {
 
-enum class Mark { Passed, Looked, Failed, NotChecked, Pending };
+/// ToTry: a requirement with no automatic check, for the user to try. It never counts as failed or as checked.
+enum class Mark { Passed, Looked, Failed, NotChecked, Pending, ToTry };
 enum class Tone { Good, Look, Bad, Running, Idle };
 
 struct Row {
@@ -63,5 +64,51 @@ std::string status_line(const std::string& detail);
 std::string replaced(const std::string& line);
 /// The card as text for the CLI: headline, then each group's rows with a mark, the how-line, and Expected / Saw for failures.
 std::string text(const Card& card, bool details = false);
+
+// ---- the result card (docs/design/thread-first.md §2 and §4) ----
+// One per run. The headline comes only from the checks, never from the model saying it is done; a requirement with no
+// automatic check is "for you to try" and never counts as failed.
+
+enum class Outcome { Kept, Ready, Failed, Couldnt, Nothing, Undone };
+
+/// One row: a status mark, the sentence, and how it was checked in a word or two ("browser", "12 clicks tried").
+struct ResultRow {
+    Mark mark = Mark::Passed;
+    std::string what, how;
+    std::optional<std::string> expected, saw;
+    std::string details;
+};
+
+/// What the run left, for the state and the files figure: its files and the user's decisions about them.
+struct RunFacts {
+    int files = 0, added = 0, removed = 0;
+    int undecided = 0, kept = 0, undone = 0;
+    std::string mode = "review";  ///< "ask", "review" or "keep" (keep::key)
+    bool ask_only = false;        ///< An Ask request: it reads and answers, so it gets no card.
+};
+
+struct Result {
+    Outcome outcome = Outcome::Nothing;
+    std::string pose;       ///< ready-to-review, needs-attention, running-checks, connected or restored
+    std::string headline;   ///< "Ready to review", "1 check failed", …
+    std::string count;      ///< "3 checked · 1 for you to try", "3 passed", or empty
+    std::string files;      ///< "6 files +620 −0", or empty
+    int checked = 0, failed = 0, to_try = 0;
+    std::vector<ResultRow> rows;
+    /// The footer's actions in order; the first is the primary one when `primary` is set.
+    std::vector<std::string> actions;
+    bool primary = false;
+};
+
+/// Mason's own page checks during the turn: one row per page from check_page, newest result wins.
+std::vector<ResultRow> page_rows(const std::vector<Activity>& activities);
+/// Every row of a run: the request's checks, the page checks, tests and the verify workflow, then for-you-to-try items.
+std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& activities);
+/// The card for a finished run, or nothing when it gets none (an answer that changed nothing and checked nothing).
+std::optional<Result> result(const Turn& turn, const std::vector<Activity>& activities, const RunFacts& facts);
+/// The card as text for the CLI: the headline, the count line, then the rows.
+std::string result_text(const Result& result);
+/// "6 files +620 −0".
+std::string files_figure(int files, int added, int removed);
 
 }  // namespace mason::check_words

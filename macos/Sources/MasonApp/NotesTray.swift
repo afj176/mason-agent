@@ -311,7 +311,7 @@ struct NotesTray: View {
 
     var emptyState: some View {
         VStack(spacing: 8) {
-            PoseImage(pose: .planning, height: 76)
+            PoseImage(pose: .planning, height: 28)
             Text("Nothing to remember yet").fontWeight(.bold).foregroundStyle(Brand.ink)
             Text("Notes are facts Mason should know every time: how to run things, where things live, what not to touch.")
                 .font(.callout).foregroundStyle(Brand.muted)

@@ -357,7 +357,7 @@ struct StatusStrip: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if let pose { PoseImage(pose: pose, height: 46) }
+            if let pose { PoseImage(pose: pose, height: 28) }
             if let ended {
                 EndingPill(code: ended.code, style: ended.style)
             } else if running {
@@ -433,7 +433,7 @@ struct NoticeSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 16) {
-                if let shown = pose { PoseImage(pose: shown, height: shown == .needsAttention ? 80 : 66) } else { AppIconMark(size: 48) }
+                if let shown = pose { PoseImage(pose: shown, height: 28) } else { AppIconMark(size: 48) }
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Mason Agent").font(.headline)
                     if text.count > 600 {
@@ -464,9 +464,9 @@ struct WelcomeView: View {
     var body: some View {
         VStack(spacing: 14) {
             if model.sessions.isEmpty {
-                PoseImage(pose: .firstLaunch, height: 148)
+                PoseImage(pose: .firstLaunch, height: 88)
             } else {
-                PoseImage(pose: .openProject, height: 124)
+                PoseImage(pose: .openProject, height: 88)
             }
             Text("Make the next move clear").font(Brand.display(30))
             Text("Open a project folder and ask Mason to read, explain or change it.\nIt runs on your own local model, and asks before each edit and command.")
@@ -497,14 +497,14 @@ struct ControlChip: ViewModifier {
     @Environment(\.composerFill) private var fill: Bool
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8)
+        let shape = RoundedRectangle(cornerRadius: Size.radius)
         let width: CGFloat? = fill ? CGFloat.infinity : nil
         return content
-            .font(.system(size: 13))
+            .font(.system(size: 12))
             .lineLimit(1)
             .fixedSize(horizontal: !fill, vertical: false)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: width, minHeight: 32, maxHeight: 32)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: width, minHeight: Size.control, maxHeight: Size.control)
             .background(Color.primary.opacity(0.07), in: shape)
             .overlay(shape.stroke(Brand.seam, lineWidth: 1))
             .contentShape(shape)

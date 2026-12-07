@@ -126,6 +126,8 @@ public enum ModelLibrary {
             ("Models folder", home.appendingPathComponent("models")),
         ]
         if let cache = ProcessInfo.processInfo.environment["HF_HOME"] { folders.append(("Hugging Face cache", URL(fileURLWithPath: cache).appendingPathComponent("hub"))) }
+        // Folders and drives the user added on the Library tab, named by their folder.
+        for added in LibraryPlaces.load().folders { folders.append((URL(fileURLWithPath: added).lastPathComponent, URL(fileURLWithPath: added))) }
         return folders
     }
 
@@ -151,7 +153,9 @@ public enum ModelLibrary {
                 if TransformersRuntime.isModelFolder(folder) { found[folder.resolvingSymlinksInPath().path] = TransformersRuntime.describe(folder, source: name) }
             }
         }
-        return found.values.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
+        // Files the user removed from the library stay on disk and are not listed.
+        let hidden = Set(LibraryPlaces.load().hidden)
+        return found.values.filter { !hidden.contains($0.path) }.sorted { ($0.startable ? 0 : 1, $0.name.lowercased()) < ($1.startable ? 0 : 1, $1.name.lowercased()) }
     }
 }
 
@@ -247,11 +251,11 @@ public final class ModelServer {
     /// Progress carries the last log line while it loads. `stage` reports inspect (the file, its architecture against
     /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
     /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
-    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, stage: @escaping (ModelStartStage) -> Void = { _ in },
+    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking: Bool = true, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path), size = context ?? (model.transformers ? 8192 : MemoryFit.context(weights: model.bytes))
         do {
-            let server = try await startServer(model, runtime: runtime, context: context, cpuOnly: cpuOnly, stage: stage, progress: progress)
+            let server = try await startServer(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking, stage: stage, progress: progress)
             // Every start goes on the model's record, and what the server declares about the model is read once now.
             ModelKeys.register(server.endpoint, file: model.path)
             // On a Mac the CPU and GPU share memory, so the server's own footprint after loading is what it took.
@@ -266,7 +270,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: Bool = true, stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
@@ -294,6 +298,8 @@ public final class ModelServer {
         let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
+        // Thinking Off on the Models page: llama.cpp gives the model no thinking budget.
+        if !thinking { arguments += ["--reasoning-budget", "0"] }
         if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
             arguments += ["--mmproj", URL(fileURLWithPath: model.path).deletingLastPathComponent().appendingPathComponent(projector).path]
         }

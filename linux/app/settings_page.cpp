@@ -80,6 +80,7 @@ Gtk::Entry* entry_row(AdwPreferencesGroup* into, const std::string& title, const
 SettingsPage::SettingsPage(Controller& controller) : controller_(controller) {
     page_.set_margin(24);
     build_general();
+    build_changes();
     build_appearance();
     page_.append(content_);
     GtkWidget* clamp = adw_clamp_new();
@@ -166,6 +167,49 @@ void SettingsPage::build_general() {
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), updates_row_);
     gtk_box_append(page_.gobj(), general);
+}
+
+void SettingsPage::build_changes() {
+    // The default for new sessions; each session can choose its own in the request box (docs/design/thread-first.md §5).
+    GtkWidget* group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "When Mason changes files");
+    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group), "The default for new sessions. Each session can change it from the request box.");
+    const keep::Defaults chosen = controller_.keep_defaults();
+    GtkCheckButton* first = nullptr;
+    const keep::Mode modes[] = {keep::Mode::Ask, keep::Mode::Review, keep::Mode::Keep};
+    for (const keep::Mode mode : modes) {
+        GtkWidget* row = adw_action_row_new();
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), keep::label(mode).c_str());
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), Glib::Markup::escape_text(keep::explain(mode)).c_str());
+        GtkWidget* check = gtk_check_button_new();
+        if (first) gtk_check_button_set_group(GTK_CHECK_BUTTON(check), first);
+        else first = GTK_CHECK_BUTTON(check);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(check), chosen.mode == mode);
+        gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+        adw_action_row_add_prefix(ADW_ACTION_ROW(row), check);
+        adw_action_row_set_activatable_widget(ADW_ACTION_ROW(row), check);
+        g_object_set_data(G_OBJECT(check), "mode", GINT_TO_POINTER(static_cast<int>(mode)));
+        g_signal_connect(check, "toggled", G_CALLBACK(+[](GtkCheckButton* button, gpointer self) {
+            if (!gtk_check_button_get_active(button)) return;
+            auto* page = static_cast<SettingsPage*>(self);
+            keep::Defaults now = page->controller_.keep_defaults();
+            now.mode = static_cast<keep::Mode>(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "mode")));
+            page->controller_.set_keep_defaults(now);
+        }), this);
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), row);
+    }
+    GtkWidget* commit = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(commit), keep::kCommitLabel);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(commit), "Each finished run that changed files becomes a commit on the current branch.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(commit), chosen.commit);
+    g_signal_connect(commit, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+        auto* page = static_cast<SettingsPage*>(self);
+        keep::Defaults now = page->controller_.keep_defaults();
+        now.commit = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+        page->controller_.set_keep_defaults(now);
+    }), this);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit);
+    gtk_box_append(page_.gobj(), group);
 }
 
 void SettingsPage::build_appearance() {

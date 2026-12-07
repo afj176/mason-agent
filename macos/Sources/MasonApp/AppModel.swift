@@ -74,8 +74,14 @@ final class AppModel: ObservableObject {
     }
     /// The observer that reloads chats when Mason becomes the active app.
     private var activeObserver: NSObjectProtocol?
-    /// Whether the files the session changed are shown beside the conversation.
+    /// Whether the side panel (Changes, Preview, Files) is open beside the thread. Closed by default.
     @Published var showChanges = false
+    /// The sidebar folded to its 52 point rail by the user. It also folds while the side panel is open.
+    @Published var railFolded = false
+    /// The file shown in the Changes panel.
+    @Published var reviewPath: String?
+    /// Bumped when files are kept or undone, so the Changes panel reads the files again.
+    @Published var reviewRevision = 0
     @Published var chats: [ChatConversation] = []
     @Published var chatSelection: UUID?
     @Published var chatDraft = ""
@@ -127,6 +133,8 @@ final class AppModel: ObservableObject {
     @Published var download: DownloadState?
     @Published var runtimePath: String? = LlamaRuntime.find()
     @Published var suggestions: [(repository: HubRepository, build: HubBuild)] = []
+    /// The Models page's own state (tabs, picks, the coding test, downloads); the code is in ModelsPageState.swift.
+    let modelsPage = ModelsPage()
 
     // Updates, llama.cpp notices and model readiness; the code is in AppModel+Models.swift.
     /// The update card at the foot of the sidebar.
@@ -517,9 +525,13 @@ final class AppModel: ObservableObject {
         do {
             let workspace = try Workspace(path: path)
             // Reuse an untouched session rather than collecting empty ones.
-            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; return }
-            let created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
+            if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; pane = .code; return }
+            var created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
+            // When Mason changes files: the default from Settings.
+            ChangesDefaults.load(home: store.folder.deletingLastPathComponent()).apply(to: &created)
+            try store.save(created)
             replace(created); selection = created.id
+            pane = .code
         } catch { notice = describe(error) }
     }
 
@@ -794,6 +806,7 @@ final class AppModel: ObservableObject {
             Dictionary(files.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first })
         }.value
         servers = found; localModels = files; memoryProfiles = profiles; runtimePath = LlamaRuntime.find()
+        noteScan()
         // Cards of models in the Hugging Face cache are fetched once, so they show what they are for.
         let home = dataHome
         // Headers (with their chat templates) and cards are read off the main thread, never while drawing the window.
@@ -838,7 +851,7 @@ final class AppModel: ObservableObject {
     /// Loading or Warming up and a message sent meanwhile is held. Every load checks the model's architecture against
     /// the llama.cpp build first, before the model in use is stopped. `runtime` overrides the llama.cpp in use;
     /// `fallback` is the build to go back to when the load fails (a reload on a new build).
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, runtime chosen: String? = nil, fallback: String? = nil) {
+    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: Bool = true, runtime chosen: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }
@@ -862,7 +875,7 @@ final class AppModel: ObservableObject {
             }
             self.server = nil
             do {
-                let started = try await ModelServer.start(model, runtime: runtime, context: context, cpuOnly: cpuOnly,
+                let started = try await ModelServer.start(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking,
                                                           stage: { [weak self] stage in Task { @MainActor in self?.startStage = stage } }) { [weak self] line in
                     Task { @MainActor in
                         guard let self, !line.isEmpty else { return }
@@ -884,7 +897,7 @@ final class AppModel: ObservableObject {
                 // A reload on a new llama.cpp that failed goes back to the build that was working.
                 if let fallback, fallback != runtime {
                     self.notice = "\(model.name) did not load on the new llama.cpp, so it was started again on the build it ran on. \(self.describe(error))"
-                    self.start(model, context: context, cpuOnly: cpuOnly, runtime: fallback)
+                    self.start(model, context: context, cpuOnly: cpuOnly, thinking: thinking, runtime: fallback)
                     return
                 }
             }

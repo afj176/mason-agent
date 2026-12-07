@@ -121,7 +121,7 @@ private:
 Gtk::Label* label(const std::string& text, const char* css, bool wrap = true) {
     auto* item = Gtk::make_managed<Gtk::Label>(text);
     item->set_xalign(0);
-    item->add_css_class(css);
+    if (css && *css) item->add_css_class(css);
     if (wrap) {
         item->set_wrap(true);
         item->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
@@ -129,213 +129,316 @@ Gtk::Label* label(const std::string& text, const char* css, bool wrap = true) {
     return item;
 }
 
-Gtk::Widget* state_tile(words::Tone tone) {
-    auto* tile = Gtk::make_managed<Gtk::Box>();
-    tile->add_css_class("check-tile");
-    tile->set_size_request(56, 56);
-    tile->set_valign(Gtk::Align::CENTER);
-    // The tile keeps its 56 px whatever its mark asks for.
-    tile->set_hexpand(false);
-    tile->set_halign(Gtk::Align::START);
-    if (tone == words::Tone::Running) {
-        auto* spinner = Gtk::make_managed<Gtk::Spinner>();
-        spinner->set_size_request(24, 24);
-        spinner->start();
-        spinner->set_hexpand(true);
-        spinner->set_halign(Gtk::Align::CENTER);
-        spinner->set_valign(Gtk::Align::CENTER);
-        tile->append(*spinner);
-        tile->add_css_class("tone-idle");
-        return tile;
-    }
-    const Glyph glyph = tone == words::Tone::Good ? Glyph::CheckCircle : tone == words::Tone::Look ? Glyph::Eye : tone == words::Tone::Bad ? Glyph::CrossCircle : Glyph::DashedCircle;
-    tile->add_css_class(tone == words::Tone::Good ? "tone-good" : tone == words::Tone::Look ? "tone-look" : tone == words::Tone::Bad ? "tone-bad" : "tone-idle");
-    auto* mark = Gtk::make_managed<MarkView>(glyph, 26);
-    mark->set_hexpand(true);
-    mark->set_valign(Gtk::Align::CENTER);
-    tile->append(*mark);
-    return tile;
+/// Seconds since the epoch from "2026-12-06T10:00:00Z", or -1.
+long long seconds_of(const std::string& iso) {
+    std::tm parts{};
+    if (iso.size() < 19 || !strptime(iso.c_str(), "%Y-%m-%dT%H:%M:%S", &parts)) return -1;
+    return static_cast<long long>(timegm(&parts));
 }
 
-Gtk::Widget* pill(const std::string& text, const char* tone) {
-    auto* item = Gtk::make_managed<Gtk::Label>(text);
-    item->add_css_class("check-pill");
-    item->add_css_class(tone);
-    item->set_valign(Gtk::Align::CENTER);
-    return item;
+/// "1m 12s", "45s", "1h 3m".
+std::string duration_words(long long seconds) {
+    if (seconds < 0) return "";
+    if (seconds < 60) return std::to_string(seconds) + "s";
+    if (seconds < 3600) return std::to_string(seconds / 60) + "m " + std::to_string(seconds % 60) + "s";
+    return std::to_string(seconds / 3600) + "h " + std::to_string(seconds / 60 % 60) + "m";
 }
 
-/// One check: icon · what (14 px) and how (12 px secondary), Expected / Saw for a failure · a Details link.
-Gtk::Widget* check_row(const words::Row& row, bool first) {
-    auto* grid = Gtk::make_managed<Gtk::Grid>();
-    grid->add_css_class("check-row");
-    if (first) grid->add_css_class("first");
-    grid->set_column_spacing(10);
-    const Glyph glyph = row.mark == words::Mark::Passed ? Glyph::CheckCircle : row.mark == words::Mark::Looked ? Glyph::Photo : row.mark == words::Mark::Failed ? Glyph::CrossCircle
-                      : row.mark == words::Mark::Pending ? Glyph::Clock : Glyph::DashedCircle;
-    auto* icon_cell = Gtk::make_managed<Gtk::Box>();
-    icon_cell->set_size_request(22, -1);
-    auto* icon = Gtk::make_managed<MarkView>(glyph, 16);
-    icon->add_css_class(row.mark == words::Mark::Passed || row.mark == words::Mark::Looked ? "mark-good" : row.mark == words::Mark::Failed ? "mark-bad" : "mark-muted");
-    icon->set_margin_top(2);
-    icon_cell->append(*icon);
-    grid->attach(*icon_cell, 0, 0);
-    auto* text = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
-    text->set_hexpand(true);
-    text->append(*label(row.what, "check-what"));
-    text->append(*label(row.how, "check-how"));
-    if (row.expected || row.saw) {
-        auto* pair = Gtk::make_managed<Gtk::Grid>();
-        pair->set_column_spacing(8);
-        pair->set_row_spacing(2);
-        pair->set_margin_top(4);
-        int line = 0;
-        const auto add = [&](const char* name, const std::optional<std::string>& value) {
-            if (!value) return;
-            auto* key = label(name, "check-how", false);
-            key->set_size_request(70, -1);
-            key->set_valign(Gtk::Align::START);
-            auto* said = label(*value, "check-value");
-            said->set_hexpand(true);
-            pair->attach(*key, 0, line);
-            pair->attach(*said, 1, line);
-            line++;
-        };
-        add("Expected", row.expected);
-        add("Saw", row.saw);
-        text->append(*pair);
+std::string plural(int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
+
+/// What a request did, folded into one line: "created 6 files · ran 1 command · checked in a browser".
+std::string worked_parts(const Turn& turn, const std::vector<Activity>& activities) {
+    int created = 0, changed = 0, commands = 0, reads = 0;
+    bool browser = false;
+    for (const FileChange& change : turn.changes) (change.created() ? created : changed)++;
+    for (const Activity& activity : activities) {
+        if (activity.state != "completed" && activity.state != "failed") continue;
+        const std::string& tool = activity.tool;
+        if (tool == "run_shell" || tool == "run_command" || tool == "run_workflow" || tool == "start_job" || tool == "start_terminal") commands++;
+        else if (tool == "check_page" || tool == "open_preview" || tool == "visual_check" || tool == "verify_acceptance") browser = true;
+        else if (tool == "read_file" || tool == "read_lines" || tool == "open_file") reads++;
     }
-    grid->attach(*text, 1, 0);
-    if (!row.details.empty()) {
-        auto* details = label(row.details, "check-how");
-        details->set_selectable(true);
-        details->set_visible(false);
-        text->append(*details);
-        auto* link = Gtk::make_managed<Gtk::Button>("Details");
-        link->add_css_class("flat");
-        link->add_css_class("check-link");
-        link->set_valign(Gtk::Align::START);
-        link->set_tooltip_text("Where and how this was checked");
-        link->signal_clicked().connect([details, link] {
-            const bool open = !details->get_visible();
-            details->set_visible(open);
-            link->set_label(open ? "Hide" : "Details");
-        });
-        grid->attach(*link, 2, 0);
-    }
-    return grid;
+    std::vector<std::string> parts;
+    if (created > 0) parts.push_back("created " + plural(created, "file", "files"));
+    if (changed > 0) parts.push_back("changed " + plural(changed, "file", "files"));
+    if (commands > 0) parts.push_back("ran " + plural(commands, "command", "commands"));
+    if (browser) parts.push_back("checked in a browser");
+    if (parts.empty() && reads > 0) parts.push_back("read " + plural(reads, "file", "files"));
+    if (parts.empty() && !activities.empty()) parts.push_back(plural(static_cast<int>(activities.size()), "step", "steps"));
+    return join(parts, " · ");
+}
+
+/// A 16 px status dot: a tinted circle with a tick or a cross, or an empty ring for something to try.
+Gtk::Widget* status_dot(words::Mark mark) {
+    const bool good = mark == words::Mark::Passed || mark == words::Mark::Looked;
+    const bool bad = mark == words::Mark::Failed;
+    auto* dot = Gtk::make_managed<Gtk::Label>(good ? "✓" : bad ? "✕" : "");
+    dot->add_css_class("result-dot");
+    dot->add_css_class(good ? "dot-good" : bad ? "dot-bad" : mark == words::Mark::ToTry ? "dot-try" : "dot-idle");
+    dot->set_size_request(16, 16);
+    dot->set_valign(Gtk::Align::CENTER);
+    dot->set_halign(Gtk::Align::CENTER);
+    return dot;
+}
+
+const char* pose_name(const std::string& pose) {
+    if (pose == "needs-attention") return pose::attention;
+    if (pose == "running-checks") return pose::checks;
+    if (pose == "connected") return pose::connected;
+    if (pose == "restored") return pose::restored;
+    return pose::review;
 }
 
 }  // namespace
 
 Gtk::Widget* branch_icon(int size) { return Gtk::make_managed<MarkView>(Glyph::Branch, size); }
 
-Gtk::Widget* MainWindow::checks_card(const check_words::Card& card, int caught, const std::string& key) {
-    constexpr int kRowsBeforeMore = 6;
-    auto* surface = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-    surface->add_css_class("checks-card");
+// ---- the thread: the folded "Worked …" line, the result card and the things for you to try ----
 
-    // Header: 56 px tile, headline and second line, pills on the right.
-    auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
-    header->append(*state_tile(card.tone));
-    auto* facts = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
-    facts->set_valign(Gtk::Align::CENTER);
-    facts->set_hexpand(true);
-    facts->append(*label(card.headline, "check-headline"));
-    if (!card.subline.empty()) facts->append(*label(card.subline, "check-subline"));
-    header->append(*facts);
-    auto* pills = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
-    pills->set_valign(Gtk::Align::CENTER);
-    if (card.passed > 0) pills->append(*pill(std::to_string(card.passed) + " passed", "state-done"));
-    if (card.failed > 0) pills->append(*pill(std::to_string(card.failed) + " failed", "state-danger"));
-    if (caught > 0) pills->append(*pill("Mason caught " + std::to_string(caught), "state-ready"));
-    header->append(*pills);
-    surface->append(*header);
-    // In a narrow card the pills go under the second line, so the headline keeps its width.
-    if (pills->get_first_child()) {
-        auto under = std::make_shared<bool>(false);
-        header->add_tick_callback([header, facts, pills, under](const Glib::RefPtr<Gdk::FrameClock>&) {
-            const int width = header->get_width();
-            if (width <= 0) return true;
-            const bool narrow = width < 560;
-            if (narrow == *under) return true;
-            *under = narrow;
-            pills->reference();
-            pills->get_parent() == header ? header->remove(*pills) : facts->remove(*pills);
-            if (narrow) {
-                pills->set_halign(Gtk::Align::START);
-                pills->set_margin_top(6);
-                facts->append(*pills);
-            } else {
-                pills->set_halign(Gtk::Align::FILL);
-                pills->set_margin_top(0);
-                header->append(*pills);
+Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live) {
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
+    auto* button = Gtk::make_managed<Gtk::Button>();
+    button->add_css_class("worked-line");
+    button->set_halign(Gtk::Align::START);
+    auto* inside = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    const bool open = worked_open_.count(turn.id) > 0;
+    if (live) {
+        auto* spinner = Gtk::make_managed<Gtk::Spinner>();
+        spinner->set_size_request(12, 12);
+        spinner->start();
+        inside->append(*spinner);
+    } else {
+        auto* chevron = Gtk::make_managed<Gtk::Image>();
+        chevron->set_from_icon_name(open ? "pan-down-symbolic" : "pan-end-symbolic");
+        chevron->set_pixel_size(12);
+        inside->append(*chevron);
+    }
+    std::string words;
+    const long long start = seconds_of(turn.started), end = live ? static_cast<long long>(std::time(nullptr)) : seconds_of(turn.finished);
+    const std::string took = start >= 0 && end >= start ? duration_words(end - start) : "";
+    if (live) {
+        words = "Working" + (took.empty() ? "" : " " + took);
+        const std::string doing = controller_.live_status.empty() ? "" : utf8_prefix(replace_all(controller_.live_status, "\n", " "), 80);
+        if (!doing.empty()) words += " · " + doing;
+    } else {
+        const std::string parts = worked_parts(turn, activities);
+        words = "Worked" + (took.empty() ? "" : " " + took) + (parts.empty() ? "" : " · " + parts);
+    }
+    auto* text = Gtk::make_managed<Gtk::Label>(words);
+    text->set_ellipsize(Pango::EllipsizeMode::END);
+    text->set_xalign(0);
+    inside->append(*text);
+    button->set_child(*inside);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(button->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (words + (open ? ", shown" : ", folded")).c_str(), -1);
+    button->set_tooltip_text(open ? "Fold the steps" : "Show each step");
+    const std::string id = turn.id;
+    button->signal_clicked().connect([this, id] {
+        if (!worked_open_.erase(id)) worked_open_.insert(id);
+        transcript_shown_.clear();
+        Glib::signal_idle().connect_once([this] { refresh_transcript(); });
+    });
+    box->append(*button);
+    if (open && !activities.empty()) {
+        // Today's moments as compact rows, and the way to the full history.
+        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+        rows->add_css_class("worked-rows");
+        for (const Activity& activity : activities) rows->append(*activity_widget(activity));
+        auto* moments = Gtk::make_managed<Gtk::Button>("Open in Moments");
+        moments->add_css_class("flat");
+        moments->add_css_class("link-button-small");
+        moments->set_halign(Gtk::Align::START);
+        const std::string first = activities.front().id;
+        moments->signal_clicked().connect([this, first] { Glib::signal_idle().connect_once([this, first] { show_activity(first); }); });
+        rows->append(*moments);
+        box->append(*rows);
+    }
+    return box;
+}
+
+Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activity>& activities) {
+    const Session* session = controller_.session();
+    if (!session) return nullptr;
+    words::RunFacts facts;
+    for (const keep::File& file : controller_.changed_files(turn.id)) {
+        facts.files++;
+        facts.added += file.added;
+        facts.removed += file.removed;
+        if (file.state == "kept") facts.kept++;
+        else if (file.state == "undone") facts.undone++;
+        else facts.undecided++;
+    }
+    facts.mode = keep::key(controller_.changes_mode());
+    facts.ask_only = session->ask_only || session->permission == Permission::ReadOnly;
+    const std::optional<words::Result> made = words::result(turn, activities, facts);
+    if (!made) return nullptr;
+    const words::Result& result = *made;
+
+    auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+    card->add_css_class("result-card");
+    // Header: the pose for the state, the headline, the count line, and the files at the right.
+    auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+    header->add_css_class("result-header");
+    header->append(*pose_picture(pose_name(result.pose), 28, result.headline));
+    auto* headline = label(result.headline, "result-headline", false);
+    header->append(*headline);
+    if (!result.count.empty()) {
+        auto* count = label(result.count, "result-count", false);
+        count->set_ellipsize(Pango::EllipsizeMode::END);
+        header->append(*count);
+    }
+    auto* gap = Gtk::make_managed<Gtk::Box>();
+    gap->set_hexpand(true);
+    header->append(*gap);
+    if (!result.files.empty()) {
+        // "6 files +620 −0", the counts in the diff colours of the theme.
+        auto* files = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 4);
+        files->add_css_class("result-files");
+        files->append(*label(plural(facts.files, "file", "files"), "", false));
+        files->append(*label("+" + std::to_string(facts.added), "figure-added", false));
+        files->append(*label("−" + std::to_string(facts.removed), "figure-removed", false));
+        header->append(*files);
+    }
+    card->append(*header);
+    // The rows: a 16 px dot, the sentence, and how it was checked (or Try it) at the right.
+    if (!result.rows.empty()) {
+        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+        rows->add_css_class("result-rows");
+        for (const words::ResultRow& row : result.rows) {
+            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+            line->add_css_class("result-row");
+            line->append(*status_dot(row.mark));
+            auto* what = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+            what->set_hexpand(true);
+            what->set_valign(Gtk::Align::CENTER);
+            auto* sentence = label(row.what, "result-what", false);
+            sentence->set_ellipsize(Pango::EllipsizeMode::END);
+            sentence->set_tooltip_text(row.details.empty() ? row.what : row.what + "\n" + row.details);
+            what->append(*sentence);
+            if (row.mark == words::Mark::Failed && (row.expected || row.saw)) {
+                std::vector<std::string> pair;
+                if (row.expected) pair.push_back("Expected " + *row.expected);
+                if (row.saw) pair.push_back("saw " + *row.saw);
+                auto* seen = label(join(pair, " · "), "result-how");
+                what->append(*seen);
             }
-            pills->unreference();
-            return true;
-        });
-    }
-
-    // Rows, grouped. Past six, the rest sit behind "Show N more", which keeps its open state across refreshes.
-    auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-    list->set_margin_top(card.groups.empty() ? 0 : 12);
-    auto* shown = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-    auto* more = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-    int count = 0;
-    bool first_shown = true, first_more = true;
-    for (const words::Group& group : card.groups) {
-        Gtk::Box* host = count < kRowsBeforeMore ? shown : more;
-        if (!group.label.empty()) {
-            auto* heading = label(group.label, "check-group");
-            heading->set_margin_top(host->get_first_child() ? 12 : 2);
-            heading->set_margin_bottom(4);
-            host->append(*heading);
-            if (host == shown) first_shown = true;
-            else first_more = true;
+            line->append(*what);
+            if (row.mark == words::Mark::ToTry) {
+                auto* try_it = Gtk::make_managed<Gtk::Button>("Try it");
+                try_it->add_css_class("flat");
+                try_it->add_css_class("result-link");
+                try_it->set_valign(Gtk::Align::CENTER);
+                try_it->set_tooltip_text("Open the preview and try it yourself");
+                try_it->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { open_panel("website"); }); });
+                line->append(*try_it);
+            } else if (!row.how.empty()) {
+                auto* how = label(row.how, "result-how", false);
+                how->set_valign(Gtk::Align::CENTER);
+                line->append(*how);
+            }
+            rows->append(*line);
         }
-        for (const words::Row& row : group.rows) {
-            const bool hidden = count++ >= kRowsBeforeMore;
-            bool& first = hidden ? first_more : first_shown;
-            (hidden ? more : shown)->append(*check_row(row, first));
+        card->append(*rows);
+    }
+    // Footer: the actions for the state; the primary one is the window's one accent button.
+    if (!result.actions.empty()) {
+        auto* footer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        footer->add_css_class("result-footer");
+        bool first = true;
+        const std::string turn_id = turn.id;
+        for (const std::string& action : result.actions) {
+            auto* button = Gtk::make_managed<Gtk::Button>(action);
+            button->add_css_class("result-action");
+            if (action == "Commit…") {
+                auto* push = Gtk::make_managed<Gtk::Box>();
+                push->set_hexpand(true);
+                footer->append(*push);
+                button->add_css_class("flat");
+                button->set_tooltip_text("Commit and open a pull request, in Settings");
+            } else if (first && result.primary) {
+                button->add_css_class("suggested-action");
+            }
             first = false;
+            button->signal_clicked().connect([this, action, turn_id, result] {
+                const Session* now = controller_.session();
+                if (!now) return;
+                for (const Turn& item : now->turns) {
+                    if (item.id == turn_id) { card_action(action, item, result); return; }
+                }
+            });
+            footer->append(*button);
         }
+        card->append(*footer);
     }
-    list->append(*shown);
-    if (more->get_first_child()) {
-        auto* expander = Gtk::make_managed<Gtk::Expander>("Show " + std::to_string(count - kRowsBeforeMore) + " more");
-        expander->add_css_class("check-more");
-        expander->set_child(*more);
-        expander->set_margin_top(6);
-        expander->set_expanded(checks_expanded_.count(key) > 0);
-        expander->property_expanded().signal_changed().connect([this, expander, key] {
-            if (expander->get_expanded()) checks_expanded_.insert(key);
-            else checks_expanded_.erase(key);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(card->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (result.headline + (result.count.empty() ? "" : ". " + result.count)).c_str(), -1);
+    return card;
+}
+
+Gtk::Widget* MainWindow::try_items(const Turn& turn) {
+    if (!turn.checks || turn.undone) return nullptr;
+    std::vector<std::string> items;
+    for (const std::string& unit : turn.checks->unverified) {
+        if (std::find(turn.looked_right.begin(), turn.looked_right.end(), unit) == turn.looked_right.end()) items.push_back(unit);
+    }
+    if (items.empty()) return nullptr;
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    box->add_css_class("try-card");
+    box->append(*label(items.size() == 1 ? "One thing for you to try" : std::to_string(items.size()) + " things for you to try", "try-title", false));
+    const std::string turn_id = turn.id;
+    for (const std::string& item : items) {
+        std::string shown = trim(item);
+        if (!shown.empty() && shown[0] >= 'a' && shown[0] <= 'z') shown[0] = static_cast<char>(shown[0] - 'a' + 'A');
+        box->append(*label(shown, "try-item"));
+        auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        auto* preview = Gtk::make_managed<Gtk::Button>("Open preview");
+        preview->add_css_class("result-action");
+        preview->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { open_panel("website"); }); });
+        auto* right = Gtk::make_managed<Gtk::Button>("Looks right");
+        right->add_css_class("result-action");
+        right->signal_clicked().connect([this, turn_id, item] { Glib::signal_idle().connect_once([this, turn_id, item] { controller_.looks_right(turn_id, item); }); });
+        auto* not_quite = Gtk::make_managed<Gtk::Button>("Not quite…");
+        not_quite->add_css_class("result-action");
+        not_quite->signal_clicked().connect([this, shown] {
+            draft_.get_buffer()->set_text("Not quite: " + shown + ". ");
+            draft_.grab_focus();
         });
-        list->append(*expander);
+        buttons->append(*preview);
+        buttons->append(*right);
+        buttons->append(*not_quite);
+        box->append(*buttons);
     }
-    if (!card.replaced.empty()) {
-        auto* replaced = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
-        replaced->set_margin_start(32);
-        replaced->set_margin_top(4);
-        replaced->set_visible(false);
-        for (const std::string& line : card.replaced) replaced->append(*label(line + " · replaced by a later request", "check-how"));
-        const std::string closed = "Show replaced checks (" + std::to_string(card.replaced.size()) + ")";
-        auto* toggle = Gtk::make_managed<Gtk::Button>(closed);
-        toggle->add_css_class("flat");
-        toggle->add_css_class("check-link");
-        toggle->set_halign(Gtk::Align::START);
-        toggle->signal_clicked().connect([replaced, toggle, closed] {
-            const bool open = !replaced->get_visible();
-            replaced->set_visible(open);
-            toggle->set_label(open ? "Hide replaced checks" : closed);
-        });
-        list->append(*toggle);
-        list->append(*replaced);
+    auto* hint = label("“Not quite” opens the request box with your note, so Mason fixes it next.", "result-how");
+    box->append(*hint);
+    return box;
+}
+
+void MainWindow::card_action(const std::string& action, const Turn& turn, const words::Result& result) {
+    if (action == "Review changes" || action == "See changes" || action == "Review anyway") {
+        // The panel opens on the first file this run changed.
+        const std::vector<keep::File> files = controller_.changed_files(turn.id);
+        if (!files.empty()) review_path_ = files.front().path;
+        open_panel("changes");
+    } else if (action == "Keep all") {
+        controller_.keep_all();
+    } else if (action == "Undo all") {
+        controller_.undo_all();
+    } else if (action == "Undo run") {
+        controller_.undo_run(turn.id);
+    } else if (action == "Commit…") {
+        adw_view_stack_set_visible_child_name(stack_, "settings");
+        show_center("settings");
+        settings_.show_section("pull-request");
+    } else if (action == "Open preview") {
+        open_panel("website");
+    } else if (action == "Fix it") {
+        // What failed goes back to Mason as the next request, with what was expected and what was seen.
+        std::string ask = "These checks failed. Fix them, then check again:";
+        for (const words::ResultRow& row : result.rows) {
+            if (row.mark != words::Mark::Failed) continue;
+            ask += "\n- " + row.what + (row.expected ? " — expected " + *row.expected : "") + (row.saw ? "; saw " + *row.saw : "");
+        }
+        if (!controller_.running) controller_.send(ask);
+        else controller_.follow_up(ask, false);
     }
-    surface->append(*list);
-    // What assistive technology reads for the whole card.
-    gtk_accessible_update_property(GTK_ACCESSIBLE(surface->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (card.headline + ". " + card.subline).c_str(), -1);
-    return surface;
 }
 
 }  // namespace mason::app
