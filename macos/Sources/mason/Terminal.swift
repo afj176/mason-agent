@@ -250,8 +250,14 @@ enum Term {
             }
             if code { return paint(dim, "  │ ") + paint(cyan, line) }
             if trimmed.hasPrefix("#") { return paint(bold + accent, trimmed.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)) }
-            let indent = String(line.prefix { $0 == " " })
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") { return indent + paint(accent, "•") + " " + inline(String(trimmed.dropFirst(2))) }
+            // Nested items keep their indentation, two columns a level, so the nesting reads as it was written.
+            let spaces = line.replacingOccurrences(of: "\t", with: "    ").prefix { $0 == " " }.count
+            let indent = String(repeating: " ", count: spaces)
+            if let (marker, rest) = ProseLine.listMarker(trimmed) {
+                let shown = marker == "•" ? ((spaces / 2) % 2 == 0 ? "•" : "◦") : marker
+                return indent + paint(accent, shown) + " " + inline(rest)
+            }
+            if trimmed.hasPrefix("> ") { return indent + paint(dim, "│ ") + inline(String(trimmed.dropFirst(2))) }
             return indent + inline(trimmed)
         }
     }

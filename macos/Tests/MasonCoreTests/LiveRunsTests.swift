@@ -204,6 +204,67 @@ final class LiveRunsTests: XCTestCase {
         XCTAssertEqual(items[4].state, .failed)
     }
 
+    func testTheActivityLineNamesThePhaseAndEachRowTimesOnlyItsStep() {
+        let start = Date(timeIntervalSince1970: 1000)
+        var turn = LiveTurn(started: start)
+        XCTAssertEqual(turn.status, "Getting ready")
+        turn.apply(.modelCallStarted("step"), now: start)
+        turn.apply(.reasoning("Hmm"), now: start)
+        XCTAssertEqual(turn.status, "Thinking")
+        turn.apply(.text("I'll write it."), now: start.addingTimeInterval(1))
+        XCTAssertEqual(turn.status, "Writing")
+        turn.apply(.toolCallStarted(index: 0, name: "write_file"), now: start.addingTimeInterval(2))
+        turn.apply(.toolArgs(index: 0, bytes: 900, lines: 40, subject: "index.html"), now: start.addingTimeInterval(3))
+        XCTAssertEqual(turn.status, "Working", "the line never repeats the row's label or its counts")
+        XCTAssertEqual(turn.items[2].text, "Writing index.html · 40 lines", "the row carries them")
+        let call = Activity(tool: "write_file", subject: "index.html", state: .running, result: "")
+        turn.apply(.activityStarted(call), now: start.addingTimeInterval(4))
+        turn.apply(.status("Running command"), now: start.addingTimeInterval(4))
+        XCTAssertEqual(turn.status, "Working", "a status said inside a call stays on its row")
+        var done = call; done.state = .completed
+        turn.apply(.activityFinished(done), now: start.addingTimeInterval(6))
+        XCTAssertEqual(turn.items[2].elapsed(now: start.addingTimeInterval(60)), 4, "a finished row's timer stops at its own step")
+        turn.apply(.modelCallStarted("step"), now: start.addingTimeInterval(7))
+        turn.apply(.toolCallStarted(index: 0, name: "read_file"), now: start.addingTimeInterval(7))
+        turn.apply(.modelCallStarted("step"), now: start.addingTimeInterval(9))
+        XCTAssertEqual(turn.items[3].elapsed(now: start.addingTimeInterval(60)), 2, "a call that never ran stops counting at the next model call")
+        turn.apply(.check(LiveWords.verifying), now: start.addingTimeInterval(10))
+        XCTAssertEqual(turn.status, "Verifying")
+    }
+
+    func testListsAreRealListsWithTheirDepthAndNumbers() {
+        let text = "## Plan\n\n1. Read `app.js`\n2. Change **total**\n   - keep the name\n     * and the tests\n   - fix the sum\n3. Run it\n   which takes a while\n\n- one\n+ two\n> quoted\n**Bold** is not a bullet"
+        let blocks = MarkdownBlocks.split(text, final: true)
+        let lines = blocks.flatMap { ProseLine.parse($0.text) }
+        XCTAssertEqual(lines.map(\.kind), [
+            .heading(2),
+            .item(depth: 0, marker: "1."), .item(depth: 0, marker: "2."), .item(depth: 1, marker: "•"), .item(depth: 2, marker: "•"),
+            .item(depth: 1, marker: "•"), .item(depth: 0, marker: "3."),
+            .item(depth: 0, marker: "•"), .item(depth: 0, marker: "•"), .quote, .text,
+        ])
+        XCTAssertEqual(lines[1].text, "Read `app.js`", "inline code is kept for the view to style")
+        XCTAssertEqual(lines[2].text, "Change **total**")
+        XCTAssertEqual(lines[6].text, "Run it which takes a while", "an indented line continues its item")
+        XCTAssertEqual(lines[10].text, "**Bold** is not a bullet")
+        // A blank line between items splits the block; a nested item after it is still one level in.
+        XCTAssertEqual(ProseLine.parse("  - nested after a gap").map(\.kind), [.item(depth: 1, marker: "•")])
+        XCTAssertEqual(ProseLine.listMarker("10) ten")?.0, "10.")
+        XCTAssertNil(ProseLine.listMarker("---"))
+    }
+
+    func testASessionAnswersTableIsLaidOutOnceItCloses() {
+        let answer = "Two files:\n\n| file | lines |\n|---|---|\n| `a.txt` | 3 |\n| b.md | 5 |\n\nThat is all."
+        let blocks = MarkdownBlocks.split(answer, final: true)
+        XCTAssertEqual(blocks.map(\.kind), [.prose, .table, .prose])
+        let table = Tables.find(in: blocks[1].text).first
+        XCTAssertEqual(table?.headers, ["file", "lines"])
+        XCTAssertEqual(table?.rows.count, 2)
+        // While it streams the table is held as text, then laid out once a line that is not a row follows it.
+        let streaming = MarkdownBlocks.split(String(answer.prefix(answer.count - 15)))
+        XCTAssertEqual(streaming.last?.kind, .table)
+        XCTAssertEqual(streaming.last?.closed, false)
+    }
+
     // MARK: Markdown as it streams
 
     func testBlocksCloseAsTextFollowsThem() {

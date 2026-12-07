@@ -44,6 +44,7 @@ public enum LiveWords {
     public static let preparing = "Getting ready"
     public static let thinking = "Thinking"
     public static let working = "Working"
+    public static let writing = "Writing"
     public static let planning = "Working out how to check this"
     public static let checking = "Checking the result"
     public static let verifying = "Verifying"
@@ -77,7 +78,8 @@ public enum LiveWords {
 /// The live turn: an ordered list of items with stable ids, and the one phrase for the activity line.
 public struct LiveTurn: Equatable {
     public private(set) var items: [LiveItem] = []
-    /// The phrase under the last item: what Mason is doing right now.
+    /// The phrase under the last item: the phase Mason is in (Getting ready, Thinking, Writing, Working, or a check
+    /// such as Verifying). Never a row's label or counts: the row carries those (live-runs.md, "One activity line").
     public private(set) var status: String
     public let started: Date
     private var nextId = 0
@@ -110,6 +112,13 @@ public struct LiveTurn: Equatable {
         switch event {
         case .modelCallStarted(let purpose):
             closeStreams(now, checks: purpose == "step")
+            // A call the model wrote that Mason never started (refused, or cut short) stops counting here.
+            if purpose == "step" {
+                for index in items.indices where items[index].kind == .tool && items[index].open && items[index].activity == nil {
+                    items[index].ended = now
+                    items[index].state = .skipped
+                }
+            }
             call += 1
             if purpose == "step" { status = LiveWords.thinking }
         case .reasoning(let piece):
@@ -119,17 +128,16 @@ public struct LiveTurn: Equatable {
         case .text(let piece):
             if let last = items.indices.last, items[last].kind == .text, items[last].open { items[last].text += piece }
             else { closeStreams(now); append(.text, piece, now: now) }
-            status = LiveWords.working
+            status = LiveWords.writing
         case .toolCallStarted(let index, let name):
             closeStreams(now)
             append(.tool, LiveWords.tool(name, subject: ""), now: now, tool: name, callIndex: index)
-            status = items[items.count - 1].text
+            status = LiveWords.working
         case .toolArgs(let index, let bytes, let lines, let subject):
             guard let row = items.lastIndex(where: { $0.kind == .tool && $0.call == call && $0.callIndex == index && $0.activity == nil }) else { return }
             items[row].bytes = bytes; items[row].lines = lines
             if let subject { items[row].subject = subject }
             items[row].text = LiveWords.tool(items[row].tool ?? "", subject: items[row].subject, lines: lines)
-            status = items[row].text
         case .activityStarted(let activity):
             closeStreams(now)
             let row: Int
@@ -142,18 +150,17 @@ public struct LiveTurn: Equatable {
             items[row].activity = activity.id
             items[row].subject = activity.subject
             items[row].text = LiveWords.tool(activity.tool, subject: activity.subject, lines: items[row].lines)
-            status = items[row].text
+            status = LiveWords.working
         case .activityFinished(let activity):
             guard let row = items.firstIndex(where: { $0.activity == activity.id }) else { return }
             items[row].state = activity.state
             items[row].ended = now
-            status = LiveWords.thinking
+            status = LiveWords.working
         case .activityOutput(let id, let chunk):
             guard let row = items.firstIndex(where: { $0.activity == id }) else { return }
             items[row].output = String((items[row].output + chunk).suffix(LiveTurn.outputKept))
         case .helper(let activity):
-            guard let row = items.firstIndex(where: { $0.activity == activity.id }), let trace = activity.helper else { return }
-            status = HelperWords.line(trace)
+            guard let row = items.firstIndex(where: { $0.activity == activity.id }), activity.helper != nil else { return }
             items[row].subject = activity.subject
         case .check(let label):
             closeStreams(now)
@@ -164,6 +171,8 @@ public struct LiveTurn: Equatable {
             items[row].state = passed ? .completed : .failed
             items[row].ended = now
         case .status(let text):
+            // Inside a call the row already says what is happening; the line stays on the phase.
+            if items.contains(where: { $0.kind == .tool && $0.open }) { return }
             status = text
         case .followUp, .caught, .progress:
             break

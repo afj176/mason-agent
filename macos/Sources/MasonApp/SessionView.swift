@@ -135,10 +135,49 @@ struct MarkdownBlockView: View, Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .prose:
-            Text((try? AttributedString(markdown: block.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block.text))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            ProseView(lines: ProseLine.parse(block.text))
         }
+    }
+
+    /// Inline Markdown (`code`, **bold**, links) as styled text.
+    static func inline(_ text: String) -> AttributedString {
+        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+}
+
+/// A prose block: headings, real lists (bullets and numbers, nested by depth, wrapped text hanging under its marker),
+/// quotes and plain lines.
+struct ProseView: View {
+    let lines: [ProseLine]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                switch line.kind {
+                case .text:
+                    Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                case .heading(let level):
+                    Text(MarkdownBlockView.inline(line.text))
+                        .font(.system(size: level <= 1 ? Size.chat + 5 : level == 2 ? Size.chat + 3 : Size.chat + 1, weight: .semibold))
+                        .padding(.top, 4)
+                case .quote:
+                    Text(MarkdownBlockView.inline(line.text)).foregroundStyle(Brand.muted)
+                        .padding(.leading, 10)
+                        .overlay(alignment: .leading) { Rectangle().fill(Brand.seam).frame(width: 2) }
+                case .item(let depth, let marker):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(marker == "•" ? (depth % 2 == 0 ? "•" : "◦") : marker)
+                            .monospacedDigit()
+                            .foregroundStyle(Brand.muted)
+                            .frame(minWidth: 14, alignment: .trailing)
+                        Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(depth) * 18)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

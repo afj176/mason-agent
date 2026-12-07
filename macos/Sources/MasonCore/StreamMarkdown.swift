@@ -66,6 +66,73 @@ public enum MarkdownBlocks {
     }
 }
 
+/// One line of a prose block as it is shown: a heading, a list item with its depth and marker, a quote, or plain
+/// text. Items keep their inline Markdown (`code`, **bold**) for the view to style.
+public struct ProseLine: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case text
+        case heading(Int)
+        /// A list item; `marker` is "•" for a bullet or the item's own number with its dot ("3.").
+        case item(depth: Int, marker: String)
+        case quote
+    }
+    public var kind: Kind
+    public var text: String
+
+    /// The lines of a prose block. Consecutive plain lines stay separate lines; a line indented under a list item
+    /// that is not an item itself continues that item. Nesting comes from indentation: deeper than the item above
+    /// is one level in, back to an earlier indentation is that item's level.
+    public static func parse(_ block: String) -> [ProseLine] {
+        var lines: [ProseLine] = []
+        var indents: [Int] = []
+        for raw in block.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let expanded = raw.replacingOccurrences(of: "\t", with: "    ")
+            let indent = expanded.prefix { $0 == " " }.count
+            let trimmed = expanded.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if let (marker, rest) = listMarker(trimmed) {
+                // An indented item with nothing above it (a blank line split the list) is one level in.
+                if indents.isEmpty, indent > 0 { indents = [0] }
+                while let last = indents.last, indent < last { indents.removeLast() }
+                if indents.last.map({ indent > $0 }) ?? true { indents.append(indent) }
+                lines.append(ProseLine(kind: .item(depth: indents.count - 1, marker: marker), text: rest))
+                continue
+            }
+            if indent > 0, let last = lines.last, case .item = last.kind, let first = indents.first, indent > first {
+                lines[lines.count - 1].text += " " + trimmed
+                continue
+            }
+            indents = []
+            if trimmed.hasPrefix("#") {
+                let level = trimmed.prefix { $0 == "#" }.count
+                let rest = trimmed.dropFirst(level)
+                if level <= 6, rest.isEmpty || rest.hasPrefix(" ") {
+                    lines.append(ProseLine(kind: .heading(level), text: rest.trimmingCharacters(in: .whitespaces)))
+                    continue
+                }
+            }
+            if trimmed.hasPrefix(">") {
+                lines.append(ProseLine(kind: .quote, text: String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)))
+                continue
+            }
+            lines.append(ProseLine(kind: .text, text: trimmed))
+        }
+        return lines
+    }
+
+    /// `- x`, `* x`, `+ x` → ("•", "x"); `12. x` or `12) x` → ("12.", "x"). `**bold**` at the start is not a bullet.
+    public static func listMarker(_ line: String) -> (String, String)? {
+        if let first = line.first, "-*+".contains(first), line.dropFirst().first == " " {
+            return ("•", String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+        }
+        let digits = line.prefix { $0.isNumber }
+        guard !digits.isEmpty, digits.count <= 3 else { return nil }
+        let after = line.dropFirst(digits.count)
+        guard let dot = after.first, dot == "." || dot == ")", after.dropFirst().first == " " else { return nil }
+        return (digits + ".", String(after.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+    }
+}
+
 /// Streamed answer text cut into what the terminal can print now (docs/design/live-runs.md, "`mason`"): each finished
 /// line as it completes, a code fence or a table whole once it closes. Only the unfinished last line, an open fence or
 /// an open table is held back.
