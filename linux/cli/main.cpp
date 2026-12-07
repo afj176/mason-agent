@@ -1646,7 +1646,7 @@ private:
             term::line("  " + paint(term::dim, "○ ") + paint(term::bold, "No model is loaded"));
             term::line(paint(term::dim, "  /models picks suggests one for this PC · /models library lists the ones here."));
         } else {
-            term::line("  " + (answering ? paint(term::green, "● WRITES CODE · READY") : paint(term::red, "● NOT ANSWERING")));
+            term::line("  " + (answering ? paint(term::green, "● WRITES CODE · READY") : paint(term::dim, "○ WRITES CODE · NOT RUNNING")));
             std::vector<std::string> facts;
             if (model) {
                 if (const std::string quant = quant_in_name(fs::path(model->path).filename().string()); !quant.empty()) facts.push_back(quant);
@@ -1663,7 +1663,7 @@ private:
                 if (parameters > 0) tags.push_back(abilities::parameter_words(parameters));
                 tags.push_back(gb_text(static_cast<double>(model->bytes)));
                 const int64_t context = declared.context_train > 0 ? declared.context_train : profile.context_declared ? profile.max_context : 0;
-                if (context > 0) tags.push_back(abilities::context_words(context) + " max context");
+                if (context > 0) tags.push_back(k_text(static_cast<int>(std::min<int64_t>(context, 2147483647))) + " max context");
                 term::line("  " + paint(term::dim, join(tags, " · ")));
                 // The memory line: weights, context, other apps, and what is spare.
                 const double total = machine.has_gpu() ? machine.gpu_total : machine.ram_total;
@@ -2457,7 +2457,7 @@ private:
         const std::optional<updates::Asset> asset = updates::asset_for(state, kind);
         if (!asset) throw Error("Mason " + state.latest + " has no " + updates::asset_name(kind, state.latest) + " to download.");
         term::line("  Mason " + state.latest + " · " + asset->name + " · " + byte_text(asset->size));
-        term::line(paint(term::dim, "  From Mason's release on GitHub, SHA-256 checked before it installs" + std::string(kind == updates::Kind::Deb ? "; apt-get installs it with your administrator password" : ", installed under " + updates::prefix_of(program).string())));
+        term::line(paint(term::dim, "  From Mason's release on GitHub, checked against the published file before it installs" + std::string(kind == updates::Kind::Deb ? "; apt-get installs it with your administrator password" : ", installed under " + updates::prefix_of(program).string())));
         if (!confirm("Download and install it?")) return;
         fs::path file = updates::downloaded(state, kind, home);
         if (file.empty()) {
@@ -2478,7 +2478,7 @@ private:
         }
         const llama::Release release = busy<llama::Release>("Finding the current llama.cpp release", [](const auto&, const CancelToken& cancel) { return llama::latest(cancel); });
         term::line("  llama.cpp " + release.tag + " · " + release.asset + " · " + byte_text(release.size));
-        term::line(paint(term::dim, "  From the official ggml-org release on GitHub" + std::string(release.sha256.empty() ? "" : ", SHA-256 verified") + ", installed under " + llama::managed_folder().string()));
+        term::line(paint(term::dim, "  From the official ggml-org release on GitHub" + std::string(release.sha256.empty() ? "" : ", checked against the published file") + ", installed under " + llama::managed_folder().string()));
         if (!confirm("Download and install it?")) return "";
         return busy<std::string>("Installing llama.cpp", [&](const auto& progress, const CancelToken& cancel) { return llama::install(release, progress, cancel); });
     }
@@ -2549,7 +2549,7 @@ private:
     /// Downloads one build after confirmation, then offers to start it.
     bool fetch(const HubBuild& build, const HubRepository& repository) {
         term::line("  " + paint(term::bold, repository.id) + " · " + build.file + " · " + byte_text(build.bytes) + " · license " + (repository.license.empty() ? "not stated" : repository.license));
-        term::line(paint(term::dim, "  From huggingface.co, verified against its published SHA-256, saved under " + download_folder().string()));
+        term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
         if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
         if (!confirm("Download it?")) return false;
         const fs::path file = busy<fs::path>("Downloading " + build.file, [&](const auto& progress, const CancelToken& cancel) {

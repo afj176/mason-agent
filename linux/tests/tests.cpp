@@ -162,6 +162,16 @@ static void test_workspace() {
     fs::permissions(box.project / "run.sh", fs::perms::owner_all);
     workspace.write("run.sh", "#!/bin/sh\necho two\n");
     CHECK((fs::status(box.project / "run.sh").permissions() & fs::perms::owner_exec) != fs::perms::none);
+
+    // The new-session suggestions name a real file of the project.
+    using Starters = std::vector<std::string>;
+    CHECK(starter_suggestions(box.project.string()) == Starters{"Explain this project", "Find bugs in calc.py", "Add tests for calc.py"});
+    box.write("app.py", "print('hi')\n");
+    CHECK(starter_suggestions(box.project.string())[1] == "Find bugs in app.py");
+    box.write("index.html", "<h1>Hi</h1>\n");
+    CHECK(starter_suggestions(box.project.string()) == Starters{"Explain this project", "Find bugs in index.html", "Add a dark mode"});
+    fs::create_directories(box.base / "empty");
+    CHECK(starter_suggestions((box.base / "empty").string()) == Starters{"Explain this project", "Find likely bugs", "Add tests for the main code"});
 }
 
 static void test_diff() {
@@ -2099,7 +2109,7 @@ static void test_extra_tools() {
         box.write("mason.workflows.json", R"({"version": 1, "workflows": {"stamp": {"executable": "sh", "arguments": ["-c", "printf done > stamp.txt; echo \"it's stamped\""]}}})");
         box.write(".mason/skills/release/SKILL.md", "---\ndescription: How we cut a release\n---\nTag, then publish.");
         CHECK(has(names(session), "run_workflow") && has(names(session), "read_skill"));
-        CHECK(workflows::command_line({"sh", {"-c", "echo it's"}, "src"}) == R"(cd 'src' && 'sh' '-c' 'echo it'\''s')");
+        CHECK(workflows::command_line({"sh", {"-c", "echo it's"}, "src", {}}) == R"(cd 'src' && 'sh' '-c' 'echo it'\''s')");
 
         std::vector<std::string> asked;
         ScriptedModel model;
@@ -4876,7 +4886,7 @@ static void test_updates_and_models() {
     {
         // An older build without /health goes straight to the warm-up; a refused warm-up is an error, not a retry.
         std::atomic<int> chat{0};
-        FakeHttp server([&](const std::string& method, const std::string& path) -> std::pair<int, std::string> {
+        FakeHttp server([&](const std::string& method, const std::string&) -> std::pair<int, std::string> {
             if (method == "POST") { chat++; return {500, R"({"error": {"message": "failed to load"}})"}; }
             return {404, "{}"};
         });
@@ -4907,7 +4917,7 @@ static void test_updates_and_models() {
             return {200, "data: {\"choices\": [{\"delta\": {\"content\": \"Hello\"}}]}\n\ndata: [DONE]\n\n"};
         });
         OpenAIClient client({server.url(), "m", ""});
-        const ModelReply reply = client.complete({ChatMessage{"user", "Hi"}}, {}, nullptr, nullptr);
+        const ModelReply reply = client.complete({ChatMessage{"user", "Hi", {}, ""}}, {}, nullptr, nullptr);
         CHECK(reply.text == "Hello" && chat == 3);
     }
 
@@ -5099,7 +5109,7 @@ static void test_model_abilities_and_records() {
     CHECK(qwen.vision == false && !qwen.reads_images() && qwen.tool_calls == true && qwen.context_train == 32768 && qwen.parameters == 7615616512LL && qwen.reasoning.empty());
     const std::vector<AbilityGroup> qwen_chips = abilities::chips(qwen);
     CHECK(qwen_chips.size() == 1 && qwen_chips[0].source == "Declared by the model file and llama.cpp");
-    CHECK(qwen_chips[0].chips == (std::vector<std::string>{"Calls tools", "Up to 33K context", "7.6B parameters"}));
+    CHECK(qwen_chips[0].chips == (std::vector<std::string>{"Calls tools", "Up to 32K context", "7.6B parameters"}));
     const json inkling_props = json::parse(R"({"modalities":{"vision":true,"audio":false,"video":true},
         "chat_template_caps":{"supports_tool_calls":true,"reasoning_effort_levels":["none","minimal","low","medium","high","max"]}})");
     const json inkling_models = json::parse(R"({"data":[{"id":"inkling","meta":{"n_ctx_train":1048576,"n_params":27300000000}}]})");
@@ -5107,7 +5117,7 @@ static void test_model_abilities_and_records() {
     CHECK(inkling.vision == true && inkling.video == true && inkling.audio == false && inkling.reads_images() && inkling.context_train == 1048576);
     CHECK(inkling.reasoning == (std::vector<std::string>{"none", "minimal", "low", "medium", "high", "max"}));
     CHECK(abilities::chips(inkling)[0].chips == (std::vector<std::string>{"Reads images", "Reads video", "Calls tools", "Reasoning: minimal, low, medium, high, max", "Up to 1M context", "27.3B parameters"}));
-    CHECK(abilities::context_words(262144) == "262K" && abilities::parameter_words(27300000000LL) == "27.3B" && abilities::parameter_words(494000000) == "494M");
+    CHECK(abilities::context_words(262144) == "256K" && abilities::context_words(32768) == "32K" && abilities::context_words(1048576) == "1M" && abilities::parameter_words(27300000000LL) == "27.3B" && abilities::parameter_words(494000000) == "494M");
     // B1b: the chat template declares tool calls and reasoning before a start; levels come only from llama.cpp.
     CHECK(abilities::read_template("{% if tools %}{{ tools | tojson }}{% endif %}").tools && !abilities::read_template("{% if tools %}{% endif %}").reasoning);
     CHECK(abilities::read_template("{%- for call in message.tool_calls %}").tools && abilities::read_template("{{ '<think>' }}").reasoning);
@@ -5120,10 +5130,10 @@ static void test_model_abilities_and_records() {
     CHECK(hub.source == "hub" && hub.parameters == 27320697856LL && hub.context_train == 262144 && hub.architecture == "qwen35" && hub.tool_calls == true && hub.reasons && hub.vision == true);
     const std::vector<AbilityGroup> hub_chips = abilities::chips(hub);
     CHECK(hub_chips.size() == 2 && hub_chips[0].source == "Declared by its Hugging Face entry");
-    CHECK(hub_chips[0].chips == (std::vector<std::string>{"Reads images", "Calls tools", "Reasoning", "Up to 262K context", "27.3B parameters"}));
+    CHECK(hub_chips[0].chips == (std::vector<std::string>{"Reads images", "Calls tools", "Reasoning", "Up to 256K context", "27.3B parameters"}));
     CHECK(hub_chips[1].chips == (std::vector<std::string>{"Card: Images and text, Vision"}));
     CHECK(abilities::parse_hub(json::parse(R"({"pipeline_tag":"any-to-any","tags":["audio"]})")).audio == true && !abilities::parse_hub(json::parse(R"({"pipeline_tag":"text-generation"})")).vision);
-    CHECK(abilities::chip_lines(hub)[0] == "Declared by its Hugging Face entry: Reads images · Calls tools · Reasoning · Up to 262K context · 27.3B parameters");
+    CHECK(abilities::chip_lines(hub)[0] == "Declared by its Hugging Face entry: Reads images · Calls tools · Reasoning · Up to 256K context · 27.3B parameters");
     {
         // A GGUF header's own template, context and parameter count are shown before the model is started.
         Sandbox files;
@@ -5154,7 +5164,7 @@ static void test_model_abilities_and_records() {
             CHECK(abilities::from_files(LocalModel{"Llama-3.1-8B-Q4_K_M", file.string(), 0, "test"}, files.home).context_train == 65536);
             std::ofstream(file, std::ios::binary) << header;
         }
-        CHECK(abilities::chips(read)[0].source == "Declared by the model file" && abilities::chips(read)[0].chips == (std::vector<std::string>{"Calls tools", "Up to 131K context", "8B parameters"}));
+        CHECK(abilities::chips(read)[0].source == "Declared by the model file" && abilities::chips(read)[0].chips == (std::vector<std::string>{"Calls tools", "Up to 128K context", "8B parameters"}));
     }
     // Nothing declared says so; other servers declare their own way.
     CHECK(abilities::chips(DeclaredAbilities{})[0].chips == (std::vector<std::string>{"Not declared"}));
@@ -6295,7 +6305,7 @@ static void test_models_page_picks() {
     Machine no_card;
     no_card.ram_total = 32 * kGiB;
     CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 128k tokens");
-    CHECK(placement_text(Placement::Graphics, no_card) == "● In memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
+    CHECK(placement_text(Placement::Graphics, no_card) == "● All in memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
     CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
     CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 64k context");
     CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 64k context · about 41 tok/s");
@@ -6418,7 +6428,10 @@ static void test_models_page_library() {
     CHECK(runs_poor(&record));
     const std::vector<AbilityRow> rows = ability_rows(tools, nullptr, 32768);
     CHECK(rows.size() == 5 && rows[0].ability == "Calls tools" && rows[0].declared == "declared" && rows[0].proven == "not yet used");
-    CHECK(rows[2].declared == "33K declared" && rows[4].declared == "no picture reader" && rows[4].pick_helper);
+    CHECK(rows[2].declared == "32k declared" && rows[4].declared == "no picture reader" && rows[4].pick_helper);
+    // Context sizes count thousands of 1024 tokens, the way models declare them.
+    record.contexts[32768].peak_prompt_tokens = 20480;
+    CHECK(ability_rows(tools, &record, 32768)[2].proven == "proven to 20k");
     CHECK(std::string(kAbilityNote) == "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.");
 }
 

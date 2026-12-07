@@ -149,7 +149,7 @@ std::string placement_text(Placement placement) {
 }
 
 std::string placement_text(Placement placement, const Machine& machine) {
-    if (placement == Placement::Graphics && !machine.has_gpu()) return "● In memory";
+    if (placement == Placement::Graphics && !machine.has_gpu()) return "● All in memory";
     return placement_text(placement);
 }
 
@@ -282,13 +282,13 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
     }
     rows.push_back(finishes);
     const int64_t context = declared.context_train > 0 ? declared.context_train : max_context;
-    AbilityRow longer{"Long context", context > 0 ? abilities::context_words(context) + " declared" : "not declared", "not yet used"};
+    AbilityRow longer{"Long context", context > 0 ? k_text(static_cast<int>(std::min<int64_t>(context, 2147483647))) + " declared" : "not declared", "not yet used"};
     int peak = 0;
     if (record) {
         for (const auto& [tokens, at] : record->contexts) peak = std::max(peak, at.peak_prompt_tokens);
     }
     if (peak > 0) {
-        longer.proven = "proven to " + std::to_string(std::max(1, static_cast<int>(std::lround(peak / 1000.0)))) + "k";
+        longer.proven = "proven to " + k_text(std::max(peak, 1024));
         longer.proven_good = true;
     }
     rows.push_back(longer);

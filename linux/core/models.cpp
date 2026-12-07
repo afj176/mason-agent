@@ -372,7 +372,7 @@ std::string install(const Release& release, const std::function<void(const std::
     } cleanup{archive};
     const std::string digest = http_download(release.url, archive, release.size, {"github.com", "githubusercontent.com"},
         [&](int64_t done, int64_t total) { if (progress) progress("Downloading " + release.asset + " · " + byte_text(done) + " of " + byte_text(total)); }, cancel);
-    if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("SHA-256 check failed for " + release.asset + ". The file was discarded.");
+    if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("The download of " + release.asset + " didn't match the published file, so it was discarded.");
     // A loaded build is never deleted: when its folder is in use, the new one gets a fresh name beside it.
     fs::path target = managed_folder() / release.tag;
     std::error_code failure;
@@ -1142,7 +1142,7 @@ fs::path hub_download(const HubBuild& build, const HubRepository& repository, co
     const std::string url = "https://huggingface.co/" + repository.id + "/resolve/" + repository.revision + "/" + join(parts, "/");
     try {
         const std::string digest = http_download(url, partial, build.bytes, {"huggingface.co", "hf.co"}, progress, cancel);
-        if (digest != to_lower(build.sha256)) throw Error("SHA-256 check failed for " + build.file + ". The file was discarded.");
+        if (digest != to_lower(build.sha256)) throw Error("The download of " + build.file + " didn't match the published file, so it was discarded.");
     } catch (...) {
         fs::remove(partial, failure);
         throw;

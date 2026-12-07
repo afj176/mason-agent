@@ -96,6 +96,8 @@ private:
 
     // ---- M3 Library ----
     std::string library_job_ = "all";
+    /// Too narrow for the whole table beside the detail panel: Job and Your runs step aside (the panel says both).
+    bool library_narrow_ = false;
     std::string library_text_;
     std::string selected_path_;
     Gtk::Entry* library_entry_ = nullptr;

@@ -68,7 +68,12 @@ const char* const kCss = R"css(
 .mp-dashed { border: 1px dashed @mason_seam; border-radius: 12px; padding: 14px 18px; }
 .mp-strip { padding: 12px 18px; border-top: 1px solid alpha(@mason_seam, 0.7); background: alpha(@view_fg_color, 0.02); }
 .mp-pill { padding: 2px 6px; border-radius: 4px; background: alpha(@mason_fit_good, 0.14); color: @mason_fit_good; font-size: 11px; font-weight: 600; }
-button.mp-button { min-height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; box-shadow: none; }
+button.mp-button { min-height: 28px; padding: 0 10px; font-size: 12px; font-weight: 400; border-radius: 6px; box-shadow: none; }
+button.mp-button:not(.suggested-action) { border: 1px solid @mason_seam; background: @card_bg_color; }
+button.mp-button:not(.suggested-action):hover { background: mix(@card_bg_color, @view_fg_color, 0.04); }
+button.mp-button.suggested-action { font-weight: 500; }
+.mp-place { min-height: 30px; padding: 0 10px; border-radius: 6px; }
+.mp-places > flowboxchild { padding: 0; min-height: 0; }
 button.mp-tall { min-height: 30px; padding: 0 12px; font-size: 13px; }
 button.mp-wide { min-height: 32px; font-size: 13px; font-weight: 500; }
 button.mp-link, menubutton.mp-link > button { background: none; box-shadow: none; color: @accent_color; padding: 0; min-height: 0; min-width: 0; font-size: 12px; font-weight: 400; }
@@ -162,9 +167,21 @@ ModelsPage::ModelsPage(Controller& controller) : Gtk::Box(Gtk::Orientation::VERT
     stack_.set_transition_type(Gtk::StackTransitionType::NONE);
     for (const auto& tab : kTabs) {
         auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-        scroll->set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+        // A page wider than the room scrolls across instead of growing the window.
+        scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::AUTOMATIC);
         auto* body = column(20, {"mp-body"});
         scroll->set_child(*body);
+        if (std::string(tab[0]) == "library") {
+            // The table and the 360 px detail panel need about 1,160 px of page; below that the table drops two columns
+            // rather than the window growing.
+            auto across = scroll->get_hadjustment();
+            across->signal_changed().connect([this, across] {
+                const bool narrow = across->get_page_size() > 0 && across->get_page_size() < 1154;
+                if (narrow == library_narrow_) return;
+                library_narrow_ = narrow;
+                Glib::signal_idle().connect_once([this] { refresh(); });
+            });
+        }
         bodies_[tab[0]] = body;
         stack_.add(*scroll, tab[0]);
     }
@@ -295,7 +312,7 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
         } catch (const std::exception&) {
         }
     } else if (tab == "library") {
-        print += "|" + library_job_ + "|" + library_text_ + "|" + selected_path_ + "|" + std::to_string(c.models_checked_at) + c.models_change + "|" + std::to_string(c.profiles.size()) + "|" + Preferences::load().runtime;
+        print += "|" + library_job_ + "|" + library_text_ + "|" + selected_path_ + "|" + std::to_string(c.models_checked_at) + c.models_change + "|" + std::to_string(c.profiles.size()) + "|" + Preferences::load().runtime + (library_narrow_ ? "|narrow" : "|wide");
         for (const LocalModel& model : c.local_models) print += model.path;
     } else if (tab == "discover") {
         print += "|" + discover_job_ + "|" + std::to_string(picture_reader_) + "|" + (c.repository ? c.repository->id : "") + "|" + std::to_string(c.search_results.size()) + "|" +
@@ -549,7 +566,7 @@ Gtk::Widget* ModelsPage::loaded_card() {
         if (parameters > 0) texts.push_back(abilities::parameter_words(parameters));
         texts.push_back(gb_text(static_cast<double>(model->bytes)));
         const int64_t context = declared.context_train > 0 ? declared.context_train : profile && profile->context_declared ? profile->max_context : 0;
-        if (context > 0) texts.push_back(abilities::context_words(context) + " max context");
+        if (context > 0) texts.push_back(k_text(static_cast<int>(std::min<int64_t>(context, 2147483647))) + " max context");
         for (const std::string& text : texts) tags->append(*label(text, {"mp-tag"}));
         left->append(*tags);
     }
@@ -639,7 +656,7 @@ Gtk::Widget* ModelsPage::loaded_card() {
             if (thinking_choices()[i].first == current) chosen = static_cast<guint>(i);
         }
         if (!thinks) chosen = 0;
-        select(2, "Thinking", choices, chosen, !thinks ? "Not declared by this model" : chosen == 1 ? "Faster edits, careful plans" : "", false, [this](guint index) {
+        select(2, "Thinking", choices, chosen, !thinks ? "Not declared" : chosen == 1 ? "Faster edits, careful plans" : "", false, [this](guint index) {
             if (index < thinking_choices().size()) controller_.set_thinking(thinking_choices()[index].first);
         }, thinks);
         left->append(*selects);
@@ -808,7 +825,7 @@ void ModelsPage::job_picker(Gtk::Widget& anchor, const std::string& job) {
         shown++;
     }
     if (shown == 0) {
-        list->append(*label("No model in your library fits this job.", {"mp-note"}));
+        list->append(*label("Nothing on this PC fits this job yet.", {"mp-note"}));
         list->append(*link("Discover", [this, job, popover] {
             popover->popdown();
             discover_job_ = job;

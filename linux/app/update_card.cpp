@@ -63,9 +63,10 @@ Gtk::Widget& MainWindow::update_card() {
     install_card_style();
     update_card_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     update_card_->add_css_class("update-card");
-    update_card_->set_size_request(236, -1);
-    update_card_->set_halign(Gtk::Align::CENTER);
-    update_card_->set_margin(8);
+    // The sidebar's 8 px padding leaves 236 px: the card fills it rather than asking for more, which would widen the sidebar.
+    update_card_->set_halign(Gtk::Align::FILL);
+    update_card_->set_margin_top(8);
+    update_card_->set_margin_bottom(4);
     update_card_->set_visible(false);
     // Restart now closes this window once the new version is installed; it starts again on its own.
     controller_.quit_requested.connect([this] { gtk_window_close(GTK_WINDOW(window_)); });
@@ -77,9 +78,15 @@ void MainWindow::refresh_update_card() {
     if (!update_card_) return;
     using Stage = Controller::UpdateStage;
     const Controller::UpdateCard& card = controller_.update;
-    const bool hidden = card.stage == Stage::Hidden || (card.stage == Stage::Available && controller_.update_version.empty());
+    // The rail has no room for it; it comes back when the sidebar opens.
+    const bool hidden = rail_ || card.stage == Stage::Hidden || (card.stage == Stage::Available && controller_.update_version.empty());
     const bool busy = controller_.running || controller_.chat_running;
-    const std::string shown = hidden ? "" : std::to_string(static_cast<int>(card.stage)) + "|" + card.version + "|" + card.notes + "|" + card.reason + "|" + (card.restart_waiting ? "w" : "") + "|" +
+    if (hidden) {
+        update_card_->set_visible(false);
+        update_card_shown_.clear();
+        return;
+    }
+    const std::string shown = std::to_string(static_cast<int>(card.stage)) + "|" + card.version + "|" + card.notes + "|" + card.reason + "|" + (card.restart_waiting ? "w" : "") + "|" +
                                                 (card.on_quit ? "q" : "") + "|" + (busy ? "busy" : "");
     if (shown == update_card_shown_) {
         // Only the download moves.
@@ -93,8 +100,7 @@ void MainWindow::refresh_update_card() {
     update_progress_ = nullptr;
     update_progress_text_ = nullptr;
     while (Gtk::Widget* child = update_card_->get_first_child()) update_card_->remove(*child);
-    update_card_->set_visible(!hidden);
-    if (hidden) return;
+    update_card_->set_visible(true);
 
     auto* actions = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
     switch (card.stage) {

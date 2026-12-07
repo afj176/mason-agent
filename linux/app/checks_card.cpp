@@ -279,13 +279,22 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
     auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
     header->add_css_class("result-header");
     header->append(*pose_picture(pose_name(result.pose), 28, result.headline));
-    auto* headline = label(result.headline, "result-headline", false);
-    header->append(*headline);
-    if (!result.count.empty()) {
-        auto* count = label(result.count, "result-count", false);
-        count->set_ellipsize(Pango::EllipsizeMode::END);
-        header->append(*count);
-    }
+    // The headline and the count line share a line; when the thread is narrow (the side panel is open) the count line
+    // moves under the headline rather than being cut.
+    auto* titles = Gtk::make_managed<Gtk::FlowBox>();
+    titles->set_selection_mode(Gtk::SelectionMode::NONE);
+    titles->set_homogeneous(false);
+    titles->set_min_children_per_line(1);
+    titles->set_max_children_per_line(2);
+    titles->set_column_spacing(10);
+    titles->set_row_spacing(0);
+    titles->set_halign(Gtk::Align::START);
+    titles->set_valign(Gtk::Align::CENTER);
+    titles->set_can_focus(false);
+    titles->add_css_class("result-titles");
+    titles->append(*label(result.headline, "result-headline", false));
+    if (!result.count.empty()) titles->append(*label(result.count, "result-count", false));
+    header->append(*titles);
     auto* gap = Gtk::make_managed<Gtk::Box>();
     gap->set_hexpand(true);
     header->append(*gap);

@@ -9,17 +9,18 @@
 #include <array>
 
 #include <algorithm>
+#include <cmath>
 
 namespace mason::app {
 
 std::string escape(const std::string& text) { return Glib::Markup::escape_text(text); }
 
-/// 5,445 -> "5.4k", 32,768 -> "32k".
+/// Binary thousands, as every context size is shown: 5,445 -> "5.3k", 32,768 -> "32k", 131,072 -> "128k".
 std::string compact_tokens(int n) {
-    if (n < 1000) return std::to_string(n);
+    if (n < 1024) return std::to_string(n);
     char text[24];
-    if (n < 10000) std::snprintf(text, sizeof text, "%.1fk", n / 1000.0);
-    else std::snprintf(text, sizeof text, "%dk", n / 1000);
+    if (n < 10240) std::snprintf(text, sizeof text, "%.1fk", n / 1024.0);
+    else std::snprintf(text, sizeof text, "%ldk", std::lround(n / 1024.0));
     std::string out = text;
     if (out.size() > 3 && out.compare(out.size() - 3, 3, ".0k") == 0) out = out.substr(0, out.size() - 3) + "k";
     return out;
@@ -516,27 +517,36 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     pill_row->set_margin_start(10);
     pill_row->set_margin_top(8);
     pill_row->append(comments_pill_);
-    // While a model loads: the held-message line and Cancel (docs/design/updates-models.md §D).
+    // While a model loads: the held-message line and Cancel, in a box of their own above the request box
+    // (docs/design/updates-models.md §D, board 5).
     held_text_.add_css_class("held-note");
     held_text_.set_xalign(0);
     held_text_.set_hexpand(true);
+    held_text_.set_wrap(true);
     auto* cancel_load = Gtk::make_managed<Gtk::Button>("Cancel");
-    cancel_load->add_css_class("flat");
-    cancel_load->add_css_class("result-link");
+    cancel_load->add_css_class("header-button");
+    cancel_load->set_valign(Gtk::Align::CENTER);
     cancel_load->set_tooltip_text("Stop loading the model");
     cancel_load->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.cancel_load(); }); });
     held_row_.add_css_class("held-row");
     held_row_.append(held_text_);
     held_row_.append(*cancel_load);
     held_row_.set_visible(false);
-    composer_card->append(held_row_);
     composer_card->append(*pill_row);
     composer_card->append(*draft_overlay);
     composer_card->append(*row);
+    composer_pills_ = pill_row;
+    composer_draft_ = draft_overlay;
+    composer_row_ = row;
+    composer_mode_ = mode_switch;
+    composer_placeholder_ = placeholder;
+    auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    composer_stack->append(held_row_);
+    composer_stack->append(*composer_card);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 720);
     adw_clamp_set_tightening_threshold(ADW_CLAMP(composer_clamp), 720);
-    adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer_card->gobj()));
+    adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer_stack->gobj()));
     composer_clamp_ = composer_clamp;
     auto* composer = Glib::wrap(composer_clamp);
     composer->set_margin_start(24);
@@ -555,16 +565,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     new_top_.set_vexpand(true);
     new_bottom_.set_vexpand(true);
     new_suggestions_.set_halign(Gtk::Align::CENTER);
-    for (const char* suggestion : {"Explain this project", "Find bugs and fix them", "Add a dark mode"}) {
-        auto* chip = Gtk::make_managed<Gtk::Button>(suggestion);
-        chip->add_css_class("suggestion-chip");
-        const std::string text = suggestion;
-        chip->signal_clicked().connect([this, text] {
-            draft_.get_buffer()->set_text(text);
-            draft_.grab_focus();
-        });
-        new_suggestions_.append(*chip);
-    }
     auto* conversation = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     conversation->append(new_top_);
     conversation->append(new_hero_);
@@ -594,7 +594,12 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     build_notes();
     notes_tab_.set_visible(false);
     auto* paned = Gtk::make_managed<Gtk::Paned>(Gtk::Orientation::HORIZONTAL);
-    paned->set_start_child(conversation_overlay_);
+    // The session header sits over the thread only; the side panel beside it runs the full height with its own header.
+    auto* thread_column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+    thread_column->append(session_header_);
+    thread_column->append(conversation_overlay_);
+    conversation_overlay_.set_vexpand(true);
+    paned->set_start_child(*thread_column);
     paned->set_end_child(side_);
     paned->set_resize_start_child(false);
     paned->set_resize_end_child(true);
@@ -684,7 +689,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     session_header_.append(header_preview_);
     session_header_.append(header_more_);
     auto* session_page = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-    session_page->append(session_header_);
     session_page->append(*paned);
     paned->set_vexpand(true);
 
@@ -732,6 +736,10 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         adw_clamp_set_tightening_threshold(ADW_CLAMP(composer_clamp_), open ? 520 : 720);
         if (!rail_chosen_) set_rail(open);
         if (!open) side_stack_.set_visible_child("panel");
+        set_compact_composer(open);
+        // With the panel open its own tabs do what Changes and Preview do; the header keeps the title and project.
+        header_shown_.clear();
+        refresh_header();
         refresh_changes();
     });
     model_button_.signal_clicked().connect([this] { show_center("models"); });
@@ -793,14 +801,15 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         dot->set_valign(Gtk::Align::CENTER);
         model_dot_ = dot;
         model_chip_box_.append(*dot);
-        model_chip_label_.set_ellipsize(Pango::EllipsizeMode::END);
+        model_chip_label_.set_ellipsize(Pango::EllipsizeMode::MIDDLE);
         model_chip_label_.set_max_width_chars(36);
         model_chip_box_.append(model_chip_label_);
         model_button_.set_child(model_chip_box_);
         model_button_.add_css_class("model-chip-button");
         model_button_.set_valign(Gtk::Align::CENTER);
-        adw_header_bar_pack_end(ADW_HEADER_BAR(header), GTK_WIDGET(model_button_.gobj()));
-        model_why_.set_label("Why?");
+        // "Why?" follows the chip's words, as drawn: a plain link with no arrow.
+        auto* why_words = Gtk::make_managed<Gtk::Label>("Why?");
+        model_why_.set_child(*why_words);
         model_why_.add_css_class("flat");
         model_why_.add_css_class("why-button");
         model_why_.set_valign(Gtk::Align::CENTER);
@@ -813,8 +822,14 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         auto* why_popover = Gtk::make_managed<Gtk::Popover>();
         why_popover->set_child(model_why_text_);
         model_why_.set_popover(*why_popover);
+        // The text can be copied, but opens unselected.
+        why_popover->signal_show().connect([this] { Glib::signal_idle().connect_once([this] { model_why_text_.select_region(0, 0); }); });
         model_why_.set_visible(false);
-        adw_header_bar_pack_end(ADW_HEADER_BAR(header), GTK_WIDGET(model_why_.gobj()));
+        auto* chip_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 2);
+        chip_row->set_valign(Gtk::Align::CENTER);
+        chip_row->append(model_button_);
+        chip_row->append(model_why_);
+        adw_header_bar_pack_end(ADW_HEADER_BAR(header), GTK_WIDGET(chip_row->gobj()));
     }
 
     GtkWidget* content_view = adw_toolbar_view_new();
@@ -1098,6 +1113,41 @@ void MainWindow::show_center(const std::string& page) {
     if (page == "chat") controller_.reload_chats();
 }
 
+void MainWindow::set_compact_composer(bool compact) {
+    // Beside the review panel the request box is one line, as on the Review board: the message, any comment pill, and
+    // Send. The + menu, Build/Ask, the changes chip and the context count come back when the panel closes.
+    if (!composer_card_ || !composer_row_) return;
+    composer_card_->set_orientation(compact ? Gtk::Orientation::HORIZONTAL : Gtk::Orientation::VERTICAL);
+    if (compact) composer_card_->reorder_child_after(*composer_pills_, *composer_draft_);
+    else composer_card_->reorder_child_after(*composer_draft_, *composer_pills_);
+    composer_draft_->set_hexpand(compact);
+    composer_pills_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
+    composer_pills_->set_margin_top(compact ? 0 : 8);
+    composer_row_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
+    for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, composer_mode_, &changes_chip_, &context_count_}) part->set_visible(!compact);
+    if (!compact) project_chip_.set_visible(new_screen_ == 1);
+    else project_chip_.set_visible(false);
+    composer_placeholder_->set_text(compact ? "Ask for a change…" : "Ask for a change, or ask about the project");
+    // One line of text: the box is as tall as Send plus its padding.
+    if (auto* overlay = dynamic_cast<Gtk::Overlay*>(composer_draft_)) {
+        if (auto* scroll = dynamic_cast<Gtk::ScrolledWindow*>(overlay->get_child())) {
+            // A scrolled box asks for a scrollbar's height; the one-line box grows with its text instead.
+            scroll->set_min_content_height(compact ? 0 : 40);
+            scroll->set_policy(Gtk::PolicyType::NEVER, compact ? Gtk::PolicyType::NEVER : Gtk::PolicyType::AUTOMATIC);
+        }
+    }
+    // The row's gap gives its width to the message.
+    for (Gtk::Widget* part = composer_row_->get_first_child(); part; part = part->get_next_sibling()) {
+        if (GTK_IS_BOX(part->gobj()) && part->get_hexpand_set() && part->get_hexpand()) part->set_visible(!compact);
+    }
+    draft_.set_top_margin(compact ? 9 : 12);
+    draft_.set_bottom_margin(compact ? 9 : 4);
+    composer_placeholder_->set_margin_top(compact ? 0 : 12);
+    composer_placeholder_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::START);
+    if (compact) composer_card_->add_css_class("composer-compact");
+    else composer_card_->remove_css_class("composer-compact");
+}
+
 void MainWindow::set_rail(bool rail) {
     rail_ = rail;
     // The rail keeps the icons of New session, Search, Models, Add project and Settings.
@@ -1110,7 +1160,8 @@ void MainWindow::set_rail(bool rail) {
     }
     if (rail) sidebar_box_.add_css_class("rail");
     else sidebar_box_.remove_css_class("rail");
-    if (update_card_) update_card_->set_visible(!rail && update_card_->get_visible());
+    update_card_shown_.clear();
+    refresh_update_card();
     const int width = rail ? 52 : 252;
     adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), width);
     adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), width);
@@ -1178,7 +1229,9 @@ void MainWindow::refresh_header() {
     header_where_.set_text(project + (branch.empty() ? "" : " · " + branch));
     header_where_.set_tooltip_text(session ? session->workspace : "");
     header_added_.set_text("+" + std::to_string(added));
-    header_changes_.set_visible(files > 0);
+    const bool panel_open = changes_toggle_.get_active();
+    header_changes_.set_visible(files > 0 && !panel_open);
+    header_preview_.set_visible(!panel_open);
     header_changes_.set_tooltip_text(std::to_string(files) + (files == 1 ? " file changed" : " files changed") + " · review them");
 }
 
@@ -1302,7 +1355,7 @@ void MainWindow::refresh_changes_chip() {
     updating_ = was;
     // Ask reads only, so how edits land does not apply.
     const bool asking = session && (session->ask_only || session->permission == Permission::ReadOnly);
-    changes_chip_.set_visible(!asking);
+    changes_chip_.set_visible(!asking && !changes_toggle_.get_active());
     changes_chip_.set_sensitive(session && !controller_.running);
 }
 
@@ -1761,6 +1814,22 @@ void MainWindow::refresh_transcript() {
         const std::string project = fs::path(session->listed_under()).filename().string();
         new_title_.set_text("What should we build in " + project + "?");
         project_chip_.set_label(project);
+        // Three suggestions that name a real file of this project.
+        const std::vector<std::string> suggestions = starter_suggestions(session->workspace);
+        const std::string shown = join(suggestions, "|");
+        if (shown != suggestions_shown_) {
+            suggestions_shown_ = shown;
+            clear(new_suggestions_);
+            for (const std::string& text : suggestions) {
+                auto* chip = Gtk::make_managed<Gtk::Button>(text);
+                chip->add_css_class("suggestion-chip");
+                chip->signal_clicked().connect([this, text] {
+                    draft_.get_buffer()->set_text(text);
+                    draft_.grab_focus();
+                });
+                new_suggestions_.append(*chip);
+            }
+        }
     }
     std::string fingerprint;
     if (session) {
@@ -1842,7 +1911,7 @@ void MainWindow::refresh_composer() {
     if (controller_.running && controller_.live_progress.window > 0) context_window_ = controller_.live_progress.window;
     const int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
     context_count_.set_text(used <= 0 ? "" : context_window_ > 0 ? compact_tokens(used) + " / " + compact_tokens(context_window_) : compact_tokens(used));
-    context_count_.set_visible(used > 0);
+    context_count_.set_visible(used > 0 && !changes_toggle_.get_active());
     context_count_.set_tooltip_text(used > 0 ? "Context: " + std::to_string(used) + " tokens" + (context_window_ > 0 ? " of " + std::to_string(context_window_) : std::string()) : "");
     updating_ = was_updating;
     refresh_changes_chip();

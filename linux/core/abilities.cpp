@@ -524,8 +524,9 @@ DeclaredAbilities known(const LocalModel& model, const fs::path& home) {
 }
 
 std::string context_words(int64_t tokens) {
-    if (tokens >= 1000000) return one_decimal(static_cast<double>(tokens) / 1e6) + "M";
-    return std::to_string(static_cast<int64_t>(std::llround(static_cast<double>(tokens) / 1000.0))) + "K";
+    // Binary thousands, as every context size is shown: 32,768 is 32K and 262,144 is 256K.
+    if (tokens >= 1048576) return one_decimal(static_cast<double>(tokens) / 1048576.0) + "M";
+    return std::to_string(static_cast<int64_t>(std::llround(static_cast<double>(tokens) / 1024.0))) + "K";
 }
 
 std::string parameter_words(int64_t parameters) {

@@ -276,8 +276,10 @@ button.model-chip-button { min-height: 26px; padding: 0 10px; border-radius: 6px
 .model-dot.dot-warming { background: @warning_color; }
 button.model-chip-button.chip-failed { background: alpha(@error_color, 0.12); color: @error_color; }
 menubutton.why-button > button { min-height: 26px; padding: 0 6px; font-size: 12px; font-weight: normal; color: @error_color; }
-.held-row { padding: 8px 14px 0 14px; }
-.held-note { font-size: 12px; color: @mason_muted; }
+.held-row { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 10px 12px; }
+.held-note { font-size: 13px; color: @mason_muted; }
+.composer-card.composer-compact { border-radius: 12px; padding: 4px 6px 4px 0; }
+.composer-card.composer-compact .composer-row { padding: 0 4px; }
 .model-dot.dot-failed { background: @error_color; }
 .nav-dot { background: @accent_bg_color; }
 .sidebar-pane { padding: 10px 8px; }
@@ -317,6 +319,7 @@ button.link-button-small { font-size: 12px; color: @accent_color; padding: 0 4px
 .result-header { padding: 12px 14px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
 .result-headline { font-weight: 600; font-size: 14px; }
 .result-count { color: @mason_muted; }
+.result-titles > flowboxchild { padding: 0; min-height: 0; background: none; }
 .result-files { font-family: monospace; font-size: 12px; color: @mason_muted; }
 .result-files .figure-added, .result-files .figure-removed { font-size: 12px; }
 .result-rows { padding: 6px 14px; }
@@ -359,12 +362,12 @@ menubutton.comments-pill > button { min-height: 24px; padding: 0 10px; border-ra
 .changes-commit { padding: 8px 4px 2px 4px; border-top: 1px solid @mason_seam; margin-top: 4px; }
 /* The new-session screen and the first launch. */
 .new-title { font-size: 26px; font-weight: 600; }
-button.suggestion-chip { min-height: 28px; padding: 0 12px; border-radius: 999px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; color: @mason_muted; }
+button.suggestion-chip { min-height: 30px; padding: 0 12px; border-radius: 15px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; color: alpha(@window_fg_color, 0.85); }
 .composer-hero { margin-top: 8px; }
 /* The side panel: tabs, then the review panel. */
 .side-panel { border-left: 1px solid @mason_seam; }
 .surface-header { min-height: 48px; padding: 0 10px 0 14px; }
-button.panel-tab { min-height: 28px; padding: 0 10px; border-radius: 6px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
+button.panel-tab { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
 button.panel-tab.panel-tab-selected { background: alpha(@view_fg_color, 0.07); color: @window_fg_color; font-weight: 500; }
 .live-pill { font-size: 11px; font-weight: 600; color: @accent_color; }
 .review-files { border-right: 1px solid @mason_seam; background: @mason_pane; }
@@ -377,15 +380,19 @@ button.review-file-row.review-file-chosen { background: alpha(@view_fg_color, 0.
 .review-state { font-size: 11px; color: @mason_muted; }
 .file-figures .figure-added { font-size: 11px; }
 .review-tally { font-size: 12px; color: @mason_muted; padding: 10px 12px; border-top: 1px solid @mason_seam; }
-.review-file-header { min-height: 48px; padding: 6px 12px; border-bottom: 1px solid @mason_seam; }
-.review-file-name { font-weight: 600; font-family: monospace; font-size: 12px; }
+.surface-header button.header-button { min-height: 30px; }
+.review-file-header { min-height: 40px; padding: 0 14px; border-bottom: 1px solid @mason_seam; }
+.review-file-name { font-weight: 500; font-size: 13px; }
+button.header-button.file-button { min-height: 26px; padding: 0 9px; font-size: 12px; }
 .review-file-kind { font-size: 12px; color: @mason_muted; }
 .review-empty-title { font-weight: 600; font-size: 14px; }
 .hunk { border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
 .hunk-header { padding: 4px 6px 4px 10px; border-bottom: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.03); border-radius: 8px 8px 0 0; }
 .hunk-title { font-size: 12px; color: @mason_muted; }
-.diff-row { font-family: monospace; font-size: 12px; min-height: 20px; }
+.diff-row { font-family: monospace; font-size: 12px; min-height: 22px; }
 .diff-row.diff-added, .diff-row.diff-removed { color: @window_fg_color; }
+.diff-row.diff-added { background: alpha(@success_color, 0.06); }
+.diff-row.diff-removed { background: alpha(@error_color, 0.06); }
 button.line-number { min-width: 40px; min-height: 0; padding: 0 8px 0 0; border-radius: 0; font-family: monospace; font-size: 11px; font-weight: normal; color: @mason_muted; }
 button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_color, 0.08); }
 .diff-mark { min-width: 14px; color: @mason_muted; }
