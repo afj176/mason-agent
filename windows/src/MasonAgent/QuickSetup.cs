@@ -59,5 +59,5 @@ public static partial class QuickSetup
     public static string Quant(string name) => QuantToken().Match(name.Replace("UD-", "", StringComparison.OrdinalIgnoreCase)) is { Success: true } m ? m.Value.ToUpperInvariant() : "";
 
     [GeneratedRegex(@"(?i)uncensored|abliterat|heretic|nsfw|erotic|roleplay|3d-coder")] private static partial Regex Unsuitable();
-    [GeneratedRegex(@"(?i)(?<![A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_[SML]|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9])")] private static partial Regex QuantToken();
+    [GeneratedRegex(@"(?i)(?<![A-Z0-9])(IQ\d_[A-Z]+|Q\d_K_(?:XXL|XL|[SML])|Q\d_K|Q\d_\d|Q\d_[A-Z]+)(?![A-Z0-9])")] private static partial Regex QuantToken();
 }

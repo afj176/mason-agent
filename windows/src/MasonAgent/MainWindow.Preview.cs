@@ -261,10 +261,12 @@ public sealed partial class MainWindow
             picker.Content = Row(new TextBlock { Text = label, FontSize = 13, MaxWidth = 280, TextTrimming = TextTrimming.CharacterEllipsis }, new FontIcon { Glyph = "", FontSize = 10 });
             AutomationProperties.SetName(picker, "Choose what to preview");
             var flyout = new Flyout();
-            flyout.Content = PreviewPicker(items, pages, selected, key => { flyout.Hide(); model.Location = key; save(); ShowingInPreview(key.StartsWith("site:", StringComparison.Ordinal) ? null : key); drawn = ""; entry.Refresh?.Invoke(); });
+            flyout.Content = PreviewPicker(items, pages, selected, key => { flyout.Hide(); model.Location = key; save(); drawn = ""; entry.Refresh?.Invoke(); });
             picker.Flyout = flyout;
             FrameworkElement body;
-            if (current != null) { body = VisualPreview(current.Kind, current.Title, current.Content, entry.Cancellation.Token); ShowingInPreview(current.Key); }
+            // The reply block this tab draws; Code marks it "Showing in Preview" only while this tab is the one in view.
+            entry.ShowingKey = current?.Key;
+            if (current != null) body = VisualPreview(current.Kind, current.Title, current.Content, entry.Cancellation.Token);
             else if (selected?.StartsWith("site:", StringComparison.Ordinal) == true)
             {
                 var pageHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
@@ -280,6 +282,7 @@ public sealed partial class MainWindow
             grid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
             grid.Children.Add(top); Grid.SetRow(body, 1); grid.Children.Add(body);
             host.Content = grid;
+            SyncPreviewMark();
         };
         entry.Refresh();
     }

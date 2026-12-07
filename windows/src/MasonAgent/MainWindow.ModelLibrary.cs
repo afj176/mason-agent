@@ -137,6 +137,7 @@ public sealed partial class MainWindow
                 }
             }
             catch(Exception e) when(e is IOException or UnauthorizedAccessException or OperationCanceledException){await Notice("Delete model",e.Message);return;}
+            try{modelDownloads?.ForgetDeleted();}catch(Exception e) when(e is IOException or UnauthorizedAccessException){}
             bool Same(LocalModel x)=>x.Path.Equals(m.Path,StringComparison.OrdinalIgnoreCase);
             discovered=discovered.Where(x=>!Same(x)).ToArray();memoryProfiles.Remove(m.Path);
             foreach(var key in registeredDownloads.Keys.ToArray())registeredDownloads[key]=registeredDownloads[key].Where(x=>!Same(x)).ToArray();

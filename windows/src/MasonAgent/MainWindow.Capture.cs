@@ -14,6 +14,8 @@ public sealed partial class MainWindow
     readonly List<(string Name, Action Open)> extraCaptures = [];
     // The Appearance flyout, captured on its own because popups are not part of the window's render.
     Microsoft.UI.Xaml.Controls.Button? appearanceButton; FrameworkElement? appearancePanel;
+    /// <summary>A flyout a capture opened (its content panel), drawn on its own like the appearance flyout.</summary>
+    (FrameworkElement Panel, Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase Flyout)? captureFlyout;
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
 
     internal async Task CaptureForReview(string folder)
@@ -63,16 +65,20 @@ public sealed partial class MainWindow
                 if (!name.StartsWith("chip-") && chipPreview != null) { chipPreview = null; titleModelShown = ""; UpdateTitleModel(); }
                 if (!name.StartsWith("update-") && updatePreview) { updatePreview = false; updateStage = UpdateStage.None; ShowUpdateNotice(); }
                 if (name != "models-inuse-thinking") inUsePreview = null;
+                if (name is not ("models-discover-quants" or "models-downloads")) downloadsPreview = null;
+                captureFlyout = null;
                 try { go(); } catch (Exception error) { File.WriteAllText(Path.Combine(folder, name + "-error.txt"), error.ToString()); continue; }
                 await Task.Delay(900);
                 var bitmap = new RenderTargetBitmap();
-                bool flyout = name == "appearance" && appearancePanel != null;
+                // A popup is not part of the window's render: the appearance flyout, or one a capture opened, is drawn alone.
+                var popup = name == "appearance" && appearancePanel != null ? (appearancePanel, appearanceButton?.Flyout) : captureFlyout is { } opened ? (opened.Panel, opened.Flyout) : ((FrameworkElement?)null, (Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase?)null);
+                bool flyout = popup.Item1 != null;
                 // The flyout's acrylic is not part of a render, so the panel stands on the flyout's fallback colour.
-                if (flyout && appearancePanel is Microsoft.UI.Xaml.Controls.Panel surface)
+                if (flyout && popup.Item1 is Microsoft.UI.Xaml.Controls.Panel surface)
                     surface.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(theme == ElementTheme.Dark ? ThemePalette.Card(true) : Microsoft.UI.Colors.White);
-                await bitmap.RenderAsync(flyout ? appearancePanel : root);
-                if (flyout && appearancePanel is Microsoft.UI.Xaml.Controls.Panel shown) shown.ClearValue(Microsoft.UI.Xaml.Controls.Panel.BackgroundProperty);
-                if (flyout) appearanceButton?.Flyout?.Hide();
+                await bitmap.RenderAsync(flyout ? popup.Item1 : root);
+                if (flyout && popup.Item1 is Microsoft.UI.Xaml.Controls.Panel shown) shown.ClearValue(Microsoft.UI.Xaml.Controls.Panel.BackgroundProperty);
+                if (flyout) popup.Item2?.Hide();
                 var pixels = await bitmap.GetPixelsAsync();
                 var path = Path.Combine(folder, named ? $"{name}-{family.Slug}-{theme.ToString().ToLowerInvariant()}.png" : $"{name}-{theme.ToString().ToLowerInvariant()}.png");
                 using var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream();

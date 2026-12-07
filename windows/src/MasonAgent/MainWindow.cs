@@ -193,6 +193,7 @@ public sealed partial class MainWindow : Window
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;
         ShowStrip();
+        SyncPreviewMark();
         if (changed) RefreshSidebar();
         // A model row's Code or Chat button hands off to its page (connected animation); otherwise the page
         // enters the way navigation moved, like the stacked pages of Windows Settings.

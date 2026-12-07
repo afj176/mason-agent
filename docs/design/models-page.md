@@ -11,10 +11,30 @@ know is left out, never estimated without saying "about".
 
 Opened from the sidebar `Models` row, in the centre. Header: `Models` (20 px semibold), then tabs (36 px, 2 px accent
 underline on the selected one): **In use · Picks for this PC · Library `<n>` · Discover · Engines** (6 px accent dot
-when a llama.cpp update is available). At the right, while a download runs, a 28 px chip with a 44×4 bar and
-`Downloading <name> · <n>%`; clicking it opens Discover's downloads strip. Content padding 24×32.
+when a llama.cpp update is available). Content padding 24×32.
 
-Mapping from today: My models → In use + Library; Discover → Discover; Downloads → Discover's strip + header chip;
+**Downloads button** at the right of the header, the same on every tab. It shows whenever a download exists — running,
+queued, paused, needing attention, or finished within the last minute — and is hidden when there is none (cancelled
+downloads and ones finished more than a minute ago don't count). It is a 28 px pill:
+- while one runs or waits to start: a 44×4 accent bar and `Downloading <name> · <n>%` (that download's repository name
+  and percent), followed by ` · +<k> more` when the button lists <k> other downloads;
+- otherwise, the first that applies: `Downloads · <n> paused`, `Downloads · <n> need attention` (`1 needs
+  attention`), `Ready · <name>` (the latest that finished within the minute).
+
+Clicking it opens the **Downloads flyout** (400 px wide, anchored under the button, right edges aligned), titled
+`Downloads` (14 px semibold), one row per download the button counts, 14 px apart: `<name> <quant>` (12 px semibold) with
+its actions at the right as links — `Pause` and `Cancel` while running or queued, `Resume` and `Cancel` when paused,
+`Retry` and `Cancel` when it needs attention, `Ready · Use` (accent button, starts the model) in the minute after it
+finished; under it a full-width bar (accent while downloading, green when ready, grey otherwise) and one muted 12 px
+line: `<a> of <b> GB · <speed> · <n> min left` while bytes arrive, `<a> of <b> GB · <state>` otherwise (`Paused`, `Needs
+attention`, …), `In the library · <size>` when ready. The flyout updates in place while open. Cancel deletes the
+partial file.
+
+A finished download whose model files were deleted (from the Library, or on disk while the drive is present) leaves the
+queue: it is never shown as `Needs attention` or offered for retry. `Needs attention` is only for transfers that failed or
+stopped partway.
+
+Mapping from today: My models → In use + Library; Discover → Discover; Downloads → the header's Downloads button and flyout;
 Runtimes + Connections → Engines; Picks for this PC is new. Every function of today's page stays reachable (locations
 overlay → Library's `Add a folder or drive…`/places, role filters → Library job filter, adapters/drafts/projectors →
 Library rows and the detail panel, context ladder → In use's context select and the detail panel's fit rows).
@@ -92,12 +112,21 @@ Library rows and the detail panel, context ladder → In use's context select an
 - Results list (440 px): name, publisher, downloads, date, and job facts (`tool calls`, `reads pictures`, `thinking`,
   `tool calls not declared` muted, `needs llama.cpp b<n>` amber, `<n> on this PC` green).
 - Repository panel: name, publisher, `Open on Hugging Face ↗`; a plain summary (shape, what it's good for, Mason's
-  record for files of this repo already on the PC); picture-reader checkbox with size; files table (File, Size, On this
-  PC, action): fit sentence with context and expected speed (`about <n> tok/s` only when Mason has a measured rate for a
-  similar size on this PC), `BEST FIT` pill on one row (largest that fits all on the graphics card at 16k), `✓ On this
-  PC`, `Download · <size incl. projector>` (accent on the best fit only), `Too large for this PC`.
-- **Downloads strip** at the bottom of the panel (always visible while any download exists): name, bar, `<a> of <b> GB ·
-  <speed> · <time> left`, `Pause`, `Cancel`; finished ones show `Ready · Use` for 1 minute, then move to the Library.
+  record for files of this repo already on the PC); picture-reader checkbox with size (shown when the repository has a
+  projector); files table (File, Size, On this PC, action): fit sentence with context and expected speed (`about <n>
+  tok/s` only when Mason has a measured rate for a similar size on this PC), `BEST FIT` pill on one row (largest that
+  fits all on the graphics card at 16k), `✓ On this PC`, `Download · <size incl. projector>` (accent on the best fit
+  only), `Too large for this PC`.
+- **File rows**: one row per quant in the repository, whether at the top level or in a folder (unsloth keeps `BF16/` in
+  one); a split file (`-00001-of-0000n`) is one row with the size of all its parts. Never rows: projectors (`mmproj-*`,
+  added to every row by the picture-reader checkbox, which takes the F16 one beside the weights or else at the top of
+  the repository), prediction heads (`mtp-*`) and importance matrices (`imatrix*`). The File cell is the quant (`Q4_K_M`,
+  `Q4_K_XL`, `IQ2_XXS`, `BF16`), keeping the file's `UD-` only when two rows would otherwise read the same; rows are
+  ordered by size. A download in the queue never hides its row.
+- **Queue state in the table**: a file that is in the download queue shows its state in On this PC instead of the fit
+  sentence — `Downloading · <n>%` (accent), `Waiting to download`, `Paused`, `Needs attention` (amber) — and `—` in the
+  action column; its actions are in the Downloads flyout. `✓ On this PC` is decided by the weights file, not the
+  projector. The repository panel has no downloads list of its own: downloads live in the header's Downloads button.
 
 ## M5 · Engines
 

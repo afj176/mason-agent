@@ -84,11 +84,33 @@ public sealed class ModelDownloads : IAsyncDisposable
             {
                 var job=jobs[i];
                 if(job.Active||job.State=="Queued")jobs[i]=job with{State="Paused",Detail="Interrupted by app closure · resume when ready",BytesPerSecond=0};
-                else if(job.State=="Ready in library"&&job.Files.Any(f=>!File.Exists(HubFormat.Under(job.Folder,f.Path))||new FileInfo(HubFormat.Under(job.Folder,f.Path)).Length!=f.Size))jobs[i]=job with{State="Needs attention",Detail="Published files are missing or changed. Check the destination drive; retry verifies retained files without overwriting published models.",BytesPerSecond=0};
             }
+            // A finished download whose model was deleted since is not a download problem: the queue forgets it.
+            // (Earlier releases turned it into "Needs attention" with Retry, so those records are forgotten too.)
+            jobs.RemoveAll(Deleted);
             Persist();
         }
         catch { ownership.Dispose(); throw; }
+    }
+    const string MissingDetail="Published files are missing or changed.";
+    /// <summary>True for a finished download whose model folder or files are gone, on a drive that is still there (a
+    /// drive that is unplugged keeps its downloads). Partial or failed transfers are never "deleted".</summary>
+    public static bool Deleted(ModelDownload job)
+    {
+        bool finished=job.State=="Ready in library"||job.State=="Needs attention"&&job.Detail.StartsWith(MissingDetail,StringComparison.Ordinal);
+        if(!finished)return false;
+        try
+        {
+            if(Path.GetPathRoot(job.StorageRoot) is not {Length:>0} drive||!Directory.Exists(drive))return false;
+            return job.Files.Any(f=>!File.Exists(HubFormat.Under(job.Folder,f.Path)));
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException){return false;}
+    }
+    /// <summary>Forgets finished downloads whose model was deleted (from the library or on disk). Running, paused or
+    /// failed transfers stay.</summary>
+    public int ForgetDeleted()
+    {
+        lock(gate){int removed=jobs.RemoveAll(Deleted);if(removed>0)Persist();return removed;}
     }
     static void Validate(ModelDownload j)
     {
@@ -109,6 +131,7 @@ public sealed class ModelDownloads : IAsyncDisposable
         lock(gate)
         {
             if(stopping)throw new InvalidOperationException("Downloads are shutting down.");
+            jobs.RemoveAll(j=>j.Repository==job.Repository&&j.Revision==job.Revision&&j.Variant==job.Variant&&Deleted(j));
             var duplicate=jobs.FirstOrDefault(j=>j.Repository==job.Repository&&j.Revision==job.Revision&&j.Variant==job.Variant&&j.State!="Cancelled");
             if(duplicate!=null)return duplicate;
             if(jobs.Any(j=>j.Id==job.Id))throw new InvalidOperationException("This download review has already been used.");

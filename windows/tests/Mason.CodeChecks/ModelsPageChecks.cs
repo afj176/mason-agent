@@ -69,6 +69,45 @@ internal static class ModelsPageChecks
         check(ModelsPage.LargestThatFits(repo, pc)?.Name == "Q4_K_XL" || ModelsPage.LargestThatFits(repo, pc)?.Name == "Q3_K_XL", "the largest quant that fits with 16k is picked");
         check(ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "BEST FIT is the largest that fits all on the graphics card at 16k");
         check(ModelsPage.LargestThatFits([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
+
+        // ---- Discover's file table: every quant, no prediction heads or projectors as rows ------------------------
+        // The shape of unsloth/Qwen3.8-27B-GGUF as Hugging Face's tree API lists it (2026-12-07): quants at the top,
+        // BF16 split in a folder, a prediction head in MTP/, two projectors and an importance matrix.
+        (string Path, long Size)[] tree = [("BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", 49986159616), ("BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf", 4671576000),
+            ("MTP/mtp-Qwen3.8-27B-Q4_0.gguf", 1369590656), ("Qwen3.8-27B-Q4_0.gguf", 16056478688), ("Qwen3.8-27B-Q4_1.gguf", 17540705248), ("Qwen3.8-27B-Q8_0.gguf", 29047086048),
+            ("Qwen3.8-27B-UD-IQ1_M.gguf", 6729166848), ("Qwen3.8-27B-UD-IQ1_S.gguf", 6192222208), ("Qwen3.8-27B-UD-IQ2_S.gguf", 8422719488), ("Qwen3.8-27B-UD-IQ2_XS.gguf", 7625883648),
+            ("Qwen3.8-27B-UD-IQ2_XXS.gguf", 7206043648), ("Qwen3.8-27B-UD-IQ3_S.gguf", 12040883104), ("Qwen3.8-27B-UD-IQ3_XXS.gguf", 10934860704), ("Qwen3.8-27B-UD-IQ4_XS.gguf", 14352911264),
+            ("Qwen3.8-27B-UD-Q2_K_XL.gguf", 9948666784), ("Qwen3.8-27B-UD-Q3_K_XL.gguf", 13146393504), ("Qwen3.8-27B-UD-Q4_K_M.gguf", 16564259744), ("Qwen3.8-27B-UD-Q4_K_S.gguf", 15358213024),
+            ("Qwen3.8-27B-UD-Q4_K_XL.gguf", 17659407264), ("Qwen3.8-27B-UD-Q5_K_M.gguf", 19870878624), ("Qwen3.8-27B-UD-Q5_K_S.gguf", 18764794784), ("Qwen3.8-27B-UD-Q5_K_XL.gguf", 20976962464),
+            ("Qwen3.8-27B-UD-Q6_K.gguf", 21980441504), ("Qwen3.8-27B-UD-Q6_K_L.gguf", 24181549984), ("Qwen3.8-27B-UD-Q6_K_M.gguf", 23087180704), ("Qwen3.8-27B-UD-Q6_K_XL.gguf", 25299061664),
+            ("Qwen3.8-27B-UD-Q8_K_L.gguf", 28045695904), ("Qwen3.8-27B-UD-Q8_K_XL.gguf", 31457991680), ("README.md", 6945), ("config.json", 3760), ("imatrix_unsloth.gguf", 13642656),
+            ("mmproj-BF16.gguf", 931146432), ("mmproj-F16.gguf", 927607488)];
+        var qwen = HubClient.Variants(tree.Select(f => new HubFile(f.Path, f.Size, new string('c', 64), true)));
+        var plainRows = ModelsPage.DiscoverRows(qwen, reader: false);
+        var labels = plainRows.Select(r => r.Label).ToArray();
+        check(plainRows.Length == 26, $"every quant of the repository is a row, the BF16 split as one ({plainRows.Length} rows: {string.Join(" ", labels)})");
+        check(labels.Contains("Q4_K_M") && labels.Contains("Q4_K_XL") && labels.Contains("Q6_K_XL") && labels.Contains("Q8_K_XL") && labels.Contains("IQ2_XXS") && labels.Contains("BF16") && labels.Distinct().Count() == labels.Length,
+            "rows are labelled by their quant, Q4_K_XL and BF16 included, none twice");
+        check(plainRows.All(r => !r.Variant.Files.Any(f => Path.GetFileName(f.Path).StartsWith("mtp-") || f.Path.Contains("mmproj") || f.Path.Contains("imatrix"))),
+            "no row is a prediction head, a projector or an importance matrix, and without the reader no row carries a projector");
+        check(plainRows.Single(r => r.Label == "BF16").Variant.Files.Length == 2 && plainRows.Single(r => r.Label == "BF16").Variant.Bytes == 49986159616 + 4671576000, "the BF16 split is one row of both parts");
+        var readerRows = ModelsPage.DiscoverRows(qwen, reader: true);
+        check(readerRows.Length == 26 && readerRows.All(r => r.Variant.Files.Count(f => f.Path == "mmproj-F16.gguf") == 1), "with the picture reader every row (the BF16 folder too) carries the F16 projector");
+        check(ModelsPage.ReaderSize(qwen) == 927607488, "the picture-reader box shows the projector's size");
+        check(ModelsPage.BestFit(plainRows.Select(r => r.Variant), pc) is { } bestQwen && bestQwen.Bytes > 15L << 30 && !bestQwen.Files[0].Path.Contains("mtp-"), "BEST FIT is a real quant, never the 1.3 GB prediction head");
+        var twin = ModelsPage.DiscoverRows(HubClient.Variants([new HubFile("M-Q4_K_M.gguf", 10, new string('c', 64), true), new HubFile("M-UD-Q4_K_M.gguf", 11, new string('c', 64), true)]), false);
+        check(twin.Select(r => r.Label).OrderBy(l => l).SequenceEqual(["Q4_K_M", "UD-Q4_K_M"]), "two files with the same quant keep the UD- prefix to tell them apart");
+
+        // ---- the Downloads button and the file table's queue cell ---------------------------------------------------
+        var shownAt = DateTimeOffset.UtcNow;
+        ModelDownload Job(string state, DateTimeOffset? completed = null) => new() { Repository = "unsloth/Qwen3.8-27B-GGUF", Variant = "Qwen3.8-27B-UD-Q4_K_XL.gguf", State = state, Completed = completed, Files = [new("Qwen3.8-27B-UD-Q4_K_XL.gguf", 100, new string('c', 64), true)], Received = 42 };
+        check(ModelsPage.DownloadsShown([Job("Cancelled"), Job("Ready in library", shownAt.AddMinutes(-5))], shownAt).Length == 0, "the Downloads button hides with nothing waiting (cancelled, or finished over a minute ago)");
+        check(ModelsPage.DownloadsLabel(ModelsPage.DownloadsShown([Job("Ready in library", shownAt.AddSeconds(-20))], shownAt)) == "Ready · Qwen3.8-27B-GGUF", "a download that just finished says Ready for a minute");
+        check(ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Needs attention")]) == "Downloads · 2 paused" && ModelsPage.DownloadsLabel([Job("Needs attention")]) == "Downloads · 1 needs attention"
+            && ModelsPage.DownloadsLabel([Job("Needs attention"), Job("Needs attention")]) == "Downloads · 2 need attention", "the Downloads button's words when nothing runs");
+        check(ModelsPage.DownloadsLabel([Job("Downloading"), Job("Paused")]) == null, "while one runs the button is the progress chip");
+        check(ModelsPage.QueueCell(Job("Downloading")) == "Downloading · 42%" && ModelsPage.QueueCell(Job("Paused")) == "Paused" && ModelsPage.QueueCell(Job("Needs attention")) == "Needs attention"
+            && ModelsPage.QueueCell(Job("Ready in library")) == null && ModelsPage.QueueCell(null) == null, "Discover's On this PC cell shows a queued file's state");
         var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
         check(ModelsPage.LargestThatFits([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
         check(ModelsPage.LargestThatFits([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
