@@ -126,15 +126,16 @@ public static class ModelsPage
     /// the minute after it finished (then it lives in the Library).</summary>
     public static ModelDownload[] DownloadsShown(IEnumerable<ModelDownload> jobs, DateTimeOffset now) =>
         jobs.Where(j => j.State != "Cancelled" && (j.State != "Ready in library" || j.Completed is { } done && now - done <= TimeSpan.FromMinutes(1))).ToArray();
-    /// <summary>The Downloads button's words when no download is running: "Downloads · 2 paused",
-    /// "Downloads · 1 needs attention", "Ready · Qwen3-8B-GGUF". Null while one runs (the button shows the progress chip)
+    /// <summary>The Downloads button's words when no download is running, the first that applies:
+    /// "Downloads · 1 needs attention" / "2 need attention", "Downloads · 1 paused", "Ready · Qwen3-8B-GGUF". Null while one runs (the button shows the progress chip)
     /// or when there is nothing to show.</summary>
     public static string? DownloadsLabel(IReadOnlyCollection<ModelDownload> shown)
     {
         if (shown.Count == 0 || shown.Any(j => j.Active || j.State == "Queued")) return null;
         int paused = shown.Count(j => j.State == "Paused"), failed = shown.Count(j => j.State == "Needs attention");
-        if (paused > 0) return "Downloads · " + paused.ToString(CultureInfo.InvariantCulture) + " paused";
+        // Running first (the chip), then needs attention, then paused, then Ready — the same order on every platform.
         if (failed > 0) return "Downloads · " + failed.ToString(CultureInfo.InvariantCulture) + (failed == 1 ? " needs attention" : " need attention");
+        if (paused > 0) return "Downloads · " + paused.ToString(CultureInfo.InvariantCulture) + " paused";
         return shown.LastOrDefault(j => j.State == "Ready in library") is { } ready ? "Ready · " + ready.Name : null;
     }
     /// <summary>Discover's "On this PC" cell for a file in the download queue: "Downloading · 42%", "Paused",

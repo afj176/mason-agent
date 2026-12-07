@@ -103,8 +103,9 @@ internal static class ModelsPageChecks
         ModelDownload Job(string state, DateTimeOffset? completed = null) => new() { Repository = "unsloth/Qwen3.8-27B-GGUF", Variant = "Qwen3.8-27B-UD-Q4_K_XL.gguf", State = state, Completed = completed, Files = [new("Qwen3.8-27B-UD-Q4_K_XL.gguf", 100, new string('c', 64), true)], Received = 42 };
         check(ModelsPage.DownloadsShown([Job("Cancelled"), Job("Ready in library", shownAt.AddMinutes(-5))], shownAt).Length == 0, "the Downloads button hides with nothing waiting (cancelled, or finished over a minute ago)");
         check(ModelsPage.DownloadsLabel(ModelsPage.DownloadsShown([Job("Ready in library", shownAt.AddSeconds(-20))], shownAt)) == "Ready · Qwen3.8-27B-GGUF", "a download that just finished says Ready for a minute");
-        check(ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Needs attention")]) == "Downloads · 2 paused" && ModelsPage.DownloadsLabel([Job("Needs attention")]) == "Downloads · 1 needs attention"
-            && ModelsPage.DownloadsLabel([Job("Needs attention"), Job("Needs attention")]) == "Downloads · 2 need attention", "the Downloads button's words when nothing runs");
+        check(ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Needs attention")]) == "Downloads · 1 needs attention" && ModelsPage.DownloadsLabel([Job("Needs attention"), Job("Needs attention"), Job("Paused")]) == "Downloads · 2 need attention"
+            && ModelsPage.DownloadsLabel([Job("Paused")]) == "Downloads · 1 paused" && ModelsPage.DownloadsLabel([Job("Paused"), Job("Paused"), Job("Ready in library", shownAt)]) == "Downloads · 2 paused",
+            "the Downloads button's words when nothing runs: needs attention before paused before Ready, singular and plural");
         check(ModelsPage.DownloadsLabel([Job("Downloading"), Job("Paused")]) == null, "while one runs the button is the progress chip");
         check(ModelsPage.QueueCell(Job("Downloading")) == "Downloading · 42%" && ModelsPage.QueueCell(Job("Paused")) == "Paused" && ModelsPage.QueueCell(Job("Needs attention")) == "Needs attention"
             && ModelsPage.QueueCell(Job("Ready in library")) == null && ModelsPage.QueueCell(null) == null, "Discover's On this PC cell shows a queued file's state");

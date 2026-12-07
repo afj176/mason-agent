@@ -18,8 +18,9 @@ queued, paused, needing attention, or finished within the last minute — and is
 downloads and ones finished more than a minute ago don't count). It is a 28 px pill:
 - while one runs or waits to start: a 44×4 accent bar and `Downloading <name> · <n>%` (that download's repository name
   and percent), followed by ` · +<k> more` when the button lists <k> other downloads;
-- otherwise, the first that applies: `Downloads · <n> paused`, `Downloads · <n> need attention` (`1 needs
-  attention`), `Ready · <name>` (the latest that finished within the minute).
+- otherwise, the first that applies (running always wins, as the chip above): `Downloads · 1 needs attention` /
+  `Downloads · <n> need attention`, then `Downloads · <n> paused` (`1 paused`, `2 paused`), then `Ready · <name>` (the
+  latest that finished within the minute).
 
 Clicking it opens the **Downloads flyout** (400 px wide, anchored under the button, right edges aligned), titled
 `Downloads` (14 px semibold), one row per download the button counts, 14 px apart: `<name> <quant>` (12 px semibold) with
