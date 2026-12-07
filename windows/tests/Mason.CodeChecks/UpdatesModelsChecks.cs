@@ -146,13 +146,19 @@ internal static class UpdatesModelsChecks
         using var mason = Process.Start(new ProcessStartInfo(Path.Combine(system, "PING.EXE"), "-n 4 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
         var path = Path.Combine(folder, "50% off", "install-and-relaunch.cmd");
         File.WriteAllText(path, CodeUpdates.RelaunchScript(setup, log, mason.Id, null), Encoding.ASCII);
-        using var run = Process.Start(new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true })!;
+        // The stand-in Setup asks Windows whether that process is still running at the moment it starts, so the check
+        // reads an exit state rather than comparing file times to the exit time.
+        var start = new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true };
+        start.Environment["MASON_FAKE_SETUP_WAITED"] = mason.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        bool waitedFor = !mason.HasExited;
+        using var run = Process.Start(start)!;
         await run.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token);
         await mason.WaitForExitAsync();
         var args = File.Exists(log + ".args") ? File.ReadAllText(log + ".args") : "";
         var exit = File.Exists(log + ".exit") ? File.ReadAllText(log + ".exit").Trim() : "";
-        check(args.StartsWith("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=" + log) && File.GetLastWriteTimeUtc(log + ".args") >= mason.ExitTime.ToUniversalTime().AddMilliseconds(-50),
-            "Relauncher: Setup runs only after Mason has exited, with the silent switches and the log path (a folder with % in it)");
+        var seen = File.Exists(log + ".waited") ? File.ReadAllText(log + ".waited").Trim() : "";
+        check(waitedFor && seen == "exited" && args.StartsWith("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=" + log),
+            $"Relauncher: Setup runs only after Mason has exited, with the silent switches and the log path (a folder with % in it) (Mason at Setup: {(seen.Length == 0 ? "not recorded" : seen)})");
         check(exit == "7", "Relauncher: Setup's exit code is written beside its log");
     }
 
@@ -161,6 +167,13 @@ internal static class UpdatesModelsChecks
     {
         var log = args.FirstOrDefault(a => a.StartsWith("/LOG=", StringComparison.Ordinal))?[5..];
         if (log != null) File.WriteAllText(log + ".args", string.Join(" ", args));
+        if (log != null && int.TryParse(Environment.GetEnvironmentVariable("MASON_FAKE_SETUP_WAITED"), out int pid))
+        {
+            string state;
+            try { using var waited = Process.GetProcessById(pid); state = waited.HasExited ? "exited" : "running"; }
+            catch (ArgumentException) { state = "exited"; }
+            File.WriteAllText(log + ".waited", state);
+        }
         return 7;
     }
 

@@ -130,6 +130,12 @@ internal static class LiveRunChecks
         }
         check(streamed, "streaming: every open tail of a list parses as a list, and a list cut at a blank line keeps its numbers");
 
+        // Chat figures: one line, a first-text time only when it was measured, no budget in the default view.
+        var measured = new AiChatResult("stop", 414, "stub", PromptTokens: 156, CompletionTokens: 103, RequestSeconds: 3.39, TimeToFirstTokenSeconds: 0.001);
+        check(measured.ChatFigures(2.14) == $"{103 / 3.39:0.0} tok/s · first text 2.1s · 103 tokens" && measured.ChatFigures(null) == $"{103 / 3.39:0.0} tok/s · 103 tokens"
+              && !measured.ChatFigures(null).Contains("first") && !measured.ChatFigures(2.14).Contains("prompt") && !measured.ChatFigures(2.14).Contains("context"),
+            $"chat figures: speed, the measured time from Send to the first text (left out when not measured) and tokens; the budget is not in the line ({measured.ChatFigures(2.14)})");
+
         // The chat reference panel opens only when the user opens something in it.
         check(!new ChatLibraryState().PreviewOpen && !ChatReference.Visible(false, 1600, false) && ChatReference.Visible(true, 1600, false)
               && !ChatReference.Visible(true, 900, false) && ChatReference.Visible(true, 900, true),

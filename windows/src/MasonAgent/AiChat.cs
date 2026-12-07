@@ -24,6 +24,16 @@ public sealed record AiChatResult(string FinishReason, int Characters, string? O
     public string PerformanceSummary => (GenerationTokensPerSecond is double speed ? $"{speed:0.0} tok/s generation" : CompletionTokens is int tokens && RequestSeconds is > 0 ? $"{tokens / RequestSeconds.Value:0.0} tok/s request average" : "Speed unavailable") +
         (TimeToFirstTokenSeconds is double first ? $" · first token {first:0.00}s" : "") +
         (CompletionTokens is int output ? $" · {output:N0} output tokens" : "");
+    /// <summary>
+    /// The one quiet line under a chat reply: speed, the time from Send to the first streamed text when it was measured,
+    /// and output tokens ("30.4 tok/s · first text 2.1s · 103 tokens"). The budget lives in its tooltip.
+    /// </summary>
+    public string ChatFigures(double? firstTextSeconds) => string.Join(" · ", new[]
+    {
+        GenerationTokensPerSecond is double speed ? $"{speed:0.0} tok/s" : CompletionTokens is int tokens && RequestSeconds is > 0 ? $"{tokens / RequestSeconds.Value:0.0} tok/s" : null,
+        firstTextSeconds is double first && first > 0 ? $"first text {first:0.0}s" : null,
+        CompletionTokens is int output ? $"{output:N0} tokens" : null,
+    }.Where(part => part != null));
 }
 public sealed class ChatNoFinalAnswerException() : IOException(ChatCompletionFeedback.NoFinalAnswerDetail);
 
