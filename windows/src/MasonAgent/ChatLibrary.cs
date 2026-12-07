@@ -52,7 +52,7 @@ public sealed class ChatConversation
 }
 
 /// <summary>
-/// The chat reference panel opens only when the user opens something in it ("Open in reference", an attachment, the
+/// The chat reference panel opens only when the user opens something in it (Open on a reply block, an attachment, the
 /// toggle). A reply with code or a table lists it there but never opens the panel, and a new window starts closed.
 /// </summary>
 public static class ChatReference

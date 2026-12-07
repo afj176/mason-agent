@@ -54,7 +54,7 @@ public sealed partial class MainWindow
     /// <summary>One step: its 30 px row, and what opens under it.</summary>
     static FrameworkElement StepRow(CodeSession session, CodeStep step, bool open, Action<string> openInChanges, Action<string, string> openTab)
     {
-        var chevron = new FontIcon { Glyph = open ? "" : "", FontSize = 9, Foreground = Resource("TextFillColorTertiaryBrush"), VerticalAlignment = VerticalAlignment.Center };
+        var chevron = new FontIcon { Glyph = open ? "" : "", FontSize = 9, Foreground = Hex("8A837A"), VerticalAlignment = VerticalAlignment.Center };
         var (glyphText, glyphBrush, glyphMono) = step.Kind switch
         {
             CodeStepKind.Read => ("◔", "TextFillColorTertiaryBrush", false),
@@ -169,7 +169,7 @@ public sealed partial class MainWindow
     {
         var list = new StackPanel { Padding = new Thickness(10, 6, 10, 6), Spacing = 2 };
         foreach (var line in lines.Take(40))
-            list.Children.Add(new TextBlock { Text = line, FontFamily = StepMono, FontSize = 11.5, Foreground = Resource("TextFillColorSecondaryBrush"), TextTrimming = TextTrimming.CharacterEllipsis, IsTextSelectionEnabled = true });
+            list.Children.Add(new TextBlock { Text = line, FontFamily = StepMono, FontSize = 11.5, Style = Token("MasonBodySecondary"), TextTrimming = TextTrimming.CharacterEllipsis, IsTextSelectionEnabled = true });
         if (lines.Count > 40) list.Children.Add(Muted((lines.Count - 40) + " more", 12));
         if (action is { } a) { var link = CodeLink(a.Label, (_, _) => a.Act()); link.FontSize = 12; link.Padding = new Thickness(0, 2, 0, 0); list.Children.Add(link); }
         return new Border { Child = list, Style = Token("MasonStepDetail") };
@@ -189,7 +189,7 @@ public sealed partial class MainWindow
         {
             var line = new Grid { Style = Token(row.Kind == '+' ? "MasonDiffAddedRow" : "MasonDiffRemovedRow") };
             line.ColumnDefinitions.Add(new() { Width = new GridLength(44) }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            var number = new TextBlock { Text = (row.After ?? row.Before)?.ToString() ?? "", FontFamily = StepMono, FontSize = 11.5, LineHeight = 20, Foreground = Resource("TextFillColorTertiaryBrush"), TextAlignment = TextAlignment.Right, Padding = new Thickness(0, 0, 10, 0) };
+            var number = new TextBlock { Text = (row.After ?? row.Before)?.ToString() ?? "", FontFamily = StepMono, FontSize = 11.5, LineHeight = 20, Foreground = Hex("8A837A"), TextAlignment = TextAlignment.Right, Padding = new Thickness(0, 0, 10, 0) };
             var text = new TextBlock { Text = row.Text.Replace("\t", "    "), FontFamily = StepMono, FontSize = 11.5, LineHeight = 20, TextWrapping = TextWrapping.NoWrap, IsTextSelectionEnabled = true };
             line.Children.Add(number); Grid.SetColumn(text, 1); line.Children.Add(text);
             AutomationProperties.SetName(line, (row.Kind == '+' ? "Added line " : "Removed line ") + (row.After ?? row.Before) + ": " + row.Text);

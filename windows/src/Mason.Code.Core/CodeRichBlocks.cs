@@ -574,7 +574,9 @@ public static class Mermaid
                     double x1 = rightward ? a.X + a.Width : a.X, y1 = a.Y + a.Height / 2, x2 = rightward ? b.X : b.X + b.Width, y2 = b.Y + b.Height / 2;
                     double mid = (x1 + x2) / 2;
                     points = Math.Abs(y1 - y2) < 1 ? [x1, y1, x2, y2] : [x1, y1, mid, y1, mid, y2, x2, y2];
-                    lines.Add(new(points, e.Label, (x1 + (Math.Abs(y1 - y2) < 1 ? x2 : mid)) / 2, y1 - 8, e.Dashed, e.Arrow));
+                    // A bent edge labels its own last run, so two edges leaving one box never stack their labels.
+                    bool straight = Math.Abs(y1 - y2) < 1;
+                    lines.Add(new(points, e.Label, straight ? (x1 + x2) / 2 : (mid + x2) / 2, (straight ? y1 : y2) - 8, e.Dashed, e.Arrow));
                 }
                 else
                 {

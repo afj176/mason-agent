@@ -178,7 +178,7 @@ public sealed class CodeTab
     public string ViewMode { get; set; } = "";
     public string? DisplayTitle { get; set; }
     [JsonIgnore] public string Key => Kind + ":" + Target;
-    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background", "run" => DisplayTitle ?? "Background run", "roles" => "Model roles", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "answer" => "Answer", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
+    [JsonIgnore] public string Title => Kind switch { "changes" => "Changes", "context" => "Context", "plan" => "Plan & map", "tasks" => "Background", "run" => DisplayTitle ?? "Background run", "roles" => "Model roles", "experiment" => "Experiment patch", "harness" => "Project settings", "delivery" => "Git delivery", "git" => "Repository", "answer" => "Answer", "visual" => DisplayTitle ?? "Preview", "web" => DisplayTitle ?? new Uri(Target).Authority, _ => System.IO.Path.GetFileName(Target) };
 }
 public enum CodeWorkspaceView { Workbench, Review, Notebook }
 

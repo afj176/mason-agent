@@ -46,6 +46,7 @@ public sealed partial class MainWindow
             if (model.Kind == "context") { host.Content = CodeContextViewer(session, entry, save, open); return entry; }
             if (model.Kind == "git") { host.Content = CodeGitViewer(session, entry, open); return entry; }
             if (model.Kind is "web" or "site") { BuildCodeBrowser(entry, host, model, scope, save, open, session, attach); return entry; }
+            if (model.Kind == "visual") { BuildVisualPreview(entry, host, session, model, save, open, scope); return entry; }
             if (model.Kind == "changes")
             {
                 string revision = "", selected = "";

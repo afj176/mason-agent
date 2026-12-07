@@ -457,7 +457,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
         Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
         // The composer's hint (steps-and-rewind.md §4): Esc Esc in an empty box opens Rewind to here.
-        rewindHint = new TextBlock { Text = "Esc Esc to rewind", FontSize = 11, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
+        rewindHint = new TextBlock { Text = "Esc Esc to rewind", FontSize = 11, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
         Grid.SetColumn(rewindHint, 3); composerTools.Children.Add(rewindHint);
         void ShowRewindHint() => rewindHint.Visibility = draft.Text.Length == 0 && codeOperation == null && session?.Turns.Any(t => t.Role == "user") == true ? Visibility.Visible : Visibility.Collapsed;
         draft.TextChanged += (_, _) => ShowRewindHint();
@@ -843,7 +843,8 @@ public sealed partial class MainWindow
         }
         changesTab=PanelTab("Changes","changes");previewTab=PanelTab("Preview","preview");filesPanelTab=PanelTab("Files","files");
         changesTab.Click+=(_,_)=>OpenPanel("changes");
-        previewTab.Click+=async(_,_)=>await OpenWebsite();
+        previewTab.Click+=async(_,_)=>{if(session!=null&&(session.Tabs.Any(t=>t.Kind=="visual")||PreviewItems(session.Turns.Where(t=>t.Role=="assistant").Select(t=>t.Text)).Count>0))OpenPreview(null);else await OpenWebsite();};
+        replyWorkspace=()=>session?.Workspace;openReplyFile=OpenReplyFile;
         filesPanelTab.Click+=(_,_)=>OpenPanel("files");
         var panelTabs=Row(changesTab,previewTab,filesPanelTab);panelTabs.Spacing=4;panelTabs.VerticalAlignment=VerticalAlignment.Center;
         surfaceHeader.Children.Add(panelTabs);
@@ -881,7 +882,7 @@ public sealed partial class MainWindow
             changesTab.Content=toGo>0?"Changes "+toGo:"Changes";
             SetTab(changesTab,panelMode=="changes");SetTab(filesPanelTab,panelMode=="files");
             var selectedTab=session==null?null:(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??session.Tabs.FirstOrDefault(t=>t.Key==session.SelectedTab)??session.Tabs.FirstOrDefault();
-            bool onPreview=panelMode=="tab"&&selectedTab?.Kind is "site" or "web";SetTab(previewTab,onPreview);
+            bool onPreview=panelMode=="tab"&&selectedTab?.Kind is "site" or "web" or "visual";SetTab(previewTab,onPreview);
             bool these=changesPanel.Scope==CodeChangeScope.ThisRun;undoAll.Content=these?"Undo these":"Undo all";keepAll.Content=these?"Keep these":"Keep all";
             int listedToGo=changesPanel.Listed.Count(c=>c.Decision==null&&!c.Restored);
             undoAll.Visibility=keepAll.Visibility=panelMode=="changes"&&toGo>0&&changesPanel.Scope!=CodeChangeScope.NotCommitted&&listedToGo>0?Visibility.Visible:Visibility.Collapsed;
@@ -891,7 +892,7 @@ public sealed partial class MainWindow
             surfaceHome.Content=null;
             foreach(var tab in owner.Tabs.ToArray())
             {
-                if(tab.Kind is "site" or "web" && onPreview && owner.Tabs.Count==1)continue;
+                if(tab.Kind is "site" or "web" or "visual" && onPreview && owner.Tabs.Count==1)continue;
                 bool selected=tab.Key==selectedTab?.Key;
                 surfaceShelf.Children.Add(ShelfChip(tab.Title,selected,()=>{owner.SelectedTab=tab.Key;RenderTabs();Save();},()=>CloseViewerTab(tab)));
             }
@@ -1125,11 +1126,37 @@ public sealed partial class MainWindow
         extraCaptures.Add(("code-steps", () =>
         {
             CaptureViewer(null); if (session == null) return;
-            var latest = session.Turns.LastOrDefault(t => t.Role == "user");
-            if (latest != null) { workedOpen.Add(latest.FirstActivity); workedViews.Remove(latest.FirstActivity); RenderTranscript(); }
-            ShowLatestCard();
+            var latest = session.Turns.LastOrDefault(t => t.Role == "user" && t.Edits.Count > 0) ?? session.Turns.LastOrDefault(t => t.Role == "user");
+            if (latest == null) return;
+            workedOpen.Add(latest.FirstActivity); workedViews.Remove(latest.FirstActivity); RenderTranscript();
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (!workedViews.TryGetValue(latest.FirstActivity, out var worked)) return;
+                followTail = false; transcriptScroll.UpdateLayout();
+                var top = worked.Item2.TransformToVisual(transcript).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+                transcriptScroll.ChangeView(null, Math.Max(0, top - 120), null, true);
+            });
         }));
         extraCaptures.Add(("code-notes", () => { CaptureViewer(null); notesTray.Open(); }));
+        // Rich replies (rich-replies.md, boards V1–V3): a reply with a table, a chart, a diagram and code, then Preview open on the chart.
+        const string RichSample = "Most revenue is from mugs and prints:\n\n| Product | Orders | Revenue |\n| --- | ---: | ---: |\n| Mugs | 412 | $8,240 |\n| Prints | 236 | $7,080 |\n| Totes | 151 | $2,265 |\n| Stickers | 980 | $1,960 |\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Revenue by month\",\"unit\":\"$\",\"x\":[\"Jan\",\"Feb\",\"Mar\",\"Apr\",\"May\",\"Jun\",\"Jul\",\"Aug\",\"Sep\",\"Oct\"],\"series\":[{\"name\":\"Revenue\",\"values\":[3100,2800,3500,4200,3900,4600,5100,4800,5600,6100]}]}\n```\n\nHow an order flows:\n\n```mermaid\nflowchart LR\n  A[Cart] --> B{Paid?}\n  B -->|yes| C[Ship]\n  B -->|no| D[Remind]\n```\n\nPages come from `catalog`:\n\n```python path=catalog.py:1-6\ndef catalog(items, limit=12, offset=0, cursor=None):\n    if cursor is not None:\n        if cursor not in items:\n            raise ValueError(\"Invalid cursor\")\n        offset = items.index(cursor) + 1\n    return items[offset:offset + limit]\n```";
+        void RichCapture()
+        {
+            CaptureViewer(null); if (session == null) return;
+            if (!session.Turns.Any(t => t.Text == RichSample))
+            {
+                session.Turns.Add(new CodeTurn { Role = "user", Text = "Where does the shop's revenue come from?", FirstActivity = session.Activities.Count });
+                session.Turns.Add(new CodeTurn { Role = "assistant", Text = RichSample, FirstActivity = session.Activities.Count });
+            }
+            RenderTranscript();
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
+        }
+        extraCaptures.Add(("code-rich", RichCapture));
+        extraCaptures.Add(("code-preview", () =>
+        {
+            RichCapture();
+            if (session != null && PreviewItems([RichSample]).FirstOrDefault(i => i.Kind == "chart") is { } chart) { OpenPreview(chart.Key); ShowingInPreview(chart.Key); }
+        }));
         // live-runs.md: a run mid-stream, drawn by the same live views a run uses (thinking; text streaming; a tool row working).
         StackPanel? livePreviewPanel = null;
         void LivePreview(int stage)
@@ -1938,7 +1965,7 @@ public sealed partial class MainWindow
                 bool hasChecks = plan is { Checks.Count: > 0 } || request.TestProof != null || request.PageChecks.Count > 0;
                 if (!hasChecks && size.Files == 0) return;
                 var result = CodeCheckWords.ResultFor(plan, request.PageChecks, request.TestProof, latest ? owner.State : "Completed", latest ? owner.Detail : "", false, keep, size, request.TriedOk);
-                string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeCheckWords.Text(result) + "|" + CodeChangeDecisions.ToGo(owner);
+                string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeCheckWords.Text(result) + "|" + CodeChangeDecisions.ToGo(owner) + "|" + string.Join(",", runChanges.Select(c => c.Path + c.AfterHash));
                 if (!resultCards.TryGetValue(request, out var cached) || cached.Key != key)
                 {
                     Func<string, Task>? act = latest ? name => CardAction(owner, request, result, name) : null;
@@ -1953,7 +1980,9 @@ public sealed partial class MainWindow
                         {
                             var text = "Not quite: " + row.What.TrimEnd('.') + " — ";
                             draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
-                        }));
+                        }),
+                        runChanges.Select(c => { var s = CodeChangeDecisions.Size(owner, [c]); return (c.Path.Replace('\\', '/'), s.Added, s.Removed); }).ToList(),
+                        path => OpenTab("file", path, true));
                     resultCards[request] = cached = (key, card);
                 }
                 desired.Add(cached.View);
@@ -2085,10 +2114,25 @@ public sealed partial class MainWindow
         void OpenTextArtifact(ChatArtifact artifact)
         {
             if (session == null) return;
-            // Generated fenced text is inspected as a local native document; it is never executed.
+            // Every Open in a reply goes to Preview (rich-replies.md §6), which then shows that block.
+            if (artifact.Kind is "chart" or "table" or "diagram" or "html") { OpenPreview(BlockKey(artifact.Kind, artifact.Content)); return; }
             var entry = new CodeTab { Kind = "answer", Target = artifact.Content };
             OpenTab(entry.Kind, entry.Target, true);
         }
+        // The side panel's Preview tab, on one block of a reply (or what it showed last).
+        void OpenPreview(string? key)
+        {
+            if (session == null) return;
+            var tab = session.Tabs.FirstOrDefault(t => t.Kind == "visual");
+            if (tab != null && key != null) tab.Location = key;
+            OpenTab("visual", "preview", true);
+            tab ??= session.Tabs.FirstOrDefault(t => t.Kind == "visual");
+            if (tab != null && key != null && tab.Location != key) tab.Location = key;
+            if (viewerEntries.TryGetValue("visual:preview", out var shown)) shown.Refresh?.Invoke();
+            RenderSurfaceHeader(); Save();
+        }
+        // A file a reply names: its viewer tab (the line is not scrolled to yet).
+        void OpenReplyFile(string path, int? line) => OpenTab("file", path, true);
         // "Open in Changes" under an edit step: the Changes panel on that file, in a scope that lists it.
         void OpenInChanges(string path)
         {

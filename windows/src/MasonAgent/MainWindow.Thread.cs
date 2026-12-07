@@ -103,7 +103,7 @@ public sealed partial class MainWindow
     /// </summary>
     const double NarrowCardWidth = 600;
 
-    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox)
+    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox, IReadOnlyList<(string Path, int Added, int Removed)>? files = null, Action<string>? openFile = null)
     {
         var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 14, 12) };
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -172,6 +172,25 @@ public sealed partial class MainWindow
             card.Children.Add(new Border { Child = rows, Style = Token("MasonCardSection") });
         }
 
+        // rich-replies.md §7: each file the run changed, its size, and Open.
+        if (files is { Count: > 0 } && openFile != null)
+        {
+            var list = new StackPanel { Padding = new Thickness(14, 4, 14, 4) };
+            foreach (var file in files.Take(12))
+            {
+                var line = new Grid { ColumnSpacing = 10, MinHeight = 28 };
+                line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                line.Children.Add(new TextBlock { Text = file.Path, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+                var size = ChangeSize(1, file.Added, file.Removed, withFiles: false); Grid.SetColumn(size, 1); size.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(size);
+                var path = file.Path;
+                var open = CodeLink("Open", (_, _) => openFile(path)); open.FontSize = 12; open.Padding = new Thickness(0); open.VerticalAlignment = VerticalAlignment.Center;
+                AutomationProperties.SetName(open, "Open " + path);
+                Grid.SetColumn(open, 2); line.Children.Add(open);
+                list.Children.Add(line);
+            }
+            if (files.Count > 12) list.Children.Add(new TextBlock { Text = (files.Count - 12) + " more in Changes", Style = Token("MasonCaptionTertiary"), Margin = new Thickness(0, 2, 0, 4) });
+            card.Children.Add(new Border { Child = list, Style = Token("MasonCardSection") });
+        }
         if (act != null && result.Actions.Length > 0)
         {
             var footer = new Grid { ColumnSpacing = 8 };
