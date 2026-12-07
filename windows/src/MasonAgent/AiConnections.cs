@@ -176,8 +176,10 @@ public sealed partial class LocalAiClient : IDisposable
     const int MaxBytes = 1_048_576;
     readonly HttpClient http;
 
-    public LocalAiClient() : this(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { }
-    public LocalAiClient(HttpMessageHandler handler) => http = new(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    public LocalAiClient() : this(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { transport = "network"; }
+    public LocalAiClient(HttpMessageHandler handler) { http = new(handler) { Timeout = Timeout.InfiniteTimeSpan }; transport = "handler:" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(handler); }
+    /// <summary>Which transport answers: measurements are only reused for the same one.</summary>
+    readonly string transport;
 
     public static Uri ValidateEndpoint(string value)
     {

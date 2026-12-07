@@ -21,12 +21,20 @@ public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel review
     public async Task<CodeVisualVerdict> JudgePage(string request, IReadOnlyList<string> unverified, DesktopFrame frame, CancellationToken ct)
     {
         var judge = await Judge(ct) ?? throw new InvalidOperationException(CodeVisualCheck.NoJudge);
-        return await Invoke("Visual verifier", judge, () => judge.JudgePage(request, unverified, frame, ct), ct);
+        return await Invoke("Visual verifier", judge, () => judge.JudgePage(request, unverified, frame, ct), ct,"Looking at the page");
     }
     readonly Dictionary<string,int> calls=new(StringComparer.Ordinal);
     public bool Enabled => inspectBrowserFrames;
     public string VisualModel => visual.ModelIdentity;
-    async Task<T> Invoke<T>(string role,CodeLocalModel model,Func<Task<T>> work,CancellationToken ct)
+    async Task<T> Invoke<T>(string role,CodeLocalModel model,Func<Task<T>> work,CancellationToken ct,string? label=null)
+    {
+        // A secondary call shows as a named live row with its time (live-runs.md); a step shows its own thinking and text.
+        var sink=label==null?null:CodeLive.Sink.Value;
+        sink?.ModelCallStarted(role,label);
+        try{return await InvokeCore(role,model,work,ct);}
+        finally{sink?.ModelCallEnded(role);}
+    }
+    async Task<T> InvokeCore<T>(string role,CodeLocalModel model,Func<Task<T>> work,CancellationToken ct)
     {
         // B7: one request at a time on the GPU across the app, the CLI and background runs; the foreground goes first.
         progress?.Invoke("Waiting for "+role+" · "+model.ModelIdentity);
@@ -50,28 +58,42 @@ public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel review
     public Task<CodeContextUsage> Measure(IReadOnlyList<CodeMessage> messages,bool digest,CancellationToken ct)=>
         Invoke("Context",implementer,()=>implementer.Measure(messages,digest,ct),ct);
     public Task<CodeDigest> Summarize(IReadOnlyList<CodeMessage> messages,CancellationToken ct)=>
-        Invoke("Context",implementer,()=>implementer.Summarize(messages,ct),ct);
+        Invoke("Context",implementer,()=>implementer.Summarize(messages,ct),ct,"Compacting the conversation");
     public Task<CatalogSpec> ExtractCatalog(string request,CancellationToken ct)=>
-        Invoke("Implementer",implementer,()=>implementer.ExtractCatalog(request,ct),ct);
+        Invoke("Implementer",implementer,()=>implementer.ExtractCatalog(request,ct),ct,"Reading the request");
     public Task<bool> ArgumentsInterchangeable(string request,ExampleProbe example,bool sourceSymmetric,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.ArgumentsInterchangeable(request,example,sourceSymmetric,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.ArgumentsInterchangeable(request,example,sourceSymmetric,ct),ct,"Having the reviewer check an example");
     public Task<List<AcceptanceCheck>> PlanAcceptance(string request,string[] units,CodeFiles inventory,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.PlanAcceptance(request,units,inventory,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.PlanAcceptance(request,units,inventory,ct),ct,"Checking the request");
     public Task<ReviewFinding[]> ReviewChanges(string request,IReadOnlyList<ReviewSource> sources,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.ReviewChanges(request,sources,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.ReviewChanges(request,sources,ct),ct,"Having the reviewer read the changes");
     public Task<ReviewPrediction> Predict(ReviewFinding finding,IReadOnlyDictionary<string,AcceptanceCheck> cases,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.Predict(finding,cases,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.Predict(finding,cases,ct),ct,"Having the reviewer check a finding");
     public Task<WorkerFinding[]> Investigate(string question,CodeFile[] files,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.Investigate(question,files,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.Investigate(question,files,ct),ct,"Having the reviewer look into it");
     public Task<ComputerAction> ChooseAction(string task,ComputerObservation observation,IReadOnlyList<string> history,CancellationToken ct)=>
-        Invoke("Browser verifier",visual,()=>visual.ChooseAction(task,observation,history,ct),ct);
+        Invoke("Browser verifier",visual,()=>visual.ChooseAction(task,observation,history,ct),ct,"Trying the page in a browser");
     public Task<BrowserScenario[]> DesignReview(string request,string path,ComputerObservation observation,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.DesignReview(request,path,observation,ct),ct);
+        Invoke("Reviewer",reviewer,()=>reviewer.DesignReview(request,path,observation,ct),ct,"Having the reviewer look at the page");
     public Task<PixelDecision> See(string task,DesktopFrame frame,bool observeOnly,CancellationToken ct)=>
-        Invoke("Visual verifier",visual,()=>visual.See(task,frame,observeOnly,ct),ct);
+        Invoke("Visual verifier",visual,()=>visual.See(task,frame,observeOnly,ct),ct,"Looking at the page");
 }
 
-public sealed partial class CodeLocalModel { public string ModelIdentity => profile.Model; internal Guid ProfileId=>profile.Id; internal void RouteTo(AiEndpointProfile next){if(next.Id!=profile.Id)throw new InvalidOperationException("Role identity changed.");profile=next;} }
+public sealed partial class CodeLocalModel
+{
+    public string ModelIdentity => profile.Model; internal Guid ProfileId=>profile.Id;
+    internal void RouteTo(AiEndpointProfile next){if(next.Id!=profile.Id)throw new InvalidOperationException("Role identity changed.");profile=next;lock(serverGate)server=null;}
+    // The server's identity and controls (/v1/models, /props), read once per run (live-runs.md) and again after a minute
+    // or after a failed request. Each step's model call no longer asks twice.
+    readonly object serverGate=new(); (ChatServerInfo Info,DateTime At)? server;
+    async Task<ChatServerInfo> Server(LocalAiClient client,CancellationToken ct)
+    {
+        lock(serverGate)if(server is {} known && DateTime.UtcNow-known.At<TimeSpan.FromMinutes(1))return known.Info;
+        var info=await client.ChatServer(profile,key,ct).ConfigureAwait(false);
+        lock(serverGate)server=(info,DateTime.UtcNow);
+        return info;
+    }
+}
 
 public static class ModelTrace
 {

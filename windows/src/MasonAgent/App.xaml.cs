@@ -39,7 +39,7 @@ public partial class App : Application
             // The theme palette goes in before Styles/Mason.xaml, whose styles use its keys; both before the first window.
             ThemePalette.Install(Mason.Code.ThemeFamilies.Saved(Store.Root));
             Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("ms-appx:///Styles/Mason.xaml") });
-            var main = new MainWindow(); window = main; main.Activate(); if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 } capture) main.DispatcherQueue.TryEnqueue(async () => await main.CaptureForReview(capture)); }
+            var main = new MainWindow(); window = main; main.Activate(); if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 } capture) main.DispatcherQueue.TryEnqueue(async () => await main.CaptureForReview(capture)); else if (Environment.GetEnvironmentVariable("MASON_LIVE_DEMO") is "chat" or "code") main.DispatcherQueue.TryEnqueue(async () => await main.LiveDemo(Environment.GetEnvironmentVariable("MASON_LIVE_DEMO")!)); }
         catch (Exception error) { Directory.CreateDirectory(Store.Root); File.WriteAllText(Path.Combine(Store.Root, "crash.txt"), error.ToString()); throw; }
     }
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);

@@ -1,0 +1,459 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+
+namespace Mason.Code;
+
+/// <summary>
+/// What a model call reports while it streams (live-runs.md): text, reasoning, the moment a tool call's name arrives
+/// and the running size of its arguments. Calls come from the stream's thread, never the UI thread.
+/// </summary>
+public interface ICodeLiveSink
+{
+    /// <summary>A model call begins. <paramref name="label"/> names a secondary call ("Checking the request"); null for a step.</summary>
+    void ModelCallStarted(string purpose, string? label = null);
+    void ModelCallEnded(string purpose);
+    void Reasoning(string delta);
+    void Text(string delta);
+    void ToolCallStarted(string name);
+    /// <summary>The tool call's arguments so far: its path when known, and the size of its largest text.</summary>
+    void ToolArgs(string? path, int characters, int lines);
+}
+
+/// <summary>The sink for the current run; it flows through async calls into every model call the run makes.</summary>
+public static class CodeLive
+{
+    public static readonly AsyncLocal<ICodeLiveSink?> Sink = new();
+}
+
+public enum CodeLiveKind { Ready, Thinking, Text, Tool, Check }
+
+/// <summary>One row of a live turn, copied out for the UI or the terminal.</summary>
+public sealed record CodeLiveView(int Id, CodeLiveKind Kind, string Label, string Text, double Seconds, bool Done, bool Failed, int? TurnIndex, Guid? Activity)
+{
+    /// <summary>The words on the row: "Thinking · 12s" while live, "Thought for 12s" when done; tool and check labels as they are.</summary>
+    public string Caption => Kind switch
+    {
+        CodeLiveKind.Thinking => Done ? "Thought for " + CodeLiveTurn.Elapsed(Math.Max(1, Seconds)) : "Thinking · " + CodeLiveTurn.Elapsed(Seconds),
+        CodeLiveKind.Ready => Done ? "Ready" : "Getting ready · " + CodeLiveTurn.Elapsed(Seconds),
+        _ => Done ? Label : Label + " · " + CodeLiveTurn.Elapsed(Seconds)
+    };
+}
+
+/// <summary>
+/// The live turn: an ordered, append-only list of items with stable ids (live-runs.md). Text is never cleared; a tool
+/// call or a new model call closes the open text item, which stays. Thread-safe: the stream writes, the UI reads snapshots.
+/// </summary>
+public sealed class CodeLiveTurn : ICodeLiveSink
+{
+    sealed class Item
+    {
+        public int Id; public CodeLiveKind Kind; public string Label = ""; public readonly StringBuilder Text = new();
+        public long Started; public long? Ended; public bool Failed; public int? TurnIndex;
+        public string Tool = ""; public string? Path; public int Characters, Lines; public CodeActivity? Activity;
+    }
+    readonly object gate = new();
+    readonly List<Item> items = [];
+    readonly CodeThinkSplitter think = new();
+    int nextId = 1, seenActivities, seenTurns;
+    long version;
+    static long Now => Stopwatch.GetTimestamp();
+    static double Seconds(long from, long to) => (to - from) / (double)Stopwatch.Frequency;
+
+    /// <summary>Starts a live turn for a session whose activities and turns before now belong to earlier requests.</summary>
+    public CodeLiveTurn(int activities = 0, int turns = 0, bool ready = true)
+    {
+        seenActivities = activities; seenTurns = turns; FirstTurn = turns;
+        if (ready) lock (gate) Add(CodeLiveKind.Ready, "Getting ready");
+    }
+    /// <summary>The number of turns before this run: replies at or after it are this live turn's.</summary>
+    public int FirstTurn { get; }
+    /// <summary>Bumped on every change, so a frame tick can skip a redraw when nothing moved.</summary>
+    public long Version { get { lock (gate) return version; } }
+    /// <summary>Whole seconds, "12s" or "1m 05s".</summary>
+    public static string Elapsed(double seconds) { int s = Math.Max(0, (int)seconds); return s < 60 ? s + "s" : $"{s / 60}m {s % 60:00}s"; }
+
+    Item Add(CodeLiveKind kind, string label, string tool = "")
+    {
+        var item = new Item { Id = nextId++, Kind = kind, Label = label, Started = Now, Tool = tool };
+        items.Add(item); version++; return item;
+    }
+    Item? Open(CodeLiveKind kind) => items.LastOrDefault(i => i.Kind == kind && i.Ended == null);
+    void End(Item? item, bool failed = false) { if (item == null || item.Ended != null) return; item.Ended = Now; item.Failed = failed; version++; }
+    void EndReady() => End(Open(CodeLiveKind.Ready));
+    void CloseStreaming() { End(Open(CodeLiveKind.Thinking)); End(Open(CodeLiveKind.Text)); }
+
+    public void ModelCallStarted(string purpose, string? label = null)
+    {
+        lock (gate)
+        {
+            FlushThink(); CloseStreaming();
+            // A tool call the engine never ran (its response was rejected) ends here.
+            foreach (var orphan in items.Where(i => i.Kind == CodeLiveKind.Tool && i.Activity == null && i.Ended == null).ToList()) End(orphan, failed: true);
+            if (label != null && !items.Any(i => i.Kind == CodeLiveKind.Check && i.Ended == null)) Add(CodeLiveKind.Check, label, "model:" + purpose);
+            version++;
+        }
+    }
+    public void ModelCallEnded(string purpose)
+    {
+        lock (gate)
+        {
+            FlushThink(); CloseStreaming();
+            End(items.LastOrDefault(i => i.Kind == CodeLiveKind.Check && i.Tool == "model:" + purpose && i.Ended == null));
+        }
+    }
+    public void Reasoning(string delta)
+    {
+        if (delta.Length == 0) return;
+        lock (gate) AppendReasoning(delta);
+    }
+    void AppendReasoning(string delta)
+    {
+        EndReady();
+        var item = Open(CodeLiveKind.Thinking);
+        if (item == null) { End(Open(CodeLiveKind.Text)); item = Add(CodeLiveKind.Thinking, "Thinking"); }
+        item.Text.Append(delta); version++;
+    }
+    public void Text(string delta)
+    {
+        if (delta.Length == 0) return;
+        lock (gate)
+        {
+            foreach (var (reasoning, part) in think.Split(delta))
+            {
+                if (part.Length == 0) continue;
+                if (reasoning) { AppendReasoning(part); continue; }
+                EndReady(); End(Open(CodeLiveKind.Thinking));
+                var item = Open(CodeLiveKind.Text);
+                // Leading blank space never opens a text item of its own.
+                if (item == null) { if (string.IsNullOrWhiteSpace(part)) continue; item = Add(CodeLiveKind.Text, ""); part.TrimStart('\r', '\n'); }
+                item.Text.Append(item.Text.Length == 0 ? part.TrimStart('\r', '\n') : part); version++;
+            }
+        }
+    }
+    void FlushThink() { foreach (var (reasoning, part) in think.Flush()) if (part.Length > 0) { if (reasoning) AppendReasoning(part); else Text(part); } }
+    public void ToolCallStarted(string name)
+    {
+        lock (gate)
+        {
+            EndReady(); CloseStreaming();
+            Add(CodeLiveKind.Tool, CodeLiveLabels.For(name, null, null, 0), name);
+        }
+    }
+    public void ToolArgs(string? path, int characters, int lines)
+    {
+        lock (gate)
+        {
+            var item = items.LastOrDefault(i => i.Kind == CodeLiveKind.Tool && i.Activity == null && i.Ended == null);
+            if (item == null) return;
+            if (path != null) item.Path = path;
+            item.Characters = Math.Max(item.Characters, characters); item.Lines = Math.Max(item.Lines, lines);
+            var label = CodeLiveLabels.For(item.Tool, item.Path, null, item.Lines);
+            if (label != item.Label) { item.Label = label; version++; }
+        }
+    }
+
+    /// <summary>A tool call that has no activity (Chat's tools) finished: its row turns ✓ or ✗ with these words.</summary>
+    public void ToolFinished(bool failed, string? label = null)
+    {
+        lock (gate)
+        {
+            var item = items.LastOrDefault(i => i.Kind == CodeLiveKind.Tool && i.Activity == null && i.Ended == null)
+                ?? Add(CodeLiveKind.Tool, label ?? "Tool");
+            if (label != null) item.Label = label;
+            End(item, failed);
+        }
+    }
+    /// <summary>
+    /// Reads what the engine recorded since the last call: each new activity becomes (or links to) a tool or check row,
+    /// and each new reply links to the text item it was streamed as. Call on the engine's thread.
+    /// </summary>
+    public void Sync(IReadOnlyList<CodeActivity> activities, IReadOnlyList<CodeTurn> turns)
+    {
+        lock (gate)
+        {
+            for (; seenActivities < activities.Count; seenActivities++)
+            {
+                var activity = activities[seenActivities];
+                if (activity.Tool is "model_response" or "completion_check") continue;
+                var streamed = items.LastOrDefault(i => i.Kind == CodeLiveKind.Tool && i.Activity == null && i.Tool == activity.Tool && i.Ended == null);
+                EndReady();
+                // A secondary model call's row hands over to the activity it belongs to.
+                End(items.LastOrDefault(i => i.Kind == CodeLiveKind.Check && i.Activity == null && i.Ended == null && i.Tool.StartsWith("model:", StringComparison.Ordinal)));
+                var item = streamed ?? Add(CodeLiveLabels.IsTool(activity.Tool) ? CodeLiveKind.Tool : CodeLiveKind.Check, "", activity.Tool);
+                item.Activity = activity;
+                item.Label = CodeLiveLabels.For(activity, item.Lines);
+                version++;
+            }
+            // A reply's turn can be added before its words are final, so unlinked replies are matched again on each sync.
+            for (int at = seenTurns; at < turns.Count; at++)
+            {
+                if (turns[at].Role != "assistant" || items.Any(i => i.TurnIndex == at)) continue;
+                var words = turns[at].Text.Trim();
+                var text = items.LastOrDefault(i => i.Kind == CodeLiveKind.Text && i.TurnIndex == null && i.Text.ToString().Trim() == words);
+                if (text != null && words.Length > 0) { text.TurnIndex = at; version++; }
+            }
+        }
+    }
+    /// <summary>Design review captures only: moves every row's clock back, as if the turn had been working that long.</summary>
+    public void Backdate(double seconds)
+    {
+        long ticks = (long)(seconds * Stopwatch.Frequency);
+        lock (gate) { foreach (var item in items) { item.Started -= ticks; if (item.Ended != null) item.Ended -= ticks; } version++; }
+    }
+    /// <summary>The run ended: every open row stops its clock.</summary>
+    public void Finish()
+    {
+        lock (gate)
+        {
+            FlushThink();
+            foreach (var item in items) if (item.Ended == null) { item.Ended = Now; item.Failed = item.Activity is { } a ? Failed(a) : item.Kind == CodeLiveKind.Tool; }
+            version++;
+        }
+    }
+    static bool Failed(CodeActivity a) => a.State is "Failed" or "Denied" or "Interrupted";
+    public IReadOnlyList<CodeLiveView> Snapshot()
+    {
+        lock (gate)
+        {
+            long now = Now;
+            return items.Select(i =>
+            {
+                bool done = i.Ended != null, failed = i.Failed;
+                // A linked row follows its activity: ✓ or ✗ the moment the engine records the result.
+                // Its clock stops the first time it is seen finished, so a finished row does not keep counting.
+                if (i.Activity is { } a && !done && a.State is not ("Pending" or "Running")) { i.Ended = now; i.Failed = Failed(a); done = true; failed = i.Failed; version++; }
+                double seconds = Seconds(i.Started, i.Ended ?? now);
+                string label = i.Activity is { } linked && done ? CodeLiveLabels.Done(linked, i.Label) : i.Label;
+                return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id);
+            }).ToList();
+        }
+    }
+    /// <summary>The phrase for the one activity line: the phase of the newest live row (Getting ready, Thinking, Writing,
+    /// Working, or a check such as "Checking the request"), never a copy of a tool row.</summary>
+    public string Phrase()
+    {
+        lock (gate)
+        {
+            var open = items.LastOrDefault(i => i.Ended == null && !(i.Activity is { } a && a.State is not ("Pending" or "Running")));
+            return open?.Kind switch
+            {
+                CodeLiveKind.Ready => "Getting ready",
+                CodeLiveKind.Thinking => "Thinking",
+                CodeLiveKind.Text => "Writing",
+                // A tool row already says what it does and how long; the line under the turn only names the phase.
+                CodeLiveKind.Check => open.Label,
+                _ => "Working"
+            };
+        }
+    }
+}
+
+/// <summary>Moves &lt;think&gt;…&lt;/think&gt; out of answer text, across chunk boundaries.</summary>
+public sealed class CodeThinkSplitter
+{
+    const string Open = "<think>", Close = "</think>";
+    bool inside; string held = "";
+    public IEnumerable<(bool Reasoning, string Text)> Split(string delta)
+    {
+        var text = held + delta; held = ""; var output = new List<(bool, string)>(); int at = 0;
+        while (at < text.Length)
+        {
+            string tag = inside ? Close : Open;
+            int found = text.IndexOf(tag, at, StringComparison.Ordinal);
+            if (found >= 0) { output.Add((inside, text[at..found])); at = found + tag.Length; inside = !inside; continue; }
+            // Hold back a tail that could be the start of the tag.
+            int keep = 0;
+            for (int n = Math.Min(tag.Length - 1, text.Length - at); n > 0; n--) if (tag.StartsWith(text[^n..], StringComparison.Ordinal)) { keep = n; break; }
+            output.Add((inside, text[at..^keep])); held = text[^keep..]; if (keep == 0) held = ""; break;
+        }
+        return output;
+    }
+    public IEnumerable<(bool Reasoning, string Text)> Flush() { var rest = held; held = ""; return rest.Length == 0 ? [] : [(inside, rest)]; }
+}
+
+/// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>
+public static class CodeLiveLabels
+{
+    public static bool IsTool(string tool) => tool is not ("acceptance_checks" or "test_proof" or "independent_review" or "independent_source_review" or "context_compaction" or "commit_run" or "browser_load")
+        && !tool.StartsWith("workflow_", StringComparison.Ordinal) && tool != CodeVisualCheck.Tool;
+    static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
+    public static string For(string tool, string? path, string? command, int lines)
+    {
+        string target = path is { Length: > 0 } ? " " + path : "";
+        return tool switch
+        {
+            "create_file" or "replace_file" or "write_file" => "Writing" + (target.Length > 0 ? target : " a file") + Lines(lines),
+            "edit_file" or "apply_edits" or "undo_part" => "Editing" + (target.Length > 0 ? target : " a file") + Lines(lines),
+            "read_file" or "open_file" => "Reading" + (target.Length > 0 ? target : " a file"),
+            "list_files" => "Listing" + (target.Length > 0 && path != "." ? target : " files"),
+            "search_text" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
+            "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
+            "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
+            "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
+            "acceptance_checks" or "verify_acceptance" => "Checking the requested features",
+            "test_proof" => "Running the tests",
+            "independent_review" or "independent_source_review" => "Having the reviewer read the changes",
+            "context_compaction" => "Compacting the conversation",
+            "commit_run" => "Committing the run",
+            "browser_load" => "Opening the page in a browser",
+            "delegate_task" => "Handing part of the work to a helper",
+            "ask_user" => "Asking you",
+            _ when tool == CodeVisualCheck.Tool => "Looking at the page",
+            _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
+            _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target
+        };
+    }
+    public static string For(CodeActivity activity, int lines)
+    {
+        string? path = null, command = null;
+        try
+        {
+            using var json = JsonDocument.Parse(activity.Arguments.Length == 0 ? "{}" : activity.Arguments); var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                if (root.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String) path = p.GetString();
+                if (root.TryGetProperty("query", out var q) && q.ValueKind == JsonValueKind.String) command = q.GetString();
+                if (activity.Tool is "run_command" or "run_shell") command = CodeActivityText.Command(activity);
+                if (lines == 0 && root.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String) lines = CountLines(c.GetString() ?? "");
+            }
+        }
+        catch (JsonException) { }
+        if (command is { Length: > 60 }) command = command[..59] + "…";
+        return For(activity.Tool, path, command, lines);
+    }
+    /// <summary>A finished row keeps its words; a failed command says so.</summary>
+    public static string Done(CodeActivity activity, string label) => activity.State == "Denied" ? label + " · declined" : activity.State == "Skipped" ? label + " · skipped" : label;
+    public static int CountLines(string text) => text.Length == 0 ? 0 : text.Count(c => c == '\n') + (text.EndsWith('\n') ? 0 : 1);
+}
+
+/// <summary>Where streamed Markdown can be cut without changing how it renders.</summary>
+public static class CodeStreamText
+{
+    static bool Fence(string line) => line.TrimStart().StartsWith("```", StringComparison.Ordinal);
+    static bool TableLine(string line) => line.Contains('|');
+    /// <summary>
+    /// Block mode (the app): the end of the last closed block, after a blank line, a closed fence or a heading.
+    /// Everything before it is frozen; only the rest is re-parsed.
+    /// </summary>
+    public static int BlockBoundary(string text)
+    {
+        int boundary = 0, at = 0; bool fence = false;
+        while (at < text.Length)
+        {
+            int end = text.IndexOf('\n', at); if (end < 0) break;
+            var line = text[at..end].TrimEnd('\r');
+            if (Fence(line)) { fence = !fence; if (!fence) boundary = end + 1; }
+            else if (!fence && (line.Trim().Length == 0 || line.TrimStart().StartsWith('#'))) boundary = end + 1;
+            at = end + 1;
+        }
+        return boundary;
+    }
+    /// <summary>
+    /// Line mode (mason): every complete line, except an open code fence or a table still being written, which are held
+    /// back from their first line.
+    /// </summary>
+    public static int LineBoundary(string text)
+    {
+        int boundary = 0, at = 0, fenceStart = -1, tableStart = -1;
+        while (at < text.Length)
+        {
+            int end = text.IndexOf('\n', at); if (end < 0) break;
+            var line = text[at..end].TrimEnd('\r');
+            if (Fence(line)) { if (fenceStart < 0) fenceStart = at; else { fenceStart = -1; boundary = end + 1; } }
+            else if (fenceStart < 0)
+            {
+                if (TableLine(line)) { if (tableStart < 0) tableStart = at; }
+                else { tableStart = -1; boundary = end + 1; }
+            }
+            at = end + 1;
+        }
+        return boundary;
+    }
+    /// <summary>The open tail holds a table that has not closed yet: it lays out once it closes.</summary>
+    public static bool OpenTable(string tail) => tail.Split('\n').Count(l => l.Contains('|')) >= 1 && tail.Split('\n').Any(l => l.Contains("---", StringComparison.Ordinal) && l.Contains('|'));
+}
+
+/// <summary>
+/// Reads JSON as it streams and reports string values by their key path ("message", "tool.name",
+/// "tool.arguments.path") as decoded pieces, so the agent's message shows while the model is still writing it.
+/// </summary>
+public sealed class CodeJsonStringScanner(Action<string, string, bool> onString)
+{
+    enum Expect { Value, Key, Colon, CommaOrEnd }
+    readonly List<(bool Object, string Key)> stack = [];
+    Expect expect = Expect.Value;
+    bool inString, escape, isKey; string unicode = ""; bool inUnicode;
+    readonly StringBuilder key = new(), piece = new();
+    string Path => string.Join('.', stack.Where(s => s.Key.Length > 0).Select(s => s.Key));
+    public void Feed(string chunk)
+    {
+        foreach (var c in chunk) Step(c);
+        if (inString && !isKey && piece.Length > 0) { onString(Path, piece.ToString(), false); piece.Clear(); }
+    }
+    void Emit(char c) { if (isKey) key.Append(c); else piece.Append(c); }
+    void Step(char c)
+    {
+        if (inString)
+        {
+            if (inUnicode)
+            {
+                unicode += c;
+                if (unicode.Length == 4) { inUnicode = false; if (int.TryParse(unicode, System.Globalization.NumberStyles.HexNumber, null, out var code)) Emit((char)code); unicode = ""; }
+                return;
+            }
+            if (escape)
+            {
+                escape = false;
+                switch (c) { case 'n': Emit('\n'); break; case 't': Emit('\t'); break; case 'r': Emit('\r'); break; case 'b': Emit('\b'); break; case 'f': Emit('\f'); break; case 'u': inUnicode = true; unicode = ""; break; default: Emit(c); break; }
+                return;
+            }
+            if (c == '\\') { escape = true; return; }
+            if (c == '"')
+            {
+                inString = false;
+                if (isKey) { if (stack.Count > 0) stack[^1] = (true, key.ToString()); key.Clear(); expect = Expect.Colon; }
+                else { onString(Path, piece.ToString(), true); piece.Clear(); expect = Expect.CommaOrEnd; }
+                return;
+            }
+            Emit(c); return;
+        }
+        switch (c)
+        {
+            case '"': inString = true; isKey = expect == Expect.Key; break;
+            case '{': stack.Add((true, "")); expect = Expect.Key; break;
+            case '[': stack.Add((false, "")); expect = Expect.Value; break;
+            case '}' or ']': if (stack.Count > 0) stack.RemoveAt(stack.Count - 1); expect = Expect.CommaOrEnd; break;
+            case ':': expect = Expect.Value; break;
+            case ',': if (stack.Count > 0 && stack[^1].Object) { stack[^1] = (true, ""); expect = Expect.Key; } else expect = Expect.Value; break;
+            default: if (!char.IsWhiteSpace(c)) expect = Expect.CommaOrEnd; break;
+        }
+    }
+}
+
+/// <summary>
+/// Turns a streamed agent action ({"version":1,"message":…,"tool":{"name":…,"arguments":{…}}}) into live events:
+/// message text as it arrives, the tool row as soon as its name is complete, and the size of what it writes.
+/// </summary>
+public sealed class CodeActionStream
+{
+    readonly CodeJsonStringScanner scanner;
+    string? path; int characters, lines; bool started;
+    public CodeActionStream(ICodeLiveSink sink, bool argumentsOnly = false, string? tool = null)
+    {
+        if (argumentsOnly && tool != null) { sink.ToolCallStarted(tool); started = true; }
+        scanner = new((keyPath, piece, done) =>
+        {
+            if (!argumentsOnly && keyPath == "message") { sink.Text(piece); return; }
+            if (!argumentsOnly && keyPath == "tool.name") { if (done && !started && piece.Length + nameSoFar.Length > 0) { started = true; sink.ToolCallStarted(nameSoFar + piece); } else nameSoFar += piece; if (done) nameSoFar = ""; return; }
+            string prefix = argumentsOnly ? "" : "tool.arguments.";
+            if (!keyPath.StartsWith(prefix, StringComparison.Ordinal) || !started) return;
+            var field = keyPath[prefix.Length..];
+            if (field == "path") { pathSoFar += piece; if (done) { path = pathSoFar; pathSoFar = ""; sink.ToolArgs(path, characters, lines); } return; }
+            characters += piece.Length; foreach (var ch in piece) if (ch == '\n') lines++;
+            sink.ToolArgs(path, characters, lines + (characters > 0 ? 1 : 0));
+        });
+    }
+    string nameSoFar = "", pathSoFar = "";
+    public void Feed(string chunk) => scanner.Feed(chunk);
+}

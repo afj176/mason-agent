@@ -21,6 +21,8 @@ public sealed class ChatTurn
     public List<ChatAttachment> Attachments { get; set; } = [];
     /// <summary>The tool calls behind an answer, shown as compact steps and kept with the conversation.</summary>
     public List<ChatToolStep> Steps { get; set; } = [];
+    /// <summary>How long the model thought before answering, for the "Thought for 12s" row; null when it did not think.</summary>
+    public double? ThoughtSeconds { get; set; }
 }
 
 public sealed record ChatAttachment(Guid Id, string Name, string Kind, string Text, string Extension = "")

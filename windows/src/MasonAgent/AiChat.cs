@@ -209,10 +209,10 @@ public sealed partial class LocalAiClient
         while (true)
         {
             using var request = build();
-            var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || DateTime.UtcNow >= until) return response;
             response.Dispose();
-            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
         }
     }
 
@@ -225,24 +225,24 @@ public sealed partial class LocalAiClient
             if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
             return request;
         }
-        using var response = await SendWhileLoading(Request, ct);
+        using var response = await SendWhileLoading(Request, ct).ConfigureAwait(false);
         if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed or System.Net.HttpStatusCode.NotImplemented) return null;
         response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(ct); using var buffer = new MemoryStream(); var chunk = new byte[8192];
-        int read; while ((read = await stream.ReadAsync(chunk, ct)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false); using var buffer = new MemoryStream(); var chunk = new byte[8192];
+        int read; while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0) { if (buffer.Length + read > 32 * 1024 * 1024) throw new InvalidDataException("Server metadata or tokenization exceeded 32 MiB."); buffer.Write(chunk, 0, read); }
         return JsonDocument.Parse(buffer.ToArray());
     }
     public async Task<ChatServerInfo> ChatServer(AiEndpointProfile profile, string key, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(15));
-        using var models = await ChatJson(profile, key, "v1/models", null, deadline.Token);
+        using var models = await ChatJson(profile, key, "v1/models", null, deadline.Token).ConfigureAwait(false);
         JsonElement model = default;
         bool verified = models != null && models.RootElement.TryGetProperty("data", out var list) && (model = list.EnumerateArray().FirstOrDefault(m => m.TryGetProperty("id", out var id) && id.GetString() == profile.Model)).ValueKind == JsonValueKind.Object;
         if (models != null && !verified) throw new InvalidOperationException("This server no longer lists the saved model ID. Start this model in Models or choose its current connection; a different model will not be substituted.");
         static int? Positive(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var number) && number > 0 ? number : null;
         var meta = model.ValueKind == JsonValueKind.Object && model.TryGetProperty("meta", out var metadata) ? metadata : default;
         bool textAdapter=model.ValueKind==JsonValueKind.Object&&model.TryGetProperty("owned_by",out var owner)&&owner.GetString()=="mason-transformers";
-        using var props = await ChatJson(profile, key, "props", null, deadline.Token);
+        using var props = await ChatJson(profile, key, "props", null, deadline.Token).ConfigureAwait(false);
         if (props == null)
         {
             bool counter = textAdapter && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("chat_token_count", out var protocol) && protocol.ValueKind == JsonValueKind.String && protocol.GetString() == "v1";
@@ -264,7 +264,7 @@ public sealed partial class LocalAiClient
     }
     public async Task<ChatTokenBudget?> TokenBudget(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, int output, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct)
     {
-        var measured = await MeasureChat(profile, key, messages, options, server, ct);
+        var measured = await MeasureChat(profile, key, messages, options, server, ct).ConfigureAwait(false);
         if (measured == null) return null;
         var budget = measured with { Output = output }; budget.Validate(); return budget;
     }
@@ -277,7 +277,7 @@ public sealed partial class LocalAiClient
         var body = options.Body(profile, messages, 1, server.Llama, server.RestrictedTextAdapter);
         if (server.ManagedTokenCount)
         {
-            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, deadline.Token);
+            using var counted = await ChatJson(profile, key, "v1/chat/token-count", new { model = profile.Model, messages = body["messages"] }, deadline.Token).ConfigureAwait(false);
             if (counted == null) throw new InvalidOperationException("The Transformers token counter is unavailable. Restart this managed model; no approximate count is substituted.");
             var value = counted.RootElement;
             if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("model", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != profile.Model ||
@@ -288,27 +288,41 @@ public sealed partial class LocalAiClient
                 throw new InvalidDataException("The token counter no longer matches the selected model or its context windows. Refresh the connection before sending.");
             return new(count, inputContext, 1, server.DecoderContext);
         }
-        using var applied = await ChatJson(profile, key, "apply-template", body, deadline.Token);
+        // The same template input is measured once (live-runs.md): context preparation, the step and its plan reuse it.
+        var cacheKey = MeasureKey(profile, server, body);
+        lock (Measured) if (Measured.TryGetValue(cacheKey, out var known) && DateTime.UtcNow - known.At < TimeSpan.FromMinutes(2)) return new(known.Tokens, server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window."), 1);
+        using var applied = await ChatJson(profile, key, "apply-template", body, deadline.Token).ConfigureAwait(false);
         if (applied == null) throw new InvalidOperationException("This llama.cpp server cannot apply its chat template for token budgeting. Update the runtime before sending; no approximate token count is substituted.");
         var prompt = applied.RootElement.GetProperty("prompt").GetString()!;
-        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, deadline.Token);
+        using var tokens = await ChatJson(profile, key, "tokenize", new { content = prompt, add_special = false, parse_special = true }, deadline.Token).ConfigureAwait(false);
         if (tokens == null) throw new InvalidOperationException("This server cannot tokenize its prompt. Update the llama.cpp runtime.");
         var context = server.Context ?? throw new InvalidOperationException("The server did not report its loaded context window.");
-        return new(tokens.RootElement.GetProperty("tokens").GetArrayLength(), context, 1);
+        int tokenCount = tokens.RootElement.GetProperty("tokens").GetArrayLength();
+        lock (Measured) { if (Measured.Count >= 32) Measured.Remove(Measured.Keys.First()); Measured[cacheKey] = (tokenCount, DateTime.UtcNow); }
+        return new(tokenCount, context, 1);
+    }
+    /// <summary>Token counts by template input, so one step is measured once. Only what the chat template reads is part of the key.</summary>
+    static readonly Dictionary<string, (int Tokens, DateTime At)> Measured = [];
+    static readonly string[] TemplateFields = ["messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs", "reasoning_format", "reasoning_effort"];
+    string MeasureKey(AiEndpointProfile profile, ChatServerInfo server, Dictionary<string, object> body)
+    {
+        var input = TemplateFields.Where(body.ContainsKey).ToDictionary(f => f, f => body[f]);
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input)));
+        return transport + "|" + profile.Endpoint + "|" + profile.Model + "|" + server.Context + "|" + digest;
     }
     public async Task<ChatBudgetPlan> PlanChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, int? output, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct)
     {
         ValidateChatMessages(messages); options.Validate();
         if (options.Reasoning != "default" && !server.Reasoning) throw new ArgumentException("This model has not reported reasoning controls. Choose Default or a model with reasoning support.");
         // Thinking budgets are sampling controls, not template inputs. Count with the same template kwargs as generation.
-        var counted = await TokenBudget(profile, key, messages, 1, options, server, ct);
+        var counted = await TokenBudget(profile, key, messages, 1, options, server, ct).ConfigureAwait(false);
         var plan = ChatBudgetPlan.Resolve(output, options, server.Llama && server.Reasoning, counted?.Prompt, counted?.Context, counted?.DecoderContext);
         options.EffectiveReasoningBudget = plan.Reasoning;
         _ = options.Body(profile, messages, plan.Output, server.Llama, server.RestrictedTextAdapter);
         return plan;
     }
     public async Task<AiChatResult> StreamChat(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages,
-        int? maxTokens, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null, ChatGenerationOptions? options = null, ChatServerInfo? server = null,Action<int>? onToolArguments=null)
+        int? maxTokens, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null, ChatGenerationOptions? options = null, ChatServerInfo? server = null,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null)
     {
         var endpoint = ValidateEndpoint(profile.Endpoint);
         if (string.IsNullOrWhiteSpace(profile.Model)) throw new ArgumentException("Select and save an exact model ID.");
@@ -333,18 +347,18 @@ public sealed partial class LocalAiClient
         var requestClock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            using var response = await SendWhileLoading(Request, timeout.Token);
+            using var response = await SendWhileLoading(Request, timeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."));
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                 throw new InvalidDataException("The endpoint did not return an event stream.");
-            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             double headersSeconds = requestClock.Elapsed.TotalSeconds;
             var answer = options.ToolDefinitions.HasValue ? new StringBuilder() : null;
             var result = await ReadChatStream(stream, part=>{
                 if(captured!=null && captured.Length<100000)captured.Append(part.AsSpan(0,Math.Min(part.Length,100000-captured.Length)));
                 if(answer!=null && answer.Length<200_000)answer.Append(part);
                 onText(part);
-            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments);
+            }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta).ConfigureAwait(false);
             // A model that wrote its call as text (wrong tags, a fenced block) still gets its action executed.
             if(answer!=null && result.ToolCalls.Count==0 && ToolCallRecovery.TryParse(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value)) is {} recovered)
                 result=result with{FinishReason="tool_calls",ToolCalls=new[] { recovered },RecoveredToolCall=true};
@@ -357,7 +371,7 @@ public sealed partial class LocalAiClient
     }
 
     // Incremental UTF-8 and SSE parsing. No ReadLineAsync allocation on an unbounded peer line.
-    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null)
+    public static async Task<AiChatResult> ReadChatStream(Stream stream, Action<string> onText, CancellationToken cancellation, Action<string>? onReasoning = null,bool allowToolCalls=false,Action<int>? onToolArguments=null,Action<string>? onToolName=null,Action<string>? onToolArgumentsDelta=null)
     {
         var decoder = new UTF8Encoding(false, true).GetDecoder();
         var bytes = new byte[4096]; var chars = new char[8192];
@@ -417,8 +431,8 @@ public sealed partial class LocalAiClient
                     if(tool.TryGetProperty("type",out var type)&&type.GetString()!="function")throw new InvalidDataException("Unsupported native tool type.");
                     if(tool.TryGetProperty("function",out var function))
                     {
-                        if(function.TryGetProperty("name",out var name)){var value=name.GetString()??"";if(toolName.Length>0&&value!=toolName)throw new InvalidDataException("The streamed tool name changed.");toolName=value;}
-                        if(function.TryGetProperty("arguments",out var arguments)){var part=arguments.GetString()??"";toolArguments.Append(part);retained+=part.Length;}
+                        if(function.TryGetProperty("name",out var name)){var value=name.GetString()??"";if(toolName.Length>0&&value!=toolName)throw new InvalidDataException("The streamed tool name changed.");bool first=toolName.Length==0&&value.Length>0;toolName=value;if(first)onToolName?.Invoke(value);}
+                        if(function.TryGetProperty("arguments",out var arguments)){var part=arguments.GetString()??"";toolArguments.Append(part);retained+=part.Length;if(part.Length>0)onToolArgumentsDelta?.Invoke(part);}
                     }
                     if(toolArguments.Length>100_000||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
                     onToolArguments?.Invoke(toolArguments.Length);
@@ -440,7 +454,7 @@ public sealed partial class LocalAiClient
         }
         while (!ended)
         {
-            var read = await stream.ReadAsync(bytes, cancellation);
+            var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
             if (read == 0) throw new InvalidDataException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);
             for (int i = 0; i < decoded; i++)
