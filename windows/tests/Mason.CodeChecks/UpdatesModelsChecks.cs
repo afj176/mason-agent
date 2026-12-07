@@ -150,6 +150,9 @@ internal static class UpdatesModelsChecks
         // reads an exit state rather than comparing file times to the exit time.
         var start = new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true };
         start.Environment["MASON_FAKE_SETUP_WAITED"] = mason.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Git's Unix tools first on PATH (a common Git for Windows choice) must not change how the script waits.
+        var gitTools = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "usr", "bin");
+        start.Environment["PATH"] = gitTools + ";" + start.Environment["PATH"];
         bool waitedFor = !mason.HasExited;
         using var run = Process.Start(start)!;
         await run.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token);
