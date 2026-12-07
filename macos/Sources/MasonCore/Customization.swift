@@ -15,7 +15,7 @@ public struct Definition: Equatable {
 /// .opencode/command or .opencode/commands; plus `agents` and `commands` in Mason's data folder for every project.
 /// Project files win. A command body may use $ARGUMENTS and $1–$9. An agent body becomes standing instructions.
 public enum Customization {
-    public static let reserved = ["new", "queue", "compact", "undo", "redo", "help"]
+    public static let reserved = ["new", "queue", "compact", "undo", "redo", "rewind", "help"]
     static let maxBody = 8000, maxFiles = 64
     static let agentFolders = [".mason/agents", ".agents/agents", ".claude/agents"]
     static let commandFolders = [".mason/commands", ".claude/commands", ".opencode/command", ".opencode/commands"]

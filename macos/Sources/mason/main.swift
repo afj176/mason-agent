@@ -183,7 +183,9 @@ final class CLI {
             guard let input = readRequest() else { Term.line(); return }
             if input.isEmpty { continue }
             do {
-                if input.hasPrefix("/") { if try await command(input) == false { return } }
+                // Esc Esc on an empty prompt (then Enter) opens /rewind (docs/design/steps-and-rewind.md §5).
+                if input.count >= 2, input.allSatisfy({ $0 == "\u{1B}" }) { _ = try await command("/rewind") }
+                else if input.hasPrefix("/") { if try await command(input) == false { return } }
                 else { await send(input) }
             } catch is CancellationError { Term.line(Term.paint(Term.yellow, "  Cancelled.")) }
             catch { Term.line(Term.paint(Term.red, "✗ " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
@@ -442,6 +444,7 @@ final class CLI {
         }
         let started = Date()
         let feed = RunFeed(started: started), box = Box(session)
+        feed.screen.root = workspace.root
         let firstActivity = session.activities.count, turnsBefore = session.turns.count
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
@@ -583,7 +586,7 @@ final class CLI {
         // The answer streamed into the output as it was written; only an answer that did not is printed here.
         if !answerShown, let answer = turn?.answer, !answer.isEmpty {
             Term.line()
-            for line in Term.markdown(answer) { Term.line("  " + line) }
+            for line in Term.reply(answer, root: workspace.root) { Term.line("  " + line) }
         }
         if let turn, !turn.changes.isEmpty || !RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes).rows.isEmpty {
             // The run's result card in words (docs/design/thread-first.md §4): headline, count line, then the rows.
@@ -1030,6 +1033,8 @@ final class CLI {
             if session.comments?.isEmpty == true { session.comments = nil }
             try store.save(session)
             for line in Review.summary(found).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+        case "/rewind":
+            try rewind(rest)
         case "/fork":
             let words = rest.split(separator: " ").map(String.init)
             guard let number = words.first.flatMap({ Int($0) }) else {
@@ -1070,6 +1075,58 @@ final class CLI {
         return true
     }
 
+    /// /rewind (docs/design/steps-and-rewind.md §5): a list of your messages; arrow keys pick, Enter rewinds files and
+    /// conversation, f files only, c conversation only, Esc cancels. Not on a terminal: /rewind N [files|conversation|both].
+    /// The request goes back on the prompt line.
+    func rewind(_ rest: String) throws {
+        guard !session.turns.isEmpty else { Term.line(Term.paint(Term.dim, "  Nothing to rewind in this session.")); return }
+        let words = rest.split(separator: " ").map(String.init)
+        var number = words.first.flatMap { Int($0) }
+        var choice = RewindChoice.parse(words.dropFirst().first ?? "")
+        if words.first != nil, number == nil { throw MasonError("Use /rewind, or /rewind NUMBER [files|conversation|both].") }
+        if number != nil, choice == nil { throw MasonError("Rewind files, conversation or both.") }
+        let rows = Rewind.list(session, width: Term.width)
+        if number == nil {
+            let width = String(rows.count).count
+            let requestWidth = max(10, min(rows.map(\.request.count).max() ?? 10, Term.width - 22))
+            func text(_ row: (number: Int, request: String, files: String), _ chosen: Bool) -> String {
+                let request = row.request.padding(toLength: requestWidth, withPad: " ", startingAt: 0)
+                let line = (chosen ? "› " : "  ") + String(row.number).leftPad(width) + "  " + request + "  " + row.files
+                return chosen ? Term.paint(Term.selected, line) : line
+            }
+            guard Term.interactive else {
+                for row in rows { Term.line("  " + text(row, false)) }
+                Term.line(Term.paint(Term.dim, "  /rewind NUMBER [files|conversation|both]"))
+                return
+            }
+            var at = rows.count - 1
+            for (index, row) in rows.enumerated() { Term.line("  " + text(row, index == at)) }
+            Term.line(Term.paint(Term.dim, "  Enter: files and conversation · f: files · c: conversation"))
+            Term.raw(true)
+            defer { Term.raw(false) }
+            loop: while true {
+                let key = Term.readKey()
+                switch key {
+                case .up, .down:
+                    let before = at
+                    at = key == .up ? max(0, at - 1) : min(rows.count - 1, at + 1)
+                    Term.rewrite(up: rows.count - before + 1, "  " + text(rows[before], false))
+                    Term.rewrite(up: rows.count - at + 1, "  " + text(rows[at], true))
+                case .enter: choice = .both; break loop
+                case .character(let typed) where "fFcCbB".contains(typed): choice = RewindChoice.parse(String(typed)); break loop
+                case .escape, .interrupt: Term.raw(false); Term.line(Term.paint(Term.dim, "  Not rewound.")); return
+                default: continue
+                }
+            }
+            number = rows[at].number
+        }
+        guard let number, let choice, let plan = Rewind.plan(session, turn: number - 1) else { throw MasonError("Give the number of one of your messages (1–\(rows.count)).") }
+        let result = try Rewind.apply(&session, turn: plan.turn, choice: choice, store: store)
+        Term.line(Term.paint(Term.green, "  ✓ ") + Rewind.summary(result, choice: choice))
+        // The request goes back on the prompt line, ready to change and send again.
+        if choice != .files { typeAhead = result.request.replacingOccurrences(of: "\n", with: " ") }
+    }
+
     func help() {
         let rows = [
             ("/new [request]", "Start a separate session, optionally with its first request"),
@@ -1082,6 +1139,7 @@ final class CLI {
             ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
+            ("/rewind [N] [files|conversation|both]", "Go back to before one of your messages (Esc Esc then Enter on an empty prompt)"),
             ("/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"),
             ("/changes commit on|off", "Also commit after each run"),
             ("/keep FILE|all", "Keep a changed file, or every file still to decide. Nothing is final until you commit"),

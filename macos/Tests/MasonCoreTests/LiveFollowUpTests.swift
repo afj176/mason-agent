@@ -75,6 +75,6 @@ final class LiveFollowUpTests: XCTestCase {
         var session = Session(workspace: "/tmp")
         var turn = Turn(request: "x"); turn.checks = receipt
         session.turns = [turn]; session.state = "Running"
-        XCTAssertEqual(Moments.endChecks(session), "1 check planned · run when the work is done")
+        XCTAssertEqual(Steps.endChecks(session), "1 check planned · run when the work is done")
     }
 }

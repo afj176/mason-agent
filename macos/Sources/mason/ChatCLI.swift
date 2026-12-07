@@ -288,7 +288,7 @@ final class ChatCLI {
         // The reply streamed into the output as it was written; one that did not is printed now.
         if !feed.screen.answered, let answer = conversation.messages.last, answer.role == "assistant" {
             Term.line()
-            for line in Term.markdown(answer.content) { Term.line("  " + line) }
+            for line in Term.reply(answer.content, root: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)) { Term.line("  " + line) }
         }
     }
 

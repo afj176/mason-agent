@@ -29,13 +29,21 @@ final class AppModel: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var selection: UUID?
     @Published var draft = ""
-    /// What the side panel shows: moments (the feed), moment (the opened moment), changes, plan, files or website.
-    @Published var panel = "moments"
-    /// The moment opened from the feed and kept on the shelf: nil for none, "end" for the run's summary, or a call's id
-    /// with "|path" for one file of an edit (see `Moments.openKey`).
-    @Published var activityPick: String?
-    /// An opened moment shows each call's subject and result as they are, instead of the summary.
-    @Published var activityRaw = false
+    /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
+    /// the Moments panel existed opens on Changes (docs/design/steps-and-rewind.md §1).
+    @Published var panel = SidePanelChoice.migrate(UserDefaults.standard.string(forKey: "panel")) {
+        didSet { UserDefaults.standard.set(panel, forKey: "panel") }
+    }
+    /// ⋯ › Show full step details: every step under "Worked …" opens with its full output. Per app, kept.
+    @Published var fullStepDetails = UserDefaults.standard.bool(forKey: "fullStepDetails") {
+        didSet { UserDefaults.standard.set(fullStepDetails, forKey: "fullStepDetails") }
+    }
+    /// The Changes panel's filter; nil follows the session (This run after a run that changed files).
+    @Published var changesFilter: ChangesFilter?
+    /// The request "Rewind to here" asks about, while its dialog is open.
+    @Published var rewinding: Turn?
+    /// What Preview shows from the conversation (a chart, table, diagram, picture), or nil for the project's page.
+    @Published var previewItem: PreviewItem?
     /// The file being read in the Files panel, and the line the model pointed at.
     @Published var fileShown: String?
     @Published var fileLine = 1

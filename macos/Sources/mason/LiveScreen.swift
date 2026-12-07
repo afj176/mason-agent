@@ -19,6 +19,8 @@ final class LiveScreen: @unchecked Sendable {
     /// The phrase on the status line, which changes at most twice a second.
     private var phrase = ""
     private var phraseSince = Date.distantPast
+    /// Where charts and diagrams in the answer are saved, under .mason/out: the project, or the folder mason runs in.
+    var root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 
     init(started: Date = Date()) {
         self.started = started
@@ -79,6 +81,11 @@ final class LiveScreen: @unchecked Sendable {
 
     /// One block of answer text: a table with its columns lined up, anything else with the usual Markdown styling.
     private func format(_ block: [String]) -> [String] {
+        // A fence or a table that reads as one is printed the rich-replies way: aligned columns, coloured code, and a
+        // chart or diagram saved as SVG with one line (docs/design/rich-replies.md §8).
+        if let first = block.first?.trimmingCharacters(in: .whitespaces), first.hasPrefix("```") || (first.hasPrefix("|") && Tables.find(in: block.joined(separator: "\n")).count == 1) {
+            return Term.reply(block.joined(separator: "\n"), root: root).map { "  " + $0 }
+        }
         if block.count >= 2, block.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).hasPrefix("|") }) {
             let rows = block.map { line -> [String] in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
