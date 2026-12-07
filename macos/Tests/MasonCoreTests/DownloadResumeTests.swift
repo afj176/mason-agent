@@ -53,6 +53,11 @@ final class RangeFileServer: @unchecked Sendable {
         while true {
             let client = accept(listener, nil, nil)
             if client < 0 { return }
+            #if canImport(Darwin)
+            // A client that hangs up mid-file must not stop the test run with SIGPIPE.
+            var on: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            #endif
             Thread { [self] in handle(client); close(client) }.start()
         }
     }
