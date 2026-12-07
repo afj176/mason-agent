@@ -17,18 +17,38 @@ public struct ModelReply {
     public var finishReason: String?
     /// How many tokens the model wrote, when the server reports it.
     public var completionTokens: Int?
+    /// What the model thought before answering: `reasoning_content`, or `<think>` text taken out of the answer.
+    public var reasoning = ""
+}
+
+/// One piece of a streamed reply, as it arrives (docs/design/live-runs.md, "The model stream").
+public enum ModelDelta: Equatable, Sendable {
+    /// Answer text, with any `<think>…</think>` taken out.
+    case text(String)
+    /// Thinking, from `reasoning_content` / `reasoning` or an inline `<think>` block.
+    case reasoning(String)
+    /// The moment a tool call's name arrives, before its arguments.
+    case toolCallStarted(index: Int, name: String)
+    /// The running size of a tool call's arguments so far.
+    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?)
 }
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
 public protocol ChatModel {
     var name: String { get }
     func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply
+    /// The same request, reporting every delta: text, thinking and tool calls as they start. A model that only knows
+    /// text reports text.
+    func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply
     /// How many tokens the model can take in one request, when the server says. Automatic compaction needs it.
     func contextWindow() async -> Int?
 }
 
 extension ChatModel {
     public func contextWindow() async -> Int? { nil }
+    public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
+        try await complete(messages: messages, tools: tools, onText: { onDelta(.text($0)) })
+    }
 }
 
 public struct ModelEndpoint: Codable, Equatable {
@@ -60,37 +80,85 @@ public struct ModelEndpoint: Codable, Equatable {
 public struct StreamAssembler {
     public private(set) var reply = ModelReply()
     var partial: [Int: ToolCall] = [:]
+    /// Tool calls whose name has been reported.
+    var announced: Set<Int> = []
+    /// The running size of each tool call's arguments, counted as they arrive rather than read again each time.
+    var meters: [Int: ArgumentsMeter] = [:]
+    /// Splits `<think>` blocks out of the answer text.
+    var thinkTags = ThinkSplitter()
     public init() {}
 
     /// Feeds one line of the event stream. Returns newly received assistant text, if any.
     public mutating func feed(line: String) throws -> String? {
-        guard line.hasPrefix("data:") else { return nil }
+        let text = try deltas(line: line).compactMap { delta -> String? in if case .text(let piece) = delta { return piece } else { return nil } }.joined()
+        return text.isEmpty ? nil : text
+    }
+
+    /// Feeds one line of the event stream. Returns what it brought: text, thinking, tool calls starting and growing.
+    public mutating func deltas(line: String) throws -> [ModelDelta] {
+        guard line.hasPrefix("data:") else { return [] }
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
         guard payload != "[DONE]", let data = payload.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         if let error = object["error"] as? [String: Any] { throw MasonError("The model server reported: \(error["message"] as? String ?? "an error")") }
         if let usage = object["usage"] as? [String: Any] {
             if let prompt = usage["prompt_tokens"] as? Int { reply.promptTokens = prompt }
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
         }
-        guard let choice = (object["choices"] as? [[String: Any]])?.first else { return nil }
+        guard let choice = (object["choices"] as? [[String: Any]])?.first else { return [] }
         if let finish = choice["finish_reason"] as? String { reply.finishReason = finish }
-        guard let delta = choice["delta"] as? [String: Any] else { return nil }
+        guard let delta = choice["delta"] as? [String: Any] else { return [] }
+        var out: [ModelDelta] = []
+        for key in ["reasoning_content", "reasoning"] {
+            if let thought = delta[key] as? String, !thought.isEmpty { reply.reasoning += thought; out.append(.reasoning(thought)); break }
+        }
+        if let text = delta["content"] as? String, !text.isEmpty {
+            for piece in thinkTags.feed(text) {
+                switch piece {
+                case .text(let answer): reply.text += answer
+                case .reasoning(let thought): reply.reasoning += thought
+                default: break
+                }
+                out.append(piece)
+            }
+        }
         for call in delta["tool_calls"] as? [[String: Any]] ?? [] {
             let index = call["index"] as? Int ?? 0
-            var current = partial[index] ?? ToolCall(id: "", name: "", arguments: "")
-            if let id = call["id"] as? String, !id.isEmpty { current.id = id }
-            if let function = call["function"] as? [String: Any] {
-                if let name = function["name"] as? String { current.name += name }
-                if let arguments = function["arguments"] as? String { current.arguments += arguments }
+            // Changed in place: a large file's arguments are not copied with every piece.
+            if partial[index] == nil { partial[index] = ToolCall(id: "", name: "", arguments: "") }
+            if let id = call["id"] as? String, !id.isEmpty { partial[index]!.id = id }
+            let function = call["function"] as? [String: Any]
+            if let name = function?["name"] as? String { partial[index]!.name += name }
+            let arguments = function?["arguments"] as? String ?? ""
+            if !arguments.isEmpty {
+                partial[index]!.arguments += arguments
+                meters[index, default: ArgumentsMeter()].add(arguments)
             }
-            partial[index] = current
+            if !announced.contains(index), let name = partial[index]?.name, !name.isEmpty {
+                announced.insert(index)
+                out.append(.toolCallStarted(index: index, name: name))
+            }
+            if announced.contains(index), !arguments.isEmpty, let meter = meters[index] {
+                out.append(.toolArgs(index: index, bytes: meter.bytes, lines: meter.lines, subject: meter.subject))
+            }
         }
-        if let text = delta["content"] as? String, !text.isEmpty { reply.text += text; return text }
-        return nil
+        return out
+    }
+
+    /// At the end of the stream: text held back in case it began a `<think>` tag, as what it turned out to be.
+    public mutating func flushDeltas() -> [ModelDelta] {
+        let pieces = thinkTags.flush()
+        for piece in pieces {
+            if case .text(let answer) = piece { reply.text += answer } else if case .reasoning(let thought) = piece { reply.reasoning += thought }
+        }
+        return pieces
     }
 
     public mutating func finish() -> ModelReply {
+        // Text held back in case it began a <think> tag is answer text after all.
+        for piece in thinkTags.flush() {
+            if case .text(let answer) = piece { reply.text += answer } else if case .reasoning(let thought) = piece { reply.reasoning += thought }
+        }
         reply.toolCalls = partial.keys.sorted().compactMap { index in
             guard var call = partial[index], !call.name.isEmpty else { return nil }
             if call.id.isEmpty { call.id = "call_\(index)" }
@@ -98,6 +166,74 @@ public struct StreamAssembler {
             return call
         }
         return reply
+    }
+}
+
+/// Counts a tool call's arguments as they stream: bytes, the lines they would write (newlines in the JSON text,
+/// escaped or not), and what the call is about once its `path`, `command`, `query`, `url` or `name` is complete.
+public struct ArgumentsMeter {
+    public private(set) var bytes = 0
+    public private(set) var lines = 1
+    public private(set) var subject: String?
+    private var escaped = false
+    /// The start of the arguments, where the subject is looked for; it stops growing once the subject is found.
+    private var head = ""
+    static let subjectPattern = #""(?:path|command|query|url|name)"\s*:\s*"((?:[^"\\]|\\.)*)""#
+
+    public init() {}
+
+    public mutating func add(_ piece: String) {
+        bytes += piece.utf8.count
+        for byte in piece.utf8 {
+            if escaped { if byte == UInt8(ascii: "n") { lines += 1 }; escaped = false }
+            else if byte == UInt8(ascii: "\\") { escaped = true }
+            else if byte == 0x0A { lines += 1 }
+        }
+        guard subject == nil, head.utf8.count < 2000 else { return }
+        head += piece
+        if let match = Rx.matches(ArgumentsMeter.subjectPattern, in: head).first, match.count > 1 {
+            let raw = match[1]
+            subject = (try? JSONSerialization.jsonObject(with: Data(("\"" + raw + "\"").utf8), options: [.fragmentsAllowed]) as? String) ?? raw
+        }
+    }
+}
+
+/// Takes `<think>…</think>` out of streamed answer text, as thinking. A tag split across pieces is held back until
+/// it is whole; a reply that starts thinking without the opening tag is not guessed at.
+public struct ThinkSplitter {
+    var thinking = false
+    var held = ""
+    public init() {}
+
+    public mutating func feed(_ piece: String) -> [ModelDelta] {
+        var text = held + piece
+        held = ""
+        var out: [ModelDelta] = []
+        while !text.isEmpty {
+            let tag = thinking ? "</think>" : "<think>"
+            if let range = text.range(of: tag) {
+                let before = String(text[..<range.lowerBound])
+                if !before.isEmpty { out.append(thinking ? .reasoning(before) : .text(before)) }
+                thinking.toggle()
+                text = String(text[range.upperBound...])
+                // The newline a model writes after </think> belongs to neither.
+                if !thinking { while text.first == "\n" { text.removeFirst() } }
+                continue
+            }
+            // Hold back an ending that could be the start of the tag.
+            var keep = 0
+            for length in stride(from: min(tag.count - 1, text.count), to: 0, by: -1) where tag.hasPrefix(text.suffix(length)) { keep = length; break }
+            let emit = String(text.dropLast(keep))
+            held = String(text.suffix(keep))
+            if !emit.isEmpty { out.append(thinking ? .reasoning(emit) : .text(emit)) }
+            break
+        }
+        return out
+    }
+
+    public mutating func flush() -> [ModelDelta] {
+        defer { held = "" }
+        return held.isEmpty ? [] : [thinking ? .reasoning(held) : .text(held)]
     }
 }
 
@@ -121,7 +257,22 @@ public final class OpenAIClient: ChatModel {
     }
 
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
+    /// The context size each server reported, and when: asked once a minute, not before every step and message
+    /// (docs/design/live-runs.md, "Fewer round trips before generation").
+    private static let windows = NSLock()
+    private static var knownWindows: [String: (size: Int?, at: Date)] = [:]
+    static var windowLife: TimeInterval = 60
+
     public func contextWindow() async -> Int? {
+        let key = base.absoluteString + " " + endpoint.model
+        let known: (size: Int?, at: Date)? = OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] }
+        if let known, Date().timeIntervalSince(known.at) < OpenAIClient.windowLife { return known.size }
+        let size = await askContextWindow()
+        OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] = (size, Date()) }
+        return size
+    }
+
+    private func askContextWindow() async -> Int? {
         var request = URLRequest(url: base.appendingPathComponent("props"))
         request.timeoutInterval = 3
         let fetched: Data? = await withCheckedContinuation { continuation in
@@ -165,6 +316,10 @@ public final class OpenAIClient: ChatModel {
     }
 
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
+        try await stream(messages: messages, tools: tools, onDelta: { if case .text(let text) = $0 { onText(text) } })
+    }
+
+    public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
         let body = requestBody(messages: messages, tools: tools)
         var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
         request.httpMethod = "POST"
@@ -178,7 +333,7 @@ public final class OpenAIClient: ChatModel {
             do {
                 // One GPU: the request waits for its turn and holds it only while it runs.
                 return try await GpuLock.withTurn {
-                    let stream = EventStream(onText: onText)
+                    let stream = EventStream(onDelta: onDelta)
                     return try await stream.run(request)
                 }
             } catch let error as MasonError where OpenAIClient.isLoading(error) && Date().timeIntervalSince(started) < ModelReadiness.loadingRetry {
@@ -213,7 +368,7 @@ public final class OpenAIClient: ChatModel {
 /// URLSession calls the delegate on one serial queue, so the mutable state below is only touched from there;
 /// the continuation and task, shared with the caller, are guarded by the lock.
 final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    let onText: (String) -> Void
+    let onDelta: (ModelDelta) -> Void
     var assembler = StreamAssembler()
     var buffer = Data()
     var errorBody = Data()
@@ -223,7 +378,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var task: URLSessionDataTask?
     let lock = NSLock()
 
-    init(onText: @escaping (String) -> Void) { self.onText = onText }
+    init(onDelta: @escaping (ModelDelta) -> Void) { self.onDelta = onDelta }
 
     func run(_ request: URLRequest) async throws -> ModelReply {
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
@@ -255,7 +410,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         while let newline = buffer.firstIndex(of: 0x0A) {
             let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             buffer.removeSubrange(buffer.startIndex...newline)
-            do { if let text = try assembler.feed(line: line) { onText(text) } }
+            do { for delta in try assembler.deltas(line: line) { onDelta(delta) } }
             catch { failure = error; dataTask.cancel(); return }
         }
     }
@@ -274,7 +429,8 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             pending.resume(throwing: MasonError.http(status, "The model server returned HTTP \(status)." + (detail.isEmpty ? "" : " " + String(detail.prefix(600)))))
             return
         }
-        if !buffer.isEmpty, let text = try? assembler.feed(line: String(decoding: buffer, as: UTF8.self)) { onText(text) }
+        if !buffer.isEmpty, let last = try? assembler.deltas(line: String(decoding: buffer, as: UTF8.self)) { last.forEach(onDelta) }
+        assembler.flushDeltas().forEach(onDelta)
         pending.resume(returning: assembler.finish())
     }
 }

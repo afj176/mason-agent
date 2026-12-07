@@ -6,24 +6,22 @@ import Darwin
 import Glibc
 #endif
 
-/// What a chat reports while it runs, handed from its task to the terminal loop.
+/// What a chat reports while it runs, handed from its task to the terminal loop. The reply itself is drawn by the
+/// live screen.
 final class ChatFeed: @unchecked Sendable {
     private let lock = NSLock()
-    private var live = ""
-    private var steps: [ChatStep] = []
     private var asking: (ApprovalRequest, CheckedContinuation<ChatApproval, Never>)?
     private var finished = false
     private var failure: Error?
+    let screen: LiveScreen
 
-    func text(_ piece: String) { lock.lock(); live += piece; lock.unlock() }
-    func step(_ step: ChatStep) { lock.lock(); steps.append(step); live = ""; lock.unlock() }
+    init(started: Date) { screen = LiveScreen(started: started) }
+
     func ask(_ request: ApprovalRequest, _ answer: CheckedContinuation<ChatApproval, Never>) { lock.lock(); asking = (request, answer); lock.unlock() }
     func end(_ error: Error?) { lock.lock(); failure = error; finished = true; lock.unlock() }
 
     var done: Bool { lock.lock(); defer { lock.unlock() }; return finished }
     var error: Error? { lock.lock(); defer { lock.unlock() }; return failure }
-    var liveText: String { lock.lock(); defer { lock.unlock() }; return live }
-    func takeSteps() -> [ChatStep] { lock.lock(); defer { steps = []; lock.unlock() }; return steps }
     func takeApproval() -> (ApprovalRequest, CheckedContinuation<ChatApproval, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
 }
 
@@ -248,36 +246,38 @@ final class ChatCLI {
             Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " Start one with mason (/models), then /model here."))
             return
         }
-        let feed = ChatFeed(), box = Box(conversation), files = attachments, store = store, started = Date()
+        let started = Date()
+        let feed = ChatFeed(started: started), box = Box(conversation), files = attachments, store = store
         let couldCallTools = Chat.canCallTools(client)
         defer { if couldCallTools, !Chat.canCallTools(client) { Term.line(Term.paint(Term.yellow, "  This model can't call tools.") + Term.paint(Term.dim, " The message was sent without them; this chat's tools stay off until mason restarts.")) } }
         attachments = []
-        let tools = ChatTools(home: home, approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, onStep: feed.step)
+        // A finished step says how it ended: the host, query or tool, and the outcome.
+        feed.screen.describe = { activity, item in
+            ["  " + LiveScreen.mark(activity.state) + " " + Term.clip(item.text, max(10, Term.width - 40)) + Term.paint(Term.dim, "  " + activity.result)]
+        }
+        let tools = ChatTools(home: home, approve: { request in await withCheckedContinuation { feed.ask(request, $0) } })
         let task = Task {
             var working = box.value
             var failure: Error?
-            do { try await Chat.send(&working, text: text, attachments: files, model: client, store: store, tools: tools, onText: feed.text) } catch { failure = error }
+            do { try await Chat.stream(&working, text: text, attachments: files, model: client, store: store, tools: tools, onEvent: feed.screen.push) } catch { failure = error }
             box.value = working
             feed.end(failure)
         }
         Term.line()
         Term.raw(true)
-        var frame = 0, stopping = false
+        Term.cursor(false)
+        var stopping = false
         while !feed.done {
-            for step in feed.takeSteps() { Term.setStatus(""); show(step) }
-            if let (request, answer) = feed.takeApproval() { Term.setStatus(""); answer.resume(returning: approve(request, task: task)); continue }
-            if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+            feed.screen.tick(extras: ["Esc to stop"])
+            if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request, task: task)); Term.cursor(false); continue }
+            if Term.interactive {
+                if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
+            } else { usleep(50_000) }
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
-            frame += 1
-            let spinner = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]
-            let live = feed.liveText.replacingOccurrences(of: "\n", with: " ")
-            let room = max(20, Term.width - 30)
-            let doing = live.isEmpty ? "Thinking" : (live.count > room ? "…" + live.suffix(room - 1) : live)
-            Term.setStatus("  \(spinner) \(doing)  ·  \(Int(Date().timeIntervalSince(started)))s  ·  Esc to stop")
         }
         await task.value
-        Term.setStatus(""); Term.raw(false)
-        for step in feed.takeSteps() { show(step) }
+        feed.screen.finish()
+        Term.raw(false)
         conversation = box.value
         if let error = feed.error {
             if error is CancellationError || task.isCancelled { Term.line(Term.paint(Term.yellow, "  Stopped.") + Term.paint(Term.dim, " Your message is kept; the next one continues it.")) }
@@ -285,7 +285,8 @@ final class ChatCLI {
             if !files.isEmpty, conversation.messages.last?.role != "user" { attachments = files }
             return
         }
-        if let answer = conversation.messages.last, answer.role == "assistant" {
+        // The reply streamed into the output as it was written; one that did not is printed now.
+        if !feed.screen.answered, let answer = conversation.messages.last, answer.role == "assistant" {
             Term.line()
             for line in Term.markdown(answer.content) { Term.line("  " + line) }
         }

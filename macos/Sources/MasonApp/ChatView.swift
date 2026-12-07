@@ -8,6 +8,8 @@ import MasonCore
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @FocusState private var focused: Bool
+    /// Whether the reader is at the bottom; only then does the chat follow the reply as it streams.
+    @State private var pinned = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -76,37 +78,25 @@ struct ChatView: View {
                                 }
                             }
                         } else if message.role == "assistant" {
-                            VStack(alignment: .leading, spacing: 10) {
-                                MarkdownText(text: Tables.prose(message.content)).font(.system(size: Size.chat)).lineSpacing(5)
-                                // A table in the answer is laid out as a grid, with a chart of each numeric column.
-                                ForEach(Array(Tables.find(in: message.content).enumerated()), id: \.offset) { _, table in
-                                    TableCard(table: table)
-                                }
-                            }
+                            // A table in the answer is laid out as a grid, with a chart of each numeric column, where it
+                            // stands in the text: the same view the reply streamed into.
+                            MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)
                         }
                     }
                     if model.chatRunning {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(model.chatSteps.enumerated()), id: \.offset) { _, step in ChatStepRow(step: step) }
-                        }
-                        HStack(alignment: .top, spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            if model.chatLive.isEmpty {
-                                Text("Thinking").font(.system(size: Size.chat)).foregroundStyle(Brand.muted)
-                            } else {
-                                MarkdownText(text: model.chatLive).font(.system(size: Size.chat)).lineSpacing(5)
-                            }
-                        }
+                        LiveTurnView(live: model.chatLive)
                     }
-                    Color.clear.frame(height: 1).id("end")
+                    BottomMarker(pinned: $pinned).id("end")
                 }
                 .frame(maxWidth: Size.thread, alignment: .leading)
                 .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.chatLive) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.chatSteps.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            .background { if model.chatRunning { LiveFollower(live: model.chatLive, proxy: proxy, pinned: pinned) } }
+            .overlay(alignment: .bottom) {
+                if !pinned, model.chatRunning { JumpToLatest { proxy.scrollTo("end", anchor: .bottom) } }
+            }
             .onAppear { proxy.scrollTo("end", anchor: .bottom) }
         }
     }

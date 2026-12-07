@@ -52,8 +52,8 @@ final class AppModel: ObservableObject {
     var runningTitle: String? { running ? sessions.first { $0.id == runningSession }?.title : nil }
     /// Shows the session whose request is running.
     func goToRunning() { if let id = runningSession { pane = .code; selection = id } }
-    @Published var liveText = ""
-    @Published var liveStatus = ""
+    /// The running request's live turn. Not published: a token redraws the live tail only, never the window.
+    let live = LiveRun()
     @Published var liveActivities: [Activity] = []
     /// What Mason caught during the running request, as it happens.
     @Published var liveCaught: [Caught] = []
@@ -86,10 +86,10 @@ final class AppModel: ObservableObject {
     @Published var chatSelection: UUID?
     @Published var chatDraft = ""
     @Published var chatRunning = false
-    @Published var chatLive = ""
+    /// The reply being written, as a live turn of its own.
+    let chatLive = LiveRun()
     @Published var chatAttachments: [ChatAttachment] = []
-    /// The tool steps of the answer being written, and the question it is waiting on.
-    @Published var chatSteps: [ChatStep] = []
+    /// The question the answer being written is waiting on.
     @Published var chatApproval: ChatPendingApproval?
     /// The engine working on the current request, so a follow-up can be handed to it.
     private var activeAgent: Agent?
@@ -255,23 +255,40 @@ final class AppModel: ObservableObject {
     /// Reads the background runs again: says when one is done or needs an OK, and shows each run's session as it
     /// goes, so it can be opened and watched like any other.
     func refreshBackground() {
+        guard let store, !backgroundReading else { return }
+        backgroundReading = true
+        let home = dataHome, folder = store.folder
+        // The files are read off the main thread; the window changes only when something did.
+        Task.detached(priority: .utility) { [weak self] in
+            let runs = BackgroundTasks.all(home: home)
+            var written: [UUID: Date] = [:]
+            for run in runs {
+                guard let text = run.status.session, let id = UUID(uuidString: text) else { continue }
+                let file = folder.appendingPathComponent(id.uuidString + ".json")
+                if let date = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date { written[id] = date }
+            }
+            await self?.applyBackground(runs, written: written)
+        }
+    }
+
+    private func applyBackground(_ runs: [(task: MasonCore.BackgroundTask, status: TaskStatus)], written: [UUID: Date]) {
+        backgroundReading = false
         guard let store else { return }
-        let runs = BackgroundTasks.all(home: dataHome)
         backgroundWatch.poll(runs)
-        backgroundRuns = runs
+        if runs.map(\.task) != backgroundRuns.map(\.task) || runs.map(\.status) != backgroundRuns.map(\.status) { backgroundRuns = runs }
         for run in runs {
             guard let text = run.status.session, let id = UUID(uuidString: text) else { continue }
             let known = sessions.first { $0.id == id }
             let unsettled = known.map { ["Running", "Awaiting review", "Interrupted", "Ready"].contains($0.state) } ?? true
             guard run.status.active || unsettled else { continue }
             // Read the file only when the worker wrote it since the last look.
-            let file = store.folder.appendingPathComponent(id.uuidString + ".json")
-            guard let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
-                  known == nil || backgroundSeen[id] != written else { continue }
-            backgroundSeen[id] = written
+            guard let date = written[id], known == nil || backgroundSeen[id] != date else { continue }
+            backgroundSeen[id] = date
             if let fresh = store.reload(id) { replace(fresh) }
         }
     }
+    /// Whether a read of the background runs is under way, so a slow disk does not stack them up.
+    private var backgroundReading = false
     /// When each background run's session file was last read.
     private var backgroundSeen: [UUID: Date] = [:]
 
@@ -424,7 +441,14 @@ final class AppModel: ObservableObject {
             return
         }
         let files = chatAttachments
-        chatDraft = ""; chatAttachments = []; chatRunning = true; chatLive = ""; chatSteps = []
+        chatDraft = ""; chatAttachments = []; chatRunning = true
+        chatLive.begin()
+        // Your message shows at once; the reply streams in under it (docs/design/live-runs.md).
+        if let index = chats.firstIndex(where: { $0.id == current.id }) {
+            let shown = Chat.compose(text, attachments: files)
+            if chats[index].messages.last?.role == "user" { chats[index].messages[chats[index].messages.count - 1].content += "\n\n" + shown }
+            else { chats[index].messages.append(ChatMessage(role: "user", content: shown)) }
+        }
         // Tools ask here: each question shows as a card in the chat, and each step joins the answer as it happens.
         let tools = ChatTools(home: chatStore.folder.deletingLastPathComponent(), approve: { [weak self] request in
             await withCheckedContinuation { continuation in
@@ -434,15 +458,13 @@ final class AppModel: ObservableObject {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
             }
-        }, onStep: { [weak self] step in
-            Task { @MainActor in self?.chatSteps.append(step); self?.chatLive = "" }
         })
         chatTask = Task {
             var working = current
             do {
-                try await Chat.send(&working, text: text, attachments: files, model: client, store: chatStore, tools: tools) { [weak self] piece in
-                    Task { @MainActor in self?.chatLive += piece }
-                }
+                // Straight into the live turn's inbox: no hop to the main actor per token.
+                let live = chatLive
+                try await Chat.stream(&working, text: text, attachments: files, model: client, store: chatStore, tools: tools, onEvent: { live.push($0) })
             } catch is CancellationError {
             } catch {
                 if !Task.isCancelled { notice = describe(error) }
@@ -450,7 +472,8 @@ final class AppModel: ObservableObject {
             if let pending = chatApproval { chatApproval = nil; pending.answer.resume(returning: .no) }
             // The store has the conversation as far as it got: with the answer, or with the question alone.
             chats = chatStore.conversations
-            chatRunning = false; chatLive = ""; chatSteps = []
+            chatLive.end()
+            chatRunning = false
         }
     }
 
@@ -617,12 +640,16 @@ final class AppModel: ObservableObject {
             notice = "No model is running. Open Models to start one, or start your own local server."
             return
         }
-        draft = ""; running = true; runningSession = current.id; liveText = ""; liveStatus = "Thinking"; liveActivities = []; liveCaught = []
+        draft = ""; running = true; runningSession = current.id; liveActivities = []; liveCaught = []
+        let started = Date()
+        live.begin(started: started)
         // Sending a request closes the Notes tray.
         closeNotes()
         // Show the request at once; the engine's copy replaces it when the run ends.
         var shown = current
-        shown.turns.append(Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count))
+        var asked = Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count)
+        asked.started = started
+        shown.turns.append(asked)
         shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil
         replace(shown)
         runTask = Task {
@@ -635,8 +662,11 @@ final class AppModel: ObservableObject {
                         self.notify("Mason needs your approval", request.title)
                     }
                 }
-            }, emit: { [weak self] event in
-                Task { @MainActor in self?.receive(event) }
+            }, emit: { [weak self, live = self.live] event in
+                // The stream goes straight to the live turn, flushed once per frame; only what changes the window hops
+                // to the main actor.
+                live.push(event)
+                if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
             // The model may show the user a file at a line, or one of the project's pages.
             agent.present = { [weak self] kind, path, line in
@@ -675,28 +705,32 @@ final class AppModel: ObservableObject {
 
     private func receive(_ event: AgentEvent) {
         switch event {
-        case .text(let text): liveText += text
         case .activityStarted(let activity):
-            liveText = ""
-            liveStatus = activity.tool.replacingOccurrences(of: "_", with: " ") + " " + activity.subject
             liveActivities.append(activity)
         case .activityFinished(let activity):
             if let index = liveActivities.firstIndex(where: { $0.id == activity.id }) { liveActivities[index] = activity }
-            liveStatus = "Thinking"
-        case .status(let text): liveStatus = text
         case .followUp(let state, let text):
             // The previous request is finished: show it as it ended, and the follow-up as the request now running.
             var shown = state
-            shown.turns.append(Turn(request: text, firstActivity: state.activities.count))
+            var next = Turn(request: text, firstActivity: state.activities.count)
+            next.started = Date()
+            shown.turns.append(next)
             shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil
             replace(shown)
-            liveText = ""; liveActivities = []; liveCaught = []
+            live.end(); live.begin(started: next.started ?? Date())
+            liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
         case .caught(let entry): liveCaught.append(entry)
         case .helper(let activity):
             // The helper's card follows it step by step.
             if let index = liveActivities.firstIndex(where: { $0.id == activity.id }) { liveActivities[index] = activity }
-            if let trace = activity.helper { liveStatus = HelperWords.line(trace) }
+        case .progress(let turn):
+            // A saved step: the files changed so far, for the counts the window shows. Only a change redraws.
+            guard let id = runningSession, var shown = sessions.first(where: { $0.id == id }), let last = shown.turns.indices.last,
+                  shown.turns[last].changes != turn.changes else { return }
+            shown.turns[last].changes = turn.changes
+            replace(shown)
+        default: break
         }
     }
 
@@ -704,7 +738,8 @@ final class AppModel: ObservableObject {
         if let pending = approval { pending.answer.resume(returning: false); approval = nil }
         replace(result)
         notify(result.title, result.state + (result.detail.isEmpty ? "" : ": " + result.detail))
-        running = false; liveText = ""; liveStatus = ""; liveActivities = []; liveCaught = []
+        live.end()
+        running = false; liveActivities = []; liveCaught = []
         waitingFollowUps = 0
         runTask = nil
         // The request may have changed a file a note is about.
@@ -727,7 +762,9 @@ final class AppModel: ObservableObject {
         guard let current = session, let store, !running else { return }
         guard current.messages.count > 2 else { notice = "There is nothing to compact yet."; return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else { notice = "Compaction needs a running model. Open Models to start one."; return }
-        running = true; runningSession = current.id; liveText = ""; liveStatus = "Compacting the conversation"; liveActivities = []
+        running = true; runningSession = current.id; liveActivities = []
+        live.begin(status: LiveWords.compacting)
+        live.push(.check(LiveWords.compacting))
         runTask = Task {
             var working = current
             do {
@@ -737,7 +774,8 @@ final class AppModel: ObservableObject {
                     notice = "The conversation was replaced by a summary, which goes with your next request. The original messages are kept."
                 } else { notice = "There is nothing to compact yet." }
             } catch { notice = describe(error) }
-            running = false; liveStatus = ""
+            live.end()
+            running = false
         }
     }
 

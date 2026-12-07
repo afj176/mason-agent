@@ -103,4 +103,7 @@ public final class GpuTurns: ChatModel {
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
         try await GpuLock.withTurn(home: home, priority: priority, onWait: onWait) { try await base.complete(messages: messages, tools: tools, onText: onText) }
     }
+    public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
+        try await GpuLock.withTurn(home: home, priority: priority, onWait: onWait) { try await base.stream(messages: messages, tools: tools, onDelta: onDelta) }
+    }
 }
