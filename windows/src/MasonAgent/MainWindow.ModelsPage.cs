@@ -25,8 +25,9 @@ public sealed partial class MainWindow
         public required Func<LocalModel, ModelMemoryProfile?> Profile;
         public required Func<LocalModel, (AbilityGroup[] Groups, ModelDeclaration? Merged, string? Specialty)?> Described;
         public required Func<LocalModel, ModelRecord?> Record;
-        /// <summary>Starts a model with a context, on the graphics card or not, thinking or not, with an optional draft model.</summary>
-        public required Func<LocalModel, int?, bool?, bool, string?, Task<AiEndpointProfile?>> Start;
+        /// <summary>Starts a model with a context, on the graphics card or not, a Thinking choice (null: the model's saved
+        /// one), with an optional draft model.</summary>
+        public required Func<LocalModel, int?, bool?, ThinkingMode?, string?, Task<AiEndpointProfile?>> Start;
         public required Func<Task> Scan;
         public required Func<DateTimeOffset?> LastScan;
         public required Action AddFolder;
@@ -112,12 +113,18 @@ public sealed partial class MainWindow
                 button.Click += (_, _) => { tab = at; Show(); };
                 tabRow.Children.Add(button);
             }
-            var job = modelDownloads?.Snapshot().FirstOrDefault(j => j.Active || j.State == "Queued");
+            // The chip follows the running download, else a paused one, so a paused download can be resumed from any tab.
+            var all = modelDownloads?.Snapshot() ?? [];
+            var job = all.FirstOrDefault(j => j.Active || j.State == "Queued") ?? all.LastOrDefault(j => j.State == "Paused");
             if (job == null) { chipHost.Content = null; return; }
-            var bar = Meter(job.Percent / 100, Ink.Accent, 4); bar.Width = 44;
-            var chip = new Button { Content = Across(8, bar, Txt($"Downloading {job.Name} · {job.Percent:0}%", 12, Ink.Muted)), Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(14) };
+            var bar = Meter(job.Percent / 100, job.State == "Paused" ? Ink.Faint : Ink.Accent, 4); bar.Width = 44;
+            var chip = new Button { Content = Across(8, bar, Txt(ModelsPage.DownloadChip(job.Name, job.State, job.Percent), 12, Ink.Muted)), Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(14) };
             chip.Click += (_, _) => { tab = 3; Show(); };
-            chipHost.Content = chip;
+            var id = job.Id; var word = ModelsPage.DownloadActions(job.State).FirstOrDefault() ?? "";
+            var toggle = Link(word, () => { try { if (word == "Pause") modelDownloads!.Pause(id); else modelDownloads!.Resume(id); } catch (InvalidOperationException) { } Show(); });
+            toggle.IsEnabled = job.State != "Pausing"; toggle.VerticalAlignment = VerticalAlignment.Center;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, word + " the download of " + job.Name);
+            chipHost.Content = Across(4, chip, toggle);
         }
         void Show()
         {
@@ -135,6 +142,23 @@ public sealed partial class MainWindow
         refreshModelsPage = () => { if (overlay.Visibility != Visibility.Visible) Show(); else Tabs(); };
         findOnHub = query => { discoverQuery = query; discoverFound = null; selectModelsTab(3); _ = Search(); };
         discoverRole = role => { discoverJob = role switch { 1 => 0, 2 => 1, 3 => 2, _ => 3 }; selectModelsTab(3); _ = Search(); };
+        // Design review only (MASON_UI_CAPTURE): the In use card for a stand-in loaded model that declares thinking, so
+        // the Thinking select is captured without starting a model server. Nothing runs and nothing is saved.
+        if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
+            extraCaptures.Add(("models-inuse-thinking", () =>
+            {
+                var stand = new LocalModel("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M", @"C:\models\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", "capture", "GGUF", "Chat", 18L << 30, "") { Role = AgentRole.Implementer, Architecture = "qwen3moe" };
+                inUsePreview = new ServedModel(Guid.Empty, stand, new AiEndpointProfile { Name = "capture", Endpoint = "http://127.0.0.1:18310/", Model = "capture", ManagedCapability = AiCapability.Chat, PlanningOnlyThinking = true },
+                    new PreviewHost(), "", new ModelLaunchOptions(16384).With(ThinkingMode.Planning));
+                Navigate("Models and connections"); selectModelsTab(0);
+            }));
+        // Design review only: Discover scrolled down to its downloads strip, below the file table.
+        if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
+            extraCaptures.Add(("models-discover-downloads", () =>
+            {
+                Navigate("Models and connections"); selectModelsTab(3);
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { bodyScroll.UpdateLayout(); bodyScroll.ChangeView(null, bodyScroll.ScrollableHeight, null, true); });
+            }));
 
         // ---- shared rows ------------------------------------------------------------------------------------------
         FrameworkElement Section(string heading, string? caption, UIElement content, UIElement? right = null)
@@ -148,7 +172,7 @@ public sealed partial class MainWindow
         async Task Load(LocalModel m)
         {
             if (ModelPickState(m) is { Kind: ModelPickKind.NeedsRuntime }) { await UpdateRuntimeAndLoad(m); return; }
-            await h.Start(m, null, null, true, null); Show();
+            await h.Start(m, null, null, null, null); Show();
         }
         async Task Say(string heading, string text) => await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = heading, Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap }, CloseButtonText = "OK" }.ShowAsync();
 
@@ -156,7 +180,7 @@ public sealed partial class MainWindow
         FrameworkElement InUse()
         {
             var items = Items();
-            var live = Live(); var chat = live.FirstOrDefault(s => s.Model.Task == "Chat");
+            var live = Live(); var chat = inUsePreview ?? live.FirstOrDefault(s => s.Model.Task == "Chat");
             var gpu = h.Gpu() is { Error: null } sample ? sample.Adapters.FirstOrDefault() : null;
             UIElement card;
             if (modelServing.Starting is { } starting)
@@ -212,7 +236,7 @@ public sealed partial class MainWindow
             JobRow("Drafts ahead", draftOn != null ? ModelsPage.Name(draftOn.Model) : "None", draftOn != null ? " · attached" : draft != null ? $" · {ModelsPage.Name(draft.Model)} ({ModelsPage.Size(draft.Model.Bytes)})" : "",
                 draftOn != null ? "● Ready" : "○ Optional", draftOn != null ? Ink.Good : Ink.Muted,
                 i => i.Model.Role == AgentRole.Draft && coder != null && i.Model.Architecture == coder.Model.Architecture,
-                i => { if (chat != null) _ = Reload(chat, chat.Options?.ContextTokens, null, chat.Options?.Thinking ?? true, i.Model.Path); }, draft != null && draftOn == null ? "Add · " + ModelsPage.Size(draft.Model.Bytes) : "Change");
+                i => { if (chat != null) _ = Reload(chat, chat.Options?.ContextTokens, null, chat.Options?.Mode ?? ThinkingMode.On, i.Model.Path); }, draft != null && draftOn == null ? "Add · " + ModelsPage.Size(draft.Model.Bytes) : "Change");
 
             // This PC: graphics card, memory, processor, llama.cpp.
             UIElement Fact(string caps, string? badge, string big, string small, UIElement? extra = null)
@@ -233,7 +257,7 @@ public sealed partial class MainWindow
             return Down(24, card, Section("Jobs", "Which model does what while Mason works", jobs), strip);
         }
 
-        async Task Reload(ServedModel served, int? context, bool? gpu, bool thinking, string? draft)
+        async Task Reload(ServedModel served, int? context, bool? gpu, ThinkingMode thinking, string? draft)
         {
             try { modelServing.Stop(served); } catch (InvalidOperationException) { }
             await h.Start(served.Model, context, gpu, thinking, draft); Show();
@@ -271,18 +295,22 @@ public sealed partial class MainWindow
             var contextSelect = Select("Context window", steps.Select(s => s.ToString("N0", CultureInfo.InvariantCulture) + " tokens").ToArray(), Array.IndexOf(steps, options.ContextTokens));
             bool onGpu = !served.Profile.Name.Contains("CPU", StringComparison.OrdinalIgnoreCase);
             var layers = Select("On the graphics card", ["All layers", "None · processor only"], onGpu ? 0 : 1);
-            var thinking = Select("Thinking", ["Off", "On"], options.Thinking ? 1 : 0);
+            // "On for planning only" is offered when the model declares thinking (its chat template or the server says so).
+            bool declaresThinking = item.Declared?.Thinks == true || item.Declared?.Reasoning.Length > 0 || options.Mode == ThinkingMode.Planning;
+            var thinkingModes = ModelsPage.ThinkingChoices(declaresThinking);
+            var thinking = Select("Thinking", thinkingModes.Select(ModelsPage.ThinkingWord).ToArray(), Math.Max(0, Array.IndexOf(thinkingModes, options.Mode)));
+            ThinkingMode Chosen() => thinkingModes[Math.Max(0, thinking.Box.SelectedIndex)];
             var reload = Act("Reload with changes", () => { }, true); reload.IsEnabled = false;
             void Hints()
             {
                 bool bestContext = steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex) == best.Context, bestLayers = (layers.Box.SelectedIndex == 0) == best.Gpu;
                 contextSelect.Hint.Text = bestContext ? "Best for this PC" : ""; contextSelect.Hint.Foreground = InkBrush(Ink.Good, PageDark);
                 layers.Hint.Text = bestLayers ? "Best for this PC" : ""; layers.Hint.Foreground = InkBrush(Ink.Good, PageDark);
-                thinking.Hint.Text = thinking.Box.SelectedIndex == 1 ? "Thinks before it answers" : "Answers straight away";
-                reload.IsEnabled = steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex) != options.ContextTokens || (layers.Box.SelectedIndex == 0) != onGpu || (thinking.Box.SelectedIndex == 1) != options.Thinking;
+                thinking.Hint.Text = ModelsPage.ThinkingHint(Chosen());
+                reload.IsEnabled = steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex) != options.ContextTokens || (layers.Box.SelectedIndex == 0) != onGpu || Chosen() != options.Mode;
             }
             contextSelect.Box.SelectionChanged += (_, _) => Hints(); layers.Box.SelectionChanged += (_, _) => Hints(); thinking.Box.SelectionChanged += (_, _) => Hints(); Hints();
-            reload.Click += async (_, _) => await Reload(served, steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex), layers.Box.SelectedIndex == 0, thinking.Box.SelectedIndex == 1, options.DraftPath);
+            reload.Click += async (_, _) => await Reload(served, steps.ElementAtOrDefault(contextSelect.Box.SelectedIndex), layers.Box.SelectedIndex == 0, Chosen(), options.DraftPath);
             left.Children.Add(Columns("* * *", 12, contextSelect.View, layers.View, thinking.View));
             var lastRun = Txt(speed.Tps is { } tps ? $"Last run {tps:0} tok/s" + (speed.First is { } f ? $" · first token {f:0.00} s" : "") : "", 12, Ink.Muted);
             var test = Act("Test speed", () => { }); test.Click += async (_, _) =>
@@ -435,7 +463,7 @@ public sealed partial class MainWindow
             try
             {
                 var served = LiveFor(m);
-                var profile = served?.Profile ?? await h.Start(m, null, null, true, null);
+                var profile = served?.Profile ?? await h.Start(m, null, null, null, null);
                 if (profile == null) { testProgress = ""; return; }
                 using var ct = new CancellationTokenSource();
                 var model = new CodeLocalModel(profile, aiSessionKeys.GetValueOrDefault(profile.Id, ""), "default", _ => { });
@@ -669,12 +697,25 @@ public sealed partial class MainWindow
             foreach (var j in jobs)
             {
                 var id = j.Id;
-                UIElement actions = j.State == "Ready in library"
-                    ? Act("Ready · Use", () => { var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true)
-                    : Across(6, j.State == "Paused" ? Act("Resume", () => { modelDownloads!.Resume(id); Show(); }) : Act("Pause", () => { modelDownloads!.Pause(id); Show(); }), Act("Cancel", () => { modelDownloads!.Pause(id, true); Show(); }));
-                string left = j.BytesPerSecond > 0 && j.State == "Downloading" ? $" · {ModelsPage.Size((long)j.BytesPerSecond)}/s · {Math.Max(1, (int)Math.Ceiling((j.Total - j.Received) / j.BytesPerSecond / 60))} min left" : j.State == "Downloading" ? "" : " · " + j.State;
-                strip.Children.Add(Columns("1.4* 1* 2* auto", 12, Txt(j.Name + " " + QuickSetup.Quant(j.Variant), 12, strong: true), Meter(j.Percent / 100, Ink.Accent),
-                    Txt($"{j.Received / GiB:0.0} of {j.Total / GiB:0.0} GB{left}", 12, Ink.Muted), actions));
+                // models-page.md M4: Pause and Cancel as links beside the progress; a paused download offers Resume, a
+                // failed one Retry. Cancel deletes the partial file.
+                UIElement actions;
+                if (j.State == "Ready in library") actions = Act("Ready · Use", () => { var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true);
+                else
+                {
+                    var links = Across(12);
+                    foreach (var word in ModelsPage.DownloadActions(j.State))
+                    {
+                        var w = word;
+                        var link = Link(w, () => { try { if (w == "Pause") modelDownloads!.Pause(id); else if (w == "Cancel") modelDownloads!.Pause(id, true); else modelDownloads!.Resume(id); } catch (InvalidOperationException) { } Show(); });
+                        link.IsEnabled = j.State != "Pausing"; link.Padding = new Thickness(0);
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link, w + " the download of " + j.Name);
+                        links.Children.Add(link);
+                    }
+                    actions = links;
+                }
+                strip.Children.Add(Columns("1.4* 1* 2* auto", 12, Txt(j.Name + " " + QuickSetup.Quant(j.Variant), 12, strong: true), Meter(j.Percent / 100, j.State == "Downloading" ? Ink.Accent : Ink.Faint),
+                    Txt(ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond), 12, Ink.Muted), actions));
             }
             return Painted(new Border { Child = strip, Padding = new Thickness(0, 12, 0, 0), BorderThickness = new Thickness(0, 1, 0, 0) }, (b, dark) => b.BorderBrush = InkBrush(Ink.Hair, dark));
         }
@@ -811,7 +852,9 @@ public sealed partial class MainWindow
                 useWhenReady.Remove(id); _ = Load(m);
             }
             bool moving = jobs.Any(j => !j.Terminal && j.State != "Paused" && j.State != "Needs attention");
-            if (moving || jobs.Length != lastJobCount) { lastJobCount = jobs.Length; Tabs(); if (tab == 3 && discoverStrip != null && overlay.Visibility != Visibility.Visible) discoverStrip.Content = DownloadsStrip(); }
+            // A state change (Pausing → Paused, Paused → Downloading) redraws too, not only moving bytes.
+            var states = string.Join(",", jobs.Select(j => j.State));
+            if (moving || jobs.Length != lastJobCount || states != lastJobStates) { lastJobCount = jobs.Length; lastJobStates = states; Tabs(); if (tab == 3 && discoverStrip != null && overlay.Visibility != Visibility.Visible) discoverStrip.Content = DownloadsStrip(); }
         };
         tick.Start(); Closed += (_, _) => tick.Stop();
         root.ActualThemeChanged += (_, _) => { if (overlay.Visibility != Visibility.Visible) Show(); };
@@ -827,6 +870,13 @@ public sealed partial class MainWindow
     string discoverQuery = ""; int discoverJob; HubModel[]? discoverFound; bool discoverBusy; string? discoverError; string? discoverSelected; HubRepository? discoverRepo; bool discoverReader;
     (LocalAiClient.FoundServer Server, double Seconds)[]? connectionsFound; bool connectionsBusy;
     readonly HashSet<Guid> useWhenReady = [];
-    int lastJobCount = -1; ContentControl? discoverStrip;
+    int lastJobCount = -1; string lastJobStates = ""; ContentControl? discoverStrip;
+    ServedModel? inUsePreview;
+    /// <summary>The stand-in host of the design-review In use preview: reports running, owns nothing.</summary>
+    sealed class PreviewHost : IModelHost
+    {
+        public bool IsRunning => true; public uint ExitCode => 0; public int ProcessId => 0; public Guid? Lifetime => null; public bool Embedded => true;
+        public void Stop() { } public void Dispose() { }
+    }
     DateTimeOffset? seenScan; int addedSinceScan; HashSet<string> knownPaths = new(StringComparer.OrdinalIgnoreCase);
 }

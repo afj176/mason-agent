@@ -59,7 +59,8 @@ public sealed class ChatGenerationOptions
     public int? ReasoningBudget => Reasoning switch { "off" => 0, "low" => 512, "medium" => 2048, "high" => 8192, _ => null };
     public void Validate()
     {
-        if (Reasoning is not ("default" or "off" or "low" or "medium" or "high" or "max")) throw new ArgumentException("Choose a supported reasoning level.");
+        // "on" asks for thinking with no budget of its own (a planning request under "On for planning only").
+        if (Reasoning is not ("default" or "off" or "on" or "low" or "medium" or "high" or "max")) throw new ArgumentException("Choose a supported reasoning level.");
         static void Range(double? n, double low, double high, string name) { if (n.HasValue && (!double.IsFinite(n.Value) || n < low || n > high)) throw new ArgumentException($"{name} must be between {low} and {high}."); }
         Range(Temperature, 0, 2, "Temperature"); Range(TopP, 0, 1, "Top P"); Range(MinP, 0, 1, "Min P"); Range(TypicalP, 0, 1, "Typical P");
         Range(RepeatPenalty, 0, 2, "Repeat penalty"); Range(PresencePenalty, -2, 2, "Presence penalty"); Range(FrequencyPenalty, -2, 2, "Frequency penalty");

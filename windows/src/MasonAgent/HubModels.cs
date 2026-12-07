@@ -91,7 +91,10 @@ public sealed class HubClient : IDisposable
         if (!Regex.IsMatch(revision, "^[a-fA-F0-9]{40}$")) throw new InvalidDataException("Download requires a pinned commit.");
         return new("https://huggingface.co/" + id + "/resolve/" + revision + "/" + string.Join('/', path.Split('/').Select(Uri.EscapeDataString)));
     }
-    public async Task<HttpResponseMessage> Send(Uri uri, long offset, CancellationToken ct)
+    /// <summary>GET over HTTPS to the Hub and its CDN hosts only. <paramref name="offset"/> asks for the rest of a file
+    /// (Range); <paramref name="ifRange"/> (a strong ETag from the earlier transfer) makes the server send the whole file
+    /// instead when it has changed since.</summary>
+    public async Task<HttpResponseMessage> Send(Uri uri, long offset, CancellationToken ct, string? ifRange = null)
     {
         for (int redirects = 0; redirects < 6; redirects++)
         {
@@ -100,6 +103,7 @@ public sealed class HubClient : IDisposable
             // Bearer tokens are only sent to the Hub, never its redirected CDN URLs.
             if (uri.Host == "huggingface.co" && token() is { Length: > 0 } secret) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
             if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
+            if (offset > 0 && ifRange is { Length: > 2 } tag && tag.StartsWith('"') && tag.EndsWith('"')) request.Headers.IfRange = new RangeConditionHeaderValue(new EntityTagHeaderValue(tag));
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is {} next) { uri = next.IsAbsoluteUri ? next : new Uri(uri, next); response.Dispose(); continue; }

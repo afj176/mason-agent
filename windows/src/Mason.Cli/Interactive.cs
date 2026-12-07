@@ -86,7 +86,7 @@ internal sealed partial class Interactive
         if (values.TryGetValue("endpoint", out var endpoint))
             app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
         try { return await app.Loop(resumed); }
-        finally { app.StopAllModels(); }
+        finally { await app.CloseDownloads(); app.StopAllModels(); }
     }
 
     /// <summary>One store per project. A second terminal in the same project gets its own store because a store has a single writer.</summary>
@@ -701,6 +701,7 @@ internal sealed partial class Interactive
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
             case "/reasoning": Reasoning(rest); return true;
+            case "/thinking": await ThinkingCommand(rest); return true;
             case "/fork": Fork(rest); return true;
             case "/export": Export(rest); return true;
             case "/import": Import(rest); return true;
@@ -763,6 +764,8 @@ internal sealed partial class Interactive
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
+            ("/models pause|resume|cancel [NAME]", "Pause a download, resume it from its partial file, or cancel it"),
+            ("/thinking off|on|planning", "How the model thinks: Off, On for planning only, or On"),
             ("/models setup", "Suggest coding models that fit this computer and download one"),
             ("/models runtime", "Install or update llama.cpp for this computer's GPU"),
             ("/ask · /build", "Answer questions only, or make changes"),

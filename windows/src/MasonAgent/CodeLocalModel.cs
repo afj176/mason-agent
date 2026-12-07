@@ -72,7 +72,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         async Task<JsonElement> Generate(string instruction, string data, JsonElement shape)
         {
             var messages = new[] { new AiMessage("system", instruction), new AiMessage("user",data) };
-            var options = new ChatGenerationOptions { Temperature=0, Reasoning=server.Reasoning?"off":"default", JsonOutput=server.Llama,
+            var options = new ChatGenerationOptions { Temperature=0, Reasoning=PlanningReasoning(profile,server), JsonOutput=server.Llama,
                 ResponseSchema=server.Llama?shape:null, TimeoutMinutes=2 };
             var usage = await client.MeasureChat(profile,key,messages,options,server,ct) ?? throw new InvalidOperationException("Acceptance planning requires exact context measurement.");
             int output=Math.Min(3072,usage.Available);
@@ -86,6 +86,12 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             return json.RootElement.Clone();
         }
     }
+    /// <summary>Thinking per request. A model started "On for planning only" keeps reasoning available on the server;
+    /// Mason's planning requests (acceptance planning, its coverage review, the catalog plan) ask for thinking and its
+    /// tool-call steps ask for none, through chat_template_kwargs.enable_thinking. Other models keep their behaviour:
+    /// planning without thinking, steps with the session's reasoning level.</summary>
+    public static string PlanningReasoning(AiEndpointProfile profile, ChatServerInfo server) => !server.Reasoning ? "default" : profile.PlanningOnlyThinking ? "on" : "off";
+    public static string StepReasoning(AiEndpointProfile profile, ChatServerInfo server, string reasoning) => profile.PlanningOnlyThinking && server.Reasoning ? "off" : reasoning;
     internal static bool RequiresCompletionRecoveryAction(IReadOnlyList<CodeMessage> messages) =>
         messages.Count > 0 && messages[^1].Role == "user" && messages[^1].Content.StartsWith("Build completion rejected:", StringComparison.Ordinal);
     static void ApplyResponseRecovery(ChatGenerationOptions options, ChatServerInfo server, IReadOnlyList<CodeMessage> messages)
@@ -103,7 +109,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await client.ChatServer(profile, key, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,reasoning,CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
+        var options = digest?new ChatGenerationOptions { Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
         var request=!digest&&server.FlintTools?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
@@ -145,7 +151,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         if(messages.FirstOrDefault()?.PageDraft is {} draft && CodeSchema.Available(messages)?.Contains("create_file")==true)
             return await DraftPage(client,server,draft,cancellation);
         if(server.FlintTools)return await NativeNext(client,server,messages,onMessage,cancellation);
-        var options = new ChatGenerationOptions { Reasoning = reasoning, JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
+        var options = new ChatGenerationOptions { Reasoning = StepReasoning(profile, server, reasoning), JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
         for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && messages[i].Content.StartsWith("{\"request\":", StringComparison.Ordinal)) lastRequest = i;
@@ -370,7 +376,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     }
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
-        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,reasoning,CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
+        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
         // Flint's reasoning and action share the output budget. Never reserve a fixed small JSON-only response window.

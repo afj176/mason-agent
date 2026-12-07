@@ -74,11 +74,11 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
     static object Str(int limit)=>new{type="string",maxLength=limit};
     static object EnumOf(params string[] values)=>new{type="string",@enum=values};
 
-    async Task<T> IsolatedDecision<T>(string system,object input,object schema,CancellationToken ct)
+    async Task<T> IsolatedDecision<T>(string system,object input,object schema,CancellationToken ct,bool planning=false)
     {
         using var client=clientFactory?.Invoke()??new LocalAiClient();
         var server=await client.ChatServer(profile,key,ct);Verify(server);
-        var options=new ChatGenerationOptions{Temperature=0,TimeoutMinutes=2,Reasoning=server.Reasoning?"off":"default",
+        var options=new ChatGenerationOptions{Temperature=0,TimeoutMinutes=2,Reasoning=planning?PlanningReasoning(profile,server):server.Reasoning?"off":"default",
             JsonOutput=server.Llama,ResponseSchema=server.Llama?JsonSerializer.SerializeToElement(schema):null};
         var messages=new[]{new AiMessage("system",system),new AiMessage("user",JsonSerializer.Serialize(input))};
         var usage=await client.MeasureChat(profile,key,messages,options,server,ct)??throw new InvalidDataException("Unable to measure independent context.");
@@ -252,7 +252,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
         var item=Shape(("Name",Str(80)),("Price",number),("SalePrice",number),("Threshold",new{type="integer",minimum=0,maximum=8}));
         var clauses=Regex.Split(request,@"(?<=[.!?])\s+|[;\r\n]+").Select(s=>s.Trim()).Where(s=>s.Length>0).Distinct().ToArray();
         return IsolatedDecision<CatalogSpec>("Extract the explicitly requested catalog rules, using original product names and unit prices. For regular items use Threshold=0, SalePrice=Price. A quantity discount applies only to its named product. Use an empty ReceiptPrefix unless a prefix is specified. PersistReceipt and ClearCart describe explicit checkout rules. In OtherRequirements select each original clause containing an additional functional feature outside listings, unit prices, add-to-cart, quantity discounts, totals, checkout, cart clearing and receipt persistence. Return [] when those cover the requested functionality. Preserve the entire original clause for an additional feature. The design brief is passed separately.",new{request},
-            Shape(("Items",new{type="array",maxItems=8,items=item}),("ReceiptPrefix",Str(30)),("PersistReceipt",new{type="boolean"}),("ClearCart",new{type="boolean"}),("OtherRequirements",new{type="array",maxItems=clauses.Length,items=EnumOf(clauses)})),ct);
+            Shape(("Items",new{type="array",maxItems=8,items=item}),("ReceiptPrefix",Str(30)),("PersistReceipt",new{type="boolean"}),("ClearCart",new{type="boolean"}),("OtherRequirements",new{type="array",maxItems=clauses.Length,items=EnumOf(clauses)})),ct,planning:true);
     }
     sealed record Probes(Probe[] Scenarios);
 }
