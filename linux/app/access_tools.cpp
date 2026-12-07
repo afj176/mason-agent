@@ -1,4 +1,4 @@
-// The request box's Access and Tools chips, their popovers, the Add tools dialog and the update notice.
+// The request box's Access and Tools chips, their popovers and the Add tools dialog.
 // The words come from access_tools in the engine, shared with /access and /tools.
 #include "window.hpp"
 
@@ -748,17 +748,6 @@ void MainWindow::filter_languages() {
     if (!language_filter_) return;
     const std::string wanted = to_lower(trim(language_filter_->get_text()));
     for (const auto& [row, name] : language_rows_) gtk_widget_set_visible(row, wanted.empty() || name.find(wanted) != std::string::npos);
-}
-
-// ---- the update notice -----------------------------------------------------------------------------------------
-
-void MainWindow::refresh_update() {
-    if (!update_banner_ || controller_.update_version == update_shown_) return;
-    update_shown_ = controller_.update_version;
-    const bool shown = !update_shown_.empty();
-    if (shown) adw_banner_set_title(ADW_BANNER(update_banner_), ("Mason " + update_shown_ + " is available.").c_str());
-    adw_banner_set_revealed(ADW_BANNER(update_banner_), shown);
-    update_close_.set_visible(shown);
 }
 
 }  // namespace mason::app

@@ -166,6 +166,24 @@ void SettingsPage::build_general() {
         page->controller_.changed.emit();
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), updates_row_);
+    // Off by default: when on, a new release downloads by itself and the card opens on Ready to install.
+    GtkWidget* automatic = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(automatic), "Install updates automatically");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(automatic), "Downloads and verifies a new release by itself. Mason asks before it restarts.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(automatic), !home.empty() && updates::load(home).automatic);
+    g_signal_connect(automatic, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer self) {
+        auto* page = static_cast<SettingsPage*>(self);
+        const fs::path where = page->controller_.home();
+        if (where.empty()) return;
+        const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+        try {
+            updates::set_automatic(on, where);
+        } catch (const std::exception& error) {
+            page->controller_.notice.emit(error.what());
+        }
+        if (on) page->controller_.check_updates();
+    }), this);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), automatic);
     gtk_box_append(page_.gobj(), general);
 }
 

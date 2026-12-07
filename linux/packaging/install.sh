@@ -24,6 +24,11 @@ install -m644 "$here/share/icons/hicolor/512x512/apps/site.masonagent.MasonAgent
 # The Python program that serves Transformers weights; mason looks for it beside its own bin folder.
 mkdir -p "$prefix/share/mason-agent/transformers"
 install -m644 "$here/share/mason-agent/transformers/Serve-Transformers.py" "$here/share/mason-agent/transformers/ModelAdapters.json" "$prefix/share/mason-agent/transformers/"
+# Mason's model coding test (Models › Picks for this PC, /models test).
+if [ -d "$here/share/mason-agent/model-test" ]; then
+    mkdir -p "$prefix/share/mason-agent/model-test"
+    install -m644 "$here/share/mason-agent/model-test/"* "$prefix/share/mason-agent/model-test/"
+fi
 # Jedi and the TypeScript compiler, for looking up definitions and references.
 if [ -d "$here/share/mason-agent/language-tools" ]; then
     rm -rf "$prefix/share/mason-agent/language-tools"

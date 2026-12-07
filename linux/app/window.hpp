@@ -18,6 +18,7 @@
 #include "notes.hpp"
 #include "preview.hpp"
 #include "style.hpp"
+#include "models_page.hpp"
 #include "keep.hpp"
 
 #include <set>
@@ -48,76 +49,6 @@ std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows);
 Gtk::Widget* answer_view(const std::string& text);
 /// A table from an answer: its cells in a grid, and its numeric columns as bars against the first column.
 Gtk::Widget* table_card(const TableData& table);
-
-/// The Models page: running servers, the llama.cpp runtime, local model files and Hugging Face. Choosing a local
-/// model pushes its panel: the context ladder with its memory fit, starting, and what else can be done with it.
-class ModelsPage : public Gtk::Box {
-public:
-    explicit ModelsPage(Controller& controller);
-    void refresh();
-    /// Emitted when the user asks to talk to the running model in Chat.
-    sigc::signal<void()> open_chat;
-
-private:
-    Controller& controller_;
-    AdwNavigationView* navigation_ = nullptr;
-    Gtk::ScrolledWindow library_;
-    Gtk::Box content_{Gtk::Orientation::VERTICAL, 24};
-    Gtk::Entry search_;
-    std::string shown_;  ///< A fingerprint of what is displayed, so unchanged state does not rebuild the page.
-    Gtk::Label* status_label_ = nullptr;  ///< Owned by the page; reset whenever the page is rebuilt.
-    Gtk::ProgressBar* progress_ = nullptr;
-    /// The graphics and memory readings: taken off the main thread every two seconds while the page is on screen.
-    GpuSample gpu_;
-    MemoryReading memory_;
-    bool gpu_reading_ = false;
-    std::vector<AdwActionRow*> gpu_rows_;  ///< Owned by the page; reset whenever the page is rebuilt.
-    std::vector<std::pair<AdwActionRow*, LocalModel>> local_rows_;
-    AdwPreferencesGroup* local_group_ = nullptr;
-    /// Vision companion files are listed under their model; this shows them as rows of their own too.
-    bool show_companions_ = false;
-    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
-    sigc::connection gpu_timer_;
-    void read_gpu();
-    /// The memory note under each local model, updated in place with each reading.
-    void update_local_rows();
-    std::string local_subtitle(const LocalModel& model) const;
-
-    // ---- one model's panel (model_detail.cpp) ----
-    struct Detail {
-        Gtk::Widget* status_dot = nullptr;
-        Gtk::Label* status = nullptr;
-        std::vector<std::pair<Gtk::ToggleButton*, int>> steps;
-        std::vector<Gtk::Label*> step_memory;
-        Gtk::Widget* fit_dot = nullptr;
-        Gtk::Label *fit_title = nullptr, *device = nullptr, *fit_detail = nullptr, *explanation = nullptr;
-        Gtk::ProgressBar* bar = nullptr;
-        Gtk::Box* suggestion_row = nullptr;
-        Gtk::Label* suggestion = nullptr;
-        Gtk::ToggleButton *gpu = nullptr, *cpu = nullptr;
-        Gtk::Button *start = nullptr, *use = nullptr, *chat = nullptr, *trash = nullptr;
-        Gtk::Label *start_label = nullptr, *use_note = nullptr;
-        /// What the record or an estimate says about the chosen context size.
-        Gtk::Label* context_note = nullptr;
-    };
-    Detail detail_;
-    AdwNavigationPage* detail_page_ = nullptr;
-    std::optional<LocalModel> detail_model_;
-    std::string detail_shown_;
-    int detail_context_ = 0;
-    bool detail_cpu_ = false;
-    bool detail_chosen_ = false;  ///< The user picked a step or device; until then the panel follows the suggestion.
-    bool detail_updating_ = false;
-    void open_detail(const LocalModel& model);
-    void build_detail();
-    void update_detail();
-    MemoryProfile detail_profile() const;
-    bool detail_running() const;
-    void confirm_trash();
-
-public:
-    ~ModelsPage() override;
-};
 
 /// The Settings page: saved approvals, agents and commands, MCP servers, and schedules.
 class SettingsPage : public Gtk::ScrolledWindow {
@@ -235,11 +166,6 @@ private:
     Gtk::Widget* answer_widget(const std::string& text);
 
     // ---- the thread-first window (docs/design/thread-first.md) ----
-    /// The update card at the sidebar's foot (docs/design/updates-models.md "Shared contracts"); it hides itself when
-    /// there is nothing to say. update_card_stub.cpp stands in until update_card.cpp lands.
-    Gtk::Widget& update_card();
-    Gtk::Box* update_card_ = nullptr;
-    void refresh_update_card();
     /// The centre: "session" (a session, or the new-session screen), "chat", "models" or "settings".
     void show_center(const std::string& page);
     std::string center_ = "code";
@@ -372,11 +298,17 @@ private:
     std::string add_tools_shown_;
     std::shared_ptr<bool> add_tools_alive_;
     void open_settings();
-    // ---- the update notice ----
-    GtkWidget* update_banner_ = nullptr;
-    Gtk::Button update_close_;
-    std::string update_shown_;
-    void refresh_update();
+    // ---- the update card (update_card.cpp, docs/design/updates-models.md §A) ----
+public:
+    /// The card at the foot of the sidebar: a new Mason, its download, Ready to install, or why it couldn't update.
+    /// It hides itself when there is nothing to say. Built once; the shell places it.
+    Gtk::Widget& update_card();
+private:
+    Gtk::Box* update_card_ = nullptr;
+    std::string update_card_shown_;
+    Gtk::ProgressBar* update_progress_ = nullptr;
+    Gtk::Label* update_progress_text_ = nullptr;
+    void refresh_update_card();
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     /// "Run in the background" beside Run here, and the line under it that says what that means.
     Gtk::Button background_{"Run in the background"};
