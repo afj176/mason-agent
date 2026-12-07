@@ -44,6 +44,8 @@ final class AppModel: ObservableObject {
     @Published var rewinding: Turn?
     /// What Preview shows from the conversation (a chart, table, diagram, picture), or nil for the project's page.
     @Published var previewItem: PreviewItem?
+    /// Beside a chat there is no side panel: Open shows the item in a sheet.
+    @Published var previewSheet = false
     /// The file being read in the Files panel, and the line the model pointed at.
     @Published var fileShown: String?
     @Published var fileLine = 1

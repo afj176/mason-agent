@@ -192,7 +192,7 @@ public enum Chat {
     public static func configure(_ conversation: inout ChatConversation, reasoning: String, maxTokens: Int, reference: String) throws {
         guard reasoning == "default" || reasoningLevels.contains(reasoning) else { throw MasonError("Choose default, off, low, medium or high.") }
         guard maxTokens == 0 || (16...1_000_000).contains(maxTokens) else { throw MasonError("An answer's limit is from 16 to 1,000,000 tokens, or empty for the server's own.") }
-        guard reference.count <= maxReference else { throw MasonError("A reference is at most 100,000 characters.") }
+        guard reference.count <= maxReference else { throw MasonError("Pinned notes are at most 100,000 characters.") }
         conversation.reasoning = reasoning == "default" ? nil : reasoning
         conversation.maxTokens = maxTokens == 0 ? nil : maxTokens
         conversation.reference = reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : reference

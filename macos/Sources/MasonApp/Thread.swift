@@ -123,6 +123,10 @@ struct ThreadTurn: View {
                     if !live, !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)
                     }
+                    // Pages, PDFs, pictures and CSV files the reply made or names, each with Open (rich-replies.md §5).
+                    if !live, case let files = ReplyFile.rows(answer: turn.answer, changes: turn.undone ? [] : turn.changes), !files.isEmpty {
+                        ReplyFileRows(files: files)
+                    }
                     if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id { NoteSuggestionCard(suggestion: suggestion) }
                     if let card { ResultCard(turn: turn, card: card) }
                     if !live, last, let session = model.session, let ending = session.ending, RunEnding.carded.contains(ending.code), let style = ending.style {

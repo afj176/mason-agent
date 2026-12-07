@@ -254,6 +254,22 @@ final class RewindTests: XCTestCase {
         XCTAssertTrue(Rewind.summary(result, choice: .both).contains("b.txt changed after Mason edited it"))
     }
 
+    func testKeepTheseAndUndoTheseActOnTheLatestRunsFiles() async throws {
+        var (base, folder, store, session) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let latest = ChangesFilter.latestPaths(session)
+        XCTAssertEqual(latest, ["a.txt"])
+        let undone = try Keeping.undo(&session, paths: latest, store: store)
+        XCTAssertEqual(undone.done, ["a.txt"])
+        XCTAssertEqual(read(folder, "a.txt"), "start\n", "Undo file puts it back as it was before the session")
+        XCTAssertEqual(read(folder, "b.txt"), "two\nlines\n", "files outside this run are left alone")
+        let kept = try Keeping.keep(&session, paths: ["b.txt"], store: store)
+        XCTAssertEqual(kept.done, ["b.txt"])
+        let states = Dictionary(uniqueKeysWithValues: Keeping.files(session, workspace: nil).map { ($0.path, $0.state) })
+        XCTAssertEqual(states["a.txt"], .undone)
+        XCTAssertEqual(states["b.txt"], .kept)
+    }
+
     func testRefusedWhileARunGoes() async throws {
         var (base, _, store, session) = try await fixture()
         defer { try? FileManager.default.removeItem(at: base) }

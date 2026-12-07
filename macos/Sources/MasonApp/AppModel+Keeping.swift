@@ -82,7 +82,7 @@ extension AppModel {
 
     /// Opens the side panel on Preview, on a page when one is named.
     func openPreview(_ page: String? = nil) {
-        if let page { pageShown = page }
+        if let page { pageShown = page; previewItem = nil }
         panel = "website"
         showChanges = true
     }
