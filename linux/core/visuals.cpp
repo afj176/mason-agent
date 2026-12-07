@@ -1181,6 +1181,12 @@ std::string file_badge(const std::string& path) {
     return ext == "htm" ? "html" : ext == "jpeg" ? "jpg" : ext;
 }
 
+bool opens_in_preview(const std::string& path) { return file_badge(path) == "html"; }
+
+std::string more_in_changes(size_t files) {
+    return files > kResultFileRows ? std::to_string(files - kResultFileRows) + " more in Changes" : "";
+}
+
 std::vector<std::string> named_files(const std::string& text) {
     static const std::regex pattern(R"((^|[\s`(\["'])((?:[\w.@-]+/)*[\w@-][\w.@-]*\.(?:html?|pdf|png|jpe?g|gif|webp|svg|csv))(?=$|[\s`)\]"',:;!?]|\.(?:\s|$)))", std::regex::icase);
     std::vector<std::string> found;

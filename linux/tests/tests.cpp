@@ -7455,6 +7455,9 @@ static void test_rich_replies() {
     CHECK(pictures("See ![the chart](out/rev.png) here.").size() == 1 && pictures("![a](b.png)")[0].source == "b.png");
     CHECK(without_pictures("See ![the chart](out/rev.png) here.") == "See  here.");
     CHECK(file_badge("reports/revenue.html") == "html" && file_badge("notes.txt").empty());
+    // The result card's changed files: pages open in Preview, the rest in the file viewer; past 12, one line for the rest.
+    CHECK(opens_in_preview("site/index.html") && opens_in_preview("About.HTM") && !opens_in_preview("style.css") && !opens_in_preview("report.pdf"));
+    CHECK(more_in_changes(12).empty() && more_in_changes(15) == "3 more in Changes");
     const std::vector<Visual> shown = mason::visuals::visuals("Here:\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Sales\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```\n\n| a | b |\n|---|---|\n| x | 1 |\n\nOpen `reports/revenue.html`.\n");
     CHECK(shown.size() == 3 && shown[0].kind == "chart" && shown[0].title == "Sales" && shown[1].kind == "table" && shown[2].kind == "page" && shown[2].source == "reports/revenue.html");
 

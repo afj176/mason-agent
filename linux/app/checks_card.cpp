@@ -329,6 +329,50 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
         }
         card->append(*rows);
     }
+    // rich-replies.md §7: each file the run changed, its size, and Open (Preview for pages, the file viewer otherwise).
+    const std::vector<keep::File> changed = controller_.changed_files(turn.id);
+    if (!changed.empty()) {
+        auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+        list->add_css_class("result-file-list");
+        for (size_t i = 0; i < changed.size() && i < visuals::kResultFileRows; i++) {
+            const keep::File& file = changed[i];
+            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+            line->add_css_class("result-file");
+            auto* name = label(file.path, "result-file-path", false);
+            name->set_hexpand(true);
+            name->set_ellipsize(Pango::EllipsizeMode::END);
+            name->set_tooltip_text(file.path);
+            name->set_valign(Gtk::Align::CENTER);
+            line->append(*name);
+            auto* size = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 4);
+            size->add_css_class("result-file-size");
+            size->set_valign(Gtk::Align::CENTER);
+            size->append(*label("+" + std::to_string(file.added), "figure-added", false));
+            size->append(*label("−" + std::to_string(file.removed), "figure-removed", false));
+            line->append(*size);
+            auto* open = Gtk::make_managed<Gtk::Button>("Open");
+            open->add_css_class("flat");
+            open->add_css_class("result-link");
+            open->set_valign(Gtk::Align::CENTER);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(open->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Open " + file.path).c_str(), -1);
+            const bool page = visuals::opens_in_preview(file.path);
+            open->set_tooltip_text(page ? "Show it in Preview" : "Show it in Files");
+            const std::string path = file.path;
+            open->signal_clicked().connect([this, path, page] {
+                Glib::signal_idle().connect_once([this, path, page] {
+                    if (page) show_in_preview(PreviewItem{"page", path, path});
+                    else show_file(path, 1);
+                });
+            });
+            // A deleted file has nothing left to open.
+            open->set_sensitive(!file.deleted);
+            line->append(*open);
+            list->append(*line);
+        }
+        const std::string more = visuals::more_in_changes(changed.size());
+        if (!more.empty()) list->append(*label(more, "result-file-more", false));
+        card->append(*list);
+    }
     // Footer: the actions for the state; the primary one is the window's one accent button.
     if (!result.actions.empty()) {
         auto* footer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
