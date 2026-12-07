@@ -289,11 +289,6 @@ void ModelsPage::build_discover(Gtk::Box& body) {
 
 namespace {
 
-/// How many downloads wait in the list (paused, or needing attention), apart from the one running.
-size_t needing_attention(const std::vector<UnfinishedDownload>& list) {
-    return static_cast<size_t>(std::count_if(list.begin(), list.end(), [](const UnfinishedDownload& item) { return !item.problem.empty(); }));
-}
-
 /// "4.2 of 16.6 GB".
 std::string bytes_of(int64_t done, int64_t total) { return gb_number(static_cast<double>(done)) + " of " + gb_text(static_cast<double>(total)); }
 
@@ -301,26 +296,15 @@ std::string bytes_of(int64_t done, int64_t total) { return gb_number(static_cast
 
 void ModelsPage::refresh_downloads() {
     Controller& c = controller_;
-    const size_t attention = needing_attention(c.paused_downloads);
-    const size_t paused = c.paused_downloads.size() - attention;
     const bool ready = !c.download && c.finished_download.has_value();
     chip_bar_.set_visible(c.download.has_value());
-    if (c.download) {
-        const int percent = static_cast<int>(std::lround(c.download->fraction * 100));
-        const size_t more = c.paused_downloads.size();
-        chip_label_.set_text("Downloading " + (c.download->name.empty() ? c.download->title : c.download->name) + " · " + std::to_string(percent) + "%" +
-                             (more > 0 ? " · +" + std::to_string(more) + " more" : ""));
-        chip_bar_.set_parts({{c.download->fraction, "accent_bg_color"}});
-    } else if (attention > 0) {
-        chip_label_.set_text("Downloads · " + std::to_string(attention) + (attention == 1 ? " needs attention" : " need attention"));
-    } else if (paused > 0) {
-        chip_label_.set_text("Downloads · " + std::to_string(paused) + " paused");
-    } else if (ready) {
-        chip_label_.set_text("Ready · " + c.finished_download->name);
-    }
-    const bool any = c.download.has_value() || !c.paused_downloads.empty() || ready;
-    download_chip_.set_visible(any);
-    if (!any) downloads_popover_.popdown();
+    if (c.download) chip_bar_.set_parts({{c.download->fraction, "accent_bg_color"}});
+    const std::string text = downloads::button_text(c.download ? (c.download->name.empty() ? c.download->title : c.download->name) : "",
+                                                    c.download ? static_cast<int>(std::lround(c.download->fraction * 100)) : 0, c.paused_downloads,
+                                                    ready ? c.finished_download->name : "");
+    chip_label_.set_text(text);
+    download_chip_.set_visible(!text.empty());
+    if (text.empty()) downloads_popover_.popdown();
     fill_downloads();
 }
 
@@ -380,7 +364,8 @@ void ModelsPage::fill_downloads() {
     }
     // Paused ones keep their bytes, here and after a restart, until Resume or Cancel; one that stopped by itself needs
     // attention and says why, with Retry.
-    for (const UnfinishedDownload& waiting : c.paused_downloads) {
+    // Running first, then those needing attention, then the paused ones, then one just finished.
+    for (const UnfinishedDownload& waiting : downloads::in_list_order(c.paused_downloads)) {
         const int64_t done = waiting.done(), total = waiting.total();
         const bool attention = !waiting.problem.empty();
         auto [item, top, bar] = row_for(waiting.name, total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, attention ? "mason_fit_over" : "mason_muted");

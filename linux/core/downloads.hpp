@@ -67,6 +67,13 @@ void forget(const std::string& key, const fs::path& home = data_home());
 bool request_stop(const std::string& key, const std::string& how, const fs::path& home = data_home());
 /// Deletes the partial files and forgets the download.
 void discard(const UnfinishedDownload& download, const fs::path& home = data_home());
+/// The waiting downloads as the Downloads popover lists them, under the running one: those needing attention, then the
+/// paused ones, each group in the order they were started.
+std::vector<UnfinishedDownload> in_list_order(std::vector<UnfinishedDownload> waiting);
+/// The Downloads button's words: "Downloading <name> · <n>%" (" · +<k> more") while one runs, else
+/// "Downloads · 1 needs attention" / "Downloads · 2 need attention", "Downloads · <n> paused", "Ready · <name>", in that
+/// order; empty when there is nothing to show.
+std::string button_text(const std::string& running, int percent, const std::vector<UnfinishedDownload>& waiting, const std::string& ready);
 /// Every file of the download is in Mason's model folder at its full size, so there is nothing left to fetch.
 bool complete(const UnfinishedDownload& download);
 /// Forgets downloads that are not running and have nothing left to fetch (Mason stopped between the last file and

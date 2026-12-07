@@ -7063,6 +7063,24 @@ static void test_resumable_downloads() {
         CHECK(downloads::forget_files({target}, home) == 1 && downloads::unfinished(home).empty());
     }
 
+    // The Downloads button and popover: running first, then needing attention, then paused, then one just finished.
+    {
+        UnfinishedDownload paused_one = job, stuck = job, stuck_two = job;
+        paused_one.name = "A Q4_0";
+        stuck.name = "B Q8_0";
+        stuck.problem = "The connection dropped.";
+        stuck_two.name = "C BF16";
+        stuck_two.problem = "The file didn't match.";
+        const std::vector<UnfinishedDownload> order = downloads::in_list_order({paused_one, stuck, stuck_two});
+        CHECK(order.size() == 3 && order[0].name == "B Q8_0" && order[1].name == "C BF16" && order[2].name == "A Q4_0");
+        CHECK(downloads::button_text("Coder Q4_K_M", 42, {paused_one, stuck}, "") == "Downloading Coder Q4_K_M · 42% · +2 more");
+        CHECK(downloads::button_text("Coder Q4_K_M", 42, {}, "Other") == "Downloading Coder Q4_K_M · 42%");
+        CHECK(downloads::button_text("", 0, {paused_one, stuck}, "Ready one") == "Downloads · 1 needs attention");
+        CHECK(downloads::button_text("", 0, {stuck, stuck_two, paused_one}, "") == "Downloads · 2 need attention");
+        CHECK(downloads::button_text("", 0, {paused_one, paused_one}, "Ready one") == "Downloads · 2 paused");
+        CHECK(downloads::button_text("", 0, {}, "Coder Q4_K_M") == "Ready · Coder Q4_K_M" && downloads::button_text("", 0, {}, "").empty());
+    }
+
     // Only Hugging Face hosts, as before: a test server is reached only when it is named outright.
     CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, downloads::Source{server.url(), {"huggingface.co", "hf.co"}}));
 }

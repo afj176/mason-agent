@@ -271,6 +271,20 @@ void discard(const UnfinishedDownload& download, const fs::path& home) {
     forget(download.key(), home);
 }
 
+std::vector<UnfinishedDownload> in_list_order(std::vector<UnfinishedDownload> waiting) {
+    std::stable_partition(waiting.begin(), waiting.end(), [](const UnfinishedDownload& item) { return !item.problem.empty(); });
+    return waiting;
+}
+
+std::string button_text(const std::string& running, int percent, const std::vector<UnfinishedDownload>& waiting, const std::string& ready) {
+    if (!running.empty()) return "Downloading " + running + " · " + std::to_string(percent) + "%" + (waiting.empty() ? "" : " · +" + std::to_string(waiting.size()) + " more");
+    const size_t attention = static_cast<size_t>(std::count_if(waiting.begin(), waiting.end(), [](const UnfinishedDownload& item) { return !item.problem.empty(); }));
+    if (attention > 0) return "Downloads · " + std::to_string(attention) + (attention == 1 ? " needs attention" : " need attention");
+    if (!waiting.empty()) return "Downloads · " + std::to_string(waiting.size()) + " paused";
+    if (!ready.empty()) return "Ready · " + ready;
+    return "";
+}
+
 bool complete(const UnfinishedDownload& download) {
     if (download.files.empty()) return false;
     for (const HubBuild& build : download.files) {
