@@ -107,6 +107,34 @@ internal static class LiveRunChecks
         check(CodeStreamText.LineBoundary("one\n```\ncode\n```\nafter") == "one\n```\ncode\n```\n".Length, "a closed code fence prints at once");
         check(CodeStreamText.OpenTable("| a | b |\n| --- | --- |\n| 1 |") && !CodeStreamText.OpenTable("Some words"), "an open table is recognised so it lays out only when it closes");
 
+        // Lists: bullets and numbers become one list block with nesting, never "- " paragraphs.
+        const string lists = "Steps:\n- one with `code`\n- **two**\n  - nested\n    - deeper\n- three\n\n1. first\n2. second\n   1. sub\n\nAfter the list.";
+        var blocks = ChatContent.Blocks(lists);
+        check(string.Join(",", blocks.Select(b => b.Kind)) == "text,list,text" && blocks[0].Text == "Steps:" && blocks[2].Text == "After the list.",
+            $"a list right after a paragraph is its own block, and the paragraph after it is text ({string.Join(",", blocks.Select(b => b.Kind))})");
+        var listItems = MarkdownList.Items(blocks[1].Text);
+        string shape = string.Join(" | ", listItems.Select(i => $"{i.Depth}{i.Marker}{i.Text}"));
+        check(shape == "0•one with `code` | 0•**two** | 1◦nested | 2▪deeper | 0•three | 01.first | 02.second | 11.sub",
+            $"bullets and numbers nest by indent; inline code and bold stay in the item for the inline renderer ({shape})");
+        check(MarkdownList.Items("- an item\n  that continues").Single().Text == "an item that continues", "an indented line continues the item above it");
+        check(MarkdownList.Items("1) one\n2) two").Select(i => i.Marker).SequenceEqual(["1.", "2."]), "numbers written as 1) show as 1.");
+        check(ChatContent.Blocks("**Bold** opens a paragraph\n\n---\n\n1.5 million rows\n\n* * *").All(b => b.Kind == "text"),
+            "bold at the start of a line, a rule, a decimal and * * * are not lists");
+        bool streamed = true;
+        for (int n = 1; n <= lists.Length; n++)
+        {
+            var prefix = lists[..n]; var tail = prefix[CodeStreamText.BlockBoundary(prefix)..];
+            var parsed = ChatContent.Blocks(tail);
+            if (prefix.EndsWith("- thr") && !(parsed.Last().Kind == "list" && MarkdownList.Items(parsed.Last().Text).Last().Text == "thr")) streamed = false;
+            if (prefix.EndsWith("2. sec") && !(parsed.Last().Kind == "list" && MarkdownList.Items(parsed.Last().Text).Select(i => i.Marker).SequenceEqual(["1.", "2."]))) streamed = false;
+        }
+        check(streamed, "streaming: every open tail of a list parses as a list, and a list cut at a blank line keeps its numbers");
+
+        // The chat reference panel opens only when the user opens something in it.
+        check(!new ChatLibraryState().PreviewOpen && !ChatReference.Visible(false, 1600, false) && ChatReference.Visible(true, 1600, false)
+              && !ChatReference.Visible(true, 900, false) && ChatReference.Visible(true, 900, true),
+            "the reference panel starts closed and opens only when the user opens it; a reply with code does not open it");
+
         // <think> tags move into thinking, across chunk edges.
         var live = new CodeLiveTurn();
         foreach (var chunk in new[] { "<thi", "nk>weigh", "ing</th", "ink>Answer" }) live.Text(chunk);

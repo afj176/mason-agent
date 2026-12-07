@@ -110,7 +110,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Reference view");
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
-        Guid? editing = null; string? forcedPanel = null;
+        Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         Grid libraryPanel = null!, previewPanel = null!;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
@@ -348,15 +348,15 @@ public sealed partial class MainWindow
             history.ItemsSource = items; history.SelectedItem = items.FirstOrDefault(i => i.Conversation.Id == conversation.Id); refreshingHistory = false;
         }
         libraryToggle = ChatIcon("Toggle conversation library", "\uE8FD", (_, _) => { saved.LibraryOpen = layout.ColumnDefinitions[0].Width.Value == 0; forcedPanel = saved.LibraryOpen ? "library" : null; Arrange(); Save(); });
-        previewToggle = ChatIcon("Toggle reference sidebar", "\uE8A5", (_, _) => { saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
+        previewToggle = ChatIcon("Toggle reference sidebar", "\uE8A5", (_, _) => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
         var libraryClose = ChatIcon("Collapse conversation library", "\uE8FC", (_, _) => { saved.LibraryOpen = false; forcedPanel = null; Arrange(); Save(); });
-        var previewClose = ChatIcon("Collapse reference sidebar", "\uE711", (_, _) => { saved.PreviewOpen = false; forcedPanel = null; Arrange(); Save(); });
+        var previewClose = ChatIcon("Collapse reference sidebar", "\uE711", (_, _) => { referenceOpen = saved.PreviewOpen = false; forcedPanel = null; Arrange(); Save(); });
         void ShowArtifact(ChatArtifact artifact)
         {
             var items = artifacts.ItemsSource as List<ChatArtifact> ?? [];
             if (!items.Contains(artifact)) { items.Add(artifact); artifacts.ItemsSource = null; artifacts.ItemsSource = items; }
             artifacts.Visibility = previewMode.Visibility = Visibility.Visible;
-            saved.PreviewOpen = true; forcedPanel = "preview"; artifacts.SelectedItem = artifact; Arrange(); SaveSoon();
+            referenceOpen = saved.PreviewOpen = true; forcedPanel = "preview"; artifacts.SelectedItem = artifact; Arrange(); SaveSoon();
         }
         // While a picture or PDF page is decoded, the reference panel shows its shape instead of standing empty.
         FrameworkElement PreviewSkeleton() => Scroller(Fluent.Skeleton(.45, .95, .9, .8, .6));
@@ -536,7 +536,7 @@ public sealed partial class MainWindow
             // The reference panel needs a wide window unless it was opened on purpose.
             // Conversations are listed in the window sidebar (thread-first.md §1), so the page keeps no library column.
             bool showLibrary = false;
-            bool showPreview = saved.PreviewOpen && (width >= 1100 || forcedPanel == "preview");
+            bool showPreview = ChatReference.Visible(referenceOpen, width, forcedPanel == "preview");
             if (width < 1100 && showLibrary && showPreview) { if (forcedPanel == "preview") showLibrary = false; else showPreview = false; }
             libraryPanel.Visibility = showLibrary ? Visibility.Visible : Visibility.Collapsed; previewPanel.Visibility = showPreview ? Visibility.Visible : Visibility.Collapsed;
             layout.ColumnDefinitions[0].Width = new GridLength(showLibrary ? width < 1300 ? 236 : 264 : 0);
@@ -801,7 +801,7 @@ public sealed partial class MainWindow
         var toolsItem = PlusItem("Tools…", "\uE90F", () => toolsFlyout.ShowAt(plus));
         var settingsItem = PlusItem("Conversation settings…", "\uE713", () => settingsButton.Flyout.ShowAt(plus));
         plusMenu.Items.Add(new MenuFlyoutSeparator());
-        var referenceItem = PlusItem("Reference panel", "\uE8A5", () => { saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
+        var referenceItem = PlusItem("Reference panel", "\uE8A5", () => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
         plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show the reference panel" : "Hide the reference panel"; };
         plus.Flyout = plusMenu;
         // The model picker and the reasoning level are quiet 28 px chips in the row.

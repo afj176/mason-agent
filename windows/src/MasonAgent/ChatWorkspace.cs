@@ -38,8 +38,9 @@ public static class ChatContent
                 blocks.Add(new("table", table.ToString())); continue;
             }
             if (line.StartsWith('>')) { blocks.Add(new("quote", line.TrimStart('>', ' '))); continue; }
+            if (Mason.Code.MarkdownList.IsItem(line)) { int end = Mason.Code.MarkdownList.End(lines, i); blocks.Add(new("list", string.Join('\n', lines[i..end]))); i = end - 1; continue; }
             var paragraph = new StringBuilder(line);
-            while (i + 1 < lines.Length && !string.IsNullOrWhiteSpace(lines[i + 1]) && !Regex.IsMatch(lines[i + 1], @"^\s*(```|#|>|[-*] |\d+\. )", RegexOptions.None, TimeSpan.FromSeconds(1)) && !lines[i + 1].Contains('|')) paragraph.Append('\n').Append(lines[++i]);
+            while (i + 1 < lines.Length && !string.IsNullOrWhiteSpace(lines[i + 1]) && !Regex.IsMatch(lines[i + 1], @"^\s*(```|#|>)", RegexOptions.None, TimeSpan.FromSeconds(1)) && !Mason.Code.MarkdownList.IsItem(lines[i + 1]) && !lines[i + 1].Contains('|')) paragraph.Append('\n').Append(lines[++i]);
             blocks.Add(new("text", paragraph.ToString()));
         }
         return blocks;
