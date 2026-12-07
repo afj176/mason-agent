@@ -1,4 +1,5 @@
 #include "models.hpp"
+#include "downloads.hpp"
 #include "abilities.hpp"
 
 #include <algorithm>
@@ -955,7 +956,7 @@ Preferences Preferences::load() {
         preferences.last_cpu = saved.value("lastCpu", false);
         preferences.python = saved.value("python", "");
         preferences.runtime = saved.value("runtime", "");
-        preferences.thinking = saved.value("thinking", "");
+        if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
                 if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
@@ -1130,25 +1131,9 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
 }
 
 fs::path hub_download(const HubBuild& build, const HubRepository& repository, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
-    const fs::path folder = download_folder() / replace_all(checked_repository(repository.id), "/", "--");
-    fs::create_directories(folder);
-    const fs::path target = folder / fs::path(build.file).filename();
-    std::error_code failure;
-    if (fs::exists(target, failure) && static_cast<int64_t>(fs::file_size(target, failure)) == build.bytes) return target;
-    fs::path partial = target;
-    partial += ".partial";
-    std::vector<std::string> parts;
-    for (const std::string& part : split(build.file, '/', false)) parts.push_back(url_encode(part));
-    const std::string url = "https://huggingface.co/" + repository.id + "/resolve/" + repository.revision + "/" + join(parts, "/");
-    try {
-        const std::string digest = http_download(url, partial, build.bytes, {"huggingface.co", "hf.co"}, progress, cancel);
-        if (digest != to_lower(build.sha256)) throw Error("The download of " + build.file + " didn't match the published file, so it was discarded.");
-    } catch (...) {
-        fs::remove(partial, failure);
-        throw;
-    }
-    fs::rename(partial, target, failure);
-    if (failure) throw Error("Could not save " + target.string() + ": " + failure.message());
+    checked_repository(repository.id);
+    // A partial file of the same published file is resumed; Cancelled and interruptions keep it for later.
+    const fs::path target = downloads::fetch_file(repository, build, progress, cancel);
     // What the model card declares stays with the download, so the model can show it before it is ever started.
     try {
         abilities::save_download(data_home(), target, repository);

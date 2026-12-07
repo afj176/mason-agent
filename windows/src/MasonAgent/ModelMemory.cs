@@ -11,11 +11,42 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
     public string? LoraPath {get;init;}
     /// <summary>Whether the model may think before answering (llama-server --reasoning auto) or not (off).</summary>
     public bool Thinking {get;init;}=true;
+    /// <summary>With <see cref="Thinking"/>: the server keeps reasoning available and each request says whether to use
+    /// it — on for Mason's planning requests, off for tool-call steps (chat_template_kwargs.enable_thinking).</summary>
+    public bool PlanningOnly {get;init;}
+    [System.Text.Json.Serialization.JsonIgnore] public ThinkingMode Mode=>!Thinking?ThinkingMode.Off:PlanningOnly?ThinkingMode.Planning:ThinkingMode.On;
+    public ModelLaunchOptions With(ThinkingMode mode)=>this with{Thinking=mode!=ThinkingMode.Off,PlanningOnly=mode==ThinkingMode.Planning};
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");
         foreach(var path in new[]{DraftPath,LoraPath})if(path!=null&&(!Path.IsPathFullyQualified(path)||!File.Exists(path)||!path.EndsWith(".gguf",StringComparison.OrdinalIgnoreCase)))throw new ArgumentException("Draft models and adapters must be local GGUF files.");
     }
+}
+/// <summary>The In use Thinking select: Off, On for planning only, On.</summary>
+public enum ThinkingMode { Off, Planning, On }
+/// <summary>Each model's Thinking choice, kept in model-thinking.json under the data folder (keyed by the model's full
+/// path) and shared by the app and the CLI. A model with no choice saved thinks (On), as before.</summary>
+public static class ModelThinking
+{
+    static string File(string dataRoot) => Path.Combine(dataRoot, "model-thinking.json");
+    static Dictionary<string, string> Load(string dataRoot)
+    {
+        try { return System.IO.File.Exists(File(dataRoot)) ? new(JsonSerializer.Deserialize<Dictionary<string, string>>(System.IO.File.ReadAllText(File(dataRoot))) ?? [], StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(StringComparer.OrdinalIgnoreCase); }
+    }
+    public static ThinkingMode Read(string dataRoot, string modelPath) =>
+        Load(dataRoot).TryGetValue(Path.GetFullPath(modelPath), out var saved) && Parse(saved) is { } mode ? mode : ThinkingMode.On;
+    public static void Save(string dataRoot, string modelPath, ThinkingMode mode)
+    {
+        var all = Load(dataRoot); all[Path.GetFullPath(modelPath)] = Key(mode);
+        Directory.CreateDirectory(dataRoot);
+        var temporary = File(dataRoot) + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try { System.IO.File.WriteAllText(temporary, JsonSerializer.Serialize(all, new JsonSerializerOptions { WriteIndented = true })); System.IO.File.Move(temporary, File(dataRoot), true); }
+        finally { if (System.IO.File.Exists(temporary)) System.IO.File.Delete(temporary); }
+    }
+    /// <summary>The CLI and file words: off, planning, on.</summary>
+    public static string Key(ThinkingMode mode) => mode switch { ThinkingMode.Off => "off", ThinkingMode.Planning => "planning", _ => "on" };
+    public static ThinkingMode? Parse(string text) => text.Trim().ToLowerInvariant() switch { "off" => ThinkingMode.Off, "planning" or "plan" or "planning only" => ThinkingMode.Planning, "on" => ThinkingMode.On, _ => null };
 }
 public sealed record ModelMemoryProfile(double WeightBytes,double KvBytesPerToken,double WorkspaceBytes,int MaxContext,string Basis,string? Unknown=null,double WorkspacePerToken=0,bool ContextDeclared=true);
 /// <summary>A fit verdict. <see cref="Estimated"/> is false when only the weights are known (a lower bound), and

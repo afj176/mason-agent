@@ -232,6 +232,10 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var finished: Date?
     /// Things for you to try that you said look right, by their sentence.
     public var confirmed: [String]?
+    /// What the model said before its tool calls, each at the call it came before (docs/design/live-runs.md).
+    public var notes: [TurnNote]?
+    /// How long the model thought during this request, in seconds.
+    public var thought: Double?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

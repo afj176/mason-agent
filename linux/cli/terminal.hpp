@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -125,31 +126,58 @@ inline std::vector<std::string> picture() {
 
 namespace detail {
 inline std::mutex lock;
+/// The transient lines under the output: rows (tools still running), then the status line.
+inline std::vector<std::string> rows;
 inline std::string status;
 inline bool raw_on = false;
+inline bool cursor_hidden = false;
 inline termios saved{};
 inline void put(const std::string& text) {
     std::fwrite(text.data(), 1, text.size(), stdout);
     std::fflush(stdout);
 }
+/// One redraw is one write; a terminal that knows synchronized output shows it all at once.
+inline void put_frame(const std::string& text) {
+    if (!styled) { put(text); return; }
+    put("\x1b[?2026h" + text + "\x1b[?2026l");
+}
+inline size_t region_lines() { return rows.size() + (status.empty() ? 0 : 1); }
+/// Moves to the first transient line and clears from there down.
+inline std::string clear_region() {
+    const size_t count = region_lines();
+    if (count == 0) return "";
+    return "\r" + (count > 1 ? "\x1b[" + std::to_string(count - 1) + "A" : std::string()) + "\x1b[J";
+}
+/// Draws the transient lines, leaving the cursor at the end of the last one; the cursor is hidden while they show.
+inline std::string draw_region() {
+    std::string out;
+    const bool any = region_lines() > 0;
+    if (any && !cursor_hidden) { out += "\x1b[?25l"; cursor_hidden = true; }
+    if (!any && cursor_hidden) { out += "\x1b[?25h"; cursor_hidden = false; }
+    for (size_t i = 0; i < rows.size(); i++) out += rows[i] + std::string(reset) + (i + 1 < rows.size() || !status.empty() ? "\r\n" : "");
+    if (!status.empty()) out += std::string(dim) + status + reset;
+    return out;
+}
 }  // namespace detail
 
-/// Writes a complete line above the status line.
+/// Writes a complete line above the transient lines.
 inline void line(const std::string& text = "") {
     std::lock_guard<std::mutex> guard(detail::lock);
     // In raw mode the terminal no longer turns "\n" into a new line at column one.
     const std::string newline = detail::raw_on ? "\r\n" : "\n";
-    std::string out = detail::status.empty() ? "" : "\r\x1b[2K";
+    std::string out = detail::clear_region();
     out += mason::replace_all(text, "\n", newline) + newline;
-    if (!detail::status.empty()) out += std::string(dim) + detail::status + reset;
-    detail::put(out);
+    out += detail::draw_region();
+    detail::put_frame(out);
 }
-/// Writes text without a newline and clears the status line; used for prompts.
+/// Writes text without a newline and removes the transient lines; used for prompts.
 inline void write(const std::string& text) {
     std::lock_guard<std::mutex> guard(detail::lock);
-    std::string out = detail::status.empty() ? "" : "\r\x1b[2K";
+    std::string out = detail::clear_region();
+    detail::rows.clear();
     detail::status.clear();
-    detail::put(out + text);
+    out += detail::draw_region();
+    detail::put_frame(out + text);
 }
 /// Replaces the transient status line; an empty value removes it. Ignored when output is not a terminal.
 inline void set_status(const std::string& text) {
@@ -157,10 +185,23 @@ inline void set_status(const std::string& text) {
     std::lock_guard<std::mutex> guard(detail::lock);
     const std::string next = clip(mason::replace_all(text, "\n", " "), width() - 1);
     if (next == detail::status) return;
-    std::string out = detail::status.empty() ? "" : "\r\x1b[2K";
+    std::string out = detail::clear_region();
     detail::status = next;
-    if (!next.empty()) out += std::string(dim) + next + reset;
-    detail::put(out);
+    detail::put_frame(out + detail::draw_region());
+}
+/// Replaces the rows above the status line (each already styled and fitted to the width); redrawn only on a change.
+inline void set_rows(const std::vector<std::string>& rows) {
+    if (!styled) return;
+    std::lock_guard<std::mutex> guard(detail::lock);
+    if (rows == detail::rows) return;
+    std::string out = detail::clear_region();
+    detail::rows = rows;
+    detail::put_frame(out + detail::draw_region());
+}
+/// Writes text exactly as it is, for output that is not a terminal (answer text streamed straight through).
+inline void raw_text(const std::string& text) {
+    std::lock_guard<std::mutex> guard(detail::lock);
+    detail::put(text);
 }
 
 /// Raw mode delivers each key as it is pressed, without echo, and Ctrl+C as a key instead of a signal.
@@ -178,6 +219,10 @@ inline void raw(bool on) {
     } else if (!on && detail::raw_on) {
         tcsetattr(0, TCSANOW, &detail::saved);
         detail::raw_on = false;
+        if (detail::cursor_hidden) {
+            detail::cursor_hidden = false;
+            detail::put("\x1b[?25h");
+        }
     }
 }
 /// One key in raw mode, or -1 after a tenth of a second with none.
@@ -192,6 +237,16 @@ inline bool was_escape_alone() {
     return false;
 }
 inline void drain_keys() { while (key() >= 0) {} }
+/// One key in raw mode, waiting at most `ms` milliseconds, so a run's status redraws at its own pace.
+inline int key_within(int ms) {
+    if (!isatty(0)) {
+        usleep(static_cast<useconds_t>(ms) * 1000);
+        return -1;
+    }
+    pollfd input{0, POLLIN, 0};
+    if (poll(&input, 1, ms) <= 0) return -1;
+    return key();
+}
 
 /// Keys beyond single bytes, as `read_key` returns them.
 enum Key : int { kNoKey = -1, kEnter = 10, kUp = 1001, kDown, kLeft, kRight, kEscape };
@@ -282,9 +337,21 @@ inline std::vector<std::string> markdown(const std::string& text) {
             lines.push_back(paint(std::string(bold) + accent, mason::trim(trimmed.substr(trimmed.find_first_not_of('#') == std::string::npos ? trimmed.size() : trimmed.find_first_not_of('#')))));
             continue;
         }
-        const std::string indent = raw_line.substr(0, raw_line.find_first_not_of(' ') == std::string::npos ? 0 : raw_line.find_first_not_of(' '));
-        if (mason::starts_with(trimmed, "- ") || mason::starts_with(trimmed, "* ")) lines.push_back(indent + paint(accent, "•") + " " + inline_markdown(trimmed.substr(2)));
-        else lines.push_back(indent + inline_markdown(trimmed));
+        const std::string indent = raw_line.substr(0, raw_line.find_first_not_of(" \t") == std::string::npos ? 0 : raw_line.find_first_not_of(" \t"));
+        const size_t depth = mason::replace_all(indent, "\t", "    ").size();
+        if (mason::starts_with(trimmed, "- ") || mason::starts_with(trimmed, "* ") || mason::starts_with(trimmed, "+ ")) {
+            // A nested item gets a hollow bullet, deeper ones a square, as in the app.
+            const char* const bullet = depth < 2 ? "\u2022" : depth < 4 ? "\u25e6" : "\u25aa";
+            lines.push_back(std::string(depth, ' ') + paint(accent, bullet) + " " + inline_markdown(mason::trim(trimmed.substr(2))));
+            continue;
+        }
+        size_t digits = 0;
+        while (digits < trimmed.size() && trimmed[digits] >= '0' && trimmed[digits] <= '9') digits++;
+        if (digits > 0 && digits + 1 < trimmed.size() && (trimmed[digits] == '.' || trimmed[digits] == ')') && trimmed[digits + 1] == ' ') {
+            lines.push_back(std::string(depth, ' ') + paint(accent, trimmed.substr(0, digits) + ".") + " " + inline_markdown(mason::trim(trimmed.substr(digits + 2))));
+            continue;
+        }
+        lines.push_back(indent + inline_markdown(trimmed));
     }
     return lines;
 }

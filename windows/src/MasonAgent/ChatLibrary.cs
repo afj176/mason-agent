@@ -21,6 +21,8 @@ public sealed class ChatTurn
     public List<ChatAttachment> Attachments { get; set; } = [];
     /// <summary>The tool calls behind an answer, shown as compact steps and kept with the conversation.</summary>
     public List<ChatToolStep> Steps { get; set; } = [];
+    /// <summary>How long the model thought before answering, for the "Thought for 12s" row; null when it did not think.</summary>
+    public double? ThoughtSeconds { get; set; }
 }
 
 public sealed record ChatAttachment(Guid Id, string Name, string Kind, string Text, string Extension = "")
@@ -49,11 +51,21 @@ public sealed class ChatConversation
     public override string ToString() => Title;
 }
 
+/// <summary>
+/// The chat reference panel opens only when the user opens something in it ("Open in reference", an attachment, the
+/// toggle). A reply with code or a table lists it there but never opens the panel, and a new window starts closed.
+/// </summary>
+public static class ChatReference
+{
+    public static bool Visible(bool openedByUser, double width, bool forced) => openedByUser && (width >= 1100 || forced);
+}
+
 public sealed class ChatLibraryState
 {
     public int Version { get; set; } = 1;
     public bool LibraryOpen { get; set; } = true;
-    public bool PreviewOpen { get; set; } = true;
+    /// <summary>Written for older copies; the reference panel no longer opens from it (see ChatReference).</summary>
+    public bool PreviewOpen { get; set; }
     public Guid? Selected { get; set; }
     public List<ChatConversation> Conversations { get; set; } = [];
 }

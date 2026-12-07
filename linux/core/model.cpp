@@ -3,6 +3,7 @@
 #include "generation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <chrono>
 #include <regex>
@@ -231,11 +232,240 @@ size_t download_writer(char* data, size_t size, size_t count, void* user) {
     return bytes;
 }
 bool host_allowed(const std::string& url, const std::vector<std::string>& allowed) {
-    if (!starts_with(url, "https://")) return false;
     const std::string host = host_of(url);
+    // Plain http only to a loopback server that is named outright (a local test server); never to a real host.
+    if (starts_with(url, "http://127.0.0.1:") && host == "127.0.0.1") return std::find(allowed.begin(), allowed.end(), "127.0.0.1") != allowed.end();
+    if (!starts_with(url, "https://")) return false;
     return std::any_of(allowed.begin(), allowed.end(), [&](const std::string& a) { return host == a || ends_with(host, "." + a); });
 }
+
+/// One hop of a resumable download: which response it is, and where its body goes.
+struct ResumeSink {
+    std::FILE* file = nullptr;
+    const fs::path* path = nullptr;
+    Sha256 hash;
+    Sha256 kept;                 ///< the hash of the bytes that were already on disk
+    int64_t offset = 0;          ///< bytes already on disk when the request was sent
+    int64_t received = 0;        ///< bytes in the file now
+    int64_t expected = 0;
+    std::string known_etag;
+    std::map<std::string, std::string> headers;
+    std::string status_line;
+    bool decided = false, appending = false, mismatch = false;
+    std::string etag;
+    const std::function<void(const std::string&)>* on_etag = nullptr;
+    const std::function<void(int64_t, int64_t)>* progress = nullptr;
+    CURL* curl = nullptr;
+    std::string failure;
+};
+size_t resume_header(char* data, size_t size, size_t count, void* user) {
+    ResumeSink* sink = static_cast<ResumeSink*>(user);
+    const std::string line(data, size * count);
+    // A new status line starts a new response (after a 100 Continue, say): its headers replace the last ones.
+    if (starts_with(line, "HTTP/")) {
+        sink->headers.clear();
+        sink->status_line = trim(line);
+        return size * count;
+    }
+    const size_t colon = line.find(':');
+    if (colon != std::string::npos) sink->headers[to_lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    return size * count;
+}
+/// "bytes 100-999/1000" → {100, 999, 1000}; nothing when it isn't that shape.
+std::optional<std::array<int64_t, 3>> content_range(const std::string& text) {
+    static const std::regex pattern(R"(^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$)", std::regex::icase);
+    std::smatch match;
+    if (!std::regex_match(text, match, pattern)) return std::nullopt;
+    try {
+        return std::array<int64_t, 3>{std::stoll(match[1].str()), std::stoll(match[2].str()), std::stoll(match[3].str())};
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+size_t resume_writer(char* data, size_t size, size_t count, void* user) {
+    ResumeSink* sink = static_cast<ResumeSink*>(user);
+    long status = 0;
+    curl_easy_getinfo(sink->curl, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200 && status != 206) return size * count;  // a redirect or error body is not the file
+    const size_t bytes = size * count;
+    if (!sink->decided) {
+        sink->decided = true;
+        const auto found = sink->headers.find("etag");
+        sink->etag = found != sink->headers.end() ? found->second : "";
+        if (status == 206) {
+            // The rest of the same file: it starts where the bytes on disk end, is as long as the published file, and
+            // carries the ETag the first bytes came with.
+            const auto range = sink->headers.count("content-range") ? content_range(sink->headers["content-range"]) : std::nullopt;
+            const bool same_place = range && (*range)[0] == sink->offset && (sink->expected <= 0 || ((*range)[2] == sink->expected && (*range)[1] == sink->expected - 1));
+            const bool same_file = sink->known_etag.empty() || sink->etag.empty() || sink->etag == sink->known_etag;
+            if (sink->offset == 0 || !same_place || !same_file) {
+                sink->mismatch = true;
+                return 0;
+            }
+            sink->appending = true;
+            sink->hash = sink->kept;
+            sink->received = sink->offset;
+        } else {
+            // The whole file: what was on disk is thrown away and the hash starts again.
+            sink->appending = false;
+            sink->hash = Sha256();
+            sink->received = 0;
+        }
+        sink->file = std::fopen(sink->path->c_str(), sink->appending ? "ab" : "wb");
+        if (!sink->file) {
+            sink->failure = "Cannot write " + sink->path->string() + ".";
+            return 0;
+        }
+        if (*sink->on_etag) (*sink->on_etag)(sink->etag);
+    }
+    if (sink->expected > 0 && sink->received + static_cast<int64_t>(bytes) > sink->expected) {
+        sink->failure = "The download is larger than declared.";
+        return 0;
+    }
+    if (std::fwrite(data, 1, bytes, sink->file) != bytes) {
+        sink->failure = "Could not write the download to disk.";
+        return 0;
+    }
+    sink->hash.update(data, bytes);
+    sink->received += static_cast<int64_t>(bytes);
+    if (*sink->progress) (*sink->progress)(sink->received, std::max(sink->expected, sink->received));
+    return bytes;
+}
+/// The SHA-256 of what a file holds now, and its size.
+std::pair<Sha256, int64_t> hash_of_file(const fs::path& path, const CancelToken& cancel) {
+    Sha256 hash;
+    int64_t size = 0;
+    std::FILE* in = std::fopen(path.c_str(), "rb");
+    if (!in) return {hash, 0};
+    std::vector<char> buffer(1 << 20);
+    size_t got;
+    while ((got = std::fread(buffer.data(), 1, buffer.size(), in)) > 0) {
+        if (is_cancelled(cancel)) {
+            std::fclose(in);
+            throw Cancelled();
+        }
+        hash.update(buffer.data(), got);
+        size += static_cast<int64_t>(got);
+    }
+    std::fclose(in);
+    return {hash, size};
+}
 }  // namespace
+
+DownloadResult http_download_resume(const std::string& first_url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
+                                    const std::string& etag, const std::function<void(const std::string&)>& on_etag,
+                                    const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
+    ensure_curl();
+    DownloadResult result;
+    std::error_code failure;
+    // A file already as long as the published one needs no request: only its hash.
+    auto [kept, offset] = hash_of_file(file, cancel);
+    if (offset > 0 && expected_bytes > 0 && offset > expected_bytes) {
+        fs::remove(file, failure);
+        kept = Sha256();
+        offset = 0;
+        result.restarted = true;
+    }
+    if (offset > 0 && offset == expected_bytes) {
+        result.sha256 = kept.hex();
+        result.etag = etag;
+        result.resumed = true;
+        if (progress) progress(offset, expected_bytes);
+        return result;
+    }
+    // At most one fresh start: a server that won't give the rest gets asked for the whole file once.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        std::string url = first_url;
+        bool fresh_start = false;
+        for (int hop = 0; hop < 8; hop++) {
+            if (!host_allowed(url, allowed_hosts)) throw Error("Refusing to download from " + (host_of(url).empty() ? std::string("an unknown host") : host_of(url)) + ".");
+            Handle handle;
+            if (!handle.curl) throw Error("The network library could not start.");
+            ResumeSink sink;
+            sink.path = &file;
+            sink.kept = kept;
+            sink.offset = offset;
+            sink.expected = expected_bytes;
+            sink.known_etag = etag;
+            sink.on_etag = &on_etag;
+            sink.progress = &progress;
+            sink.curl = handle.curl;
+            std::vector<std::string> headers;
+            if (offset > 0) {
+                headers.push_back("Range: bytes=" + std::to_string(offset) + "-");
+                // If-Range takes a strong ETag only: with a weak one the server could not promise the same bytes.
+                if (!etag.empty() && !starts_with(etag, "W/")) headers.push_back("If-Range: " + etag);
+            }
+            char error[CURL_ERROR_SIZE] = "";
+            handle.set_headers(headers);
+            curl_easy_setopt(handle.curl, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(handle.curl, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(handle.curl, CURLOPT_FOLLOWLOCATION, 0L);
+            curl_easy_setopt(handle.curl, CURLOPT_CONNECTTIMEOUT, 30L);
+            curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+            curl_easy_setopt(handle.curl, CURLOPT_LOW_SPEED_TIME, 60L);
+            curl_easy_setopt(handle.curl, CURLOPT_HEADERFUNCTION, resume_header);
+            curl_easy_setopt(handle.curl, CURLOPT_HEADERDATA, &sink);
+            curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, resume_writer);
+            curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
+            curl_easy_setopt(handle.curl, CURLOPT_ERRORBUFFER, error);
+            watch_cancel(handle.curl, &cancel);
+            const CURLcode code = curl_easy_perform(handle.curl);
+            if (sink.file) std::fclose(sink.file);
+            long status = 0;
+            curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &status);
+            if (sink.decided && !sink.mismatch) {
+                result.etag = sink.etag;
+                result.resumed = sink.appending;
+                if (!sink.appending && offset > 0) result.restarted = true;
+            }
+            if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
+            if (!sink.failure.empty()) throw Error(sink.failure);
+            // The rest the server offered is of another file, or of the same file from another place: start again.
+            if (sink.mismatch || (status == 416 && offset > 0)) {
+                fresh_start = true;
+                break;
+            }
+            if (code != CURLE_OK) throw DownloadInterrupted("The download stopped: " + std::string(error[0] ? error : curl_easy_strerror(code)));
+            if (status >= 300 && status < 400) {
+                char* next = nullptr;
+                curl_easy_getinfo(handle.curl, CURLINFO_REDIRECT_URL, &next);
+                if (!next) throw Error("The download was redirected without a destination.");
+                url = next;
+                continue;
+            }
+            if (status == 401 || status == 403) throw Error("Access was refused (HTTP " + std::to_string(status) + "). The repository may need you to accept its terms on its model page.");
+            if (status >= 500) throw DownloadInterrupted("The download stopped: the server answered HTTP " + std::to_string(status) + ".");
+            if (status != 200 && status != 206) throw Error("The download failed (HTTP " + std::to_string(status) + ").");
+            if (!sink.decided) {
+                // An empty body: nothing was written, which only fits an empty file.
+                if (expected_bytes > 0) throw DownloadInterrupted("The download stopped before any data arrived.");
+                std::FILE* empty = std::fopen(file.c_str(), "wb");
+                if (empty) std::fclose(empty);
+            }
+            if (expected_bytes > 0 && sink.received != expected_bytes) {
+                throw DownloadInterrupted("The download ended early (" + std::to_string(sink.received) + " of " + std::to_string(expected_bytes) + " bytes).");
+            }
+            result.sha256 = (sink.decided ? sink.hash : Sha256()).hex();
+            return result;
+        }
+        if (!fresh_start) throw Error("Too many download redirects.");
+        fs::remove(file, failure);
+        kept = Sha256();
+        offset = 0;
+        result.restarted = true;
+    }
+    throw Error("The server would not send the file from the start.");
+}
+
+// ---- planning calls --------------------------------------------------------------------------------------------
+
+namespace {
+thread_local bool planning_now = false;
+}
+PlanningCall::PlanningCall() : outer_(planning_now) { planning_now = true; }
+PlanningCall::~PlanningCall() { planning_now = outer_; }
+bool in_planning_call() { return planning_now; }
 
 std::string http_download(const std::string& first_url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
@@ -305,7 +535,37 @@ std::string validated_endpoint(const std::string& text) {
 
 // ---- streaming -------------------------------------------------------------------------------------------------
 
-std::string StreamAssembler::feed(const std::string& line) {
+namespace {
+/// How much of `tag` ends `text`: a tag the stream cut in two.
+size_t partial_tag(const std::string& text, const std::string& tag) {
+    for (size_t length = std::min(text.size(), tag.size() - 1); length > 0; length--) {
+        if (text.compare(text.size() - length, length, tag, 0, length) == 0) return length;
+    }
+    return 0;
+}
+}  // namespace
+
+std::string StreamAssembler::split_thinking(const std::string& piece, std::string& reasoning) {
+    static const std::string open = "<think>", close = "</think>";
+    std::string rest = held_ + piece, text;
+    held_.clear();
+    while (!rest.empty()) {
+        const std::string& tag = in_think_ ? close : open;
+        const size_t at = rest.find(tag);
+        if (at == std::string::npos) {
+            const size_t cut = partial_tag(rest, tag);
+            held_ = rest.substr(rest.size() - cut);
+            (in_think_ ? reasoning : text) += rest.substr(0, rest.size() - cut);
+            break;
+        }
+        (in_think_ ? reasoning : text) += rest.substr(0, at);
+        rest.erase(0, at + tag.size());
+        in_think_ = !in_think_;
+    }
+    return text;
+}
+
+std::string StreamAssembler::feed(const std::string& line, const StreamSink* sink) {
     if (!starts_with(line, "data:")) return "";
     const std::string payload = trim(line.substr(5));
     if (payload == "[DONE]" || payload.empty()) return "";
@@ -324,29 +584,55 @@ std::string StreamAssembler::feed(const std::string& line) {
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) reply_.finish_reason = choice["finish_reason"].get<std::string>();
     if (!choice.contains("delta") || !choice["delta"].is_object()) return "";
     const json& delta = choice["delta"];
+    std::string thought;
+    // Servers that separate the reasoning send it as reasoning_content (llama.cpp, LM Studio) or reasoning (Ollama).
+    for (const char* field : {"reasoning_content", "reasoning"}) {
+        if (delta.contains(field) && delta[field].is_string()) thought += delta[field].get<std::string>();
+    }
     if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
         for (const json& call : delta["tool_calls"]) {
             const size_t index = call.value("index", size_t{0});
             if (index > 16) continue;
-            if (partial_.size() <= index) partial_.resize(index + 1);
+            if (partial_.size() <= index) {
+                partial_.resize(index + 1);
+                lines_.resize(index + 1, 0);
+            }
             ToolCall& current = partial_[index];
             if (call.contains("id") && call["id"].is_string() && !call["id"].get<std::string>().empty()) current.id = call["id"].get<std::string>();
             if (call.contains("function") && call["function"].is_object()) {
                 const json& function = call["function"];
-                if (function.contains("name") && function["name"].is_string()) current.name += function["name"].get<std::string>();
-                if (function.contains("arguments") && function["arguments"].is_string()) current.arguments += function["arguments"].get<std::string>();
+                if (function.contains("name") && function["name"].is_string()) {
+                    const bool first = current.name.empty();
+                    current.name += function["name"].get<std::string>();
+                    if (first && !current.name.empty() && sink && sink->tool_call_started) sink->tool_call_started(index, current.name);
+                }
+                if (function.contains("arguments") && function["arguments"].is_string()) {
+                    const std::string piece = function["arguments"].get<std::string>();
+                    // A line break inside a JSON string travels as the two characters \ and n.
+                    const size_t from = current.arguments.empty() ? 0 : current.arguments.size() - 1;
+                    current.arguments += piece;
+                    for (size_t at = current.arguments.find("\\n", from); at != std::string::npos; at = current.arguments.find("\\n", at + 2)) lines_[index]++;
+                    if (sink && sink->tool_args && !piece.empty()) sink->tool_args(index, current.arguments.size(), lines_[index], current.arguments.substr(0, 400));
+                }
             }
         }
     }
-    if (delta.contains("content") && delta["content"].is_string()) {
-        const std::string text = delta["content"].get<std::string>();
-        reply_.text += text;
-        return text;
+    std::string text;
+    if (delta.contains("content") && delta["content"].is_string()) text = split_thinking(delta["content"].get<std::string>(), thought);
+    if (!thought.empty()) {
+        reply_.reasoning += thought;
+        if (sink && sink->reasoning) sink->reasoning(thought);
     }
-    return "";
+    reply_.text += text;
+    return text;
 }
 
 ModelReply StreamAssembler::finish() {
+    // A cut tag that never completed was text after all.
+    if (!held_.empty()) {
+        (in_think_ ? reply_.reasoning : reply_.text) += held_;
+        held_.clear();
+    }
     for (size_t index = 0; index < partial_.size(); index++) {
         ToolCall call = partial_[index];
         if (call.name.empty()) continue;
@@ -364,6 +650,12 @@ OpenAIClient::OpenAIClient(ModelEndpoint endpoint) : endpoint_(std::move(endpoin
 
 ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                                   const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) {
+    StreamSink sink;
+    sink.text = on_text;
+    return stream(messages, tools, sink, cancel);
+}
+
+ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) {
     // One request at a time on the GPU, across every Mason on this computer: the turn is held until the reply is in.
     const gpu_lock::Turn turn(cancel);
     json wire = json::array();
@@ -386,6 +678,17 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
     json body = {{"model", endpoint_.model}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"messages", wire}};
     // What a caller asked for beyond the usual: an output limit, a reasoning level.
     for (auto field = extra_body_.begin(); field != extra_body_.end(); ++field) body[field.key()] = field.value();
+    // On for planning only: this request alone says whether the model thinks. llama.cpp hands chat_template_kwargs to
+    // the chat template for this request (enable_thinking), so the server is never restarted for it.
+    // A planning call is Mason's own planning (PlanningCall) and every request that does not answer a tool result (the
+    // first call of a request, a call after Mason handed back a failed check); one whose last message is a tool result
+    // is a tool-call step. The same rule as on macOS and Windows.
+    if (thinking_for_planning_) {
+        const bool think = in_planning_call() || messages.empty() || messages.back().role != "tool";
+        json kwargs = body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() ? body["chat_template_kwargs"] : json::object();
+        kwargs["enable_thinking"] = think;
+        body["chat_template_kwargs"] = kwargs;
+    }
     if (!tools.empty()) {
         body["tools"] = json::array();
         for (const ToolSpec& tool : tools) {
@@ -404,8 +707,8 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
         error_body.clear();
         status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
                                  [&](const std::string& line) {
-                                     const std::string text = assembler.feed(line);
-                                     if (!text.empty() && on_text) on_text(text);
+                                     const std::string text = assembler.feed(line, &sink);
+                                     if (!text.empty() && sink.text) sink.text(text);
                                  },
                                  cancel, &error_body);
         if (status != 503 || std::chrono::steady_clock::now() >= patience) break;
@@ -422,6 +725,8 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
 }
 
 int OpenAIClient::context_window() {
+    if (window_) return *window_;
+    window_ = 0;
     try {
         const HttpResponse response = http_get(base_ + "props", {}, 3);
         if (response.status != 200) return 0;
@@ -429,12 +734,12 @@ int OpenAIClient::context_window() {
         if (!object.is_object()) return 0;
         if (object.contains("default_generation_settings") && object["default_generation_settings"].is_object()) {
             const json& settings = object["default_generation_settings"];
-            if (settings.contains("n_ctx") && settings["n_ctx"].is_number_integer()) return std::max(0, settings["n_ctx"].get<int>());
+            if (settings.contains("n_ctx") && settings["n_ctx"].is_number_integer()) window_ = std::max(0, settings["n_ctx"].get<int>());
         }
-        if (object.contains("n_ctx") && object["n_ctx"].is_number_integer()) return std::max(0, object["n_ctx"].get<int>());
+        if (*window_ == 0 && object.contains("n_ctx") && object["n_ctx"].is_number_integer()) window_ = std::max(0, object["n_ctx"].get<int>());
     } catch (const std::exception&) {
     }
-    return 0;
+    return *window_;
 }
 
 std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& url, const std::string& key, double timeout_seconds) {

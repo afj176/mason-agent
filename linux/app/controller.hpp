@@ -23,6 +23,8 @@
 #include "updates.hpp"
 #include "models_view.hpp"
 #include "keep.hpp"
+#include "downloads.hpp"
+#include "live.hpp"
 
 namespace mason::app {
 
@@ -33,6 +35,10 @@ struct DownloadState {
     std::string name;
     int64_t done = 0, total = 0;
     double bytes_per_second = 0, seconds_left = -1;
+    /// The download's key in the unfinished list, for Pause and Cancel.
+    std::string key;
+    /// Pause was pressed and the download is stopping.
+    bool pausing = false;
 };
 
 /// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
@@ -46,8 +52,12 @@ public:
     Controller();
     ~Controller();
 
-    /// Emitted on the main thread whenever something the window shows has changed.
+    /// Emitted on the main thread whenever the structure of what the window shows has changed: sessions, turns, files,
+    /// approvals, pages ("state changed").
     sigc::signal<void()> changed;
+    /// Emitted on the main thread when only the live turn moved on: streamed text, thinking, a tool row, a status
+    /// ("stream changed"). The window updates just the live rows, at most once a frame (docs/design/live-runs.md).
+    sigc::signal<void()> stream_changed;
     /// A short message for the user (a toast).
     sigc::signal<void(const std::string&)> notice;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").
@@ -108,7 +118,10 @@ public:
     std::string running_title() const;
     /// Shows the session the running request belongs to.
     void go_to_running();
-    std::string live_text, live_status;
+    /// The running request's live turn: thinking, text, tool rows and checks, in order, appended to and never cleared.
+    live::Turn live;
+    /// The turn of the running session it belongs to; empty while only compaction runs.
+    std::string live_turn_id;
     std::vector<Activity> live_activities;
     /// Where the running request stands, for the strip beside the context counter, and what Mason caught so far.
     RunProgress live_progress;
@@ -240,7 +253,8 @@ public:
     const ChatConversation* chat() const;
     std::string chat_selection;
     bool chat_running = false;
-    std::string chat_live;
+    /// The answer being written: thinking, text and tool steps, as they arrive.
+    live::Turn chat_turn;
     /// Why the last answer did not arrive, until the next message is sent.
     std::string chat_problem;
     /// Files waiting to go with the next message.
@@ -299,6 +313,14 @@ public:
     void suggest();
     /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
     void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
+    /// Downloads that stopped before they finished (Pause, or Mason quit), oldest first: the strip's paused rows.
+    std::vector<UnfinishedDownload> paused_downloads;
+    /// Reads the paused downloads again (another window or `mason` may have changed them).
+    void refresh_downloads();
+    /// Pause keeps the partial file; Resume continues from it; Cancel deletes it.
+    void pause_download();
+    void resume_download(const std::string& key);
+    void cancel_download(const std::string& key);
 
     // ---- the Models page (docs/design/models-page.md) ----
     /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
@@ -323,9 +345,10 @@ public:
     std::optional<SpeedReading> last_speed;
     bool speed_testing = false;
     void test_speed();
-    /// The Thinking choice ("off", "planning", "on"), saved with the preferences and sent with each request.
-    std::string thinking() const;
-    void set_thinking(const std::string& choice);
+    /// The model's Thinking choice ("off", "planning", "on"), kept per model with the preferences and sent with each
+    /// request (model-thinking.json, shared with `mason`).
+    std::string thinking(const LocalModel& model) const;
+    void set_thinking(const LocalModel& model, const std::string& choice);
     /// Mason's coding test: the model being tested (its path), and what it is doing.
     std::string testing_path, testing_status;
     /// Runs the coding test on a local model: loads it first when it isn't the one running.
@@ -402,12 +425,14 @@ private:
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();
 
-    /// Runs `work` on the main thread soon. Safe to call from any thread.
-    void post(std::function<void()> work);
+    /// Runs `work` on the main thread soon. Safe to call from any thread. With `state` false, `changed` does not follow.
+    void post(std::function<void()> work, bool state = true);
     void drain();
     void replace(const Session& session);
     /// Saves a changed session and shows it.
     void keep(Session& session);
+    /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
+    void run_download(const UnfinishedDownload& job);
     /// Starts model-page work on a thread. `work` gets a progress callback and a cancel token; `done` runs on the main thread.
     void model_task(const std::string& label, std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)> work);
 
@@ -428,7 +453,21 @@ private:
 
     Glib::Dispatcher dispatcher_;
     std::mutex queue_lock_;
-    std::deque<std::function<void()>> queue_;
+    /// Work for the main thread, and whether it changes state (then `changed` follows) or only the live turn.
+    std::deque<std::pair<std::function<void()>, bool>> queue_;
+    /// Engine events on their way to the main thread, in order. A worker adds to it and wakes the main thread once;
+    /// the main thread takes everything that piled up since, so a fast stream is applied in batches.
+    struct FeedEntry {
+        bool chat;
+        AgentEvent event;
+    };
+    std::mutex feed_lock_;
+    std::vector<FeedEntry> feed_;
+    bool feed_posted_ = false;
+    void feed(bool chat, AgentEvent event);
+    void flush_feed();
+    /// Changed files by session, kept until the session's changes or decisions change.
+    mutable std::map<std::string, std::pair<std::string, std::vector<mason::keep::File>>> files_cache_;
 
     std::thread run_thread_, model_thread_;
     CancelToken run_cancel_, model_cancel_;

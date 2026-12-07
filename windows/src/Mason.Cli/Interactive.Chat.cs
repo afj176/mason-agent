@@ -212,16 +212,31 @@ internal sealed partial class Interactive
         var attached = chat.DraftAttachments.ToList();
         var content = ChatRequests.UserContent(input, attached);
         var options = JsonSerializer.Deserialize<ChatGenerationOptions>(JsonSerializer.Serialize(chat.Generation))!;
-        string status = "Checking the model";
+        // The live turn (live-runs.md): "Getting ready" while the model is checked and the conversation measured, then
+        // thinking, text that streams into scrollback line by line, and tool rows as they start and finish.
+        var live = new CodeLiveTurn();
+        var printer = new LivePrinter();
+        var clock = Stopwatch.StartNew(); bool stopping = false;
+        Term.Cursor(false);
         ChatServerInfo server; ChatPreparedRequest prepared;
         try
         {
-            Term.Status("  " + status + "…");
-            server = await client.ChatServer(profile!, key, cancellation.Token);
-            if (options.Reasoning != "default" && !server.Reasoning) throw new ArgumentException("This model has not reported reasoning controls. Use /reasoning default.");
-            prepared = await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, server, note => Term.Status("  " + note), cancellation.Token);
+            string note = "";
+            var preparing = Task.Run(async () =>
+            {
+                var found = await client.ChatServer(profile!, key, cancellation.Token);
+                if (options.Reasoning != "default" && !found.Reasoning) throw new ArgumentException("This model has not reported reasoning controls. Use /reasoning default.");
+                return (found, await ChatCompactor.Prepare(client, profile!, key, chat, content, chat.Turns.Count, options, found, value => note = value, cancellation.Token));
+            });
+            while (!preparing.IsCompleted)
+            {
+                if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) cancellation.Cancel();
+                Term.Status(printer.Status(live.Snapshot(), "Getting ready") + (note.Length > 0 ? "  ·  " + note : ""));
+                await Task.Delay(33);
+            }
+            (server, prepared) = await preparing;
         }
-        finally { Term.Status(""); }
+        catch { Term.Status(""); Term.Cursor(true); run = null; throw; }
         if (prepared.Summary is { } summary) { chat.Compactions.Add(summary); SaveChats(); }
         if (prepared.Notice.Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + prepared.Notice));
         if (!ChatTools.Supported(server) && ChatTools.Offered(host, chat.Tools).Length > 0) Term.Line(Term.Paint(Term.Dim, "  " + ChatTools.Unsupported + " This message is sent without tools."));
@@ -231,7 +246,8 @@ internal sealed partial class Interactive
         if (chat.Title == "New conversation") chat.Title = input.Length > 54 ? input[..54] + "…" : input;
         chat.DraftAttachments.Clear(); SaveChats();
 
-        var text = new StringBuilder(); var reasoning = new StringBuilder(); var steps = new Queue<ChatToolStep>();
+        // Text from every round is kept: a preamble before a tool call stays in the answer.
+        var text = new StringBuilder(); var reasoning = new StringBuilder(); var steps = new Queue<ChatToolStep>(); var starts = new Queue<int>();
         var tools = new ChatTools.Session(host, (request, token) =>
         {
             var reply = new TaskCompletionSource<ChatApprovalAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -240,40 +256,26 @@ internal sealed partial class Interactive
             return reply.Task;
         });
         var work = Task.Run(() => ChatTools.Run(client, profile, key, prepared.Messages, prepared.Plan.Output, chat.MaxTokens, options, server, chat.Tools, tools,
-            step => { lock (steps) steps.Enqueue(step); },
-            chunk => { lock (text) text.Append(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); },
-            () => { lock (text) text.Clear(); }, cancellation.Token));
-        var clock = Stopwatch.StartNew(); int frame = 0; bool stopping = false;
-        Term.Line();
-        void ShowSteps()
-        {
-            while (true)
-            {
-                ChatToolStep? step; lock (steps) step = steps.Count > 0 ? steps.Dequeue() : null;
-                if (step == null) return;
-                answer.Steps.Add(step);
-                Term.Status("");
-                Term.Line("  " + (step.Failed ? Term.Paint(Term.Yellow, "⊘") : Term.Paint(Term.Green, "✓")) + " " + Term.Paint(Term.Bold, step.Tool.Replace('_', ' ')) + " " + Term.Clip(step.Subject, Math.Max(10, Term.Width - 40)) + Term.Paint(Term.Dim, step.Outcome.Length > 0 ? "  " + step.Outcome : ""));
-            }
-        }
+            step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Enqueue(step); } live.ToolFinished(step.Failed, step.Label); },
+            chunk => { lock (text) text.Append(chunk); live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
+            () => { }, cancellation.Token,
+            name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); }));
         try
         {
             while (!work.IsCompleted)
             {
                 (ChatApprovalRequest Request, TaskCompletionSource<ChatApprovalAnswer> Answer)? waiting = null;
                 lock (chatApprovals) if (chatApprovals.Count > 0) waiting = chatApprovals.Dequeue();
-                if (waiting is { } ask) { ShowSteps(); Term.Status(""); ask.Answer.TrySetResult(ChatApprove(ask.Request, cancellation.Token)); continue; }
+                if (waiting is { } ask) { printer.Pump(live.Snapshot()); Term.Status(""); Term.Cursor(true); ask.Answer.TrySetResult(ChatApprove(ask.Request, cancellation.Token)); Term.Cursor(false); continue; }
                 if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
                 if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Term.Status(""); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
-                ShowSteps();
-                string live; lock (text) live = text.ToString(); if (live.Length == 0) lock (reasoning) live = reasoning.Length > 0 ? "Thinking" : "";
-                live = live.ReplaceLineEndings(" ").Trim(); int room = Math.Max(20, Term.Width - 36);
-                Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {(live.Length == 0 ? "Waiting for the model" : live.Length > room ? "…" + live[^(room - 1)..] : live)}  ·  {clock.Elapsed.TotalSeconds:0}s  ·  Esc to stop");
-                await Task.Delay(60);
+                var snapshot = live.Snapshot();
+                printer.Pump(snapshot);
+                Term.Status(printer.Status(snapshot, "Waiting for the model") + "  ·  Esc to stop");
+                await Task.Delay(33);
             }
         }
-        finally { run = null; Term.Status(""); lock (chatApprovals) chatApprovals.Clear(); }
-        ShowSteps();
+        finally { run = null; Term.Status(""); Term.Cursor(true); lock (chatApprovals) chatApprovals.Clear(); }
         try
         {
             var result = await work;
@@ -285,10 +287,12 @@ internal sealed partial class Interactive
             answer.State = error is OperationCanceledException ? "Cancelled" : error is ChatNoFinalAnswerException ? "No final answer" : "Failed";
             answer.StatusDetail = error is OperationCanceledException ? "Stopped before the answer finished." : error.Message;
         }
-        lock (text) answer.Text = text.ToString();
+        live.Finish(); printer.Pump(live.Snapshot(), final: true);
+        lock (text) { answer.Text = text.ToString(); answer.Steps.AddRange(steps); }
         lock (reasoning) answer.Reasoning = reasoning.ToString();
+        if (live.Snapshot().FirstOrDefault(i => i.Kind == CodeLiveKind.Thinking) is { } thought) answer.ThoughtSeconds = Math.Round(thought.Seconds, 1);
         chat.Updated = DateTimeOffset.UtcNow; SaveChats();
-        if (answer.Text.Length > 0) { foreach (var line in Term.Markdown(answer.Text)) Term.Line("  " + line); Term.Line(); }
+        Term.Line();
         var mark = answer.State == "Complete" ? Term.Paint(Term.Green, "✓") : Term.Paint(Term.Yellow, "●");
         Term.Line("  " + mark + " " + Term.Paint(Term.Dim, answer.State + (answer.PerformanceSummary.Length > 0 ? "  ·  " + answer.PerformanceSummary : "") + $"  ·  {clock.Elapsed.TotalSeconds:0}s"));
         if (answer.StatusDetail.Length > 0) foreach (var line in Wrap(answer.StatusDetail, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line));

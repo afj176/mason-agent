@@ -180,7 +180,7 @@ public sealed partial class CodeEngine
         var prompt = CodeHelpers.Prompt(scope, task, files, check);
         helper.ContextTokens = Math.Max(1, prompt.Length / 4);
         session.Helpers.Add(helper);
-        session.Detail = "Helper · " + helper.Headline; store.Save(session); changed();
+        session.Detail = "Helper · " + helper.Headline; store.Save(session); Changed();
         // The helper asks through the parent's approval path and never gets more than the parent's permission.
         var engine = new CodeEngine(store, model, (request, token) => approve(request with { Description = "Helper · " + request.Description }, token), changed, diagnostic)
             { ModelName = ModelName, Assists = Assists };
@@ -202,7 +202,7 @@ public sealed partial class CodeEngine
                 if (i < 0) parentTurn.Edits.Add(edit); else parentTurn.Edits[i] = parentTurn.Edits[i] with { AfterHash = edit.AfterHash, ExternalChange = parentTurn.Edits[i].ExternalChange || edit.ExternalChange };
             }
             foreach (var entry in child.Caught) session.Caught.Add(entry with { ActivityId = activity.Id, Detail = "Helper: " + entry.Detail });
-            store.Save(session); changed();
+            store.Save(session); Changed();
         }
         ct.ThrowIfCancellationRequested();
         var report = helper.Report!;

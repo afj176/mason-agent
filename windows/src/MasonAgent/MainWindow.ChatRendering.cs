@@ -103,6 +103,26 @@ public sealed partial class MainWindow
                 }
                 catch (Exception e) when (e is ArgumentException or InvalidOperationException) { body.Children.Add(Text("Table preview unavailable: " + e.Message, 12)); }
             }
+            if (block.Kind == "list")
+            {
+                // Marker column, then the item's text with its inline code, bold and links; nesting indents the row.
+                // A nested row starts where its parent's text starts, whether the parent had a bullet or a number.
+                var list = new StackPanel { Spacing = 5 }; var textStart = new double[8];
+                // An item whose text has not streamed yet ("- ") shows nothing rather than a lone marker.
+                foreach (var item in Mason.Code.MarkdownList.Items(block.Text).Where(i => i.Text.Length > 0))
+                {
+                    double left = item.Depth == 0 ? 0 : textStart[item.Depth - 1], markerWidth = item.Ordered ? 26 : 12;
+                    textStart[item.Depth] = left + markerWidth + 8;
+                    var row = new Grid { Margin = new Thickness(left, 0, 0, 0), ColumnSpacing = 8 };
+                    row.ColumnDefinitions.Add(new() { Width = new GridLength(markerWidth) });
+                    row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+                    var marker = ChatInline(item.Marker); marker.IsTextSelectionEnabled = false; marker.Opacity = .75;
+                    if (item.Ordered) marker.TextAlignment = TextAlignment.Right;
+                    var text = ChatInline(item.Text); Grid.SetColumn(text, 1);
+                    row.Children.Add(marker); row.Children.Add(text); list.Children.Add(row);
+                }
+                body.Children.Add(list); continue;
+            }
             double font = block.Kind switch { "h1" => 27, "h2" => 22, "h3" => 19, "h4" or "h5" or "h6" => 17, _ => 15 };
             var content = ChatInline(block.Text, font);
             if (block.Kind.StartsWith('h')) content.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;

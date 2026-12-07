@@ -3,6 +3,7 @@
 #include "controller.hpp"
 
 #include <algorithm>
+#include <functional>
 
 namespace mason::app {
 
@@ -47,14 +48,38 @@ void Controller::set_commit_after_run(bool on) {
     keep(updated);
 }
 
-std::vector<mason::keep::File> Controller::changed_files() const {
-    const Session* current = session();
-    return current ? mason::keep::files(*current, home_or_default(home())) : std::vector<mason::keep::File>{};
+namespace {
+/// What the changed files of a session depend on, without reading anything: its turns' changes and the decisions.
+std::string changes_print(const Session& session) {
+    std::string print = session.id + "|";
+    const std::hash<std::string> hash;
+    for (const Turn& turn : session.turns) {
+        print += turn.id + (turn.undone ? "u" : "-");
+        for (const FileChange& change : turn.changes) {
+            print += change.path + ":" + std::to_string(change.before ? hash(*change.before) : 0) + "," + std::to_string(hash(change.after)) + "," + change.before_blob + "," + change.after_blob +
+                     (change.after_missing ? "d" : "") + (change.by_command ? "c" : "") + ";";
+        }
+        print += "|";
+    }
+    for (const FileDecision& decision : session.decisions) print += decision.path + decision.state + decision.version + "|";
+    return print;
 }
+}  // namespace
+
+std::vector<mason::keep::File> Controller::changed_files() const { return changed_files(""); }
 
 std::vector<mason::keep::File> Controller::changed_files(const std::string& turn_id) const {
     const Session* current = session();
-    return current ? mason::keep::files_of(*current, home_or_default(home()), turn_id) : std::vector<mason::keep::File>{};
+    if (!current) return {};
+    // Reading the stored versions and diffing them is slow, so the answer is kept until the changes or decisions move.
+    const std::string key = current->id + "|" + turn_id;
+    const std::string print = changes_print(*current);
+    auto found = files_cache_.find(key);
+    if (found != files_cache_.end() && found->second.first == print) return found->second.second;
+    std::vector<mason::keep::File> files = turn_id.empty() ? mason::keep::files(*current, home_or_default(home())) : mason::keep::files_of(*current, home_or_default(home()), turn_id);
+    if (files_cache_.size() > 64) files_cache_.clear();
+    files_cache_[key] = {print, files};
+    return files;
 }
 
 bool Controller::has_review(const Session& item) const {

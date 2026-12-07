@@ -266,9 +266,17 @@ final class TestProofTests: XCTestCase {
             call("write_file", ["path": "test_calc.py", "content": Self.newTests]),
             ModelReply(text: "Updated the test and added one."),
         ])
-        var asked: [String] = []
-        let agent = Agent(store: store, model: model, approve: { request in asked.append(request.tool); return request.tool == "test_proof" }, emit: { _ in })
-        await agent.run(&session, request: "Make total return the sum.")
+        let asking = Asked()
+        let agent = Agent(store: store, model: model, approve: { request in asking.add(request.tool); return request.tool == "test_proof" }, emit: { _ in })
+        // Python runs the tests four times; a stalled interpreter fails here within the bound instead of holding the job.
+        agent.timeLimit = 180
+        let starting = session
+        session = try await bounded(240, "Handing back the break and proving the fix") { () async throws -> Session in
+            var running = starting
+            await agent.run(&running, request: "Make total return the sum.")
+            return running
+        }
+        let asked = asking.tools
         XCTAssertEqual(asked, ["test_proof"], "the edit modes ask once before running the tests")
         XCTAssertTrue(session.messages.contains { $0.role == "user" && $0.content.contains("`test_one`: it passed before your change and fails now.") },
                       "a test the change broke goes back to the model")
@@ -281,4 +289,12 @@ final class TestProofTests: XCTestCase {
         XCTAssertEqual(session.activities.filter { $0.tool == "test_proof" }.map(\.subject), ["unittest before and after your change", "unittest before and after your change"])
         XCTAssertTrue(CheckWords.text(CheckWords.build(nil, proof: proof, state: "Completed", detail: "", running: false)).contains("`test_total` proves the change"))
     }
+}
+
+/// The tools the approval callback was asked about, safe to fill from the agent's task.
+final class Asked: @unchecked Sendable {
+    private let lock = NSLock()
+    private var list: [String] = []
+    func add(_ tool: String) { lock.lock(); list.append(tool); lock.unlock() }
+    var tools: [String] { lock.lock(); defer { lock.unlock() }; return list }
 }

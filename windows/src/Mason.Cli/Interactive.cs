@@ -86,7 +86,7 @@ internal sealed partial class Interactive
         if (values.TryGetValue("endpoint", out var endpoint))
             app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
         try { return await app.Loop(resumed); }
-        finally { app.StopAllModels(); }
+        finally { await app.CloseDownloads(); app.StopAllModels(); }
     }
 
     /// <summary>One store per project. A second terminal in the same project gets its own store because a store has a single writer.</summary>
@@ -334,8 +334,10 @@ internal sealed partial class Interactive
             lock (approvals) approvals.Enqueue((request, answer));
             return answer.Task;
         }, () => { }, error => failure = error) { ModelName = profile!.DisplayName };
-        var clock = Stopwatch.StartNew(); int frame = 0; bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
-        Term.Line();
+        var clock = Stopwatch.StartNew(); bool stopping = false; int peakPrompt = 0; var runStarted = DateTimeOffset.UtcNow; var runProfile = profile!;
+        // The live turn prints as it happens (live-runs.md); the working row stays on the one status line.
+        var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
+        Term.Cursor(false);
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
         var work = Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: session.ReviewComments.Count > 0 && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
         try
@@ -346,23 +348,25 @@ internal sealed partial class Interactive
                 lock (approvals) if (approvals.Count > 0) waiting = approvals.Dequeue();
                 if (waiting is { } ask)
                 {
-                    Flush(ref shown); Term.Status("");
+                    Pump(printer, ref shown); Term.Status(""); Term.Cursor(true);
                     ask.Answer.TrySetResult(Approve(ask.Request, cancellation.Token));
+                    Term.Cursor(false);
                     continue;
                 }
                 if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape && !stopping) cancellation.Cancel();
-                if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Flush(ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
-                Flush(ref shown);
+                if (cancellation.IsCancellationRequested && !stopping) { stopping = true; Pump(printer, ref shown); Term.Line(Term.Paint(Term.Dim, "  Stopping…")); }
+                Pump(printer, ref shown);
                 if (session.PromptTokens is int seen) peakPrompt = Math.Max(peakPrompt, seen);
-                Term.Status($"  {"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[frame++ / 2 % 10]} {Doing()}  ·  {clock.Elapsed.TotalSeconds:0}s{Strip(runStarted)}  ·  Esc to stop");
-                await Task.Delay(60);
+                var live = session.Live?.Snapshot();
+                Term.Status((live != null ? printer.Status(live, Doing()) : $"  {Term.Spinner} {Term.Clock(clock.Elapsed.TotalSeconds)}  {Doing()}") + $"{Strip(runStarted)}  ·  Esc to stop");
+                await Task.Delay(33);
             }
         }
-        finally { run = null; Term.Status(""); lock (approvals) approvals.Clear(); }
+        finally { run = null; Term.Status(""); Term.Cursor(true); lock (approvals) approvals.Clear(); }
         try { await work; } catch (OperationCanceledException) { } catch (Exception error) { failure ??= error; }
-        Flush(ref shown);
+        Pump(printer, ref shown, final: true);
         ModelAbilities.RecordRun(session, runProfile, first, runStarted, peakPrompt, failure?.Message, dataRoot: host);
-        Outcome(first, turns, clock.Elapsed, failure);
+        Outcome(first, turns, clock.Elapsed, failure, printer);
         OfferSuggestedNote();
     }
 
@@ -397,6 +401,25 @@ internal sealed partial class Interactive
         return text == Label(activity) ? "" : text;
     }
 
+    /// <summary>Prints the live turn; a run without one (an older engine path) prints finished tool calls as before.</summary>
+    void Pump(LivePrinter printer, ref int shown, bool final = false)
+    {
+        if (session.Live is { } live) { printer.Pump(live.Snapshot(), final); shown = session.Activities.Count; }
+        else Flush(ref shown);
+    }
+    /// <summary>What follows a finished row: a command's last output lines, or what a helper did.</summary>
+    static void ShowDetails(CodeSession owner, CodeActivity activity)
+    {
+        if (activity.Tool == "delegate_task") { ShowHelper(owner, activity); return; }
+        bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
+        if (!command && activity.State != "Failed" || activity.State == "Skipped") return;
+        var lines = CodeActivityText.Result(activity).ReplaceLineEndings("\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+        int limit = activity.State == "Failed" ? 10 : 6;
+        var output = new List<string>();
+        if (lines.Length > limit) output.Add(Term.Paint(Term.Dim, $"    │ … {lines.Length - limit} earlier lines"));
+        output.AddRange(lines.TakeLast(limit).Select(line => Term.Paint(Term.Dim, "    │ " + Term.Clip(line, Term.Width - 8))));
+        Term.Lines(output);
+    }
     /// <summary>Prints each finished tool call once, in order. Stops at the first one still running.</summary>
     void Flush(ref int shown)
     {
@@ -430,14 +453,15 @@ internal sealed partial class Interactive
         Term.Line($"  {mark} {Term.Paint(Term.Bold, label)} {Term.Clip(subject, Math.Max(10, Term.Width - label.Length - note.Length - 8))}{Term.Paint(Term.Dim, note)}");
     }
 
-    void Outcome(int firstActivity, int turnsBefore, TimeSpan elapsed, Exception? failure)
+    void Outcome(int firstActivity, int turnsBefore, TimeSpan elapsed, Exception? failure, LivePrinter? printer = null)
     {
         var added = session.Turns.Skip(turnsBefore).ToList();
         var checkPlan = added.FirstOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } p ? p : null;
         var proof = added.FirstOrDefault(t => t.Role == "user")?.TestProof;
         // With a checks list below, the run's "N feature checks passed. ..." message would say the same thing twice.
         bool checksMessage(string text) => (checkPlan != null || proof != null) && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(\d+(/\d+)? feature checks? passed\.|\d+ tests? fails?\.|\d+ checks? (failed|couldn't run)|Completed · \d+ checked|Some checks still need to run)");
-        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text))
+        // The answer already streamed into scrollback is not printed a second time.
+        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text) && printer?.Printed(answer.Text) != true)
         {
             Term.Line();
             foreach (var line in Term.Markdown(answer.Text)) Term.Line("  " + line);
@@ -701,6 +725,7 @@ internal sealed partial class Interactive
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
             case "/reasoning": Reasoning(rest); return true;
+            case "/thinking": await ThinkingCommand(rest); return true;
             case "/fork": Fork(rest); return true;
             case "/export": Export(rest); return true;
             case "/import": Import(rest); return true;
@@ -763,6 +788,8 @@ internal sealed partial class Interactive
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
+            ("/models pause|resume|cancel [NAME]", "Pause a download, resume it from its partial file, or cancel it"),
+            ("/thinking off|on|planning", "How the model thinks: Off, On for planning only, or On"),
             ("/models setup", "Suggest coding models that fit this computer and download one"),
             ("/models runtime", "Install or update llama.cpp for this computer's GPU"),
             ("/ask · /build", "Answer questions only, or make changes"),

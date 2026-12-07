@@ -10,6 +10,7 @@ using Mason.Code;
 
 // The relauncher check starts this program as a stand-in for Mason's Setup.
 if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsChecks.FakeSetup(args);return;}
+if(args.Length==2 && args[0]=="--live-run-checks"){var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);int count=0;await LiveRunChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" live run checks passed.");return;}
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 
@@ -568,6 +569,7 @@ try
     }
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
+    await LiveRunChecks.Run(root, Check);
     CheckWordsChecks.Run(Check);
     ThreadFirstChecks.Run(root, Check);
     await TestProofChecks.Run(root, Check);

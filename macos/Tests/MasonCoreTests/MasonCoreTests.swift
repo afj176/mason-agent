@@ -1379,7 +1379,7 @@ final class MasonCoreTests: XCTestCase {
             call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a + b\n"]), ModelReply(text: "Kept the name and fixed the sum."),
         ])
         var statuses: [String] = []
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { if case .status(let text) = $0 { statuses.append(text) } }).run(&session, request: "Fix add")
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { if case .check(let text) = $0 { statuses.append(text) } }).run(&session, request: "Fix add")
         XCTAssertEqual(session.state, "Completed")
         let receipt = try XCTUnwrap(session.turns[0].verification)
         XCTAssertEqual(receipt.verdict, .passed)
@@ -1387,7 +1387,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(receipt.baselineExitCode, 0)
         XCTAssertEqual(session.turns[0].answer, "Kept the name and fixed the sum.")
         XCTAssertTrue(model.seen[2].last!.content.contains("It passed before your changes and fails now"), "the model is told what Mason found")
-        XCTAssertEqual(statuses.filter { $0 == "Verifying" }.count, 3, "once before the first change, and once after each answer")
+        XCTAssertEqual(statuses.filter { $0 == "Verifying" }.count, 3, "a Verifying row once before the first change, and once after each answer")
         XCTAssertEqual(receipt.summary, "verify passed")
     }
 

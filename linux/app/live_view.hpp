@@ -1,0 +1,86 @@
+// The live turn on screen (docs/design/live-runs.md): rows added and updated by id, Markdown that grows block by
+// block, and one activity line. Also draws a finished turn's items the same way, so nothing jumps when a run ends.
+#pragma once
+#include <gtkmm.h>
+
+#include <functional>
+#include <map>
+#include <memory>
+
+#include "live.hpp"
+
+namespace mason::app {
+
+/// Draws a closed table block, or returns nullptr to show it as text.
+using TableRenderer = std::function<Gtk::Widget*(const std::string& table)>;
+
+/// A closed table as a grid with a chart of each numeric column, the same in a session's thread and in Chat; nullptr
+/// when the text is not a table after all.
+Gtk::Widget* table_grid(const std::string& text);
+/// A list block as rows: a marker (•, ◦, ▪ or the item's number) and its wrapped text, nested items indented.
+Gtk::Widget* list_widget(const std::string& text);
+
+/// One block of an answer: prose, a heading, a list, a fenced code block or a table.
+Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = table_grid);
+
+/// Markdown that grows: closed blocks are made once and never touched again; only the open tail is updated.
+class StreamingText {
+public:
+    explicit StreamingText(TableRenderer table = table_grid);
+    Gtk::Box& widget() { return *box_; }
+    /// Shows `text`. It must start with what was shown before (text only grows). `final` closes the last block.
+    void set(const std::string& text, bool final);
+    /// How many widgets were made for closed blocks, for the tests.
+    size_t frozen_blocks() const { return frozen_count_; }
+
+private:
+    void set_tail(const live::Block* block);
+    Gtk::Box* box_;
+    TableRenderer table_;
+    size_t frozen_ = 0, frozen_count_ = 0;
+    Gtk::Widget* tail_ = nullptr;
+    Gtk::Label* tail_label_ = nullptr;
+    std::string tail_kind_, tail_text_;
+};
+
+class LiveView {
+public:
+    /// `line`: show the activity line under the last item (a running turn). `table` draws closed tables.
+    explicit LiveView(bool line, TableRenderer table = table_grid);
+    Gtk::Box& widget() { return *box_; }
+    /// Adds rows for new items and updates the ones whose version moved. Returns true when a row was added.
+    bool update(live::Turn& turn);
+    /// Ticks the elapsed times and the activity line; called once a second.
+    void tick(live::Turn& turn);
+    /// How many rows were made: never more than the items, and never remade.
+    size_t rows_made() const { return made_; }
+
+private:
+    struct Row {
+        uint64_t version = 0;
+        live::ItemKind kind = live::ItemKind::Text;
+        Gtk::Widget* root = nullptr;
+        Gtk::Spinner* spinner = nullptr;
+        Gtk::Image* mark = nullptr;
+        Gtk::Label* label = nullptr;
+        Gtk::Label* time = nullptr;
+        Gtk::Expander* expander = nullptr;
+        Gtk::Label* body = nullptr;
+        std::shared_ptr<StreamingText> text;
+        std::string shown_state;
+    };
+    Row make(const live::Item& item);
+    void refresh(Row& row, const live::Item& item);
+    void times(Row& row, const live::Item& item);
+    Gtk::Box* box_;
+    Gtk::Box* items_;
+    Gtk::Box* line_ = nullptr;
+    Gtk::Spinner* line_spinner_ = nullptr;
+    Gtk::Label* line_phrase_ = nullptr;
+    Gtk::Label* line_time_ = nullptr;
+    TableRenderer table_;
+    std::map<std::string, Row> rows_;
+    size_t made_ = 0;
+};
+
+}  // namespace mason::app

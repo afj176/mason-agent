@@ -92,9 +92,12 @@ internal sealed partial class Interactive
                 case "stop": StopModel(say: true); break;
                 case "search": await Search(argument); break;
                 case "download": await Download(argument); break;
+                case "pause": await PauseDownload(argument); break;
+                case "resume": await ResumeDownload(argument); break;
+                case "cancel": await CancelDownload(argument); break;
                 case "setup": await QuickSetupFlow(); break;
                 case "runtime": if (await InstallRuntime(force: true) is { } path) Term.Line(Term.Paint(Term.Green, "  ✓ llama.cpp is ready") + Term.Paint(Term.Dim, "  " + path)); break;
-                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, test, start, stop, search, download, setup, runtime or connections.")); break;
+                default: Term.Line(Term.Paint(Term.Yellow, "  Use /models, /models list, all, picks, library, test, start, stop, search, download, pause, resume, cancel, setup, runtime or connections.")); break;
             }
         }
         catch (OperationCanceledException) { Term.Line(Term.Paint(Term.Yellow, "  Cancelled.")); }
@@ -208,7 +211,8 @@ internal sealed partial class Interactive
         StopModel(say: true);
         serving ??= new ModelServing();
         string scripts = Path.Combine(AppContext.BaseDirectory, "model-runtime");
-        var options = new ModelLaunchOptions(tokens) { DraftPath = draft?.Path };
+        // Thinking as chosen for this model (model-thinking.json, shared with the app's In use select; /thinking sets it).
+        var options = new ModelLaunchOptions(tokens) { DraftPath = draft?.Path }.With(ModelThinking.Read(host, model.Path));
         Task<ServedModel> Launch(bool device)
         {
             Term.Line();
@@ -387,39 +391,13 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, "  From huggingface.co, each file verified against its published hash, saved under " + folder));
         if (repository.Gated) Term.Line(Term.Paint(Term.Yellow, "  This repository has access terms. Accept them on its model page and add a read token in the desktop app if the download is refused."));
         if (!Confirm("Download it?")) return false;
-        ModelDownloads queue;
-        try { Directory.CreateDirectory(folder); queue = new ModelDownloads(host, hub, ModelDiscovery.CommonLocations().Where(x => x.Name.StartsWith("Hugging Face", StringComparison.Ordinal)).Select(x => x.Path)); }
-        catch (IOException)
-        {
-            Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open and owns the download queue. Download it there (Models), or close the app and try again."));
-            return false;
-        }
-        ModelDownload job;
-        await using (queue)
-        {
-            job = queue.Enqueue(repository, variant, folder);
-            if (job.State is "Paused" or "Needs attention") queue.Resume(job.Id);
-            using var stop = new CancellationTokenSource(); run = stop; bool pausing = false;
-            try
-            {
-                while (true)
-                {
-                    job = queue.Snapshot().First(j => j.Id == job.Id);
-                    if (job.State is "Ready in library" or "Cancelled" or "Needs attention" || job.State == "Paused" && pausing) break;
-                    if (Term.Interactive && Console.KeyAvailable && Console.ReadKey(true).Key == ConsoleKey.Escape) stop.Cancel();
-                    if (stop.IsCancellationRequested && !pausing) { pausing = true; queue.Pause(job.Id); }
-                    Term.Status($"  {job.State} · {job.Percent:0}% · {job.ProgressText}{(job.RateText.Length > 0 ? " · " + job.RateText : "")}  ·  Esc pauses");
-                    await Task.Delay(200);
-                }
-            }
-            finally { run = null; Term.Status(""); }
-        }
-        if (job.State != "Ready in library")
-        {
-            Term.Line(job.State == "Paused" ? Term.Paint(Term.Yellow, $"  Paused at {job.Percent:0}%. Run the same /models download again to continue.") : Term.Paint(Term.Red, "  ✗ " + job.State + ". ") + job.Detail);
-            return false;
-        }
-        Term.Line(Term.Paint(Term.Green, "  ✓ Downloaded and verified") + Term.Paint(Term.Dim, "  " + job.Folder));
+        // The session's queue (Interactive.Downloads.cs): Esc pauses, Enter leaves it going in the background, and a
+        // paused download resumes from its partial file with /models resume, here or after mason restarts.
+        if (DownloadQueue() is not { } queue) return false;
+        var job = queue.Enqueue(repository, variant, folder);
+        if (job.State is "Paused" or "Needs attention") queue.Resume(job.Id);
+        if (!await Finish(await FollowDownload(queue, job.Id))) return false;
+        job = queue.Snapshot().First(j => j.Id == job.Id);
         var inventory = await Task.Run(() => ModelDiscovery.Scan([new ModelLocation("Downloaded · " + job.Repository, job.Folder)], CancellationToken.None));
         local = [];
         var ready = inventory.Models.FirstOrDefault(Startable);

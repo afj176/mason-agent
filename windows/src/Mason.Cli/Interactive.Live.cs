@@ -1,0 +1,78 @@
+using Mason.Code;
+
+/// <summary>
+/// Prints a live turn into scrollback as it happens (live-runs.md): answer text line by line with the same Markdown
+/// styling, holding back only an unfinished line, an open code fence or an open table; "Thought for 8s" once thinking
+/// ends; tool and check rows as ✓ / ✗ lines when they finish. The row that is still working lives on the status line.
+/// When output is not a terminal, text goes straight through as it arrives.
+/// </summary>
+internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Action<CodeActivity>? details = null)
+{
+    readonly Dictionary<int, int> printed = [];
+    readonly HashSet<int> closed = [];
+    readonly List<string> texts = [];
+    /// <summary>Whether this text was already printed as a live text item, so the closing summary does not repeat it.</summary>
+    public bool Printed(string text) => texts.Any(t => t.Trim() == text.Trim());
+    public bool Any => printed.Count > 0 || closed.Count > 0;
+
+    public void Pump(IReadOnlyList<CodeLiveView> items, bool final = false)
+    {
+        foreach (var item in items)
+        {
+            if (closed.Contains(item.Id)) continue;
+            bool done = item.Done || final;
+            switch (item.Kind)
+            {
+                case CodeLiveKind.Ready:
+                    if (!done) return;
+                    closed.Add(item.Id); break;
+                case CodeLiveKind.Thinking:
+                    if (!done) return;
+                    Term.Line(Term.Paint(Term.Dim, "  Thought for " + CodeLiveTurn.Elapsed(Math.Max(1, item.Seconds))));
+                    closed.Add(item.Id); break;
+                case CodeLiveKind.Text:
+                    var text = item.Text; int from = printed.GetValueOrDefault(item.Id);
+                    if (!Term.Ansi)
+                    {
+                        if (from == 0 && text.Length > 0) Term.Raw(Environment.NewLine);
+                        if (text.Length > from) { Term.Raw(text[from..]); printed[item.Id] = text.Length; }
+                        if (!done) return;
+                        Term.Raw(Environment.NewLine); texts.Add(text); closed.Add(item.Id); break;
+                    }
+                    int upTo = done ? text.Length : CodeStreamText.LineBoundary(text);
+                    if (upTo > from)
+                    {
+                        var chunk = text[from..upTo];
+                        if (chunk.EndsWith('\n')) chunk = chunk[..^1];
+                        var lines = Term.Markdown(chunk).Select(l => "  " + l).ToList();
+                        if (from == 0) lines.Insert(0, "");
+                        Term.Lines(lines); printed[item.Id] = upTo;
+                    }
+                    if (!done) return;
+                    texts.Add(text); closed.Add(item.Id); break;
+                default:
+                    if (!done) return;
+                    var mark = item.Failed ? Term.Paint(Term.Red, "✗") : Term.Paint(Term.Green, "✓");
+                    Term.Line("  " + mark + " " + Term.Clip(item.Label, Math.Max(20, Term.Width - 6)));
+                    if (item.Activity is { } id && activity?.Invoke(id) is { } found) details?.Invoke(found);
+                    closed.Add(item.Id); break;
+            }
+        }
+    }
+    /// <summary>The one status line: the phase (Getting ready, Thinking, Writing, Working, Checking) with a spinner and its time at a fixed width; the rows carry their own words.</summary>
+    public string Status(IReadOnlyList<CodeLiveView> items, string idle)
+    {
+        var open = items.FirstOrDefault(i => !closed.Contains(i.Id) && !i.Done && i.Kind != CodeLiveKind.Text)
+            ?? items.LastOrDefault(i => !i.Done);
+        if (open == null) return $"  {Term.Spinner}        {idle}";
+        string words = open.Kind switch
+        {
+            CodeLiveKind.Ready => "Getting ready",
+            CodeLiveKind.Thinking => "Thinking",
+            CodeLiveKind.Text => "Writing",
+            CodeLiveKind.Check => "Checking",
+            _ => "Working"
+        };
+        return $"  {Term.Spinner} {Term.Clock(open.Seconds)}  {words}";
+    }
+}

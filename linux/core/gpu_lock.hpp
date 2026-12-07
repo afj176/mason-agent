@@ -53,6 +53,10 @@ public:
         const Turn turn(home_, background_, cancel, on_wait_);
         return inner_.complete(messages, tools, on_text, cancel);
     }
+    ModelReply stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) override {
+        const Turn turn(home_, background_, cancel, on_wait_);
+        return inner_.stream(messages, tools, sink, cancel);
+    }
     ChatModel& inner() { return inner_; }
 
 private:

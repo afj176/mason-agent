@@ -19,28 +19,25 @@ final class Box<T>: @unchecked Sendable {
     }
 }
 
-/// What the engine reports while a request runs, handed from its task to the terminal loop.
+/// What the engine reports while a request runs, handed from its task to the terminal loop. The run itself is drawn
+/// by the live screen; this keeps what the loop acts on: approvals, follow-ups and what Mason caught.
 final class RunFeed: @unchecked Sendable {
     private let lock = NSLock()
-    private var finished: [Activity] = []
     private var asking: (ApprovalRequest, CheckedContinuation<Bool, Never>)?
-    private var live = "", running = "", note = ""
+    let screen: LiveScreen
     var done = false
 
+    init(started: Date = Date()) { screen = LiveScreen(started: started) }
+
     func push(_ event: AgentEvent) {
+        screen.push(event)
         lock.lock(); defer { lock.unlock() }
         switch event {
-        case .text(let text): live += text
-        case .activityStarted(let activity): running = (activity.tool.replacingOccurrences(of: "_", with: " ") + " " + activity.subject); live = ""
-        case .activityFinished(let activity): finished.append(activity); running = ""
-        case .status(let text): note = text
-        case .followUp(_, let text): started.append(text); live = ""
+        case .followUp(_, let text): started.append(text)
         case .caught(let entry): caught.append(entry)
-        case .helper(let activity): helper = activity.helper.map(HelperWords.line) ?? ""
+        default: break
         }
     }
-    /// The helper's line while one works: "↳ helper · Fix the total · cart.js only · running step 3".
-    private var helper = ""
     /// What Mason caught so far in this request, for the status line and the feed.
     var caught: [Caught] = []
     func takeCaught() -> [Caught] { lock.lock(); defer { fresh = caught.count; lock.unlock() }; return Array(caught.dropFirst(fresh)) }
@@ -51,13 +48,6 @@ final class RunFeed: @unchecked Sendable {
     func takeStarted() -> [String] { lock.lock(); defer { started = []; lock.unlock() }; return started }
     func ask(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Bool, Never>) { lock.lock(); asking = (request, continuation); lock.unlock() }
     func takeApproval() -> (ApprovalRequest, CheckedContinuation<Bool, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
-    func takeFinished() -> [Activity] { lock.lock(); defer { finished = []; lock.unlock() }; return finished }
-    var doing: String {
-        lock.lock(); defer { lock.unlock() }
-        if running.hasPrefix("delegate task"), !helper.isEmpty { return helper }
-        if !live.isEmpty { return live.replacingOccurrences(of: "\n", with: " ") }
-        return !running.isEmpty ? running : !note.isEmpty ? note : "Thinking"
-    }
 }
 
 final class CLI {
@@ -76,6 +66,8 @@ final class CLI {
     var listed: [LocalModel] = []
     var found: [HubModel] = []
     let current = Box<Task<Void, Never>?>(nil)
+    /// Whether the model server answered the last request, so the next one need not ask it first.
+    var modelAnswered = false
     let lastInterrupt = Box<Date>(.distantPast)
 
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
@@ -442,35 +434,41 @@ final class CLI {
             Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " /models lists the ones on this computer; /models setup finds one to download."))
             return
         }
-        guard await OpenAIClient.models(at: endpoint.url) != nil else {
+        // The server is asked whether it answers only before the first request, or after one it did not answer: the
+        // request itself says so otherwise, and every round trip before generation is time the user waits.
+        if !modelAnswered, await OpenAIClient.models(at: endpoint.url) == nil {
             Term.line(Term.paint(Term.yellow, "  \(endpointName) is not answering at \(endpoint.url). Start it again or choose another with /model."))
             return
         }
-        let feed = RunFeed(), box = Box(session), started = Date()
+        let started = Date()
+        let feed = RunFeed(started: started), box = Box(session)
         let firstActivity = session.activities.count, turnsBefore = session.turns.count
+        feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
         let task = Task { var working = box.value; await agent.run(&working, request: input); box.value = working; feed.done = true }
         current.value = task
         Term.line()
         Term.raw(true)
-        var frame = 0, stopping = false
+        Term.cursor(false)
+        var stopping = false
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
         var typed: [UInt8] = []
         while !feed.done {
-            for activity in feed.takeFinished() { show(activity) }
+            feed.screen.tick(extras: feed.caughtCount > 0 ? ["Mason caught \(feed.caughtCount)", "Esc to stop · type to queue"] : ["Esc to stop · type to queue"],
+                             draft: String(decoding: typed, as: UTF8.self))
             for entry in feed.takeCaught() { showCaught(entry) }
-            for text in feed.takeStarted() { Term.setStatus(""); Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
-            if let (request, answer) = feed.takeApproval() { Term.setStatus(""); answer.resume(returning: approve(request)); continue }
+            for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
+            if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request)); Term.cursor(false); continue }
+            // A tenth of a second for a key; input that is not a terminal is not read while the run goes.
+            guard Term.interactive else { usleep(50_000); continue }
             if let key = Term.key() {
                 if key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
-                else if !Term.interactive {}
                 else if key == 13 || key == 10 {
                     let line = String(decoding: typed, as: UTF8.self).trimmingCharacters(in: .whitespaces)
                     typed = []
                     if !line.isEmpty {
                         let steer = line.hasPrefix("!")
                         let text = steer ? String(line.dropFirst()) : line
-                        Term.setStatus("")
                         do {
                             try agent.sendWhileRunning(text, steer: steer)
                             Term.line(Term.paint(Term.dim, steer ? "  ↪ steering: " : "  ＋ queued: ") + Term.clip(text.trimmingCharacters(in: .whitespaces), max(20, Term.width - 18)))
@@ -482,21 +480,15 @@ final class CLI {
                 } else if key >= 32 { typed.append(key) }
             }
             if task.isCancelled, !stopping { stopping = true; Term.line(Term.paint(Term.dim, "  Stopping…")) }
-            frame += 1
-            let spinner = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]
-            let room = max(20, Term.width - 36), doing = feed.doing
-            let draft = String(decoding: typed, as: UTF8.self)
-            let caughtSoFar = feed.caughtCount
-            if draft.isEmpty { Term.setStatus("  \(spinner) \(doing.count > room ? "…" + doing.suffix(room - 1) : doing)  ·  \(Int(Date().timeIntervalSince(started)))s" + (caughtSoFar > 0 ? "  ·  Mason caught \(caughtSoFar)" : "") + "  ·  Esc to stop · type to queue") }
-            else { Term.setStatus("  \(spinner) " + Term.paint(Term.dim, "Enter queues · start with ! to steer  › ") + Term.clip(String(draft.suffix(max(10, Term.width - 50))), max(10, Term.width - 48))) }
         }
         await task.value
         current.value = nil
-        Term.setStatus(""); Term.raw(false)
-        for activity in feed.takeFinished() { show(activity) }
+        feed.screen.finish()
+        Term.raw(false)
         for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
-        outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started))
+        modelAnswered = session.ending?.code != "model_unavailable"
+        outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered)
         offerSuggestedNote(turnsBefore: turnsBefore)
     }
 
@@ -543,7 +535,12 @@ final class CLI {
         Term.line("  " + Term.paint(Term.accent, "◈ " + CaughtKinds.label(entry.kind)) + Term.paint(Term.dim, "  " + Term.clip(entry.detail.replacingOccurrences(of: "\n", with: " "), max(10, Term.width - 40))))
     }
 
-    func show(_ activity: Activity) {
+    func show(_ activity: Activity) { for line in rowLines(activity) { Term.line(line) } }
+
+    /// A finished call as the terminal prints it: its mark and words, and for a command or a failure the end of what
+    /// it said. `lines` is how long a written file was, when the model's call said.
+    func rowLines(_ activity: Activity, lines written: Int = 0) -> [String] {
+        var out: [String] = []
         let mark: String
         switch activity.state {
         case .completed: mark = Term.paint(Term.green, "✓")
@@ -553,35 +550,38 @@ final class CLI {
         case .skipped: mark = Term.paint(Term.yellow, "↻")
         }
         if activity.tool == "delegate_task", let trace = activity.helper {
-            Term.line("  \(mark) " + Term.paint(Term.accent, Term.clip(HelperWords.line(trace), max(20, Term.width - 6))))
-            Term.line(Term.paint(Term.dim, "      " + Term.clip(HelperWords.subtitle(trace), max(20, Term.width - 8))))
+            out.append("  \(mark) " + Term.paint(Term.accent, Term.clip(HelperWords.line(trace), max(20, Term.width - 6))))
+            out.append(Term.paint(Term.dim, "      " + Term.clip(HelperWords.subtitle(trace), max(20, Term.width - 8))))
             for row in trace.steps.suffix(12) {
-                Term.line(Term.paint(row.state == .completed ? Term.dim : Term.yellow, "      · " + Term.clip(HelperWords.row(row), max(20, Term.width - 10))))
+                out.append(Term.paint(row.state == .completed ? Term.dim : Term.yellow, "      · " + Term.clip(HelperWords.row(row), max(20, Term.width - 10))))
             }
-            for kind in trace.caught { Term.line("      " + Term.paint(Term.accent, "◈ " + CaughtKinds.label(kind))) }
-            for check in trace.checks { Term.line("      " + Term.paint(check.passed ? Term.green : Term.red, (check.passed ? "✓ " : "✗ ") + Term.clip(check.what, max(20, Term.width - 12)))) }
-            Term.line(Term.paint(Term.dim, "    " + Term.clip(HelperWords.closing(trace), max(20, Term.width - 6))))
-            return
+            for kind in trace.caught { out.append("      " + Term.paint(Term.accent, "◈ " + CaughtKinds.label(kind))) }
+            for check in trace.checks { out.append("      " + Term.paint(check.passed ? Term.green : Term.red, (check.passed ? "✓ " : "✗ ") + Term.clip(check.what, max(20, Term.width - 12)))) }
+            out.append(Term.paint(Term.dim, "    " + Term.clip(HelperWords.closing(trace), max(20, Term.width - 6))))
+            return out
         }
-        let label = Activity.label(activity.tool)
+        // The same words the row had while it ran, now with how it ended.
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : ""
-        Term.line("  \(mark) \(Term.paint(Term.bold, label)) \(Term.clip(activity.subject.replacingOccurrences(of: "\n", with: " "), max(10, Term.width - label.count - 8 - (activity.state == .skipped ? note.count : 0))))" + Term.paint(Term.dim, note))
+        let words = LiveWords.tool(activity.tool, subject: activity.subject.components(separatedBy: .newlines).joined(separator: " "), lines: written)
+        out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
         // A visual check says what the model that looked at the page said, and where the picture is.
         if activity.tool == "visual_check" {
-            for line in activity.result.split(separator: "\n").prefix(2) { Term.line(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
-            if let picture = activity.screenshot { Term.line(Term.paint(Term.dim, "    │ Picture: " + picture)) }
-            return
+            for line in activity.result.split(separator: "\n").prefix(2) { out.append(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
+            if let picture = activity.screenshot { out.append(Term.paint(Term.dim, "    │ Picture: " + picture)) }
+            return out
         }
-        guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return }
+        guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return out }
         let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let limit = activity.state == .failed ? 10 : 6
-        if lines.count > limit { Term.line(Term.paint(Term.dim, "    │ … \(lines.count - limit) earlier lines")) }
-        for line in lines.suffix(limit) { Term.line(Term.paint(Term.dim, "    │ " + Term.clip(line, Term.width - 8))) }
+        if lines.count > limit { out.append(Term.paint(Term.dim, "    │ … \(lines.count - limit) earlier lines")) }
+        for line in lines.suffix(limit) { out.append(Term.paint(Term.dim, "    │ " + Term.clip(line, Term.width - 8))) }
+        return out
     }
 
-    func outcome(firstActivity: Int, turnsBefore: Int, seconds: TimeInterval) {
+    func outcome(firstActivity: Int, turnsBefore: Int, seconds: TimeInterval, answerShown: Bool = false) {
         let turn = session.turns.count > turnsBefore ? session.turns.last : nil
-        if let answer = turn?.answer, !answer.isEmpty {
+        // The answer streamed into the output as it was written; only an answer that did not is printed here.
+        if !answerShown, let answer = turn?.answer, !answer.isEmpty {
             Term.line()
             for line in Term.markdown(answer) { Term.line("  " + line) }
         }
@@ -714,7 +714,7 @@ final class CLI {
     }
 
     /// Runs async work behind a status line. Esc or Ctrl+C cancels it.
-    func busy<T>(_ label: String, _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
+    func busy<T>(_ label: String, stop: String = "Esc to cancel", _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
         let detail = Box(label), result = Box<Result<T, Error>?>(nil), started = Date()
         let task = Task { do { result.value = .success(try await work { detail.value = $0.isEmpty ? label : $0 }) } catch { result.value = .failure(error) } }
         current.value = task
@@ -723,7 +723,7 @@ final class CLI {
         while result.value == nil {
             if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
             frame += 1
-            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  Esc to cancel")
+            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)")
         }
         current.value = nil
         Term.setStatus(""); Term.raw(false)
@@ -866,6 +866,7 @@ final class CLI {
             guard try await Compaction.compact(&working, model: model, keep: 0) else { Term.line(Term.paint(Term.dim, "  There is nothing to compact yet.")); break }
             session = working; try store.save(session)
             Term.line(Term.paint(Term.green, "  ✓ \(before - 1) messages replaced by a summary") + Term.paint(Term.dim, "  ·  it travels with your next request"))
+        case "/thinking": try await thinkingCommand(rest.lowercased())
         case "/reasoning":
             let level = rest.lowercased()
             guard !level.isEmpty else { Term.line("  Reasoning: " + (session.reasoning ?? "the server's default") + Term.paint(Term.dim, "  ·  /reasoning off|low|medium|high|default")); break }
@@ -1141,7 +1142,11 @@ final class CLI {
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
             ("/models search TEXT", "Search Hugging Face"),
-            ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
+            ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
+            ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
+            ("/models resume [NAME]", "Continue a paused download from where it stopped"),
+            ("/models cancel [NAME]", "Delete a paused download"),
+            ("/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
             ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
             ("/status", "Session, model, permission and storage"),
@@ -1407,9 +1412,12 @@ final class CLI {
             Term.line(Term.paint(Term.green, "  ✓ ") + said)
         case "search": try await search(argument)
         case "download": try await download(argument)
+        case "pause": modelsPaused(argument)
+        case "resume": try await modelsResume(argument)
+        case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
         }
     }
 
@@ -1909,9 +1917,8 @@ final class CLI {
         Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
         guard confirm("Download it?") else { return false }
-        let file = try await busy("Downloading \(build.file)") { progress in
-            try await Hub.download(build, from: repository) { done, total in progress("Downloading \(build.file) · \(total > 0 ? Int(Double(done) / Double(total) * 100) : 0)% · \(ByteText.size(done)) of \(ByteText.size(total))") }
-        }
+        // Esc pauses: the bytes stay for /models resume, also after mason restarts.
+        guard let file = try await runDownload(build, from: repository) else { return false }
         Term.line(Term.paint(Term.green, "  ✓ Downloaded and verified") + Term.paint(Term.dim, "  " + file.path))
         listed = []
         let model = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: build.bytes, source: "Mason downloads")

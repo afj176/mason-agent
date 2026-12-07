@@ -136,11 +136,13 @@ public static partial class CodeUpdates
             "setlocal",
             "set tries=0",
             ":wait",
-            $"tasklist /FI \"PID eq {waitFor}\" /NH 2>nul | find \" {waitFor} \" >nul",
+            // Windows' own tools by full path: with Git's Unix tools first on PATH, "find" is GNU find, which fails on
+            // this search, and the script would decide Mason had already exited.
+            $"\"%SystemRoot%\\System32\\tasklist.exe\" /FI \"PID eq {waitFor}\" /NH 2>nul | \"%SystemRoot%\\System32\\find.exe\" \" {waitFor} \" >nul",
             "if errorlevel 1 goto install",
             "set /a tries+=1",
             "if %tries% GEQ 120 goto install",
-            "ping -n 2 127.0.0.1 >nul",
+            "\"%SystemRoot%\\System32\\PING.EXE\" -n 2 127.0.0.1 >nul",
             "goto wait",
             ":install",
             $"{Batch(setup)} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG={Batch(log)}",

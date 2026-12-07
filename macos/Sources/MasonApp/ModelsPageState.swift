@@ -16,6 +16,24 @@ struct RunningTest: Equatable {
     var step: String
 }
 
+/// A download that is paused or was stopped by quitting: its bytes wait beside the target for Resume or Cancel.
+struct PausedDownload: Equatable, Identifiable {
+    let download: PartialDownload
+    let target: URL
+    let received: Int64
+    var id: String { target.path }
+    var fraction: Double { download.bytes > 0 ? Double(received) / Double(download.bytes) : 0 }
+}
+
+/// What the running download is, so Pause can resume the same files (picture reader first) and Cancel can delete them.
+struct RunningDownload {
+    let build: HubBuild
+    let repository: HubRepository
+    let projector: HubBuild?
+    let startAfter: Bool
+    var targets: [URL] { [projector, build].compactMap { $0 }.map { PartialDownloads.target($0.file, repository: repository.id) } }
+}
+
 /// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
 struct FinishedDownload: Equatable {
     let name: String
@@ -30,7 +48,8 @@ final class ModelsPage: ObservableObject {
     @Published var measuring = false
     @Published var context: Int?
     @Published var allLayers = true
-    @Published var thinking = "On"
+    /// The Thinking select; nil until the user changes it, then the card reads the mode saved for the model.
+    @Published var thinking: ModelThinking?
     // Picks
     @Published var candidates: [PickCandidate] = []
     @Published var picksBusy: String?
@@ -48,7 +67,13 @@ final class ModelsPage: ObservableObject {
     @Published var discoverJob = "Any"
     @Published var includeProjector = true
     @Published var finished: FinishedDownload?
+    @Published var paused: [PausedDownload] = []
     var downloadTask: Task<Void, Never>?
+    var running: RunningDownload?
+    /// The download paused last in this session, so Resume brings back its picture reader and start-after too.
+    var lastPaused: RunningDownload?
+    /// Set before the running download is stopped: Pause keeps its bytes, Cancel deletes them.
+    var stopKeeps = true
     // Engines
     @Published var connections: [ConnectionRow] = []
     @Published var connectionsRead = false
@@ -105,7 +130,8 @@ extension AppModel {
     func reloadWithChanges() {
         guard let running = server else { return }
         let page = modelsPage
-        start(running.model, context: page.context ?? running.context, cpuOnly: !page.allLayers, thinking: page.thinking != "Off")
+        // Thinking is saved for the model when it starts. Off is a server setting; the others switch per request.
+        start(running.model, context: page.context ?? running.context, cpuOnly: !page.allLayers, thinking: page.thinking)
     }
 
     // MARK: the coding test
@@ -229,22 +255,30 @@ extension AppModel {
 
     /// Downloads a file, with its picture reader first when asked, and verifies each against its published hash.
     /// The header chip and the downloads strip follow it; when it is done it reads `Ready · Use` for a minute.
+    /// A paused download of the same file continues where it stopped.
     func downloadModel(_ build: HubBuild, from repository: HubRepository, projector: HubBuild?, startAfter: Bool = false) {
         guard download == nil else { return }
         let name = ModelPicks.name(repository.id) + (build.quant.isEmpty ? "" : " " + build.quant)
-        let total = build.bytes + (projector?.bytes ?? 0)
+        let files = [projector, build].compactMap { $0 }
+        let total = files.reduce(Int64(0)) { $0 + $1.bytes }
         let started = Date()
-        download = DownloadState(title: name, fraction: 0, detail: ModelsWords.downloadLine(done: 0, total: total, bytesPerSecond: nil))
+        let running = RunningDownload(build: build, repository: repository, projector: projector, startAfter: startAfter)
+        modelsPage.running = running
+        modelsPage.stopKeeps = true
+        // What was already here before this start does not count toward the speed.
+        let already = running.targets.reduce(Int64(0)) { $0 + PartialDownloads.received($1) }
+        download = DownloadState(title: name, fraction: total > 0 ? Double(already) / Double(total) : 0, detail: ModelsWords.downloadLine(done: already, total: total, bytesPerSecond: nil))
+        refreshPausedDownloads()
         modelsPage.downloadTask = Task {
             do {
                 var before: Int64 = 0
-                for file in [projector, build].compactMap({ $0 }) {
+                for file in files {
                     let offset = before
                     _ = try await Hub.download(file, from: repository) { [weak self] done, _ in
                         Task { @MainActor in
                             let all = offset + done, seconds = Date().timeIntervalSince(started)
                             self?.download = DownloadState(title: name, fraction: total > 0 ? Double(all) / Double(total) : 0,
-                                                           detail: ModelsWords.downloadLine(done: all, total: total, bytesPerSecond: seconds > 1 ? Double(all) / seconds : nil))
+                                                           detail: ModelsWords.downloadLine(done: all, total: total, bytesPerSecond: seconds > 1 && all > already ? Double(all - already) / seconds : nil))
                         }
                     }
                     before += file.bytes
@@ -255,14 +289,55 @@ extension AppModel {
                     self.modelsPage.finished = FinishedDownload(name: name, path: item.path, at: Date())
                     if startAfter, item.startable { self.start(item) }
                 }
-            } catch is CancellationError { self.download = nil }
-            catch { self.download = nil; self.notice = "The download did not finish. \(self.describe(error))" }
+            } catch is CancellationError {
+                self.download = nil
+                // Cancel deletes the bytes; Pause keeps them for Resume, also after Mason restarts.
+                if self.modelsPage.stopKeeps { self.modelsPage.lastPaused = running } else { running.targets.forEach(PartialDownloads.discard) }
+            } catch {
+                self.download = nil; self.notice = "The download did not finish. \(self.describe(error))"
+            }
             self.modelsPage.downloadTask = nil
+            self.modelsPage.running = nil
+            self.refreshPausedDownloads()
         }
     }
 
+    /// Pause: the download stops and keeps what it has; Resume continues it, also after Mason restarts.
+    func pauseDownload() {
+        guard let task = modelsPage.downloadTask else { return }
+        modelsPage.stopKeeps = true
+        task.cancel()
+    }
+
+    /// Cancel: the download stops and its bytes are deleted.
     func cancelDownload() {
-        if let task = modelsPage.downloadTask { task.cancel() } else { cancelModelWork() }
+        if let task = modelsPage.downloadTask { modelsPage.stopKeeps = false; task.cancel() } else { cancelModelWork() }
+    }
+
+    /// Resume a paused download. One paused in this session resumes with its picture reader; one left from before
+    /// Mason restarted resumes at the revision it began at.
+    func resumeDownload(_ paused: PausedDownload) {
+        guard download == nil else { return }
+        if let last = modelsPage.lastPaused, last.targets.contains(paused.target) {
+            modelsPage.lastPaused = nil
+            downloadModel(last.build, from: last.repository, projector: last.projector, startAfter: last.startAfter)
+        } else {
+            downloadModel(paused.download.build, from: paused.download.hubRepository, projector: nil)
+        }
+    }
+
+    /// Cancel on a paused download: its bytes are deleted.
+    func cancelPausedDownload(_ paused: PausedDownload) {
+        PartialDownloads.discard(paused.target)
+        if modelsPage.lastPaused?.targets.contains(paused.target) == true { modelsPage.lastPaused = nil }
+        refreshPausedDownloads()
+    }
+
+    /// Reads the paused downloads in Mason's model folder; the one running is not among them.
+    func refreshPausedDownloads() {
+        let running = Set(modelsPage.running?.targets.map(\.path) ?? [])
+        modelsPage.paused = PartialDownloads.list().filter { !running.contains($0.target.path) }
+            .map { PausedDownload(download: $0.download, target: $0.target, received: $0.received) }
     }
 
     // MARK: Engines

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <future>
 #include <map>
+#include <set>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -18,6 +19,7 @@
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
+#include "downloads.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
 #include "planning.hpp"
@@ -39,6 +41,7 @@
 #include "abilities.hpp"
 #include "scenes.hpp"
 #include "terminal.hpp"
+#include "live.hpp"
 #include "models_view.hpp"
 #include "model_test.hpp"
 
@@ -60,6 +63,181 @@ void on_ending(int) { g_ending = 1; if (g_running_cancel) g_running_cancel->stor
 const char* const kSpinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
 
 std::string label_of(const std::string& tool) { return replace_all(tool, "_", " "); }
+
+/// What a request prints while it runs (docs/design/live-runs.md): answer text goes into scrollback line by line as it
+/// arrives; thinking is the status `Thinking 8s`, then one dim line `Thought for 8s`; a tool row shows above the status
+/// line from the moment its call starts and is replaced by its ✓ / ✗ line when it ends. Used on the terminal loop only.
+class LivePrinter {
+public:
+    using Clock = live::Clock;
+    explicit LivePrinter(std::function<void(const Activity&)> show) : show_(std::move(show)) { turn_.start(); }
+
+    void event(const AgentEvent& event) {
+        if (event.kind == AgentEvent::Kind::FollowUp) {
+            // A follow-up starts a new live turn; what the last one held back goes out first.
+            turn_.finish();
+            settle();
+            turn_.apply(event);
+            printed_.clear();
+            return;
+        }
+        if (event.kind == AgentEvent::Kind::Caught || event.kind == AgentEvent::Kind::Progress) return;
+        // A helper's card is printed by the caller; here it only claims its row.
+        turn_.apply(event);
+        settle();
+        if (event.kind == AgentEvent::Kind::Text) write_text(event.text);
+    }
+    /// The run ended: open text and thinking close, rows still running end.
+    void finish() {
+        turn_.finish();
+        settle();
+    }
+    /// The rows of tools and checks still running, for the lines above the status.
+    std::vector<std::string> rows(Clock::time_point now) const {
+        std::vector<std::string> made;
+        const std::string spin = spinner(now);
+        for (const live::Item& item : turn_.items) {
+            if (!item.running() || (item.kind != live::ItemKind::Tool && item.kind != live::ItemKind::Check)) continue;
+            if (item.kind == live::ItemKind::Tool && item.tool == "delegate_task") continue;
+            const std::string label = item.kind == live::ItemKind::Check ? item.text : live::tool_label(item.tool, item.subject, item.lines);
+            const std::string time = term::right_align(live::elapsed(item.seconds(now)), 6);
+            made.push_back("  " + paint(term::accent, spin) + " " + paint(term::dim, time) + "  " + term::clip(replace_all(label, "\n", " "), std::max(20, term::width() - 14)));
+        }
+        return made;
+    }
+    /// The phase the status names: Getting ready, Thinking, Writing, Working, Checking. Never a row's label or counts.
+    std::string doing(Clock::time_point now) { return turn_.phrase(now); }
+    /// The words the last text item streamed, so the end of the run does not print the answer again.
+    std::string last_text() const {
+        for (auto it = turn_.items.rbegin(); it != turn_.items.rend(); ++it) {
+            if (it->kind == live::ItemKind::Text) return it->text;
+        }
+        return "";
+    }
+    /// The spinner's frame from the clock, about eight frames a second however often the screen is drawn.
+    static std::string spinner(Clock::time_point now) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        return kSpinner[(ms / 125) % 10];
+    }
+
+private:
+    /// Prints, in order, what has ended since the last look.
+    void settle() {
+        for (const live::Item& item : turn_.items) {
+            if (printed_.count(item.id)) continue;
+            switch (item.kind) {
+                case live::ItemKind::Preparing:
+                    if (!item.running()) printed_.insert(item.id);
+                    break;
+                case live::ItemKind::Thinking:
+                    if (!item.closed) break;
+                    printed_.insert(item.id);
+                    term::line(paint(term::dim, "  Thought for " + live::elapsed(std::max(1, item.seconds()))));
+                    break;
+                case live::ItemKind::Text:
+                    if (!item.closed || item.id != streaming_) break;
+                    printed_.insert(item.id);
+                    end_text();
+                    break;
+                case live::ItemKind::Tool:
+                    if (item.running()) break;
+                    printed_.insert(item.id);
+                    if (item.activity) show_(*item.activity);
+                    else term::line("  " + paint(term::red, "✗") + " " + paint(term::bold, live::tool_label(item.tool, item.subject, item.lines, false)));
+                    break;
+                case live::ItemKind::Check: {
+                    if (item.running()) break;
+                    printed_.insert(item.id);
+                    const std::string mark = item.state == "completed" ? paint(term::green, "✓") : paint(term::red, "✗");
+                    term::line("  " + mark + " " + paint(term::dim, item.text));
+                    break;
+                }
+            }
+        }
+    }
+    void write_text(const std::string& piece) {
+        if (turn_.items.empty()) return;
+        const live::Item& item = turn_.items.back();
+        if (item.kind != live::ItemKind::Text || item.closed) return;
+        if (item.id != streaming_) {
+            // A new piece of text: a blank line before it, as before an answer.
+            streaming_ = item.id;
+            stream_ = live::LineStream();
+            line_open_ = false;
+            term::line();
+            if (!term::styled) {
+                // Not a terminal: the words go straight through, with nothing held back.
+                term::raw_text(trim_leading_newlines(item.text));
+                line_open_ = !item.text.empty() && item.text.back() != '\n';
+                return;
+            }
+            out(stream_.feed(item.text));
+            return;
+        }
+        if (!term::styled) {
+            term::raw_text(piece);
+            line_open_ = !piece.empty() ? piece.back() != '\n' : line_open_;
+            return;
+        }
+        out(stream_.feed(piece));
+    }
+    void end_text() {
+        if (!term::styled) {
+            if (line_open_) term::raw_text("\n");
+            line_open_ = false;
+            return;
+        }
+        out(stream_.finish());
+    }
+    void out(const std::string& ready) {
+        if (ready.empty()) return;
+        std::string text = ready;
+        if (text.back() == '\n') text.pop_back();
+        for (const std::string& line : term::markdown(text)) term::line("  " + line);
+    }
+    static std::string trim_leading_newlines(const std::string& text) {
+        const size_t first = text.find_first_not_of("\r\n");
+        return first == std::string::npos ? "" : text.substr(first);
+    }
+
+    std::function<void(const Activity&)> show_;
+    live::Turn turn_;
+    std::set<std::string> printed_;
+    std::string streaming_;
+    live::LineStream stream_;
+    bool line_open_ = false;
+};
+
+/// When the model's server last answered a request, so the next one need not ask it first whether it is up.
+struct LastAnswer {
+    std::string url;
+    std::chrono::steady_clock::time_point at{};
+    void mark(const ModelEndpoint& endpoint) { url = endpoint.url; at = std::chrono::steady_clock::now(); }
+};
+LastAnswer g_last_answer;
+bool answered_lately(const ModelEndpoint& endpoint) {
+    return g_last_answer.url == endpoint.url && std::chrono::steady_clock::now() - g_last_answer.at < std::chrono::seconds(60);
+}
+
+/// A StreamSink that hands each piece to `emit` as the engine's events.
+StreamSink sink_of(const std::function<void(const AgentEvent&)>& emit) {
+    StreamSink sink;
+    sink.text = [emit](const std::string& piece) { emit({AgentEvent::Kind::Text, piece, {}}); };
+    sink.reasoning = [emit](const std::string& piece) { emit({AgentEvent::Kind::Reasoning, piece, {}}); };
+    sink.tool_call_started = [emit](size_t index, const std::string& name) {
+        AgentEvent event{AgentEvent::Kind::ToolCallStarted, name, {}};
+        event.index = index;
+        emit(event);
+    };
+    sink.tool_args = [emit](size_t index, size_t bytes, size_t lines, const std::string& head) {
+        AgentEvent event{AgentEvent::Kind::ToolArgs, head, {}};
+        event.index = index;
+        event.bytes = bytes;
+        event.lines = lines;
+        emit(event);
+    };
+    return sink;
+}
 
 /// /theme and "mason theme": lists the families, or saves one to appearance.json for the CLI and the app.
 void theme_command(const std::string& asked) {
@@ -102,10 +280,9 @@ void theme_command(const std::string& asked) {
 struct RunFeed {
     std::mutex lock;
     std::condition_variable answered;
-    std::vector<Activity> finished;
-    std::vector<Caught> caught;
+    /// The engine's events in the order they happened, for the terminal loop to print.
+    std::vector<AgentEvent> events;
     RunProgress progress;
-    std::string live, running, note;
     const ApprovalRequest* asking = nullptr;
     std::optional<bool> answer;
     bool done = false;
@@ -143,19 +320,10 @@ struct RunFeed {
 
     void push(const AgentEvent& event) {
         std::lock_guard<std::mutex> guard(lock);
-        switch (event.kind) {
-            case AgentEvent::Kind::Text: live += event.text; break;
-            case AgentEvent::Kind::ActivityStarted: running = label_of(event.activity.tool) + " " + event.activity.subject; live.clear(); break;
-            case AgentEvent::Kind::ActivityFinished: finished.push_back(event.activity); running.clear(); break;
-            case AgentEvent::Kind::Status: note = event.text; break;
-            case AgentEvent::Kind::FollowUp: started.push_back(event.text); live.clear(); break;
-            case AgentEvent::Kind::Caught: caught.push_back(event.caught); break;
-            case AgentEvent::Kind::Progress: progress = event.progress; break;
-            case AgentEvent::Kind::Helper: helper(event.activity); break;
-        }
+        if (event.kind == AgentEvent::Kind::Progress) { progress = event.progress; return; }
+        if (event.kind == AgentEvent::Kind::Helper) helper(event.activity);
+        events.push_back(event);
     }
-    /// Follow-ups that have begun since the last look, so the terminal can say so.
-    std::vector<std::string> started;
     /// Called on the engine thread; blocks until the terminal loop has asked the user.
     bool ask(const ApprovalRequest& request) {
         std::unique_lock<std::mutex> guard(lock);
@@ -170,11 +338,10 @@ struct RunFeed {
         std::lock_guard<std::mutex> guard(lock);
         return join(progress.strip(), " \u00b7 ");
     }
-    std::string doing() {
+    /// A helper's live line while one works.
+    std::string helper_doing() {
         std::lock_guard<std::mutex> guard(lock);
-        if (!helper_live.empty()) return helper_live;
-        if (!live.empty()) return replace_all(live, "\n", " ");
-        return !running.empty() ? running : !note.empty() ? note : "Thinking";
+        return helper_live;
     }
 };
 
@@ -332,7 +499,7 @@ private:
 
     /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it.
     template <typename T>
-    T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work) {
+    T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work, const std::string& escape = "Esc to cancel") {
         const CancelToken cancel = make_cancel();
         std::mutex lock;
         std::string detail = label;
@@ -348,7 +515,7 @@ private:
             std::string shown;
             { std::lock_guard<std::mutex> guard(lock); shown = detail; }
             const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
-            term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + term::clip(shown, std::max(20, term::width() - 34)) + "  ·  " + std::to_string(seconds) + "s  ·  Esc to cancel");
+            term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + term::clip(shown, std::max(20, term::width() - 34)) + "  ·  " + std::to_string(seconds) + "s  ·  " + escape);
         }
         g_running_cancel = nullptr;
         term::set_status("");
@@ -457,13 +624,13 @@ private:
             term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the ones on this computer; /models setup finds one to download."));
             return;
         }
-        if (!OpenAIClient::models(endpoint->url)) {
+        if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {
             term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
             return;
         }
         OpenAIClient model(*endpoint);
-        // The Thinking choice from Models › In use, the same as the app.
-        if (const std::string level = models_view::thinking_level(Preferences::load().thinking, session_.permission, session_.ask_only); !level.empty()) Agent::apply_reasoning(level, model);
+        // The Thinking choice from Models › In use (or /thinking), kept per model, the same as the app.
+        Agent::apply_thinking(models_view::thinking_for(models_view::thinking_choice_for(*endpoint, model_in_use(), store_.home()), session_.permission, session_.ask_only), model);
         RunFeed feed;
         const CancelToken cancel = make_cancel();
         const size_t first_activity = session_.activities.size(), turns_before = session_.turns.size();
@@ -479,50 +646,47 @@ private:
         g_running_cancel = cancel.get();
         term::line();
         term::raw(true);
-        int frame = 0;
+        LivePrinter printer([this](const Activity& activity) { show(activity); });
         bool stopping = false;
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
         std::string typed;
         while (true) {
-            std::vector<Activity> finished;
-            std::vector<std::string> begun;
-            std::vector<Caught> caught_now;
+            std::vector<AgentEvent> events;
             std::vector<std::string> helper_now;
             const ApprovalRequest* asking = nullptr;
             bool done;
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
                 helper_now.swap(feed.helper_lines);
-                finished.swap(feed.finished);
-                caught_now.swap(feed.caught);
-                begun.swap(feed.started);
+                events.swap(feed.events);
                 if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
             }
             for (const std::string& line : helper_now) {
-                term::set_status("");
                 term::line(paint(starts_with(line, "      ") ? term::dim : term::accent, term::clip(line, std::max(20, term::width() - 2))));
             }
-            for (const Activity& activity : finished) show(activity);
-            // What Mason caught is its own line, in the accent colour with a shield.
-            for (const Caught& entry : caught_now) {
-                term::set_status("");
-                term::line("  " + paint(term::accent, "\u26e8 Mason caught: " + caught::label(entry.kind)) + paint(term::dim, entry.detail.empty() ? "" : "  " + term::clip(replace_all(entry.detail, "\n", " "), std::max(10, term::width() - 40))));
-            }
-            for (const std::string& text : begun) {
-                term::set_status("");
-                term::line();
-                term::line(paint(term::accent, "  ▸ ") + term::clip(replace_all(text, "\n", " "), std::max(20, term::width() - 8)));
+            // Everything the engine said, in order: text into scrollback as it arrives, rows as calls start and end.
+            for (const AgentEvent& event : events) {
+                printer.event(event);
+                if (event.kind == AgentEvent::Kind::Caught) {
+                    // What Mason caught is its own line, in the accent colour with a shield.
+                    const Caught& entry = event.caught;
+                    term::line("  " + paint(term::accent, "\u26e8 Mason caught: " + caught::label(entry.kind)) + paint(term::dim, entry.detail.empty() ? "" : "  " + term::clip(replace_all(entry.detail, "\n", " "), std::max(10, term::width() - 40))));
+                } else if (event.kind == AgentEvent::Kind::FollowUp) {
+                    term::line();
+                    term::line(paint(term::accent, "  ▸ ") + term::clip(replace_all(event.text, "\n", " "), std::max(20, term::width() - 8)));
+                }
             }
             if (done) break;
             if (asking) {
+                term::set_rows({});
                 term::set_status("");
                 const bool allow = approve(*asking, cancel);
                 { std::lock_guard<std::mutex> guard(feed.lock); feed.answer = allow; }
                 feed.answered.notify_all();
                 continue;
             }
-            const int pressed = term::key();
+            const int pressed = term::key_within(40);
             if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) {
                 cancel->store(true);
             } else if (!term::interactive || pressed < 0) {
@@ -551,23 +715,33 @@ private:
                 typed += static_cast<char>(pressed);
             }
             if (cancel->load() && !stopping) { stopping = true; term::line(paint(term::dim, "  Stopping…")); }
-            const std::string doing = feed.doing();
+            // One status line: the phase and the whole run's time (`Writing · 4s`), then the strip. Rows carry the rest.
+            const auto now = std::chrono::steady_clock::now();
+            const std::vector<std::string> rows = printer.rows(now);
+            term::set_rows(rows);
+            const std::string helper = feed.helper_doing();
+            const std::string doing = !helper.empty() ? helper : printer.doing(now);
             const std::string strip = feed.strip();
-            const int room = std::max(20, term::width() - 36 - static_cast<int>(utf8_length(strip)));
-            const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
+            const int room = std::max(20, term::width() - 44 - static_cast<int>(utf8_length(strip)));
+            const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
+            const std::string spin = rows.empty() ? LivePrinter::spinner(now) : " ";
+            const std::string time = term::pad(live::elapsed(seconds), 6);
             if (typed.empty()) {
-                term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + (static_cast<int>(utf8_length(doing)) > room ? "…" + utf8_suffix(doing, static_cast<size_t>(room - 1)) : doing) +
-                                 "  ·  " + std::to_string(seconds) + "s" + (strip.empty() ? "" : "  ·  " + paint(term::accent, strip)) + "  ·  Esc to stop · type to queue");
+                term::set_status("  " + spin + " " + (static_cast<int>(utf8_length(doing)) > room ? utf8_prefix(doing, static_cast<size_t>(room - 1)) + "…" : doing) + " · " + time + "  ·  " +
+                                 (strip.empty() ? "" : paint(term::accent, strip) + "  ·  ") + "Esc to stop · type to queue");
             } else {
-                term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
+                term::set_status("  " + spin + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
                                  utf8_suffix(typed, static_cast<size_t>(std::max(10, term::width() - 50))));
             }
         }
         worker.join();
         g_running_cancel = nullptr;
+        printer.finish();
+        if (session_.state == "Completed" || !printer.last_text().empty()) g_last_answer.mark(*endpoint);
+        term::set_rows({});
         term::set_status("");
         term::raw(false);
-        outcome(first_activity, turns_before, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+        outcome(first_activity, turns_before, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), printer.last_text());
     }
 
     void show(const Activity& activity) {
@@ -587,9 +761,10 @@ private:
         for (size_t i = lines.size() > limit ? lines.size() - limit : 0; i < lines.size(); i++) term::line(paint(term::dim, "    │ " + term::clip(lines[i], term::width() - 8)));
     }
 
-    void outcome(size_t first_activity, size_t turns_before, double seconds) {
+    void outcome(size_t first_activity, size_t turns_before, double seconds, const std::string& streamed = "") {
         const Turn* turn = session_.turns.size() > turns_before ? &session_.turns.back() : nullptr;
-        if (turn && !turn->answer.empty()) {
+        // An answer that streamed into scrollback is not printed again.
+        if (turn && !turn->answer.empty() && trim(turn->answer) != trim(streamed)) {
             term::line();
             for (const std::string& line : term::markdown(turn->answer)) term::line("  " + line);
         }
@@ -914,6 +1089,7 @@ private:
             term::line(paint(term::dim, "  Reasoning: " + (level == "default" ? std::string("the server's default") : level)));
             return true;
         }
+        if (name == "/thinking") { thinking_command(to_lower(rest)); return true; }
         const std::vector<std::string> parts = split(rest, ' ', false);
         if ((name == "/agent" || name == "/agents" || name == "/commands") && !parts.empty() && to_lower(parts[0]) == "new") {
             const bool is_command = name == "/commands";
@@ -1169,6 +1345,7 @@ private:
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
+            {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},
             {"/agent [name|none]", "List your custom agents, or use one for this session"},
             {"/agent new NAME", "Make .mason/agents/NAME.md and open it"},
             {"/commands", "List your custom slash commands"},
@@ -1227,7 +1404,10 @@ private:
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
             {"/models search TEXT", "Search Hugging Face"},
-            {"/models download REPO [BUILD]", "List a repository's builds, or download one"},
+            {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
+            {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
+            {"/models resume [NAME]", "Continue a paused download from where it stopped"},
+            {"/models cancel [NAME]", "Delete a paused download"},
             {"/models setup", "Suggest coding models that fit this computer and download one"},
             {"/models runtime [PATH|managed]", "Install or update llama.cpp, or use your own llama-server"},
             {"/status", "Session, model, permission and storage"},
@@ -1502,7 +1682,8 @@ private:
         preferences.last_endpoint = chosen;
         preferences.save();
         // What the server declares about the model, kept for /models info and the checks that need images.
-        abilities::read_server(chosen, store_.home());
+        // A server that just described its model is answering: the first request need not ask again.
+        if (!abilities::read_server(chosen, store_.home()).source.empty()) g_last_answer.mark(chosen);
     }
 
     /// When the model in use does not read images: says so, lists the models here that do with their record for
@@ -1602,6 +1783,9 @@ private:
             term::line(paint(term::dim, "  Stopped " + name + "."));
         } else if (verb == "search") search(argument);
         else if (verb == "download") download(argument);
+        else if (verb == "pause") pause_download(argument);
+        else if (verb == "resume") resume_download(argument);
+        else if (verb == "cancel") cancel_download(argument);
         else if (verb == "setup") setup();
         else if (verb == "runtime") {
             // /models runtime PATH uses the user's own llama-server; /models runtime managed goes back to Mason's build.
@@ -1620,7 +1804,7 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, setup, runtime or connections."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
     }
 
     // ---- the Models page's views (docs/design/models-page.md), with the same words ----
@@ -1633,6 +1817,31 @@ private:
     std::optional<LocalModel> model_in_use() const {
         if (server_ && endpoint && *endpoint == server_->endpoint) return server_->model;
         return std::nullopt;
+    }
+
+    /// `/thinking off|on|planning`: Models › In use › Thinking for the model in use, kept per model in model-thinking.json.
+    void thinking_command(const std::string& choice) {
+        using namespace models_view;
+        const std::optional<LocalModel> model = model_in_use();
+        if (!model) throw Error("No model is running here. /models start NUMBER loads one; /thinking then sets how it thinks.");
+        const bool declares = declares_thinking(declared_of(*model));
+        const auto words = [](const std::string& key_word) {
+            for (const auto& [option, shown] : thinking_choices()) {
+                if (option == key_word) return shown;
+            }
+            return std::string("On");
+        };
+        std::vector<std::string> keys;
+        for (const auto& option : thinking_options(declares)) keys.push_back(option.first);
+        if (choice.empty()) {
+            const std::string current = thinking_choice(model->path, declares, store_.home());
+            term::line("  Thinking: " + paint(term::bold, words(current)) + paint(term::dim, (current == "planning" ? " · Faster edits, careful plans" : "") + std::string(" · ") + model->name + " · /thinking " + join(keys, " | ")));
+            return;
+        }
+        if (choice != "off" && choice != "on" && choice != "planning") throw Error("Use /thinking off, on or planning.");
+        if (choice == "planning" && !declares) throw Error(model->name + " doesn't declare thinking, so it can't think for planning only. Use /thinking off or on.");
+        save_thinking(model->path, choice, store_.home());
+        term::line("  Thinking: " + paint(term::bold, words(choice)) + paint(term::dim, (choice == "planning" ? " · Faster edits, careful plans" : "") + std::string(" · ") + model->name));
     }
 
     /// `/models`: the In use summary: the model, its state, memory, what it can do, and the jobs.
@@ -1686,11 +1895,10 @@ private:
                     term::line("  " + line + "  " + spare);
                 }
                 std::string thinking = "Off";
-                const std::string chosen = Preferences::load().thinking.empty() ? "planning" : Preferences::load().thinking;
+                const std::string chosen = thinking_choice(model->path, declares_thinking(declared), store_.home());
                 for (const auto& [key, words] : thinking_choices()) {
                     if (key == chosen) thinking = words;
                 }
-                if (!(declared.reasons || !declared.reasoning.empty())) thinking = "Off";
                 term::line("  " + paint(term::dim, "Context window ") + tokens_text(server_->context) + paint(term::dim, " · On the graphics card ") + (server_->cpu_only || !machine.has_gpu() ? "No layers · memory only" : "All layers") +
                            paint(term::dim, " · Thinking ") + thinking);
                 // WHAT IT CAN DO: declared and proven.
@@ -2552,20 +2760,91 @@ private:
         term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
         if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
         if (!confirm("Download it?")) return false;
-        const fs::path file = busy<fs::path>("Downloading " + build.file, [&](const auto& progress, const CancelToken& cancel) {
-            auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-            return hub_download(build, repository, [&](int64_t done, int64_t total) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last < std::chrono::milliseconds(250)) return;
-                last = now;
-                progress("Downloading " + build.file + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
-            }, cancel);
-        });
+        return run_download(downloads::prepare(repository, build));
+    }
+
+    /// Runs or resumes a download in this terminal. Esc pauses it and keeps what it has; /models resume continues it.
+    bool run_download(const UnfinishedDownload& download) {
+        fs::path file;
+        try {
+            file = busy<fs::path>("Downloading " + download.name, [&](const auto& progress, const CancelToken& cancel) {
+                auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                return downloads::run(download, [&](int64_t done, int64_t total) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last < std::chrono::milliseconds(250)) return;
+                    last = now;
+                    progress("Downloading " + download.name + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
+                }, cancel, store_.home());
+            }, "Esc to pause");
+        } catch (const DownloadPaused& paused) {
+            term::line(paint(term::yellow, std::string("  ⏸ ") + paused.what()) + paint(term::dim, "  /models resume continues it · /models cancel deletes it"));
+            return false;
+        } catch (const Cancelled&) {
+            term::line(paint(term::dim, "  Cancelled " + download.name + " and deleted its partial file."));
+            return false;
+        }
         term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
         listed_.clear();
-        const LocalModel model{file.stem().string(), file.string(), build.bytes, "Mason downloads"};
+        const LocalModel model{file.stem().string(), file.string(), download.files.front().bytes, "Mason downloads"};
         if (!model.startable() || !confirm("Start it now?")) return true;
         return start(model);
+    }
+
+    /// The downloads that haven't finished (`/models pause` with none running).
+    void list_downloads() {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        if (all.empty()) { term::line(paint(term::dim, "  No download is paused or running.")); return; }
+        term::line();
+        for (const UnfinishedDownload& item : all) {
+            const int64_t done = item.done(), total = item.total();
+            term::line("  " + paint(term::bold, term::clip(item.name, 48)) + "  " + paint(term::dim, models_view::gb_number(static_cast<double>(done)) + " of " + models_view::gb_text(static_cast<double>(total)) + " · " +
+                       std::to_string(total > 0 ? done * 100 / total : 0) + "% · ") + (item.running() ? paint(term::accent, "Downloading") : paint(term::yellow, "Paused")));
+        }
+        term::line(paint(term::dim, "  /models resume [NAME] continues one · /models cancel [NAME] deletes one"));
+    }
+
+    /// The unfinished download a command names, or the only one when none is named.
+    std::optional<UnfinishedDownload> named_download(const std::string& name) {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        if (all.empty()) { term::line(paint(term::dim, "  No download is paused or running.")); return std::nullopt; }
+        if (name.empty() && all.size() > 1 && !std::all_of(all.begin(), all.end(), [&](const UnfinishedDownload& item) { return item.key() == all.front().key(); })) {
+            term::line(paint(term::yellow, "  More than one download hasn't finished. Name one:"));
+            list_downloads();
+            return std::nullopt;
+        }
+        if (auto found = downloads::find(name, store_.home())) return found;
+        term::line(paint(term::yellow, "  No unfinished download matches \"" + name + "\".") + paint(term::dim, " /models pause lists them."));
+        return std::nullopt;
+    }
+
+    /// `/models pause [NAME]`: lists the paused downloads; one running in the app or another terminal stops and keeps
+    /// what it has. (Esc pauses the one running here.)
+    void pause_download(const std::string& name) {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        const bool any_running = std::any_of(all.begin(), all.end(), [](const UnfinishedDownload& item) { return item.running(); });
+        if (name.empty() && !any_running) { list_downloads(); return; }
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        if (!found->running()) { term::line(paint(term::dim, "  " + found->name + " is already paused. /models resume continues it.")); return; }
+        downloads::request_stop(found->key(), "pause", store_.home());
+        term::line(paint(term::dim, "  Pausing " + found->name + ". It keeps the " + byte_text(found->done()) + " it has; /models resume continues it."));
+    }
+
+    /// `/models resume [NAME]`: continues a paused download here, from where it stopped.
+    void resume_download(const std::string& name) {
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        if (found->running()) { term::line(paint(term::dim, "  " + found->name + " is downloading in another window.")); return; }
+        run_download(*found);
+    }
+
+    /// `/models cancel [NAME]`: stops a download and deletes its partial file.
+    void cancel_download(const std::string& name) {
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        const bool running = found->running();
+        downloads::request_stop(found->key(), "cancel", store_.home());
+        term::line(paint(term::dim, running ? "  Cancelling " + found->name + "; its partial file is deleted when it stops." : "  Cancelled " + found->name + " and deleted its partial file."));
     }
 
     void setup() {
@@ -2630,8 +2909,8 @@ private:
 struct ChatFeed {
     std::mutex lock;
     std::condition_variable answered;
-    std::string live, doing;
-    std::vector<Activity> finished;
+    /// What the model and the tools did, in order, for the terminal loop to print.
+    std::vector<AgentEvent> events;
     const ApprovalRequest* asking = nullptr;
     std::optional<ChatAnswer> answer;
     bool done = false;
@@ -2785,7 +3064,7 @@ private:
             term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " Start one with mason, then /models; or /model lists running servers."));
             return;
         }
-        if (!OpenAIClient::models(endpoint->url)) {
+        if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {
             term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
             return;
         }
@@ -2794,12 +3073,11 @@ private:
         ChatTools with = tools();
         const bool could_call_tools = with.calls_tools;
         with.approve = [&](const ApprovalRequest& request) { return feed.ask(request); };
-        with.step = [&](const Activity& step) {
+        const auto emit = [&feed](const AgentEvent& event) {
             std::lock_guard<std::mutex> guard(feed.lock);
-            if (step.state == "running") feed.doing = label_of(step.tool);
-            else { feed.finished.push_back(step); feed.doing.clear(); }
-            feed.live.clear();
+            feed.events.push_back(event);
         };
+        with.step = [emit](const Activity& step) { emit({step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step}); };
         const CancelToken cancel = make_cancel();
         ChatConversation working = conversation_;
         const std::vector<ChatAttachment> files = attachments_;
@@ -2807,7 +3085,7 @@ private:
         std::string problem;
         std::thread worker([&] {
             try {
-                chat::send(working, text, files, model, store_, [&](const std::string& piece) { std::lock_guard<std::mutex> guard(feed.lock); feed.live += piece; }, cancel, &with);
+                chat::send(working, text, files, model, store_, sink_of(emit), cancel, &with);
             } catch (const Cancelled&) {
                 problem = "Stopped.";
             } catch (const std::exception& error) {
@@ -2819,40 +3097,42 @@ private:
         g_running_cancel = cancel.get();
         term::raw(true);
         const auto started = std::chrono::steady_clock::now();
-        int frame = 0;
+        LivePrinter printer([this](const Activity& step) { show_step(step); });
         while (true) {
-            std::vector<Activity> finished;
+            std::vector<AgentEvent> events;
             const ApprovalRequest* asking = nullptr;
             bool done;
-            std::string live, doing;
             {
                 std::lock_guard<std::mutex> guard(feed.lock);
-                finished.swap(feed.finished);
+                events.swap(feed.events);
                 if (feed.asking && !feed.answer) asking = feed.asking;
                 done = feed.done;
-                live = feed.live;
-                doing = feed.doing;
             }
-            if (!finished.empty()) term::set_status("");
-            for (const Activity& step : finished) show_step(step);
+            for (const AgentEvent& event : events) printer.event(event);
             if (done) break;
             if (asking) {
+                term::set_rows({});
                 term::set_status("");
                 const ChatAnswer answer = approve(*asking, cancel);
                 { std::lock_guard<std::mutex> guard(feed.lock); feed.answer = answer; }
                 feed.answered.notify_all();
                 continue;
             }
-            const int pressed = term::key();
+            const int pressed = term::key_within(40);
             if (pressed == 3 || (pressed == 27 && term::was_escape_alone())) cancel->store(true);
-            const std::string shown = !live.empty() ? replace_all(live, "\n", " ") : !doing.empty() ? doing : "Thinking";
-            const int room = std::max(20, term::width() - 30);
-            const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
-            term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + (static_cast<int>(utf8_length(shown)) > room ? "…" + utf8_suffix(shown, static_cast<size_t>(room - 1)) : shown) +
-                             "  ·  " + std::to_string(seconds) + "s  ·  Esc to stop");
+            const auto now = std::chrono::steady_clock::now();
+            const std::vector<std::string> rows = printer.rows(now);
+            term::set_rows(rows);
+            const std::string shown = printer.doing(now);
+            const int room = std::max(20, term::width() - 34);
+            const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
+            term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
+                             (static_cast<int>(utf8_length(shown)) > room ? utf8_prefix(shown, static_cast<size_t>(room - 1)) + "…" : shown) + " · " + term::pad(live::elapsed(seconds), 6) + "  ·  Esc to stop");
         }
         worker.join();
         g_running_cancel = nullptr;
+        printer.finish();
+        term::set_rows({});
         term::set_status("");
         term::raw(false);
         // Whatever happened, the store has the conversation as far as it got.
@@ -2864,7 +3144,17 @@ private:
             term::line(paint(problem == "Stopped." ? term::yellow : term::red, "  " + problem));
             return;
         }
-        show_last_answer();
+        g_last_answer.mark(*endpoint);
+        // The answer streamed into scrollback as it was written; it is printed here only if it did not.
+        if (!answered_with(printer.last_text())) show_last_answer();
+    }
+
+    bool answered_with(const std::string& streamed) const {
+        if (trim(streamed).empty()) return false;
+        for (auto message = conversation_.messages.rbegin(); message != conversation_.messages.rend(); ++message) {
+            if (message->role == "assistant" && message->tool_calls.empty()) return trim(message->content) == trim(streamed);
+        }
+        return false;
     }
 
     /// Returns false to leave.

@@ -18,6 +18,8 @@ public sealed class ChatToolStep
     public string Subject { get; set; } = "";
     public string Outcome { get; set; } = "";
     public bool Failed { get; set; }
+    /// <summary>Where in the answer's text the call was made, so a finished answer shows it in place; null for older answers (shown above the text).</summary>
+    public int? At { get; set; }
     public string Label => Tool.Replace('_', ' ') + (Subject.Length > 0 ? " · " + Subject : "") + (Outcome.Length > 0 ? " · " + Outcome : "");
 }
 
@@ -202,11 +204,12 @@ public static class ChatTools
 
     /// <summary>
     /// Sends a chat request with tools: the model may call one tool per round, up to eight rounds, and then must answer.
-    /// <paramref name="onRound"/> runs before each round so the caller can clear text from the round before.
+    /// <paramref name="onRound"/> runs before each round. Text from earlier rounds stays (live-runs.md): the caller keeps
+    /// appending. <paramref name="onToolStarted"/> reports a call the moment its name arrives, before it runs.
     /// </summary>
     public static async Task<AiChatResult> Run(LocalAiClient client, AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> request, int? output, int? requestedOutput,
         ChatGenerationOptions options, ChatServerInfo server, ChatToolSwitches switches, Session session, Action<ChatToolStep> onStep, Action<string> onText, Action<string>? onReasoning,
-        Action onRound, CancellationToken ct)
+        Action onRound, CancellationToken ct, Action<string>? onToolStarted = null)
     {
         var names = Offered(session.Root, switches);
         if (names.Length == 0 || !Supported(server) || options.JsonOutput || options.ResponseSchema.HasValue)
@@ -224,7 +227,7 @@ public static class ChatTools
                 output = plan.Output;
             }
             onRound();
-            var result = await client.StreamChat(profile, key, messages, output, onText, ct, onReasoning, options, server);
+            var result = await client.StreamChat(profile, key, messages, output, onText, ct, onReasoning, options, server, onToolName: onToolStarted);
             if (result.ToolCalls.Count == 0 || last) return result;
             var call = result.ToolCalls[0];
             var step = new ChatToolStep { Tool = call.Name };

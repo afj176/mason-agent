@@ -29,7 +29,10 @@ extension CLI {
                 let spare = ModelsWords.spare(usedBytes: used, totalBytes: total)
                 Term.line(Term.paint(Term.dim, "  " + ModelsWords.memoryLine(usedBytes: used, totalBytes: total) + " · ") + Term.paint(spare.spills ? Term.yellow : Term.green, spare.text))
             }
-            Term.line(Term.paint(Term.dim, "  Context window " + ModelsWords.tokens(running.context) + " · On the graphics card " + (serverCpu ? "None" : "All layers")))
+            // Thinking only for a model that declares it, as on the In use card.
+            let thinks = ModelAbilities.cached(key, home: home)?.reasoning == true || ModelAbilities.fromFile(file, home: home).reasoning == true
+            Term.line(Term.paint(Term.dim, "  Context window " + ModelsWords.tokens(running.context) + " · On the graphics card " + (serverCpu ? "None" : "All layers")
+                                 + (thinks ? " · Thinking " + ModelThinking.saved(file: file.path, home: home).words : "")))
         }
         if let speed = ModelsWords.lastRun(tokensPerSecond: session.tokensPerSecond, firstToken: nil) { Term.line(Term.paint(Term.dim, "  " + speed)) }
         Term.line()

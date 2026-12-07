@@ -22,6 +22,8 @@
 #include "gpu.hpp"
 #include "generation.hpp"
 #include "agent.hpp"
+#include "live.hpp"
+#include "../cli/terminal.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
@@ -59,6 +61,7 @@
 #include "test_proof.hpp"
 #include "models_view.hpp"
 #include "model_test.hpp"
+#include "downloads.hpp"
 
 using namespace mason;
 
@@ -5386,6 +5389,8 @@ static void test_caught_ledger() {
     strip.prompt_tokens = 8100;
     strip.window = 32768;
     CHECK(strip.strip() == (std::vector<std::string>{"Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K"}));
+    strip.caught = 0;
+    CHECK(strip.strip().front() == "1 of 3 checks pass");  // no zero counters
     // A request that planned checks and stopped before them says so instead of "0 of N checks passed".
     Turn stopped;
     stopped.planned_checks = 3;
@@ -6397,9 +6402,9 @@ static void test_models_page_picks() {
     CHECK(facts.size() == 2 && facts[0].text == "tool calls" && facts[0].tone == Tone::Good && facts[1].text == "2 on this PC");
     CHECK(result_facts({"x/y", 1, 0, {}, "text-generation", false, nullptr}, 0)[0].text == "tool calls not declared");
     CHECK(discover_note(machine) == "Only GGUF releases that fit in 64 GB of memory");
-    // Thinking: planning thinks only for requests that can't change files.
-    CHECK(thinking_level("off", Permission::Auto, false) == "off" && thinking_level("on", Permission::Auto, false) == "medium");
-    CHECK(thinking_level("planning", Permission::Auto, false) == "off" && thinking_level("planning", Permission::ReadOnly, true) == "medium" && thinking_level("", Permission::Auto, false).empty());
+    // Thinking: planning is decided per request, except in Read only and Ask, where every request is planning.
+    CHECK(thinking_for("off", Permission::Auto, false) == "off" && thinking_for("on", Permission::Auto, false) == "on");
+    CHECK(thinking_for("planning", Permission::Auto, false) == "planning" && thinking_for("planning", Permission::ReadOnly, true) == "on" && thinking_for("", Permission::Auto, false).empty());
 }
 
 static void test_models_page_library() {
@@ -6706,6 +6711,719 @@ static void test_keep_and_undo() {
     }
 }
 
+/// A small HTTP server on 127.0.0.1 whose handler sees each whole request (head and body) and writes the raw reply.
+/// The reply goes out in 16 KB pieces, `pause_ms` apart, so a test can stop a download part way.
+struct RawHttp {
+    struct Reply {
+        std::string raw;
+        /// Close the connection after this many bytes of the reply (a dropped connection); npos sends it all.
+        size_t cut = std::string::npos;
+    };
+    using Handler = std::function<Reply(const std::string& request)>;
+    int listener = -1, port = 0;
+    std::atomic<bool> stopping{false};
+    std::atomic<int> pause_ms{0};
+    std::mutex lock;
+    std::vector<std::string> seen;
+    Handler handler;
+    std::thread thread;
+    explicit RawHttp(Handler answer) : handler(std::move(answer)) {
+        listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int yes = 1;
+        ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(listener, 16);
+        socklen_t length = sizeof address;
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+        port = ntohs(address.sin_port);
+        thread = std::thread([this] {
+            while (!stopping) {
+                pollfd ready{listener, POLLIN, 0};
+                if (::poll(&ready, 1, 50) <= 0) continue;
+                const int client = ::accept(listener, nullptr, nullptr);
+                if (client >= 0) serve(client);
+            }
+        });
+    }
+    void serve(int client) {
+        std::string request;
+        char buffer[4096];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+            if (count <= 0) break;
+            request.append(buffer, static_cast<size_t>(count));
+        }
+        const size_t head_end = request.find("\r\n\r\n");
+        size_t length = 0;
+        if (const size_t at = to_lower(request).find("content-length:"); at != std::string::npos && at < head_end) length = std::stoul(request.substr(at + 15));
+        while (head_end != std::string::npos && request.size() < head_end + 4 + length) {
+            const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+            if (count <= 0) break;
+            request.append(buffer, static_cast<size_t>(count));
+        }
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            seen.push_back(request);
+        }
+        const Reply reply = handler(request);
+        const size_t end = std::min(reply.raw.size(), reply.cut);
+        for (size_t at = 0; at < end && !stopping;) {
+            const size_t piece = std::min<size_t>(16384, end - at);
+            const ssize_t sent = ::send(client, reply.raw.data() + at, piece, MSG_NOSIGNAL);
+            if (sent <= 0) break;
+            at += static_cast<size_t>(sent);
+            if (pause_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms.load()));
+        }
+        ::close(client);
+    }
+    std::vector<std::string> requests() {
+        std::lock_guard<std::mutex> hold(lock);
+        return seen;
+    }
+    void clear() {
+        std::lock_guard<std::mutex> hold(lock);
+        seen.clear();
+    }
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
+    ~RawHttp() {
+        stopping = true;
+        thread.join();
+        ::close(listener);
+    }
+};
+
+/// A header's value in a raw request, or empty.
+static std::string request_header(const std::string& request, const std::string& name) {
+    const std::string lowered = to_lower(request), wanted = "\r\n" + to_lower(name) + ":";
+    const size_t at = lowered.find(wanted);
+    if (at == std::string::npos) return "";
+    const size_t end = request.find("\r\n", at + wanted.size());
+    return trim(request.substr(at + wanted.size(), end - at - wanted.size()));
+}
+
+/// Pause and resume for model downloads: Range honoured, ignored or answered for another file; the hash over a resumed
+/// file; pause and cancel asked from another window; a paused download kept across a restart.
+static void test_resumable_downloads() {
+    Sandbox box;
+    setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
+    const fs::path home = box.base / "data";
+    // The published file: 600 KB of known bytes, and its SHA-256.
+    std::string content(600 * 1024, '\0');
+    for (size_t i = 0; i < content.size(); i++) content[i] = static_cast<char>((i * 31 + i / 977) & 0xff);
+    Sha256 whole;
+    whole.update(content.data(), content.size());
+    const std::string revision(40, 'a');
+    HubRepository repository;
+    repository.id = "owner/Coder-GGUF";
+    repository.revision = revision;
+    repository.pipeline_tag = "text-generation";
+    const HubBuild build{"Coder-Q4_K_M.gguf", static_cast<int64_t>(content.size()), whole.hex()};
+    const fs::path target = downloads::target_of(repository.id, build), partial = downloads::partial_of(repository.id, build);
+    CHECK(target.parent_path() == home / "Models" / "owner--Coder-GGUF" && partial.filename() == "Coder-Q4_K_M.gguf.partial");
+
+    // How the server answers: "cut" drops the connection after 200 KB, "range" honours Range, "ignore" always sends
+    // the whole file, "other" answers the range for a file with another ETag.
+    std::string mode = "cut";
+    std::mutex mode_lock;
+    std::string etag = "\"abc123\"";
+    RawHttp server([&](const std::string& request) {
+        std::string how, tag;
+        {
+            std::lock_guard<std::mutex> hold(mode_lock);
+            how = mode;
+            tag = etag;
+        }
+        const std::string path = request.substr(request.find(' ') + 1, request.find(' ', request.find(' ') + 1) - request.find(' ') - 1);
+        if (path != "/owner/Coder-GGUF/resolve/" + revision + "/Coder-Q4_K_M.gguf") return RawHttp::Reply{"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"};
+        const std::string range = request_header(request, "Range");
+        size_t from = 0;
+        if (!range.empty() && how != "ignore" && how != "cut") from = std::stoul(range.substr(range.find('=') + 1));
+        if (from > 0) {
+            const std::string body = content.substr(from);
+            const std::string sent_tag = how == "other" ? "\"changed999\"" : tag;
+            return RawHttp::Reply{"HTTP/1.1 206 Partial Content\r\nETag: " + sent_tag + "\r\nContent-Range: bytes " + std::to_string(from) + "-" + std::to_string(content.size() - 1) + "/" +
+                                  std::to_string(content.size()) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body};
+        }
+        RawHttp::Reply reply{"HTTP/1.1 200 OK\r\nETag: " + tag + "\r\nContent-Length: " + std::to_string(content.size()) + "\r\nConnection: close\r\n\r\n" + content};
+        if (how == "cut") reply.cut = reply.raw.find("\r\n\r\n") + 4 + 200 * 1024;
+        return reply;
+    });
+    const downloads::Source source{server.url(), {"127.0.0.1"}};
+    const auto set_mode = [&](const std::string& how) {
+        std::lock_guard<std::mutex> hold(mode_lock);
+        mode = how;
+    };
+    const auto ranges = [&] {
+        std::vector<std::string> found;
+        for (const std::string& request : server.requests()) found.push_back(request_header(request, "Range") + "|" + request_header(request, "If-Range"));
+        return found;
+    };
+    const UnfinishedDownload job = downloads::prepare(repository, build, std::nullopt, true);
+    CHECK(job.name == "Coder Q4_K_M" && job.key() == "owner/Coder-GGUF/Coder-Q4_K_M.gguf" && job.total() == static_cast<int64_t>(content.size()));
+
+    // A dropped connection pauses the download and keeps the bytes it had, with the ETag they came with.
+    {
+        bool paused = false;
+        try {
+            downloads::run(job, nullptr, nullptr, home, source);
+        } catch (const DownloadPaused& stopped) {
+            paused = std::string(stopped.what()).find("Resume continues from") != std::string::npos;
+        }
+        CHECK(paused);
+        std::error_code ignored;
+        CHECK(fs::file_size(partial, ignored) == 200 * 1024 && !fs::exists(target));
+        const json meta = json::parse(read_file(fs::path(partial.string() + ".json")));
+        CHECK(meta["etag"] == "\"abc123\"" && meta["revision"] == revision && meta["sha256"] == whole.hex() && meta["repository"] == repository.id && meta["file"] == build.file && meta["bytes"] == build.bytes);
+        // It is on the list, not running: what a restart finds and shows as paused.
+        const std::vector<UnfinishedDownload> listed = downloads::unfinished(home);
+        CHECK(listed.size() == 1 && listed[0].key() == job.key() && !listed[0].running() && listed[0].pid == 0 && listed[0].done() == 200 * 1024 && listed[0].use_after);
+        CHECK(listed[0].repository.revision == revision && listed[0].repository.pipeline_tag == "text-generation" && listed[0].files[0].sha256 == whole.hex());
+        CHECK(downloads::find("coder q4", home).has_value() && !downloads::find("nothing like it", home).has_value());
+    }
+
+    // Range honoured: only the rest is asked for (with If-Range), appended, and the hash covers the whole file.
+    server.clear();
+    set_mode("range");
+    {
+        int64_t last_done = 0;
+        const fs::path file = downloads::run(downloads::unfinished(home).front(), [&](int64_t done, int64_t) { last_done = done; }, nullptr, home, source);
+        CHECK(file == target && read_file(target) == content && !fs::exists(partial) && !fs::exists(fs::path(partial.string() + ".json")));
+        CHECK(ranges() == std::vector<std::string>{"bytes=204800-|\"abc123\""});
+        CHECK(last_done == static_cast<int64_t>(content.size()) && downloads::unfinished(home).empty());
+        // The card is kept with the finished download, as before.
+        CHECK(abilities::card_of(target, home).has_value() && abilities::card_of(target, home)->first == "text-generation");
+    }
+
+    // The hash really covers the bytes that were already there: a resumed file whose first part is wrong is discarded.
+    std::error_code ignored;
+    fs::remove(target, ignored);
+    set_mode("cut");
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, source));
+    {
+        std::string kept = read_file(partial);
+        kept[10] = static_cast<char>(kept[10] ^ 0x5a);
+        std::ofstream(partial, std::ios::binary | std::ios::trunc) << kept;
+    }
+    set_mode("range");
+    {
+        bool mismatch = false;
+        try {
+            downloads::fetch_file(repository, build, nullptr, nullptr, source);
+        } catch (const Error& error) {
+            mismatch = std::string(error.what()).find("didn't match the published file") != std::string::npos;
+        }
+        CHECK(mismatch && !fs::exists(partial) && !fs::exists(target));
+    }
+
+    // Range ignored: the server sends the whole file, so the bytes on disk are dropped and it starts again.
+    set_mode("cut");
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, source));
+    server.clear();
+    set_mode("ignore");
+    {
+        DownloadResult result;
+        const fs::path file = downloads::fetch_file(repository, build, nullptr, nullptr, source, &result);
+        CHECK(file == target && read_file(target) == content && result.restarted && !result.resumed && result.sha256 == whole.hex());
+        CHECK(ranges() == std::vector<std::string>{"bytes=204800-|\"abc123\""});
+    }
+
+    // The remote changed: the rest comes with another ETag, so it starts again from nothing.
+    fs::remove(target, ignored);
+    set_mode("cut");
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, source));
+    server.clear();
+    set_mode("other");
+    {
+        DownloadResult result;
+        downloads::fetch_file(repository, build, nullptr, nullptr, source, &result);
+        CHECK(read_file(target) == content && result.restarted && !result.resumed);
+        CHECK(ranges() == (std::vector<std::string>{"bytes=204800-|\"abc123\"", "|"}));
+    }
+
+    // A new revision of the repository: the partial file is of the old one, so no range is asked for at all.
+    fs::remove(target, ignored);
+    set_mode("cut");
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, source));
+    HubRepository newer = repository;
+    newer.revision = std::string(40, 'b');
+    {
+        json meta = json::parse(read_file(fs::path(partial.string() + ".json")));
+        CHECK(meta["revision"] == revision);
+    }
+    server.clear();
+    set_mode("range");
+    CHECK_THROWS(downloads::fetch_file(newer, build, nullptr, nullptr, source));  // the test server only has the old revision
+    CHECK(ranges() == std::vector<std::string>{"|"} && !fs::exists(partial));
+
+    // A partial file that is already whole needs no request, only its hash.
+    fs::remove(target, ignored);
+    fs::create_directories(partial.parent_path());
+    std::ofstream(partial, std::ios::binary) << content;
+    write_file_atomic(fs::path(partial.string() + ".json"), json{{"repository", repository.id}, {"file", build.file}, {"revision", revision}, {"sha256", whole.hex()}, {"bytes", build.bytes}, {"etag", ""}}.dump());
+    server.clear();
+    {
+        DownloadResult result;
+        downloads::fetch_file(repository, build, nullptr, nullptr, source, &result);
+        CHECK(result.resumed && server.requests().empty() && read_file(target) == content);
+    }
+
+    // Pause asked from another window: the running download stops within a second and keeps its bytes.
+    fs::remove(target, ignored);
+    set_mode("range");
+    server.pause_ms = 60;
+    {
+        std::atomic<bool> ended{false};
+        std::string outcome;
+        std::thread worker([&] {
+            try {
+                downloads::run(job, nullptr, nullptr, home, source);
+                outcome = "finished";
+            } catch (const DownloadPaused&) {
+                outcome = "paused";
+            } catch (const Cancelled&) {
+                outcome = "cancelled";
+            } catch (const std::exception& error) {
+                outcome = error.what();
+            }
+            ended = true;
+        });
+        for (int waited = 0; waited < 100 && (downloads::unfinished(home).empty() || !downloads::unfinished(home).front().running() || downloads::unfinished(home).front().done() == 0); waited++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(downloads::unfinished(home).size() == 1 && downloads::unfinished(home).front().running());
+        CHECK(downloads::request_stop(job.key(), "pause", home));
+        worker.join();
+        CHECK(outcome == "paused" && ended);
+        const std::vector<UnfinishedDownload> listed = downloads::unfinished(home);
+        CHECK(listed.size() == 1 && !listed[0].running() && listed[0].done() > 0 && listed[0].done() < static_cast<int64_t>(content.size()) && fs::exists(partial));
+    }
+
+    // Cancel asked while it runs: it stops and the partial file is deleted.
+    {
+        std::string outcome;
+        std::thread worker([&] {
+            try {
+                downloads::run(downloads::unfinished(home).front(), nullptr, nullptr, home, source);
+                outcome = "finished";
+            } catch (const DownloadPaused&) {
+                outcome = "paused";
+            } catch (const Cancelled&) {
+                outcome = "cancelled";
+            }
+        });
+        for (int waited = 0; waited < 100 && (downloads::unfinished(home).empty() || !downloads::unfinished(home).front().running()); waited++) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(downloads::request_stop(job.key(), "cancel", home));
+        worker.join();
+        CHECK(outcome == "cancelled" && downloads::unfinished(home).empty() && !fs::exists(partial) && !fs::exists(fs::path(partial.string() + ".json")) && !fs::exists(target));
+    }
+    server.pause_ms = 0;
+
+    // Cancel of a paused download deletes its partial file at once; the app's Esc (a plain cancel token) only pauses.
+    set_mode("cut");
+    CHECK_THROWS(downloads::run(job, nullptr, nullptr, home, source));
+    CHECK(fs::exists(partial) && downloads::unfinished(home).size() == 1);
+    CHECK(downloads::request_stop(job.key(), "cancel", home) && !fs::exists(partial) && downloads::unfinished(home).empty());
+    CHECK(!downloads::request_stop(job.key(), "pause", home));
+    const CancelToken stopped = make_cancel();
+    stopped->store(true);
+    {
+        bool paused = false;
+        try {
+            downloads::run(job, nullptr, stopped, home, source);
+        } catch (const DownloadPaused&) {
+            paused = true;
+        }
+        CHECK(paused && downloads::unfinished(home).size() == 1 && downloads::unfinished(home).front().pid == 0);
+        downloads::discard(downloads::unfinished(home).front(), home);
+    }
+
+    // A download whose process is gone (Mason quit or crashed) counts as paused, not running.
+    {
+        const pid_t child = ::fork();
+        if (child == 0) ::_exit(0);
+        ::waitpid(child, nullptr, 0);
+        UnfinishedDownload left = job;
+        left.pid = static_cast<int>(child);
+        downloads::remember(left, home);
+        CHECK(downloads::unfinished(home).size() == 1 && !downloads::unfinished(home).front().running());
+        // And the finished downloads beside it in model-downloads.json are kept.
+        CHECK(json::parse(read_file(home / "model-downloads.json")).contains("downloads"));
+        downloads::forget(left.key(), home);
+        CHECK(downloads::unfinished(home).empty());
+    }
+
+    // Only Hugging Face hosts, as before: a test server is reached only when it is named outright.
+    CHECK_THROWS(downloads::fetch_file(repository, build, nullptr, nullptr, downloads::Source{server.url(), {"huggingface.co", "hf.co"}}));
+}
+
+/// Thinking "On for planning only": decided per request, not by a server setting; kept per model; offered only when declared.
+static void test_thinking_for_planning() {
+    Sandbox box;
+    setenv("MASON_DATA_HOME", (box.base / "data").c_str(), 1);
+    std::vector<json> bodies;
+    std::mutex lock;
+    RawHttp server([&](const std::string& request) {
+        const size_t head_end = request.find("\r\n\r\n");
+        {
+            std::lock_guard<std::mutex> hold(lock);
+            bodies.push_back(json::parse(request.substr(head_end + 4), nullptr, false));
+        }
+        const std::string body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        return RawHttp::Reply{"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body};
+    });
+    const std::vector<ToolSpec> tools = {{"read_file", "Read a file", json{{"type", "object"}, {"properties", json::object()}}}};
+    // The first call of a request ends with the user's words; a tool-call step ends with a tool result.
+    const std::vector<ChatMessage> first = {{"user", "hello", {}, ""}};
+    ChatMessage asked{"assistant", "", {}, ""};
+    asked.tool_calls.push_back({"call_1", "read_file", "{}"});
+    const std::vector<ChatMessage> step = {{"user", "hello", {}, ""}, asked, {"tool", "the file", {}, "call_1"}};
+    OpenAIClient client({server.url(), "coder", ""});
+    client.add_extra_body({{"chat_template_kwargs", {{"keep", 1}}}, {"temperature", 0.2}});
+    Agent::apply_thinking("planning", client);
+    CHECK(client.thinking_for_planning());
+    // Planning: the first call of the request thinks, with the tools offered all the same.
+    client.complete(first, tools, nullptr, nullptr);
+    // A tool-call step: no thinking, said in this request alone.
+    client.complete(step, tools, nullptr, nullptr);
+    // Mason's own planning call thinks even when it follows a tool result.
+    {
+        const PlanningCall planning;
+        CHECK(in_planning_call());
+        client.complete(step, {}, nullptr, nullptr);
+    }
+    CHECK(!in_planning_call());
+    CHECK(bodies.size() == 3);
+    if (bodies.size() == 3) {
+        CHECK(bodies[0]["chat_template_kwargs"]["enable_thinking"] == true && bodies[0].contains("tools"));
+        CHECK(bodies[1]["chat_template_kwargs"]["enable_thinking"] == false && bodies[1].contains("tools"));
+        CHECK(bodies[2]["chat_template_kwargs"]["enable_thinking"] == true);
+        // Other template arguments and generation settings stay as they were; nothing else about thinking is added.
+        CHECK(bodies[0]["chat_template_kwargs"]["keep"] == 1 && bodies[1]["chat_template_kwargs"]["keep"] == 1 && bodies[1]["temperature"] == 0.2);
+        CHECK(!bodies[1].contains("reasoning_effort") && !bodies[1].contains("thinking_budget_tokens"));
+    }
+    // On sends nothing (the server's own); Off turns it off on every request; a session's own level replaces planning-only.
+    bodies.clear();
+    OpenAIClient always({server.url(), "coder", ""});
+    Agent::apply_thinking("on", always);
+    always.complete(step, tools, nullptr, nullptr);
+    OpenAIClient never({server.url(), "coder", ""});
+    Agent::apply_thinking("off", never);
+    never.complete(first, tools, nullptr, nullptr);
+    Agent::apply_thinking("planning", always);
+    Agent::apply_reasoning("off", always);
+    {
+        const PlanningCall planning;
+        always.complete(first, {}, nullptr, nullptr);
+    }
+    CHECK(bodies.size() == 3 && !bodies[0].contains("chat_template_kwargs") && bodies[1]["chat_template_kwargs"]["enable_thinking"] == false &&
+          bodies[2]["chat_template_kwargs"]["enable_thinking"] == false && !always.thinking_for_planning());
+    // Mason's own planning calls (here the catalog offers) are marked as planning calls.
+    {
+        struct Watching : ChatModel {
+            std::vector<bool> planning;
+            std::string name() const override { return "watching"; }
+            ModelReply complete(const std::vector<ChatMessage>&, const std::vector<ToolSpec>&, const std::function<void(const std::string&)>&, const CancelToken&) override {
+                planning.push_back(in_planning_call());
+                return ModelReply{"{}", {}, 0, "stop", 0, ""};
+            }
+        } watching;
+        catalog::extract("A catalog page with three products", watching, nullptr);
+        CHECK(watching.planning == std::vector<bool>{true});
+    }
+
+    // Kept per model file in model-thinking.json, by full path; the older single choice is the default for files
+    // without their own, and On when there is neither.
+    using namespace models_view;
+    const fs::path home = box.base / "data";
+    const std::string model_file = (box.base / "models" / "Coder-Q4_K_M.gguf").string();
+    CHECK(saved_thinking(model_file, home) == "on" && thinking_choice(model_file, true, home) == "on");
+    save_thinking(model_file, "planning", home);
+    CHECK(json::parse(read_file(home / "model-thinking.json"))[model_file] == "planning");
+    CHECK(saved_thinking((box.base / "models" / "." / "Coder-Q4_K_M.gguf").string(), home) == "planning");
+    CHECK(thinking_choice(model_file, true, home) == "planning");
+    CHECK_THROWS(save_thinking(model_file, "sometimes", home));
+    Preferences older;
+    older.thinking = "off";
+    older.save();
+    CHECK(saved_thinking((box.base / "models" / "Other.gguf").string(), home) == "off" && saved_thinking(model_file, home) == "planning");
+    // "On for planning only" is offered only when the model declares thinking; a saved one reads as On otherwise.
+    CHECK(thinking_choice(model_file, false, home) == "on");
+    CHECK(thinking_options(true).size() == 3 && thinking_options(true)[1].second == "On for planning only");
+    CHECK(thinking_options(false) == (std::vector<std::pair<std::string, std::string>>{{"off", "Off"}, {"on", "On"}}));
+    DeclaredAbilities thinks;
+    thinks.reasoning = {"on"};
+    CHECK(declares_thinking(thinks) && !declares_thinking(DeclaredAbilities{}));
+    // A server Mason did not start: nothing is sent.
+    CHECK(thinking_choice_for({server.url(), "someone-elses", ""}, std::nullopt, home).empty());
+    OpenAIClient untouched({server.url(), "coder", ""});
+    Agent::apply_thinking("", untouched);
+    CHECK(!untouched.thinking_for_planning() && !untouched.extra_body().contains("chat_template_kwargs"));
+}
+
+/// A "New session" left without a request has no row in the sidebar once its screen is left.
+static void test_draft_session_row() {
+    Sandbox box;
+    SessionStore store(box.home);
+    Session fresh = store.create(box.project.string());
+    CHECK(untouched(fresh));
+    // Open on the session screen: listed. Another session open, or another screen (Models, Settings): not listed.
+    CHECK(listed_in_sidebar(fresh, fresh.id) && !listed_in_sidebar(fresh, "") && !listed_in_sidebar(fresh, "another"));
+    // It stays on disk, so New session in the same project opens it again.
+    CHECK(SessionStore(box.home).sessions().size() == 1);
+    // Anything at all happens in it, and it is listed like every other session.
+    Session asked = fresh;
+    asked.turns.push_back(Turn{});
+    CHECK(!untouched(asked) && listed_in_sidebar(asked, ""));
+    Session renamed = fresh;
+    renamed.title = "Cart bug";
+    CHECK(!untouched(renamed) && listed_in_sidebar(renamed, ""));
+    Session queued = fresh;
+    queued.pending_input.push_back(FollowUp{});
+    CHECK(listed_in_sidebar(queued, ""));
+    Session commented = fresh;
+    commented.comments.push_back(ReviewComment{});
+    CHECK(listed_in_sidebar(commented, ""));
+    // A background run is listed under the project it came from even before its first request.
+    Session background = fresh;
+    background.project = "/somewhere/else";
+    CHECK(listed_in_sidebar(background, ""));
+}
+
+/// A streaming OpenAI-compatible server on 127.0.0.1 that writes each server-sent event on its own, `gap_ms` apart, and
+/// notes when each one left, so a test can tell what the client saw before the stream ended.
+struct PacedSse {
+    int listener = -1, port = 0;
+    std::vector<std::string> events;
+    int gap_ms = 40;
+    std::vector<std::chrono::steady_clock::time_point> sent;
+    std::thread thread;
+    explicit PacedSse(std::vector<std::string> lines, int gap) : events(std::move(lines)), gap_ms(gap) {
+        listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int yes = 1;
+        ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(listener, 4);
+        socklen_t length = sizeof address;
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+        port = ntohs(address.sin_port);
+        thread = std::thread([this] {
+            pollfd ready{listener, POLLIN, 0};
+            if (::poll(&ready, 1, 5000) <= 0) return;
+            const int client = ::accept(listener, nullptr, nullptr);
+            if (client < 0) return;
+            std::string request;
+            char buffer[4096];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+                if (count <= 0) break;
+                request.append(buffer, static_cast<size_t>(count));
+            }
+            const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            ::send(client, head.data(), head.size(), MSG_NOSIGNAL);
+            for (const std::string& event : events) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+                const std::string line = "data: " + event + "\n\n";
+                ::send(client, line.data(), line.size(), MSG_NOSIGNAL);
+                sent.push_back(std::chrono::steady_clock::now());
+            }
+            ::shutdown(client, SHUT_RDWR);
+            ::close(client);
+        });
+    }
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
+    ~PacedSse() {
+        if (thread.joinable()) thread.join();
+        ::close(listener);
+    }
+};
+
+/// Live runs (docs/design/live-runs.md): thinking, tool calls and text stream as they arrive, the text before a tool call
+/// stays, and the terminal gets the answer line by line.
+static void test_live_runs() {
+    // ---- the stream: reasoning, <think> split across pieces, a tool call's name before its arguments ----
+    {
+        StreamAssembler assembler;
+        std::string text, thought;
+        std::vector<std::string> events;
+        StreamSink sink;
+        sink.text = [&](const std::string& piece) { text += piece; events.push_back("text"); };
+        sink.reasoning = [&](const std::string& piece) { thought += piece; };
+        sink.tool_call_started = [&](size_t index, const std::string& name) { events.push_back("call " + std::to_string(index) + " " + name); };
+        size_t last_lines = 0, last_bytes = 0;
+        std::string head;
+        sink.tool_args = [&](size_t, size_t bytes, size_t lines, const std::string& first) { last_bytes = bytes; last_lines = lines; head = first; events.push_back("args"); };
+        assembler.feed(R"(data: {"choices":[{"delta":{"reasoning_content":"Look at "}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"<thi"}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"nk>the file</th"}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"ink>I'll write it."}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":""}}]}}]})", &sink);
+        CHECK(!events.empty() && events.back() == "call 0 write_file");  // the row can show before any argument arrives
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"big.js\",\"content\":\"a\\nb\\n"}}]}}]})", &sink);
+        CHECK(last_lines == 2 && head.find("big.js") != std::string::npos && live::subject_from_arguments(head) == "big.js");
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"c\\n\"}"}}]},"finish_reason":"tool_calls"}]})", &sink);
+        CHECK(last_lines == 3 && last_bytes > 30);
+        const ModelReply reply = assembler.finish();
+        CHECK(reply.text == "I'll write it.");  // the caller hands the returned text on
+        CHECK(thought == "Look at the file" && reply.reasoning == "Look at the file");
+        CHECK(reply.tool_calls.size() == 1 && reply.tool_calls[0].name == "write_file");
+        CHECK(live::tool_label("write_file", "big.js", 412) == "Writing big.js · 412 lines");
+    }
+
+    // ---- a real stream, paced: text and the tool row arrive while the server is still writing ----
+    {
+        std::vector<std::string> lines = {R"({"choices":[{"delta":{"reasoning_content":"Plan."}}]})", R"({"choices":[{"delta":{"content":"Writing "}}]})",
+                                          R"({"choices":[{"delta":{"content":"the file.\n"}}]})",
+                                          R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"a.js\","}}]}}]})"};
+        for (int i = 0; i < 6; i++) lines.push_back(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\\n"}}]}}]})");
+        lines.push_back(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":"tool_calls"}]})");
+        lines.push_back("[DONE]");
+        PacedSse server(lines, 40);
+        OpenAIClient client({server.url(), "m", ""});
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point first_text{}, first_thought{}, call_started{};
+        StreamSink sink;
+        sink.text = [&](const std::string&) { if (first_text == Clock::time_point{}) first_text = Clock::now(); };
+        sink.reasoning = [&](const std::string&) { if (first_thought == Clock::time_point{}) first_thought = Clock::now(); };
+        sink.tool_call_started = [&](size_t, const std::string&) { call_started = Clock::now(); };
+        const ModelReply reply = client.stream(std::vector<ChatMessage>(1, ChatMessage{"user", "hi", {}, ""}), {}, sink, nullptr);
+        server.thread.join();
+        CHECK(reply.tool_calls.size() == 1 && reply.text.find("Writing the file.") != std::string::npos);
+        CHECK(server.sent.size() == lines.size());
+        if (server.sent.size() == lines.size()) {
+            // Within one flush: each piece is handed on long before the next one is even written (40 ms later).
+            CHECK(first_thought != Clock::time_point{} && first_thought - server.sent[0] < std::chrono::milliseconds(30));
+            CHECK(first_text != Clock::time_point{} && first_text - server.sent[1] < std::chrono::milliseconds(30));
+            // The row shows before the call's arguments are finished.
+            CHECK(call_started != Clock::time_point{} && call_started < server.sent[lines.size() - 2]);
+        }
+    }
+
+    // ---- the live turn: Getting ready, thinking, the text before a tool call stays, rows claimed by their activity ----
+    {
+        live::Turn turn;
+        turn.start();
+        CHECK(turn.items.size() == 1 && turn.items[0].kind == live::ItemKind::Preparing && turn.phrase() == "Getting ready");
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        CHECK(turn.items[0].state == "completed");
+        CHECK(turn.apply({AgentEvent::Kind::Reasoning, "Hmm", {}}));
+        CHECK(turn.apply({AgentEvent::Kind::Text, "I'll read it.", {}}));
+        CHECK(turn.items[1].kind == live::ItemKind::Thinking && turn.items[1].closed);
+        AgentEvent started{AgentEvent::Kind::ToolCallStarted, "read_file", {}};
+        CHECK(turn.apply(started));
+        Activity reading;
+        reading.id = "a1";
+        reading.tool = "read_file";
+        reading.subject = "calc.py";
+        reading.state = "running";
+        CHECK(!turn.apply({AgentEvent::Kind::ActivityStarted, "", reading}));  // claims the row the call started
+        reading.state = "completed";
+        turn.apply({AgentEvent::Kind::ActivityFinished, "", reading});
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        turn.apply({AgentEvent::Kind::Text, "Done.", {}});
+        turn.finish();
+        CHECK(turn.items.size() == 5);
+        CHECK(turn.items[2].kind == live::ItemKind::Text && turn.items[2].text == "I'll read it.");  // the preamble is kept
+        CHECK(turn.items[3].kind == live::ItemKind::Tool && turn.items[3].activity && turn.items[3].state == "completed" && turn.items[3].subject == "calc.py");
+        CHECK(turn.items[4].text == "Done." && turn.items[4].closed);
+    }
+
+    // ---- the engine keeps what was thought and said before the tool calls with the turn ----
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        ScriptedModel model;
+        ModelReply first = call("read_file", {{"path", "calc.py"}});
+        first.text = "I'll read calc.py first.";
+        model.replies = {first, say("It subtracts.")};
+        live::Turn shown;
+        shown.start();
+        std::vector<AgentEvent::Kind> kinds;
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { kinds.push_back(event.kind); shown.apply(event); });
+        agent.run(session, "Why does add fail?");
+        CHECK(session.turns.back().answer == "It subtracts.");
+        const std::vector<TurnNote>& notes = session.turns.back().notes;
+        CHECK(std::any_of(notes.begin(), notes.end(), [](const TurnNote& note) { return note.kind == "text" && note.text == "I'll read calc.py first."; }));
+        CHECK(std::count(kinds.begin(), kinds.end(), AgentEvent::Kind::ModelCallStarted) >= 2);
+        // Drawn again from the saved turn, the preamble comes before the read.
+        const live::Turn replayed = live::replay(session.turns.back(), session.activities);
+        size_t text_at = 99, tool_at = 99;
+        for (size_t i = 0; i < replayed.items.size(); i++) {
+            if (replayed.items[i].kind == live::ItemKind::Text && replayed.items[i].text == "I'll read calc.py first.") text_at = i;
+            if (replayed.items[i].kind == live::ItemKind::Tool && replayed.items[i].tool == "read_file") tool_at = i;
+        }
+        CHECK(text_at < tool_at && tool_at != 99);
+        // The saved session keeps the notes.
+        SessionStore reloaded(box.home);
+        CHECK(!reloaded.sessions().empty() && reloaded.sessions()[0].turns.back().notes.size() == notes.size());
+    }
+
+    // ---- Markdown that grows: closed blocks stay, only the tail is open ----
+    {
+        const std::vector<live::Block> growing = live::blocks("# Title\n\nFirst para.\n\nSecond", false);
+        CHECK(growing.size() == 3 && growing[0].closed && growing[1].closed && !growing[2].closed && growing[2].kind == "prose");
+        const std::vector<live::Block> fence = live::blocks("```js\nlet a;\n", false);
+        CHECK(fence.size() == 1 && fence[0].kind == "code" && !fence[0].closed);
+        const std::vector<live::Block> done = live::blocks("| a |\n|---|\n| 1 |", true);
+        CHECK(done.size() == 1 && done[0].kind == "table" && done[0].closed);
+    }
+
+    // ---- the terminal: whole lines go out as they arrive; an open fence or table waits ----
+    {
+        live::LineStream stream;
+        CHECK(stream.feed("Hel").empty() && stream.holding());
+        CHECK(stream.feed("lo\nwor") == "Hello\n");
+        CHECK(stream.feed("ld\n```js\nlet a;\n") == "world\n");  // the fence waits
+        CHECK(stream.feed("```\n") == "```js\nlet a;\n```\n");
+        CHECK(stream.feed("| a |\n|---|\n").empty());
+        CHECK(stream.feed("| 1 |\nAfter\nTai") == "| a |\n|---|\n| 1 |\nAfter\n");
+        CHECK(stream.finish() == "Tai" && !stream.holding());
+    }
+
+    // ---- the activity line names the phase only; the row carries the label, the counts and its own time ----
+    {
+        live::Turn turn;
+        turn.start();
+        const auto now = live::Clock::now();
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        AgentEvent writing{AgentEvent::Kind::ToolCallStarted, "write_file", {}};
+        turn.apply(writing);
+        AgentEvent args{AgentEvent::Kind::ToolArgs, R"({"path":"big.js","content":"a\nb)", {}};
+        args.lines = 356;
+        turn.apply(args);
+        CHECK(turn.phrase(now) == "Working");
+        CHECK(live::tool_label(turn.items.back().tool, turn.items.back().subject, turn.items.back().lines) == "Writing big.js · 356 lines");
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        turn.apply({AgentEvent::Kind::Text, "Done", {}});
+        CHECK(turn.phrase(now) == "Writing");
+        AgentEvent check{AgentEvent::Kind::Check, "Checking the result", {}};
+        check.id = "c1";
+        check.state = "running";
+        turn.apply(check);
+        CHECK(turn.phrase(now) == "Checking");
+    }
+
+    // ---- lists in the terminal: nested bullets, numbers and + items, with their inline code and bold ----
+    {
+        const std::vector<std::string> shown = term::markdown("- one `x`\n  - two **b**\n    + three\n1. first\n   2) second\nplain");
+        CHECK(shown.size() == 6);
+        if (shown.size() == 6) {
+            CHECK(shown[0] == "\u2022 one `x`" || shown[0].find("one") != std::string::npos);
+            CHECK(shown[1].rfind("  \u25e6 two", 0) == 0 || shown[1].find("\u25e6") != std::string::npos);
+            CHECK(shown[2].find("\u25aa") != std::string::npos && shown[2].find("three") != std::string::npos);
+            CHECK(shown[3].find("1.") != std::string::npos && shown[3].find("first") != std::string::npos);
+            CHECK(shown[4].rfind("   ", 0) == 0 && shown[4].find("2.") != std::string::npos && shown[4].find("second") != std::string::npos);
+            CHECK(shown[5] == "plain");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -6716,6 +7434,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

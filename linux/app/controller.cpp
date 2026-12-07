@@ -43,6 +43,7 @@ Controller::Controller() {
         // Chat stays empty when its folder cannot be opened; the coding sessions are unaffected.
     }
     runtime_path = llama::find();
+    refresh_downloads();
     refresh_models(true);
     // Scheduled requests are checked shortly after launch and then every minute while the app is open.
     Glib::signal_timeout().connect_seconds_once([this] { run_due_schedules(); }, 8);
@@ -84,26 +85,105 @@ Controller::~Controller() {
     if (update.on_quit && update.stage == UpdateStage::Ready) install_update(false);
 }
 
-void Controller::post(std::function<void()> work) {
+void Controller::post(std::function<void()> work, bool state) {
     {
         std::lock_guard<std::mutex> guard(queue_lock_);
-        queue_.push_back(std::move(work));
+        queue_.emplace_back(std::move(work), state);
     }
     dispatcher_.emit();
 }
 
 void Controller::drain() {
+    bool state = false;
     while (true) {
-        std::function<void()> work;
+        std::pair<std::function<void()>, bool> work;
         {
             std::lock_guard<std::mutex> guard(queue_lock_);
             if (queue_.empty()) break;
             work = std::move(queue_.front());
             queue_.pop_front();
         }
-        work();
+        work.first();
+        state = state || work.second;
     }
-    changed.emit();
+    if (state) changed.emit();
+}
+
+void Controller::feed(bool chat, AgentEvent event) {
+    {
+        std::lock_guard<std::mutex> guard(feed_lock_);
+        feed_.push_back({chat, std::move(event)});
+        if (feed_posted_) return;
+        feed_posted_ = true;
+    }
+    post([this] { flush_feed(); }, false);
+}
+
+void Controller::flush_feed() {
+    std::vector<FeedEntry> taken;
+    {
+        std::lock_guard<std::mutex> guard(feed_lock_);
+        taken.swap(feed_);
+        feed_posted_ = false;
+    }
+    bool state = false;
+    for (FeedEntry& entry : taken) {
+        const AgentEvent& event = entry.event;
+        if (entry.chat) {
+            switch (event.kind) {
+                case AgentEvent::Kind::ActivityStarted:
+                case AgentEvent::Kind::ActivityFinished: {
+                    const auto found = std::find_if(chat_steps.begin(), chat_steps.end(), [&](const Activity& item) { return item.id == event.activity.id; });
+                    if (found != chat_steps.end()) *found = event.activity;
+                    else chat_steps.push_back(event.activity);
+                    break;
+                }
+                default: break;
+            }
+            chat_turn.apply(event);
+            continue;
+        }
+        if (!running) continue;
+        switch (event.kind) {
+            case AgentEvent::Kind::ActivityStarted:
+                live_activities.push_back(event.activity);
+                state = true;
+                break;
+            case AgentEvent::Kind::ActivityFinished:
+            case AgentEvent::Kind::Helper:
+                for (Activity& item : live_activities) {
+                    if (item.id == event.activity.id) item = event.activity;
+                }
+                if (event.kind == AgentEvent::Kind::Helper) {
+                    // The helper's card is on its delegate_task call; its live step shows in the activity line.
+                    if (const auto card = helpers::Card::from_text(event.activity.helper); card && card->running) live.set_phrase(helpers::title(*card) + " · step " + std::to_string(std::max(1, card->step)));
+                }
+                state = true;
+                break;
+            case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); state = true; break;
+            case AgentEvent::Kind::Progress: live_progress = event.progress; break;
+            case AgentEvent::Kind::FollowUp: {
+                // The previous request is finished: show it as it ended, and the follow-up as the request now running.
+                Session shown = *event.session;
+                Turn turn;
+                turn.request = event.text;
+                turn.first_activity = shown.activities.size();
+                live_turn_id = turn.id;
+                shown.turns.push_back(std::move(turn));
+                shown.state = "Running";
+                replace(shown);
+                live_activities.clear();
+                live_caught.clear();
+                waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
+                state = true;
+                break;
+            }
+            default: break;
+        }
+        live.apply(event);
+    }
+    stream_changed.emit();
+    if (state) changed.emit();
 }
 
 // ---- sessions --------------------------------------------------------------------------------------------------
@@ -628,8 +708,7 @@ void Controller::send(const std::string& text) {
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
-    live_text.clear();
-    live_status = "Thinking";
+    live.start();
     live_activities.clear();
     live_caught.clear();
     live_progress = RunProgress{};
@@ -640,6 +719,7 @@ void Controller::send(const std::string& text) {
         Turn turn;
         turn.request = review::request(input, shown.comments);
         turn.first_activity = shown.activities.size();
+        live_turn_id = turn.id;
         shown.turns.push_back(std::move(turn));
         shown.state = "Running";
         replace(shown);
@@ -652,12 +732,13 @@ void Controller::send(const std::string& text) {
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const std::shared_ptr<bool> alive = alive_;
-    // Models › In use › Thinking; a session's own reasoning level, when it has one, is applied after it and wins.
-    const std::string thinking_level = models_view::thinking_level(thinking(), working.permission, working.ask_only);
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_level]() mutable {
+    // Models › In use › Thinking, kept per model; a session's own reasoning level, when it has one, is applied after it and wins.
+    const std::optional<LocalModel> file = server() && server()->endpoint == target ? std::optional<LocalModel>(server()->model) : std::nullopt;
+    const std::string thinking_choice = models_view::thinking_for(models_view::thinking_choice_for(target, file, store_->home()), working.permission, working.ask_only);
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_choice]() mutable {
         try {
             OpenAIClient model(target);
-            if (!thinking_level.empty()) Agent::apply_reasoning(thinking_level, model);
+            Agent::apply_thinking(thinking_choice, model);
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
@@ -668,50 +749,7 @@ void Controller::send(const std::string& text) {
                     approval_answer_.reset();
                     return allow;
                 },
-                [&](const AgentEvent& event) {
-                    post([this, event] {
-                        switch (event.kind) {
-                            case AgentEvent::Kind::Text: live_text += event.text; break;
-                            case AgentEvent::Kind::ActivityStarted:
-                                live_text.clear();
-                                live_status = replace_all(event.activity.tool, "_", " ") + " " + event.activity.subject;
-                                live_activities.push_back(event.activity);
-                                break;
-                            case AgentEvent::Kind::ActivityFinished:
-                                for (Activity& item : live_activities) {
-                                    if (item.id == event.activity.id) item = event.activity;
-                                }
-                                live_status = "Thinking";
-                                break;
-                            case AgentEvent::Kind::Status: live_status = event.text; break;
-                            case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); break;
-                            case AgentEvent::Kind::Progress: live_progress = event.progress; break;
-                            case AgentEvent::Kind::Helper: {
-                                // The helper's card is on its delegate_task call; its live step shows in the status.
-                                for (Activity& item : live_activities) {
-                                    if (item.id == event.activity.id) item = event.activity;
-                                }
-                                if (const auto card = helpers::Card::from_text(event.activity.helper); card && card->running) live_status = helpers::title(*card) + " · step " + std::to_string(std::max(1, card->step));
-                                break;
-                            }
-                            case AgentEvent::Kind::FollowUp: {
-                                // The previous request is finished: show it as it ended, and the follow-up as the request now running.
-                                Session shown = *event.session;
-                                Turn turn;
-                                turn.request = event.text;
-                                turn.first_activity = shown.activities.size();
-                                shown.turns.push_back(std::move(turn));
-                                shown.state = "Running";
-                                replace(shown);
-                                live_text.clear();
-                                live_activities.clear();
-                                live_caught.clear();
-                                waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
-                                break;
-                            }
-                        }
-                    });
-                });
+                [&](const AgentEvent& event) { feed(false, event); });
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
             agent.run(working, input, cancel);
@@ -731,8 +769,8 @@ void Controller::send(const std::string& text) {
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
             waiting_follow_ups = 0;
-            live_text.clear();
-            live_status.clear();
+            live.finish();
+            live_turn_id.clear();
             live_activities.clear();
         });
     });
@@ -910,7 +948,7 @@ void Controller::send_chat(const std::string& text) {
     }
     if (chat_thread_.joinable()) chat_thread_.join();
     chat_running = true;
-    chat_live.clear();
+    chat_turn.start();
     chat_problem.clear();
     chat_steps.clear();
     chat_approval.reset();
@@ -944,17 +982,25 @@ void Controller::send_chat(const std::string& text) {
                 return answer;
             };
             tools.step = [this](const Activity& step) {
-                post([this, step] {
-                    const auto found = std::find_if(chat_steps.begin(), chat_steps.end(), [&](const Activity& item) { return item.id == step.id; });
-                    if (found != chat_steps.end()) *found = step;
-                    else chat_steps.push_back(step);
-                    chat_live.clear();
-                    changed.emit();
-                });
+                AgentEvent event{step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step};
+                feed(true, event);
             };
-            chat::send(working, text, files, model, *chat_store_, [this](const std::string& piece) {
-                post([this, piece] { chat_live += piece; changed.emit(); });
-            }, cancel, &tools);
+            StreamSink sink;
+            sink.text = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Text, piece, {}}); };
+            sink.reasoning = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Reasoning, piece, {}}); };
+            sink.tool_call_started = [this](size_t index, const std::string& name) {
+                AgentEvent event{AgentEvent::Kind::ToolCallStarted, name, {}};
+                event.index = index;
+                feed(true, event);
+            };
+            sink.tool_args = [this](size_t index, size_t bytes, size_t lines, const std::string& head) {
+                AgentEvent event{AgentEvent::Kind::ToolArgs, head, {}};
+                event.index = index;
+                event.bytes = bytes;
+                event.lines = lines;
+                feed(true, event);
+            };
+            chat::send(working, text, files, model, *chat_store_, sink, cancel, &tools);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
@@ -963,7 +1009,7 @@ void Controller::send_chat(const std::string& text) {
             // The store has the conversation as far as it got: with the answer, or with the question alone.
             chats_ = chat_store_->conversations();
             chat_running = false;
-            chat_live.clear();
+            chat_turn.finish();
             chat_steps.clear();
             chat_approval.reset();
             chat_sending.clear();
@@ -1018,8 +1064,9 @@ void Controller::compact() {
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
-    live_text.clear();
-    live_status = "Compacting the conversation";
+    live.start();
+    live.set_phrase("Compacting the conversation");
+    live_turn_id.clear();
     live_activities.clear();
     changed.emit();
     run_cancel_ = make_cancel();
@@ -1042,7 +1089,7 @@ void Controller::compact() {
         post([this, working, done, message] {
             if (done) replace(working);
             running = false;
-            live_status.clear();
+            live.finish();
             changed.emit();
             notice.emit(message);
         });
@@ -1730,46 +1777,113 @@ void Controller::suggest() {
 }
 
 void Controller::fetch(const HubBuild& build, const HubRepository& from, bool use_after, std::optional<HubBuild> companion) {
+    run_download(downloads::prepare(from, build, companion, use_after));
+}
+
+void Controller::run_download(const UnfinishedDownload& job) {
     if (download || !model_busy.empty()) return;
     const std::shared_ptr<bool> alive = alive_;
-    // The name a person reads: the repository's model name and the quantisation ("Qwen3-8B Q4_K_M").
-    std::string shown = from.id.substr(from.id.find('/') + 1);
-    for (const char* suffix : {"-GGUF", "-gguf"}) {
-        if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
-    }
-    if (!build.quant().empty()) shown += " " + build.quant();
     finished_download.reset();
-    model_task("Downloading " + build.file + "…", [this, build, from, alive, use_after, companion, shown](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        const int64_t all = build.bytes + (companion ? companion->bytes : 0);
+    // The strip shows it at once, before the first bytes arrive.
+    DownloadState first;
+    first.title = first.name = job.name;
+    first.key = job.key();
+    first.done = job.done();
+    first.total = job.total();
+    first.fraction = first.total > 0 ? static_cast<double>(first.done) / static_cast<double>(first.total) : 0;
+    paused_downloads.erase(std::remove_if(paused_downloads.begin(), paused_downloads.end(), [&](const UnfinishedDownload& item) { return item.key() == job.key(); }), paused_downloads.end());
+    const fs::path home = store_ ? store_->home() : data_home();
+    model_task("Downloading " + job.name + "…", [this, job, alive, home](const auto&, const CancelToken& cancel) -> std::function<void()> {
         const auto began = std::chrono::steady_clock::now();
+        const int64_t had = job.done();
         auto last = began - std::chrono::seconds(1);
-        auto report = [&](int64_t before, int64_t done) {
+        auto report = [&](int64_t done, int64_t all) {
             const auto now = std::chrono::steady_clock::now();
             if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
             DownloadState state;
-            state.title = shown;
-            state.name = shown;
-            state.done = before + done;
+            state.title = job.name;
+            state.name = job.name;
+            state.key = job.key();
+            state.done = done;
             state.total = all;
             state.fraction = all > 0 ? static_cast<double>(state.done) / static_cast<double>(all) : 0;
+            // The speed counts this session's bytes only, not the ones a resume found on disk.
             const double seconds = std::chrono::duration<double>(now - began).count();
-            state.bytes_per_second = seconds > 1 ? static_cast<double>(state.done) / seconds : 0;
+            state.bytes_per_second = seconds > 1 ? static_cast<double>(std::max<int64_t>(0, state.done - had)) / seconds : 0;
             state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
             state.detail = byte_text(state.done) + " of " + byte_text(all);
-            post([this, state] { download = state; changed.emit(); });
+            post([this, state] {
+                const bool pausing = download && download->pausing;
+                download = state;
+                download->pausing = pausing;
+                changed.emit();
+            });
         };
-        const fs::path file = hub_download(build, from, [&](int64_t done, int64_t) { report(0, done); }, cancel);
-        // The picture reader goes beside the model, where llama.cpp finds it.
-        if (companion) hub_download(*companion, from, [&](int64_t done, int64_t) { report(build.bytes, done); }, cancel);
-        const LocalModel model{file.stem().string(), file.string(), build.bytes, "Mason downloads"};
+        fs::path file;
+        try {
+            file = downloads::run(job, report, cancel, home);
+        } catch (const DownloadPaused& paused) {
+            const std::string why = paused.what();
+            return [this, why] {
+                notice.emit(why);
+                refresh_downloads();
+            };
+        } catch (const Cancelled&) {
+            return [this] { refresh_downloads(); };
+        }
+        const LocalModel model{file.stem().string(), file.string(), job.files.front().bytes, "Mason downloads"};
+        const bool use_after = job.use_after;
+        const std::string shown = job.name;
         return [this, model, use_after, shown] {
             notice.emit("Downloaded and verified " + model.name + ".");
             finished_download = FinishedDownload{shown, model.path, std::chrono::steady_clock::now()};
+            refresh_downloads();
             if (use_after && model.startable() && !runtime_path.empty()) post([this, model] { start_model(model); });
             else post([this] { refresh_models(); });
         };
     });
+    download = first;
+    changed.emit();
+}
+
+void Controller::refresh_downloads() {
+    std::vector<UnfinishedDownload> found;
+    try {
+        for (UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+            if (download && item.key() == download->key) continue;
+            found.push_back(std::move(item));
+        }
+    } catch (const std::exception&) {
+    }
+    paused_downloads = found;
+    changed.emit();
+}
+
+void Controller::pause_download() {
+    if (!download || download->pausing) return;
+    download->pausing = true;
+    // The download stops within a second and keeps its partial file; the strip shows it paused.
+    downloads::request_stop(download->key, "pause", store_ ? store_->home() : data_home());
+    changed.emit();
+}
+
+void Controller::resume_download(const std::string& key) {
+    for (const UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+        if (item.key() != key) continue;
+        if (item.running()) {
+            notice.emit(item.name + " is downloading in another Mason window.");
+            return;
+        }
+        run_download(item);
+        return;
+    }
+    refresh_downloads();
+}
+
+void Controller::cancel_download(const std::string& key) {
+    downloads::request_stop(key, "cancel", store_ ? store_->home() : data_home());
+    if (!download || download->key != key) refresh_downloads();
 }
 
 // ---- the Models page ---------------------------------------------------------------------------------------------
@@ -1793,12 +1907,17 @@ void Controller::add_model_folder(const std::string& path) {
     refresh_models();
 }
 
-std::string Controller::thinking() const { return Preferences::load().thinking; }
+std::string Controller::thinking(const LocalModel& model) const {
+    const fs::path home = store_ ? store_->home() : data_home();
+    return models_view::thinking_choice(model.path, models_view::declares_thinking(abilities::known(model, home)), home);
+}
 
-void Controller::set_thinking(const std::string& choice) {
-    Preferences preferences = Preferences::load();
-    preferences.thinking = choice;
-    preferences.save();
+void Controller::set_thinking(const LocalModel& model, const std::string& choice) {
+    try {
+        models_view::save_thinking(model.path, choice, store_ ? store_->home() : data_home());
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
     changed.emit();
 }
 

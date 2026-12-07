@@ -45,6 +45,8 @@ struct ThreadView: View {
     @EnvironmentObject var model: AppModel
     let session: Session
     var narrow = false
+    /// Whether the reader is at the bottom; only then does the thread follow what streams in.
+    @State private var pinned = true
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -62,7 +64,7 @@ struct ThreadView: View {
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Brand.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Color.clear.frame(height: 1).id("end")
+                    BottomMarker(pinned: $pinned).id("end")
                 }
                 .frame(maxWidth: narrow ? .infinity : Size.thread, alignment: .leading)
                 .padding(.horizontal, narrow ? 22 : 24)
@@ -70,8 +72,12 @@ struct ThreadView: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: model.liveText) { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.liveActivities.count) { proxy.scrollTo("end", anchor: .bottom) }
+            // The stream is followed once per frame by a view of its own, so a token never redraws the thread.
+            .background { if model.runningHere { LiveFollower(live: model.live, proxy: proxy, pinned: pinned) } }
+            .overlay(alignment: .bottom) {
+                if !pinned, model.runningHere { JumpToLatest { proxy.scrollTo("end", anchor: .bottom) } }
+            }
+            .onChange(of: model.liveActivities.count) { if pinned { proxy.scrollTo("end", anchor: .bottom) } }
             .onChange(of: session.turns.count) { proxy.scrollTo("end", anchor: .bottom) }
             .onAppear { proxy.scrollTo("end", anchor: .bottom) }
         }
@@ -106,16 +112,14 @@ struct ThreadTurn: View {
             RequestBubble(turn: turn)
             if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    if !activities.isEmpty || live { WorkFold(turn: turn, activities: activities, live: live) }
+                    // While the run goes its items stay open, in order (docs/design/live-runs.md); once it is done the
+                    // "Worked …" line folds the ones above the answer.
                     if live {
-                        HStack(alignment: .top, spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(model.liveText.isEmpty ? model.liveStatus : String(model.liveText.suffix(600)))
-                                .font(.system(size: Size.chat)).lineSpacing(4)
-                                .foregroundStyle(model.liveText.isEmpty ? Brand.muted : Brand.ink)
-                                .lineLimit(8)
-                        }
-                    } else if !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
+                        LiveTurnView(live: model.live)
+                    } else if !activities.isEmpty || !(turn.notes ?? []).isEmpty || (turn.thought ?? 0) > 0 {
+                        WorkFold(turn: turn, activities: activities, live: false)
+                    }
+                    if !live, !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)
                     }
                     if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id { NoteSuggestionCard(suggestion: suggestion) }
@@ -181,23 +185,16 @@ struct WorkFold: View {
                 .help(open ? "Fold the steps" : "Show each step")
             }
             if open {
-                let scenes = ActivityScenes.group(activities)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(scenes.enumerated()), id: \.offset) { _, scene in
-                        let first = scene.indices.first.map { activities[$0] }
-                        Button { if let first { model.showActivity(first.id) } } label: {
-                            HStack(spacing: 8) {
-                                Circle().fill(ActivityScenes.failed(scene, activities) ? Brand.critical : Brand.muted.opacity(0.5)).frame(width: 6, height: 6)
-                                Text(ActivityScenes.label(scene, activities)).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .font(.system(size: 12))
-                            .foregroundStyle(Brand.ink.opacity(0.85))
-                            .frame(height: 24)
-                            .contentShape(Rectangle())
+                // The same items the run showed live: the thinking, what the model said before each call, the calls.
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(LiveTurn.finished(turn, activities: activities)) { item in
+                        if item.kind == .tool, let id = item.activity {
+                            Button { model.showActivity(id) } label: { LiveToolRow(item: item).contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .help("Open this moment beside the thread")
+                        } else {
+                            LiveItemView(item: item).foregroundStyle(Brand.ink.opacity(0.85))
                         }
-                        .buttonStyle(.plain)
-                        .help("Open this moment beside the thread")
                     }
                 }
                 .padding(.leading, 12)

@@ -81,14 +81,29 @@ public struct Sha256 {
     #endif
 }
 
+/// A resumed download the server could not continue (a range that does not line up, or no range at all): the bytes
+/// on disk are dropped and the file is fetched again from the start.
+struct DownloadRestart: Error {}
+
 /// Streams a file to disk and returns its SHA-256. Redirects are followed only to the hosts given.
+/// With `resumeFrom` above zero the file already holds that many bytes and `digest` has hashed them: the rest is asked
+/// for with a Range header (and If-Range with the ETag of the first answer). A 206 that starts where the file ends and
+/// has the declared total continues it; a 200 means the range was ignored or the file changed, so the file is
+/// emptied and written from the start; any other answer throws DownloadRestart.
 final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let allowedHosts: [String]
+    /// Tests only: plain http to 127.0.0.1.
+    let allowLoopbackHTTP: Bool
     var handle: FileHandle?
     var digest = Sha256()
     var received: Int64 = 0
     var expected: Int64 = 0
+    var resumeFrom: Int64 = 0
     var status = 0
+    /// True when a resume had to start again from the first byte.
+    var restarted = false
+    var etag: String?
+    var onResponse: ((String?) -> Void)?
     var lastReport = Date.distantPast
     var report: ((Int64, Int64) -> Void)?
     var continuation: CheckedContinuation<String, Error>?
@@ -96,23 +111,43 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var failure: Error?
     let lock = NSLock()
 
-    init(allowedHosts: [String]) { self.allowedHosts = allowedHosts }
+    init(allowedHosts: [String], allowLoopbackHTTP: Bool = false) { self.allowedHosts = allowedHosts; self.allowLoopbackHTTP = allowLoopbackHTTP }
 
     func allowed(_ url: URL) -> Bool {
-        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        guard let host = url.host?.lowercased() else { return false }
+        if allowLoopbackHTTP, url.scheme == "http", host == "127.0.0.1" { return true }
+        guard url.scheme == "https" else { return false }
         return allowedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
-    func download(_ url: URL, to file: URL, expectedBytes: Int64, token: String = "", progress: @escaping (Int64, Int64) -> Void) async throws -> String {
+    /// An ETag that can go in If-Range: a strong one.
+    static func strong(_ etag: String?) -> String? {
+        guard let etag, !etag.isEmpty, !etag.hasPrefix("W/") else { return nil }
+        return etag
+    }
+
+    func download(_ url: URL, to file: URL, expectedBytes: Int64, resumeFrom: Int64 = 0, digest seed: Sha256 = Sha256(), ifRange: String? = nil, token: String = "",
+                  onResponse: ((String?) -> Void)? = nil, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         guard allowed(url) else { throw MasonError("Refusing to download from \(url.host ?? "an unknown host").") }
-        _ = FileManager.default.createFile(atPath: file.path, contents: nil)
+        if resumeFrom == 0 || !FileManager.default.fileExists(atPath: file.path) { _ = FileManager.default.createFile(atPath: file.path, contents: nil) }
         handle = try FileHandle(forWritingTo: file)
         defer { try? handle?.close() }
-        expected = expectedBytes; report = progress
+        if resumeFrom > 0 {
+            try handle?.truncate(atOffset: UInt64(resumeFrom))
+            try handle?.seek(toOffset: UInt64(resumeFrom))
+            digest = seed
+        }
+        self.resumeFrom = resumeFrom; received = resumeFrom
+        expected = expectedBytes; report = progress; self.onResponse = onResponse
+        progress(received, max(expected, received))
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         request.setValue("MasonAgent", forHTTPHeaderField: "User-Agent")
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        if resumeFrom > 0 {
+            request.setValue("bytes=\(resumeFrom)-", forHTTPHeaderField: "Range")
+            if let tag = Downloader.strong(ifRange) { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+        }
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let digest: String = try await withTaskCancellationHandler {
@@ -127,14 +162,40 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         guard let url = request.url, allowed(url) else { failure = MasonError("The download was redirected to an unexpected host."); completionHandler(nil); return }
-        // A token is for the first host only; it is never forwarded to a storage host.
+        // A token is for the first host only; it is never forwarded to a storage host. The range goes with the redirect.
         var next = request
         if url.host != task.originalRequest?.url?.host { next.setValue(nil, forHTTPHeaderField: "Authorization") }
+        for name in ["Range", "If-Range"] { if let value = task.originalRequest?.value(forHTTPHeaderField: name) { next.setValue(value, forHTTPHeaderField: name) } }
         completionHandler(next)
     }
+
+    /// "bytes 100-299/300" → (100, 300).
+    static func contentRange(_ text: String?) -> (start: Int64, total: Int64)? {
+        guard let text, text.lowercased().hasPrefix("bytes ") else { return nil }
+        let parts = text.dropFirst(6).split(separator: "/")
+        guard parts.count == 2, let start = parts[0].split(separator: "-").first.flatMap({ Int64($0) }), let total = Int64(parts[1]) else { return nil }
+        return (start, total)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        completionHandler(status == 200 ? .allow : .cancel)
+        let http = response as? HTTPURLResponse
+        status = http?.statusCode ?? 0
+        etag = http?.value(forHTTPHeaderField: "ETag")
+        if resumeFrom > 0 {
+            if status == 206 {
+                guard let range = Downloader.contentRange(http?.value(forHTTPHeaderField: "Content-Range")), range.start == resumeFrom, expected <= 0 || range.total == expected else {
+                    failure = DownloadRestart(); completionHandler(.cancel); return
+                }
+            } else if status == 200 {
+                // The range was ignored, or the file behind the ETag changed: the whole file comes again, from byte 0.
+                do { try handle?.truncate(atOffset: 0); try handle?.seek(toOffset: 0) } catch { failure = MasonError("Could not write the download: \(error.localizedDescription)"); completionHandler(.cancel); return }
+                digest = Sha256(); received = 0; restarted = true
+            } else {
+                failure = DownloadRestart(); completionHandler(.cancel); return
+            }
+        } else if status != 200 { completionHandler(.cancel); return }
+        onResponse?(etag)
+        completionHandler(.allow)
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         do { try handle?.write(contentsOf: data) } catch { failure = MasonError("Could not write the download: \(error.localizedDescription)"); dataTask.cancel(); return }
@@ -146,7 +207,7 @@ final class Downloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         lock.lock(); let pending = continuation; continuation = nil; lock.unlock()
         guard let pending else { return }
         if let failure { pending.resume(throwing: failure) }
-        else if status != 200 && status != 0 {
+        else if status != 200 && status != 206 && status != 0 {
             pending.resume(throwing: MasonError(status == 401 || status == 403 ? "Access was refused (HTTP \(status)). The repository may need you to accept its terms on its model page." : "The download failed (HTTP \(status))."))
         }
         else if let error { pending.resume(throwing: (error as NSError).code == NSURLErrorCancelled ? CancellationError() as Error : MasonError("The download failed: \(error.localizedDescription)")) }
@@ -274,26 +335,81 @@ public enum Hub {
     }
 
     /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
+    /// A paused download of the same file at the same revision continues where it stopped; one of another revision,
+    /// size or hash is dropped and fetched again. Stopping (pause, quit, a network error) keeps the bytes for later;
+    /// a file that does not match its hash is deleted.
     public static func download(_ build: HubBuild, from repository: HubRepository, progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
-        let folder = ModelLibrary.downloadFolder.appendingPathComponent(repository.id.replacingOccurrences(of: "/", with: "--"))
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = folder.appendingPathComponent(URL(fileURLWithPath: build.file).lastPathComponent)
+        try await download(build, from: repository, site: URL(string: "https://huggingface.co")!, allowLoopbackHTTP: false, progress: progress)
+    }
+
+    /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1.
+    static func download(_ build: HubBuild, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL = ModelLibrary.downloadFolder,
+                         progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        let target = PartialDownloads.target(build.file, repository: repository.id, folder: folder)
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes {
+            PartialDownloads.discard(target)
             DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
             return target
         }
-        let partial = target.appendingPathExtension("partial")
+        let partial = PartialDownloads.partial(target)
         let path = build.file.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
-        guard let url = URL(string: "https://huggingface.co/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
-        do {
-            let digest = try await Downloader(allowedHosts: ["huggingface.co", "hf.co"]).download(url, to: partial, expectedBytes: build.bytes, progress: progress)
-            guard digest == build.sha256.lowercased() else { throw MasonError("\(build.file) didn't match the published file, so it was discarded.") }
-        } catch { try? FileManager.default.removeItem(at: partial); throw error }
+        guard let url = URL(string: "\(site.absoluteString)/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
+        // Bytes on disk count only with the state that says what they are, for this very file at this revision.
+        var state: PartialDownload
+        if let known = PartialDownloads.read(target), known.same(build, of: repository) {
+            state = known
+        } else {
+            PartialDownloads.discard(target)
+            state = PartialDownload(build, of: repository)
+            PartialDownloads.write(state, target)
+        }
+        var startedAgain = false
+        while true {
+            var have = PartialDownloads.received(target)
+            if have > build.bytes { try? FileManager.default.removeItem(at: partial); have = 0 }
+            do {
+                // The hash covers the whole file: the bytes already here are hashed first.
+                let seed = have > 0 ? try PartialDownloads.hashPrefix(partial, count: have) : Sha256()
+                let digest: String
+                if have == build.bytes, have > 0 {
+                    progress(have, build.bytes)
+                    digest = seed.hex()
+                } else {
+                    let downloader = Downloader(allowedHosts: ["huggingface.co", "hf.co"], allowLoopbackHTTP: allowLoopbackHTTP)
+                    digest = try await downloader.download(url, to: partial, expectedBytes: build.bytes, resumeFrom: have, digest: seed, ifRange: state.etag,
+                                                           onResponse: { [state] etag in var seen = state; seen.etag = etag; PartialDownloads.write(seen, target) }, progress: progress)
+                    state.etag = downloader.etag
+                }
+                guard digest == build.sha256.lowercased() else {
+                    PartialDownloads.discard(target)
+                    throw MasonError("\(build.file) didn't match the published file, so it was discarded.")
+                }
+                break
+            } catch is DownloadRestart where !startedAgain {
+                // The server did not continue the bytes here: once, the file comes again from the start.
+                startedAgain = true
+                try? FileManager.default.removeItem(at: partial)
+                state.etag = nil
+                PartialDownloads.write(state, target)
+                continue
+            } catch is DownloadRestart {
+                PartialDownloads.discard(target)
+                throw MasonError("Hugging Face did not continue the download.")
+            }
+            // Anything else (pause, quit, the network) keeps the bytes and the state, so the download can resume.
+        }
         try? FileManager.default.removeItem(at: target)
         try FileManager.default.moveItem(at: partial, to: target)
+        try? FileManager.default.removeItem(at: PartialDownloads.state(target))
         // What the card says the model is for, kept for the model's detail and readiness.
         DownloadRecords.add(DownloadRecord(repository: repository.id, file: build.file, path: target.path, task: repository.task, tags: repository.tags))
         return target
+    }
+
+    /// Cancel: a paused or stopped download's bytes and state are deleted.
+    public static func discardDownload(_ build: HubBuild, from repository: String) {
+        PartialDownloads.discard(PartialDownloads.target(build.file, repository: repository))
     }
 
     /// Coding models from well-known publishers whose best build fits this computer's memory, largest first.

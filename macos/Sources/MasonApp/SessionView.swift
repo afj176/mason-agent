@@ -93,40 +93,91 @@ struct ActivityRow: View {
     }
 }
 
-/// Renders an answer: fenced code as monospaced blocks, everything else with inline Markdown.
+/// Renders an answer from its Markdown blocks: fenced code as monospaced blocks, tables as grids, everything else with
+/// inline Markdown. The same view shows a reply while it streams, so nothing changes look when it finishes.
 struct MarkdownText: View {
     let text: String
 
+    var body: some View { StreamingMarkdown(text: text, final: true) }
+}
+
+/// Markdown that may still be arriving (docs/design/live-runs.md, "Rendering"): every closed block is an equatable
+/// view, built once; only the open tail block is parsed again as text arrives. A table is laid out when it closes.
+struct StreamingMarkdown: View {
+    let text: String
+    var final = false
+
     var body: some View {
+        let blocks = MarkdownBlocks.split(text, final: final)
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                if block.code {
-                    ScrollView(.horizontal) {
-                        Text(block.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(10)
-                    }
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                } else {
-                    Text((try? AttributedString(markdown: block.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block.text))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                MarkdownBlockView(block: block).equatable()
             }
         }
     }
+}
 
-    var blocks: [(code: Bool, text: String)] {
-        var result: [(Bool, String)] = []
-        var current: [String] = [], inCode = false
-        func flush() {
-            let joined = current.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !joined.isEmpty { result.append((inCode, joined)) }
-            current = []
+struct MarkdownBlockView: View, Equatable {
+    let block: MarkdownBlock
+
+    var body: some View {
+        switch block.kind {
+        case .code:
+            ScrollView(.horizontal) {
+                Text(block.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(10)
+            }
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+        case .table:
+            if block.closed, let table = Tables.find(in: block.text).first {
+                TableCard(table: table)
+            } else {
+                Text(block.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        case .prose:
+            ProseView(lines: ProseLine.parse(block.text))
         }
-        for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { flush(); inCode.toggle() } else { current.append(line) }
+    }
+
+    /// Inline Markdown (`code`, **bold**, links) as styled text.
+    static func inline(_ text: String) -> AttributedString {
+        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+}
+
+/// A prose block: headings, real lists (bullets and numbers, nested by depth, wrapped text hanging under its marker),
+/// quotes and plain lines.
+struct ProseView: View {
+    let lines: [ProseLine]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                switch line.kind {
+                case .text:
+                    Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                case .heading(let level):
+                    Text(MarkdownBlockView.inline(line.text))
+                        .font(.system(size: level <= 1 ? Size.chat + 5 : level == 2 ? Size.chat + 3 : Size.chat + 1, weight: .semibold))
+                        .padding(.top, 4)
+                case .quote:
+                    Text(MarkdownBlockView.inline(line.text)).foregroundStyle(Brand.muted)
+                        .padding(.leading, 10)
+                        .overlay(alignment: .leading) { Rectangle().fill(Brand.seam).frame(width: 2) }
+                case .item(let depth, let marker):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(marker == "•" ? (depth % 2 == 0 ? "•" : "◦") : marker)
+                            .monospacedDigit()
+                            .foregroundStyle(Brand.muted)
+                            .frame(minWidth: 14, alignment: .trailing)
+                        Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(depth) * 18)
+                }
+            }
         }
-        flush()
-        return result.map { (code: $0.0, text: $0.1) }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

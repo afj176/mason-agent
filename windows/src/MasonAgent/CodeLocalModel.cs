@@ -12,7 +12,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     public async Task<List<AcceptanceCheck>> PlanAcceptance(string request, string[] units, CodeFiles inventory, CancellationToken ct)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, ct);
+        var server = await Server(client, ct);
         Verify(server);
         var str = new { type = "string", maxLength = 400 };
         var schema = JsonSerializer.SerializeToElement(new { type = "object", additionalProperties = false, required = new[] { "checks" },
@@ -72,7 +72,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         async Task<JsonElement> Generate(string instruction, string data, JsonElement shape)
         {
             var messages = new[] { new AiMessage("system", instruction), new AiMessage("user",data) };
-            var options = new ChatGenerationOptions { Temperature=0, Reasoning=server.Reasoning?"off":"default", JsonOutput=server.Llama,
+            var options = new ChatGenerationOptions { Temperature=0, Reasoning=PlanningReasoning(profile,server), JsonOutput=server.Llama,
                 ResponseSchema=server.Llama?shape:null, TimeoutMinutes=2 };
             var usage = await client.MeasureChat(profile,key,messages,options,server,ct) ?? throw new InvalidOperationException("Acceptance planning requires exact context measurement.");
             int output=Math.Min(3072,usage.Available);
@@ -86,6 +86,17 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             return json.RootElement.Clone();
         }
     }
+    /// <summary>Thinking per request. A model started "On for planning only" keeps reasoning available on the server;
+    /// Mason's planning requests (acceptance planning, its coverage review, the catalog plan) ask for thinking and its
+    /// tool-call steps ask for none, through chat_template_kwargs.enable_thinking. Other models keep their behaviour:
+    /// planning without thinking, steps with the session's reasoning level.</summary>
+    public static string PlanningReasoning(AiEndpointProfile profile, ChatServerInfo server) => !server.Reasoning ? "default" : profile.PlanningOnlyThinking ? "on" : "off";
+    /// <summary>"On for planning only" (same rule as macOS and Linux): a step thinks when it answers your message (its last
+    /// message is not a tool result) and sends enable_thinking: false only when it follows a tool result.</summary>
+    public static string StepReasoning(AiEndpointProfile profile, ChatServerInfo server, string reasoning, IReadOnlyList<CodeMessage> messages) =>
+        profile.PlanningOnlyThinking && server.Reasoning ? (AfterToolResult(messages) ? "off" : "on") : reasoning;
+    internal static bool AfterToolResult(IReadOnlyList<CodeMessage> messages) =>
+        messages.Count > 0 && (messages[^1].Role == "tool" || messages[^1].Role == "user" && messages[^1].Content.StartsWith("{\"tool_result\"", StringComparison.Ordinal));
     internal static bool RequiresCompletionRecoveryAction(IReadOnlyList<CodeMessage> messages) =>
         messages.Count > 0 && messages[^1].Role == "user" && messages[^1].Content.StartsWith("Build completion rejected:", StringComparison.Ordinal);
     static void ApplyResponseRecovery(ChatGenerationOptions options, ChatServerInfo server, IReadOnlyList<CodeMessage> messages)
@@ -102,8 +113,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     public async Task<CodeContextUsage> Measure(IReadOnlyList<CodeMessage> messages, bool digest, CancellationToken cancellation)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,reasoning,CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
+        var server = await Server(client, cancellation); Verify(server);
+        var options = digest?new ChatGenerationOptions { Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
         var request=!digest&&server.FlintTools?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
@@ -111,7 +122,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     public async Task<CodeDigest> Summarize(IReadOnlyList<CodeMessage> messages, CancellationToken cancellation)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, cancellation); Verify(server);
+        var server = await Server(client, cancellation); Verify(server);
         var request = messages.Select(m => new AiMessage(m.Role, m.Content)).ToArray();
         var options = new ChatGenerationOptions { Reasoning = server.Reasoning ? "off" : "default", Temperature = 0, TimeoutMinutes = 15 };
         string rejectedHash = "";
@@ -136,16 +147,22 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     public async Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, cancellation);
+        var server = await Server(client, cancellation);
         Verify(server);
+        // Calls that do not stream their words show as a named row with its time (live-runs.md).
+        async Task<CodeAction> Named(string purpose,string label,Func<Task<CodeAction>> work)
+        {
+            var sink=CodeLive.Sink.Value; sink?.ModelCallStarted(purpose,label);
+            try{return await work();}finally{sink?.ModelCallEnded(purpose);}
+        }
         if (messages.FirstOrDefault()?.SourceEdit is {} source && CodeSchema.Available(messages)?.Contains("replace_file")==true)
-            return await ProposeSourceEdit(client,server,source,cancellation);
+            return await Named("source-edit","Writing the change",()=>ProposeSourceEdit(client,server,source,cancellation));
         if (messages.FirstOrDefault()?.PageRepair is {} repair && CodeSchema.Available(messages)?.Contains("replace_file")==true)
-            return await RepairPage(client,server,repair,cancellation);
+            return await Named("page-repair","Repairing the page",()=>RepairPage(client,server,repair,cancellation));
         if(messages.FirstOrDefault()?.PageDraft is {} draft && CodeSchema.Available(messages)?.Contains("create_file")==true)
-            return await DraftPage(client,server,draft,cancellation);
+            return await Named("page-draft","Writing the page",()=>DraftPage(client,server,draft,cancellation));
         if(server.FlintTools)return await NativeNext(client,server,messages,onMessage,cancellation);
-        var options = new ChatGenerationOptions { Reasoning = reasoning, JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
+        var options = new ChatGenerationOptions { Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
         for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && messages[i].Content.StartsWith("{\"request\":", StringComparison.Ordinal)) lastRequest = i;
@@ -168,10 +185,13 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         bool headerRead = false;
         var generation = Stopwatch.StartNew();
         progress?.Invoke("Waiting for local model · first response data");
+        // The live turn (live-runs.md): the message shows as it streams, the tool row as soon as its name is complete.
+        var sink = CodeLive.Sink.Value; var live = sink == null ? null : new CodeActionStream(sink);
         var result = await client.StreamChat(profile, key, request, output, chunk =>
         {
             buffer.Append(chunk);
             if (buffer.Length > 100_000) throw new InvalidDataException("Agent action exceeded 100,000 characters.");
+            live?.Feed(chunk);
             // Throttle parsing/status updates; large file arguments can stream for minutes.
             int display = (int)(generation.ElapsedMilliseconds / 250);
             if (lastDisplay == display) return; lastDisplay = display;
@@ -194,7 +214,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 }
             }
             catch (JsonException) { /* Incomplete JSON is expected while streaming; final parse remains strict. */ }
-        }, cancellation, options: options, server: server);
+        }, cancellation, part => { sink?.Reasoning(part); int display = (int)(generation.ElapsedMilliseconds / 250); if (lastDisplay == display) return; lastDisplay = display; progress?.Invoke($"Thinking · {generation.Elapsed:mm\\:ss}"); }, options: options, server: server);
         InferenceCompleted?.Invoke(result);
         var completion = ChatCompletionFeedback.From(result, plan);
         if (completion.State != "Complete") throw new CodeResponseException(result.FinishReason == "length"
@@ -370,7 +390,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     }
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
-        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,reasoning,CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
+        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
         // Flint's reasoning and action share the output budget. Never reserve a fixed small JSON-only response window.
@@ -384,15 +404,19 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             int display=(int)(clock.ElapsedMilliseconds/250);if(display==last)return;last=display;
             progress?.Invoke($"{phase} · {clock.Elapsed:mm\\:ss}");
         }
+        var sink=CodeLive.Sink.Value;CodeActionStream? streamedArguments=null;
         var result=await client.StreamChat(profile,key,request,output,part=>
         {
             text.Append(part);if(text.Length>8000)throw new CodeResponseException("Native public response exceeded 8,000 characters.",text.ToString());
+            sink?.Text(part);
             Status("Generating response");
         },ct,part=>
         {
             thinking.Append(part);if(thinking.Length>100_000)throw new CodeResponseException("Native reasoning exceeded the retained resource bound.","");
+            sink?.Reasoning(part);
             Status("Reasoning before the next action");
-        },options,server,count=>Status($"Generating tool arguments · {count:N0} characters"));
+        },options,server,count=>Status($"Generating tool arguments · {count:N0} characters"),
+        name=>{if(sink!=null)streamedArguments=new CodeActionStream(sink,argumentsOnly:true,tool:name);},part=>streamedArguments?.Feed(part));
         InferenceCompleted?.Invoke(result);
         if(result.ObservedModel!=profile.Model)throw new InvalidDataException("Native response model identity did not match the selected model; no action was accepted.");
         var completion=ChatCompletionFeedback.From(result,plan);

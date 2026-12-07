@@ -413,6 +413,23 @@ public enum Chat {
     /// context is nearly full.
     public static func send(_ conversation: inout ChatConversation, text: String, attachments: [ChatAttachment] = [], model: ChatModel, store: ChatStore,
                             tools: ChatTools? = nil, onText: @escaping (String) -> Void) async throws {
+        try await stream(&conversation, text: text, attachments: attachments, model: model, store: store, tools: tools, onEvent: { event in
+            if case .text(let piece) = event { onText(piece) }
+        })
+    }
+
+    /// The same, reporting the reply as it happens in the words of a live run (docs/design/live-runs.md): each model
+    /// call starting, text, thinking, tool calls as they start and as they end.
+    public static func stream(_ conversation: inout ChatConversation, text: String, attachments: [ChatAttachment] = [], model: ChatModel, store: ChatStore,
+                              tools: ChatTools? = nil, onEvent: @escaping (AgentEvent) -> Void) async throws {
+        let onDelta: (ModelDelta) -> Void = { delta in
+            switch delta {
+            case .text(let piece): onEvent(.text(piece))
+            case .reasoning(let piece): onEvent(.reasoning(piece))
+            case .toolCallStarted(let index, let name): onEvent(.toolCallStarted(index: index, name: name))
+            case .toolArgs(let index, let bytes, let lines, let subject): onEvent(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject))
+            }
+        }
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty || !attachments.isEmpty else { throw MasonError("Type a message first.") }
         guard attachments.count <= ChatAttachment.maxPerMessage else { throw MasonError("Attach at most \(ChatAttachment.maxPerMessage) files to one message.") }
@@ -459,13 +476,15 @@ public enum Chat {
                 var tooled = round < maxToolRounds ? offered : []
                 var reply: ModelReply
                 do {
-                    reply = try await model.complete(messages: conversation.messages, tools: tooled, onText: onText)
+                    onEvent(.modelCallStarted("step"))
+                    reply = try await model.stream(messages: conversation.messages, tools: tooled, onDelta: onDelta)
                 } catch where !tooled.isEmpty && Chat.refusesTools(error) {
                     // The server will not take tools: remember it for this run, and ask once more without them.
                     Chat.markCannotCallTools(model)
                     offered = []; tooled = []
                     conversation.messages[0].content = systemPrompt + pinned
-                    reply = try await model.complete(messages: conversation.messages, tools: [], onText: onText)
+                    onEvent(.modelCallStarted("step"))
+                    reply = try await model.stream(messages: conversation.messages, tools: [], onDelta: onDelta)
                 }
                 try Task.checkCancellation()
                 if reply.toolCalls.isEmpty, !tooled.isEmpty, let written = ToolCallRecovery.recover(from: reply.text, tools: tooled) { reply.toolCalls = [written] }
@@ -480,10 +499,17 @@ public enum Chat {
                 for call in reply.toolCalls {
                     try Task.checkCancellation()
                     let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+                    // The row shows while the call runs, and turns into how it ended in place.
+                    let starting = step(call, arguments: arguments, state: .running, result: "")
+                    var row = Activity(tool: call.name, subject: starting.subject, state: .running, result: "")
+                    tools.onStepStarted(starting)
+                    onEvent(.activityStarted(row))
                     var outcome: (Activity.State, String) = (.failed, "Unknown tool \(call.name). Use one of: " + offered.map(\.name).joined(separator: ", "))
                     if offered.contains(where: { $0.name == call.name }) { outcome = await perform(call, arguments: arguments, tools: tools, reader: &reader) }
                     let (state, result) = outcome
                     let made = step(call, arguments: arguments, state: state, result: result)
+                    row.state = state; row.result = made.outcome
+                    onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))
                     tools.onStep(made)
                     conversation.messages.append(ChatMessage(role: "tool", content: state == .completed ? result : "Error: " + result, toolCallId: call.id))
@@ -503,6 +529,8 @@ public final class ChatTools {
     public let home: URL
     public let approve: (ApprovalRequest) async -> ChatApproval
     public let onStep: (ChatStep) -> Void
+    /// Told when a call begins, before it runs; `onStep` follows with how it ended.
+    public var onStepStarted: (ChatStep) -> Void = { _ in }
     /// What fetches and resolves for the web tools. Left nil, the system's; tests give their own.
     public var webTransport: WebTransport?
     public var webResolve: ((String) -> [[UInt8]])?

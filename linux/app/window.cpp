@@ -265,6 +265,32 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gtk_scrolled_window_set_child(transcript_scroll_.gobj(), clamp);
     transcript_scroll_.set_vexpand(true);
     transcript_scroll_.set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+    transcript_.append(turns_);
+    transcript_.append(thread_tail_);
+    // New content is followed only while the thread is within 40 px of the bottom; scrolled up, a pill offers the way back.
+    thread_overlay_.set_child(transcript_scroll_);
+    thread_overlay_.set_vexpand(true);
+    jump_.set_label("Jump to latest");
+    jump_.add_css_class("jump-pill");
+    jump_.add_css_class("pill");
+    jump_.set_halign(Gtk::Align::CENTER);
+    jump_.set_valign(Gtk::Align::END);
+    jump_.set_margin_bottom(12);
+    jump_.set_visible(false);
+    jump_.signal_clicked().connect([this] { scroll_to_latest(); });
+    thread_overlay_.add_overlay(jump_);
+    {
+        const auto adjustment = transcript_scroll_.get_vadjustment();
+        adjustment->signal_value_changed().connect([this] {
+            if (scrolling_) return;
+            pinned_ = near_bottom();
+            if (pinned_) jump_.set_visible(false);
+        });
+        adjustment->signal_changed().connect([this] {
+            if (pinned_) scroll_to_latest();
+            else if (!near_bottom()) jump_.set_visible(true);
+        });
+    }
 
     draft_.set_wrap_mode(Gtk::WrapMode::WORD_CHAR);
     draft_.set_accepts_tab(false);
@@ -568,7 +594,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     auto* conversation = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     conversation->append(new_top_);
     conversation->append(new_hero_);
-    conversation->append(transcript_scroll_);
+    conversation->append(thread_overlay_);
     conversation->append(approval_slot_);
     conversation->append(*composer);
     conversation->append(new_suggestions_);
@@ -852,6 +878,10 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         window->center_ = page ? page : "code";
         window->sidebar_shown_.clear();
         window->refresh_sidebar();
+        // The page now shown catches up with what changed while it was hidden.
+        if (window->center_ == "models") window->models_.refresh();
+        else if (window->center_ == "chat") window->chat_.refresh();
+        else if (window->center_ == "settings") window->settings_.refresh();
     }), this);
     // Chats that mason chat made or continued are read again when Chat is opened and when the window is focused.
     g_signal_connect(stack_, "notify::visible-child-name", G_CALLBACK(+[](GObject* stack, GParamSpec*, gpointer self) {
@@ -867,6 +897,19 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     adw_application_window_set_content(window_, GTK_WIDGET(toasts_));
 
     controller_.changed.connect([this] { refresh(); });
+    // The live turn: only its rows, at most once a frame (16 ms), whatever the stream's pace.
+    controller_.stream_changed.connect([this] {
+        if (frame_pending_) return;
+        frame_pending_ = true;
+        Glib::signal_timeout().connect_once([this] {
+            frame_pending_ = false;
+            live_frame();
+        }, 16);
+    });
+    live_timer_ = Glib::signal_timeout().connect_seconds([this] {
+        if (controller_.running || controller_.chat_running) live_tick();
+        return true;
+    }, 1);
     // The model may show the user a file at a line, or one of the project's pages.
     controller_.present.connect([this](const std::string& kind, const std::string& path, int line) {
         if (kind == "page") show_page(path);
@@ -1074,13 +1117,14 @@ void MainWindow::refresh() {
     refresh_header();
     refresh_changes();
     refresh_chips(false);
-    models_.refresh();
-    chat_.refresh();
-    settings_.refresh();
+    // Pages that are not shown are refreshed when they are opened, not on every change (Settings reads many files).
+    if (center_ == "models") models_.refresh();
+    if (center_ == "chat") chat_.refresh();
+    if (center_ == "settings") settings_.refresh();
     const Session* session = controller_.session();
     session_stack_.set_visible_child(session ? "session" : "empty");
     refresh_update_card();
-    refresh_add_tools();
+    if (add_tools_ && gtk_widget_get_mapped(add_tools_)) refresh_add_tools();
     refresh_model_chip();
     gtk_window_set_title(GTK_WINDOW(window_), session ? (session->title + " · Mason Agent").c_str() : "Mason Agent");
     updating_ = false;
@@ -1405,11 +1449,12 @@ void MainWindow::refresh_sidebar() {
         name->set_ellipsize(Pango::EllipsizeMode::END);
         box->append(*name);
         if (running) {
-            auto* spinner = Gtk::make_managed<Gtk::Spinner>();
-            spinner->set_size_request(10, 10);
-            spinner->start();
-            spinner->set_tooltip_text("Working");
-            box->append(*spinner);
+            // One quiet dot while it works; the thread has the one moving indicator (docs/design/live-runs.md).
+            auto* dot = Gtk::make_managed<Gtk::Box>();
+            dot->add_css_class("running-dot");
+            dot->set_valign(Gtk::Align::CENTER);
+            dot->set_tooltip_text("Working");
+            box->append(*dot);
         } else if (review) {
             auto* dot = Gtk::make_managed<Gtk::Box>();
             dot->add_css_class("review-dot");
@@ -1430,8 +1475,10 @@ void MainWindow::refresh_sidebar() {
             show_center("code");
             controller_.new_session(project);
         });
+        // An untouched "New session" has a row only while it is open: left without a request, its row goes.
+        const std::string open_id = center_ == "code" ? controller_.selection : "";
         for (const Session& item : controller_.sessions()) {
-            if (item.listed_under() != project) continue;
+            if (item.listed_under() != project || !listed_in_sidebar(item, open_id)) continue;
             const bool running = controller_.running && item.id == controller_.running_session;
             auto* row = item_row(item.title, item.id, running, !running && has_review_cached(item));
             // Right-click: the session's own menu.
@@ -1549,52 +1596,8 @@ Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
 
 Gtk::Widget* MainWindow::answer_widget(const std::string& text) { return answer_view(text); }
 
-Gtk::Widget* answer_view(const std::string& text) {
-    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
-    std::string prose, code;
-    bool in_code = false;
-    auto flush_prose = [&] {
-        if (trim(prose).empty()) { prose.clear(); return; }
-        std::string markup;
-        for (const std::string& line : split(trim(prose), '\n')) {
-            const std::string trimmed = trim(line);
-            if (starts_with(trimmed, "#")) markup += "<b>" + escape(trim(trimmed.substr(trimmed.find_first_not_of('#')))) + "</b>\n";
-            else if (starts_with(trimmed, "- ") || starts_with(trimmed, "* ")) markup += "• " + inline_markup(trimmed.substr(2)) + "\n";
-            else markup += inline_markup(line) + "\n";
-        }
-        auto* label = text_label("");
-        label->set_markup(trim(markup));
-        box->append(*label);
-        prose.clear();
-    };
-    for (const std::string& line : split(replace_all(text, "\r\n", "\n"), '\n')) {
-        if (starts_with(trim(line), "```")) {
-            if (in_code) {
-                auto* block = text_label(code.empty() ? "" : code.substr(0, code.size() - 1));
-                block->set_wrap(false);
-                block->add_css_class("monospace");
-                auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-                scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::NEVER);
-                scroll->set_child(*block);
-                scroll->add_css_class("code-block");
-                box->append(*scroll);
-                code.clear();
-            } else {
-                flush_prose();
-            }
-            in_code = !in_code;
-        } else if (in_code) {
-            code += line + "\n";
-        } else {
-            prose += line + "\n";
-        }
-    }
-    if (in_code) prose += code;
-    flush_prose();
-    return box;
-}
-
-Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activity>& activities, bool live) {
+Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activity>& activities, LiveView* live_view, bool* has_card) {
+    const bool live = live_view != nullptr;
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
     box->add_css_class("turn");
     // The request: a bubble at the right, at most 80% of the thread.
@@ -1633,16 +1636,13 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
             }
         }), nullptr);
     }
-    // What Mason did, folded into one line.
-    if (live || !activities.empty()) box->append(*worked_line(turn, activities, live));
+    // While it runs, every item is open under the request, with the one activity line beneath; once done they fold
+    // into the "Worked …" line above the answer (docs/design/live-runs.md).
     if (live) {
-        live_label_ = dim_label("");
-        live_label_->set_lines(4);
-        live_label_->set_ellipsize(Pango::EllipsizeMode::START);
-        live_label_->add_css_class("live-text");
-        box->append(*live_label_);
+        box->append(live_view->widget());
         return box;
     }
+    if (!activities.empty() || !turn.notes.empty()) box->append(*worked_line(turn, activities, false));
     if (!turn.answer.empty()) {
         auto* answer = answer_widget(turn.answer);
         answer->add_css_class("answer");
@@ -1652,7 +1652,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
     if (Gtk::Widget* card = result_card(turn, activities)) {
         box->append(*card);
         const Session* session = controller_.session();
-        if (session && !session->turns.empty() && session->turns.back().id == turn.id) last_card_ = true;
+        if (has_card && session && !session->turns.empty() && session->turns.back().id == turn.id) *has_card = true;
     }
     const Session* session = controller_.session();
     if (session && !session->turns.empty() && session->turns.back().id == turn.id) {
@@ -1804,7 +1804,7 @@ void MainWindow::refresh_transcript() {
     if ((fresh ? 1 : 0) != new_screen_ || !session) {
         new_screen_ = fresh ? 1 : 0;
         for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&new_top_, &new_hero_, &new_suggestions_, &new_bottom_}) part->set_visible(fresh);
-        transcript_scroll_.set_visible(!fresh);
+        thread_overlay_.set_visible(!fresh);
         session_header_.set_visible(!fresh);
         project_chip_.set_visible(fresh);
         if (fresh) composer_card_->add_css_class("composer-hero");
@@ -1831,68 +1831,155 @@ void MainWindow::refresh_transcript() {
             }
         }
     }
-    std::string fingerprint;
-    if (session) {
-        fingerprint = session->id + "|" + std::to_string(session->turns.size()) + "|" + session->state + "|" + session->detail + "|" + std::to_string(session->activities.size()) + "|" + (controller_.running ? "run" : "idle") +
-                      (session->ending ? "|end:" + session->ending->code + ":" + std::to_string(session->ending->kept) : "") + "|" + session->changes_mode + "|" + std::to_string(session->decisions.size());
-        for (const FileDecision& decision : session->decisions) fingerprint += decision.state[0];
-        for (const Turn& turn : session->turns) fingerprint += (turn.undone ? "u" : "-") + std::to_string(turn.looked_right.size()) + std::to_string(turn.changes.size());
-        for (const Activity& activity : controller_.live_activities) fingerprint += activity.id + activity.state;
-        if (controller_.approval) fingerprint += "|ask:" + controller_.approval->title + controller_.running_session;
-        for (const auto& item : controller_.background_waiting) fingerprint += "|bg:" + item.second.approval->id;
-        if (!session->suggested_note.empty()) fingerprint += "|note:" + session->suggested_note + (notes_.size() >= project_notes::kLimit ? "full" : "");
-        for (const std::string& open : worked_open_) fingerprint += "|o:" + open;
-    }
-    if (fingerprint != transcript_shown_) {
-        transcript_shown_ = fingerprint;
-        live_label_ = nullptr;
-        last_card_ = false;
-        clear(transcript_);
+    if (!session) {
+        clear(turns_);
+        clear(thread_tail_);
         clear(approval_slot_);
-        if (session) {
-            for (size_t i = 0; i < session->turns.size(); i++) {
-                const bool last = i + 1 == session->turns.size();
-                const bool live = controller_.running && last && session->id == controller_.running_session;
-                std::vector<Activity> activities;
-                if (live) activities = controller_.live_activities;
-                else {
-                    const size_t start = session->turns[i].first_activity;
-                    const size_t end = last ? session->activities.size() : session->turns[i + 1].first_activity;
-                    if (start <= end && end <= session->activities.size()) activities.assign(session->activities.begin() + static_cast<std::ptrdiff_t>(start), session->activities.begin() + static_cast<std::ptrdiff_t>(end));
-                }
-                transcript_.append(*turn_widget(session->turns[i], activities, live));
-            }
-            // When the run ended without a result card (a question, a stop, a limit or the model), the ending says how.
-            const std::optional<EndingStyle> look = session->ending ? ending_style(session->ending->code) : std::nullopt;
-            if (!controller_.running && !last_card_ && look && has_end_card(session->ending->code) && !session->turns.empty()) {
-                transcript_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }));
-            } else if (!controller_.running && !last_card_ && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
-                auto* detail = dim_label(check_words::status_line(session->detail));
-                transcript_.append(*detail);
-            }
-            // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
-            if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) transcript_.append(*suggestion_widget(session->suggested_note));
-            if (controller_.approval) approval_slot_.append(*approval_widget(*controller_.approval));
-            // A background run that needs an OK shows here too, named for the run when another session is in view.
-            size_t shown = 0;
-            for (const auto& [task, status] : controller_.background_waiting) {
-                if (++shown > 2) break;
-                approval_slot_.append(*background_approval_widget(task, status, status.session == session->id));
-            }
-        }
-        // After the new widgets are laid out, show the newest part of the conversation.
+        turn_views_.clear();
+        thread_session_.clear();
+        tail_shown_.clear();
+        approval_shown_.clear();
+        return;
+    }
+    // A different session starts again from the bottom; the same one keeps every turn's widgets and updates only the
+    // turns that changed (docs/design/live-runs.md: never clear and rebuild the thread).
+    if (session->id != thread_session_) {
+        thread_session_ = session->id;
+        clear(turns_);
+        turn_views_.clear();
+        tail_shown_.clear();
+        pinned_ = true;
         Glib::signal_idle().connect_once([this] {
-            auto adjustment = transcript_scroll_.get_vadjustment();
-            adjustment->set_value(adjustment->get_upper());
+            scroll_to_latest();
             // The keyboard belongs in the request box, not on the first line of the conversation.
             if (!controller_.approval && !notes_open() && adw_view_stack_get_visible_child(stack_) == GTK_WIDGET(session_stack_.gobj())) draft_.grab_focus();
         });
     }
-    if (live_label_) {
-        const std::string live = utf8_suffix(replace_all(controller_.live_text, "\n", " "), 400);
-        live_label_->set_text(live);
-        live_label_->set_visible(!live.empty());
+    const bool running_here = controller_.running && session->id == controller_.running_session;
+    std::string shared;
+    // What every finished turn's result card reads besides the turn: the decisions, how changes land and the ending.
+    shared = session->changes_mode + "|" + std::to_string(session->decisions.size());
+    for (const FileDecision& decision : session->decisions) shared += decision.path + decision.state[0];
+    if (session->ending) shared += "|end:" + session->ending->code + ":" + std::to_string(session->ending->kept);
+    size_t kept = 0;
+    for (size_t i = 0; i < session->turns.size(); i++) {
+        const Turn& turn = session->turns[i];
+        const bool last = i + 1 == session->turns.size();
+        const bool live = running_here && last && !controller_.live_turn_id.empty();
+        std::vector<Activity> activities;
+        if (!live) {
+            const size_t start = turn.first_activity;
+            const size_t end = last ? session->activities.size() : session->turns[i + 1].first_activity;
+            if (start <= end && end <= session->activities.size()) activities.assign(session->activities.begin() + static_cast<std::ptrdiff_t>(start), session->activities.begin() + static_cast<std::ptrdiff_t>(end));
+        }
+        std::string print = live ? "live" : "done|" + shared;
+        if (!live) {
+            print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.looked_right.size()) + "|" + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
+                     std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "") +
+                     (turn.verification ? "v" : "") + (turn.checks ? "c" + std::to_string(turn.checks->results.size()) : "");
+            for (const Activity& activity : activities) print += activity.id.substr(0, 8) + activity.state[0] + std::to_string(activity.result.size()) + ",";
+        }
+        if (kept < turn_views_.size() && turn_views_[kept].id == turn.id && turn_views_[kept].print == print) {
+            kept++;
+            continue;
+        }
+        // From the first turn that differs, its widget is made again and put in the same place.
+        TurnView view;
+        view.id = turn.id;
+        view.print = print;
+        if (live) view.live = std::make_unique<LiveView>(true);
+        view.widget = turn_widget(turn, activities, view.live.get(), &view.has_card);
+        if (view.live) view.live->update(controller_.live);
+        if (kept < turn_views_.size() && turn_views_[kept].id == turn.id) {
+            turns_.insert_child_after(*view.widget, *turn_views_[kept].widget);
+            turns_.remove(*turn_views_[kept].widget);
+            turn_views_[kept] = std::move(view);
+        } else {
+            // Turns that are gone or out of order are removed from here on.
+            while (turn_views_.size() > kept) {
+                turns_.remove(*turn_views_.back().widget);
+                turn_views_.pop_back();
+            }
+            turns_.append(*view.widget);
+            turn_views_.push_back(std::move(view));
+        }
+        kept++;
     }
+    while (turn_views_.size() > kept) {
+        turns_.remove(*turn_views_.back().widget);
+        turn_views_.pop_back();
+    }
+    const bool last_card = !turn_views_.empty() && turn_views_.back().has_card;
+    // After the turns: how the run ended when there is no result card, a suggested note, or compaction running.
+    const std::optional<EndingStyle> look = session->ending ? ending_style(session->ending->code) : std::nullopt;
+    const bool compacting = running_here && controller_.live_turn_id.empty();
+    const std::string tail = std::string(controller_.running ? "r" : "-") + (last_card ? "c" : "-") + (compacting ? "k" : "-") + session->state + "|" + session->detail + "|" +
+                             (session->ending ? session->ending->code : "") + "|" + session->suggested_note + (notes_.size() >= project_notes::kLimit ? "full" : "") + std::to_string(session->turns.size());
+    if (tail != tail_shown_) {
+        tail_shown_ = tail;
+        clear(thread_tail_);
+        if (!controller_.running && !last_card && look && has_end_card(session->ending->code) && !session->turns.empty()) {
+            thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }));
+        } else if (!controller_.running && !last_card && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
+            thread_tail_.append(*dim_label(check_words::status_line(session->detail)));
+        }
+        // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
+        if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) thread_tail_.append(*suggestion_widget(session->suggested_note));
+        if (compacting) {
+            auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+            row->add_css_class("activity-line");
+            auto* spinner = Gtk::make_managed<Gtk::Spinner>();
+            spinner->start();
+            row->append(*spinner);
+            row->append(*dim_label("Compacting the conversation"));
+            thread_tail_.append(*row);
+        }
+    }
+    std::string asking;
+    if (controller_.approval) asking = controller_.approval->title + controller_.running_session;
+    for (const auto& item : controller_.background_waiting) asking += "|bg:" + item.second.approval->id;
+    if (asking != approval_shown_) {
+        approval_shown_ = asking;
+        clear(approval_slot_);
+        if (controller_.approval) approval_slot_.append(*approval_widget(*controller_.approval));
+        // A background run that needs an OK shows here too, named for the run when another session is in view.
+        size_t shown = 0;
+        for (const auto& [task, status] : controller_.background_waiting) {
+            if (++shown > 2) break;
+            approval_slot_.append(*background_approval_widget(task, status, status.session == session->id));
+        }
+    }
+}
+
+LiveView* MainWindow::live_view() {
+    for (TurnView& view : turn_views_) {
+        if (view.live) return view.live.get();
+    }
+    return nullptr;
+}
+
+void MainWindow::live_frame() {
+    if (LiveView* view = live_view(); view && controller_.running) view->update(controller_.live);
+    chat_.live_frame();
+}
+
+void MainWindow::live_tick() {
+    if (LiveView* view = live_view(); view && controller_.running) view->tick(controller_.live);
+    chat_.live_tick();
+}
+
+bool MainWindow::near_bottom() {
+    const auto adjustment = transcript_scroll_.get_vadjustment();
+    return adjustment->get_value() + adjustment->get_page_size() >= adjustment->get_upper() - 40;
+}
+
+void MainWindow::scroll_to_latest() {
+    const auto adjustment = transcript_scroll_.get_vadjustment();
+    scrolling_ = true;
+    adjustment->set_value(adjustment->get_upper() - adjustment->get_page_size());
+    scrolling_ = false;
+    pinned_ = true;
+    jump_.set_visible(false);
 }
 
 void MainWindow::refresh_composer() {

@@ -699,6 +699,7 @@ std::optional<CommandResult> Agent::verify_run(const Workspace& workspace, const
     const std::optional<std::string> command = verify_command(workspace);
     if (!command || !may_verify(session)) return std::nullopt;
     emit_({AgentEvent::Kind::Status, "Verifying", {}});
+    const std::string row = begin_check("Running the verify workflow");
     std::optional<CommandResult> result;
     try {
         result = shell::run(*command, workspace, session.permission == Permission::Auto, 120, cancel);
@@ -707,6 +708,7 @@ std::optional<CommandResult> Agent::verify_run(const Workspace& workspace, const
     } catch (const std::exception&) {
         // It could not be started: there is no result.
     }
+    end_check(nullptr, row, "Ran the verify workflow", result && result->exit_code == 0 ? "completed" : "failed");
     // Whatever the run left behind is not part of the request's changes.
     snapshot_ = snapshot::capture(workspace, snapshot_);
     return result;
@@ -843,14 +845,34 @@ const FollowUp* next_follow_up(const std::vector<FollowUp>& pending) {
 }
 }  // namespace
 
-void Agent::apply_reasoning(const std::string& level, ChatModel& model) {
+namespace {
+/// The client under role and turn-taking wrappers, when there is one.
+OpenAIClient* client_of(ChatModel& model) {
     ChatModel* inner = &model;
     for (int depth = 0; depth < 4; depth++) {
         if (auto* role = dynamic_cast<RoleModel*>(inner)) inner = &role->base();
         else if (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
         else break;
     }
-    if (auto* client = dynamic_cast<OpenAIClient*>(inner)) client->add_extra_body(chat::reasoning_body(level));
+    return dynamic_cast<OpenAIClient*>(inner);
+}
+}  // namespace
+
+void Agent::apply_reasoning(const std::string& level, ChatModel& model) {
+    OpenAIClient* client = client_of(model);
+    if (!client) return;
+    const json body = chat::reasoning_body(level);
+    client->add_extra_body(body);
+    // A level for every request replaces the planning-only choice.
+    if (!body.empty()) client->set_thinking_for_planning(false);
+}
+
+void Agent::apply_thinking(const std::string& choice, ChatModel& model) {
+    // "on" sends nothing: the server's own, with thinking available.
+    if (choice == "off") apply_reasoning("off", model);
+    else if (choice == "planning") {
+        if (OpenAIClient* client = client_of(model)) client->set_thinking_for_planning(true);
+    }
 }
 
 void Agent::run(Session& session, const std::string& request, const CancelToken& cancel) {
@@ -1208,7 +1230,16 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 store_.save(session);
                 return;
             }
-            DerivedPlan made = derived::prepare(input, *workspace, &model_, cancel, true);
+            emit_({AgentEvent::Kind::Status, "Planning checks", {}});
+            const std::string planning = begin_check("Planning checks");
+            DerivedPlan made;
+            try {
+                made = derived::prepare(input, *workspace, &model_, cancel, true);
+            } catch (...) {
+                end_check(&session, planning, "Planning checks", "failed");
+                throw;
+            }
+            end_check(&session, planning, made.checks.empty() ? "Planning checks" : "Planned " + std::to_string(made.checks.size()) + (made.checks.size() == 1 ? " check" : " checks"), "completed");
             if (!made.checks.empty()) {
                 session.messages.back().content += "\n\n" + made.brief();
                 session.turns.back().planned_checks = static_cast<int>(made.checks.size());
@@ -1228,7 +1259,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (compaction::full(session.prompt_tokens, window)) throw Error(compaction::kFullMessage);
             } else if (compaction::needed(session, window)) {
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
-                if (compaction::compact(session, model_, 6, cancel)) {
+                emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
+                const std::string compacting = begin_check("Compacting the conversation");
+                const bool compacted = compaction::compact(session, model_, 6, cancel);
+                end_check(&session, compacting, "Compacted the conversation", "completed");
+                if (compacted) {
                     session.turns.back().compactions++;
                     note(session, "compaction", "The conversation was summarized to make room.");
                     store_.save(session);
@@ -1238,7 +1273,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 else session.prompt_tokens = 0;
             }
             const std::vector<ToolSpec> sent = tool_groups::offered(offered, enabled_groups_);
-            ModelReply reply = model_.complete(session.messages, sent, [this](const std::string& text) { emit_({AgentEvent::Kind::Text, text, {}}); }, cancel);
+            ModelReply reply = ask_model(session, sent, cancel);
             // A call the model wrote as text instead of through the tool-call channel is recovered.
             if (reply.tool_calls.empty()) {
                 if (auto written = recover_tool_call(reply.text, sent)) {
@@ -1331,7 +1366,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 // Then the checks Mason worked out from the request itself. A failed one goes back to the model.
                 if (plan) {
                     emit_({AgentEvent::Kind::Status, "Checking the result", {}});
+                    const std::string checking = begin_check("Checking the result");
                     DerivedReceipt receipt{derived::verify(*plan, *workspace, true, cancel), plan->unverified(), repairs};
+                    end_check(&session, checking, "Checked the result", derived::passed(receipt) ? "completed" : "failed");
                     session.turns.back().checks = receipt;
                     report_progress(session);
                     if (!derived::passed(receipt) && repairs < kRepairLimit) {
@@ -1371,6 +1408,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 if (depth_ == 0 && session.permission == Permission::Auto && !session.ask_only && !reviewed && repairs < kRepairLimit && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
                     reviewed = true;
                     emit_({AgentEvent::Kind::Status, "Having the reviewer read the changes", {}});
+                    emit_({AgentEvent::Kind::ModelCallStarted, "reviewer", {}});
+                    const std::string reviewing = begin_check("Having the reviewer read the changes");
                     ReviewFindings found;
                     try {
                         const std::unique_ptr<RoleModel> chosen = reviewer_ ? nullptr : roles::reviewer(model_, &*workspace, store_.home());
@@ -1379,6 +1418,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         throw;
                     } catch (const std::exception&) {
                     }
+                    const size_t defects = found.comments.size();
+                    end_check(&session, reviewing, defects == 0 ? "The reviewer read the changes" : "The reviewer found " + std::to_string(defects) + (defects == 1 ? " defect" : " defects"),
+                              defects == 0 ? "completed" : "failed");
                     if (!found.comments.empty()) {
                         repairs++;
                         std::string listed;
@@ -2274,7 +2316,8 @@ std::string encode_base64(const std::string& bytes) {
 
 std::vector<std::string> RunProgress::strip() const {
     std::vector<std::string> parts;
-    parts.push_back("Mason caught " + std::to_string(caught));
+    // No zero counters: nothing caught yet says nothing.
+    if (caught > 0) parts.push_back("Mason caught " + std::to_string(caught));
     if (checks_total > 0 && checked) parts.push_back(std::to_string(checks_passed) + " of " + std::to_string(checks_total) + " checks pass");
     else if (checks_total > 0) parts.push_back(std::to_string(checks_total) + (checks_total == 1 ? " check planned" : " checks planned"));
     if (tokens_per_second > 0) {
@@ -2284,6 +2327,75 @@ std::vector<std::string> RunProgress::strip() const {
     }
     if (prompt_tokens > 0) parts.push_back(records::thousands(prompt_tokens) + (window > 0 ? " / " + context_label(window) : ""));
     return parts;
+}
+
+ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools, const CancelToken& cancel) {
+    Turn& turn = session.turns.back();
+    // An answer that went back for repair stays in the thread as text, before what comes next.
+    if (!turn.answer.empty()) {
+        turn.notes.push_back({"text", turn.answer, session.activities.size(), 0, ""});
+        turn.answer.clear();
+    }
+    emit_({AgentEvent::Kind::ModelCallStarted, "step", {}});
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> thinking_from, thinking_to;
+    const auto stop_thinking = [&] {
+        if (thinking_from && !thinking_to) thinking_to = Clock::now();
+    };
+    StreamSink sink;
+    sink.text = [&](const std::string& text) {
+        stop_thinking();
+        emit_({AgentEvent::Kind::Text, text, {}});
+    };
+    sink.reasoning = [&](const std::string& text) {
+        if (!thinking_from) thinking_from = Clock::now();
+        emit_({AgentEvent::Kind::Reasoning, text, {}});
+    };
+    sink.tool_call_started = [&](size_t index, const std::string& name) {
+        stop_thinking();
+        AgentEvent event{AgentEvent::Kind::ToolCallStarted, name, {}};
+        event.index = index;
+        emit_(event);
+    };
+    sink.tool_args = [&](size_t index, size_t bytes, size_t lines, const std::string& head) {
+        AgentEvent event{AgentEvent::Kind::ToolArgs, head, {}};
+        event.index = index;
+        event.bytes = bytes;
+        event.lines = lines;
+        emit_(event);
+    };
+    ModelReply reply = model_.stream(session.messages, tools, sink, cancel);
+    stop_thinking();
+    if (!trim(reply.reasoning).empty()) {
+        const int seconds = thinking_from ? static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(*thinking_to - *thinking_from).count()) : 0;
+        turn.notes.push_back({"thinking", utf8_length(reply.reasoning) > 20000 ? utf8_prefix(reply.reasoning, 20000) : reply.reasoning, session.activities.size(), std::max(1, seconds), ""});
+    }
+    // Text the model wrote before its tool calls is kept where it was shown, ahead of the steps it led to.
+    if (!reply.tool_calls.empty() && !trim(reply.text).empty()) turn.notes.push_back({"text", reply.text, session.activities.size(), 0, ""});
+    return reply;
+}
+
+std::string Agent::begin_check(const std::string& label) {
+    const std::string id = new_id();
+    checks_started_[id] = std::chrono::steady_clock::now();
+    AgentEvent event{AgentEvent::Kind::Check, label, {}};
+    event.id = id;
+    event.state = "running";
+    emit_(event);
+    return id;
+}
+
+void Agent::end_check(Session* session, const std::string& id, const std::string& label, const std::string& state) {
+    int seconds = 0;
+    if (const auto found = checks_started_.find(id); found != checks_started_.end()) {
+        seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - found->second).count());
+        checks_started_.erase(found);
+    }
+    AgentEvent event{AgentEvent::Kind::Check, label, {}};
+    event.id = id;
+    event.state = state;
+    emit_(event);
+    if (session && !session->turns.empty()) session->turns.back().notes.push_back({"check", label, session->activities.size(), seconds, state});
 }
 
 void Agent::report_progress(const Session& session) {

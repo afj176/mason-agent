@@ -202,6 +202,16 @@ struct TestProofResult {
 json test_proof_json(const TestProofResult& proof);
 TestProofResult test_proof_from_json(const json& saved);
 
+/// Something a request showed between its steps that is not an activity (docs/design/live-runs.md): what the model
+/// thought ("thinking"), text it wrote before a tool call ("text"), or a check Mason ran itself ("check"). `at` is the
+/// session activity index it came before, so the thread shows it in the same place after the run as during it.
+struct TurnNote {
+    std::string kind, text;
+    size_t at = 0;
+    int seconds = 0;
+    std::string state = "";  ///< For a check: "completed" or "failed".
+};
+
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
@@ -226,6 +236,8 @@ struct Turn {
     std::string started = "", finished = "";
     /// For-you-to-try items the user tried and said look right (docs/design/thread-first.md §3).
     std::vector<std::string> looked_right = {};
+    /// Thinking, text before tool calls and Mason's own checks, in the order they happened.
+    std::vector<TurnNote> notes = {};
 };
 
 /// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's
@@ -323,6 +335,13 @@ struct Session {
     /// The files the user kept or undid, one entry per file.
     std::vector<FileDecision> decisions = {};
 };
+
+/// A session nothing has happened in yet: "New session" with no request, activity, follow-up, comment or plan.
+bool untouched(const Session& session);
+/// The sidebar lists every session but an untouched one, which shows only while it is open on the session screen
+/// (`open_id`): leave the new-session screen without sending anything and its row goes away. The session stays on
+/// disk, and New session in that project opens it again.
+bool listed_in_sidebar(const Session& session, const std::string& open_id);
 
 json message_json(const ChatMessage& message);
 ChatMessage message_from_json(const json& item);

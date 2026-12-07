@@ -332,6 +332,7 @@ DerivedPlan prepare(const std::string& request, const Workspace& workspace, Chat
     for (size_t i = 0; i < plan.units.size(); i++) listed += (i ? "\n" : "") + std::to_string(i + 1) + ". " + plan.units[i];
     ModelReply reply;
     try {
+        const PlanningCall planning;  // Mason's own planning call: thinks with "On for planning only"
         reply = model->complete({{"system", kPlannerPrompt, {}, ""}, {"user", "Request:\n" + prose(request) + "\n\nRequirements:\n" + listed, {}, ""}}, {}, [](const std::string&) {}, cancel);
     } catch (const Cancelled&) {
         throw;
@@ -669,6 +670,7 @@ std::vector<CatalogItem> bind(const std::string& request, const std::vector<Cata
 std::optional<CatalogSpec> extract(const std::string& request, ChatModel& model, const CancelToken& cancel) {
     ModelReply reply;
     try {
+        const PlanningCall planning;
         reply = model.complete({{"system", kExtractPrompt, {}, ""}, {"user", request, {}, ""}}, {}, [](const std::string&) {}, cancel);
     } catch (const Cancelled&) {
         throw;
@@ -764,6 +766,7 @@ CatalogDesign design(const std::string& request, const CatalogSpec& spec, ChatMo
     for (const CatalogItem& item : spec.items) names_listed.push_back(item.name);
     ModelReply reply;
     try {
+        const PlanningCall planning;
         reply = model.complete({{"system", kDesignPrompt, {}, ""}, {"user", "Brief:\n" + request + "\n\nProducts, in order: " + join(names_listed, ", "), {}, ""}}, {}, [](const std::string&) {}, cancel);
     } catch (const Cancelled&) {
         throw;

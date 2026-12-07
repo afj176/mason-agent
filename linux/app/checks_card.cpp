@@ -202,28 +202,16 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
     button->set_halign(Gtk::Align::START);
     auto* inside = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     const bool open = worked_open_.count(turn.id) > 0;
-    if (live) {
-        auto* spinner = Gtk::make_managed<Gtk::Spinner>();
-        spinner->set_size_request(12, 12);
-        spinner->start();
-        inside->append(*spinner);
-    } else {
-        auto* chevron = Gtk::make_managed<Gtk::Image>();
-        chevron->set_from_icon_name(open ? "pan-down-symbolic" : "pan-end-symbolic");
-        chevron->set_pixel_size(12);
-        inside->append(*chevron);
-    }
-    std::string words;
-    const long long start = seconds_of(turn.started), end = live ? static_cast<long long>(std::time(nullptr)) : seconds_of(turn.finished);
+    // Only a finished turn has this line; while a run is live its items are open and the activity line is under them.
+    (void)live;
+    auto* chevron = Gtk::make_managed<Gtk::Image>();
+    chevron->set_from_icon_name(open ? "pan-down-symbolic" : "pan-end-symbolic");
+    chevron->set_pixel_size(12);
+    inside->append(*chevron);
+    const long long start = seconds_of(turn.started), end = seconds_of(turn.finished);
     const std::string took = start >= 0 && end >= start ? duration_words(end - start) : "";
-    if (live) {
-        words = "Working" + (took.empty() ? "" : " " + took);
-        const std::string doing = controller_.live_status.empty() ? "" : utf8_prefix(replace_all(controller_.live_status, "\n", " "), 80);
-        if (!doing.empty()) words += " · " + doing;
-    } else {
-        const std::string parts = worked_parts(turn, activities);
-        words = "Worked" + (took.empty() ? "" : " " + took) + (parts.empty() ? "" : " · " + parts);
-    }
+    const std::string parts = worked_parts(turn, activities);
+    const std::string words = "Worked" + (took.empty() ? "" : " " + took) + (parts.empty() ? "" : " · " + parts);
     auto* text = Gtk::make_managed<Gtk::Label>(words);
     text->set_ellipsize(Pango::EllipsizeMode::END);
     text->set_xalign(0);
@@ -234,20 +222,23 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
     const std::string id = turn.id;
     button->signal_clicked().connect([this, id] {
         if (!worked_open_.erase(id)) worked_open_.insert(id);
-        transcript_shown_.clear();
         Glib::signal_idle().connect_once([this] { refresh_transcript(); });
     });
     box->append(*button);
-    if (open && !activities.empty()) {
-        // Today's moments as compact rows, and the way to the full history.
+    if (open && (!activities.empty() || !turn.notes.empty())) {
+        // The items as they showed while the run was live (thinking, text, tool rows and checks), drawn by the same
+        // view, and the way to the full history.
         auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
         rows->add_css_class("worked-rows");
-        for (const Activity& activity : activities) rows->append(*activity_widget(activity));
+        live::Turn replayed = live::replay(turn, activities);
+        LiveView items(false);
+        items.update(replayed);
+        rows->append(items.widget());
         auto* moments = Gtk::make_managed<Gtk::Button>("Open in Moments");
         moments->add_css_class("flat");
         moments->add_css_class("link-button-small");
         moments->set_halign(Gtk::Align::START);
-        const std::string first = activities.front().id;
+        const std::string first = activities.empty() ? "" : activities.front().id;
         moments->signal_clicked().connect([this, first] { Glib::signal_idle().connect_once([this, first] { show_activity(first); }); });
         rows->append(*moments);
         box->append(*rows);
