@@ -4,11 +4,13 @@ Everything here works in the Windows, macOS and Linux apps. Where a feature is r
 
 ## Working on a project
 
-- **Sessions by project.** Add a folder and Mason keeps its sessions, files and changes together. Watch each step as it happens.
+- **One window.** The sidebar lists each project with its sessions, newest first, and your chats under **Chats**; a dot marks a session with something to review. The session opens in one centred conversation. Its steps fold into one line, such as `Worked 1m 12s · created 6 files · ran 1 command`, that opens to show each one.
+- **Sessions by project.** Add a folder and Mason keeps its sessions, files and changes together.
+- **When Mason changes files.** A chip under the message box sets it per session: **Ask before each edit** (you approve every file before it is written), **Review when done** (edits land, then you keep or undo each file) or **Keep automatically** (no review step; every run can be undone from its card). **Also commit after each run** is off unless you switch it on. `/changes ask|review|keep` and `/changes commit on|off` do the same.
 - **Permissions.** Sessions start read-only. Choose Review edits (approve each edit and command), Workspace edits, or Auto. `/permission` changes it.
 - **Auto runs in a sandbox.** Commands can only write inside the project, can't read credential folders such as `~/.ssh`, and have no network unless you turn it on with `/network ask`, and then each destination asks first.
 - **Approvals you can save.** **Always Allow…** remembers a command, folder or tool for the project. Saved rules are listed in Settings, where you can revoke them.
-- **Undo a whole request.** `/undo` puts back everything the last request changed, including files its commands created or deleted, and `/redo` reapplies it. Files you edited since are left alone.
+- **Undo a whole run.** **Undo run** on the result card, or `/undo`, puts back everything the last request changed, including files its commands created or deleted, and `/redo` reapplies it. Files you edited since are left alone.
 - **Queue and steer.** While Mason works, queue a follow-up for after it finishes, or steer it to stop and do something else next.
 - **Long sessions.** Older messages are summarized when the context fills, and the originals are kept. `/compact` does it now.
 - **Fork, export and import.** Start a new session from before an earlier request, or save a session to a file and open it in another project.
@@ -16,16 +18,27 @@ Everything here works in the Windows, macOS and Linux apps. Where a feature is r
 
 ## Checking the work
 
+- **One honest result card.** Each run ends with a card that says what was checked and how (by a test, in a browser), and what is **for you to try** because no check could prove it. The headline comes from the checks, never from the model saying it is done: **Ready to review**, **Kept N files**, **N checks failed** with what was expected and what was seen, or **Nothing changed**. Something for you to try never counts as failed.
+- **The review panel.** **Changes** opens beside the conversation with **Changes**, **Preview** and **Files**. Keep or undo each file, or undo one part of a file; **Keep all** and **Undo all** do every file. Nothing is final until you commit. Click a line number to comment on a line, then **Ask Mason to fix**; unsent comments go with your next message.
 - **Language servers.** After each edit, the language server for that file reports errors back to the model, so it fixes them before going on. `/languages` shows which languages are covered and installs a missing server.
 - **Your tests.** Name your test command in `mason.workflows.json` and Mason runs it before and after a request that changes files, then tells you whether it passes now, broke, or was already failing. A failure goes back to the model to fix.
 - **Pages in a real browser.** Mason can open a project page in a browser, click and type in it, and check it at phone and desktop widths. Write scenarios in `mason.acceptance.json` and ask Mason to verify them.
-- **Comments and review.** Pin a comment to a line in a diff and it goes with your next request. **Review** has the model read the session's changes and comment on them.
+- **A second opinion.** `/review changes` has the model read the session's changes and comment on them.
 
 ## Models
 
-- **Quick setup.** Checks your memory, installs llama.cpp and downloads a coding model that fits, after you confirm.
-- **Your models.** Lists the model files on your computer, what each can do for the agent and whether it fits in memory. Search and download from Hugging Face with `/models`.
-- **Other ways to connect.** Any OpenAI-compatible server on this computer, or Transformers weights through your own Python with PyTorch.
+The **Models** page has five tabs: **In use · Picks for this PC · Library · Discover · Engines**.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/models-dark.png"><img src="images/models-light.png" alt="The Models page on In use, before a model is loaded: the best model on this PC with a Load button, the jobs each model does, and this PC's memory, processor and llama.cpp"></picture>
+
+- **In use.** The loaded model, how much graphics memory it takes, and what it can do: what the model file and server declare, and what Mason's record of your own runs has proven. Below it, which model does each job (writes code, looks at pages, searches code, drafts ahead) and this PC's graphics card, memory, processor and llama.cpp.
+- **Picks for this PC.** Three picks (quick, balanced and most careful), read live from Hugging Face from publishers whose conversions are widely used, kept only if they declare tool calls, and sized to your memory with a 16k context. **Download and use** gets one and loads it.
+- **Mason's coding test.** The same small project every time, run on your PC with the normal agent loop: whether the model finished, how its tool calls went, which checks pass, and how fast. Your results count for more than any list. `/models test` runs it.
+- **Library and Discover.** Every model on your computer with its job, whether it fits and how your runs went; search and download from Hugging Face. `/models library` and `/models search` do the same.
+- **Engines.** llama.cpp, Transformers and the quantized runtime, and the model servers already running on this computer (`/models connections`). Any OpenAI-compatible server on this computer works, and Transformers weights run through your own Python with PyTorch.
+- **Ready means ready.** A model shows Ready only once it has really answered. A message you send while it loads waits and sends when it's ready.
+- **A newer llama.cpp.** Mason tells you when one is out for the llama.cpp it manages, and keeps the old build until the new one has answered. A model that needs a newer llama.cpp can't be picked by mistake: it offers **Update and load**.
+- **Quick setup.** `/models setup` checks your memory, installs llama.cpp and downloads a coding model that fits, after you confirm.
 - **More than one model.** Use a second model for reviews and one that can see pictures, and set temperature and similar options per model.
 
 ## Your setup
@@ -35,10 +48,14 @@ Everything here works in the Windows, macOS and Linux apps. Where a feature is r
 - **Tools.** Settings lists every tool the agent can use, by group, with a switch for each. `/tools` does the same in `mason`.
 - **The web.** The agent can read a page (`web_fetch`) and search DuckDuckGo (`web_search`). It asks before each new site, reads public HTTPS sites only, and never sends cookies or passwords. **Always** keeps a site for the project. `/network off` turns the web off.
 - **MCP servers.** Add a server on this computer and switch on the tools Mason may use. Every call asks first unless you saved a rule.
-- **Notes.** Short facts about the project, kept in the Notes tray under the request box (the Notes tab, Ctrl+Shift+N on Windows and Linux, ⌥⌘N on macOS, or `/note TEXT`). Mason reads every current note, up to 12, with each request. A note can be about a file; when that file changes it is not sent until you keep it again. After a request Mason may suggest one note for you to Remember or Dismiss.
-- **Themes.** Five theme families, each in light and dark, shared by the app and `mason`. Choose one in Appearance (the gear menu on Windows, Settings on macOS and Linux) or with `/theme`.
+- **Notes.** Short facts about the project, kept in the Notes tray (Ctrl+Shift+N on Windows and Linux, ⌥⌘N on macOS, or `/note TEXT`). Mason reads every current note, up to 12, with each request. A note can be about a file; when that file changes it is not sent until you keep it again. After a request Mason may suggest one note for you to Remember or Dismiss.
+- **Themes.** Five theme families, each in light and dark, shared by the app and `mason`. Choose one in Settings or with `/theme`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="images/themes-dark.png"><img src="images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
+
+## Updates
+
+- **A new Mason.** Mason checks GitHub once a day and offers a new version at the foot of the sidebar. **Update** downloads it, checks it against the published files, and installs it; Mason restarts and reopens your session, or waits until the run ends. **Install updates automatically** in Settings does it without asking. The Windows portable ZIP opens the release page instead. `/update` and `/update install` in `mason`.
 
 ## Beyond one request
 
