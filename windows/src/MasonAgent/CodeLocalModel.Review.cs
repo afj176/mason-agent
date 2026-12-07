@@ -14,7 +14,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
     {
         if (declaresVision is bool known) return known;
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, ct);
+        var server = await Server(client, ct);
         declaresVision = server.Vision;
         return server.Vision;
     }
@@ -24,7 +24,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
     public async Task<CodeVisualVerdict> JudgePage(string request, IReadOnlyList<string> unverified, DesktopFrame frame, CancellationToken ct)
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
-        var server = await client.ChatServer(profile, key, ct); Verify(server);
+        var server = await Server(client, ct); Verify(server);
         if (!server.Vision) throw new InvalidOperationException("The model's server does not declare image input.");
         var schema = Shape(("verdict", EnumOf("yes", "no", "unsure")), ("reason", Str(300)), ("missing", Str(300)));
         var messages = new[] { new AiMessage("system", CodeVisualCheck.System), new AiMessage("user", CodeVisualCheck.Prompt(request, unverified)) { Jpeg = frame.Image } };
@@ -39,7 +39,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
     public async Task<PixelDecision> See(string task,DesktopFrame frame,bool observeOnly,CancellationToken ct)
     {
         using var client=clientFactory?.Invoke()??new LocalAiClient();
-        var server=await client.ChatServer(profile,key,ct);Verify(server);
+        var server=await Server(client, ct);Verify(server);
         if(!server.Vision)throw new InvalidOperationException("The connected model does not report image support. Use accessible controls or connect a vision model with its projector.");
         var x=new{type="integer",minimum=0,maximum=frame.Width-1};
         var y=new{type="integer",minimum=0,maximum=frame.Height-1};
@@ -77,7 +77,7 @@ public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, 
     async Task<T> IsolatedDecision<T>(string system,object input,object schema,CancellationToken ct,bool planning=false)
     {
         using var client=clientFactory?.Invoke()??new LocalAiClient();
-        var server=await client.ChatServer(profile,key,ct);Verify(server);
+        var server=await Server(client, ct);Verify(server);
         var options=new ChatGenerationOptions{Temperature=0,TimeoutMinutes=2,Reasoning=planning?PlanningReasoning(profile,server):server.Reasoning?"off":"default",
             JsonOutput=server.Llama,ResponseSchema=server.Llama?JsonSerializer.SerializeToElement(schema):null};
         var messages=new[]{new AiMessage("system",system),new AiMessage("user",JsonSerializer.Serialize(input))};

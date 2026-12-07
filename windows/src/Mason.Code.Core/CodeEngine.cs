@@ -20,6 +20,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         session.Caught.Add(new(kind, activity, DateTimeOffset.UtcNow, detail.Length > 300 ? detail[..299] + "…" : detail));
     CancellationTokenSource? activeTurn;
     CodeSession? activeSession;
+    /// <summary>A structural change: the live turn reads new activities and replies first, then the host refreshes.
+    /// Streamed text never calls this; hosts read the live turn on their own frame tick (live-runs.md).</summary>
+    void Changed()
+    {
+        if (activeSession is { Live: { } live } session) live.Sync(session.Activities, session.Turns);
+        changed();
+    }
     /// <summary>The snapshot taken before the current request, the "before" of the test proof.</summary>
     Guid? requestStart;
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
@@ -34,7 +41,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (includeReview) session.ReviewComments.Clear();
         try{store.Save(session);}catch{session.PendingInput.Remove(message);session.ReviewComments.AddRange(review);throw;}
         if(steer)activeTurn.Cancel();
-        changed();
+        Changed();
     }
     public async Task Run(CodeSession session,string input,CancellationToken cancellation,bool includeReview = false)
     {
@@ -48,6 +55,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         CodeFollowUp? Next()=>session.PendingInput.FirstOrDefault(m=>m.Steer)??session.PendingInput.FirstOrDefault();
         var next=resumeQueue?Next()??throw new InvalidOperationException("The input queue is empty."):null;
         activeSession=session;
+        // The live turn: rows for thinking, text, tools and checks while this run works.
+        var live=new CodeLiveTurn(session.Activities.Count,session.Turns.Count);
+        session.Live=live;
+        var priorSink=CodeLive.Sink.Value; CodeLive.Sink.Value=live;
+        store.BeginRun();
         try{
             do{
                 using var turn=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -72,7 +84,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 next=Next();
                 if(next!=null && !next.Steer && session.State!="Completed")return;
             }while(next!=null);
-        }finally{session.RepairingFile=null;activeTurn=null;activeSession=null;}
+        }finally{
+            session.RepairingFile=null;activeTurn=null;
+            live.Sync(session.Activities,session.Turns);live.Finish();
+            activeSession=null;CodeLive.Sink.Value=priorSink;
+            // Saves during the run were written in the background; the run's end puts them on disk.
+            try{store.EndRun();}catch(Exception e) when(e is IOException or UnauthorizedAccessException or AggregateException){diagnostic?.Invoke(e);}
+        }
     }
     Guid? Snapshot(CodeSession session)
     {
@@ -146,7 +164,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             (session.Title, session.ViewerDismissed, session.Draft, session.State, session.Detail, session.Updated) = beforeSubmission;
             throw;
         }
-        changed();
+        Changed();
         int sourceHandoffs = 0;
         string? failedSourceCheck = null;
         int repairs = 0, completionCorrections = 0, repeatedActions = 0, pathErrors = 0, visualHandBacks = 0;
@@ -208,7 +226,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             // A helper works to the parent's request; its own check is in its task, so it plans no acceptance checks of its own.
             if (session.Mode == "build" && session.EditScope == null)
             {
-                session.Detail = "Defining acceptance checks for the request"; changed();
+                session.Detail = "Defining acceptance checks for the request"; Changed();
                 var previousTurn = newTask?null:session.Turns.Take(session.Turns.Count - 1).LastOrDefault(t => t.Acceptance != null);
                 var previous=previousTurn?.Acceptance;
                 bool resume = CodeAcceptance.IsContinuation(input);
@@ -261,7 +279,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             for (int step = 0; step < session.ActionLimit; step++)
             {
-                cancellation.ThrowIfCancellationRequested(); session.Detail = "Working · Preparing the next response"; changed();
+                cancellation.ThrowIfCancellationRequested(); session.Detail = "Working · Preparing the next response"; Changed();
                 var available=new HashSet<string>(CodeSchema.Available(session));
                 available.UnionWith(services.Enabled);
                 var activePolicy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root);
@@ -294,7 +312,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (session.RepairingFile != repairPage?.Path)
                 {
                     session.RepairingFile = repairPage?.Path;
-                    changed();
+                    Changed();
                 }
                 var system = WorkspacePrompt(session, listing, instructions, available, conflictedFiles);
                 if (session.EditScope is { } helperFiles) system = system with { Content = system.Content + "\n" + CodeHelpers.SystemNote(helperFiles) };
@@ -355,7 +373,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (revisitRead)
                     system = system with { Content = system.Content + "\nThe previous two reads returned identical evidence. That tool is paused for this response. If the request is satisfied, return your final answer now. Otherwise take the next distinct action needed for the user's request." };
                 var checkpointBefore = session.Checkpoints.LastOrDefault();
-                var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; changed(); }, cancellation);
+                var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation);
                 // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
                 if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore))
                 {
@@ -372,7 +390,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var quickFix=repairPage!=null && acceptance!=null && session.Permission==CodePermission.Auto && createdFiles.Contains(repairPage.Path) &&
                         session.Changes.Any(c=>c.Path==repairPage.Path && c.AfterHash==repairPage.Sha256 && !c.Restored)
                         ? CodeJavaScriptRepair.ForGeneratedFile(repairPage,acceptance.Results) : null;
-                    action = quickFix ?? await model.Next(messages, text => { session.LiveMessage = text; changed(); }, cancellation);
+                    if (quickFix == null) session.Live?.ModelCallStarted("step");
+                    try { action = quickFix ?? await model.Next(messages, text => session.LiveMessage = text, cancellation); }
+                    finally { if (quickFix == null) session.Live?.ModelCallEnded("step"); }
                     cancellation.ThrowIfCancellationRequested();
                     if (action.Tool == "ask_user") question = ReadQuestion(action.Arguments);
                 }
@@ -457,7 +477,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     }
                     if (acceptance != null)
                     {
-                        session.Detail = "Verifying requested features"; changed();
+                        session.Detail = "Verifying requested features"; Changed();
                         var proof = new CodeActivity { Tool = "acceptance_checks", State = "Running" };
                         session.Activities.Add(proof); turn.ActivityCount++; Save();
                         if (browserApproved == null && session.Permission is CodePermission.WorkspaceEdits or CodePermission.ReviewEdits &&
@@ -830,7 +850,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     try { var run = await services.Workflow(name, ct); return new(run.ExitCode, run.Output, false, run.Truncated); }
                     catch (TimeoutException) { return new(-1, "", true); }
                 },
-                Progress = text => { session.Detail = text; changed(); }
+                Progress = text => { session.Detail = text; Changed(); }
             };
             try
             {
@@ -945,7 +965,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             var pages=plan.Checks.Where(c=>c.Kind.StartsWith("browser_")).GroupBy(c=>(c.Path,c.Application))
                 .Where(g=>g.Any(c=>c.Kind!="browser_canvas")).Select(g=>g.Key).ToArray();
             if(pages.Length==0)return;
-            session.Detail="Independent browser review";changed();
+            session.Detail="Independent browser review";Changed();
             var activity=new CodeActivity{Tool="independent_review",State="Running"};session.Activities.Add(activity);Save();
             try{
                 var request=System.Text.RegularExpressions.Regex.Replace(plan.Request,@"(?ms)^```mason\.acceptance\.json\s*.*?^```[^\S\r\n]*","");
@@ -997,7 +1017,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(judgeName==null){
                     plan.VisualVerdict="skipped";look.State="Completed";look.Result=CodeVisualCheck.NoJudge;return;
                 }
-                session.Detail="Looking at the page · "+judgeName;changed();
+                session.Detail="Looking at the page · "+judgeName;Changed();
                 var frame=await CodeBrowserVerification.CaptureVerifiedState(scope,observed,cancellation);
                 var folder=Path.Combine(store.Root,"visual-reviews",session.Id.ToString("N"));Directory.CreateDirectory(folder);
                 var screenshot=Path.Combine(folder,look.Id.ToString("N")+".jpg");
@@ -1082,7 +1102,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             .Select(r=>r.Detail).Distinct()).Trim()+"\nAcceptance steps\n"+string.Join("\n",plan.Checks.Where(c=>c.Steps?.Length>0)
             .Select(CodeAcceptance.Describe)),10000);
         static string Clip(string s,int max)=>s.Length<=max?s:s[..max]+"…";
-        void Save() { session.Updated = DateTimeOffset.UtcNow; store.Save(session); changed(); }
+        void Save() { session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); }
     }
     public async Task Compact(CodeSession session, CancellationToken cancellation)
     {
@@ -1096,12 +1116,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         try
         {
             if (session.Messages.Count == 0) throw new InvalidOperationException("There is no coding history to compact yet.");
-            _ = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; changed(); }, cancellation, force: true);
+            _ = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation, force: true);
             session.State = previousState; session.Detail = previousDetail; Save();
         }
         catch (OperationCanceledException) { session.State = previousState; session.Detail = "Compaction stopped · history and previous checkpoints retained"; Save(); }
         catch (Exception error) { session.State = previousState; session.Detail = error.Message; Save(); }
-        void Save() { session.Updated = DateTimeOffset.UtcNow; store.Save(session); changed(); }
+        void Save() { session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); }
     }
     /// <summary>Two identical calls in a row returned the same result, and neither was a poll that waited for its job.</summary>
     internal static bool Looping(List<(string Result, bool Waited)> streak) =>
@@ -1231,7 +1251,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(services.WebDenied.Contains(host))return false;
                     if(services.WebAllowed.Contains(host))return true;
                     if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host)){services.WebAllowed.Add(host);return true;}
-                    session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);changed();
+                    session.State="Awaiting review";session.Detail="Review required · internet";store.Save(session);Changed();
                     bool allowed=await approve(new("network","Allow Mason to read "+host+"?",(tool=="web_search"?"web_search":"web_fetch")+" reads public pages from "+host+" over HTTPS. Nothing on this computer or your local network is reachable. Once allows it for this request; Always adds it to this project's allowed hosts."){Subject=host},token);
                     token.ThrowIfCancellationRequested();session.State="Running";
                     (allowed?services.WebAllowed:services.WebDenied).Add(host);
@@ -1317,7 +1337,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // The page's scripts run in isolated offline Edge, outside the command sandbox, so outside Auto it is asked about first.
                 if (session.Permission != CodePermission.Auto || session.Mode != "build")
                     await Review(new(tool, "Check " + page + " in a browser?", "Opens " + page + " in an offline headless Edge with a fresh profile and carries out " + steps.Length + (steps.Length == 1 ? " step" : " steps") + ". Nothing outside this project is reachable from the page.") { Subject = page });
-                session.Detail = "Checking " + page + " in a browser"; changed();
+                session.Detail = "Checking " + page + " in a browser"; Changed();
                 var checkedPage = await CodePageCheck.Run(scope, page, steps, ct);
                 // Mason's own page checks count on the result card: one row per page, the newest result wins.
                 CodePageResult.Record(session.Turns.LastOrDefault(t => t.Role == "user"), CodePageResult.From(scope.Relative(scope.Resolve(page)), steps, checkedPage));
@@ -1437,8 +1457,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000) throw new ArgumentException("Command arguments exceed the resource bound.");
                 activity.Authorization = session.Permission == CodePermission.Auto ? "Auto · Windows LPAC workspace sandbox · "+(session.Network==CodeNetworkMode.Ask?"network asks per destination":"network offline") : "Review required";
                 if (session.Permission != CodePermission.Auto) await Review(new(tool, CodeCommand.CommandLine(executable, arguments), "Working directory: " + directory + "\n\nRuns with your Windows account and inherited environment. Workspace file restrictions do not isolate this command. Deadline: 120 seconds. Interactive input is unavailable."){Subject=tool=="run_shell"?S(a,"command").Trim():CodeCommand.CommandLine(executable, arguments)});
-                ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); changed();
-                if (session.Permission == CodePermission.Auto) { session.Detail = "Preparing isolated Auto command · workspace writes only"; changed(); }
+                ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); Changed();
+                if (session.Permission == CodePermission.Auto) { session.Detail = "Preparing isolated Auto command · workspace writes only"; Changed(); }
                 var context=SynchronizationContext.Current;
                 async Task<bool> NetworkApproval(string host,CancellationToken token)
                 {
@@ -1446,9 +1466,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host))return true;
                     async Task<bool> Ask()
                     {
-                        session.State="Awaiting review";session.Detail="Network access · "+host+":443";store.Save(session);changed();
+                        session.State="Awaiting review";session.Detail="Network access · "+host+":443";store.Save(session);Changed();
                         try{return await approve(new("network", "Allow "+host+":443 for this command?",CodeCommand.CommandLine(executable,arguments)+"\n\nThe command remains inside the workspace sandbox. This allows sending data to this destination for this command only; it does not grant access to other hosts, local services or files."),token);}
-                        finally{session.State="Running";session.Detail="Running sandboxed command";changed();}
+                        finally{session.State="Running";session.Detail="Running sandboxed command";Changed();}
                     }
                     if(context==null)return await Ask();
                     var completion=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1481,7 +1501,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(CodeApprovalRules.Match(CodeApprovalRules.Load(store.SettingsRoot,scope.Root),request.Tool,request.RuleSubject) is {} rule)allowed=rule.Allow;
                 else
                 {
-                    session.State="Awaiting review";session.Detail="Review required · language server";store.Save(session);changed();
+                    session.State="Awaiting review";session.Detail="Review required · language server";store.Save(session);Changed();
                     allowed=await approve(request,ct);ct.ThrowIfCancellationRequested();session.State="Running";
                 }
                 languages.Answers[server.Name]=allowed;
@@ -1500,7 +1520,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!rule.Allow)throw new UnauthorizedAccessException("A saved project rule denies this operation. Do not retry it; ask the user if it is required.");
                 return;
             }
-            session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); changed();
+            session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
             bool allowed = await approve(request, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
             activity.Authorization = allowed ? "Allowed once" : "Declined";
             if (!allowed) throw new UnauthorizedAccessException("The user declined this operation. Do not repeat it without new user instructions.");

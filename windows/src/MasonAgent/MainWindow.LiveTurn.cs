@@ -1,0 +1,195 @@
+using Mason.Code;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+
+namespace Mason;
+
+/// <summary>
+/// The live turn on screen (live-runs.md). Each item of a <see cref="CodeLiveTurn"/> gets one row, created once and then
+/// updated in place: thinking as a collapsed "Thinking · 12s" row, text as append-only Markdown (closed blocks are
+/// frozen, only the open tail is re-parsed), tool and check rows with a spinner, their words and their time. Nothing
+/// here is cleared or rebuilt while the run streams.
+/// </summary>
+public sealed partial class MainWindow
+{
+    /// <summary>How often the live views rebuilt a container (should stay 0 while streaming) and how many rows they made.</summary>
+    internal static class LiveStats { public static int ThreadRebuilds, RowsCreated, TailRenders, Flushes; }
+
+    sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Action<Guid>? openActivity = null)
+    {
+        public StackPanel Panel { get; } = new() { Spacing = 14 };
+        readonly Dictionary<int, Action<CodeLiveView>> rows = [];
+        readonly Dictionary<int, LiveText> texts = [];
+        public long Version = -1;
+        /// <summary>The streamed text item that became reply <paramref name="turn"/>, so the finished thread reuses it in place.</summary>
+        public FrameworkElement? TextFor(int turn)
+        {
+            var view = texts.Values.FirstOrDefault(t => t.Turn == turn && t.Done)?.View;
+            // Handed over to the finished thread: it leaves the live panel first, so it can be placed in the reply.
+            if (view?.Parent is Panel parent) parent.Children.Remove(view);
+            return view;
+        }
+
+        public void Update(IReadOnlyList<CodeLiveView> items)
+        {
+            LiveStats.Flushes++;
+            foreach (var item in items)
+            {
+                if (!rows.TryGetValue(item.Id, out var update))
+                {
+                    FrameworkElement view;
+                    (view, update) = item.Kind switch
+                    {
+                        CodeLiveKind.Thinking => Thinking(),
+                        CodeLiveKind.Text => TextRow(item.Id),
+                        CodeLiveKind.Ready => ToolRow(null),
+                        _ => ToolRow(item.Activity)
+                    };
+                    LiveStats.RowsCreated++;
+                    rows[item.Id] = update; Panel.Children.Add(view); Fluent.Appear(view);
+                }
+                update(item);
+            }
+        }
+
+        (FrameworkElement, Action<CodeLiveView>) Thinking()
+        {
+            var chevron = Glyph("", 10);
+            var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
+            var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0), Visibility = Visibility.Collapsed };
+            string shown = ""; string latest = "";
+            button.Click += (_, _) =>
+            {
+                bool open = words.Visibility != Visibility.Visible;
+                words.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chevron.Glyph = open ? "" : "";
+                if (open && shown != latest) { words.Text = latest; shown = latest; }
+            };
+            var stack = new StackPanel(); stack.Children.Add(button); stack.Children.Add(words);
+            return (stack, item =>
+            {
+                if (label.Text != item.Caption) { label.Text = item.Caption; AutomationProperties.SetName(button, item.Caption + ". Show the thinking"); }
+                latest = item.Text;
+                // Reasoning text is only laid out while the row is open.
+                if (words.Visibility == Visibility.Visible && shown != latest) { words.Text = latest; shown = latest; }
+            });
+        }
+
+        (FrameworkElement, Action<CodeLiveView>) TextRow(int id)
+        {
+            var text = new LiveText(markdown); texts[id] = text;
+            return (text.View, item => text.Update(item.Text, item.Done, item.TurnIndex));
+        }
+
+        (FrameworkElement, Action<CodeLiveView>) ToolRow(Guid? activity)
+        {
+            var ring = new ProgressRing { Width = 14, Height = 14, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+            var mark = new FontIcon { FontSize = 12, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+            var icon = new Grid { Width = 16 }; icon.Children.Add(ring); icon.Children.Add(mark);
+            var label = new TextBlock { FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
+            // Tabular time at a fixed width, so the row does not shift as it ticks.
+            var time = new TextBlock { Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center, MinWidth = 44, TextAlignment = TextAlignment.Right, FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI") };
+            var grid = new Grid { ColumnSpacing = 8, MinHeight = 24 };
+            foreach (var width in new[] { GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto }) grid.ColumnDefinitions.Add(new() { Width = width });
+            Grid.SetColumn(label, 1); Grid.SetColumn(time, 2);
+            grid.Children.Add(icon); grid.Children.Add(label); grid.Children.Add(time);
+            FrameworkElement view = grid;
+            if (activity is { } id && openActivity != null)
+            {
+                var button = new Button { Content = grid, Style = Token("MasonQuietButton"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(4, 2, 4, 2) };
+                button.Click += (_, _) => openActivity(id); view = button;
+            }
+            bool wasDone = false; string lastLabel = "", lastTime = "";
+            return (view, item =>
+            {
+                if (item.Kind == CodeLiveKind.Ready && item.Done) { view.Visibility = Visibility.Collapsed; return; }
+                string words = item.Kind == CodeLiveKind.Ready ? "Getting ready" : item.Label;
+                if (words != lastLabel) { label.Text = words; lastLabel = words; AutomationProperties.SetName(view, words); }
+                string clock = CodeLiveTurn.Elapsed(item.Seconds);
+                if (clock != lastTime) { time.Text = clock; lastTime = clock; }
+                if (item.Done && !wasDone)
+                {
+                    wasDone = true; ring.IsActive = false; ring.Visibility = Visibility.Collapsed; mark.Visibility = Visibility.Visible;
+                    mark.Glyph = item.Failed ? "" : "";
+                    mark.Foreground = item.Failed ? (Brush)Application.Current.Resources["SystemFillColorCriticalBrush"] : (Brush)Application.Current.Resources["SystemFillColorSuccessBrush"];
+                }
+            });
+        }
+    }
+
+    /// <summary>
+    /// Append-only Markdown: the text is cut at closed blocks (CodeStreamText.BlockBoundary). Each closed segment is
+    /// rendered once and never touched again; only the open tail is re-rendered on a flush. A table in the tail is shown
+    /// as its plain lines until it closes, then laid out once.
+    /// </summary>
+    sealed class LiveText(Func<string, FrameworkElement> markdown)
+    {
+        public StackPanel View { get; } = new() { Spacing = 13 };
+        int frozen; string tail = ""; FrameworkElement? tailView; public int? Turn; public bool Done;
+        public void Update(string text, bool done, int? turn)
+        {
+            Turn ??= turn;
+            if (Done) return;
+            int boundary = done ? text.Length : CodeStreamText.BlockBoundary(text);
+            if (boundary > frozen)
+            {
+                if (tailView != null) { View.Children.Remove(tailView); tailView = null; tail = ""; }
+                var segment = text[frozen..boundary];
+                if (segment.Trim().Length > 0) View.Children.Add(markdown(segment));
+                frozen = boundary;
+            }
+            var open = text[frozen..];
+            if (open != tail)
+            {
+                tail = open; LiveStats.TailRenders++;
+                FrameworkElement next = open.Trim().Length == 0 ? new Border() : CodeStreamText.OpenTable(open)
+                    ? new TextBlock { Text = open.TrimEnd(), FontSize = 13, LineHeight = 20, Opacity = .8, TextWrapping = TextWrapping.Wrap, FontFamily = new FontFamily("Cascadia Mono, Consolas") }
+                    : markdown(open);
+                if (tailView != null) { int at = View.Children.IndexOf(tailView); View.Children[at] = next; }
+                else View.Children.Add(next);
+                tailView = next;
+            }
+            if (done) { Done = true; tailView = null; }
+        }
+    }
+
+    /// <summary>Keeps a panel's children equal to <paramref name="desired"/> without clearing it: the shared prefix stays,
+    /// only the rest is replaced. Returns how many children were removed.</summary>
+    static int SyncChildren(Panel panel, IReadOnlyList<UIElement> desired)
+    {
+        var children = panel.Children; int same = 0;
+        while (same < children.Count && same < desired.Count && ReferenceEquals(children[same], desired[same])) same++;
+        int removed = children.Count - same;
+        for (int i = children.Count - 1; i >= same; i--) children.RemoveAt(i);
+        for (int i = same; i < desired.Count; i++)
+        {
+            if (desired[i] is FrameworkElement { Parent: Panel other } && other != panel) other.Children.Remove(desired[i]);
+            children.Add(desired[i]);
+        }
+        if (same == 0 && removed > 1) LiveStats.ThreadRebuilds++;
+        return removed;
+    }
+
+    /// <summary>A finished reply's "Thought for 8s" line: folded, opening to the reasoning.</summary>
+    static FrameworkElement ThoughtRow(string caption, string reasoning)
+    {
+        var chevron = Glyph("", 10);
+        var label = new TextBlock { Text = caption, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
+        AutomationProperties.SetName(button, caption + ". Show the thinking");
+        var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0), Visibility = Visibility.Collapsed };
+        button.Click += (_, _) =>
+        {
+            bool open = words.Visibility != Visibility.Visible;
+            if (open && words.Text.Length == 0) words.Text = reasoning;
+            words.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chevron.Glyph = open ? "" : "";
+        };
+        var stack = new StackPanel(); stack.Children.Add(button); stack.Children.Add(words);
+        return stack;
+    }
+
+    /// <summary>Runs on the UI thread: directly when already there, otherwise queued.</summary>
+    void OnUi(Action action) { if (DispatcherQueue.HasThreadAccess) action(); else DispatcherQueue.TryEnqueue(() => action()); }
+}

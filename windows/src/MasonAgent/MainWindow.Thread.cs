@@ -26,7 +26,7 @@ public sealed partial class MainWindow
     /// One folded 28 px line, "Worked 1m 12s · created 6 files · ran 1 command · checked in a browser". Opening it lists the
     /// run's moments as compact rows; each opens that moment.
     /// </summary>
-    static FrameworkElement WorkedLine(IReadOnlyList<CodeActivity> items, int offset, Action<int> openMoment)
+    static FrameworkElement WorkedLine(IReadOnlyList<CodeActivity> items, int offset, Action<int> openMoment, bool startOpen = false, Action<bool>? toggled = null)
     {
         var summary = Words.Worked(items);
         var chevron = Glyph("", 10);
@@ -56,7 +56,9 @@ public sealed partial class MainWindow
             bool show = moments.Visibility != Visibility.Visible;
             moments.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             chevron.Glyph = show ? "" : "";
+            toggled?.Invoke(show);
         };
+        if (startOpen) { moments.Visibility = Visibility.Visible; chevron.Glyph = ""; }
         var stack = new StackPanel();
         stack.Children.Add(button); stack.Children.Add(moments);
         return stack;

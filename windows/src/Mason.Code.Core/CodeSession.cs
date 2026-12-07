@@ -262,6 +262,8 @@ public sealed class CodeSession
     [JsonIgnore] public CodeSession? HelperParent { get; set; }
     [JsonIgnore] public CodeHelperRun? HelperRun { get; set; }
     [JsonIgnore] public string LiveMessage { get; set; } = "";
+    /// <summary>The run in progress, as live rows (live-runs.md). Not saved: a finished turn renders from messages and activities.</summary>
+    [JsonIgnore] public CodeLiveTurn? Live { get; set; }
     [JsonIgnore] public CodeDesktop? Desktop {get;set;}
     public override string ToString() => Title;
     /// <summary>B3: copies what a background worker's run wrote (its journal) into this mirrored session. The viewer
@@ -332,11 +334,59 @@ public sealed partial class CodeStore : IDisposable
         var data = JsonSerializer.SerializeToUtf8Bytes(session, Json);
         if (data.Length > 24 * 1024 * 1024) throw new InvalidDataException("Session storage exceeds 24 MiB. Start a new session; the previous snapshot is retained.");
         var path = System.IO.Path.Combine(directory, session.Id.ToString("N") + ".json");
+        lock (writes)
+        {
+            if (writeFailure is { } failed) { writeFailure = null; throw new IOException("Saving the session failed: " + failed.Message, failed); }
+            if (runs > 0)
+            {
+                // During a run (live-runs.md) the snapshot is taken here, on the caller's thread, and written in the
+                // background, newest wins; the run's end writes it through to disk (EndRun).
+                pending[path] = data;
+                if (!draining) { draining = true; writer = Task.Run(Drain); }
+                return;
+            }
+        }
         WriteSnapshot(path,data);
     }
-    static void WriteSnapshot(string path,byte[] data)
+    readonly object writes = new();
+    readonly Dictionary<string, byte[]> pending = [];
+    readonly HashSet<string> unsynced = [];
+    Task writer = Task.CompletedTask; bool draining; int runs; Exception? writeFailure;
+    /// <summary>A run starts: saves are written in the background without waiting for the disk.</summary>
+    public void BeginRun() { lock (writes) runs++; }
+    /// <summary>A run ends: pending saves are written and flushed to disk.</summary>
+    public void EndRun() { lock (writes) runs = Math.Max(0, runs - 1); Flush(); }
+    void Drain()
     {
-        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { file.Write(data); file.Flush(true); }
+        while (true)
+        {
+            string path; byte[] data;
+            lock (writes)
+            {
+                if (pending.Count == 0) { draining = false; return; }
+                (path, data) = pending.First(); pending.Remove(path);
+            }
+            try { WriteSnapshot(path, data, durable: false); lock (writes) unsynced.Add(path); }
+            catch (Exception error) { lock (writes) writeFailure = error; }
+        }
+    }
+    /// <summary>Waits for background saves and flushes what they wrote to disk.</summary>
+    public void Flush()
+    {
+        while (true)
+        {
+            Task wait;
+            lock (writes) { if (!draining && pending.Count == 0) break; wait = writer; }
+            wait.Wait();
+        }
+        string[] written; lock (writes) { written = unsynced.ToArray(); unsynced.Clear(); }
+        foreach (var path in written)
+            try { using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite); RandomAccess.FlushToDisk(handle); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+    static void WriteSnapshot(string path,byte[] data,bool durable=true)
+    {
+        using (var file = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None)) { file.Write(data); file.Flush(durable); }
         for(int attempt=0;;attempt++)
         {
             try { File.Move(path+".tmp",path,true);break; }
@@ -359,11 +409,13 @@ public sealed partial class CodeStore : IDisposable
         // A blocked catalog must never leave the UI holding a deleted session.
         try{if(affected.Length>0)SaveProjects();}
         catch{foreach(var project in affected)project.LastSessionId=id;throw;}
+        lock (writes) pending.Remove(path);
+        Flush();
         File.Delete(path + ".tmp"); File.Delete(path);
         deleted.Add(id); Sessions.Remove(session);
         return true;
     }
-    public void Dispose() => owner.Dispose();
+    public void Dispose() { try { Flush(); } finally { owner.Dispose(); } }
 }
 
 public sealed record CodeAction(string Message, string? Tool, JsonElement Arguments)

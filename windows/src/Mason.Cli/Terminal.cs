@@ -59,22 +59,51 @@ internal static class Term
     public const string Green = "\x1b[38;2;120;200;140m", Red = "\x1b[38;2;240;120;120m", Yellow = "\x1b[38;2;230;190;110m", Cyan = "\x1b[38;2;130;190;220m";
     public static string Paint(string style, string text) => Styled && text.Length > 0 ? style + text + Reset : text;
 
+    // Each redraw is one write (live-runs.md): the text is built first, wrapped in synchronized output so the terminal
+    // paints it at once, then written to the console in a single call. No clear-then-draw flashes between writes.
+    const string BeginFrame = "\x1b[?2026h", EndFrame = "\x1b[?2026l";
+    static Stream? raw;
+    static void Emit(StringBuilder frame)
+    {
+        if (frame.Length == 0) return;
+        if (!Ansi) { Console.Out.Write(frame.ToString()); Console.Out.Flush(); return; }
+        Console.Out.Flush();
+        raw ??= Console.OpenStandardOutput();
+        var bytes = Encoding.UTF8.GetBytes(BeginFrame + frame + EndFrame);
+        raw.Write(bytes, 0, bytes.Length); raw.Flush();
+    }
+    static void Erase(StringBuilder frame) { if (status.Length > 0) frame.Append("\r\x1b[2K"); }
+    static void Draw(StringBuilder frame) { if (status.Length > 0) frame.Append(Styled ? Dim + status + Reset : status); }
+    static string NewLine => Ansi ? "\r\n" : Environment.NewLine;
+
     /// <summary>Writes complete lines above the status line.</summary>
     public static void Line(string text = "")
     {
         lock (Gate)
         {
-            Erase();
-            Console.Out.WriteLine(text);
-            Draw();
+            var frame = new StringBuilder(); Erase(frame);
+            frame.Append(text).Append(NewLine);
+            Draw(frame); Emit(frame);
+        }
+    }
+    /// <summary>Writes several complete lines above the status line in one write.</summary>
+    public static void Lines(IEnumerable<string> lines)
+    {
+        lock (Gate)
+        {
+            var frame = new StringBuilder(); Erase(frame);
+            foreach (var line in lines) frame.Append(line).Append(NewLine);
+            Draw(frame); Emit(frame);
         }
     }
     /// <summary>Writes text without a newline; the status line must be cleared by the caller's flow (prompts).</summary>
     public static void Write(string text)
     {
-        lock (Gate) { Erase(); status = ""; Console.Out.Write(text); Console.Out.Flush(); }
+        lock (Gate) { var frame = new StringBuilder(); Erase(frame); status = ""; frame.Append(text); Emit(frame); }
     }
-    /// <summary>Replaces the transient status line. An empty value removes it. Ignored when output is not a terminal.</summary>
+    /// <summary>Text straight through as it arrives, for output that is not a terminal.</summary>
+    public static void Raw(string text) { lock (Gate) { Console.Out.Write(text); Console.Out.Flush(); } }
+    /// <summary>Replaces the transient status line. An empty value removes it. Ignored when output is not a terminal; redrawn only when it changes.</summary>
     public static void Status(string text)
     {
         if (!Ansi) return;
@@ -82,7 +111,24 @@ internal static class Term
         {
             text = Clip(text.ReplaceLineEndings(" "), Width - 1);
             if (text == status) return;
-            Erase(); status = text; Draw();
+            var frame = new StringBuilder(); Erase(frame);
+            status = text; Draw(frame); Emit(frame);
+        }
+    }
+    /// <summary>The spinner at about 8 frames a second, from the clock rather than a frame counter.</summary>
+    public static string Spinner => "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[(int)(Environment.TickCount64 / 125 % 10)].ToString();
+    /// <summary>Elapsed time at a fixed width, so the line does not shift as it ticks.</summary>
+    public static string Clock(double seconds) { int s = Math.Max(0, (int)seconds); return (s < 60 ? s + "s" : $"{s / 60}m{s % 60:00}s").PadLeft(6); }
+    static bool cursorHidden, hooked;
+    /// <summary>Hides the cursor while a run draws, and shows it again after (also on exit).</summary>
+    public static void Cursor(bool visible)
+    {
+        if (!Ansi) return;
+        lock (Gate)
+        {
+            if (cursorHidden == !visible) return;
+            if (!visible && !hooked) { hooked = true; AppDomain.CurrentDomain.ProcessExit += (_, _) => Cursor(true); Console.CancelKeyPress += (_, _) => Cursor(true); }
+            cursorHidden = !visible; Emit(new StringBuilder(visible ? "\x1b[?25h" : "\x1b[?25l"));
         }
     }
     /// <summary>Draws a block of lines, replacing the block of <paramref name="previous"/> lines drawn just above. Returns its height. Needs <see cref="Ansi"/>.</summary>
@@ -90,14 +136,12 @@ internal static class Term
     {
         lock (Gate)
         {
-            Erase();
-            var output = Console.Out;
-            if (previous > 0) output.Write($"\x1b[{previous}A");
-            foreach (var line in lines) { output.Write("\r\x1b[2K"); output.WriteLine(line); }
-            for (int i = lines.Count; i < previous; i++) output.Write("\r\x1b[2K\n");
-            if (previous > lines.Count) output.Write($"\x1b[{previous - lines.Count}A");
-            output.Flush();
-            Draw();
+            var frame = new StringBuilder(); Erase(frame);
+            if (previous > 0) frame.Append($"\x1b[{previous}A");
+            foreach (var line in lines) frame.Append("\r\x1b[2K").Append(line).Append("\r\n");
+            for (int i = lines.Count; i < previous; i++) frame.Append("\r\x1b[2K\n");
+            if (previous > lines.Count) frame.Append($"\x1b[{previous - lines.Count}A");
+            Draw(frame); Emit(frame);
             return lines.Count;
         }
     }
@@ -127,8 +171,6 @@ internal static class Term
         }
         return lines;
     }
-    static void Erase() { if (status.Length > 0) Console.Out.Write("\r\x1b[2K"); }
-    static void Draw() { if (status.Length > 0) { Console.Out.Write(Styled ? Dim + status + Reset : status); Console.Out.Flush(); } }
 
     /// <summary>Clips to a display width, counting each UTF-16 unit as one column (sufficient for status and summaries).</summary>
     public static string Clip(string text, int width) => width < 2 || text.Length <= width ? text : text[..(width - 1)] + "…";

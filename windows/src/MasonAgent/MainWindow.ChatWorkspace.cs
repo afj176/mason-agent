@@ -1,6 +1,7 @@
 ﻿using System.Data;
 using System.Text;
 using System.Text.Json;
+using Mason.Code;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -97,6 +98,9 @@ public sealed partial class MainWindow
         var transcript = new StackPanel { Spacing = 18, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(24, 20, 24, 18) };
         var transcriptScroll = new ScrollViewer { Content = transcript, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         Grid? welcomeHost = null; // centred vertically while the conversation is empty
+        // The answer streaming now (live-runs.md) and its rows; message actions to enable or retire without a rebuild.
+        ChatTurn? chatStreaming = null; LiveTurnView? chatLiveView = null;
+        var turnActions = new List<Control>(); var lastActions = new List<Button>();
         var welcomeArt = MasonryBackdrop(transcriptScroll); // behind the welcome only
         transcriptScroll.SizeChanged += (_, _) => { transcript.Width = Math.Max(200, Math.Min(720, transcriptScroll.ActualWidth - 48)); if (welcomeHost != null) FitWelcome(welcomeHost, transcriptScroll.ActualHeight - 40); };
         var previewHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
@@ -378,12 +382,66 @@ public sealed partial class MainWindow
             attachmentHint.Text = editing.HasValue ? "Editing your last message · sending replaces its answer" : sendable + previewOnly == 0 ? "" : $"{sendable} text attachment(s) included with your next message" + (previewOnly > 0 ? $" · {previewOnly} preview only" : "");
             QueueContextUsage();
         }
+        // thread-first.md §1: a chat reads like a session thread. Your message is a right-aligned bubble; the reply is
+        // plain text in the 720 px column. Message actions sit under each, small and quiet.
+        // The reply reads in the order it happened (live-runs.md): "Thought for 8s", then text and tool rows interleaved.
+        FrameworkElement ReplyBody(ChatTurn turn)
+        {
+            var body = new StackPanel { Spacing = 10 };
+            if (turn.Reasoning.Length > 0) body.Children.Add(ThoughtRow(turn.ThoughtSeconds is double seconds ? "Thought for " + CodeLiveTurn.Elapsed(Math.Max(1, seconds)) : "Thought", turn.Reasoning));
+            int from = 0;
+            foreach (var step in turn.Steps)
+            {
+                if (step.At is int at && at > from && at <= turn.Text.Length)
+                {
+                    if (turn.Text[from..at].Trim().Length > 0) body.Children.Add(ChatMarkdown(turn.Text[from..at], ShowArtifact));
+                    from = at;
+                }
+                body.Children.Add(ChatStepRow(step));
+            }
+            if (from < turn.Text.Length || from == 0) body.Children.Add(ChatMarkdown(turn.Text[from..], ShowArtifact));
+            return body;
+        }
+        FrameworkElement RenderTurn(ChatTurn turn, Panel? host)
+        {
+            bool mine = turn.Role == "user";
+            var content = new StackPanel { Spacing = 10 };
+            if (mine) content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
+            else content.Children.Add(ReplyBody(turn));
+            foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
+            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in reference sidebar", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
+            if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) { var retry = Button("Retry", async (_, _) => await Retry()); actions.Children.Add(retry); lastActions.Add(retry); }
+            if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user"))
+            {
+                var edit = Button("Edit", (_, _) =>
+                {
+                    if (busy) return; editing = turn.Id; conversation.DraftAttachments = turn.Attachments.ToList(); message.Text = turn.Text; RenderDraft(); message.Focus(FocusState.Programmatic);
+                });
+                actions.Children.Add(edit); lastActions.Add(edit);
+            }
+            foreach (var action in actions.Children.OfType<Control>()) { action.IsEnabled = !busy; turnActions.Add(action); }
+            // Message actions are secondary to the message: 24 px, quiet, the time beside them.
+            foreach (var action in actions.Children.OfType<Button>()) { action.Style = Token("MasonQuietButton"); action.MinWidth = 0; action.Height = 24; action.MinHeight = 0; action.Padding = new Thickness(6, 0, 6, 0); action.FontSize = 12; if (action.Content is FontIcon icon) icon.FontSize = 12; }
+            var time = new TextBlock { Text = turn.At.ToLocalTime().ToString("t") + (mine || turn.Model.Length == 0 ? "" : " · " + turn.Model), Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+            actions.Children.Insert(0, time);
+            actions.Spacing = 2; actions.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            if (turn.State is not ("Complete" or "Streaming"))
+                content.Children.Add(new TextBlock { Text = turn.State + " · incomplete answers are left out of later messages", Style = Token(turn.State is "Failed" or "No final answer" ? "MasonCaptionSecondary" : "MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap });
+            if (turn.StatusDetail.Length > 0) content.Children.Add(new TextBlock { Text = turn.StatusDetail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+            if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary)) content.Children.Add(new TextBlock { Text = turn.PerformanceSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            if (turn.BudgetSummary.Length > 0) content.Children.Add(new TextBlock { Text = turn.BudgetSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            var block = new StackPanel { Spacing = 4 };
+            if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
+            else block.Children.Add(content);
+            block.Children.Add(actions);
+            host?.Children.Add(block);
+            return block;
+        }
         void RenderTranscript()
         {
-            // A rebuild (another conversation, the finished answer replacing its streaming view) appears at once;
-            // only the messages Send appends animate in (AppendMessages).
+            // A rebuild (another conversation) appears at once; only the messages Send appends animate in (AppendMessages).
             transcript.ChildrenTransitions = null;
-            transcript.Children.Clear(); welcomeHost = null;
+            transcript.Children.Clear(); welcomeHost = null; turnActions.Clear(); lastActions.Clear();
             if (conversation.Turns.Count == 0)
             {
                 var welcome = ChatWelcome(prompt => { message.Text = prompt; message.Focus(FocusState.Programmatic); message.SelectionStart = prompt.Length; });
@@ -391,39 +449,6 @@ public sealed partial class MainWindow
                 transcript.Children.Add(welcome); welcomeArt.Visibility = Visibility.Collapsed; return;
             }
             welcomeArt.Visibility = Visibility.Collapsed;
-            // thread-first.md §1: a chat reads like a session thread. Your message is a right-aligned bubble; the reply is
-            // plain text in the 720 px column. Message actions sit under each, small and quiet.
-            void RenderTurn(ChatTurn turn, StackPanel host)
-            {
-                bool mine = turn.Role == "user";
-                var content = new StackPanel { Spacing = 10 };
-                if (turn.Reasoning.Length > 0) content.Children.Add(new Expander { Header = "Reasoning", Content = ChatInline(turn.Reasoning, 14), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
-                foreach (var step in turn.Steps) content.Children.Add(ChatStepRow(step));
-                content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
-                foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
-                var actions = Row(ChatIcon("Copy message", "\uE8C8", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in reference sidebar", "\uE8A5", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
-                if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) actions.Children.Add(Button("Retry", async (_, _) => await Retry()));
-                if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user")) actions.Children.Add(Button("Edit", (_, _) =>
-                {
-                    if (busy) return; editing = turn.Id; conversation.DraftAttachments = turn.Attachments.ToList(); message.Text = turn.Text; RenderDraft(); message.Focus(FocusState.Programmatic);
-                }));
-                foreach (var action in actions.Children.OfType<Control>()) action.IsEnabled = !busy;
-                // Message actions are secondary to the message: 24 px, quiet, the time beside them.
-                foreach (var action in actions.Children.OfType<Button>()) { action.Style = Token("MasonQuietButton"); action.MinWidth = 0; action.Height = 24; action.MinHeight = 0; action.Padding = new Thickness(6, 0, 6, 0); action.FontSize = 12; if (action.Content is FontIcon icon) icon.FontSize = 12; }
-                var time = new TextBlock { Text = turn.At.ToLocalTime().ToString("t") + (mine || turn.Model.Length == 0 ? "" : " · " + turn.Model), Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
-                actions.Children.Insert(0, time);
-                actions.Spacing = 2; actions.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-                if (turn.State != "Complete")
-                    content.Children.Add(new TextBlock { Text = turn.State + " · incomplete answers are left out of later messages", Style = Token(turn.State is "Failed" or "No final answer" ? "MasonCaptionSecondary" : "MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap });
-                if (turn.StatusDetail.Length > 0) content.Children.Add(new TextBlock { Text = turn.StatusDetail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-                if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary)) content.Children.Add(new TextBlock { Text = turn.PerformanceSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
-                if (turn.BudgetSummary.Length > 0) content.Children.Add(new TextBlock { Text = turn.BudgetSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
-                var block = new StackPanel { Spacing = 4 };
-                if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
-                else block.Children.Add(content);
-                block.Children.Add(actions);
-                host.Children.Add(block);
-            }
             int firstRecent = 0;
             if (ChatCompactionHistory.Active(conversation) is {} compacted)
             {
@@ -443,7 +468,12 @@ public sealed partial class MainWindow
                 transcript.Children.Add(ChatSurface(Stack(Text("Older messages summarized", 17), Text(compacted.Description, 12),
                     Button("Review the summary used by this model", (_, _) => ShowArtifact(new("Conversation summary", "markdown", compacted.Markdown))), expander)));
             }
-            foreach (var turn in conversation.Turns.Skip(firstRecent)) RenderTurn(turn, transcript);
+            foreach (var turn in conversation.Turns.Skip(firstRecent))
+            {
+                // The answer that is streaming is the live turn's rows; they move with the thread, never rebuilt.
+                if (turn == chatStreaming && chatLiveView != null) { if (chatLiveView.Panel.Parent is Panel old) old.Children.Remove(chatLiveView.Panel); transcript.Children.Add(chatLiveView.Panel); }
+                else RenderTurn(turn, transcript);
+            }
         }
         void ProfileState()
         {
@@ -604,6 +634,7 @@ public sealed partial class MainWindow
         {
             busy = !enabled; profiles.IsEnabled = history.IsEnabled = historySearch.IsEnabled = newChat.IsEnabled = message.IsEnabled = attach.IsEnabled = settingsButton.IsEnabled = enabled;
             send.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
+            foreach (var action in turnActions) action.IsEnabled = enabled;
             ServerControls();
         }
         async Task Send(string? retryInput = null, int? replaceAt = null)
@@ -628,13 +659,45 @@ public sealed partial class MainWindow
             using var cancellation = new CancellationTokenSource(); aiOperation = cancellation; Enabled(false); serverGeneration++;
             using var client = new LocalAiClient(); ChatServerInfo verifiedServer; ChatBudgetPlan plan;
             var generationOptions=JsonSerializer.Deserialize<ChatGenerationOptions>(JsonSerializer.Serialize(conversation.Generation))!;
+            // live-runs.md: your message shows at once, with a "Getting ready · 1s" row while the model is checked and the
+            // conversation measured. The thread above is not rebuilt; the rows below it update in place.
+            var live = new CodeLiveTurn();
+            var liveView = new LiveTurnView(markdown => ChatMarkdown(markdown, ShowArtifact));
+            var pendingUser = new ChatTurn { Text = input, RequestText = content, Attachments = attached };
+            bool replacing = before < conversation.Turns.Count;
+            var sent = RenderTurn(pendingUser, null);
+            if (welcomeHost != null) { transcript.Children.Clear(); welcomeHost = null; }
+            liveView.Update(live.Snapshot());
+            AppendMessages(transcript, sent, liveView.Panel); followTail = true;
+            message.Text = ""; editing = null;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            long shownVersion = -1, lastClock = 0, lastPhrase = 0;
+            // About 30 frames a second: rows update in place when the turn moved, clocks four times a second, the one
+            // activity line at most every 500 ms. Stream callbacks only append to the live turn, from any thread.
+            var frame = DispatcherQueue.CreateTimer(); frame.Interval = TimeSpan.FromMilliseconds(33); frame.IsRepeating = true;
+            frame.Tick += (_, _) =>
+            {
+                long now = Environment.TickCount64;
+                if (live.Version != shownVersion || now - lastClock >= 250)
+                {
+                    shownVersion = live.Version; lastClock = now;
+                    liveView.Update(live.Snapshot());
+                }
+                if (now - lastPhrase >= 500) { lastPhrase = now; var phrase = live.Phrase() + " · " + CodeLiveTurn.Elapsed(clock.Elapsed.TotalSeconds); if (state.Text != phrase) state.Text = phrase; }
+            };
+            frame.Start();
+            void Unsent(string reason)
+            {
+                frame.Stop(); transcript.Children.Remove(sent); transcript.Children.Remove(liveView.Panel);
+                if (message.Text.Length == 0) message.Text = input;
+                state.Text = reason; aiOperation = null; Enabled(true); QueueContextUsage();
+            }
             try
             {
-                state.Text="Checking model identity and context budget…";
                 verifiedServer=await client.ChatServer(profile,key,cancellation.Token); serverInfo=verifiedServer; ShowServerInfo(verifiedServer);
                 if(generationOptions.Reasoning!="default"&&!verifiedServer.Reasoning)throw new ArgumentException("The selected model has not reported reasoning controls. Choose Default or a model with reasoning support.");
                 var prepared=await ChatCompactor.Prepare(client,profile,key,conversation,content,before,generationOptions,verifiedServer,
-                    note => { state.Text=note; contextUsage.Text=note; },cancellation.Token);
+                    note => OnUi(() => contextUsage.Text=note),cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
                 plan=prepared.Plan; request=prepared.Messages;
                 conversation.CompactionStatus=prepared.Notice;
@@ -648,42 +711,32 @@ public sealed partial class MainWindow
                 budgetStatus.Text=plan.Summary;
                 if(plan.Prompt is int prompt && plan.Context is int context) { contextMeter.Value=Math.Min(100,(double)prompt/context*100); contextUsage.Text=$"Context · {prompt:N0} / {context:N0} tokens ({(double)prompt/context*100:0.#}%)"; }
             }
-            catch(Exception error){state.Text=(error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message; if(error is ChatCompactionQualityException){conversation.CompactionStatus=error.Message;Save();} aiOperation=null; Enabled(true); QueueContextUsage(); return;}
-            if (before < conversation.Turns.Count) conversation.Turns.RemoveRange(before, conversation.Turns.Count - before);
-            var user = new ChatTurn { Text = input, RequestText = content, Attachments = attached };
+            catch(Exception error){Unsent((error is OperationCanceledException?"Cancelled · ":"Request not sent · ")+error.Message); if(error is ChatCompactionQualityException){conversation.CompactionStatus=error.Message;Save();} return;}
+            if (replacing) conversation.Turns.RemoveRange(before, conversation.Turns.Count - before);
+            var user = pendingUser;
             var answer = new ChatTurn { Role = "assistant", State = "Streaming", Model = profile.DisplayName, BudgetSummary = plan.Summary };
             conversation.Turns.Add(user); conversation.Turns.Add(answer); conversation.Updated = DateTimeOffset.UtcNow;
             if (conversation.Title == "New conversation") conversation.Title = input.Length > 54 ? input[..54] + "…" : input;
-            title.Text = conversation.Title; conversation.Draft = ""; message.Text = ""; conversation.DraftAttachments.Clear(); editing = null;
-            RenderTranscript(); RenderDraft(); History(); Save();
-            var liveAnswer = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, LineHeight = 22 };
-            var liveReasoning = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-            var liveName = new TextBlock { Text = profile.Name + " is answering…", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center };
-            var live = Stack(Row(new ProgressRing { Width = 12, Height = 12, IsActive = true }, liveName), new Expander { Header = "Reasoning", Content = liveReasoning, HorizontalAlignment = HorizontalAlignment.Stretch }, liveAnswer);
-            // Your message and the answer's live view are the new containers: they animate in. Tokens then only
-            // change the text inside the live view, which never re-triggers the panel's transitions.
-            var sent = transcript.Children[^2];
-            transcript.Children.RemoveAt(transcript.Children.Count - 1); transcript.Children.RemoveAt(transcript.Children.Count - 1);
-            AppendMessages(transcript, sent, live); followTail = true;
-            var text = new StringBuilder(); var reasoning = new StringBuilder();
-            var clock = System.Diagnostics.Stopwatch.StartNew(); long lastRender = 0;
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
-            timer.Tick += (_, _) =>
-            {
-                if (lastRender == text.Length + reasoning.Length) return;
-                liveAnswer.Text = text.ToString(); liveReasoning.Text = reasoning.ToString(); lastRender = text.Length + reasoning.Length;
-                if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true);
-            };
-            timer.Start(); state.Text = "Waiting for the local model…";
+            title.Text = conversation.Title; conversation.Draft = ""; conversation.DraftAttachments.Clear();
+            chatStreaming = answer; chatLiveView = liveView;
+            // Editing or retrying an earlier message replaces the turns after it: the one rebuild happens before any token.
+            if (replacing) { RenderTranscript(); followTail = true; }
+            RenderDraft(); History(); Save();
+            // Text from every round is kept: a preamble before a tool call stays in the answer, and each tool row sits where it ran.
+            var text = new StringBuilder(); var reasoning = new StringBuilder(); var starts = new Queue<int>(); var steps = new List<ChatToolStep>();
             try
             {
-                // Tool calls show as compact steps above the answer, and approvals as cards among them.
-                var steps = new StackPanel { Spacing = 6 }; live.Children.Insert(1, steps);
-                var tools = new ChatTools.Session(Store.Root, (ask, token) => ChatApproval(steps, ask, token));
+                var tools = new ChatTools.Session(Store.Root, (ask, token) =>
+                {
+                    var shown = new TaskCompletionSource<Task<ChatApprovalAnswer>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    OnUi(() => shown.TrySetResult(ChatApproval(liveView.Panel, ask, token)));
+                    return shown.Task.Unwrap();
+                });
                 var result = await ChatTools.Run(client, profile, key, request, plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
-                    step => { answer.Steps.Add(step); steps.Children.Add(ChatStepRow(step)); state.Text = step.Label; },
-                    chunk => { text.Append(chunk); state.Text = "Receiving local answer…"; }, chunk => { reasoning.Append(chunk); state.Text = "Reasoning…"; },
-                    () => text.Clear(), cancellation.Token);
+                    step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Add(step); } live.ToolFinished(step.Failed, step.Label); },
+                    chunk => { lock (text) text.Append(chunk); live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
+                    () => { }, cancellation.Token,
+                    name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); });
                 var feedback = ChatCompletionFeedback.From(result, plan);
                 answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.PerformanceSummary;
                 state.Text = answer.State + " · " + result.PerformanceSummary + $" · {clock.Elapsed.TotalSeconds:0.0}s" + (feedback.Detail.Length > 0 ? " · See the message for details and recovery." : $" · {result.Characters:N0} characters");
@@ -691,17 +744,24 @@ public sealed partial class MainWindow
             catch (Exception error) { answer.State = error is OperationCanceledException ? "Cancelled" : error is ChatNoFinalAnswerException ? "No final answer" : "Failed"; answer.StatusDetail = error is OperationCanceledException && cancellation.IsCancellationRequested ? "Stopped before the answer finished." : error.Message; state.Text = answer.State + " · " + answer.StatusDetail; }
             finally
             {
-                timer.Stop(); answer.Text = text.ToString(); answer.Reasoning = reasoning.ToString(); conversation.Updated = DateTimeOffset.UtcNow;
-                // Rebuilding the transcript resets the scroll offset, which raises ViewChanged and clears followTail.
-                // Read it first so a reader who stayed at the bottom still lands on the finished answer.
-                bool stayAtEnd = followTail;
-                aiOperation = null; Enabled(true); RenderTranscript(); RenderDraft(); RefreshArtifacts(); History(); Save(); QueueContextUsage();
-                if (stayAtEnd) DispatcherQueue.TryEnqueue(() =>
-                {
-                    // The final Markdown/diagnostics can be taller than the streaming view.
-                    transcriptScroll.UpdateLayout();
-                    transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true);
-                });
+                frame.Stop(); live.Finish();
+                lock (text) { answer.Text = text.ToString(); answer.Steps.AddRange(steps); }
+                lock (reasoning) answer.Reasoning = reasoning.ToString();
+                if (live.Snapshot().FirstOrDefault(i => i.Kind == CodeLiveKind.Thinking) is { } thought) answer.ThoughtSeconds = Math.Round(thought.Seconds, 1);
+                conversation.Updated = DateTimeOffset.UtcNow;
+                chatStreaming = null; chatLiveView = null;
+                aiOperation = null; Enabled(true);
+                // Finished in place: the live rows become the reply, and the thread above is not rebuilt.
+                // Retry and Edit belong to the newest messages only.
+                foreach (var old in lastActions.ToList()) (old.Parent as Panel)?.Children.Remove(old);
+                lastActions.Clear();
+                int at = transcript.Children.IndexOf(liveView.Panel);
+                if (at >= 0) { transcript.Children[at] = RenderTurn(answer, null); }
+                else RenderTranscript();
+                int sentAt = transcript.Children.IndexOf(sent);
+                if (sentAt >= 0) transcript.Children[sentAt] = RenderTurn(user, null);
+                RenderDraft(); RefreshArtifacts(); History(); Save(); QueueContextUsage();
+                if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
             }
         }
         async Task Retry()

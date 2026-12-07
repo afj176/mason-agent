@@ -223,13 +223,23 @@ public sealed partial class MainWindow
         var evidenceViews = new Dictionary<CodeTurn, (AcceptanceCheck[] Checks, AcceptanceResult[] Results, string? Revision, EvidenceView View)>();
         CodeSession? shownSession = null; int shownTurns = 0; bool shownLive = false;
         var turnViews = new Dictionary<int, (string Key, UIElement View)>();
-        (bool Continues, UIElement View, Border Body, string Text)? liveView = null;
-        transcriptScroll.ViewChanged += (_, _) => { if (transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset < 90) followTail = true; };
+        // The live turn's rows (live-runs.md), and kept views for notes and "Worked …" lines so refreshes don't rebuild them.
+        LiveTurnView? liveTurn = null; CodeLiveTurn? liveSource = null;
+        var noteViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
+        var workedViews = new Dictionary<int, (string Key, FrameworkElement View)>(); var workedOpen = new HashSet<int>();
+        string shownShape = ""; long shownLiveVersion = -1; long lastClock = 0, lastPhrase = 0; string shownPhrase = "";
+        var runClock = System.Diagnostics.Stopwatch.StartNew(); CodeLiveTurn? clockFor = null;
+        Microsoft.UI.Dispatching.DispatcherQueueTimer? frameTick = null;
+        // Follows the end only within 40 px of the bottom; otherwise a "Jump to latest" pill offers the way back.
+        var jumpLatest = new Button { Content = "Jump to latest", Style = Token("MasonQuietButton"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 12), Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(14), Padding = new Thickness(14, 4, 14, 4) };
+        AutomationProperties.SetName(jumpLatest, "Jump to latest");
+        jumpLatest.Click += (_, _) => { followTail = true; jumpLatest.Visibility = Visibility.Collapsed; transcriptScroll.ChangeView(null, TranscriptTail(), null, false); };
+        transcriptScroll.ViewChanged += (_, _) => { if (transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset < 40) { followTail = true; jumpLatest.Visibility = Visibility.Collapsed; } };
         transcriptScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => followTail = false), true);
         transcriptScroll.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => followTail = false), true);
         transcriptScroll.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, e) => { if (e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.PageUp or VirtualKey.PageDown or VirtualKey.Home or VirtualKey.End or VirtualKey.Space) followTail = false; }), true);
         double TranscriptTail() => session?.Turns.Count > 0 ? transcriptScroll.ScrollableHeight : 0;
-        transcript.SizeChanged += (_, _) => { if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); }); };
+        transcript.SizeChanged += (_, _) => { if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); }); else if (liveTurn != null && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset >= 40) jumpLatest.Visibility = Visibility.Visible; };
         void RestoreTranscriptTail()
         {
             if (!pendingTranscriptTail || !transcriptScroll.IsLoaded || page.Visibility != Visibility.Visible) return;
@@ -524,18 +534,13 @@ public sealed partial class MainWindow
         }
         transcriptBody = new Grid { RowSpacing = 8, Padding = new Thickness(24, 0, 24, 18) };
         transcriptBody.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        transcriptBody.Children.Add(transcriptScroll); Grid.SetRow(approvalHost, 1); transcriptBody.Children.Add(approvalHost);
+        transcriptBody.Children.Add(transcriptScroll); transcriptBody.Children.Add(jumpLatest); Grid.SetRow(approvalHost, 1); transcriptBody.Children.Add(approvalHost);
         // The pose mirrors the session's recorded state. While it runs, the latest tool call says whether it is
         // reading, editing or running checks, and planning between calls. Hidden for states without a pose
         // and while the intro already shows one.
         stateMood = new Image { Height = 28, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        (string, string) RunningPose()
-        {
-            if (session!.RepairingFile != null) return (PoseEditing, "repairing " + session.RepairingFile);
-            var latest = session.Activities.LastOrDefault();
-            var pose = latest is { State: "Pending" or "Running" } ? PoseForTool(latest.Tool) : PosePlanning;
-            return (pose, pose switch { PoseReading => "reading files", PoseEditing => "editing", PoseChecks => "running checks", _ => "planning" });
-        }
+        // One steady pose while a run works (live-runs.md): the activity line carries what it is doing, so the pose does not swap.
+        (string, string) RunningPose() => (PosePlanning, "working");
         void ShowMood()
         {
             bool restored = (DateTimeOffset.Now - restoredAt).TotalSeconds < 30;
@@ -576,7 +581,7 @@ public sealed partial class MainWindow
         progressRow.Children.Add(Row(stateMood, spinner, endingHost));
         Grid.SetColumn(state, 1);
         progressRow.Children.Add(state);
-        stateRow = Toolbar(progressRow, liveStrip); stateRow.MaxWidth = 720; Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
+        stateRow = Toolbar(progressRow, liveStrip); stateRow.MaxWidth = 720; stateRow.MinHeight = 32; Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
         notesTray = new NotesTray(
             () => session == null ? null : new NotesPlace(store.SettingsRoot, new CodeWorkspace(session.Workspace), store.ProjectFor(session)?.Notes ?? []),
             () => codeOperation != null,
@@ -1038,6 +1043,32 @@ public sealed partial class MainWindow
             Select(empty, project); OpenTab("activity", "", true);
         }));
         extraCaptures.Add(("code-notes", () => { CaptureViewer(null); notesTray.Open(); }));
+        // live-runs.md: a run mid-stream, drawn by the same live views a run uses (thinking; text streaming; a tool row working).
+        StackPanel? livePreviewPanel = null;
+        void LivePreview(int stage)
+        {
+            CaptureViewer(null); if (session == null) return;
+            var turn = new CodeLiveTurn();
+            turn.Reasoning("The request is a chores page. A heading, the list of chores and a small table of who does what, all in index.html.");
+            turn.Backdate(4);
+            if (stage >= 1)
+            {
+                turn.Text("I'll write the page with a heading, the chore list and a small table of who does what.");
+                if (stage == 1) turn.Text("\n\nThe table so far:\n\n| Chore | Who |\n| --- | --- |\n| Dishes | Sam |\n| Laundry | Ana");
+                turn.Backdate(2);
+            }
+            if (stage == 2) { turn.ToolCallStarted("create_file"); turn.ToolArgs("index.html", 12_400, 412); turn.Backdate(3); }
+            var view = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)));
+            view.Update(turn.Snapshot());
+            if (livePreviewPanel != null) transcript.Children.Remove(livePreviewPanel);
+            livePreviewPanel = view.Panel; endingHost.Child = null;
+            transcript.Children.Add(view.Panel); followTail = true;
+            state.Text = turn.Phrase() + " · " + CodeLiveTurn.Elapsed(stage == 0 ? 4 : stage == 1 ? 6 : 9);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
+        }
+        extraCaptures.Add(("live-thinking", () => LivePreview(0)));
+        extraCaptures.Add(("live-text", () => LivePreview(1)));
+        extraCaptures.Add(("live-tool", () => LivePreview(2)));
         // updates-models.md D: a model still loading, with a message held in the request box.
         extraCaptures.Add(("code-model-loading", () =>
         {
@@ -1757,7 +1788,8 @@ public sealed partial class MainWindow
             composer.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
             sessionHeader.Visibility = session == null || session.Turns.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             ShowMood(); UpdateStatusRow();
-            double offset = transcriptScroll.VerticalOffset; transcript.Children.Clear(); emptyHost = null; resultActions = null;
+            // The thread is reconciled, never cleared (live-runs.md): kept views stay, only what changed is replaced.
+            var desired = new List<UIElement>(); emptyHost = null; resultActions = null;
             if (session == null || session.Turns.Count == 0)
             {
                 if (session != null)
@@ -1780,8 +1812,8 @@ public sealed partial class MainWindow
                 }
                 // Centre the intro in the space the transcript would otherwise fill.
                 FitWelcome(emptyHost, transcriptScroll.ActualHeight - 60);
-                transcript.Children.Add(emptyHost);
-                shownSession = session; shownTurns = 0; shownLive = false; turnViews.Clear(); liveView = null;
+                desired.Add(emptyHost); SyncChildren(transcript, desired); liveTurn = null; liveSource = null;
+                shownSession = session; shownTurns = 0; shownLive = false; turnViews.Clear();
                 return;
             }
             PlaceComposer(null); composerProject.Content = null;
@@ -1790,7 +1822,7 @@ public sealed partial class MainWindow
             // between refreshes, so a message only animates in when it is new to this session's view, and streaming
             // only replaces the text inside the live message (its container, and its entrance, stay put).
             bool animateNew = shownSession == session;
-            if (!animateNew) { turnViews.Clear(); resultCards.Clear(); liveView = null; }
+            if (!animateNew) { turnViews.Clear(); resultCards.Clear(); noteViews.Clear(); workedViews.Clear(); workedOpen.Clear(); liveTurn = null; liveSource = null; }
             var keptViews = new Dictionary<int, (string Key, UIElement View)>();
             string previousRole = ""; bool activityShown = false; int segmentStart = 0, segmentEnd = session.Activities.Count;
             CodeTurn? requestTurn = null;
@@ -1830,11 +1862,21 @@ public sealed partial class MainWindow
                         }));
                     resultCards[request] = cached = (key, card);
                 }
-                transcript.Children.Add(cached.View);
+                desired.Add(cached.View);
             }
+            // While a run works, its replies, tools and checks are the live turn's rows; the thread above it is not touched.
+            bool running = session.State is "Running" or "Awaiting review";
+            var liveNow = running ? session.Live : null;
+            if (liveNow != null && (liveTurn == null || liveSource != liveNow))
+            {
+                liveTurn = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)), OpenActivityById);
+                liveSource = liveNow;
+            }
+            int liveFrom = liveNow?.FirstTurn ?? int.MaxValue;
             for (int index = 0; index < session.Turns.Count; index++)
             {
                 var turn = session.Turns[index];
+                if (index >= liveFrom && turn.Role == "assistant") continue;
                 if (turn.Role == "user") { AddResultCard(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
                 // The card says what the engine's closing status line used to say, so that line is not repeated as a reply.
                 if (turn.Text.Length == 0 || (turn.Role == "assistant" &&
@@ -1847,7 +1889,8 @@ public sealed partial class MainWindow
                     // The request is a right-aligned bubble; the reply is plain text in the column.
                     FrameworkElement container;
                     if (turn.Role == "user") { var bubble = RequestBubble(turn.Text); bubble.HorizontalAlignment = HorizontalAlignment.Right; container = bubble; }
-                    else container = CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
+                    // A reply that streamed in the live turn keeps its view: the finished thread does not re-render it.
+                    else container = liveNow == null && liveTurn?.TextFor(index) is { } streamed ? streamed : CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
                     if (turn.Evidence.Length > 0)
                     {
                         var captured = Stack(container);
@@ -1863,49 +1906,53 @@ public sealed partial class MainWindow
                     if (animateNew && index >= shownTurns && !(turn.Role == "assistant" && shownLive)) FadeIn(container);
                     view = (viewKey, container);
                 }
-                keptViews[index] = view; transcript.Children.Add(view.View);
-                if (turn.PerformanceSummary.Length > 0) transcript.Children.Add(CodeNote(turn.PerformanceSummary, 11));
+                keptViews[index] = view; desired.Add(view.View);
+                if (turn.PerformanceSummary.Length > 0)
+                {
+                    if (!noteViews.TryGetValue(turn, out var note) || note.Key != turn.PerformanceSummary) noteViews[turn] = note = (turn.PerformanceSummary, CodeNote(turn.PerformanceSummary, 11));
+                    desired.Add(note.View);
+                }
                 previousRole = turn.Role;
                 // The run's moments fold into one "Worked …" line under the reply.
                 if (turn.Role == "assistant" && !activityShown && segmentEnd > segmentStart)
                 {
                     int start = segmentStart;
                     var items = session.Activities.Skip(segmentStart).Take(segmentEnd - segmentStart).ToList();
-                    if (CodeCheckWords.Worked(items) is { Length: > 0 })
-                        transcript.Children.Add(WorkedLine(items, start, at => { if (at < 0) OpenTab("activity", "", true); else OpenActivity(at, detail: true); }));
+                    if (CodeCheckWords.Worked(items) is { Length: > 0 } worked)
+                    {
+                        // Kept between refreshes, so an opened "Worked …" line stays open.
+                        string workedKey = start + "|" + items.Count + "|" + worked + "|" + string.Join(",", items.Select(a => a.State));
+                        if (!workedViews.TryGetValue(start, out var line) || line.Key != workedKey)
+                            workedViews[start] = line = (workedKey, WorkedLine(items, start, at => { if (at < 0) OpenTab("activity", "", true); else OpenActivity(at, detail: true); }, workedOpen.Contains(start), open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }));
+                        desired.Add(line.View);
+                    }
                     activityShown = true;
                 }
             }
             AddResultCard();
             if (session.State is not ("Running" or "Awaiting review"))
             {
-                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) transcript.Children.Add(EndingCard(session, ending));
+                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending));
                 if (session.SuggestedNote is { Length: > 0 } suggested)
                 {
                     var owner = session;
                     void Decided() { owner.SuggestedNote = null; TrySaveCurrent(); RenderTranscript(); }
-                    transcript.Children.Add(NoteSuggestionCard(suggested, notesTray.Full,
+                    desired.Add(NoteSuggestionCard(suggested, notesTray.Full,
                         remember: () => { try { state.Text = notesTray.Add(suggested); Decided(); } catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException) { state.Text = e.Message; } },
                         edit: () => { Decided(); notesTray.Open(suggested); },
                         dismiss: () => { try { CodeNotes.Dismiss(store.SettingsRoot, owner.Workspace, suggested); } catch (IOException) { } Decided(); }));
                 }
             }
-            if (session.LiveMessage.Length > 0)
+            if (liveNow != null && liveTurn != null)
             {
-                bool continues = previousRole == "assistant";
-                if (liveView is not { } frame || frame.Continues != continues)
-                {
-                    var text = new Border();
-                    if (animateNew && !shownLive) FadeIn(text);
-                    frame = (continues, text, text, "");
-                    liveView = frame;
-                }
-                if (frame.Text != session.LiveMessage) { frame.Body.Child = CodeMarkdown(session.LiveMessage); liveView = frame with { Text = session.LiveMessage }; }
-                transcript.Children.Add(frame.View);
+                desired.Add(liveTurn.Panel);
+                if (liveTurn.Version != liveNow.Version) { liveTurn.Update(liveNow.Snapshot()); liveTurn.Version = liveNow.Version; }
             }
-            else liveView = null;
-            turnViews = keptViews; shownSession = session; shownTurns = session.Turns.Count; shownLive = session.LiveMessage.Length > 0;
-            transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, followTail ? TranscriptTail() : offset, null, true);
+            else if (!running) { liveTurn = null; liveSource = null; }
+            turnViews = keptViews; shownSession = session; shownTurns = session.Turns.Count; shownLive = liveNow != null;
+            SyncChildren(transcript, desired);
+            // No synchronous layout pass: the scroller follows the end only when the reader is there.
+            if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); });
         }
         // The result card's footer actions (thread-first.md §4).
         async Task CardAction(CodeSession owner, CodeTurn request, CodeCheckWords.Result result, string name)
@@ -1941,6 +1988,7 @@ public sealed partial class MainWindow
         }
         // Opens the Live Viewer on the scene holding this call, so a summary line in the chat shows its own steps.
         // Opens Moments. With detail, opens the moment holding this call, as Open on its card does (used by the review captures).
+        void OpenActivityById(Guid id) { if (session?.Activities.FindIndex(a => a.Id == id) is int at and >= 0) OpenActivity(at, detail: true); }
         void OpenActivity(int index, bool detail = false)
         {
             OpenTab("activity", "", true);
@@ -2105,20 +2153,70 @@ public sealed partial class MainWindow
                     current.State != "Completed" ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
             codeReflectedState = current.State;
         }
+        // Refreshes are split by what changed (live-runs.md): streamed text and clocks only move the live turn's rows on the
+        // frame tick; the thread, tabs and files are rebuilt only when the session's shape changed.
+        string Shape(CodeSession s)
+        {
+            var shape = new System.Text.StringBuilder();
+            shape.Append(s.State).Append('|').Append(s.Turns.Count).Append('|').Append(s.Changes.Count).Append('|').Append(s.Tabs.Count).Append('|')
+                .Append(s.SelectedTab).Append('|').Append(s.Ending?.Code).Append('|').Append(s.SuggestedNote?.Length).Append('|').Append(s.PendingInput.Count).Append('|')
+                .Append(s.Title).Append('|').Append(s.Live?.GetHashCode()).Append('|');
+            foreach (var activity in s.Activities) shape.Append(activity.State.Length > 0 ? activity.State[0] : '-');
+            return shape.ToString();
+        }
+        // About 30 frames a second while a run streams: the live turn's rows update in place when its version moved, and the
+        // one activity line changes its phrase at most every 500 ms. Nothing here touches the rest of the thread.
+        void FrameTick()
+        {
+            if (session?.Live is not { } live || session.State is not ("Running" or "Awaiting review")) { frameTick?.Stop(); return; }
+            if (page.Visibility != Visibility.Visible) return;
+            long now = Environment.TickCount64;
+            if (liveTurn != null && liveSource == live && (live.Version != shownLiveVersion || now - lastClock >= 250))
+            {
+                shownLiveVersion = live.Version; lastClock = now;
+                liveTurn.Update(live.Snapshot()); liveTurn.Version = shownLiveVersion;
+            }
+            if (clockFor != live) { clockFor = live; runClock.Restart(); }
+            if (now - lastPhrase >= 500)
+            {
+                lastPhrase = now;
+                string phrase = live.Phrase() + " · " + CodeLiveTurn.Elapsed(runClock.Elapsed.TotalSeconds);
+                if (phrase != shownPhrase) { shownPhrase = phrase; state.Text = phrase; }
+            }
+        }
+        void StartFrameTick()
+        {
+            if (frameTick == null)
+            {
+                frameTick = DispatcherQueue.CreateTimer(); frameTick.Interval = TimeSpan.FromMilliseconds(33); frameTick.IsRepeating = true;
+                frameTick.Tick += (_, _) => FrameTick();
+            }
+            if (!frameTick.IsRunning) frameTick.Start();
+        }
         void RefreshRun()
         {
             if (refreshQueued) return; refreshQueued = true;
             DispatcherQueue.TryEnqueue(() => { refreshQueued = false; if (session == null) return;
                 ReflectRunState(session);
+                bool live = session.Live != null && session.State is "Running" or "Awaiting review";
+                if (live) StartFrameTick();
                 // A first run renames "New session"; the project tree binds a snapshot, so rebuild it when the title changes.
                 if (title.Text != session.Title) { title.Text = session.Title; RenderProjects(); }
-                state.Text = CodeCheckWords.StatusLine(session.Detail); context.Text = ContextCaption(session); ContextLabel();
+                // While a run works the frame tick owns the one activity line.
+                if (!live) state.Text = CodeCheckWords.StatusLine(session.Detail);
+                context.Text = ContextCaption(session); ContextLabel();
                 if (liveOwner == session && submittedDraft != null && session.Draft.Length == 0)
                 {
                     if (draft.Text == submittedDraft) { updating = true; draft.Text = ""; updating = false; }
                     submittedDraft = null; RenderReferences();
                 }
-                RenderTranscript(); RenderTabs(); RenderFiles(); Arrange(); RefreshReviewDesk(); _ = RefreshWorkspaceFiles(session); });
+                string shape = Shape(session);
+                if (shape == shownShape) return;
+                bool files = shownShape.Length == 0 || !shape.StartsWith(shownShape.Split('|')[0], StringComparison.Ordinal) || session.Changes.Count.ToString() != shownShape.Split('|').ElementAtOrDefault(2);
+                shownShape = shape;
+                RenderTranscript(); RenderTabs(); Arrange(); RefreshReviewDesk();
+                if (files || !live) { RenderFiles(); _ = RefreshWorkspaceFiles(session); }
+            });
         }
         async Task<bool> Approve(CodeApproval request, CancellationToken cancellation)
         {
@@ -2192,7 +2290,7 @@ public sealed partial class MainWindow
             try
             {
                 var key = aiSessionKeys.GetValueOrDefault(profile.Id) ?? Store.Unprotect(profile.Secret);
-                var model = new CodeLocalModel(profile, key, session.Reasoning, value => context.Text = value);
+                var model = new CodeLocalModel(profile, key, session.Reasoning, value => OnUi(() => context.Text = value));
                 await new CodeEngine(store, model, Approve, RefreshRun).Compact(session, cancellation.Token);
                 context.Text = ContextCaption(session); state.Text = CodeCheckWords.StatusLine(session.Detail); RenderTabs();
             }
@@ -2269,7 +2367,8 @@ public sealed partial class MainWindow
             int firstActivity = active.Activities.Count; var runStarted = DateTimeOffset.UtcNow; string? runFailure = null; runPeakPrompt = 0;
             try
             {
-                var model = SessionModels(active, profile, value => context.Text = value, value => { active.Detail = value; if (active == session) state.Text = value; });
+                // Model progress can arrive from the stream reader off the UI thread; the activity line itself belongs to the frame tick.
+                var model = SessionModels(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
                 var engine = new CodeEngine(store, model, Approve, RefreshRun) { ModelName = profile.DisplayName };
                 liveEngine=engine;liveOwner=active;Enable();
                 submittedDraft = draft.Text;
