@@ -12,7 +12,6 @@ enum Term {
     static let styled = isatty(1) != 0 && (ProcessInfo.processInfo.environment["NO_COLOR"] ?? "").isEmpty
     static let interactive = isatty(0) != 0 && isatty(1) != 0
     private static let lock = NSLock()
-    private static var status = ""
     private static var saved: termios?
 
     static let reset = "\u{1B}[0m", bold = "\u{1B}[1m", dim = "\u{1B}[2m"
@@ -85,32 +84,68 @@ enum Term {
     // In raw mode the terminal no longer turns "\n" into a new line at column one, so lines end with "\r\n".
     private static var newline: String { saved == nil ? "\n" : "\r\n" }
 
-    /// Writes a complete line above the status line.
-    static func line(_ text: String = "") {
-        lock.lock(); defer { lock.unlock() }
-        if !status.isEmpty { put("\r\u{1B}[2K") }
-        put(text.replacingOccurrences(of: "\n", with: newline) + newline)
-        if !status.isEmpty { put(dim + status + reset) }
+    /// The live area under the output: rows still running and the one status line, redrawn in place
+    /// (docs/design/live-runs.md, "`mason`"). Each line is already styled and fits the width.
+    private static var live: [String] = []
+    /// How many lines of the live area are on screen now.
+    private static var liveShown = 0
+    private static let syncOn = ESC + "[?2026h", syncOff = ESC + "[?2026l"
+    private static var ESC: String { String(UnicodeScalar(27)) }
+
+    /// Moves to the start of the live area and erases it.
+    private static func eraseLive() -> String {
+        guard liveShown > 0 else { return "" }
+        let up = liveShown > 1 ? ESC + "[" + String(liveShown - 1) + "A" : ""
+        liveShown = 0
+        return up + "\r" + ESC + "[J"
     }
-    /// Writes text without a newline and clears the status line; used for prompts.
+
+    /// One redraw as one write: the lines that join the output, then the live area again, wrapped in synchronized
+    /// output so the terminal never shows it half drawn. Nothing is written when nothing changed.
+    static func frame(print lines: [String], live next: [String]? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        let area = tty ? (next ?? live) : []
+        guard !lines.isEmpty || area != live || liveShown != area.count else { return }
+        let drawn = tty && (liveShown > 0 || !area.isEmpty)
+        var out = drawn ? syncOn + eraseLive() : ""
+        for text in lines { out += text.replacingOccurrences(of: "\n", with: newline) + newline }
+        live = area
+        if drawn {
+            out += area.joined(separator: newline)
+            liveShown = area.count
+            out += syncOff
+        }
+        put(out)
+    }
+
+    /// Writes a complete line above the live area.
+    static func line(_ text: String = "") { frame(print: [text]) }
+
+    /// Writes text without a newline and clears the live area; used for prompts.
     static func write(_ text: String) {
         lock.lock(); defer { lock.unlock() }
-        if !status.isEmpty { put("\r\u{1B}[2K"); status = "" }
-        put(text)
+        let cleared = liveShown > 0 ? syncOn + eraseLive() + syncOff : ""
+        live = []
+        put(cleared + text)
     }
-    /// Replaces the transient status line; an empty value removes it. Ignored when output is not a terminal.
+
+    /// Replaces the live area with one status line; an empty value removes it. Ignored when output is not a terminal.
     static func setStatus(_ text: String) {
-        guard styled else { return }
-        lock.lock(); defer { lock.unlock() }
         let next = clip(text.replacingOccurrences(of: "\n", with: " "), width - 1)
-        guard next != status else { return }
-        if !status.isEmpty { put("\r\u{1B}[2K") }
-        status = next
-        if !status.isEmpty { put(dim + status + reset) }
+        frame(print: [], live: next.isEmpty ? [] : [paint(dim, next)])
+    }
+
+    /// Hides the cursor while a run draws its live area, and shows it again.
+    static func cursor(_ visible: Bool) {
+        guard tty else { return }
+        lock.lock(); defer { lock.unlock() }
+        put(ESC + (visible ? "[?25h" : "[?25l"))
     }
 
     /// Raw mode delivers each key as it is pressed, without echo, and Ctrl+C as a key instead of a signal.
     static func raw(_ on: Bool) {
+        // Leaving a run shows the cursor again, whatever the input is.
+        if !on { cursor(true) }
         guard isatty(0) != 0 else { return }
         if on {
             guard saved == nil else { return }

@@ -35,9 +35,13 @@ public final class RoleModel: ChatModel, @unchecked Sendable {
     public func contextWindow() async -> Int? { await base.contextWindow() }
 
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
-        lock.lock(); calls += 1; let number = calls; lock.unlock()
+        try await stream(messages: messages, tools: tools, onDelta: { if case .text(let text) = $0 { onText(text) } })
+    }
+
+    public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
+        let number = lock.withLock { calls += 1; return calls }
         if let limit, number > limit { throw MasonError("The \(role) has been asked \(limit) times, which is its limit (/roles limit N changes it).") }
-        let reply = try await base.complete(messages: messages, tools: tools, onText: onText)
+        let reply = try await base.stream(messages: messages, tools: tools, onDelta: onDelta)
         if let trace {
             let record: [String: Any] = [
                 "role": role, "model": base.name, "call": number, "at": ISO8601DateFormatter().string(from: Date()),

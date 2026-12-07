@@ -19,6 +19,22 @@ public enum AgentEvent {
     case caught(Caught)
     /// A helper started by delegate_task took a step: its call's activity, with the helper's trace so far.
     case helper(Activity)
+    /// The model's thinking, as it streams.
+    case reasoning(String)
+    /// The model began writing a tool call: the row shows before the call's arguments finish.
+    case toolCallStarted(index: Int, name: String)
+    /// The running size of a tool call's arguments.
+    case toolArgs(index: Int, bytes: Int, lines: Int, subject: String?)
+    /// A model call is starting (`step`, `planning`, `reviewer`, `compaction`): what streams next is a new item.
+    case modelCallStarted(String)
+    /// Output of the running command, as it arrives.
+    case activityOutput(UUID, String)
+    /// A named check Mason runs itself began: `Checking the result`, `Having the reviewer read the changes`.
+    case check(String)
+    /// The running check ended.
+    case checkFinished(passed: Bool)
+    /// A step was saved: the request as it stands, for counts such as the files changed.
+    case progress(Turn)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -124,10 +140,20 @@ public final class Agent {
     var readonlyAsked = 0
     public static let readonlyBudget = 4
 
+    /// Keeps what the model said before its calls with the turn, at the call it came before.
+    func note(_ text: String, _ session: inout Session) {
+        let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !said.isEmpty, !session.turns.isEmpty else { return }
+        let last = session.turns.count - 1
+        session.turns[last].notes = (session.turns[last].notes ?? []) + [TurnNote(at: session.activities.count, text: said)]
+    }
+
     /// Saves the session after a step. A helper's session lives inside its parent's call and is not saved on its own.
     func persist(_ session: Session) {
         guard helperScope == nil else { return }
         try? store.save(session)
+        // The request as it stands, so counts such as the files changed follow each saved step.
+        if let turn = session.turns.last { emit(.progress(turn)) }
     }
 
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
@@ -274,8 +300,9 @@ public final class Agent {
     /// Runs the verify workflow, or returns nil when there is none or it may not be run.
     func verifyRun(_ workspace: Workspace, session: Session) async -> CommandResult? {
         guard let command = verifyCommand(workspace), mayVerify(session) else { return nil }
-        emit(.status("Verifying"))
+        emit(.check(LiveWords.verifying))
         let result = try? await Shell.run(command, in: workspace, sandboxed: session.permission == .auto)
+        emit(.checkFinished(passed: result.map { $0.exitCode == 0 && !$0.timedOut } ?? false))
         // Whatever the run left behind is not part of the request's changes.
         snapshot = Snapshot.capture(workspace, previous: snapshot).entries
         return result
@@ -484,7 +511,11 @@ public final class Agent {
                     persist(session)
                     return
                 }
+                // Planning the checks is a model call of its own: it shows as a named row, not as silence.
+                emit(.check(LiveWords.planning))
+                emit(.modelCallStarted("planning"))
                 let made = await Derived.prepare(input, workspace: workspace, model: model, requireSandbox: true)
+                emit(.checkFinished(passed: true))
                 if !made.checks.isEmpty {
                     plan = made
                     session.messages[session.messages.count - 1].content += "\n\n" + made.brief
@@ -493,6 +524,8 @@ public final class Agent {
                 }
             }
             var blocked: String?
+            // An answer the model gave before Mason handed something back; it stays as a note of that turn.
+            var answered: String?
             var reviewed = false
             var looked = false
             // The previous call of this request, how many times in a row the model has asked for it, and what each of
@@ -519,7 +552,8 @@ public final class Agent {
                     // Off: never summarized by itself; a full context stops the run, with the originals kept.
                     if Compaction.full(promptTokens: session.promptTokens, window: window) { throw MasonError(Compaction.fullMessage) }
                 } else if Compaction.needed(session, window: window) {
-                    emit(.status("Compacting the conversation"))
+                    emit(.check(LiveWords.compacting))
+                    emit(.modelCallStarted("compaction"))
                     if try await Compaction.compact(&session, model: model, keep: 6) {
                         caught("compaction", "The conversation was summarized to make room.", session: &session)
                         persist(session)
@@ -530,7 +564,20 @@ public final class Agent {
                 }
                 let offered = Agent.offered(allowed, enabled: enabledGroups)
                 let askedAt = Date()
-                var reply = try await model.complete(messages: session.messages, tools: offered) { [emit] text in emit(.text(text)) }
+                // A repair round's answer stays in the thread as what the model said before it went on.
+                if let earlier = answered { note(earlier, &session); answered = nil }
+                emit(.modelCallStarted("step"))
+                let thinking = ThinkingClock()
+                var reply = try await model.stream(messages: session.messages, tools: offered) { [emit] delta in
+                    thinking.see(delta)
+                    switch delta {
+                    case .text(let text): emit(.text(text))
+                    case .reasoning(let text): emit(.reasoning(text))
+                    case .toolCallStarted(let index, let name): emit(.toolCallStarted(index: index, name: name))
+                    case .toolArgs(let index, let bytes, let lines, let subject): emit(.toolArgs(index: index, bytes: bytes, lines: lines, subject: subject))
+                    }
+                }
+                if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
                 // How fast the model wrote, when the server reports what it wrote.
                 if let written = reply.completionTokens, written > 0 {
                     let seconds = Date().timeIntervalSince(askedAt)
@@ -543,8 +590,11 @@ public final class Agent {
                 }
                 if let tokens = reply.promptTokens { session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens) }
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
+                // What the model said before its calls stays where it said it.
+                if !reply.toolCalls.isEmpty { note(reply.text, &session) }
                 if reply.toolCalls.isEmpty {
                     session.turns[session.turns.count - 1].answer = reply.text
+                    answered = reply.text
                     // The project's own gate comes first: a beforeVerify hook that fails goes back to the model, and blocks completion if it keeps failing.
                     if let failure = await runHooks("beforeVerify", in: workspace, session: session) {
                         if repairs < Agent.repairLimit {
@@ -593,8 +643,9 @@ public final class Agent {
                     }
                     // Then the checks Mason worked out from the request itself. A failed one goes back to the model.
                     if let plan {
-                        emit(.status("Checking the result"))
+                        emit(.check(LiveWords.checking))
                         let results = try await Derived.verify(plan, workspace: workspace, requireSandbox: true)
+                        emit(.checkFinished(passed: !results.contains { $0.state == "failed" }))
                         var receipt = DerivedReceipt(results: results, unverified: plan.unverified, repairs: repairs)
                         receipt.units = plan.units
                         session.turns[session.turns.count - 1].checks = receipt
@@ -637,8 +688,11 @@ public final class Agent {
                     if helperScope == nil, session.permission == .auto, !session.askOnly, !reviewed, repairs < Agent.repairLimit, reviewer != nil || Roles.load(home: home).reviewer != nil,
                        session.turns.last?.changes.isEmpty == false {
                         reviewed = true
-                        emit(.status("Having the reviewer read the changes"))
-                        if let found = try? await Review.findings(session, workspace: workspace, model: reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home)), !found.comments.isEmpty {
+                        emit(.check(LiveWords.reviewing))
+                        emit(.modelCallStarted("reviewer"))
+                        let findings = try? await Review.findings(session, workspace: workspace, model: reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home))
+                        emit(.checkFinished(passed: findings?.comments.isEmpty ?? true))
+                        if let found = findings, !found.comments.isEmpty {
                             repairs += 1
                             let listed = found.comments.map { "- \($0.path):\($0.line) “\($0.quote)”: \($0.note)" }.joined(separator: "\n")
                             session.messages.append(ChatMessage(role: "user", content: "A separate reviewer read your changes and reports these defects:\n\(listed)\nFix the ones that are real, and say which you disagree with and why. Then answer again."))
@@ -1036,7 +1090,9 @@ public final class Agent {
                 let before = Snapshot.capture(workspace, previous: snapshot)
                 let result: CommandResult
                 let through = sandboxed ? relay(session) : nil, heard = through?.receipts.count ?? 0
-                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through) }
+                // The output shows in the call's row as it arrives.
+                let running = activity.id, tell = emit
+                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through, onOutput: { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }) }
                 catch { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session); throw error }
                 let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                 var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard)
@@ -1179,5 +1235,24 @@ public final class Agent {
         session.pendingNote = note + " Read affected files again before relying on what you saw earlier."
         try store.save(session)
         return result
+    }
+}
+
+/// How long a model call spent thinking: from its first thought to the first thing that was not one.
+final class ThinkingClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var began: Date?
+    private var ended: Date?
+
+    func see(_ delta: ModelDelta) {
+        lock.lock(); defer { lock.unlock() }
+        if case .reasoning = delta { if began == nil { began = Date() }; ended = nil; return }
+        if began != nil, ended == nil { ended = Date() }
+    }
+
+    var seconds: Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard let began else { return nil }
+        return (ended ?? Date()).timeIntervalSince(began)
     }
 }
