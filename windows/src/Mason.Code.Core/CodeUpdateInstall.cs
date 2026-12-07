@@ -43,7 +43,7 @@ public static partial class CodeUpdates
                 await Fetch(client, sums, text, null, ct);
                 listed = Listed(Encoding.ASCII.GetString(text.ToArray()), asset.Name);
                 if (listed != null && !listed.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("SHA256SUMS.txt lists a different checksum for " + asset.Name + ", so it wasn't installed.");
+                    throw new InvalidDataException("The download didn't match the published file, so it was discarded.");
             }
             await using (var output = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20, true))
                 await Fetch(client, asset, output, progress, ct);
@@ -91,7 +91,7 @@ public static partial class CodeUpdates
             progress?.Invoke(total, asset.Size);
             if (total != asset.Size) throw new IOException("The download of " + asset.Name + " ended early.");
             if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("The download didn't match its published SHA-256, so it was discarded.");
+                throw new InvalidDataException("The download didn't match the published file, so it was discarded.");
             return;
         }
     }

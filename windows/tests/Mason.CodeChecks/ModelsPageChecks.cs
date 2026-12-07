@@ -22,6 +22,17 @@ internal static class ModelsPageChecks
     {
         var area = Path.Combine(root, "models-page"); Directory.CreateDirectory(area);
 
+        // ---- new-session suggestions name a real file (same rules and words as Linux starter_suggestions) ----------
+        var starters = Path.Combine(area, "starters-" + Guid.NewGuid().ToString("N")[..8]); Directory.CreateDirectory(starters);
+        File.WriteAllText(Path.Combine(starters, "calc.py"), "def add(a, b): return a + b\n");
+        check(Mason.Code.CodeStarters.For(starters).SequenceEqual(["Explain this project", "Find bugs in calc.py", "Add tests for calc.py"]), "starters: the first source file is named");
+        File.WriteAllText(Path.Combine(starters, "app.py"), "print('hi')\n");
+        check(Mason.Code.CodeStarters.For(starters)[1] == "Find bugs in app.py", "starters: a usual entry file wins");
+        File.WriteAllText(Path.Combine(starters, "index.html"), "<h1>Hi</h1>\n");
+        check(Mason.Code.CodeStarters.For(starters).SequenceEqual(["Explain this project", "Find bugs in index.html", "Add a dark mode"]), "starters: a site gets the dark mode suggestion");
+        var empty = Path.Combine(starters, "empty"); Directory.CreateDirectory(empty);
+        check(Mason.Code.CodeStarters.For(empty).SequenceEqual(["Explain this project", "Find likely bugs", "Add tests for the main code"]), "starters: an empty project gets the general three");
+
         // ---- sizing -----------------------------------------------------------------------------------------------
         var pc = new PcMemory(23.9, 63.4, "NVIDIA GeForce RTX 5090 Laptop GPU", "cuda");
         check(Math.Abs(pc.UsableGiB!.Value - 22.466) < .01, "graphics memory models can use is the total less a 6% reserve (about 22.5 GB of 23.9)");
@@ -44,10 +55,14 @@ internal static class ModelsPageChecks
         check(ModelsPage.FitSentence(PcFitKind.OnGraphicsCard, 65536) == "All on the graphics card, room for 64k tokens", "fit sentence: all on the graphics card with room");
         check(ModelsPage.FitSentence(PcFitKind.JustFits, 16384) == "Just fits · keep the context near 16k", "fit sentence: just fits");
         check(ModelsPage.FitSentence(PcFitKind.TooLarge, null) == "Too large for this PC", "fit sentence: too large");
-        check(ModelsPage.FileFit(PcFitKind.OnGraphicsCard, 16384, 131.4) == "● All on graphics card · 16k context · about 131 tok/s", "Discover file fit with a measured speed says about");
+        check(ModelsPage.FileFit(PcFitKind.OnGraphicsCard, 16384, 131.4) == "● All on the graphics card · 16k context · about 131 tok/s", "Discover file fit with a measured speed says about");
         check(ModelsPage.FileFit(PcFitKind.GraphicsAndMemory, null, null) == "◐ Graphics + memory", "no measured speed, no speed");
         check(ModelsPage.SimilarSpeed(15L << 30, [(19L << 30, 130), (16L << 30, 90)]) == 90 && ModelsPage.SimilarSpeed(4L << 30, [(19L << 30, 130)]) == null, "a speed is borrowed only from a measured file of about the same size");
-        check(ModelsPage.FitCell(PcFitKind.JustFits) == "● On graphics card" && ModelsPage.FitCell(PcFitKind.TooLarge) == "● Too large", "Library Fits column words");
+        check(ModelsPage.FitCell(PcFitKind.JustFits) == "◐ Just fits" && ModelsPage.FitCell(PcFitKind.TooLarge) == "● Too large for this PC", "Library Fits column words");
+        // One set of fit words: the Library column, the In use / Picks sentence and Discover rows start the same for every fit.
+        foreach (var kind in new[] { PcFitKind.OnGraphicsCard, PcFitKind.JustFits, PcFitKind.GraphicsAndMemory, PcFitKind.TooLarge })
+            check(ModelsPage.FitCell(kind)[2..] == ModelsPage.FitWords(kind) && ModelsPage.FitSentence(kind, 32768).StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal)
+                && ModelsPage.FileFit(kind, 32768, null)[2..].StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal), "the same fit words everywhere: " + kind);
 
         // ---- picks ------------------------------------------------------------------------------------------------
         var repo = new[] { Gguf("Q2_K", 12), Gguf("Q3_K_XL", 15.3), Gguf("Q4_K_XL", 21.6), Gguf("Q6_K", 28.9), Gguf("BF16", 70.1) };

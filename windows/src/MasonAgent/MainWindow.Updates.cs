@@ -152,7 +152,7 @@ public sealed partial class MainWindow
     {
         UpdateCard();
         updatePreview = true; updateStage = stage; updateVersion = "2.14.0"; updateNotes = "Thread-first layout, keep automatically, faster reviews.";
-        updateDone = 38L << 20; updateTotal = 61L << 20; updateReason = "The download didn't match its published SHA-256, so it was discarded.";
+        updateDone = 38L << 20; updateTotal = 61L << 20; updateReason = "The download didn't match the published file, so it was discarded.";
         RenderUpdateCard();
     }
 

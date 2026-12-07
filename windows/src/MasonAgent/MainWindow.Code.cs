@@ -73,7 +73,7 @@ public sealed partial class MainWindow
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
         Border holdLine = null!;
-        ScrollViewer referencesRow = null!;
+        ScrollViewer referencesRow = null!; bool compactComposer = false; Grid compactRow = null!, sendSlot = null!; StackPanel composerBody = null!;
         ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
@@ -433,7 +433,7 @@ public sealed partial class MainWindow
         send.Style = Token("MasonSendButton"); send.Content = Glyph("", 14); send.Height = send.Width = 28;
         stop.Style = Token("MasonIconSquare"); stop.Content = Glyph("", 14); AutomationProperties.SetName(stop, "Stop"); ToolTipService.SetToolTip(stop, "Stop (Esc)");
         if (stop.Parent is Panel stopParent) stopParent.Children.Remove(stop);
-        var sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
+        sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -464,17 +464,23 @@ public sealed partial class MainWindow
         draft.MinHeight = 52; draft.MaxHeight = 200; draft.FontSize = 14; draft.Padding = new Thickness(14, 12, 14, 0);
         draft.PlaceholderText = "Ask for a change, or @ a file";
         // The model is still loading: the message waits, and says so (models branch: ModelReady, CancelModelLoad).
-        var holdText = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
-        var holdCancel = CodeLink("Cancel", (_, _) => { heldSend = false; holdLine.Visibility = Visibility.Collapsed; CancelModelLoad(); Enable(); });
-        holdCancel.FontSize = 12; holdCancel.Padding = new Thickness(0);
-        var holdRow = Row(new ProgressRing { Width = 12, Height = 12, IsActive = true }, holdText, holdCancel); holdRow.Spacing = 8;
-        holdLine = new Border { Child = holdRow, Padding = new Thickness(14, 8, 14, 0), Visibility = Visibility.Collapsed };
+        // updates-models.md board 5: its own box above the request box, the sentence, then a Cancel button.
+        var holdText = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var holdCancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
+        holdCancel.Click += (_, _) => { heldSend = false; holdLine.Visibility = Visibility.Collapsed; CancelModelLoad(); Enable(); };
+        AutomationProperties.SetName(holdCancel, "Cancel the waiting message");
+        var holdRow = new Grid { ColumnSpacing = 8 };
+        holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); holdRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var holdRing = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
+        holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        holdLine.Child = holdRow;
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
         {
             if (!heldSend || !ModelReady) return;
             heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send();
         });
-        var composerBody = new StackPanel { Spacing = 0 };
+        composerBody = new StackPanel { Spacing = 0 };
         // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
         foreach (var part in new InfoBar[] { backgroundAsk, commandNotice })
         {
@@ -482,11 +488,40 @@ public sealed partial class MainWindow
             part.Visibility = part.IsOpen ? Visibility.Visible : Visibility.Collapsed;
             part.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (bar, _) => ((InfoBar)bar).Visibility = ((InfoBar)bar).IsOpen ? Visibility.Visible : Visibility.Collapsed);
         }
-        composerBody.Children.Add(referencesRow); composerBody.Children.Add(holdLine); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
+        composerBody.Children.Add(referencesRow); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
-        composer = composerSurface;
+        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(composerSurface);
+        composer = composerStack;
         composer.MaxWidth = 720; composer.HorizontalAlignment = HorizontalAlignment.Stretch;
         composer.SizeChanged += (_, _) => ArrangeComposer();
+        // thread-first.md §3 (Review board): while the review panel is open the request box is one line: the message,
+        // the "N comments attached" pill and Send. Closing the panel puts the full box back.
+        compactRow = new Grid { ColumnSpacing = 8, Padding = new Thickness(0, 0, 10, 0) };
+        compactRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); compactRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); compactRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        void CompactComposer(bool on)
+        {
+            if (on == compactComposer) return;
+            compactComposer = on;
+            foreach (var part in new FrameworkElement[] { draft, reviewButton, sendSlot }) if (part.Parent is Panel host) host.Children.Remove(part);
+            if (on)
+            {
+                Grid.SetColumn(draft, 0); compactRow.Children.Add(draft);
+                Grid.SetColumn(reviewButton, 1); reviewButton.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(reviewButton);
+                Grid.SetColumn(sendSlot, 2); sendSlot.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(sendSlot);
+                draft.MinHeight = 0; draft.Padding = new Thickness(14, 10, 4, 10); draft.PlaceholderText = "Ask for a change…";
+                composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), compactRow);
+                composerTools.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                composerBody.Children.Remove(compactRow);
+                Grid.SetColumn(draft, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draft);
+                Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+                draft.MinHeight = 52; draft.Padding = new Thickness(14, 12, 14, 0); draft.PlaceholderText = "Ask for a change, or @ a file";
+                composerTools.Visibility = Visibility.Visible;
+            }
+            RenderReferences();
+        }
         transcriptBody = new Grid { RowSpacing = 8, Padding = new Thickness(24, 0, 24, 18) };
         transcriptBody.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto });
         transcriptBody.Children.Add(transcriptScroll); Grid.SetRow(approvalHost, 1); transcriptBody.Children.Add(approvalHost);
@@ -1672,8 +1707,9 @@ public sealed partial class MainWindow
             SetReviewMenu(reviewButton, session, RenderReferences);
             reviewDesk?.Refresh();
             // The "N comments attached" pill stays first; the row hides when it holds nothing.
-            references.Children.Clear(); references.Children.Add(reviewButton);
-            void ShowRow() => referencesRow.Visibility = references.Children.Any(c => c.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
+            // In the one-line box the pill rides beside the message instead, and the row stays hidden.
+            references.Children.Clear(); if (!compactComposer) references.Children.Add(reviewButton);
+            void ShowRow() => referencesRow.Visibility = !compactComposer && references.Children.Any(c => c.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
             if (session == null) { ShowRow(); return; }
             foreach (var item in session.Evidence.ToArray())
             {
@@ -1728,7 +1764,7 @@ public sealed partial class MainWindow
                 {
                     // The new session screen (thread-first.md §2): the pose, the question, the request box and three suggestions.
                     var slot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                    var screen = NewSessionScreen(project?.Name ?? "this project", slot,
+                    var screen = NewSessionScreen(project?.Name ?? "this project", session.Workspace, slot,
                         prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; });
                     // Board 3: the project picker chip sits at the left of the request box's control row.
                     composerProject.Content = project != null ? ProjectChip(project) : null;
@@ -1964,6 +2000,7 @@ public sealed partial class MainWindow
             if (!showPanel && panelMode == "tab") panelMode = null;
             bool panelOnly = showPanel && width > 0 && width < 900;
             if (page.Visibility == Visibility.Visible) FoldSidebarForPanel(showPanel);
+            CompactComposer(showPanel && !panelOnly && panelMode == "changes");
             center.MaxWidth = double.PositiveInfinity; center.Padding = new Thickness(0);
             center.Visibility = panelOnly ? Visibility.Collapsed : Visibility.Visible;
             layout.ColumnDefinitions[0].MinWidth = panelOnly ? 0 : showPanel ? 420 : 300;

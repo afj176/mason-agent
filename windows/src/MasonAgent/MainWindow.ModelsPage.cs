@@ -523,8 +523,9 @@ public sealed partial class MainWindow
             foreach (var t in new[] { 8192, 32768, Math.Min(131072, max) }.Distinct())
             {
                 var need = ModelsPage.NeededGiB(i.Profile, t) ?? ModelsPage.NeededGiB(m.Bytes, t);
-                string verdict = pc.UsableGiB is not { } u ? "checked when it loads" : need <= u * .92 ? "fits" : need <= u ? "just fits" : need <= u + pc.SystemGiB * .5 ? "spills to RAM" : "too large";
-                fit.Children.Add(Rule(Columns("60 * auto", 8, Txt(ModelsPage.K(t), 12, mono: true), Txt($"about {need:0.0} GB", 12, Ink.Muted), Txt(verdict, 12, verdict == "fits" ? Ink.Good : verdict == "too large" ? Ink.Bad : Ink.Warn)), new Thickness(0, 6, 0, 6)));
+                // The same words as the Fits column and In use (ModelsPage.FitWords), per context size.
+                var kind = pc.UsableGiB is not { } u ? PcFitKind.Unknown : need <= u * .92 ? PcFitKind.OnGraphicsCard : need <= u ? PcFitKind.JustFits : need <= u + pc.SystemGiB * .5 ? PcFitKind.GraphicsAndMemory : PcFitKind.TooLarge;
+                fit.Children.Add(Rule(Columns("60 * auto", 8, Txt(ModelsPage.K(t), 12, mono: true), Txt($"about {need:0.0} GB", 12, Ink.Muted), Txt(ModelsPage.FitWords(kind), 12, FitInk(kind))), new Thickness(0, 6, 0, 6)));
             }
             lines.Children.Add(fit);
             var can = Down(6, Caps("WHAT IT CAN DO"));
@@ -545,8 +546,9 @@ public sealed partial class MainWindow
             else if (i.Pick.Kind == ModelPickKind.NeedsRuntime) actions.Children.Add(Act("Update and load", () => _ = UpdateRuntimeAndLoad(m), true));
             else if (m.Launchable && i.Pick.CanPick && i.Job != ModelJob.NotForMason)
             {
-                if (ModelsPage.LooksAtPages(i.Job)) actions.Children.Add(Act("Use for pages", () => _ = Load(m), !ModelsPage.Codes(i.Job)));
+                // The accent action comes first (models-page.md, Library detail).
                 if (ModelsPage.Codes(i.Job) || i.Job == ModelJob.SearchesCode) actions.Children.Add(Act(i.Job == ModelJob.SearchesCode ? "Load" : "Load for code", () => _ = Load(m), true));
+                if (ModelsPage.LooksAtPages(i.Job)) actions.Children.Add(Act("Use for pages", () => _ = Load(m), !ModelsPage.Codes(i.Job) && i.Job != ModelJob.SearchesCode));
             }
             var more = Act("⋯", () => { }); Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "More actions");
             var menu = new MenuFlyout();
@@ -752,11 +754,14 @@ public sealed partial class MainWindow
 
             var newest = Live().FirstOrDefault()?.Log is { Length: > 0 } running && File.Exists(running) ? running : NewestLog();
             var logName = Live().FirstOrDefault() is { } l ? ModelsPage.Name(l.Model) : "the last model";
-            var output = Painted(new Border { Padding = new Thickness(16, 12, 16, 12), CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1),
-                Child = Columns("* auto", 12, Down(2, Txt("Runtime output", 13, strong: true), Txt($"What llama.cpp printed while loading and running {logName}. Kept under 10 MB per model.", 12, Ink.Muted)),
-                    Act("Open log", () => { if (newest != null) try { Process.Start(new ProcessStartInfo(newest) { UseShellExecute = true }); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { } })) },
-                (b, dark) => { b.BorderBrush = InkBrush(Ink.Line, dark); b.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); });
-            ((Button)((Grid)output.Child).Children[1]).IsEnabled = newest != null;
+            // models-page.md M5: the runtime output row is a quiet dashed box, not a card. Border has no dash, so a dashed
+            // rounded rectangle sits behind the row.
+            var outputRow = Columns("* auto", 12, Down(2, Txt("Runtime output", 13, strong: true), Txt($"What llama.cpp printed while loading and running {logName}. Kept under 10 MB per model.", 12, Ink.Muted)),
+                Act("Open log", () => { if (newest != null) try { Process.Start(new ProcessStartInfo(newest) { UseShellExecute = true }); } catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { } }));
+            ((Button)outputRow.Children[1]).IsEnabled = newest != null;
+            var dash = Painted(new Microsoft.UI.Xaml.Shapes.Rectangle { RadiusX = 12, RadiusY = 12, StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 4, 3 }, IsHitTestVisible = false },
+                (r, dark) => r.Stroke = InkBrush(Ink.Line, dark));
+            var output = new Grid(); output.Children.Add(dash); output.Children.Add(new Border { Padding = new Thickness(16, 12, 16, 12), Child = outputRow });
             return Down(20, engines, connections, output);
         }
         string? NewestLog()

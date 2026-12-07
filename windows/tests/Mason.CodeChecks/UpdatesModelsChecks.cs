@@ -105,11 +105,11 @@ internal static class UpdatesModelsChecks
 
         var tampered = payload.ToArray(); tampered[10] ^= 1;
         var bad = Path.Combine(folder, "tampered");
-        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, bad, null, CancellationToken.None, new Fake((r, _) => Serve(r, tampered, sumsText))), e => e.Message.Contains("SHA-256")) &&
+        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, bad, null, CancellationToken.None, new Fake((r, _) => Serve(r, tampered, sumsText))), e => e.Message == "The download didn't match the published file, so it was discarded.") &&
               !File.Exists(Path.Combine(bad, name)) && !File.Exists(Path.Combine(bad, name + ".partial")), "Update download: a checksum mismatch is discarded, with nothing left behind");
         var otherSums = Encoding.ASCII.GetBytes(new string('b', 64) + "  " + name + "\n");
         var sumsWrong = sums with { Size = otherSums.Length, Sha256 = Sha(otherSums) };
-        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, Path.Combine(folder, "sums"), null, CancellationToken.None, new Fake((r, _) => Serve(r, payload, otherSums)), sumsWrong), e => e.Message.Contains("SHA256SUMS")),
+        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, Path.Combine(folder, "sums"), null, CancellationToken.None, new Fake((r, _) => Serve(r, payload, otherSums)), sumsWrong), e => e.Message.Contains("published file")),
             "Update download: a different checksum in SHA256SUMS.txt stops the download");
         check(await Throws<IOException>(() => CodeUpdates.Download(asset, Path.Combine(folder, "foreign"), null, CancellationToken.None, new Fake((_, _) => Redirect("https://evil.example.com/setup.exe")))),
             "Update download: a redirect away from GitHub is refused");
