@@ -160,12 +160,26 @@ public final class OpenAIClient: ChatModel {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        // One GPU: the request waits for its turn and holds it only while it runs.
-        return try await GpuLock.withTurn {
-            let stream = EventStream(onText: onText)
-            return try await stream.run(request)
+        // A server still loading its model answers 503; that is retried for up to two minutes instead of failing.
+        let started = Date()
+        while true {
+            do {
+                // One GPU: the request waits for its turn and holds it only while it runs.
+                return try await GpuLock.withTurn {
+                    let stream = EventStream(onText: onText)
+                    return try await stream.run(request)
+                }
+            } catch let error as MasonError where OpenAIClient.isLoading(error) && Date().timeIntervalSince(started) < ModelReadiness.loadingRetry {
+                try await Task.sleep(nanoseconds: OpenAIClient.loadingPause)
+            }
         }
     }
+
+    /// The pause between tries while the server loads its model.
+    static var loadingPause: UInt64 = 2_000_000_000
+
+    /// True for llama.cpp's answer while it loads a model: HTTP 503 (`Loading model`).
+    static func isLoading(_ error: MasonError) -> Bool { error.httpStatus == 503 }
 
     /// Model IDs the server lists, or nil when nothing answers there.
     public static func models(at url: String, key: String = "", timeout: TimeInterval = 2) async -> [String]? {

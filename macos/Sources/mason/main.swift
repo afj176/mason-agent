@@ -177,8 +177,15 @@ final class CLI {
         banner(resumed: resumed)
         // A newer release the last check found; the cache is refreshed in the background, at most once a day.
         if let release = UpdateCheck.available(UpdateCheck.load(home: home)) { Term.line(Term.paint(Term.dim, "  " + UpdateCheck.cliLine(release))) }
+        // A newer llama.cpp for the build Mason manages, from the last daily check.
+        if let runtime = LlamaRuntime.find(), let release = RuntimeCheck.notice(RuntimeCheck.load(home: home), runtime: runtime), let current = LlamaRuntime.build(at: runtime) {
+            Term.line(Term.paint(Term.dim, "  " + RuntimeCheck.cliLine(release, current: current)))
+        }
         let updateHome = home
-        Task.detached { await UpdateCheck.refresh(home: updateHome) }
+        Task.detached {
+            await UpdateCheck.refresh(home: updateHome)
+            await RuntimeCheck.refresh(home: updateHome)
+        }
         if endpoint == nil { await firstRun() }
         while true {
             guard let input = readRequest() else { Term.line(); return }
@@ -940,7 +947,12 @@ final class CLI {
             // Computer use and page checks by looking need a model that reads images.
             if case .set(let name, true) = ToolRows.parse(rest), ["browser", "desktop", "browser preview", "desktop windows"].contains(name.lowercased()) { try await adviseImages() }
         case "/update":
-            for line in await UpdateCheck.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            // /update install shows its download as one line that keeps changing.
+            let said = await UpdateCheck.command(rest, home: home, executable: Bundle.main.executableURL) { step in
+                if Term.tty { Term.redrawLine("  " + Term.paint(Term.dim, step)) } else { Term.line("  " + step) }
+            }
+            if Term.tty, rest.trimmingCharacters(in: .whitespaces).lowercased() == "install" { Term.finishLine("") }
+            for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/languages", "/language":
             if rest.hasPrefix("install") { Term.line("  Installing. This can take a few minutes.") }
             for line in try await LanguageServers.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -1117,7 +1129,12 @@ final class CLI {
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/model [number]", "List running model servers, or switch to one"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
+            ("/models library [JOB]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
+            ("/models picks", "Three models sized to this Mac, and how yours do on Mason's coding test"),
+            ("/models test [NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
+            ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
+            ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
             ("/models stop", "Stop the model this session started"),
@@ -1126,9 +1143,9 @@ final class CLI {
             ("/models search TEXT", "Search Hugging Face"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
-            ("/models runtime", "Install or update llama.cpp"),
+            ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
             ("/status", "Session, model, permission and storage"),
-            ("/update [on|off]", "Check for a newer Mason release now, or switch the daily check on or off"),
+            ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
@@ -1295,10 +1312,43 @@ final class CLI {
         var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
     }
 
-    /// A model that is already answering: the one used last, else the first local server found.
+    /// A model that is already answering: the one used last, else the first local server found. It counts only once its
+    /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
     func findRunningModel() async {
-        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) { endpoint = last; endpointName = last.model; return }
-        if let first = await LocalServers.detect().first { use(first.endpoint, name: first.endpoint.model + " (\(first.name))") }
+        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
+        if let first = await LocalServers.detect().first, await ready(first.endpoint) { use(first.endpoint, name: first.endpoint.model + " (\(first.name))") }
+    }
+
+    /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
+    func ready(_ endpoint: ModelEndpoint) async -> Bool {
+        if await ModelReadiness.health(endpoint) == .loading { Term.line(Term.paint(Term.dim, "  Waiting for \(endpoint.model) to finish loading…")) }
+        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true); return true } catch { return false }
+    }
+
+    /// /models runtime: install the newest llama.cpp (and offer to reload a running model on it); /models runtime PATH
+    /// uses your own llama-server; /models runtime mason goes back to Mason's.
+    func runtimeCommand(_ argument: String) async throws {
+        if ["mason", "default"].contains(argument.lowercased()) {
+            try LlamaRuntime.choose(nil)
+            Term.line(Term.paint(Term.green, "  ✓ ") + "Using Mason's llama.cpp" + Term.paint(Term.dim, "  " + (LlamaRuntime.find() ?? "not installed yet · /models runtime installs it")))
+            return
+        }
+        if !argument.isEmpty {
+            try LlamaRuntime.choose(argument)
+            Term.line(Term.paint(Term.green, "  ✓ ") + "Using your llama-server" + Term.paint(Term.dim, "  \(LlamaRuntime.find() ?? argument) · /models runtime mason goes back to Mason's"))
+            return
+        }
+        let before = server
+        let oldRuntime = LlamaRuntime.find()
+        guard let path = try await installRuntime(force: true) else { return }
+        Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path))
+        if Preferences.load().llamaServer != nil { Term.line(Term.paint(Term.dim, "  Your chosen llama-server stays in use. /models runtime mason switches to this build.")); return }
+        // A model running on the old build is reloaded only when asked; the old build stays installed.
+        guard let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
+        guard confirm(RuntimeCheck.reloadQuestion(running.model.name, tag: tag)) else { Term.line(Term.paint(Term.dim, "  \(running.model.name) keeps running on the old build until you start it again.")); return }
+        if try await start(running.model, context: running.context, cpuOnly: serverCpu) == false, let oldRuntime {
+            Term.line(Term.paint(Term.dim, "  The old build is still installed. /models runtime \(oldRuntime) uses it."))
+        }
     }
 
     func chooseModel(_ rest: String) async throws {
@@ -1323,8 +1373,13 @@ final class CLI {
         let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
         let verb = parts.first?.lowercased() ?? "", argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         switch verb {
-        case "", "list": try await listModels()
+        case "": try await modelsSummary()
+        case "list": try await listModels()
         case "all": try await listModels(companions: true)
+        case "library": try await modelsLibrary(argument)
+        case "picks": try await modelsPicks()
+        case "test": try await modelsTest(argument)
+        case "connections": try await modelsConnections(argument)
         case "record", "info":
             if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
@@ -1353,8 +1408,8 @@ final class CLI {
         case "search": try await search(argument)
         case "download": try await download(argument)
         case "setup": try await setup()
-        case "runtime": if let path = try await installRuntime(force: true) { Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path)) }
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models all, info, start, stop, search, download, setup or runtime."))
+        case "runtime": try await runtimeCommand(argument)
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, setup or runtime."))
         }
     }
 
@@ -1731,6 +1786,25 @@ final class CLI {
             Term.line(Term.paint(Term.yellow, "  llama.cpp is not installed yet; it runs GGUF models."))
             runtime = try await installRuntime(force: false)
         }
+        // A build too old for the model's architecture: Mason's own can be updated first; the user's own cannot.
+        if let found = runtime, !model.transformers {
+            switch RuntimeGate.check(model, runtime: found) {
+            case .selectable: break
+            case .needsRuntime(let text):
+                Term.line(Term.paint(Term.yellow, "  \(model.name): \(text)"))
+                Term.line(Term.paint(Term.dim, "  \(RuntimeGate.updateAndLoad): install the newest llama.cpp, then start it."))
+                guard let installed = try await installRuntime(force: true) else { return false }
+                runtime = installed
+                if case .selectable = RuntimeGate.check(model, runtime: installed) {} else {
+                    Term.line(Term.paint(Term.red, "  ✗ ") + RuntimeGate.cannotRun(GgufArchitecture.architecture(at: model.path) ?? model.name))
+                    return false
+                }
+            case .ownRuntimeTooOld(let text):
+                Term.line(Term.paint(Term.yellow, "  \(model.name): \(text)"))
+                Term.line(Term.paint(Term.dim, "  \(RuntimeGate.releasePage): \(LlamaRuntime.releasesPage.absoluteString) · /models runtime mason uses Mason's own"))
+                return false
+            }
+        }
         guard let runtime else { return false }
         server?.stop(); server = nil; serverEstimate = nil
         let profile = known ?? ModelMemory.read(model), memory = MemoryReading.unified()
@@ -1766,6 +1840,9 @@ final class CLI {
             Term.raw(false)
             if error is CancellationError { throw error }
             Term.line(Term.paint(Term.red, "  ✗ \(model.name) did not start. ") + ((error as? MasonError)?.description ?? error.localizedDescription))
+            if let tooOld = error as? RuntimeTooOld {
+                Term.line(Term.paint(Term.dim, tooOld.managed ? "  /models runtime installs the newest llama.cpp." : "  \(RuntimeGate.releasePage): \(LlamaRuntime.releasesPage.absoluteString)"))
+            }
             return false
         }
     }

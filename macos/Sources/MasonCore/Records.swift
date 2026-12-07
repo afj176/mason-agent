@@ -45,10 +45,13 @@ public struct ModelRecord: Codable, Equatable {
     }
     public struct Jobs: Codable, Equatable {
         public var coding = Coding(), visual = Visual(), computerUse = ComputerUse(), helper = Helper()
+        /// Mason's coding test (shared/model-test): the latest run and how many there were; absent until one ran.
+        public var test: ModelTestRecord?
         public init() {}
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             coding = c.value(.coding, Coding()); visual = c.value(.visual, Visual()); computerUse = c.value(.computerUse, ComputerUse()); helper = c.value(.helper, Helper())
+            test = (try? c.decodeIfPresent(ModelTestRecord.self, forKey: .test)) ?? nil
         }
     }
     public struct Tool: Codable, Equatable {
@@ -97,7 +100,7 @@ public struct ModelRecord: Codable, Equatable {
     }
 
     /// True once the record holds anything at all.
-    public var isEmpty: Bool { jobs.coding.runs == 0 && jobs.visual.looks == 0 && jobs.computerUse.steps == 0 && contexts.isEmpty }
+    public var isEmpty: Bool { jobs.coding.runs == 0 && jobs.visual.looks == 0 && jobs.computerUse.steps == 0 && jobs.test == nil && contexts.isEmpty }
 }
 
 public struct ModelRecordFile: Codable, Equatable {

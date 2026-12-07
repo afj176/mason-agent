@@ -202,6 +202,9 @@ struct GeneralPane: View {
             Section("Updates") {
                 Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
                 Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
+                Toggle(UpdateCheck.autoInstallTitle, isOn: Binding(get: { model.autoInstallUpdates }, set: { model.setAutoInstallUpdates($0) }))
+                    .disabled(!model.updateChecks)
+                Text(UpdateCheck.autoInstallNote).font(.callout).foregroundStyle(.secondary)
             }
             Section("Storage") {
                 LabeledContent("Sessions and settings", value: DataHome.url.path)
@@ -209,7 +212,7 @@ struct GeneralPane: View {
                 Button("Show in Finder") { NSWorkspace.shared.open(DataHome.url) }
             }
             Section("Privacy") {
-                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, and once a day for the latest release number while Check for updates is on.")
+                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, once a day for the latest Mason and llama.cpp releases while Check for updates is on, and to download an update when you choose Update or turn on Install updates automatically.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

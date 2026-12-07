@@ -337,7 +337,7 @@ public enum ModelMemory {
         return found.isEmpty ? [file] : found
     }
 
-    static func size(_ file: URL) -> Int64 {
+    public static func size(_ file: URL) -> Int64 {
         ((try? FileManager.default.attributesOfItem(atPath: file.resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
