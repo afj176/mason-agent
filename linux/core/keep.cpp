@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <regex>
+#include <set>
 
 #include "harness.hpp"
 #include "planning.hpp"
@@ -472,6 +473,352 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn) {
     outcome.done = paths;
     outcome.message = "Committed " + std::to_string(paths.size()) + (paths.size() == 1 ? " file." : " files.");
     return outcome;
+}
+
+// ---- Changes: This run · Whole session · Not committed ----
+
+std::string filter_key(Filter filter) { return filter == Filter::ThisRun ? "run" : filter == Filter::NotCommitted ? "git" : "session"; }
+std::string filter_label(Filter filter) { return filter == Filter::ThisRun ? "This run" : filter == Filter::NotCommitted ? "Not committed" : "Whole session"; }
+
+std::optional<Filter> filter_from(const std::string& given) {
+    const std::string text = to_lower(trim(given));
+    if (text == "run" || text == "this run") return Filter::ThisRun;
+    if (text == "session" || text == "whole session" || text == "all") return Filter::WholeSession;
+    if (text == "git" || text == "not committed" || text == "uncommitted") return Filter::NotCommitted;
+    return std::nullopt;
+}
+
+bool in_git(const Session& session) { return is_repository(session); }
+
+namespace {
+/// The latest request, when it changed files and was not undone.
+const Turn* latest_run(const Session& session) {
+    if (session.turns.empty()) return nullptr;
+    const Turn& last = session.turns.back();
+    return last.changes.empty() || last.undone ? nullptr : &last;
+}
+}  // namespace
+
+Filter default_filter(const Session& session) { return latest_run(session) ? Filter::ThisRun : Filter::WholeSession; }
+
+std::vector<File> uncommitted(const Session& session, const fs::path& home) {
+    std::vector<File> found;
+    if (!is_repository(session)) return found;
+    const Workspace workspace(session.workspace);
+    const CommandResult status = shell::run("git -c core.fsmonitor= status --porcelain=v1 -z --untracked-files=all", workspace, false, 30);
+    if (status.exit_code != 0) return found;
+    const std::vector<File> mine = merge(session, home, "");
+    std::vector<std::string> fields;
+    std::string field;
+    for (char c : status.output) {
+        if (c == '\0') { fields.push_back(field); field.clear(); }
+        else field += c;
+    }
+    if (!field.empty()) fields.push_back(field);
+    for (size_t i = 0; i < fields.size() && found.size() < 200; i++) {
+        const std::string& entry = fields[i];
+        if (entry.size() < 4) continue;
+        const std::string code = entry.substr(0, 2);
+        const std::string path = entry.substr(3);
+        // A rename names the old path in the next field.
+        if (code[0] == 'R' || code[0] == 'C') i++;
+        if (!path.empty() && path.back() == '/') continue;
+        File file;
+        file.path = path;
+        const bool untracked = code == "??" || code[0] == 'A';
+        if (!untracked) {
+            const CommandResult head = shell::run("git -c core.fsmonitor= show " + shell::quote("HEAD:" + path), workspace, false, 30);
+            if (head.exit_code == 0 && !head.truncated) file.before = head.output;
+            else if (head.exit_code == 0) file.opaque = true;
+        }
+        file.created = !file.before && !file.opaque;
+        try {
+            file.after = workspace.data(path);
+        } catch (const std::exception&) {
+            file.opaque = true;
+        }
+        file.deleted = !file.after && !file.opaque;
+        const auto is_binary = [](const std::optional<std::string>& text) { return text && text->find('\0') != std::string::npos; };
+        if (is_binary(file.before) || is_binary(file.after) || (file.after && file.after->size() > 2'000'000)) file.opaque = true;
+        if (!file.opaque) {
+            const DiffCounts counts = diff_counts(file.before, file.after.value_or(""));
+            file.added = counts.added;
+            file.removed = counts.removed;
+        }
+        file.version = fingerprint(file.after);
+        const auto own = std::find_if(mine.begin(), mine.end(), [&](const File& item) { return item.path == path; });
+        if (own != mine.end()) {
+            file.state = own->state;
+            file.turn = own->turn;
+            file.by_command = own->by_command;
+        } else {
+            file.outside = true;
+        }
+        found.push_back(std::move(file));
+    }
+    return found;
+}
+
+std::vector<File> filtered(const Session& session, const fs::path& home, Filter filter) {
+    if (filter == Filter::NotCommitted) return uncommitted(session, home);
+    if (filter == Filter::ThisRun) {
+        const Turn* run = latest_run(session);
+        return run ? files_of(session, home, run->id) : std::vector<File>{};
+    }
+    return files(session, home);
+}
+
+std::string short_request(const std::string& request, size_t limit) {
+    std::string line = trim(replace_all(replace_all(request, "\r\n", " "), "\n", " "));
+    while (line.find("  ") != std::string::npos) line = replace_all(line, "  ", " ");
+    if (utf8_length(line) <= limit) return line;
+    // Cut at the last whole word when one ends past the middle, so a word is not split.
+    std::string cut = utf8_prefix(line, limit);
+    const size_t space = cut.find_last_of(' ');
+    if (space != std::string::npos && utf8_length(cut.substr(0, space)) > limit / 2) cut = cut.substr(0, space);
+    return trim(cut) + "…";
+}
+
+namespace {
+std::string count_files(size_t count) { return std::to_string(count) + (count == 1 ? " file" : " files"); }
+}  // namespace
+
+std::string filter_caption(const Session& session, Filter filter, size_t count) {
+    if (filter == Filter::ThisRun) {
+        const Turn* run = latest_run(session);
+        if (!run) return "The latest request changed no files";
+        return "From “" + short_request(run->request) + "” · " + count_files(count);
+    }
+    if (filter == Filter::NotCommitted) return "Git's working tree against the last commit · " + count_files(count);
+    return "Every change in this session · " + count_files(count);
+}
+
+std::string filter_footer(const Session& session, const fs::path& home, Filter filter, const std::vector<File>& shown) {
+    size_t open = 0;
+    for (const File& file : shown) {
+        if (file.state.empty() && !file.outside) open++;
+    }
+    const std::string to_go = open == 0 ? "Nothing left to review." : std::to_string(open) + " to go.";
+    if (filter == Filter::NotCommitted) {
+        size_t outside = 0;
+        for (const File& file : shown) outside += file.outside ? 1 : 0;
+        if (outside == 0) return to_go;
+        return to_go + " " + (outside == shown.size() ? std::string("None of these") : std::to_string(outside) + " of these") + " came from outside this session.";
+    }
+    if (filter == Filter::WholeSession) return tally(shown);
+    std::vector<File> earlier;
+    for (const File& file : files(session, home)) {
+        if (std::none_of(shown.begin(), shown.end(), [&](const File& item) { return item.path == file.path; })) earlier.push_back(file);
+    }
+    if (earlier.empty()) return to_go + " Nothing is final until you commit.";
+    const bool all_kept = std::all_of(earlier.begin(), earlier.end(), [](const File& file) { return file.state == "kept"; });
+    size_t runs = 0;
+    for (size_t i = 0; i + 1 < session.turns.size(); i++) runs += !session.turns[i].changes.empty() && !session.turns[i].undone ? 1 : 0;
+    const std::string from = runs == 1 ? "from the first run" : "from earlier runs";
+    const std::string files_word = earlier.size() == 1 ? "The 1 file " : "The " + std::to_string(earlier.size()) + " files ";
+    return to_go + " " + files_word + from + (all_kept ? (earlier.size() == 1 ? " was kept earlier" : " were kept earlier") : "") + " — see " + (earlier.size() == 1 ? "it" : "them") +
+           " under Whole session.";
+}
+
+Outcome keep_these(Session& session, const fs::path& home, const std::vector<std::string>& paths) {
+    Outcome outcome;
+    for (const File& file : files(session, home)) {
+        if (!file.state.empty() || std::find(paths.begin(), paths.end(), file.path) == paths.end()) continue;
+        decide(session, file.path, "kept", file.version);
+        outcome.done.push_back(file.path);
+    }
+    outcome.message = outcome.done.empty() ? "Nothing left to keep." : "Kept " + count_files(outcome.done.size()) + ".";
+    return outcome;
+}
+
+Outcome undo_these(Session& session, const fs::path& home, const std::vector<std::string>& paths) {
+    Outcome outcome;
+    for (const File& file : files(session, home)) {
+        if (!file.state.empty() || std::find(paths.begin(), paths.end(), file.path) == paths.end()) continue;
+        const Outcome one = undo_file(session, home, file.path);
+        outcome.done.insert(outcome.done.end(), one.done.begin(), one.done.end());
+        outcome.conflicts.insert(outcome.conflicts.end(), one.conflicts.begin(), one.conflicts.end());
+    }
+    std::vector<std::string> said;
+    if (!outcome.done.empty()) said.push_back("Put back " + count_files(outcome.done.size()) + ".");
+    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
+    outcome.message = said.empty() ? "Nothing left to undo." : join(said, " ");
+    if (!outcome.done.empty()) session.pending_note = "The user undid your changes to " + names(outcome.done) + ". Read affected files again before relying on what you saw earlier.";
+    return outcome;
+}
+
+std::string panel_from_saved(const std::string& saved) {
+    const std::string text = to_lower(trim(saved));
+    if (text == "changes" || text == "files" || text == "plan" || text == "website") return text;
+    if (text == "preview") return "website";
+    return "changes";
+}
+
+// ---- Rewind to here ----
+
+std::optional<Rewind> rewind_from(const std::string& word) {
+    const std::string text = to_lower(trim(word));
+    if (text.empty() || text == "both" || text == "b" || text == "all" || text == "files and conversation") return Rewind::Both;
+    if (text == "files" || text == "file" || text == "f" || text == "files only") return Rewind::Files;
+    if (text == "conversation" || text == "c" || text == "chat" || text == "conversation only") return Rewind::Conversation;
+    return std::nullopt;
+}
+
+std::string RewindPlan::detail(Rewind what) const {
+    if (what == Rewind::Files) return "Keep the conversation, put the files back";
+    if (what == Rewind::Conversation) return "Keep the files as they are now";
+    const std::string undo = files.empty() ? "No files to undo" : "Undo " + count_files(files.size());
+    return undo + " and remove " + std::to_string(replies) + (replies == 1 ? " reply" : " replies");
+}
+
+std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& home, size_t turn) {
+    if (turn >= session.turns.size()) return std::nullopt;
+    RewindPlan plan;
+    plan.turn = turn;
+    plan.request = session.turns[turn].request;
+    plan.quote = "“" + short_request(plan.request) + "” and everything after it.";
+    plan.replies = static_cast<int>(session.turns.size() - turn);
+    const BlobStore blobs(home);
+    // Each file goes from the version before the first of these requests touched it to the latest one.
+    std::vector<std::pair<RewindFile, std::pair<std::optional<std::string>, std::optional<std::string>>>> sides;
+    for (size_t i = turn; i < session.turns.size(); i++) {
+        const Turn& item = session.turns[i];
+        if (item.undone) continue;
+        for (const FileChange& change : item.changes) {
+            bool readable = true;
+            const std::optional<std::string> after = side(change.after, change.after_blob, change.after_missing, blobs, readable);
+            auto existing = std::find_if(sides.begin(), sides.end(), [&](const auto& entry) { return entry.first.path == change.path; });
+            if (existing == sides.end()) {
+                RewindFile file;
+                file.path = change.path;
+                file.created = change.created();
+                file.opaque = change.opaque() || !readable;
+                sides.push_back({file, {side(change.before, change.before_blob, change.created(), blobs, readable), after}});
+            } else {
+                existing->first.opaque = existing->first.opaque || change.opaque() || !readable;
+                existing->second.second = after;
+            }
+        }
+    }
+    for (auto& [file, versions] : sides) {
+        if (!file.opaque) {
+            const DiffCounts counts = diff_counts(versions.first, versions.second.value_or(""));
+            file.added = counts.added;
+            file.removed = counts.removed;
+        }
+        plan.files.push_back(file);
+    }
+    return plan;
+}
+
+namespace {
+
+/// Where request `turn`'s own message starts in the conversation: the user message that carries its text, counted from
+/// the end so a request typed twice finds the right one. Nothing when compaction folded it into a summary.
+std::optional<size_t> request_message(const Session& session, size_t turn) {
+    const std::string request = trim(session.turns[turn].request);
+    if (request.empty()) return std::nullopt;
+    size_t later = 0;
+    for (size_t i = turn + 1; i < session.turns.size(); i++) later += trim(session.turns[i].request) == request ? 1 : 0;
+    for (size_t i = session.messages.size(); i-- > 0;) {
+        const ChatMessage& message = session.messages[i];
+        if (message.role != "user") continue;
+        const std::string content = trim(message.content);
+        if (content != request && !ends_with(content, "\n\n" + request) && !ends_with(content, request)) continue;
+        if (later == 0) return i;
+        later--;
+    }
+    return std::nullopt;
+}
+
+/// Takes request `turn` and every later one out of the session: their messages, steps and turns.
+void drop_turns(Session& session, size_t turn) {
+    // The first of these requests (or a later one) whose message is still in the conversation marks where it is cut.
+    std::optional<size_t> cut;
+    for (size_t i = turn; i < session.turns.size() && !cut; i++) cut = request_message(session, i);
+    if (cut) {
+        session.messages.erase(session.messages.begin() + static_cast<std::ptrdiff_t>(*cut), session.messages.end());
+    } else {
+        // Compaction folded these requests into its summary: only the instructions are kept, so nothing of them is left.
+        const bool system = !session.messages.empty() && session.messages.front().role == "system";
+        session.messages.erase(session.messages.begin() + (system ? 1 : 0), session.messages.end());
+    }
+    const size_t first = std::min(session.turns[turn].first_activity, session.activities.size());
+    std::set<std::string> gone;
+    for (size_t i = first; i < session.activities.size(); i++) gone.insert(session.activities[i].id);
+    session.activities.erase(session.activities.begin() + static_cast<std::ptrdiff_t>(first), session.activities.end());
+    session.caught.erase(std::remove_if(session.caught.begin(), session.caught.end(), [&](const Caught& entry) { return !entry.activity_id.empty() && gone.count(entry.activity_id); }), session.caught.end());
+    session.turns.erase(session.turns.begin() + static_cast<std::ptrdiff_t>(turn), session.turns.end());
+    // Decisions about files no request still changes go with them.
+    std::set<std::string> still;
+    for (const Turn& item : session.turns) {
+        for (const FileChange& change : item.changes) still.insert(change.path);
+    }
+    session.decisions.erase(std::remove_if(session.decisions.begin(), session.decisions.end(), [&](const FileDecision& decision) { return !still.count(decision.path); }), session.decisions.end());
+    session.ending.reset();
+    session.repeat_stop.reset();
+    session.suggested_note.clear();
+    session.prompt_tokens = 0;
+    session.state = "Ready";
+    session.detail.clear();
+}
+
+}  // namespace
+
+Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what) {
+    Outcome outcome;
+    if (turn >= session.turns.size()) { outcome.message = "There is no such message to rewind to."; return outcome; }
+    const std::string request = session.turns[turn].request;
+    if (what != Rewind::Conversation) {
+        // Newest first, so each request's files go back to what the one before it left.
+        for (size_t i = session.turns.size(); i-- > turn;) {
+            if (session.turns[i].undone || session.turns[i].changes.empty()) continue;
+            const Outcome one = undo_run(session, home, session.turns[i].id);
+            for (const std::string& path : one.done) {
+                if (std::find(outcome.done.begin(), outcome.done.end(), path) == outcome.done.end()) outcome.done.push_back(path);
+            }
+            for (const std::string& path : one.conflicts) {
+                if (std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) == outcome.conflicts.end()) outcome.conflicts.push_back(path);
+            }
+        }
+        // A file put back by one request and left alone by an earlier one is still changed: it is named, not counted.
+        outcome.done.erase(std::remove_if(outcome.done.begin(), outcome.done.end(), [&](const std::string& path) {
+            return std::find(outcome.conflicts.begin(), outcome.conflicts.end(), path) != outcome.conflicts.end();
+        }), outcome.done.end());
+    }
+    if (what != Rewind::Files) drop_turns(session, turn);
+    std::vector<std::string> said;
+    if (what == Rewind::Files) said.push_back(outcome.done.empty() ? "No files to put back." : "Put back " + count_files(outcome.done.size()) + ".");
+    else if (what == Rewind::Conversation) said.push_back("Rewound the conversation to before “" + short_request(request) + "”. The files are as they were.");
+    else said.push_back("Rewound to before “" + short_request(request) + "”" + (outcome.done.empty() ? "." : " and put back " + count_files(outcome.done.size()) + "."));
+    if (!outcome.conflicts.empty()) said.push_back(conflict_words(outcome.conflicts));
+    outcome.message = join(said, " ");
+    // What the model is told with the next request.
+    if (what == Rewind::Conversation && session.turns.size() == turn) {
+        session.pending_note = "The user rewound the conversation to an earlier point but kept the files as they are now. Read files again before relying on what you saw earlier.";
+    } else if (what == Rewind::Files) {
+        session.pending_note = "The user put the files back as they were before the request \"" + utf8_prefix(request, 200) + "\". Read affected files again before relying on what you saw earlier.";
+    } else if (!outcome.conflicts.empty()) {
+        session.pending_note = "These files were changed outside Mason and kept as they are: " + names(outcome.conflicts) + ". Read them before relying on them.";
+    } else {
+        session.pending_note.clear();
+    }
+    return outcome;
+}
+
+std::vector<std::pair<std::string, std::string>> rewind_choices(const Session& session, const fs::path& home) {
+    std::vector<std::pair<std::string, std::string>> found;
+    for (const Turn& turn : session.turns) {
+        size_t files = 0;
+        if (!turn.undone) {
+            std::set<std::string> paths;
+            for (const FileChange& change : turn.changes) paths.insert(change.path);
+            files = paths.size();
+        }
+        found.push_back({short_request(turn.request, 36), files == 0 ? "" : count_files(files)});
+    }
+    (void)home;
+    return found;
 }
 
 const char* const kHelp =

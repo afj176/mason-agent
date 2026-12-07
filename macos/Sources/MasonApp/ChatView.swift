@@ -34,6 +34,8 @@ struct ChatView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        // Open beside a chat: there is no side panel, so Preview is a sheet (docs/design/rich-replies.md §6).
+        .sheet(isPresented: $model.previewSheet) { PreviewSheet().environmentObject(model) }
     }
 
     /// A chat with no messages yet: the 88 point pose and what a chat can do.
@@ -240,51 +242,6 @@ struct ChatPlusButton: View {
     }
 }
 
-/// A table from an answer: its cells in a grid, and its numeric columns as bars against the first column.
-struct TableCard: View {
-    let table: TableData
-
-    struct Point: Identifiable {
-        let id: Int
-        let label: String
-        let series: String
-        let value: Double
-    }
-
-    var points: [Point] {
-        var made: [Point] = []
-        for series in table.series {
-            for (index, value) in series.values.enumerated() { made.append(Point(id: made.count, label: table.labels[index], series: series.name, value: value)) }
-        }
-        return made
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow { ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in Text(MarkdownBlockView.inline(header)).font(.system(size: Size.ui, weight: .semibold)) } }
-                    Divider()
-                    ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                        GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in Text(MarkdownBlockView.inline(cell)).font(.system(size: Size.ui)).textSelection(.enabled) } }
-                    }
-                }
-            }
-            // Each numeric column has its own chart, so columns on different scales can both be read.
-            ForEach(Array(table.series.enumerated()), id: \.offset) { _, series in
-                Text(series.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                Chart(points.filter { $0.series == series.name }) { point in
-                    BarMark(x: .value(table.headers.first ?? "", point.label), y: .value(series.name, point.value))
-                }
-                .frame(height: 150)
-                .accessibilityLabel("Chart of " + series.name)
-            }
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
-    }
-}
-
 /// One tool call in a chat, as a compact step: what it did, what it was about, and how it ended.
 struct ChatStepRow: View {
     let step: ChatStep
@@ -392,7 +349,7 @@ struct ChatToolsMenu: View {
     }
 }
 
-/// This chat's reasoning level, answer length and pinned reference, in a popover.
+/// This chat's reasoning level, answer length and pinned notes, in a popover.
 struct ChatOptionsButton: View {
     @EnvironmentObject var model: AppModel
     let chat: ChatConversation
@@ -405,7 +362,7 @@ struct ChatOptionsButton: View {
 
     var body: some View {
         Button { load(); shown = true } label: { Label(isSet ? "Options •" : "Options", systemImage: "slider.horizontal.3") }
-            .help("This chat's reasoning level, answer length and pinned reference")
+            .help("This chat's reasoning level, answer length and pinned notes")
             .popover(isPresented: $shown) {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Reasoning", selection: $reasoning) {
@@ -417,10 +374,10 @@ struct ChatOptionsButton: View {
                     }
                     TextField("Most tokens in one answer (left to the server)", text: $limit).textFieldStyle(.roundedBorder)
                     Toggle("Automatic conversation compaction", isOn: Binding(get: { chat.compactsAutomatically }, set: { model.setChatAutomaticCompaction($0) }))
-                    Text("Reference: text the model is given with every message").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("Pinned notes: text the model is given with every message").font(.system(size: 11)).foregroundStyle(.secondary)
                     TextEditor(text: $reference).font(.system(size: Size.ui)).frame(height: 150)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
-                        .accessibilityLabel("Reference")
+                        .accessibilityLabel("Pinned notes")
                     HStack {
                         Spacer()
                         Button("Apply") {

@@ -116,12 +116,12 @@ public sealed partial class MainWindow
         transcriptScroll.SizeChanged += (_, _) => { transcript.Width = Math.Max(200, Math.Min(720, transcriptScroll.ActualWidth - 48)); if (welcomeHost != null) FitWelcome(welcomeHost, transcriptScroll.ActualHeight - 40); };
         var previewHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         var artifacts = new ComboBox { PlaceholderText = "Choose a message or attachment", HorizontalAlignment = HorizontalAlignment.Stretch };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(artifacts, "Chat reference artifact");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(artifacts, "What Preview shows");
         var previewMode = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Reference view");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(previewMode, "Preview view");
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
-        Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false;
+        Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         Grid libraryPanel = null!, previewPanel = null!;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
@@ -359,9 +359,9 @@ public sealed partial class MainWindow
             history.ItemsSource = items; history.SelectedItem = items.FirstOrDefault(i => i.Conversation.Id == conversation.Id); refreshingHistory = false;
         }
         libraryToggle = ChatIcon("Toggle conversation library", "\uE8FD", (_, _) => { saved.LibraryOpen = layout.ColumnDefinitions[0].Width.Value == 0; forcedPanel = saved.LibraryOpen ? "library" : null; Arrange(); Save(); });
-        previewToggle = ChatIcon("Toggle reference sidebar", "\uE8A5", (_, _) => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
+        previewToggle = ChatIcon("Show or hide Preview", "\uE8A5", (_, _) => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
         var libraryClose = ChatIcon("Collapse conversation library", "\uE8FC", (_, _) => { saved.LibraryOpen = false; forcedPanel = null; Arrange(); Save(); });
-        var previewClose = ChatIcon("Collapse reference sidebar", "\uE711", (_, _) => { referenceOpen = saved.PreviewOpen = false; forcedPanel = null; Arrange(); Save(); });
+        var previewClose = ChatIcon("Close Preview", "\uE711", (_, _) => { referenceOpen = saved.PreviewOpen = false; forcedPanel = null; Arrange(); Save(); });
         void ShowArtifact(ChatArtifact artifact)
         {
             var items = artifacts.ItemsSource as List<ChatArtifact> ?? [];
@@ -378,7 +378,7 @@ public sealed partial class MainWindow
             var list = ChatContent.Artifacts(conversation); artifacts.ItemsSource = list;
             artifacts.SelectedItem = list.FirstOrDefault(a => a.Attachment?.Id == previous?.Attachment?.Id && a.Name == previous?.Name && a.Content == previous?.Content) ?? list.LastOrDefault();
             artifacts.Visibility = previewMode.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            if (list.Count == 0) { previewNote.Text = ""; previewHost.Content = Scroller(Stack(Text("Your reference space", 18), Muted("Open an attachment, a table, a chart, or a message to view it alongside your conversation.", 14))); previewMode.ItemsSource = null; }
+            if (list.Count == 0) { previewNote.Text = ""; previewHost.Content = Scroller(Stack(Text("Preview", 18), Muted("Open an attachment, a table, a chart, or a message to view it alongside your conversation.", 14))); previewMode.ItemsSource = null; }
         }
         void RenderDraft()
         {
@@ -420,7 +420,7 @@ public sealed partial class MainWindow
             if (mine) content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
             else content.Children.Add(ReplyBody(turn));
             foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
-            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in reference sidebar", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
+            var actions = Row(ChatIcon("Copy message", "", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in Preview", "", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
             if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) { var retry = Button("Retry", async (_, _) => await Retry()); actions.Children.Add(retry); lastActions.Add(retry); }
             if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user"))
             {
@@ -542,7 +542,7 @@ public sealed partial class MainWindow
         var libraryHead = Toolbar(Text("Conversations", 18), libraryClose);
         libraryPanel = Vertical(Stack(libraryHead, newChat, historySearch), history); SurfaceBehind(libraryPanel, new Thickness(12, 12, 8, 8));
         layout.Children.Add(libraryPanel);
-        var previewHead = Toolbar(Text("Reference", 18), previewClose);
+        var previewHead = Toolbar(Text("Preview", 18), previewClose);
         previewPanel = Vertical(Stack(previewHead, artifacts, previewMode, previewNote), previewHost); SurfaceBehind(previewPanel, new Thickness(14, 12, 14, 12));
         Grid.SetColumn(previewPanel, 2); // added after the conversation so Tab reaches it last
         void Arrange()
@@ -558,13 +558,15 @@ public sealed partial class MainWindow
             layout.ColumnDefinitions[0].Width = new GridLength(showLibrary ? width < 1300 ? 236 : 264 : 0);
             layout.ColumnDefinitions[2].Width = new GridLength(showPreview ? Math.Clamp(width * .27, 300, 420) : 0);
             ToolTipService.SetToolTip(libraryToggle, showLibrary ? "Collapse conversation library" : "Show conversation library");
-            ToolTipService.SetToolTip(previewToggle, showPreview ? "Collapse reference sidebar" : "Show reference sidebar");
+            ToolTipService.SetToolTip(previewToggle, showPreview ? "Close Preview" : "Show Preview");
         }
         layout.SizeChanged += (_, _) => Arrange();
         artifacts.SelectionChanged += async (_, _) =>
         {
             if (artifacts.SelectedItem is not ChatArtifact artifact) return;
             configuringPreview = true;
+            bool drawn = artifact.Kind == "html" || artifact.Attachment == null && artifact.Kind is "chart" or "diagram" or "table";
+            previewMode.Visibility = drawn ? Visibility.Collapsed : Visibility.Visible;
             previewMode.ItemsSource = artifact.Kind is "table" or "csv" or "tsv" or "chart" ? new[] { "Preview", "Table", "Chart", "Source" } : artifact.Kind == "json" ? new[] { "Preview", "Table", "Chart", "Source" } : artifact.Kind is "code" or "text" or "html" ? new[] { "Source" } : new[] { "Preview", "Source" };
             previewMode.SelectedIndex = 0;
             configuringPreview = false;
@@ -577,11 +579,12 @@ public sealed partial class MainWindow
             int generation = ++previewGeneration; previewResource?.Dispose(); previewResource = null;
             if (artifacts.SelectedItem is not ChatArtifact artifact) return;
             string mode = previewMode.SelectedItem as string ?? "Preview";
-            previewNote.Text = artifact.Kind == "html" ? "HTML · shown as source; open it in your browser to see it rendered" : artifact.Attachment is { Sendable: false } ? "Preview only · not sent to this text model" : artifact.Kind + " · local reference";
+            previewNote.Text = artifact.Attachment is { Sendable: false } ? "Preview only · not sent to this text model" : "";
             try
             {
                 // HTML is only ever shown as source, with the option to open it in the browser.
-                if (artifact.Kind == "html") { previewHost.Content = ChatHtml(artifact.Content, message => previewNote.Text = message); return; }
+                // Charts, diagrams, tables and pages from replies draw the same way as in Code's Preview (rich-replies.md §6).
+                if (artifact.Kind == "html" || artifact.Attachment == null && artifact.Kind is "chart" or "diagram" or "table") { previewNote.Text = ""; previewCancel?.Cancel(); previewCancel = new(); previewHost.Content = VisualPreview(artifact.Kind, PreviewTitle(artifact), artifact.Content, previewCancel.Token); ShowingInPreview(BlockKey(artifact.Kind, artifact.Content)); return; }
                 if (mode == "Source" && artifact.Attachment?.Kind is not ("image" or "pdf")) { previewHost.Content = Scroller(ChatInline(artifact.Content, 14, true)); return; }
                 if (artifact.Kind == "image" && artifact.Attachment != null)
                 {
@@ -812,15 +815,15 @@ public sealed partial class MainWindow
         // +, the model, the reasoning level, a gap, the context count (11 px muted) and a 28 px Send square. Attach, Tools,
         // conversation settings and the reference panel live in the + menu; rename, export, summary and delete in ⋯.
         var plus = new Button { Content = Glyph("\uE710", 14), Style = Token("MasonIconSquare") };
-        AutomationProperties.SetName(plus, "Add to the message"); ToolTipService.SetToolTip(plus, "Attach a file, Tools, conversation settings, reference");
+        AutomationProperties.SetName(plus, "Add to the message"); ToolTipService.SetToolTip(plus, "Attach a file, Tools, conversation settings, Preview");
         var plusMenu = Fluent.Acrylic(new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedLeft });
         MenuFlyoutItem PlusItem(string text, string glyph, Action run) { var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } }; item.Click += (_, _) => run(); plusMenu.Items.Add(item); return item; }
         var attachItem = PlusItem("Attach a file…", "\uE723", () => _ = AttachFile());
         var toolsItem = PlusItem("Tools…", "\uE90F", () => toolsFlyout.ShowAt(plus));
         var settingsItem = PlusItem("Conversation settings…", "\uE713", () => settingsButton.Flyout.ShowAt(plus));
         plusMenu.Items.Add(new MenuFlyoutSeparator());
-        var referenceItem = PlusItem("Reference panel", "\uE8A5", () => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
-        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show the reference panel" : "Hide the reference panel"; };
+        var referenceItem = PlusItem("Preview", "\uE8A5", () => { referenceOpen = saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
+        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show Preview" : "Hide Preview"; };
         plus.Flyout = plusMenu;
         // The model picker and the reasoning level are quiet 28 px chips in the row.
         foreach (var box in new[] { profiles, reasoningChoice }) { box.Height = 28; box.MinHeight = 0; box.FontSize = 12; box.Padding = new Thickness(8, 0, 4, 0); box.VerticalAlignment = VerticalAlignment.Center; box.BorderThickness = new Thickness(0); box.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); }

@@ -160,6 +160,13 @@ std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows) {
 
 MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : controller_(controller), models_(controller), chat_(controller), settings_(controller) {
     install_style();
+    rich_host().open = [this](const PreviewItem& item) { show_in_preview(item); };
+    rich_host().open_file = [this](const std::string& path, int line) { show_file(path, line); };
+    rich_host().workspace = [this]() -> std::string {
+        const Session* session = controller_.session();
+        return session ? session->workspace : std::string();
+    };
+    rich_host().showing = [this]() -> PreviewItem { return changes_toggle_.get_active() && panel_ == "website" ? preview_item_ : PreviewItem{}; };
 
     window_ = ADW_APPLICATION_WINDOW(adw_application_window_new(application.gobj()));
     gtk_window_set_title(GTK_WINDOW(window_), "Mason Agent");
@@ -308,6 +315,17 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             // Ctrl+Shift+Enter runs the request in the background, even while another runs here.
             background_.activate();
             return true;
+        }
+        // Esc Esc in an empty request box opens the picker of your messages to rewind to.
+        if (key == GDK_KEY_Escape && !control && !shift && draft_.get_buffer()->get_char_count() == 0) {
+            const gint64 now = g_get_monotonic_time();
+            if (last_escape_ > 0 && now - last_escape_ < 700000) {
+                last_escape_ = 0;
+                Glib::signal_idle().connect_once([this] { show_rewind_picker(); });
+                return true;
+            }
+            last_escape_ = now;
+            return false;
         }
         // Enter sends (or queues while a request runs), as Ctrl+Enter does; Shift+Enter starts a new line.
         if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && !shift) {
@@ -518,6 +536,11 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     context_count_.add_css_class("context-count");
     context_count_.set_valign(Gtk::Align::CENTER);
     row->append(context_count_);
+    rewind_hint_.set_text("Esc Esc to rewind");
+    rewind_hint_.add_css_class("rewind-hint");
+    rewind_hint_.set_valign(Gtk::Align::CENTER);
+    rewind_hint_.set_visible(false);
+    row->append(rewind_hint_);
     row->append(stop_);
     row->append(send_);
     auto* composer_card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
@@ -666,32 +689,47 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gtk_accessible_update_property(GTK_ACCESSIBLE(header_more_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "More", -1);
     {
         auto menu = Gio::Menu::create();
+        // Rename · Notes · — · Show full step details · — · Session settings · Delete session (board S1). The session's
+        // other tools (plan, files, review, undo, compaction, export) stay one level down, under More.
         auto first = Gio::Menu::create();
-        first->append("Rename…", "session.rename");
-        first->append("Moments history", "session.moments");
-        first->append("Plan", "session.plan");
+        first->append("Rename", "session.rename");
         first->append("Notes", "session.notes");
-        first->append("Files", "session.files");
         menu->append_section(first);
+        auto steps = Gio::Menu::create();
+        steps->append("Show full step details", "session.full-steps");
+        menu->append_section(steps);
+        auto more = Gio::Menu::create();
         auto work = Gio::Menu::create();
+        work->append("Plan", "session.plan");
+        work->append("Files", "session.files");
         work->append("Ask Mason to review the changes", "session.review");
         work->append("Undo the latest run", "session.undo");
         work->append("Redo what was undone", "session.redo");
         work->append("Compact conversation", "session.compact");
-        menu->append_section(work);
+        more->append_section(work);
         auto files = Gio::Menu::create();
         files->append("Export session…", "session.export");
         files->append("Export a sanitized copy…", "session.sanitized");
         files->append("Import a session into this project…", "session.import");
-        menu->append_section(files);
+        more->append_section(files);
         auto last = Gio::Menu::create();
-        last->append("Settings", "session.settings");
+        last->append_submenu("More", more);
+        last->append("Session settings", "session.settings");
         last->append("Delete session", "session.delete");
         menu->append_section(last);
         auto actions = Gio::SimpleActionGroup::create();
         const auto later = [this](std::function<void()> work) { return [this, work] { Glib::signal_idle().connect_once(work); }; };
         actions->add_action("rename", later([this] { rename_session(); }));
-        actions->add_action("moments", later([this] { show_moments(""); }));
+        // A checkbox: its state is the preference, kept with the app's other preferences.
+        full_steps_ = Preferences::load().full_step_details;
+        auto full = Gio::SimpleAction::create_bool("full-steps", full_steps_);
+        full->signal_activate().connect([this, full](const Glib::VariantBase&) {
+            bool on = false;
+            full->get_state(on);
+            full->change_state(!on);
+            Glib::signal_idle().connect_once([this, on] { set_full_steps(!on); });
+        });
+        actions->add_action(full);
         actions->add_action("plan", later([this] { open_panel("plan"); }));
         actions->add_action("notes", later([this] { open_notes(true); }));
         actions->add_action("files", later([this] { open_panel("files"); }));
@@ -999,12 +1037,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             open_notes(false);
             return true;
         }
-        // Ctrl+Alt+V shows and hides the side panel (Moments), as it shows and hides the viewer on Windows.
-        const Gdk::ModifierType viewer = Gdk::ModifierType::CONTROL_MASK | Gdk::ModifierType::ALT_MASK;
-        if ((key == GDK_KEY_v || key == GDK_KEY_V) && (state & viewer) == viewer && on_code) {
-            changes_toggle_.set_active(!changes_toggle_.get_active());
-            return true;
-        }
         return false;
     }, false);
     Glib::wrap(GTK_WINDOW(window_), true)->add_controller(shortcuts);
@@ -1108,7 +1140,9 @@ void MainWindow::refresh() {
         panel_ = "changes";
         review_path_.clear();
         comment_at_.clear();
-        activity_scene_.clear();
+        changes_filter_.reset();
+        preview_item_ = {};
+        preview_source_ = false;
         changes_shown_.clear();
         if (changes_toggle_.get_active()) changes_toggle_.set_active(false);
     }
@@ -1168,7 +1202,7 @@ void MainWindow::set_compact_composer(bool compact) {
     composer_pills_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
     composer_pills_->set_margin_top(compact ? 0 : 8);
     composer_row_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
-    for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, composer_mode_, &changes_chip_, &context_count_}) part->set_visible(!compact);
+    for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, composer_mode_, &changes_chip_, &context_count_, &rewind_hint_}) part->set_visible(!compact);
     if (!compact) project_chip_.set_visible(new_screen_ == 1);
     else project_chip_.set_visible(false);
     composer_placeholder_->set_text(compact ? "Ask for a change…" : "Ask for a change, or ask about the project");
@@ -1317,7 +1351,8 @@ void MainWindow::rename_session() {
 }
 
 void MainWindow::open_panel(const std::string& panel) {
-    panel_ = panel;
+    // A panel saved as Moments (which is gone) opens on Changes.
+    panel_ = keep::panel_from_saved(panel);
     changes_shown_.clear();
     review_shown_.clear();
     surface_shown_.clear();
@@ -1606,7 +1641,15 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
     request->set_halign(Gtk::Align::END);
     request->set_max_width_chars(60);
     request->set_xalign(0);
-    box->append(*request);
+    if (live) {
+        box->append(*request);
+    } else {
+        auto* asked = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+        asked->set_halign(Gtk::Align::END);
+        asked->append(*request);
+        asked->append(*request_actions(turn));
+        box->append(*asked);
+    }
     if (!live) {
         // Right-click a request to start again from before it.
         auto menu = Gio::Menu::create();
@@ -1648,6 +1691,7 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         answer->add_css_class("answer");
         box->append(*answer);
     }
+    if (Gtk::Widget* files = reply_files(turn)) box->append(*files);
     // One result card, then what only a person can try.
     if (Gtk::Widget* card = result_card(turn, activities)) {
         box->append(*card);
@@ -1858,7 +1902,8 @@ void MainWindow::refresh_transcript() {
     const bool running_here = controller_.running && session->id == controller_.running_session;
     std::string shared;
     // What every finished turn's result card reads besides the turn: the decisions, how changes land and the ending.
-    shared = session->changes_mode + "|" + std::to_string(session->decisions.size());
+    shared = session->changes_mode + "|" + std::to_string(session->decisions.size()) + "|" + (changes_toggle_.get_active() && panel_ == "website" ? preview_item_.kind + preview_item_.source : "") + "|" +
+             (controller_.running ? "R" : "-");
     for (const FileDecision& decision : session->decisions) shared += decision.path + decision.state[0];
     if (session->ending) shared += "|end:" + session->ending->code + ":" + std::to_string(session->ending->kept);
     size_t kept = 0;
@@ -1875,7 +1920,7 @@ void MainWindow::refresh_transcript() {
         std::string print = live ? "live" : "done|" + shared;
         if (!live) {
             print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.looked_right.size()) + "|" + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
-                     std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "") +
+                     std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" + steps_print(turn) : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "") +
                      (turn.verification ? "v" : "") + (turn.checks ? "c" + std::to_string(turn.checks->results.size()) : "");
             for (const Activity& activity : activities) print += activity.id.substr(0, 8) + activity.state[0] + std::to_string(activity.result.size()) + ",";
         }
@@ -1999,6 +2044,7 @@ void MainWindow::refresh_composer() {
     const int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
     context_count_.set_text(used <= 0 ? "" : context_window_ > 0 ? compact_tokens(used) + " / " + compact_tokens(context_window_) : compact_tokens(used));
     context_count_.set_visible(used > 0 && !changes_toggle_.get_active());
+    rewind_hint_.set_visible(session && !session->turns.empty() && !controller_.running && !changes_toggle_.get_active() && draft_.get_buffer()->get_char_count() == 0);
     context_count_.set_tooltip_text(used > 0 ? "Context: " + std::to_string(used) + " tokens" + (context_window_ > 0 ? " of " + std::to_string(context_window_) : std::string()) : "");
     updating_ = was_updating;
     refresh_changes_chip();
@@ -2270,15 +2316,9 @@ void MainWindow::refresh_plan() {
 void MainWindow::refresh_changes() {
     if (!changes_toggle_.get_active()) return;
     refresh_surface();
-    if (panel_ != "moments") {
-        // Moments keeps its place only while it stays shown.
-        activity_scroll_watch_.disconnect();
-        activity_scroll_scene_ = "-";
-    }
     // Changes is the review panel; the others share the scrolled panel.
     side_stack_.set_visible_child(panel_ == "changes" ? "review" : "panel");
     if (panel_ == "changes") { refresh_review(); return; }
-    if (panel_ == "moments") { refresh_activity(); return; }
     if (panel_ == "plan") { refresh_plan(); return; }
     if (panel_ == "files") { refresh_files(); return; }
     if (panel_ == "website") { refresh_website(); return; }

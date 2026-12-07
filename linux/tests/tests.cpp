@@ -27,6 +27,7 @@
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
+#include "visuals.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
@@ -4458,51 +4459,10 @@ static void test_moments() {
     session.turns[2].undone = true;
     std::vector<FileChange> kept = kept_changes(session);
     CHECK(kept.size() == 2 && kept[0].path == "src/app.py" && kept[0].before == std::string("a\n") && kept[0].after == "c\n" && kept[1].created());
-    kept.push_back(gone);
-
-    // Made so far: newest first, each once, only files with a kept change that still exists, and pages.
-    const std::vector<Activity> calls = {activity("read_file", "src/app.py"), activity("write_file", "notes.md"), activity("edit_file", "./src/app.py"),
-                                         activity("check_page", "index.html"), activity("edit_file", "src/app.py"), activity("edit_file", "old.txt"),
-                                         activity("edit_file", "never.txt", "failed"), activity("open_preview", "http://127.0.0.1:8000/about.html?x=1"),
-                                         activity("check_page", "broken.html", "failed")};
-    const std::vector<Made> shelf = made_so_far(calls, 0, kept);
-    CHECK(shelf.size() == 4);
-    CHECK(shelf[0] == (Made{"/about.html page", "http://127.0.0.1:8000/about.html?x=1", true, false, 7}));
-    CHECK(shelf[1] == (Made{"app.py", "src/app.py", false, false, 4}));
-    CHECK(shelf[2] == (Made{"index.html page", "index.html", true, false, 3}));
-    CHECK(shelf[3] == (Made{"notes.md", "notes.md", false, true, 1}));
-    // Only the latest run's calls, and at most the limit.
-    CHECK(made_so_far(calls, 4, kept).size() == 2 && made_so_far(calls, 0, kept, 1).size() == 1 && made_so_far(calls, 99, kept).empty());
-    CHECK(page_label("http://localhost:5173/") == "localhost:5173" && page_label("site/docs/guide.html") == "guide.html page");
-
-    // Requests: each that said something, at its first call, clamped to the calls there are.
-    Session asked;
-    asked.turns.resize(3);
-    asked.turns[0].request = "  Read the project ";
-    asked.turns[0].first_activity = 0;
-    asked.turns[1].request = "Add a test";
-    asked.turns[1].first_activity = 3;
-    asked.turns[2].request = "Now fix it";
-    asked.turns[2].first_activity = 12;
-    const std::vector<Asked> said = requests(asked, 5);
-    CHECK(said == (std::vector<Asked>{{0, "Read the project"}, {3, "Add a test"}, {5, "Now fix it"}}));
-    asked.turns[1].request = "   ";
-    CHECK(requests(asked, 5).size() == 2);
-
-    // The feed, newest first: a request's line sits just below its first scene; a request with no calls yet is on top.
-    const std::vector<Scene> run = {{Kind::Read, 0, 2}, {Kind::Edit, 2, 1}, {Kind::Read, 3, 1}, {Kind::Command, 4, 1}};
-    const std::vector<FeedEntry> lines = feed(run, said);
-    CHECK(lines == (std::vector<FeedEntry>{{true, 2}, {false, 3}, {false, 2}, {true, 1}, {false, 1}, {false, 0}, {true, 0}}));
-    CHECK(feed({}, {}).empty() && feed({}, {{0, "Hi"}}) == (std::vector<FeedEntry>{{true, 0}}));
     // Reads at the end of one request and the start of the next are two scenes, so each request's line sits between them.
     const std::vector<Activity> reads = {activity("read_file", "a.py"), activity("read_file", "b.py"), activity("read_file", "a.py"), activity("edit_file", "a.py")};
     CHECK(group(reads).size() == 2 && group(reads, {0, 2}) == (std::vector<Scene>{{Kind::Read, 0, 2}, {Kind::Read, 2, 1}, {Kind::Edit, 3, 1}}));
     CHECK(group(reads, {9}) == group(reads));
-
-    // The end card's facts.
-    CHECK(end_facts(2, 18, 2, 1, 8) == "2 files changed · +18 −2 · 1 command · 8 steps");
-    CHECK(end_facts(0, 0, 0, 0, 1) == "0 files changed · 1 step");
-    CHECK(end_facts(1, 3, 0, 4, 5) == "1 file changed · +3 −0 · 4 commands · 5 steps");
 
     // The session bar's chips: a published pull request, and background tasks still going.
     DeliveryDraft draft;
@@ -7245,6 +7205,290 @@ struct PacedSse {
 
 /// Live runs (docs/design/live-runs.md): thinking, tool calls and text stream as they arrive, the text before a tool call
 /// stays, and the terminal gets the answer line by line.
+/// A session of three requests for the rewind and Changes tests: the first builds the site, the second makes the
+/// slider bigger, the third makes the button green and adds a note. Each has its messages and one step.
+static Session three_turns(SessionStore& store, const Sandbox& box) {
+    Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+    box.write("index.html", "<h1>Hi</h1>\n<input>\n");
+    box.write("style.css", "a{color:green}\n");
+    box.write("notes.md", "green\n");
+    Turn first, second, third;
+    first.request = "Build the site";
+    first.answer = "Built it.";
+    first.changes = {FileChange{"index.html", std::nullopt, "<h1>Hi</h1>\n"}, FileChange{"style.css", std::nullopt, "a{}\n"}};
+    first.first_activity = 0;
+    second.request = "Make the slider bigger";
+    second.answer = "Bigger now.";
+    second.changes = {FileChange{"index.html", std::string("<h1>Hi</h1>\n"), "<h1>Hi</h1>\n<input>\n"}};
+    second.first_activity = 1;
+    third.request = "Make the button green";
+    third.answer = "Green now.";
+    third.changes = {FileChange{"style.css", std::string("a{}\n"), "a{color:green}\n"}, FileChange{"notes.md", std::nullopt, "green\n"}};
+    third.first_activity = 2;
+    session.turns = {first, second, third};
+    const auto message = [](const std::string& role, const std::string& content) {
+        ChatMessage made;
+        made.role = role;
+        made.content = content;
+        return made;
+    };
+    session.messages = {message("system", "You are Mason.")};
+    for (const Turn& turn : session.turns) {
+        session.messages.push_back(message("user", turn.request));
+        session.messages.push_back(message("assistant", turn.answer));
+        Activity step;
+        step.tool = "write_file";
+        step.subject = turn.changes.front().path;
+        step.state = "completed";
+        session.activities.push_back(step);
+    }
+    return session;
+}
+
+/// Rewind to here (docs/design/steps-and-rewind.md §4): files only, conversation only and both, on three requests;
+/// a file changed by hand since is left alone and named; the CLI's list and its words.
+static void test_rewind() {
+    {
+        // The plan the dialog shows for rewinding to before the second request.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = three_turns(store, box);
+        const std::optional<keep::RewindPlan> plan = keep::rewind_plan(session, box.home, 1);
+        CHECK(plan && plan->replies == 2 && plan->files.size() == 3 && plan->request == "Make the slider bigger");
+        CHECK(plan && plan->quote == "“Make the slider bigger” and everything after it.");
+        CHECK(plan && plan->detail(keep::Rewind::Both) == "Undo 3 files and remove 2 replies");
+        CHECK(plan && plan->detail(keep::Rewind::Files) == "Keep the conversation, put the files back");
+        CHECK(plan && plan->detail(keep::Rewind::Conversation) == "Keep the files as they are now");
+        CHECK(plan && plan->files[0].path == "index.html" && plan->files[0].added == 1 && plan->files[0].removed == 0);
+        CHECK(plan && plan->files[2].path == "notes.md" && plan->files[2].created);
+        CHECK(!keep::rewind_plan(session, box.home, 3));
+        // The CLI's list: one line per request, oldest first, with the files each changed.
+        const auto choices = keep::rewind_choices(session, box.home);
+        CHECK(choices.size() == 3 && choices[0].first == "Build the site" && choices[0].second == "2 files" && choices[1].second == "1 file");
+        CHECK(keep::short_request("Make the atmosphere slider bigger and add a reset button on biosphere") == "Make the atmosphere slider bigger and…");
+        CHECK(keep::rewind_from("f") == keep::Rewind::Files && keep::rewind_from("conversation") == keep::Rewind::Conversation && keep::rewind_from("") == keep::Rewind::Both && !keep::rewind_from("maybe"));
+    }
+    {
+        // Files only: the files go back to before the second request; the conversation stays whole.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = three_turns(store, box);
+        const keep::Outcome done = keep::rewind(session, box.home, 1, keep::Rewind::Files);
+        CHECK(done.ok() && done.message == "Put back 3 files.");
+        CHECK(box.read("index.html") == "<h1>Hi</h1>\n" && box.read("style.css") == "a{}\n" && !fs::exists(box.project / "notes.md"));
+        CHECK(session.turns.size() == 3 && session.messages.size() == 7 && session.activities.size() == 3);
+        CHECK(session.turns[1].undone && session.turns[2].undone && !session.turns[0].undone);
+        CHECK(session.pending_note.find("put the files back") != std::string::npos);
+    }
+    {
+        // Conversation only: the second and third requests leave the session; the files stay as they are now.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = three_turns(store, box);
+        const keep::Outcome done = keep::rewind(session, box.home, 1, keep::Rewind::Conversation);
+        CHECK(done.message == "Rewound the conversation to before “Make the slider bigger”. The files are as they were.");
+        CHECK(box.read("index.html") == "<h1>Hi</h1>\n<input>\n" && box.read("style.css") == "a{color:green}\n" && fs::exists(box.project / "notes.md"));
+        CHECK(session.turns.size() == 1 && session.turns[0].request == "Build the site");
+        CHECK(session.messages.size() == 3 && session.messages.back().content == "Built it.");
+        CHECK(session.activities.size() == 1);
+        CHECK(session.pending_note.find("kept the files") != std::string::npos);
+    }
+    {
+        // Both, with style.css changed by hand since: it is left alone and named; the rest go back and the requests leave.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = three_turns(store, box);
+        box.write("style.css", "a{color:red}\n");
+        const keep::Outcome done = keep::rewind(session, box.home, 1, keep::Rewind::Both);
+        CHECK(!done.ok() && done.conflicts == std::vector<std::string>{"style.css"});
+        CHECK(std::find(done.done.begin(), done.done.end(), "style.css") == done.done.end() && done.done.size() == 2);
+        CHECK(done.message.rfind("Rewound to before “Make the slider bigger” and put back 2 files.", 0) == 0 && done.message.find("style.css changed after Mason edited it") != std::string::npos);
+        CHECK(box.read("style.css") == "a{color:red}\n" && box.read("index.html") == "<h1>Hi</h1>\n" && !fs::exists(box.project / "notes.md"));
+        CHECK(session.turns.size() == 1 && session.messages.size() == 3 && session.activities.size() == 1);
+        // Saved and read again, the session holds only the first request.
+        store.save(session);
+        const std::optional<Session> reread = store.reload(session.id);
+        CHECK(reread && reread->turns.size() == 1 && reread->messages.size() == 3);
+    }
+    {
+        // Rewinding to the first request leaves only the instructions.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = three_turns(store, box);
+        keep::rewind(session, box.home, 0, keep::Rewind::Both);
+        CHECK(session.turns.empty() && session.messages.size() == 1 && session.messages[0].role == "system" && session.activities.empty());
+        CHECK(!fs::exists(box.project / "index.html") && !fs::exists(box.project / "style.css"));
+    }
+}
+
+/// Changes: This run · Whole session · Not committed, their captions and footers, the header's "these" buttons, and a
+/// saved Moments panel opening on Changes.
+static void test_changes_filter() {
+    Sandbox box;
+    SessionStore store(box.home);
+    Session session = three_turns(store, box);
+    CHECK(keep::default_filter(session) == keep::Filter::ThisRun);
+    CHECK(keep::filter_key(keep::Filter::NotCommitted) == "git" && keep::filter_label(keep::Filter::WholeSession) == "Whole session" && keep::filter_from("run") == keep::Filter::ThisRun);
+    const std::vector<keep::File> run = keep::filtered(session, box.home, keep::Filter::ThisRun);
+    CHECK(run.size() == 2 && run[0].path == "style.css" && run[1].path == "notes.md");
+    const std::vector<keep::File> all = keep::filtered(session, box.home, keep::Filter::WholeSession);
+    CHECK(all.size() == 3);
+    CHECK(keep::filter_caption(session, keep::Filter::ThisRun, run.size()) == "From “Make the button green” · 2 files");
+    CHECK(keep::filter_caption(session, keep::Filter::WholeSession, all.size()) == "Every change in this session · 3 files");
+    CHECK(keep::filter_footer(session, box.home, keep::Filter::ThisRun, run) == "2 to go. The 1 file from earlier runs — see it under Whole session.");
+    // Keep these keeps only the files named; the footer then says the earlier one was kept.
+    CHECK(keep::keep_these(session, box.home, {"index.html"}).message == "Kept 1 file.");
+    CHECK(keep::filter_footer(session, box.home, keep::Filter::ThisRun, keep::filtered(session, box.home, keep::Filter::ThisRun)) ==
+          "2 to go. The 1 file from earlier runs was kept earlier — see it under Whole session.");
+    // Undo these puts back only this run's files.
+    const keep::Outcome undone = keep::undo_these(session, box.home, {"style.css", "notes.md"});
+    CHECK(undone.ok() && undone.message == "Put back 2 files." && !fs::exists(box.project / "notes.md"));
+    CHECK(box.read("index.html") == "<h1>Hi</h1>\n<input>\n");
+    // Not a Git repository: nothing to offer under Not committed.
+    CHECK(!keep::in_git(session) && keep::uncommitted(session, box.home).empty());
+    // A latest request that changed nothing: the panel opens on the whole session.
+    Turn question;
+    question.request = "What does this do?";
+    session.turns.push_back(question);
+    CHECK(keep::default_filter(session) == keep::Filter::WholeSession && keep::filtered(session, box.home, keep::Filter::ThisRun).empty());
+    CHECK(keep::filter_caption(session, keep::Filter::ThisRun, 0) == "The latest request changed no files");
+
+    // Not committed: Git's working tree against the last commit, with files Mason did not change marked as outside.
+    Sandbox repo;
+    repo.write("index.html", "<h1>Hi</h1>\n");
+    shell::run("git init -q . && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm start", Workspace(repo.project.string()), false, 30);
+    SessionStore repo_store(repo.home);
+    Session tracked = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
+    repo.write("index.html", "<h1>Hi</h1>\n<input>\n");
+    repo.write("todo.txt", "by hand\n");
+    Turn edit;
+    edit.request = "Add an input";
+    edit.changes = {FileChange{"index.html", std::string("<h1>Hi</h1>\n"), "<h1>Hi</h1>\n<input>\n"}};
+    tracked.turns = {edit};
+    CHECK(keep::in_git(tracked));
+    const std::vector<keep::File> git = keep::uncommitted(tracked, repo.home);
+    const auto named = [&](const std::string& path) { return std::find_if(git.begin(), git.end(), [&](const keep::File& file) { return file.path == path; }); };
+    CHECK(git.size() >= 2 && named("index.html") != git.end() && named("todo.txt") != git.end());
+    CHECK(named("index.html") != git.end() && !named("index.html")->outside && named("index.html")->before == std::optional<std::string>("<h1>Hi</h1>\n") && named("index.html")->added == 1);
+    CHECK(named("todo.txt") != git.end() && named("todo.txt")->outside && named("todo.txt")->created);
+    CHECK(keep::filter_caption(tracked, keep::Filter::NotCommitted, git.size()).rfind("Git's working tree against the last commit · ", 0) == 0);
+    CHECK(keep::filter_footer(tracked, repo.home, keep::Filter::NotCommitted, git).find("came from outside this session") != std::string::npos);
+
+    // A panel saved as Moments (now gone) opens on Changes; Preview is the Website panel.
+    CHECK(keep::panel_from_saved("moments") == "changes" && keep::panel_from_saved("moment") == "changes" && keep::panel_from_saved("activity") == "changes");
+    CHECK(keep::panel_from_saved("preview") == "website" && keep::panel_from_saved("files") == "files" && keep::panel_from_saved("plan") == "plan" && keep::panel_from_saved("") == "changes");
+}
+
+/// Rich replies (docs/design/rich-replies.md): chart blocks, mermaid diagrams, bad blocks, code headers, tables and
+/// what the command line prints for them.
+static void test_rich_replies() {
+    using namespace mason::visuals;
+    // A good chart block.
+    std::string problem;
+    const std::optional<Chart> chart = parse_chart(R"({"kind":"bar","title":"Revenue by month","x":["Jan","Feb","Mar"],"series":[{"name":"Revenue","values":[4200,5100,6000]}],"unit":"$"})", problem);
+    CHECK(chart && problem.empty() && chart->kind == "bar" && chart->title == "Revenue by month" && chart->x.size() == 3 && chart->series.size() == 1 && chart->series[0].values[2] == 6000);
+    if (chart) {
+        const Drawing drawn = draw_chart(*chart, 640, 320);
+        CHECK(!drawn.shapes.empty());
+        const size_t bars = std::count_if(drawn.shapes.begin(), drawn.shapes.end(), [](const Shape& shape) { return shape.type == Shape::Type::Rect && shape.ink == Ink::Series; });
+        CHECK(bars == 3);
+        const std::string picture = svg(drawn);
+        CHECK(picture.rfind("<svg", 0) == 0 && picture.find("Revenue by month") != std::string::npos && picture.find("</svg>") != std::string::npos);
+    }
+    // Other kinds and spellings.
+    CHECK(parse_chart(R"({"kind":"line","x":["a","b"],"series":[{"name":"s","values":[1,2]}]})", problem) && problem.empty());
+    CHECK(parse_chart(R"({"kind":"pie","x":["a","b"],"series":[{"name":"s","values":[1,2]}]})", problem)->kind == "donut");
+    // Bad blocks say why.
+    CHECK(!parse_chart("{not json", problem) && problem == "it isn't valid JSON");
+    CHECK(!parse_chart(R"({"kind":"radar","x":["a"],"series":[{"values":[1]}]})", problem) && problem.find("isn't a kind Mason draws") != std::string::npos);
+    CHECK(!parse_chart(R"({"kind":"bar","x":["a","b"],"series":[{"name":"s","values":[1]}]})", problem) && problem == "“s” has 1 values for 2 labels");
+    CHECK(!parse_chart(R"({"kind":"bar","x":["a"],"series":[{"name":"s","values":["x"]}]})", problem) && problem == "a value in “s” isn't a number");
+    CHECK(!parse_chart(R"({"kind":"donut","x":["a","b"],"series":[{"name":"s","values":[1,-2]}]})", problem) && problem == "a donut can't show negative values");
+
+    // Mermaid: a flowchart with labels and shapes, a sequence diagram, and a kind not drawn yet.
+    const Diagram flow = parse_mermaid("flowchart LR\n  A[Cart] --> B{Paid?}\n  B -- yes --> C(Ship)\n  B -. no .-> A\n");
+    CHECK(flow.kind == "flowchart" && flow.direction == "LR" && flow.nodes.size() == 3 && flow.edges.size() == 3);
+    CHECK(flow.nodes.size() == 3 && flow.nodes[0].label == "Cart" && flow.nodes[1].shape == "diamond" && flow.nodes[2].shape == "round");
+    CHECK(flow.edges.size() == 3 && flow.edges[1].label == "yes" && flow.edges[2].dashed);
+    CHECK(!draw_diagram(flow).shapes.empty());
+    const Diagram down = parse_mermaid("graph TD\nA-->B\n");
+    CHECK(down.kind == "flowchart" && down.direction == "TD" && down.nodes.size() == 2);
+    const Diagram talk = parse_mermaid("sequenceDiagram\n  participant Browser\n  Browser->>Server: GET /cart\n  Server-->>Browser: 200 OK\n");
+    CHECK(talk.kind == "sequence" && talk.nodes.size() == 2 && talk.messages.size() == 2 && talk.messages[1].dashed && talk.messages[0].text == "GET /cart");
+    CHECK(!draw_diagram(talk).shapes.empty());
+    const Diagram pie = parse_mermaid("pie title Pets\n  \"Dogs\" : 3\n");
+    CHECK(pie.kind.empty() && pie.problem == kNotDrawn && std::string(kNotDrawn) == "This kind of diagram isn't drawn yet");
+
+    // Code headers: a path with lines on the fence, a path on the line before, or the language.
+    CodeInfo info = code_info("```js path=src/checkout.js:18-22", "");
+    CHECK(info.path == "src/checkout.js" && info.first == 18 && info.last == 22 && info.language == "js" && info.label() == "src/checkout.js · lines 18–22");
+    info = code_info("```python", "In `src/app.py`:");
+    CHECK(info.path == "src/app.py" && info.label() == "src/app.py");
+    info = code_info("```ts src/cart.ts#L3", "");
+    CHECK(info.path == "src/cart.ts" && info.first == 3 && info.label() == "src/cart.ts · line 3");
+    CHECK(code_info("```rust", "Here is the fix.").label() == "rust" && code_info("```", "").label() == "Code");
+    CHECK(fence_language("```chart\n{}\n```") == "chart" && fence_body("```js\nlet a = 1;\n```") == "let a = 1;");
+    // Colours: a keyword, a number and a string are pieces of their own.
+    const auto rows = highlight("const total = 42; // sum\nlet name = \"cart\";", "js");
+    CHECK(rows.size() == 2 && !rows[0].empty() && rows[0][0].kind == Token::Keyword && rows[0][0].text == "const");
+    CHECK(std::any_of(rows[0].begin(), rows[0].end(), [](const Piece& piece) { return piece.kind == Token::Number && piece.text == "42"; }));
+    CHECK(std::any_of(rows[0].begin(), rows[0].end(), [](const Piece& piece) { return piece.kind == Token::Comment; }));
+    CHECK(std::any_of(rows[1].begin(), rows[1].end(), [](const Piece& piece) { return piece.kind == Token::String && piece.text == "\"cart\""; }));
+
+    // Tables: Markdown and CSV copies, aligned columns with numbers to the right, and box rules only for a terminal.
+    const std::vector<TableData> found = tables::find("| Month | Revenue |\n|---|---|\n| Jan | 4,200 |\n| February | 51 |\n");
+    CHECK(found.size() == 1);
+    if (!found.empty()) {
+        const TableData& table = found.front();
+        CHECK(numeric_column(table, 1) && !numeric_column(table, 0));
+        CHECK(table_csv(table) == "Month,Revenue\nJan,\"4,200\"\nFebruary,51\n");
+        const std::vector<std::string> plain = table_lines(table, false);
+        CHECK(plain.size() == 3 && plain[0] == "Month     Revenue" && plain[1] == "Jan         4,200" && plain[2] == "February       51");
+        const std::vector<std::string> boxed = table_lines(table, true);
+        CHECK(boxed.size() == 6 && boxed[0].rfind("┌", 0) == 0 && boxed[1] == "│ Month    │ Revenue │" && boxed[5].rfind("└", 0) == 0);
+        const std::optional<Chart> from_table = chart_from_table(table);
+        CHECK(from_table && from_table->x.size() == 2 && from_table->series.size() == 1);
+        const TableData by_revenue = sorted(table, 1, true);
+        CHECK(by_revenue.rows[0][0] == "Jan");
+    }
+    // Pictures and files named in a reply.
+    CHECK(pictures("See ![the chart](out/rev.png) here.").size() == 1 && pictures("![a](b.png)")[0].source == "b.png");
+    CHECK(without_pictures("See ![the chart](out/rev.png) here.") == "See  here.");
+    CHECK(file_badge("reports/revenue.html") == "html" && file_badge("notes.txt").empty());
+    // The result card's changed files: pages open in Preview, the rest in the file viewer; past 12, one line for the rest.
+    CHECK(opens_in_preview("site/index.html") && opens_in_preview("About.HTM") && !opens_in_preview("style.css") && !opens_in_preview("report.pdf"));
+    CHECK(more_in_changes(12).empty() && more_in_changes(15) == "3 more in Changes");
+    const std::vector<Visual> shown = mason::visuals::visuals("Here:\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Sales\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```\n\n| a | b |\n|---|---|\n| x | 1 |\n\nOpen `reports/revenue.html`.\n");
+    CHECK(shown.size() == 3 && shown[0].kind == "chart" && shown[0].title == "Sales" && shown[1].kind == "table" && shown[2].kind == "page" && shown[2].source == "reports/revenue.html");
+
+    // The command line: one line per chart or diagram, saved as SVG under .mason/out; bad blocks say why.
+    Sandbox box;
+    CHECK(slug("Revenue by month") == "revenue-by-month");
+    CHECK(saved_line("Chart", "Revenue by month", ".mason/out/revenue-by-month.svg") == "▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month.svg");
+    if (chart) {
+        const std::string where = save_svg(draw_chart(*chart, 640, 320), chart->title, box.project, box.project / ".mason" / "out", problem);
+        CHECK(where == ".mason/out/revenue-by-month.svg" && fs::exists(box.project / ".mason" / "out" / "revenue-by-month.svg"));
+    }
+    const std::string reply = "Revenue grew.\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Revenue by month\",\"x\":[\"Jan\",\"Feb\"],\"series\":[{\"name\":\"Revenue\",\"values\":[1,2]}]}\n```\n\n"
+                              "```mermaid\nflowchart LR\nA-->B\n```\n\n```chart\n{oops\n```\n\n| Month | Revenue |\n|---|---|\n| Jan | 4,200 |\n\nIn `src/app.py`:\n\n```python\nx = 1\n```\n";
+    const std::vector<std::string> printed = term::rich(reply, box.project.string(), false);
+    const auto has = [&](const std::string& line) { return std::find(printed.begin(), printed.end(), line) != printed.end(); };
+    CHECK(has("Revenue grew."));
+    // A chart with the same title but other numbers is saved beside the first, not over it.
+    CHECK(has("▸ Chart “Revenue by month” saved to .mason/out/revenue-by-month-2.svg"));
+    CHECK(has("▸ Diagram “Diagram” saved to .mason/out/diagram.svg") && fs::exists(box.project / ".mason" / "out" / "diagram.svg"));
+    CHECK(has("▸ Couldn't draw this chart: it isn't valid JSON"));
+    CHECK(has("Month  Revenue") && has("Jan      4,200"));
+    CHECK(has("┌─ src/app.py") && has("│ x = 1") && has("└─"));
+    const std::vector<std::string> notes = term::saved_notes(reply, box.project.string());
+    CHECK(notes.size() == 3 && notes[0].rfind("▸ Chart", 0) == 0 && notes[1].rfind("▸ Diagram", 0) == 0);
+    // In colour the table has box rules.
+    const std::vector<std::string> styled = term::rich("| a | b |\n|---|---|\n| x | 1 |\n", box.project.string(), true);
+    CHECK(!styled.empty() && styled[0].rfind("┌", 0) == 0);
+    // The prompts teach the chart block.
+    CHECK(std::string(kPromptNote).find("```chart") != std::string::npos);
+}
+
 static void test_live_runs() {
     // ---- the stream: reasoning, <think> split across pieces, a tool call's name before its arguments ----
     {
@@ -7434,7 +7678,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

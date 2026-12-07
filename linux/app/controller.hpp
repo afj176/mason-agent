@@ -181,7 +181,7 @@ public:
     void background_apply(const std::string& id, const std::vector<std::string>& paths);
     void background_discard(const std::string& id);
     void background_stop(const std::string& id);
-    /// Shows a background run's session, read again from disk, in the normal Moments feed.
+    /// Shows a background run's session, read again from disk, in the thread.
     void open_background(const std::string& id);
     /// Every second: says when a run is done or needs an OK, and reads the open background session again.
     void poll_background();
@@ -212,6 +212,12 @@ public:
     void undo_all();
     void undo_part(const std::string& path, size_t hunk);
     void undo_run(const std::string& turn_id);
+    /// The header's "Keep these" / "Undo these" for the files a Changes filter shows.
+    void keep_these(const std::vector<std::string>& paths);
+    void undo_these(const std::vector<std::string>& paths);
+    /// Rewinds to before this request (docs/design/steps-and-rewind.md §4). Returns the request's text for the request
+    /// box, or nothing when a run is going or the request is not found.
+    std::optional<std::string> rewind(const std::string& turn_id, mason::keep::Rewind what);
     /// A for-you-to-try item the user tried and says looks right.
     void looks_right(const std::string& turn_id, const std::string& item);
     void rename_session(const std::string& id, const std::string& title);

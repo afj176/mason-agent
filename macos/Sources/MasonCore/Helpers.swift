@@ -77,7 +77,7 @@ public enum HelperWords {
         case .edit: verb = "Edited"
         case .command: verb = "Ran"
         case .page: verb = "Checked"
-        case .other: verb = Moments.sentence(Activity.label(step.tool))
+        case .other: verb = Steps.sentence(Activity.label(step.tool))
         }
         var text = verb + (subject.isEmpty ? "" : " " + subject)
         if let added = step.added, let removed = step.removed { text += " +\(added) −\(removed)" }
@@ -165,7 +165,7 @@ extension Agent {
         for path in files {
             guard workspace.exists(path), let content = try? workspace.read(path) else { text += "--- \(path): does not exist yet\n"; continue }
             let numbered = Agent.numbered(content)
-            let lines = Moments.lineCount(content)
+            let lines = Steps.lineCount(content)
             if numbered.count <= share { text += "--- \(path) (\(lines) lines)\n" + numbered + "\n"; continue }
             var shown = String(numbered.prefix(share))
             if let cut = shown.lastIndex(of: "\n") { shown = String(shown[..<cut]) }

@@ -23,44 +23,40 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// One folded 28 px line, "Worked 1m 12s · created 6 files · ran 1 command · checked in a browser". Opening it lists the
-    /// run's moments as compact rows; each opens that moment.
+    /// The request with its actions under it (steps-and-rewind.md §4): Copy · Edit · Rewind to here, shown on hover or
+    /// keyboard focus. Rewind to here waits while a run is active ("Stop the run first").
     /// </summary>
-    static FrameworkElement WorkedLine(IReadOnlyList<CodeActivity> items, int offset, Action<int> openMoment, bool startOpen = false, Action<bool>? toggled = null)
+    static FrameworkElement RequestWithActions(string text, Action copy, Action edit, Action rewind, Func<bool> running)
     {
-        var summary = Words.Worked(items);
-        var chevron = Glyph("", 10);
-        var label = new TextBlock { Text = summary, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-        var line = Row(chevron, label);
-        var button = new Button { Content = line, Style = Token("MasonWorkedButton") };
-        AutomationProperties.SetName(button, summary + ". Show the moments");
-        var moments = new StackPanel { Spacing = 0, Visibility = Visibility.Collapsed, Margin = new Thickness(10, 4, 0, 0) };
-        var scenes = CodeScenes.Group(items);
-        foreach (var scene in scenes)
+        var bubble = RequestBubble(text);
+        Button Action(string label, Action act)
         {
-            var first = items[scene.First];
-            bool failed = Enumerable.Range(scene.First, scene.Count).Any(i => CodeScenes.Failed(items[i]));
-            var time = new TextBlock { Text = first.At.ToLocalTime().ToString("HH:mm"), Style = Token("MasonMonoMuted"), Width = 44 };
-            var what = new TextBlock { Text = CodeScenes.Label(scene, items), FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-            var row = Row(time, what);
-            if (failed) row.Children.Add(new TextBlock { Text = "didn't work", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center });
-            var open = new Button { Content = row, Style = Token("MasonQuietButton"), Height = 24, HorizontalAlignment = HorizontalAlignment.Left };
-            int at = offset + scene.First;
-            open.Click += (_, _) => openMoment(at);
-            moments.Children.Add(open);
+            var button = new Button { Content = label, Style = Token("MasonQuietButton"), Height = 26, FontSize = 12, Padding = new Thickness(8, 0, 8, 0) };
+            button.Click += (_, _) => act();
+            return button;
         }
-        var all = CodeLink("Moments history", (_, _) => openMoment(-1)); all.FontSize = 12;
-        moments.Children.Add(all);
-        button.Click += (_, _) =>
+        var copyButton = Action("Copy", copy);
+        var editButton = Action("Edit", edit);
+        var rewindButton = Action("Rewind to here", rewind);
+        AutomationProperties.SetName(copyButton, "Copy this message"); AutomationProperties.SetName(editButton, "Edit this message");
+        AutomationProperties.SetName(rewindButton, "Rewind to before this message");
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, HorizontalAlignment = HorizontalAlignment.Right, Opacity = 0 };
+        actions.Children.Add(copyButton); actions.Children.Add(editButton); actions.Children.Add(rewindButton);
+        var stack = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Right };
+        stack.Children.Add(bubble); stack.Children.Add(actions);
+        bool over = false, focused = false;
+        void Update()
         {
-            bool show = moments.Visibility != Visibility.Visible;
-            moments.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-            chevron.Glyph = show ? "" : "";
-            toggled?.Invoke(show);
-        };
-        if (startOpen) { moments.Visibility = Visibility.Visible; chevron.Glyph = ""; }
-        var stack = new StackPanel();
-        stack.Children.Add(button); stack.Children.Add(moments);
+            bool busy = running();
+            rewindButton.IsEnabled = !busy;
+            ToolTipService.SetToolTip(rewindButton, busy ? "Stop the run first" : "Undo files and remove replies from here on");
+            actions.Opacity = over || focused ? 1 : 0;
+        }
+        stack.PointerEntered += (_, _) => { over = true; Update(); };
+        stack.PointerExited += (_, _) => { over = false; Update(); };
+        stack.GotFocus += (_, _) => { focused = true; Update(); };
+        stack.LostFocus += (_, _) => { focused = false; Update(); };
+        Update();
         return stack;
     }
 
@@ -107,7 +103,7 @@ public sealed partial class MainWindow
     /// </summary>
     const double NarrowCardWidth = 600;
 
-    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox)
+    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox, IReadOnlyList<(string Path, int Added, int Removed)>? files = null, Action<string>? openFile = null)
     {
         var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 14, 12) };
         head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -176,6 +172,25 @@ public sealed partial class MainWindow
             card.Children.Add(new Border { Child = rows, Style = Token("MasonCardSection") });
         }
 
+        // rich-replies.md §7: each file the run changed, its size, and Open.
+        if (files is { Count: > 0 } && openFile != null)
+        {
+            var list = new StackPanel { Padding = new Thickness(14, 4, 14, 4) };
+            foreach (var file in files.Take(12))
+            {
+                var line = new Grid { ColumnSpacing = 10, MinHeight = 28 };
+                line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                line.Children.Add(new TextBlock { Text = file.Path, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+                var size = ChangeSize(1, file.Added, file.Removed, withFiles: false); Grid.SetColumn(size, 1); size.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(size);
+                var path = file.Path;
+                var open = CodeLink("Open", (_, _) => openFile(path)); open.FontSize = 12; open.Padding = new Thickness(0); open.VerticalAlignment = VerticalAlignment.Center;
+                AutomationProperties.SetName(open, "Open " + path);
+                Grid.SetColumn(open, 2); line.Children.Add(open);
+                list.Children.Add(line);
+            }
+            if (files.Count > 12) list.Children.Add(new TextBlock { Text = (files.Count - 12) + " more in Changes", Style = Token("MasonCaptionTertiary"), Margin = new Thickness(0, 2, 0, 4) });
+            card.Children.Add(new Border { Child = list, Style = Token("MasonCardSection") });
+        }
         if (act != null && result.Actions.Length > 0)
         {
             var footer = new Grid { ColumnSpacing = 8 };

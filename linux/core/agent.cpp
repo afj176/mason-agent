@@ -14,6 +14,7 @@
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
 #include "test_proof.hpp"
+#include "visuals.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -112,7 +113,7 @@ std::string system_prompt(const Session& session) {
     return std::string("You are Mason Agent, a coding agent working in a project folder on Linux. Workspace root is '.': write every path relative to it, such as index.html or src/app.py.\n") +
            "Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.\n"
            "Make the smallest change that does what was asked, then check your work when a quick check exists.\n" +
-           (read_only ? "This session is read-only: answer from what you read; do not edit files or run commands.\n" : "") +
+           (read_only ? "This session is read-only: answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
            "When you are done, reply in plain text with a short summary of what you did and anything the user should verify. "
            "Do not claim a check passed unless you ran it.";

@@ -8,7 +8,9 @@ using System.Xml.Linq;
 
 namespace Mason;
 
-public sealed record ChatBlock(string Kind, string Text, string Language = "");
+/// <summary>One Markdown block. For code, <see cref="Info"/> is the fence line as written (its path keeps its case) and
+/// <see cref="Before"/> the line just above it, which may name the file (rich-replies.md).</summary>
+public sealed record ChatBlock(string Kind, string Text, string Language = "", string Info = "", string Before = "");
 public sealed record ChatArtifact(string Name, string Kind, string Content, ChatAttachment? Attachment = null)
 {
     public override string ToString() => Name;
@@ -26,9 +28,10 @@ public static class ChatContent
             var line = lines[i]; if (string.IsNullOrWhiteSpace(line)) continue;
             if (line.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
-                var language = line.Trim()[3..].Trim().ToLowerInvariant(); var code = new StringBuilder();
+                var info = line.Trim()[3..].Trim(); var language = info.ToLowerInvariant(); var code = new StringBuilder();
+                string before = i > 0 ? lines[i - 1] : "";
                 while (++i < lines.Length && !lines[i].TrimStart().StartsWith("```", StringComparison.Ordinal)) code.AppendLine(lines[i]);
-                blocks.Add(new("code", code.ToString().TrimEnd(), language)); continue;
+                blocks.Add(new("code", code.ToString().TrimEnd(), language, info, before)); continue;
             }
             if (Heading.Match(line) is { Success: true } match) { blocks.Add(new("h" + match.Groups[1].Length, match.Groups[2].Value)); continue; }
             if (i + 1 < lines.Length && line.Contains('|') && Regex.IsMatch(lines[i + 1], @"^\s*\|?\s*:?-{3,}:?\s*\|", RegexOptions.None, TimeSpan.FromSeconds(1)))
@@ -56,8 +59,13 @@ public static class ChatContent
             int index = 0;
             foreach (var block in Blocks(turn.Text).Where(b => b.Kind is "code" or "table"))
             {
-                var kind = block.Kind == "table" ? "table" : block.Language switch { "html" => "html", "md" or "markdown" => "markdown", "csv" => "csv", "tsv" => "tsv", "json" or "chart" => block.Language, _ => "code" };
-                result.Add(new($"{(kind == "table" ? "Table" : block.Language.Length > 0 ? block.Language : "Code")} · {++index} · {turn.At.ToLocalTime():t}", kind, block.Text));
+                var kind = block.Kind == "table" ? "table" : block.Language switch { "html" => "html", "md" or "markdown" => "markdown", "csv" => "csv", "tsv" => "tsv", "json" or "chart" => block.Language, "mermaid" => "diagram", _ => "code" };
+                string name = kind switch
+                {
+                    "table" => "Table", "chart" => Mason.Code.RichCharts.TryParse(block.Text, out var chart, out _) && chart!.Title.Length > 0 ? "Chart · " + chart.Title : "Chart",
+                    "diagram" => "Diagram", "html" => "Page", _ => block.Language.Length > 0 ? block.Language : "Code"
+                };
+                result.Add(new($"{name} · {++index} · {turn.At.ToLocalTime():t}", kind, block.Text));
             }
         }
         result.AddRange(conversation.DraftAttachments.Select(a => new ChatArtifact(a.Name, a.Kind, a.Text, a)));
@@ -114,5 +122,5 @@ public static class ChatContent
         if (!table.Columns.Contains(x) || values.Length == 0 || values.Any(v => !table.Columns.Contains(v))) throw new ArgumentException("Chart mappings must name columns present in data.");
         return new(Guid.NewGuid(), Kind: type, X: x, Values: values, Title: root.TryGetProperty("title", out var title) ? title.GetString() ?? "Chart" : "Chart", Aggregate: "Raw", Axis: type == "Scatter" ? "Numeric" : "Category");
     }
-    public static string IsolatedHtml(string html, bool dark) => "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none'; object-src 'none'\"><style>html{color-scheme:" + (dark ? "dark" : "light") + "}body{font:15px 'Segoe UI',sans-serif;margin:24px;overflow-wrap:anywhere}img{max-width:100%}table{border-collapse:collapse}td,th{padding:8px;border:1px solid #8885}pre{white-space:pre-wrap}</style></head><body>" + html + "</body></html>";
+    public static string IsolatedHtml(string html, bool dark, bool scripts = false) => "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; " + (scripts ? "script-src 'unsafe-inline'; " : "") + "style-src 'unsafe-inline'; img-src data:; font-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none'; object-src 'none'\"><style>html{color-scheme:" + (dark ? "dark" : "light") + "}body{font:15px 'Segoe UI',sans-serif;margin:24px;overflow-wrap:anywhere}img{max-width:100%}table{border-collapse:collapse}td,th{padding:8px;border:1px solid #8885}pre{white-space:pre-wrap}</style></head><body>" + html + "</body></html>";
 }

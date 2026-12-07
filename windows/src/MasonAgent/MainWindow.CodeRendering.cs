@@ -12,15 +12,7 @@ public sealed partial class MainWindow
     static readonly FontFamily CodeFont = new("Segoe UI Variable, Segoe UI");
     FrameworkElement CodeMarkdown(string value, Action<ChatArtifact>? preview = null, bool document = false)
     {
-        var body = ChatMarkdown(value, preview);
-        var codeBlocks = new Queue<string>(ChatContent.Blocks(value).Where(b => b.Kind == "code").Select(b => b.Text));
-        if (body is StackPanel stack)
-            foreach (var border in stack.Children.OfType<Border>())
-                if (border.Child is StackPanel block && block.Children.LastOrDefault() is RichTextBlock code && code.FontFamily.Source.Contains("Cascadia", StringComparison.Ordinal) && codeBlocks.Count > 0)
-                {
-                    var source = CodeSource(codeBlocks.Dequeue(), 14); source.TextWrapping = TextWrapping.Wrap;
-                    block.Children.Remove(code); block.Children.Add(source);
-                }
+        var body = ChatMarkdown(value, preview, replyWorkspace?.Invoke(), openReplyFile);
         void Style(DependencyObject item)
         {
             if (item is RichTextBlock text)

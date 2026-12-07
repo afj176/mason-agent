@@ -41,7 +41,7 @@ struct MasonAgentApp: App {
                 Button(model.railFolded ? "Show Sidebar" : "Fold Sidebar") { model.railFolded.toggle() }
                     .keyboardShortcut("s", modifiers: [.command, .control])
                 Divider()
-                // The side panel: Changes, Preview and Files; Moments stays on ⌥⌘V, the viewer's Ctrl+Alt+V on Windows.
+                // The side panel: Changes, Preview and Files (there is no Moments panel any more).
                 Button(model.showChanges && model.pane == .code && model.panel == "changes" ? "Hide Changes" : "Show Changes") {
                     model.pane = .code
                     if model.showChanges && model.panel == "changes" { model.showChanges = false } else { model.openChanges() }
@@ -49,11 +49,6 @@ struct MasonAgentApp: App {
                 .keyboardShortcut("d", modifiers: [.command, .option])
                 .disabled(model.session == nil)
                 Button("Show Preview") { model.pane = .code; model.openPreview() }.disabled(model.session == nil)
-                Button(model.showChanges && model.pane == .code && ["moments", "moment"].contains(model.panel) ? "Hide Moments" : "Show Moments") {
-                    model.pane = .code
-                    if model.showChanges && ["moments", "moment"].contains(model.panel) { model.showChanges = false } else { model.panel = "moments"; model.showChanges = true }
-                }
-                .keyboardShortcut("v", modifiers: [.command, .option])
                 Divider()
                 // New Chat keeps ⌘⇧N, so Notes is ⌥⌘N.
                 Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }

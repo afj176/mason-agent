@@ -70,7 +70,8 @@ std::string label_of(const std::string& tool) { return replace_all(tool, "_", " 
 class LivePrinter {
 public:
     using Clock = live::Clock;
-    explicit LivePrinter(std::function<void(const Activity&)> show) : show_(std::move(show)) { turn_.start(); }
+    /// `root` is the project folder, where a reply's charts and diagrams are saved (.mason/out); empty is the current folder.
+    explicit LivePrinter(std::function<void(const Activity&)> show, std::string root = "") : show_(std::move(show)), root_(std::move(root)) { turn_.start(); }
 
     void event(const AgentEvent& event) {
         if (event.kind == AgentEvent::Kind::FollowUp) {
@@ -185,6 +186,11 @@ private:
         if (!term::styled) {
             if (line_open_) term::raw_text("\n");
             line_open_ = false;
+            // The words went through as written; a chart or diagram in them is saved and named in one line.
+            for (const live::Item& item : turn_.items) {
+                if (item.id != streaming_) continue;
+                for (const std::string& note : term::saved_notes(item.text, root_)) term::line(note);
+            }
             return;
         }
         out(stream_.finish());
@@ -193,7 +199,7 @@ private:
         if (ready.empty()) return;
         std::string text = ready;
         if (text.back() == '\n') text.pop_back();
-        for (const std::string& line : term::markdown(text)) term::line("  " + line);
+        for (const std::string& line : term::rich(text, root_, true)) term::line("  " + line);
     }
     static std::string trim_leading_newlines(const std::string& text) {
         const size_t first = text.find_first_not_of("\r\n");
@@ -201,6 +207,7 @@ private:
     }
 
     std::function<void(const Activity&)> show_;
+    std::string root_;
     live::Turn turn_;
     std::set<std::string> printed_;
     std::string streaming_;
@@ -399,6 +406,7 @@ public:
             if (!input) { term::line(); return; }
             if (input->empty()) continue;
             try {
+                if (*input == "\x1b\x1b" || *input == "^[^[") { rewind_command(""); continue; }
                 if ((*input)[0] == '/') { if (!command(*input)) return; }
                 else send(*input);
             } catch (const Cancelled&) {
@@ -428,6 +436,94 @@ private:
     MemoryReading memory_;
     /// What was typed to leave the model list, kept as the start of the next request.
     std::string pending_input_;
+    /// The request /rewind put back, for the next prompt to start with.
+    std::string prefill_;
+
+    /// The prompt with `start` already typed: Backspace, Ctrl+U and Esc edit it, Enter sends, Ctrl+C or Ctrl+D leaves it.
+    std::optional<std::string> edit_line(const std::string& start) {
+        std::string text = replace_all(start, "\n", " ");
+        term::raw(true);
+        term::overwrite(prompt() + text);
+        while (true) {
+            if (g_ending) { term::raw(false); return std::nullopt; }
+            const int pressed = term::read_key();
+            if (pressed == term::kNoKey || pressed == term::kUp || pressed == term::kDown || pressed == term::kLeft || pressed == term::kRight) continue;
+            if (pressed == term::kEnter) break;
+            if (pressed == 3 || pressed == 4) { text.clear(); break; }
+            if (pressed == term::kEscape || pressed == 21) text.clear();
+            else if (pressed == 127 || pressed == 8) {
+                // Back one whole character, not one byte of it.
+                while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80) text.pop_back();
+                if (!text.empty()) text.pop_back();
+            } else if (pressed >= 32 && pressed < 256) text += static_cast<char>(pressed);
+            term::overwrite(prompt() + text);
+        }
+        term::raw(false);
+        term::line();
+        return trim(text);
+    }
+
+    /// /rewind (docs/design/steps-and-rewind.md §4): pick one of your messages with the arrow keys, then Enter rewinds the
+    /// files and the conversation, f only the files, c only the conversation; Esc cancels. Without a terminal:
+    /// /rewind NUMBER [files|conversation|both]. The request goes back on the prompt.
+    void rewind_command(const std::string& rest) {
+        if (session_.turns.empty()) { term::line(paint(term::dim, "  Nothing to rewind in this session.")); return; }
+        const std::vector<std::pair<std::string, std::string>> choices = keep::rewind_choices(session_, store_.home());
+        const std::vector<std::string> words = split(rest, ' ', false);
+        size_t chosen = session_.turns.size() - 1;
+        std::optional<keep::Rewind> what;
+        if (!words.empty()) {
+            const int number = std::atoi(words[0].c_str());
+            if (number < 1 || static_cast<size_t>(number) > session_.turns.size()) throw Error("Use /rewind NUMBER [files|conversation|both], with a number from 1 to " + std::to_string(session_.turns.size()) + ".");
+            chosen = static_cast<size_t>(number) - 1;
+            what = words.size() > 1 ? keep::rewind_from(to_lower(words[1])) : std::optional<keep::Rewind>(keep::Rewind::Both);
+            if (!what) throw Error("Use files, conversation or both.");
+        } else if (!term::interactive) {
+            for (const std::string& line : rewind_list(choices, chosen, false)) term::line(line);
+            term::line(paint(term::dim, "  /rewind NUMBER [files|conversation|both]"));
+            return;
+        } else {
+            int drawn = 0;
+            term::raw(true);
+            while (!what) {
+                std::vector<std::string> lines = rewind_list(choices, chosen, true);
+                lines.push_back(paint(term::dim, "  Enter: files and conversation · f: files · c: conversation · Esc: cancel"));
+                term::draw(lines, drawn);
+                const int pressed = term::read_key();
+                if (pressed == term::kUp && chosen > 0) chosen--;
+                else if (pressed == term::kDown && chosen + 1 < session_.turns.size()) chosen++;
+                else if (pressed == term::kEnter) what = keep::Rewind::Both;
+                else if (pressed == 'f' || pressed == 'F') what = keep::Rewind::Files;
+                else if (pressed == 'c' || pressed == 'C') what = keep::Rewind::Conversation;
+                else if (pressed == term::kEscape || pressed == 3 || pressed == 'q') break;
+            }
+            term::raw(false);
+            if (!what) { term::line(paint(term::dim, "  Nothing rewound.")); return; }
+        }
+        const std::string request = session_.turns[chosen].request;
+        const keep::Outcome outcome = keep::rewind(session_, store_.home(), chosen, *what);
+        store_.save(session_);
+        if (!outcome.message.empty()) term::line(paint(term::green, "  ✓ ") + outcome.message);
+        if (!outcome.conflicts.empty()) term::line(paint(term::yellow, "  Changed since, left alone: " + join(outcome.conflicts, ", ")));
+        // Files only keeps the conversation, so the request stays in it; otherwise it goes back on the prompt.
+        if (*what != keep::Rewind::Files) {
+            if (term::interactive) prefill_ = request;
+            else term::line(paint(term::dim, "  The request was: ") + request);
+        }
+    }
+    /// The messages to rewind to, oldest first, numbered, the chosen one marked: `› 2  Make the atmosphere…  2 files`.
+    static std::vector<std::string> rewind_list(const std::vector<std::pair<std::string, std::string>>& choices, size_t chosen, bool mark) {
+        size_t widest = 0;
+        for (const auto& [text, files] : choices) widest = std::max(widest, utf8_length(text));
+        std::vector<std::string> lines;
+        for (size_t i = 0; i < choices.size(); ++i) {
+            const bool here = mark && i == chosen;
+            const std::string padded = choices[i].first + std::string(widest - utf8_length(choices[i].first) + 2, ' ');
+            const std::string line = std::string(here ? "› " : "  ") + std::to_string(i + 1) + "  " + padded + choices[i].second;
+            lines.push_back(here ? paint(std::string(term::accent) + term::bold, line) : line);
+        }
+        return lines;
+    }
     /// The high estimate for the running model, for the line above the prompt; 0 when not estimated.
     double run_gib_ = 0;
 
@@ -471,6 +567,14 @@ private:
 
     /// One request. A trailing backslash continues on the next line.
     std::optional<std::string> read_request() {
+        if (!prefill_.empty()) {
+            const std::string start = prefill_;
+            prefill_.clear();
+            if (term::interactive) {
+                term::line();
+                return edit_line(start);
+            }
+        }
         std::string text;
         while (true) {
             term::line();
@@ -646,7 +750,7 @@ private:
         g_running_cancel = cancel.get();
         term::line();
         term::raw(true);
-        LivePrinter printer([this](const Activity& activity) { show(activity); });
+        LivePrinter printer([this](const Activity& activity) { show(activity); }, workspace_.root());
         bool stopping = false;
         // What the user types while Mason works: Enter queues it for after this request; a leading ! steers instead.
         std::string typed;
@@ -1232,6 +1336,7 @@ private:
             for (const std::string& line : split(review::summary(found), '\n')) term::line("  " + line);
             return true;
         }
+        if (name == "/rewind") { rewind_command(rest); return true; }
         if (name == "/fork") {
             const std::vector<std::string> words = split(rest, ' ', false);
             const int number = words.empty() ? 0 : std::atoi(words[0].c_str());
@@ -1380,6 +1485,7 @@ private:
             {"/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"},
             {"/review changes", "Have the model read what this session changed and pin what it finds as comments"},
             {"/accept", "Run the scenarios in mason.acceptance.json in a real browser, at phone and desktop widths"},
+            {"/rewind [NUMBER] [files|conversation|both]", "Go back to before one of your messages (also Esc Esc, then Enter); the message comes back to change and send"},
             {"/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"},
             {"/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"},
             {"/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"},
