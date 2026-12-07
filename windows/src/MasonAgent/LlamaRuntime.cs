@@ -203,8 +203,8 @@ public static partial class LlamaRuntime
                 if (DateTime.UtcNow - shown > TimeSpan.FromMilliseconds(400)) { shown = DateTime.UtcNow; progress($"Downloading {asset.Name} · {HubFormat.Size(total)} of {HubFormat.Size(asset.Size)}"); }
             }
             if (total != asset.Size) throw new IOException("Download ended early.");
-            if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("SHA-256 check failed for " + asset.Name + ". The file was discarded.");
-            progress("Verified " + asset.Name + " · SHA-256 matches the release.");
+            if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException(asset.Name + " didn't match the published file, so it was discarded.");
+            progress("Verified " + asset.Name + " · matches the release.");
             return;
         }
     }

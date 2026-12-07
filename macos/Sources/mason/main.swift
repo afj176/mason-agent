@@ -1851,7 +1851,7 @@ final class CLI {
         if !force, let existing = LlamaRuntime.find() { return existing }
         let release = try await busy("Finding the current llama.cpp release") { _ in try await LlamaRuntime.latest() }
         Term.line("  llama.cpp \(release.tag) · \(release.asset) · \(ByteText.size(release.size))")
-        Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", SHA-256 verified"), installed under \(LlamaRuntime.managedFolder.path)"))
+        Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", checked against the release"), installed under \(LlamaRuntime.managedFolder.path)"))
         guard confirm("Download and install it?") else { return nil }
         return try await busy("Installing llama.cpp") { progress in try await LlamaRuntime.install(release, progress: progress) }
     }
@@ -1906,7 +1906,7 @@ final class CLI {
     /// Downloads one build after confirmation, then offers to start it.
     func fetch(_ build: HubBuild, from repository: HubRepository) async throws -> Bool {
         Term.line("  \(Term.paint(Term.bold, repository.id)) · \(build.file) · \(ByteText.size(build.bytes)) · license \(repository.license.isEmpty ? "not stated" : repository.license)")
-        Term.line(Term.paint(Term.dim, "  From huggingface.co, verified against its published SHA-256, saved under \(ModelLibrary.downloadFolder.path)"))
+        Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
         guard confirm("Download it?") else { return false }
         let file = try await busy("Downloading \(build.file)") { progress in

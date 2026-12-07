@@ -828,7 +828,7 @@ public sealed partial class MainWindow
             var assets=release.For(backend);
             if(assets==null){await Notice("llama.cpp",$"{release.Tag} has no {LlamaRuntime.BackendLabel(backend)} build for Windows x64. Choose another build.");return false;}
             var dialog=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Install llama.cpp "+release.Tag,PrimaryButtonText="Download and install",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary,
-                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the SHA-256 the release publishes before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current build stays on disk; a running model keeps using it until you reload it.",12)))};
+                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the release before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current build stays on disk; a running model keeps using it until you reload it.",12)))};
             if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return false;
             var oldPath=llama.Text;var oldLabel=runtimeFacts.BuildLabel;
             using var ct=new CancellationTokenSource();aiOperation=ct;installLlama!.IsEnabled=false;llamaNoticeUpdate.IsEnabled=false;runtimeBusy?.Invoke(true);setupStages.Set(1);

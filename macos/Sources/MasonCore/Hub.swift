@@ -287,7 +287,7 @@ public enum Hub {
         guard let url = URL(string: "https://huggingface.co/\(repository.id)/resolve/\(repository.revision)/\(path)") else { throw MasonError("That file name cannot be downloaded.") }
         do {
             let digest = try await Downloader(allowedHosts: ["huggingface.co", "hf.co"]).download(url, to: partial, expectedBytes: build.bytes, progress: progress)
-            guard digest == build.sha256.lowercased() else { throw MasonError("SHA-256 check failed for \(build.file). The file was discarded.") }
+            guard digest == build.sha256.lowercased() else { throw MasonError("\(build.file) didn't match the published file, so it was discarded.") }
         } catch { try? FileManager.default.removeItem(at: partial); throw error }
         try? FileManager.default.removeItem(at: target)
         try FileManager.default.moveItem(at: partial, to: target)

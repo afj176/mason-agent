@@ -178,7 +178,7 @@ public enum LlamaRuntime {
         let digest = try await Downloader(allowedHosts: ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]).download(release.url, to: archive, expectedBytes: release.size) { done, total in
             progress("Downloading \(release.asset) · \(ByteText.size(done)) of \(ByteText.size(total))")
         }
-        if let expected = release.sha256, expected.lowercased() != digest { throw MasonError("SHA-256 check failed for \(release.asset). The file was discarded.") }
+        if let expected = release.sha256, expected.lowercased() != digest { throw MasonError("\(release.asset) didn't match the published file, so it was discarded.") }
         let unpacked = staging.appendingPathComponent("build")
         try FileManager.default.createDirectory(at: unpacked, withIntermediateDirectories: true)
         progress("Unpacking \(release.asset)")
