@@ -228,7 +228,7 @@ struct RewindDialog: View {
                     }
                 }
                 if choice != .conversation, !plan.files.isEmpty {
-                    FlowChips(files: plan.files)
+                    RewindFileChips(files: plan.files)
                 }
                 Text(RewindPlan.note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -248,7 +248,7 @@ struct RewindDialog: View {
 }
 
 /// The files a rewind changes, as chips with their − / + counts.
-struct FlowChips: View {
+struct RewindFileChips: View {
     let files: [RewindPlan.File]
 
     var body: some View {

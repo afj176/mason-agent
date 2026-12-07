@@ -570,6 +570,10 @@ public struct PreviewItem: Equatable, Identifiable, Sendable {
     /// The block's text (chart JSON, table Markdown, mermaid source) or the file's path.
     public let source: String
     public let fromConversation: Bool
+
+    public init(kind: Kind, title: String, source: String, fromConversation: Bool) {
+        self.kind = kind; self.title = title; self.source = source; self.fromConversation = fromConversation
+    }
     public var id: String { kind.rawValue + ":" + source.prefix(200) }
 
     /// What the picker calls the kind: "chart", "table", "diagram", "page".
