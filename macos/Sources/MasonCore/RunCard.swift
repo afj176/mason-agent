@@ -49,6 +49,27 @@ public struct RunCard: Equatable, Sendable {
     public var removed: Int
     public var rows: [Row]
     public var actions: [Action]
+    /// Each file the run changed, in the order it changed them, for the card's file list with Open
+    /// (docs/design/rich-replies.md §7). Empty when the run was undone.
+    public var changed: [ChangedFile] = []
+
+    /// One changed file on the card: its path, its size and how Open shows it.
+    public struct ChangedFile: Equatable, Sendable {
+        public var path: String
+        public var added: Int
+        public var removed: Int
+        /// Binary or too large to count lines; no size is shown.
+        public var opaque: Bool
+        /// The run deleted it, so there is nothing to open.
+        public var deleted: Bool
+        public init(path: String, added: Int, removed: Int, opaque: Bool = false, deleted: Bool = false) {
+            self.path = path; self.added = added; self.removed = removed; self.opaque = opaque; self.deleted = deleted
+        }
+        /// A web page, which Open shows in Preview; any other file opens in the file viewer.
+        public var isPage: Bool { ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) }
+    }
+    /// How many files the card lists before "N more in Changes".
+    public static let listedFiles = 12
     public var checked: Int { rows.filter { $0.mark == .checked }.count }
     public var failed: Int { rows.filter { $0.mark == .failed }.count }
     public var toTry: Int { rows.filter { $0.mark == .toTry }.count }
@@ -78,9 +99,12 @@ public struct RunCard: Equatable, Sendable {
         rows = rows.filter { seen.insert($0.mark.rawValue + "\n" + $0.what).inserted }
         let changed = turn.undone ? [] : turn.changes
         var added = 0, removed = 0
-        for change in changed where !change.isOpaque {
+        var list: [ChangedFile] = []
+        for change in changed {
+            if change.isOpaque { list.append(ChangedFile(path: change.path, added: 0, removed: 0, opaque: true, deleted: change.deleted)); continue }
             let counts = Diff.counts(before: change.before, after: change.deleted ? "" : change.after)
             added += counts.added; removed += counts.removed
+            list.append(ChangedFile(path: change.path, added: counts.added, removed: counts.removed, deleted: change.deleted))
         }
         let files = turn.undone ? 0 : Agent.keptFiles(turn)
         let checked = rows.filter { $0.mark == .checked }.count, failed = rows.filter { $0.mark == .failed }.count, toTry = rows.filter { $0.mark == .toTry }.count
@@ -88,6 +112,7 @@ public struct RunCard: Equatable, Sendable {
         func joined(_ parts: String...) -> String { parts.filter { !$0.isEmpty }.joined(separator: " · ") }
 
         var card = RunCard(state: .nothingChanged, pose: .connected, headline: "Nothing changed", countLine: "", files: files, added: added, removed: removed, rows: rows, actions: [])
+        card.changed = list
         if failed > 0 {
             card.state = .failed; card.pose = .needsAttention
             card.headline = "\(failed) \(failed == 1 ? "check" : "checks") failed"

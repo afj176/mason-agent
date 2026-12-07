@@ -33,6 +33,30 @@ final class ThreadFirstTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Change the list and add a page")
     }
 
+    // MARK: changed files on the card (rich-replies.md §7)
+
+    func testResultCardListsEachChangedFileWithItsSizeAndHowOpenShowsIt() {
+        var turn = Turn(request: "Change the list and add a page")
+        turn.changes = [
+            FileChange(path: "list.txt", before: "one\ntwo\n", after: "one\nTWO\nthree\n"),
+            FileChange(path: "site/index.HTML", before: nil, after: "<h1>Hi</h1>\n"),
+            FileChange(path: "logo.png", before: nil, after: "", afterBlob: "abc"),
+            FileChange(path: "old.txt", before: "gone\n", after: "", afterMissing: true),
+        ]
+        let card = RunCard.build(turn: turn, activities: [], mode: .review)
+        XCTAssertEqual(card.changed.map(\.path), ["list.txt", "site/index.HTML", "logo.png", "old.txt"])
+        XCTAssertEqual(card.changed[0].added, 2); XCTAssertEqual(card.changed[0].removed, 1)
+        XCTAssertFalse(card.changed[0].isPage)
+        XCTAssertTrue(card.changed[1].isPage, "a page opens in Preview")
+        XCTAssertTrue(card.changed[2].opaque, "no size for a binary file")
+        XCTAssertTrue(card.changed[3].deleted, "a deleted file has nothing to open")
+        XCTAssertEqual(card.changed.map(\.added).reduce(0, +), card.added)
+        XCTAssertEqual(card.changed.map(\.removed).reduce(0, +), card.removed)
+
+        turn.undone = true
+        XCTAssertTrue(RunCard.build(turn: turn, activities: [], mode: .review).changed.isEmpty, "an undone run lists nothing")
+    }
+
     // MARK: honest status
 
     func testRequirementsWithNoCheckAreForYouToTryAndNeverFailTheRun() {
