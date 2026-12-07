@@ -73,18 +73,6 @@ public sealed partial class MainWindow
         return updateCard;
     }
 
-    /// <summary>Until the window shell places <see cref="UpdateCard"/> in the sidebar, it sits under the title bar.</summary>
-    void StartUpdateNotice(int row)
-    {
-        var card = UpdateCard();
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            if (card.Parent != null) return;
-            card.Margin = new Thickness(12, 0, 12, 6);
-            Grid.SetRow(card, row); root.Children.Add(card);
-        });
-    }
-
     async Task CheckForUpdates(bool force = false)
     {
         try { await Task.Run(() => CodeUpdates.Check(Store.Root, force)); } catch (Exception) { return; }

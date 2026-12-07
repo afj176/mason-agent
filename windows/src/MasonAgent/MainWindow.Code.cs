@@ -73,6 +73,8 @@ public sealed partial class MainWindow
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
         Border holdLine = null!;
+        ScrollViewer referencesRow = null!;
+        ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
         Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
@@ -435,7 +437,10 @@ public sealed partial class MainWindow
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        composerTools.Children.Add(plus);
+        var composerLead = Row(composerProject, plus); composerLead.Spacing = 6;
+        composerProject.Visibility = Visibility.Collapsed;
+        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
+        composerTools.Children.Add(composerLead);
         Grid.SetColumn(agentMode.View, 1); composerTools.Children.Add(agentMode.View);
         Grid.SetColumn(changesChip, 2); composerTools.Children.Add(changesChip);
         Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
@@ -454,7 +459,7 @@ public sealed partial class MainWindow
         reviewButton.Style = Token("MasonQuietFilled"); reviewButton.FontSize = 11; reviewButton.Height = 22; reviewButton.Padding = new Thickness(7, 0, 7, 0);
         reviewButton.Visibility = Visibility.Collapsed;
         references.Children.Insert(0, reviewButton);
-        var referencesRow = new ScrollViewer { Content = references, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled, Margin = new Thickness(12, 8, 12, 0) };
+        referencesRow = new ScrollViewer { Content = references, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled, Margin = new Thickness(12, 8, 12, 0) };
         references.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { });
         draft.MinHeight = 52; draft.MaxHeight = 200; draft.FontSize = 14; draft.Padding = new Thickness(14, 12, 14, 0);
         draft.PlaceholderText = "Ask for a change, or @ a file";
@@ -470,7 +475,13 @@ public sealed partial class MainWindow
             heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send();
         });
         var composerBody = new StackPanel { Spacing = 0 };
-        foreach (var part in new FrameworkElement[] { backgroundAsk, commandNotice }) { part.Margin = new Thickness(8, 8, 8, 0); composerBody.Children.Add(part); }
+        // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
+        foreach (var part in new InfoBar[] { backgroundAsk, commandNotice })
+        {
+            part.Margin = new Thickness(8, 8, 8, 0); composerBody.Children.Add(part);
+            part.Visibility = part.IsOpen ? Visibility.Visible : Visibility.Collapsed;
+            part.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (bar, _) => ((InfoBar)bar).Visibility = ((InfoBar)bar).IsOpen ? Visibility.Visible : Visibility.Collapsed);
+        }
         composerBody.Children.Add(referencesRow); composerBody.Children.Add(holdLine); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
         composer = composerSurface;
@@ -947,7 +958,7 @@ public sealed partial class MainWindow
         }
         void CaptureViewer(string? kind)
         {
-            Navigate("Code"); CaptureProject(); notesTray.Close(); if (session == null) return;
+            Navigate("Code"); CaptureProject(); notesTray.Close(); if (!heldSend) holdLine.Visibility = Visibility.Collapsed; if (session == null) return;
             // The empty-state capture adds a session with no moments; the others show the fixture session that has them.
             if (session.Activities.Count == 0 && store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count > 0) is { } worked) Select(worked, project);
             if (kind != null) OpenTab(kind, "", true);
@@ -992,6 +1003,13 @@ public sealed partial class MainWindow
             Select(empty, project); OpenTab("activity", "", true);
         }));
         extraCaptures.Add(("code-notes", () => { CaptureViewer(null); notesTray.Open(); }));
+        // updates-models.md D: a model still loading, with a message held in the request box.
+        extraCaptures.Add(("code-model-loading", () =>
+        {
+            CaptureViewer(null);
+            chipPreview = (ChipState.Loading, "Loading Qwen3-Coder-30B · 62%"); titleModelShown = ""; UpdateTitleModel();
+            holdLine.Visibility = Visibility.Visible;
+        }));
         openCodeProject = owner => { if (codeOperation != null) { state.Text = "Finish or stop the current run before switching projects."; return; } Navigate("Code"); if (owner != project) SelectProject(owner); };
         addCodeProject = OpenWorkspace;
         compactCodeContext = CompactContext;
@@ -1653,8 +1671,10 @@ public sealed partial class MainWindow
         {
             SetReviewMenu(reviewButton, session, RenderReferences);
             reviewDesk?.Refresh();
-            references.Children.Clear();
-            if (session == null) return;
+            // The "N comments attached" pill stays first; the row hides when it holds nothing.
+            references.Children.Clear(); references.Children.Add(reviewButton);
+            void ShowRow() => referencesRow.Visibility = references.Children.Any(c => c.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
+            if (session == null) { ShowRow(); return; }
             foreach (var item in session.Evidence.ToArray())
             {
                 var chip = Button(item.Label + " ×", (_, _) => {
@@ -1669,6 +1689,7 @@ public sealed partial class MainWindow
                 var button = Button("@" + Path.GetFileName(path) + " ×", (_, _) => { if (codeOperation == null) { session.References.Remove(path); RenderReferences(); Save(); } });
                 button.FontSize = 12; button.Padding = new Thickness(6, 3, 6, 3); ToolTipService.SetToolTip(button, path + " · Remove reference"); references.Children.Add(button);
             }
+            ShowRow();
         }
         // The request box sits in the thread's foot, or in the middle of the new session screen while a session is empty.
         void PlaceComposer(ContentControl? slot)
@@ -1687,7 +1708,8 @@ public sealed partial class MainWindow
         FrameworkElement ProjectChip(CodeProject owner)
         {
             var chevron = MotifIcon(Fluent.Motif.ChevronDown, 10); chevron.VerticalAlignment = VerticalAlignment.Center;
-            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, chevron), Style = Token("MasonToolButton"), Flyout = projectMenu, HorizontalAlignment = HorizontalAlignment.Center };
+            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
+            ((StackPanel)chip.Content).Spacing = 6;
             AutomationProperties.SetName(chip, "Project: " + owner.Name + ". Choose another project");
             ToolTipService.SetToolTip(chip, owner.Workspace);
             return chip;
@@ -1708,14 +1730,15 @@ public sealed partial class MainWindow
                     var slot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
                     var screen = NewSessionScreen(project?.Name ?? "this project", slot,
                         prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; });
-                    if (project != null && screen.Children[0] is StackPanel column) column.Children.Insert(column.Children.IndexOf(slot) + 1, ProjectChip(project));
+                    // Board 3: the project picker chip sits at the left of the request box's control row.
+                    composerProject.Content = project != null ? ProjectChip(project) : null;
                     PlaceComposer(slot);
                     emptyHost = screen;
                     welcomeArt.Visibility = Visibility.Collapsed;
                 }
                 else
                 {
-                    PlaceComposer(null);
+                    PlaceComposer(null); composerProject.Content = null;
                     emptyHost = project != null ? CodeProjectIntro(project, () => NewProjectSession(project), OpenWorkspace) : CodeOnboarding(OpenWorkspace);
                     welcomeArt.Visibility = Visibility.Visible;
                 }
@@ -1725,7 +1748,7 @@ public sealed partial class MainWindow
                 shownSession = session; shownTurns = 0; shownLive = false; turnViews.Clear(); liveView = null;
                 return;
             }
-            PlaceComposer(null);
+            PlaceComposer(null); composerProject.Content = null;
             welcomeArt.Visibility = Visibility.Collapsed;
             // The engine refreshes this transcript many times a second while it works. Message containers are kept
             // between refreshes, so a message only animates in when it is new to this session's view, and streaming

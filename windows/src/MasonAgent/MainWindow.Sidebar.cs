@@ -25,6 +25,7 @@ public sealed partial class MainWindow
     readonly HashSet<Guid> sidebarShowAll = [];
     bool sidebarAllChats;
     Button? sidebarModels, sidebarSettings;
+    Panel? updateCardHost;
 
     // Hooks the Code and Chat pages fill in.
     Func<CodeSession?>? currentCodeSession;
@@ -135,9 +136,12 @@ public sealed partial class MainWindow
         sidebarModels = SidebarRow("Models", "", () => Navigate("Models"), currentRoute == "Models and connections");
         if (RuntimeUpdateAvailable && sidebarModels.Content is StackPanel modelsLine)
         {
-            // A newer model runtime is ready to install: a dot on Models (the models branch fills RuntimeUpdateAvailable).
-            var dot = new Ellipse { Style = Token("MasonDotAccent"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 0, 0) };
-            dot.Width = dot.Height = 6; modelsLine.Children.Add(dot);
+            // A newer llama.cpp is ready to install: a 6 px dot at the right end of the Models row (board 5 B).
+            var dot = new Ellipse { Style = Token("MasonDotAccent"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 2, 0) };
+            dot.Width = dot.Height = 6;
+            var line = new Grid(); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            sidebarModels.Content = null; line.Children.Add(modelsLine); Grid.SetColumn(dot, 1); line.Children.Add(dot);
+            sidebarModels.Content = line; sidebarModels.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             AutomationProperties.SetName(sidebarModels, "Models, a runtime update is available");
         }
         top.Children.Add(sidebarModels);
@@ -150,9 +154,12 @@ public sealed partial class MainWindow
         Grid.SetRow(scroll, 1); grid.Children.Add(scroll);
 
         var bottom = new StackPanel { Spacing = 2, Padding = new Thickness(0, 6, 0, 0) };
-        // The models branch may hand back the same card each time: take it from the previous sidebar first.
-        var updateCard = UpdateCard(); if (updateCard.Parent is Panel previousHost) previousHost.Children.Remove(updateCard);
-        bottom.Children.Add(updateCard);
+        // UpdateCard hands back the same card each time: take it from the previous sidebar first. Its Parent reads null once
+        // the old sidebar has left the window, so the old host is remembered rather than asked for.
+        var updateCard = UpdateCard();
+        updateCardHost?.Children.Remove(updateCard);
+        if (updateCard.Parent is Panel previousHost) previousHost.Children.Remove(updateCard);
+        bottom.Children.Add(updateCard); updateCardHost = bottom;
         bottom.Children.Add(SidebarRow("Add project", "", () => _ = addCodeProject?.Invoke()));
         sidebarSettings = SidebarRow("Settings", "", () => Navigate("Settings"), currentRoute == "Settings");
         var fold = new Button { Content = Glyph("", 14), Style = Token("MasonIconSquare") };
