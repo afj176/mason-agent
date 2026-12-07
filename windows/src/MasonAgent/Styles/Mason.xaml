@@ -414,4 +414,38 @@
     </Style>
     <Style x:Key="MasonPaletteScrim" TargetType="Grid"><Setter Property="Background" Value="{ThemeResource SmokeFillColorDefaultBrush}"/></Style>
     <Style x:Key="MasonCheckRow" TargetType="Grid"><Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/><Setter Property="BorderThickness" Value="0,1,0,0"/><Setter Property="Padding" Value="0,9,0,9"/></Style>
+    <!-- Reply blocks and the Worked card (rich-replies.md, steps-and-rewind.md §2): a card with a 1 px line and 10 px corners, a 34 px header. -->
+    <Style x:Key="MasonBlockCard" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="10"/>
+    </Style>
+    <Style x:Key="MasonBlockHeader" TargetType="Grid">
+        <Setter Property="Height" Value="34"/>
+        <Setter Property="Padding" Value="12,0,6,0"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="0,0,0,1"/>
+    </Style>
+    <Style x:Key="MasonStepOpen" TargetType="Grid"><Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/></Style>
+    <Style x:Key="MasonStepDetail" TargetType="Border">
+        <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="Margin" Value="46,2,12,8"/>
+    </Style>
+    <Style x:Key="MasonStepFooter" TargetType="Grid">
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Padding" Value="10,0,6,0"/>
+        <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+        <Setter Property="BorderThickness" Value="0,1,0,0"/>
+    </Style>
+    <!-- The terminal box under a command step: dark in both themes, as on the board. -->
+    <Style x:Key="MasonTerminal" TargetType="Border">
+        <Setter Property="Background" Value="#1F1D1A"/>
+        <Setter Property="CornerRadius" Value="8"/>
+        <Setter Property="Padding" Value="12,10,12,10"/>
+        <Setter Property="Margin" Value="46,2,12,8"/>
+    </Style>
 </ResourceDictionary>

@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     CodeViewerEntry BuildCodeViewer(CodeSession session, CodeTab model, Action save, Action refresh, Action<string, string> open, Action reviewChanged, Func<Task>? sendReview = null, Action<CodeSession, DeveloperEvidence>? attach = null)
     {
         var host = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
-        var entry = new CodeViewerEntry { Tab = new TabViewItem { Header = TabLabel(model.Title), IconSource = new FontIconSource { Glyph = model.Kind switch { "web" or "site" => "\uE774", "context" => "\uE9D9", "git" => "\uE8A5", "changes" => "\uE8A5", "activity" => "\uE9D9", _ => "\uE8A5" } }, Tag = model, Content = host, IsClosable = true, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch } };
+        var entry = new CodeViewerEntry { Tab = new TabViewItem { Header = TabLabel(model.Title), IconSource = new FontIconSource { Glyph = model.Kind switch { "web" or "site" => "\uE774", "context" => "\uE9D9", "git" => "\uE8A5", "changes" => "\uE8A5", _ => "\uE8A5" } }, Tag = model, Content = host, IsClosable = true, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch } };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(entry.Tab, model.Title);
         // TabView retains detached content. Explicitly follow the shared app theme
         // so cached document surfaces and token colors update on a live theme switch.
@@ -46,6 +46,7 @@ public sealed partial class MainWindow
             if (model.Kind == "context") { host.Content = CodeContextViewer(session, entry, save, open); return entry; }
             if (model.Kind == "git") { host.Content = CodeGitViewer(session, entry, open); return entry; }
             if (model.Kind is "web" or "site") { BuildCodeBrowser(entry, host, model, scope, save, open, session, attach); return entry; }
+            if (model.Kind == "visual") { BuildVisualPreview(entry, host, session, model, save, open, scope); return entry; }
             if (model.Kind == "changes")
             {
                 string revision = "", selected = "";
@@ -172,7 +173,6 @@ public sealed partial class MainWindow
                 };
                 entry.Refresh(); return entry;
             }
-            if (model.Kind == "activity") { BuildLiveViewer(session, model, entry, host, save, open); return entry; }
             if (model.Kind == "answer") { host.Content = CodeDocumentScroll(CodeMarkdown(model.Target), model); return entry; }
             var path = scope.Resolve(model.Target); var extension = Path.GetExtension(path).ToLowerInvariant();
             if (extension == ".pdf") { BuildCodePdf(entry, host, path); return entry; }

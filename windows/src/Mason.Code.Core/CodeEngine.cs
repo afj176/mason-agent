@@ -1166,6 +1166,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         return new("system", CodeProtocol.Instructions +
             "\nAgent mode: " + session.Mode +
             "\nPermissions: " + (session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission) +
+            (session.Mode == "ask" ? "\n" + RichReplies.Guide : "") +
             "\n" + CodeShells.Describe(session) +
             "\nWorkspace root '.' is an existing folder. Use a relative filename to create a file here." +
             (listing.RootIsOnlyDirectory && listing.Files.Length == 0 ? " The project has no visible files or subdirectories. Begin new projects by creating the requested files directly." : "") +

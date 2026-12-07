@@ -16,20 +16,44 @@ public sealed partial class MainWindow
     Guid? backgroundFocus;
     /// <summary>Opens the Background panel on one run; assigned by the code workspace.</summary>
     Action<Guid>? openBackgroundRun;
-    /// <summary>Opens a background run's Moments read-only in a viewer tab, beside a foreground run that keeps going.</summary>
+    /// <summary>Opens a background run's thread read-only in a viewer tab, beside a foreground run that keeps going.</summary>
     Action<CodeSession>? openRunBeside;
     /// <summary>Opens the Background list for the current project (from Project settings, like macOS and Linux).</summary>
     Action? openBackgroundList;
     /// <summary>Whether a foreground run is going, so switching sessions would interrupt nothing but is not allowed.</summary>
     bool ForegroundBusy => codeOperation != null;
 
-    /// <summary>A background run's Moments, read-only, in a tab of the current session. It follows the run live.</summary>
+    /// <summary>A background run's own thread, read-only, in a tab of the current session: your requests, the replies
+    /// and the Worked cards with their steps. It follows the run live.</summary>
     void BackgroundRunViewer(CodeTab model, CodeViewerEntry entry, ContentControl host, Action save, Action<string, string> open)
     {
         var run = Guid.TryParse(model.Target, out var id) ? codeStore?.Sessions.FirstOrDefault(s => s.Id == id) : null;
         if (run == null) { host.Content = CodeScroll(Stack(Heading("Background run", 19), CodeNote("This run's session is not in the list any more. It may have been discarded."))); return; }
-        // Files open from the run's own worktree; the viewer never edits it.
-        BuildLiveViewer(run, new CodeTab { Kind = "activity", Location = null }, entry, host, () => { }, (kind, target) => { if (kind == "web") open(kind, target); });
+        string shownKey = "";
+        void Render()
+        {
+            string key = run.Turns.Count + "|" + run.Activities.Count + "|" + run.State + "|" + run.Turns.LastOrDefault()?.Text.Length + "|" + string.Join(",", run.Activities.Select(a => a.State));
+            if (key == shownKey) return; shownKey = key;
+            var thread = new StackPanel { Spacing = 14, Padding = new Thickness(20, 16, 20, 24), MaxWidth = 760 };
+            thread.Children.Add(CodeNote("Background run · read-only · " + run.State, 12));
+            for (int i = 0; i < run.Turns.Count; i++)
+            {
+                var turn = run.Turns[i];
+                if (turn.Text.Trim().Length == 0) continue;
+                if (turn.Role == "user")
+                {
+                    var bubble = RequestBubble(turn.Text); bubble.HorizontalAlignment = HorizontalAlignment.Right; thread.Children.Add(bubble);
+                    int end = run.Turns.Skip(i + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? run.Activities.Count;
+                    if (end > turn.FirstActivity)
+                        // Files open from the run's own worktree; the viewer never edits it.
+                        thread.Children.Add(WorkedCard(run, turn.FirstActivity, end, false, preferences.FullStepDetails, null, _ => { }, (kind, target) => { if (kind == "web") open(kind, target); }, turn.PageChecks));
+                }
+                else thread.Children.Add(CodeMarkdown(turn.Text));
+            }
+            host.Content = new ScrollViewer { Content = thread, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        }
+        entry.Refresh = Render;
+        Render();
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => entry.Refresh?.Invoke();
         host.Loaded += (_, _) => timer.Start(); host.Unloaded += (_, _) => timer.Stop();

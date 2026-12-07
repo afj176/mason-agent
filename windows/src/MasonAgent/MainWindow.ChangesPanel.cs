@@ -22,6 +22,13 @@ public sealed partial class MainWindow
         public required Grid View { get; init; }
         public required Action Refresh { get; init; }
         public string? Selected { get; set; }
+        /// <summary>Which changes are listed (steps-and-rewind.md §3): This run after a run, else Whole session.</summary>
+        public CodeChangeScope Scope { get; set; } = CodeChangeScope.WholeSession;
+        /// <summary>Set when you pick a scope; a new run or another session goes back to the default.</summary>
+        public bool ScopeChosen { get; set; }
+        public string RunKey { get; set; } = "";
+        /// <summary>The changes listed now, for the header's Undo these / Keep these.</summary>
+        public IReadOnlyList<CodeChange> Listed { get; set; } = [];
     }
 
     ChangesPanel BuildChangesPanel(CodeStore store, Func<CodeSession?> current, Action changed, Action<string> openFile, Func<Task> sendNow, Action<string> say)
@@ -29,6 +36,17 @@ public sealed partial class MainWindow
         var view = new Grid();
         view.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
         view.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        view.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        view.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        // The 44 px filter row (§3): This run · Whole session · Not committed, then what is listed.
+        var segments = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
+        var track = new Border { Child = segments, Style = Token("MasonSegmentTrack"), Height = 28, Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(track, "Which changes");
+        var caption = new TextBlock { Style = Token("MasonCaptionTertiary"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var filterLine = Row(track, caption); filterLine.Spacing = 10; filterLine.Padding = new Thickness(14, 0, 14, 0);
+        var filterRow = new Border { Child = filterLine, Height = 44, Style = Token("MasonCardSection"), BorderThickness = new Thickness(0, 0, 0, 1) };
+        Grid.SetColumnSpan(filterRow, 2); view.Children.Add(filterRow);
+        IReadOnlyList<CodeChange> committed = []; string? committedFor = null; bool loading = false;
         var files = new StackPanel { Spacing = 1 };
         var tally = new TextBlock { Style = Token("MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(8), FontSize = 11.5 };
         var list = new Grid { Padding = new Thickness(8) };
@@ -37,7 +55,7 @@ public sealed partial class MainWindow
         list.Children.Add(new ScrollViewer { Content = files, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         Grid.SetRow(tally, 1); list.Children.Add(tally);
         var listEdge = new Border { Child = list, BorderBrush = null, Style = Token("MasonSidebar"), Background = null };
-        view.Children.Add(listEdge);
+        Grid.SetRow(listEdge, 1); view.Children.Add(listEdge);
 
         var fileName = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         var fileState = new TextBlock { Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center };
@@ -64,10 +82,32 @@ public sealed partial class MainWindow
         body.RowDefinitions.Add(new() { Height = GridLength.Auto });
         body.Children.Add(headEdge); Grid.SetRow(scroll, 1); body.Children.Add(scroll); Grid.SetRow(foot, 2); body.Children.Add(foot);
         Grid.SetRow(empty, 1); body.Children.Add(empty);
-        Grid.SetColumn(body, 1); view.Children.Add(body);
+        Grid.SetColumn(body, 1); Grid.SetRow(body, 1); view.Children.Add(body);
 
         ChangesPanel panel = null!;
-        CodeChange? Shown(CodeSession s) => CodeChangeDecisions.Listed(s).FirstOrDefault(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase));
+        bool ReadOnly() => panel.Scope == CodeChangeScope.NotCommitted;
+        IReadOnlyList<CodeChange> Items(CodeSession s) => panel.Scope switch
+        {
+            CodeChangeScope.ThisRun => CodeChangeScopes.ThisRun(store, s),
+            CodeChangeScope.NotCommitted => committedFor == s.Workspace ? committed : [],
+            _ => CodeChangeDecisions.Listed(s)
+        };
+        CodeChange? Shown(CodeSession s) => Items(s).FirstOrDefault(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase));
+        async void LoadCommitted(CodeSession s)
+        {
+            if (loading) return; loading = true;
+            caption.Text = "Reading Git…";
+            try { committed = await CodeChangeScopes.NotCommitted(s.Workspace, CancellationToken.None); committedFor = s.Workspace; }
+            catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { committed = []; committedFor = s.Workspace; say(e.Message); }
+            finally { loading = false; }
+            if (current() == s && panel.Scope == CodeChangeScope.NotCommitted) Render();
+        }
+        void Choose(CodeChangeScope scope)
+        {
+            panel.Scope = scope; panel.ScopeChosen = true; panel.Selected = null;
+            if (scope == CodeChangeScope.NotCommitted) committedFor = null;
+            Render(); changed();
+        }
 
         void Act(Func<CodeSession, string?> action)
         {
@@ -79,12 +119,12 @@ public sealed partial class MainWindow
         void Step(int by)
         {
             if (current() is not { } s) return;
-            var all = CodeChangeDecisions.Listed(s);
+            var all = Items(s);
             if (all.Count == 0) return;
             int at = Math.Max(0, all.ToList().FindIndex(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)));
             panel.Selected = all[Math.Clamp(at + by, 0, all.Count - 1)].Path; Render();
         }
-        void KeepShown() { if (panel.Selected is { } path) Act(s => { CodeChangeDecisions.Keep(store, s, path); return null; }); }
+        void KeepShown() { if (panel.Selected is { } path && !ReadOnly()) Act(s => { CodeChangeDecisions.Keep(store, s, path); return null; }); }
         undoFile.Click += (_, _) => { if (panel.Selected is { } path) Act(s => CodeChangeDecisions.Undo(store, s, path)); };
         keepFile.Click += (_, _) => KeepShown();
         open.Click += (_, _) => { if (panel.Selected is { } path) openFile(path); };
@@ -132,11 +172,11 @@ public sealed partial class MainWindow
             grid.Children.Add(numberButton); Grid.SetColumn(text, 1); grid.Children.Add(text);
             var holder = new StackPanel();
             holder.Children.Add(grid);
-            var existing = s.ReviewComments.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && c.Line == number && c.Original == (line.After == null));
+            var existing = ReadOnly() ? null : s.ReviewComments.FirstOrDefault(c => c.Path.Equals(change.Path, StringComparison.OrdinalIgnoreCase) && c.Line == number && c.Original == (line.After == null));
             if (existing != null) holder.Children.Add(CommentBox(change, line, existing, s));
             numberButton.Click += (_, _) =>
             {
-                if (holder.Children.Count > 1) return;
+                if (holder.Children.Count > 1 || ReadOnly()) return;
                 if (number == null) return;
                 holder.Children.Add(CommentBox(change, line, null, s));
             };
@@ -204,9 +244,11 @@ public sealed partial class MainWindow
             lines.Children.Clear();
             fileName.Text = change.Path;
             bool open = change.Decision != CodeChangeDecisions.Undone && !change.Restored;
-            fileState.Text = change.Decision == CodeChangeDecisions.Kept ? "kept" : change.Decision == CodeChangeDecisions.Undone ? "undone" : change.Before == null ? "new file" : "changed";
+            var parts = CodeChangeDecisions.Hunks(change).Count;
+            fileState.Text = change.Decision == CodeChangeDecisions.Kept ? "kept" : change.Decision == CodeChangeDecisions.Undone ? "undone" : change.Before == null ? "new file" : parts > 1 ? parts + " parts changed" : "changed";
             undoFile.IsEnabled = open; keepFile.IsEnabled = open && change.Decision == null;
-            undoFile.Visibility = keepFile.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            // Not committed is read-only: it shows the working tree against the last commit, nothing to keep or undo here.
+            undoFile.Visibility = keepFile.Visibility = open && !ReadOnly() ? Visibility.Visible : Visibility.Collapsed;
             if (!open) { lines.Children.Add(new TextBlock { Text = "This file is back as it was before this session.", Style = Token("MasonBodySecondary"), Margin = new Thickness(14, 8, 14, 8) }); return; }
             var rows = CodeProtocol.Diff(change.Before, change.After).ToList();
             var hunks = CodeChangeDecisions.Hunks(change);
@@ -220,7 +262,7 @@ public sealed partial class MainWindow
                 if (changedRow && (i == 0 || rows[i - 1].Kind is not ('+' or '-')))
                 {
                     hunk++;
-                    if (split && hunk < hunks.Count) lines.Children.Add(HunkHeader(change, hunks[hunk], true));
+                    if (split && hunk < hunks.Count) lines.Children.Add(HunkHeader(change, hunks[hunk], !ReadOnly()));
                 }
                 if (!changedRow)
                 {
@@ -243,14 +285,38 @@ public sealed partial class MainWindow
 
         void Render()
         {
-            files.Children.Clear(); lines.Children.Clear();
-            if (current() is not { } s) return;
-            var all = CodeChangeDecisions.Listed(s);
+            files.Children.Clear(); lines.Children.Clear(); segments.Children.Clear();
+            if (current() is not { } s) { panel.Listed = []; return; }
+            // A new run (or another session) goes back to the default scope: This run after a run.
+            string runKey = s.Id + "|" + CodeChangeScopes.LatestRun(store, s)?.Id;
+            if (runKey != panel.RunKey) { panel.RunKey = runKey; panel.ScopeChosen = false; committedFor = null; }
+            bool repository = CodeChangeScopes.IsRepository(s.Workspace);
+            if (!panel.ScopeChosen) panel.Scope = CodeChangeScopes.Default(store, s);
+            if (panel.Scope == CodeChangeScope.NotCommitted && !repository) panel.Scope = CodeChangeScopes.Default(store, s);
+            if (panel.Scope == CodeChangeScope.NotCommitted && committedFor != s.Workspace) LoadCommitted(s);
+            foreach (var scope in new[] { CodeChangeScope.ThisRun, CodeChangeScope.WholeSession, CodeChangeScope.NotCommitted })
+            {
+                if (scope == CodeChangeScope.NotCommitted && !repository) continue;
+                bool on = scope == panel.Scope;
+                var segment = new Button { Content = CodeChangeScopes.Name(scope), Style = Token(on ? "MasonSegmentSelected" : "MasonSegmentItem"), Height = 24, FontSize = 12, Padding = new Thickness(10, 0, 10, 0) };
+                AutomationProperties.SetName(segment, CodeChangeScopes.Name(scope) + (on ? ", selected" : ""));
+                var chosen = scope; segment.Click += (_, _) => Choose(chosen);
+                segments.Children.Add(segment);
+            }
+            var all = Items(s);
+            panel.Listed = all;
+            caption.Text = loading && panel.Scope == CodeChangeScope.NotCommitted ? "Reading Git…" : CodeChangeScopes.Caption(store, s, panel.Scope, all.Count);
             if (panel.Selected == null || !all.Any(c => c.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)))
                 panel.Selected = (all.FirstOrDefault(c => c.Decision == null && !c.Restored) ?? all.FirstOrDefault())?.Path;
             foreach (var item in all) files.Children.Add(FileRow(item, item.Path.Equals(panel.Selected, StringComparison.OrdinalIgnoreCase)));
-            tally.Text = all.Count == 0 ? "" : CodeChangeDecisions.Tally(s);
+            tally.Text = all.Count == 0 ? "" : panel.Scope switch
+            {
+                CodeChangeScope.ThisRun => CodeChangeScopes.Footer(store, s, all),
+                CodeChangeScope.NotCommitted => "Read-only: your working tree against the last commit.",
+                _ => CodeChangeDecisions.Tally(s)
+            };
             bool any = all.Count > 0;
+            empty.Text = panel.Scope == CodeChangeScope.NotCommitted ? (loading ? "Reading Git…" : "Nothing changed since the last commit.") : "Nothing to review. Files Mason changes in this session appear here.";
             empty.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
             headEdge.Visibility = scroll.Visibility = foot.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
             if (Shown(s) is { } change) RenderFile(s, change);

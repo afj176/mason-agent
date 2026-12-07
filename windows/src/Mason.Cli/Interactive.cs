@@ -27,9 +27,9 @@ internal sealed partial class Interactive
     int interrupts;
     readonly Stopwatch warned = new();
 
-    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; }
+    Interactive(string host, CodeWorkspace scope, CodeStore store, CodeSession session) { this.host = host; this.scope = scope; projectScope = scope; this.store = store; this.session = session; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
     /// <summary>Makes another session current; a background run's session works in its worktree.</summary>
-    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; }
+    void Switch(CodeSession next) { session = next; scope = Directory.Exists(next.Workspace) ? new CodeWorkspace(next.Workspace) : projectScope; Term.OutFolder = Path.Combine(scope.Root, ".mason", "out"); }
 
     public static string DataHome() => Environment.GetEnvironmentVariable("MASON_DATA_HOME") ??
         (File.Exists(Path.Combine(AppContext.BaseDirectory, "portable.flag")) ? Path.Combine(AppContext.BaseDirectory, "data")
@@ -184,7 +184,10 @@ internal sealed partial class Interactive
         {
             Term.Line(text.Length == 0 ? ModelStatusLine() ?? "" : "");
             Term.Write(text.Length == 0 ? Term.Paint(Term.Dim, (label ?? AccessLine()) + " ") + Term.Paint(Term.Accent + Term.Bold, "› ") : Term.Paint(Term.Dim, "  … "));
-            var line = Console.ReadLine();
+            // Esc Esc on an empty prompt opens /rewind (steps-and-rewind.md §5).
+            var start = text.Length == 0 && label == null && Term.Interactive && Term.Ansi ? await FirstKey() : PromptStart.Typed;
+            if (start == PromptStart.Rewind) { Term.Line(); return "/rewind"; }
+            var line = start == PromptStart.Interrupt ? null : Console.ReadLine();
             if (line == null)
             {
                 // Ctrl+C at the prompt ends ReadLine; the handler runs on another thread, so give it a moment to count.
@@ -677,6 +680,7 @@ internal sealed partial class Interactive
             case "/keep": Keep(rest.Trim()); return true;
             case "/undo" when rest.Trim().Length > 0: UndoFile(rest.Trim()); return true;
             case "/undo" or "/redo": Rewind(name == "/undo"); return true;
+            case "/rewind": RewindTo(rest.Trim()); return true;
             case "/rules": Rules(rest); return true;
             case "/languages" or "/language":
                 try
@@ -800,6 +804,7 @@ internal sealed partial class Interactive
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
             ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
+            ("/rewind [N] [files|conversation]", "Go back to before one of your messages (Esc Esc on an empty prompt)"),
             ("/compact", "Summarize a long conversation to free context"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/languages [all|install NAME]", "The language server that checks each language's edits; install one"),
@@ -839,7 +844,7 @@ internal sealed partial class Interactive
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)
         {
             Term.Line();
-            foreach (var line in Term.Markdown(last.Text).Take(12)) Term.Line("  " + Term.Paint(Term.Dim, "│ ") + line);
+            foreach (var line in Term.Markdown(last.Text, save: false).Take(12)) Term.Line("  " + Term.Paint(Term.Dim, "│ ") + line);
         }
     }
 

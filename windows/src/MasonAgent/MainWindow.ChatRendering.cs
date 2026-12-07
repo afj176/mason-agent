@@ -63,46 +63,25 @@ public sealed partial class MainWindow
         }
         paragraph.Inlines.Add(new Run { Text = value[offset..] }); return view;
     }
-    FrameworkElement ChatMarkdown(string markdown, Action<ChatArtifact>? preview = null)
+    FrameworkElement ChatMarkdown(string markdown, Action<ChatArtifact>? preview = null, string? workspace = null, Action<string, int?>? openFile = null)
     {
         var body = new StackPanel { Spacing = 13 };
         foreach (var block in ChatContent.Blocks(markdown))
         {
             if (block.Kind == "code")
             {
-                var commands = Row(ChatIcon("Copy code", "\uE8C8", (_, _) => ChatCopy(block.Text)));
-                if (preview != null)
+                // rich-replies.md: every block is a card. Charts and diagrams are drawn; code carries its file or language.
+                var fence = Mason.Code.RichFence.Parse(block.Info.Length > 0 ? block.Info : block.Language, block.Before);
+                body.Children.Add(fence.Language switch
                 {
-                    // HTML and code open as source in the reference sidebar, so "Preview" would promise a rendering that no longer exists.
-                    var open = Button("Open in reference", (_, _) => preview(new(block.Language.Length == 0 ? "Code" : block.Language, block.Language switch { "html" or "chart" or "json" or "csv" or "tsv" => block.Language, "md" or "markdown" => "markdown", _ => "code" }, block.Text)));
-                    ToolTipService.SetToolTip(open, "Open this block in the reference sidebar");
-                    commands.Children.Add(open);
-                }
-                var head = Toolbar(Text(block.Language.Length == 0 ? "Code" : block.Language, 12), commands);
-                var code = ChatInline(block.Text, 14, true);
-                body.Children.Add(ChatSurface(Stack(head, code), new Thickness(12))); continue;
+                    "chart" => ChartBlock(block, preview),
+                    "mermaid" => DiagramBlock(block, preview),
+                    _ => CodeBlock(block, preview, workspace, openFile)
+                });
+                continue;
             }
-            if (block.Kind == "table")
-            {
-                try
-                {
-                    var data = ChatContent.Table(block.Text, "table"); var grid = new Grid { RowSpacing = 1, ColumnSpacing = 1 };
-                    for (int c = 0; c < data.Columns.Count; c++) grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star), MinWidth = 90 });
-                    for (int r = 0; r <= Math.Min(12, data.Rows.Count); r++)
-                    {
-                        grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-                        for (int c = 0; c < data.Columns.Count; c++)
-                        {
-                            var text = ChatInline(r == 0 ? "**" + data.Columns[c].ColumnName + "**" : Convert.ToString(data.Rows[r - 1][c]) ?? "", 14);
-                            var cell = ChatSurface(text, new Thickness(9)); cell.CornerRadius = new CornerRadius(0); Grid.SetRow(cell, r); Grid.SetColumn(cell, c); grid.Children.Add(cell);
-                        }
-                    }
-                    body.Children.Add(new ScrollViewer { Content = grid, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled });
-                    if (preview != null) body.Children.Add(Button("Open table / chart", (_, _) => preview(new("Table", "table", block.Text))));
-                    continue;
-                }
-                catch (Exception e) when (e is ArgumentException or InvalidOperationException) { body.Children.Add(Text("Table preview unavailable: " + e.Message, 12)); }
-            }
+            if (block.Kind == "table") { body.Children.Add(TableBlock(block.Text, preview)); continue; }
+            if (block.Kind == "text" && PictureBlock(block.Text, workspace, openFile) is { } picture) { body.Children.Add(picture); continue; }
             if (block.Kind == "list")
             {
                 // Marker column, then the item's text with its inline code, bold and links; nesting indents the row.
@@ -130,34 +109,5 @@ public sealed partial class MainWindow
             else body.Children.Add(content);
         }
         return body;
-    }
-    /// <summary>
-    /// HTML in a reply is shown as its source. Mason has no embedded browser: "Open in browser" writes the
-    /// document, wrapped in the same content policy (no scripts, no network, no forms, images only from data
-    /// URIs), to a temporary file and hands it to the default browser.
-    /// </summary>
-    FrameworkElement ChatHtml(string content, Action<string> report)
-    {
-        var open = Button("Open in browser", async (_, _) =>
-        {
-            try
-            {
-                var folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MasonAgent", "html-previews");
-                System.IO.Directory.CreateDirectory(folder);
-                var file = System.IO.Path.Combine(folder, Guid.NewGuid().ToString("N") + ".html");
-                await System.IO.File.WriteAllTextAsync(file, ChatContent.IsolatedHtml(content, root.ActualTheme == ElementTheme.Dark));
-                if (!await Windows.System.Launcher.LaunchUriAsync(new Uri(file))) report("Windows could not open a browser for this file.");
-            }
-            catch (Exception error) { report("The HTML could not be opened: " + error.Message); }
-        }, true);
-        ToolTipService.SetToolTip(open, "Open this HTML in your default browser with scripts, network and forms blocked");
-        var note = Text("Shown as source. Your browser opens it with scripts, network and forms blocked.", 12);
-        note.Opacity = .8;
-        var source = ChatInline(content, 13, true);
-        var panel = new StackPanel { Spacing = 10 };
-        panel.Children.Add(Row(open));
-        panel.Children.Add(note);
-        panel.Children.Add(source);
-        return new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     }
 }

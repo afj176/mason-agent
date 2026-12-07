@@ -21,6 +21,22 @@ public static class CodePanels
         return true;
     }
 
+    /// <summary>
+    /// steps-and-rewind.md §1: there is no Moments panel any more. A session saved with its Moments tab (Kind "activity")
+    /// loses that tab; a panel that was showing it opens on another page, or is closed (the side panel opens on Changes).
+    /// Turns, activities, changes and snapshots are not touched. Returns whether anything changed.
+    /// </summary>
+    public static bool Migrate(CodeSession session)
+    {
+        int index = session.Tabs.FindIndex(t => t.Kind == "activity");
+        if (index < 0) return false;
+        bool selected = session.SelectedTab == session.Tabs[index].Key;
+        session.Tabs.RemoveAll(t => t.Kind == "activity");
+        if (selected || session.SelectedTab == null) session.SelectedTab = session.Tabs.FirstOrDefault()?.Key;
+        if (session.Tabs.Count == 0 || selected) { session.ViewerPinned = session.Tabs.Count > 0 && session.ViewerPinned; Hide(session); }
+        return true;
+    }
+
     public static void Hide(CodeSession session)
     {
         session.ViewerVisible = false;
