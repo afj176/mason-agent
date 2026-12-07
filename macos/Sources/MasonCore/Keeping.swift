@@ -99,7 +99,7 @@ public enum Keeping {
         public var removed: Int
     }
 
-    /// One part of a file's diff, as the panel shows it: `Added 12 lines · lines 62–73` with Undo this part.
+    /// One part of a file's diff, as the panel shows it: `Function render · lines 62–73` with Undo this part.
     public struct Hunk: Equatable, Sendable {
         public var index: Int
         /// The first and last line in the file as it is now (for a removal, where the lines were).
@@ -109,11 +109,51 @@ public enum Keeping {
         public var removed: Int
         /// The changed lines, kept so an Undo this part on a file that changed since is refused.
         public var lines: [String]
+        /// What the part is: the function, class, heading, element or rule it touches, else New, Removed or Changed lines.
+        public var what: String = ""
+        /// `<what it is> · lines a–b`.
         public var label: String {
-            let what = added > 0 && removed > 0 ? "Changed \(max(added, removed)) \(max(added, removed) == 1 ? "line" : "lines")"
-                : added > 0 ? "Added \(added) \(added == 1 ? "line" : "lines")" : "Removed \(removed) \(removed == 1 ? "line" : "lines")"
-            return what + " · " + (first == last ? "line \(first)" : "lines \(first)–\(last)")
+            let name = what.isEmpty ? (removed == 0 ? "New lines" : added == 0 ? "Removed lines" : "Changed lines") : what
+            return name + " · " + (first == last ? "line \(first)" : "lines \(first)–\(last)")
         }
+    }
+
+    /// What a part of a diff is, from its changed lines and the unchanged lines just above it (nearest first): the
+    /// function or class it sits in or touches, a heading, an element, an id, a style rule or a declared name. The same
+    /// words as Linux.
+    public static func whatPart(added: [String], removed: [String], above: [String]) -> String {
+        func first(_ lines: [String], _ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            for line in lines {
+                let range = NSRange(line.startIndex..., in: line)
+                if let match = regex.firstMatch(in: line, range: range), let found = Range(match.range(at: 1), in: line) {
+                    let text = line[found].trimmingCharacters(in: .whitespaces)
+                    if !text.isEmpty { return text }
+                }
+            }
+            return nil
+        }
+        func clip(_ text: String, _ limit: Int) -> String { text.count <= limit ? text : String(text.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" }
+        let function = #"(?:function\s+|def\s+|fn\s+)([A-Za-z_$][\w$]*)"#, type = #"class\s+([A-Za-z_$][\w$]*)"#
+        // The function or class the part sits in, when the lines just above it declare one.
+        for line in above {
+            let atMargin = line.first.map { !$0.isWhitespace } ?? false
+            if atMargin, line.range(of: #"(?:function\s+|def\s+|fn\s+|class\s+)[A-Za-z_$]"#, options: .regularExpression) == nil { break }
+            if let name = first([line], function) { return "Function " + name }
+            if let name = first([line], type) { return "Class " + name }
+        }
+        for lines in [added, removed] {
+            if let name = first(lines, function) { return "Function " + name }
+            if let name = first(lines, type) { return "Class " + name }
+            if let name = first(lines, #"<h[1-6][^>]*>([^<]{1,60})"#) { return "Heading “" + clip(name, 40) + "”" }
+            if let name = first(lines, #"<(section|nav|header|footer|main|form|canvas|script|style|table)\b"#) { return "The <" + name + "> element" }
+            if let name = first(lines, #"\bid="([^"]{1,40})""#) { return "#" + name }
+            if let name = first(lines, #"^\s*([.#]?[A-Za-z][\w-]*(?:[\s>+~:.#-]+[\w-]+)*)\s*\{\s*$"#) { return "Style " + clip(name, 40) }
+            if let name = first(lines, #"(?:const|let|var)\s+([A-Za-z_$][\w$]*)"#) { return clip(name, 40) }
+        }
+        if !added.isEmpty, removed.isEmpty { return "New lines" }
+        if added.isEmpty, !removed.isEmpty { return "Removed lines" }
+        return "Changed lines"
     }
 
     /// What an operation did. `message` is the sentence to show; conflicts are named there in plain words.
@@ -199,14 +239,29 @@ public enum Keeping {
         while index < rows.count {
             if rows[index].kind == .same { lastNew = rows[index].number; index += 1; continue }
             var added = 0, removed = 0, first = Int.max, last = 0, lines: [String] = []
+            var addedText: [String] = [], removedText: [String] = []
+            // The unchanged lines just above, nearest first.
+            var above: [String] = []
+            var back = index
+            while back > 0, above.count < 40 {
+                back -= 1
+                let row = rows[back]
+                if row.kind == .removed || row.text.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+                above.append(row.text)
+            }
             while index < rows.count, rows[index].kind != .same {
                 let row = rows[index]
-                if row.kind == .added { added += 1; first = min(first, row.number); last = max(last, row.number); lastNew = row.number } else { removed += 1 }
+                if row.kind == .added {
+                    added += 1; first = min(first, row.number); last = max(last, row.number); lastNew = row.number; addedText.append(row.text)
+                } else {
+                    removed += 1; removedText.append(row.text)
+                }
                 lines.append(String(row.kind.rawValue) + row.text)
                 index += 1
             }
             if added == 0 { first = lastNew + (lastNew == 0 ? 1 : 0); last = first }
-            hunks.append(Hunk(index: hunks.count, first: first, last: last, added: added, removed: removed, lines: lines))
+            hunks.append(Hunk(index: hunks.count, first: first, last: last, added: added, removed: removed, lines: lines,
+                              what: whatPart(added: addedText, removed: removedText, above: above)))
         }
         return hunks
     }
@@ -314,7 +369,7 @@ public enum Keeping {
         }
         session.pendingNote = (session.pendingNote.map { $0 + " " } ?? "") + "The user put back part of your change to \(path) (lines \(hunk.first)–\(hunk.last)). Read it again before relying on what you saw earlier."
         try store.save(session)
-        return Outcome(done: [path], message: "Put back \(hunk.label.lowercased()) in \(path).")
+        return Outcome(done: [path], message: "Undid “\(hunk.what.isEmpty ? hunk.label : hunk.what)” in \(path).")
     }
 
     // MARK: committing

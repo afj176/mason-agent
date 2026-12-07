@@ -13,7 +13,7 @@ extension AppModel {
             replace(current)
             reviewRevision += 1
             if !outcome.conflicts.isEmpty { notice = outcome.message }
-            if !outcome.done.isEmpty, outcome.message.hasPrefix("Put") || outcome.message.hasPrefix("Removed") { restoredAt = Date() }
+            if !outcome.done.isEmpty, outcome.message.hasPrefix("Put") || outcome.message.hasPrefix("Removed") || outcome.message.hasPrefix("Undid") { restoredAt = Date() }
         } catch { notice = describe(error) }
     }
 

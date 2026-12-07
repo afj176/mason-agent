@@ -115,7 +115,7 @@ struct CommentChips: View {
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                         .accessibilityLabel("Remove the comment on \(comment.location)")
                 }
-                .font(.callout)
+                .font(.system(size: Size.ui))
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Brand.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
             }
@@ -134,12 +134,12 @@ struct CommentEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Comment on \(location)").font(.headline)
+            Text("Comment on \(location)").font(.system(size: Size.ui, weight: .semibold))
             TextField("What should change here?", text: $note, axis: .vertical)
                 .lineLimit(2...5).textFieldStyle(.roundedBorder).frame(width: 320)
                 .onSubmit { submit() }
             HStack {
-                Text("Sent with your next request.").font(.caption).foregroundStyle(.secondary)
+                Text("Sent with your next request.").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                 Button("Add Comment") { submit() }.keyboardShortcut(.defaultAction).disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -186,13 +186,13 @@ struct MilestonesView: View {
                         HStack(alignment: .firstTextBaseline) {
                             Text("\(index + 1). \(row.item.title)").fontWeight(.semibold)
                             Spacer()
-                            Text(row.state.rawValue).font(.caption).fontWeight(.semibold).foregroundStyle(tint(row.state))
+                            Text(row.state.rawValue).font(.system(size: 11)).fontWeight(.semibold).foregroundStyle(tint(row.state))
                                 .padding(.horizontal, 8).padding(.vertical, 2).background(tint(row.state).opacity(0.14), in: Capsule())
                         }
-                        if !row.item.decision.isEmpty { Text(row.item.decision).font(.callout) }
-                        Text(row.item.files.joined(separator: ", ")).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                        if !row.item.decision.isEmpty { Text(row.item.decision).font(.system(size: Size.ui)) }
+                        Text(row.item.files.joined(separator: ", ")).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         let first = row.reason.split(separator: "\n").first.map(String.init) ?? ""
-                        Text((row.item.workflow.isEmpty ? "" : "Workflow \(row.item.workflow) · ") + first).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text((row.item.workflow.isEmpty ? "" : "Workflow \(row.item.workflow) · ") + first).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
                         if observing == row.item.id {
                             TextField("What did you observe?", text: $observation, axis: .vertical).lineLimit(1...4).textFieldStyle(.roundedBorder)
                             HStack {
@@ -202,7 +202,7 @@ struct MilestonesView: View {
                             }
                         } else {
                             HStack {
-                                if model.milestoneBusy == row.item.id { ProgressView().controlSize(.small); Text("Checking…").font(.caption).foregroundStyle(.secondary) }
+                                if model.milestoneBusy == row.item.id { ProgressView().controlSize(.small); Text("Checking…").font(.system(size: 11)).foregroundStyle(.secondary) }
                                 Button(row.item.workflow.isEmpty ? "Record What You Saw…" : "Run Check") {
                                     if row.item.workflow.isEmpty { observing = row.item.id } else { model.checkMilestone(row.item.id, observation: "") }
                                 }
@@ -228,7 +228,7 @@ struct MilestonesView: View {
     @ViewBuilder func form(_ rows: [MilestoneStatus]) -> some View {
         let names = model.workflowNames(session)
         VStack(alignment: .leading, spacing: 8) {
-            Text("New milestone").font(.headline)
+            Text("New milestone").font(.system(size: Size.ui, weight: .semibold))
             TextField("Title, for example: Totals include tax", text: $title).textFieldStyle(.roundedBorder)
             TextField("Files it covers, separated by commas", text: $files).textFieldStyle(.roundedBorder)
             TextField("Decision or note (optional)", text: $decision, axis: .vertical).lineLimit(1...3).textFieldStyle(.roundedBorder)
@@ -237,7 +237,7 @@ struct MilestonesView: View {
                 ForEach(names, id: \.self) { Text("Workflow \($0)").tag($0) }
             }
             if !rows.isEmpty {
-                Text("Comes after").font(.caption).foregroundStyle(.secondary)
+                Text("Comes after").font(.system(size: 11)).foregroundStyle(.secondary)
                 ForEach(rows, id: \.item.id) { row in
                     Toggle(row.item.title, isOn: Binding(get: { after.contains(row.item.id) }, set: { if $0 { after.insert(row.item.id) } else { after.remove(row.item.id) } }))
                 }
@@ -282,7 +282,7 @@ struct CodeSearchSection: View {
                 if testing { ProgressView().controlSize(.small) }
             }
             Text(status.isEmpty ? "With a server chosen, Mason can find code from a description such as “where are invoice totals calculated”. Any server on this Mac that answers /v1/embeddings works, for example llama-server --embedding with an embeddings model." : status)
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.system(size: Size.ui)).foregroundStyle(.secondary)
         }
         .onAppear {
             if let saved = EmbeddingSettings.load() { url = saved.url; name = saved.model; rerankUrl = saved.rerankUrl; rerankName = saved.rerankModel }

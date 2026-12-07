@@ -35,6 +35,7 @@ struct ShellButtonStyle: ButtonStyle {
     var primary = false
     var height: CGFloat = Size.control
     var size: CGFloat = 12
+    var padding: CGFloat = 10
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -43,7 +44,7 @@ struct ShellButtonStyle: ButtonStyle {
             .font(.system(size: size, weight: primary ? .medium : .regular))
             .lineLimit(1)
             .foregroundStyle(primary ? Brand.onAccent : Brand.ink)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, padding)
             .frame(height: height)
             .background(primary ? Brand.accent : Brand.surface, in: shape)
             .overlay(shape.stroke(primary ? Color.clear : Brand.seam, lineWidth: 1))
@@ -68,16 +69,18 @@ struct LinkButtonStyle: ButtonStyle {
 
 // MARK: title bar
 
-/// The model chip in the title bar: a dot and `<model> · local`, or the connection name. It opens Models.
+/// The model chip in the title bar: a dot and `<model> · local`, or the connection name, or the load in progress. It
+/// opens the model picker; when a load failed, `Why?` opens the reason.
 struct TitleModelChip: View {
     @EnvironmentObject var model: AppModel
     @State private var showWhy = false
+    @State private var picking = false
 
     var body: some View {
         let chip = model.modelChip
         let failed = chip.reason != nil
         HStack(spacing: 6) {
-            Button { model.pane = .models } label: {
+            Button { picking = true } label: {
                 HStack(spacing: 6) {
                     dot(chip.dot)
                     Text(chip.text).lineLimit(1).truncationMode(.middle)
@@ -85,34 +88,48 @@ struct TitleModelChip: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(chip.reason ?? (model.modelReady ? "Running at \(model.endpoint?.url ?? ""). Open Models to choose another." : chip.isLoading ? chip.text : "No model is running. Open Models to start one."))
+            .help(chip.reason ?? (model.modelReady ? "Running at \(model.endpoint?.url ?? ""). Choose another model." : chip.isLoading ? chip.text : "No model is running. Choose one to load."))
             .accessibilityLabel("Model: " + chip.text)
+            .popover(isPresented: $picking, arrowEdge: .bottom) {
+                ModelPicker { picking = false }.environmentObject(model)
+            }
             if let reason = chip.reason {
                 Button(ModelChipState.why) { showWhy = true }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Brand.critical)
-                    .popover(isPresented: $showWhy) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(chip.text).font(.system(size: Size.ui, weight: .semibold))
-                            Text(reason).font(.system(size: 12)).foregroundStyle(Brand.ink)
-                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                            HStack {
-                                Button("Open Models") { showWhy = false; model.pane = .models }.buttonStyle(ShellButtonStyle(primary: true, height: 26))
-                                Button("Dismiss") { showWhy = false; model.dismissModelFailure() }.buttonStyle(ShellButtonStyle(height: 26))
-                            }
-                        }
-                        .padding(14)
-                        .frame(width: 320, alignment: .leading)
-                    }
+                    .buttonStyle(LinkButtonStyle())
+                    .popover(isPresented: $showWhy) { why(chip.text, reason) }
             }
         }
         .font(.system(size: 12))
-        .foregroundStyle(Brand.muted)
+        .foregroundStyle(failed ? Brand.critical : Brand.muted)
         .padding(.horizontal, 10)
         .frame(height: 26)
         .frame(maxWidth: 360)
         .background(failed ? Brand.critical.opacity(0.10) : Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
+    }
+
+    /// Why?: the reason in plain words and the next step. A model this llama.cpp can't run offers Update and load (the
+    /// llama.cpp Mason manages) or the release page (your own llama-server).
+    func why(_ title: String, _ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.system(size: Size.ui, weight: .semibold))
+            Text(reason).font(.system(size: 12)).foregroundStyle(Brand.ink)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            HStack(spacing: 6) {
+                if let failure = model.modelFailure, let tooOld = failure.tooOld {
+                    if tooOld.managed, let file = failure.model {
+                        Button(RuntimeGate.updateAndLoad) { showWhy = false; model.updateRuntimeAndLoad(file) }
+                            .buttonStyle(ShellButtonStyle(primary: true)).disabled(model.modelBusy != nil)
+                    } else {
+                        Button(RuntimeGate.releasePage) { showWhy = false; NSWorkspace.shared.open(LlamaRuntime.releasesPage) }
+                            .buttonStyle(ShellButtonStyle())
+                    }
+                }
+                Button("Open Models") { showWhy = false; model.pane = .models }.buttonStyle(ShellButtonStyle(primary: model.modelFailure?.tooOld == nil))
+                Button("Dismiss") { showWhy = false; model.dismissModelFailure() }.buttonStyle(ShellButtonStyle())
+            }
+        }
+        .padding(14)
+        .frame(width: 340, alignment: .leading)
     }
 
     /// The 6 point dot: an accent ring while loading, amber while warming up, green when ready, red when it failed.
@@ -124,6 +141,86 @@ struct TitleModelChip: View {
         case .amber: Circle().fill(Brand.caution).frame(width: 6, height: 6)
         case .green: Circle().fill(Brand.success).frame(width: 6, height: 6)
         case .red: Circle().fill(Brand.critical).frame(width: 6, height: 6)
+        }
+    }
+}
+
+/// The picker behind the model chip (updates-models.md, C): the models here that write code. The loaded one is marked;
+/// one this llama.cpp can't run is not selectable: its name is muted, the second line says why, and `Update and load`
+/// (or the release page, for your own llama-server) is the way forward.
+struct ModelPicker: View {
+    @EnvironmentObject var model: AppModel
+    /// Only the files that fit this Mac, for the Models page's Change.
+    var fitting = false
+    let done: () -> Void
+
+    var rows: [LocalModel] {
+        model.libraryRows.filter { $0.job.writesCode && $0.model.startable && (!fitting || model.libraryFit($0.model) != .tooLarge) }.map(\.model)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if rows.isEmpty {
+                Text("No model that writes code is on this Mac yet.")
+                    .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                    .padding(.horizontal, 10).frame(height: 34, alignment: .leading)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(rows, id: \.path) { item in row(item) }
+                }
+            }
+            .frame(maxHeight: 360)
+            Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1).padding(.vertical, 4)
+            Button("Open Models") { done(); model.pane = .models }
+                .buttonStyle(LinkButtonStyle(size: Size.ui))
+                .padding(.horizontal, 10).frame(height: 28)
+        }
+        .padding(6)
+        .frame(width: 420)
+    }
+
+    @ViewBuilder
+    func row(_ item: LocalModel) -> some View {
+        let pick = model.pickState(item)
+        let loaded = model.server?.model.path == item.path
+        let loading = model.startingPath == item.path
+        if let text = pick.text {
+            HStack(spacing: 10) {
+                Circle().fill(Brand.caution).frame(width: 6, height: 6)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
+                    Text(text).font(.system(size: 12)).foregroundStyle(Brand.caution).lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                if case .needsRuntime = pick {
+                    Button(RuntimeGate.updateAndLoad) { done(); model.updateRuntimeAndLoad(item) }
+                        .buttonStyle(ShellButtonStyle()).disabled(model.modelBusy != nil)
+                } else {
+                    Button(RuntimeGate.releasePage) { NSWorkspace.shared.open(LlamaRuntime.releasesPage) }.buttonStyle(LinkButtonStyle())
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Brand.caution.opacity(0.06), in: RoundedRectangle(cornerRadius: Size.radius))
+            .overlay(RoundedRectangle(cornerRadius: Size.radius).stroke(Brand.caution.opacity(0.25), lineWidth: 1))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(item.name + ", " + text)
+        } else {
+            Button { done(); if !loaded { model.start(item) } } label: {
+                HStack(spacing: 10) {
+                    Circle().fill(loaded ? Brand.success : Brand.muted.opacity(0.45)).frame(width: 6, height: 6)
+                    Text(item.name).font(.system(size: Size.ui, weight: loaded ? .medium : .regular)).foregroundStyle(Brand.ink).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(loaded ? "loaded" : loading ? "loading" : "ready to load").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(loaded ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.modelBusy != nil && !loaded)
+            .accessibilityAddTraits(loaded ? .isSelected : [])
         }
     }
 }
@@ -406,6 +503,7 @@ struct SessionHeader: View {
             Button("Moments History") { model.showActivity(nil) }
             Button("Plan") { model.panel = "plan"; model.showChanges = true }
             Button("Files") { model.panel = "files"; model.showChanges = true }
+            Button("Commit…") { model.openCommit() }
             Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }
             Divider()
             Button("Have the Model Review the Changes") { model.reviewChanges() }.disabled(model.running || model.reviewing)

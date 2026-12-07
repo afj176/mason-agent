@@ -163,13 +163,13 @@ struct NotesTab: View {
                 Text("Notes").fontWeight(.semibold)
                 if !model.projectNotes.isEmpty {
                     Text("\(model.projectNotes.count)")
-                        .font(.caption2).fontWeight(.bold)
+                        .font(.system(size: 11)).fontWeight(.bold)
                         .foregroundStyle(Brand.onAccent)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Brand.accent, in: Capsule())
                 }
             }
-            .font(.caption)
+            .font(.system(size: 11))
             .foregroundStyle(model.notesOpen ? Brand.accent : Brand.muted)
             .padding(.horizontal, 10)
             .padding(.top, 5)
@@ -199,24 +199,24 @@ struct NotesTray: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("Notes").fontWeight(.bold).foregroundStyle(Brand.ink)
-                Text("Mason reads these with every request").font(.callout).foregroundStyle(Brand.muted)
+                Text("Mason reads these with every request").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 Spacer(minLength: 0)
             }
             addRow
             if let source = model.noteSource {
                 HStack(spacing: 4) {
                     Image(systemName: "doc.text")
-                    Text(source).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.head)
+                    Text(source).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.head)
                     Button { model.noteSource = nil } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Remove \(source)")
                 }
-                .font(.caption)
+                .font(.system(size: 11))
                 .foregroundStyle(Brand.ink)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Brand.accent.opacity(0.14), in: Capsule())
             }
-            if let problem { Text(problem).font(.caption).foregroundStyle(Brand.critical) }
+            if let problem { Text(problem).font(.system(size: 11)).foregroundStyle(Brand.critical) }
             if model.projectNotes.isEmpty {
                 emptyState
             } else if model.projectNotes.count > 5 {
@@ -228,7 +228,7 @@ struct NotesTray: View {
                 rows
             }
             if model.running {
-                Text("Changes apply from the next request.").font(.caption).foregroundStyle(Brand.muted)
+                Text("Changes apply from the next request.").font(.system(size: 11)).foregroundStyle(Brand.muted)
             }
             if let undo = model.notesUndo {
                 HStack(spacing: 6) {
@@ -237,20 +237,20 @@ struct NotesTray: View {
                     Button("Undo") { model.undoNotes() }.buttonStyle(.link)
                     Spacer(minLength: 0)
                 }
-                .font(.callout)
+                .font(.system(size: Size.ui))
             }
             if model.notesConfirmClear {
                 HStack(spacing: 8) {
-                    Text("Clear all \(model.projectNotes.count) notes? Mason stops reading them.").font(.callout).foregroundStyle(Brand.ink)
+                    Text("Clear all \(model.projectNotes.count) notes? Mason stops reading them.").font(.system(size: Size.ui)).foregroundStyle(Brand.ink)
                     Spacer(minLength: 0)
                     Button("Clear", role: .destructive) { model.clearNotes() }
                     Button("Keep") { model.notesConfirmClear = false }
                 }
             } else if !model.projectNotes.isEmpty {
                 HStack {
-                    Text("\(model.notesSentCount) of \(model.projectNotes.count) sent · up to \(ProjectNotes.sent)").font(.caption).foregroundStyle(Brand.muted)
+                    Text("\(model.notesSentCount) of \(model.projectNotes.count) sent · up to \(ProjectNotes.sent)").font(.system(size: 11)).foregroundStyle(Brand.muted)
                     Spacer(minLength: 0)
-                    Button("Clear all") { model.notesConfirmClear = true }.buttonStyle(.link).font(.caption)
+                    Button("Clear all") { model.notesConfirmClear = true }.buttonStyle(.link).font(.system(size: 11))
                 }
             }
         }
@@ -314,7 +314,7 @@ struct NotesTray: View {
             PoseImage(pose: .planning, height: 28)
             Text("Nothing to remember yet").fontWeight(.bold).foregroundStyle(Brand.ink)
             Text("Notes are facts Mason should know every time: how to run things, where things live, what not to touch.")
-                .font(.callout).foregroundStyle(Brand.muted)
+                .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
@@ -324,7 +324,7 @@ struct NotesTray: View {
                         fieldFocused = true
                     }
                     .buttonStyle(.plain)
-                    .font(.caption)
+                    .font(.system(size: 11))
                     .foregroundStyle(Brand.ink)
                     .chip()
                 }
@@ -336,10 +336,10 @@ struct NotesTray: View {
 
     var pathPicker: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("About a file").font(.headline)
+            Text("About a file").font(.system(size: Size.ui, weight: .semibold))
             TextField("Path in the project, such as src/app.ts", text: $typedPath)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced))
+                .font(.system(size: Size.ui, design: .monospaced))
                 .frame(width: 320)
                 .onSubmit(useTypedPath)
             HStack {
@@ -415,7 +415,7 @@ struct NoteRow: View {
                             if typed.count > ProjectNotes.textLimit { text = String(typed.prefix(ProjectNotes.textLimit)) }
                         }
                         .onAppear { focused = true }
-                    if let problem { Text(problem).font(.caption).foregroundStyle(Brand.critical) }
+                    if let problem { Text(problem).font(.system(size: 11)).foregroundStyle(Brand.critical) }
                 } else {
                     Text(note.text)
                         .foregroundStyle(Brand.ink)
@@ -431,13 +431,13 @@ struct NoteRow: View {
                 }
                 HStack(spacing: 4) {
                     if let source = note.source {
-                        Text(source).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.head)
+                        Text(source).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.head)
                         Text(stale ? "changed · not sent" : "· " + ProjectNotes.age(note.saved))
                     } else {
                         Text(ProjectNotes.age(note.saved))
                     }
                 }
-                .font(.caption)
+                .font(.system(size: 11))
                 .foregroundStyle(stale ? Brand.caution : Brand.muted)
                 if stale {
                     HStack(spacing: 8) {
@@ -474,7 +474,7 @@ struct NoteSuggestionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Remember this for next time?", systemImage: "note.text.badge.plus")
-                .font(.callout).fontWeight(.semibold).foregroundStyle(Brand.ink)
+                .font(.system(size: Size.ui)).fontWeight(.semibold).foregroundStyle(Brand.ink)
             Text(verbatim: "“" + suggestion.text + "”").textSelection(.enabled).foregroundStyle(Brand.ink)
             HStack(spacing: 8) {
                 Button("Remember") { model.rememberSuggestion() }

@@ -21,6 +21,7 @@ struct SidePanel: View {
                 tab("Files", "files")
                 if ["moments", "moment"].contains(model.panel) { tab("Moments", "moments") }
                 if model.panel == "plan" { tab("Plan", "plan") }
+                if model.panel == "commit" { tab("Commit", "commit") }
                 Spacer(minLength: 8)
                 if model.panel == "changes", changedCount > 0 {
                     Button("Undo all") { model.undoAllFiles() }
@@ -43,6 +44,7 @@ struct SidePanel: View {
                 case "website": WebsitePanel(state: model.website, session: session)
                 case "files": FilesPanel(session: session)
                 case "plan": MilestonesView(session: session)
+                case "commit": CommitPanel(session: session)
                 case "moment": MomentDetail(session: session, calls: calls)
                 default: MomentsFeed(session: session, calls: calls)
                 }

@@ -1,172 +1,8 @@
 import SwiftUI
 import MasonCore
 
-// The thread-first session view lives in Thread.swift; these are the older transcript pieces still used by it.
-
-struct Transcript: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 24) {
-                    ForEach(Array(session.turns.enumerated()), id: \.element.id) { index, turn in
-                        TurnView(turn: turn, activities: activities(for: index), live: model.runningHere && index == session.turns.count - 1)
-                    }
-                    if session.turns.isEmpty {
-                        VStack(spacing: 14) {
-                            PoseImage(pose: .listening, height: 88)
-                            Text("Ask a question about this project, or describe a change.")
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 56)
-                    }
-                    // An ending with a card under its turn (a loop, a limit, the model server) says it there instead.
-                    if !model.runningHere, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? ""), session.turns.last?.checks == nil {
-                        // A failed request's pose is in the status above the composer. A request with a checks card
-                        // says its reason there, so it is not said a third time here.
-                        Label(CheckWords.statusLine(session.detail), systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
-                            .foregroundStyle(session.state == "Failed" ? Brand.critical : Color.secondary)
-                            .font(.callout)
-                    }
-                    Color.clear.frame(height: 1).id("end")
-                }
-                .padding(24)
-                .frame(maxWidth: 860, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .onChange(of: model.liveText) { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.liveActivities.count) { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: session.turns.count) { proxy.scrollTo("end", anchor: .bottom) }
-            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
-        }
-    }
-
-    /// Activities recorded for a finished turn; for the turn in progress, the ones reported live.
-    func activities(for index: Int) -> [Activity] {
-        if model.runningHere, index == session.turns.count - 1 { return model.liveActivities }
-        let start = session.turns[index].firstActivity
-        let end = index + 1 < session.turns.count ? session.turns[index + 1].firstActivity : session.activities.count
-        guard start <= end, end <= session.activities.count else { return [] }
-        return Array(session.activities[start..<end])
-    }
-}
-
-struct TurnView: View {
-    @EnvironmentObject var model: AppModel
-    let turn: Turn
-    let activities: [Activity]
-    let live: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Speaker(mason: false)
-            Text(turn.request).textSelection(.enabled).messageBody()
-                .contextMenu {
-                    Button("Fork From Before This Request") { model.forkSession(before: turn, restoreFiles: false) }
-                    Button("Fork and Put the Files Back as They Were") { model.forkSession(before: turn, restoreFiles: true) }
-                }
-
-            if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty {
-                Speaker(mason: true).padding(.top, 4)
-                VStack(alignment: .leading, spacing: 10) {
-                    if !activities.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(activities) { ActivityRow(activity: $0) }
-                        }
-                        .padding(.horizontal, 10).padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .card()
-                    }
-                    if live {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(model.liveText.isEmpty ? model.liveStatus : String(model.liveText.suffix(400)))
-                                .foregroundStyle(.secondary).lineLimit(3)
-                        }
-                    } else if !turn.answer.isEmpty, !answerRepeatsCard {
-                        MarkdownText(text: turn.answer)
-                    }
-                    if TurnView.hasChecks(turn.checks) || turn.testProof != nil {
-                        // What Mason found when it ran the checks it worked out from the request and the project's
-                        // tests: the checks card.
-                        TurnChecks(turn: turn, receipt: turn.checks, live: live)
-                    }
-                    if !live, let receipt = turn.verification {
-                        // What Mason found when it ran the project's verify workflow itself.
-                        let good = receipt.verdict == .passed || receipt.verdict == .fixed
-                        let quiet = receipt.verdict == .notRun || receipt.verdict == .failingBefore
-                        HStack(spacing: 10) {
-                            if !quiet { PoseImage(pose: good ? .runningChecks : .checkFailed, height: 28, meaning: good ? "checks passed" : "a check failed") }
-                            Label("Verified by Mason: \(receipt.summary)" + (receipt.repairs > 0 ? " · after \(receipt.repairs) repair\(receipt.repairs == 1 ? "" : "s")" : ""),
-                                  systemImage: good ? "checkmark.seal.fill" : quiet ? "minus.circle" : "xmark.seal.fill")
-                                .font(.callout)
-                                .foregroundStyle(good ? Brand.success : quiet ? Brand.caution : Brand.critical)
-                                .help(receipt.command + (receipt.output.isEmpty ? "" : "\n\n" + String(receipt.output.suffix(600))))
-                        }
-                    }
-                    if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id {
-                        // A note the model suggested in this request, for the user to remember or dismiss.
-                        NoteSuggestionCard(suggestion: suggestion)
-                    }
-                    if !live, !activities.isEmpty || !turn.changes.isEmpty {
-                        // What the request amounted to, in one line, and the way to its changes.
-                        HStack(spacing: 10) {
-                            Text(summary).font(.callout).foregroundStyle(Brand.muted)
-                            if !turn.changes.isEmpty {
-                                Button("\(turn.changes.count) changed file\(turn.changes.count == 1 ? "" : "s")") { model.panel = "changes"; model.showChanges = true }
-                                    .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Brand.accent)
-                                    .help("Show what changed")
-                            }
-                            if turn.undone { Text("Undone").font(.caption).foregroundStyle(Brand.caution) }
-                            if let first = activities.first {
-                                Button("View moments") { model.showActivity(first.id) }
-                                    .buttonStyle(.plain).foregroundStyle(Brand.accent)
-                                    .help("Open this request's first step in Moments")
-                            }
-                        }
-                    }
-                    if !live, let session = model.session, let ending = session.ending, RunEnding.carded.contains(ending.code),
-                       let style = ending.style, session.turns.last?.id == turn.id {
-                        // The request ended on a loop, a limit, a block or the model server: said at the end of its turn.
-                        EndingCard(session: session, ending: ending, style: style)
-                    }
-                }
-                .messageBody()
-            }
-        }
-    }
-
-    /// A receipt with at least one row for the checks card.
-    static func hasChecks(_ given: DerivedReceipt?) -> Bool {
-        guard let receipt = given else { return false }
-        return !receipt.results.isEmpty || !receipt.unverified.isEmpty || !(receipt.lookedAt ?? []).isEmpty
-    }
-
-    /// An answer that only says what the checks card says ("6 feature checks passed. …") is not repeated above it.
-    var answerRepeatsCard: Bool { turn.checks != nil && CheckWords.repeatsCard(turn.answer) }
-
-    /// "2 reads · 1 edit · 1 command", counting the steps that completed.
-    var summary: String {
-        var reads = 0, edits = 0, commands = 0, other = 0
-        for activity in activities where activity.state == .completed {
-            switch activity.tool {
-            case "read_file", "read_lines", "list_files", "search_files", "search_next": reads += 1
-            case "edit_file", "write_file", "apply_edits": edits += 1
-            case "run_shell", "run_command", "run_workflow", "start_job", "start_terminal": commands += 1
-            default: other += 1
-            }
-        }
-        func count(_ number: Int, _ one: String, _ many: String) -> String? { number == 0 ? nil : "\(number) \(number == 1 ? one : many)" }
-        // A call Mason skipped because the model repeated it is not a failed step; it is counted on its own.
-        let repeats = activities.filter { $0.state == .skipped }.count
-        let parts = [count(reads, "read", "reads"), count(edits, "edit", "edits"), count(commands, "command", "commands"), count(other, "other step", "other steps")].compactMap { $0 }
-        let done = parts.isEmpty ? "No steps completed" : parts.joined(separator: " · ")
-        return done + (repeats == 0 ? "" : " · \(repeats) repeat\(repeats == 1 ? "" : "s") skipped")
-    }
-}
+// Pieces the thread (Thread.swift) and the side panel use: the ending card, answers in Markdown, the approval card,
+// the + menu's status chips, and a moment's step rows and file diff.
 
 /// At the end of a request that ended on a model loop, a stuck model, a limit, a project block or an unreachable
 /// model server: a calm card with a bar in the ending's tone, what happened, what to do next and what was kept.
@@ -197,7 +33,7 @@ struct EndingCard: View {
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
                 if let hint = RunEnding.hint(ending.code, terminal: false) {
-                    Text(hint).font(.caption).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    Text(hint).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 if ending.kept > 0 {
                     HStack(spacing: 6) {
@@ -207,12 +43,12 @@ struct EndingCard: View {
                             .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Brand.accent)
                             .help("Show what changed")
                     }
-                    .font(.caption)
+                    .font(.system(size: 12))
                 }
             }
             Spacer(minLength: 0)
         }
-        .font(.callout)
+        .font(.system(size: Size.ui))
         .padding(12).padding(.leading, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(color.opacity(0.08))
@@ -232,7 +68,7 @@ struct ActivityRow: View {
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
             Text(activity.result.isEmpty ? "No output." : activity.result)
-                .font(.system(.caption, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
@@ -251,7 +87,7 @@ struct ActivityRow: View {
                 if activity.state == .denied { Text("declined").foregroundStyle(Brand.caution) }
                 if activity.state == .skipped { Text("Skipped · repeated").foregroundStyle(Brand.caution) }
             }
-            .font(.callout)
+            .font(.system(size: Size.ui))
             .accessibilityElement(children: .combine)
         }
     }
@@ -266,7 +102,7 @@ struct MarkdownText: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 if block.code {
                     ScrollView(.horizontal) {
-                        Text(block.text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).padding(10)
+                        Text(block.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(10)
                     }
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                 } else {
@@ -305,23 +141,23 @@ struct ApprovalCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 12) {
                 PoseImage(pose: .awaitingApproval, height: 28)
-                Label("Review \(tool)", systemImage: "hand.raised.fill").font(.headline)
+                Label("Review \(tool)", systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
             }
             // Asked by a request in another session: say which, and offer to go there before answering.
             if !model.runningHere, let other = model.runningTitle {
                 HStack {
-                    Text("Approval for " + other).font(.callout).fontWeight(.semibold).foregroundStyle(Brand.caution).lineLimit(1)
+                    Text("Approval for " + other).font(.system(size: Size.ui)).fontWeight(.semibold).foregroundStyle(Brand.caution).lineLimit(1)
                     Spacer()
                     Button("Go to it") { model.goToRunning() }
                 }
             }
-            Text(pending.request.title).font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(6)
+            Text(pending.request.title).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(6)
             if !pending.request.detail.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(pending.request.detail.components(separatedBy: "\n").prefix(200).enumerated()), id: \.offset) { _, line in
                             Text(line.isEmpty ? " " : line)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(line.hasPrefix("+") ? Brand.success : line.hasPrefix("-") ? Brand.critical : Color.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -330,87 +166,30 @@ struct ApprovalCard: View {
                 .frame(maxHeight: 180)
             }
             HStack {
-                Button("Allow Once") { model.answer(pending, allow: true) }.keyboardShortcut(.defaultAction)
-                Button("Always Allow…") { prefix = ApprovalRules.suggestion(tool: pending.request.tool, subject: pending.request.subject); showRule = true }
+                Button("Allow once") { model.answer(pending, allow: true) }.keyboardShortcut(.defaultAction)
+                    .buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                Button("Always allow…") { prefix = ApprovalRules.suggestion(tool: pending.request.tool, subject: pending.request.subject); showRule = true }
+                    .buttonStyle(ShellButtonStyle(size: 13))
                 Spacer()
                 Button("Decline", role: .cancel) { model.answer(pending, allow: false) }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(ShellButtonStyle(size: 13))
             }
         }
         .padding(14)
-        .background(Brand.caution.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.5)))
-        .padding(.horizontal, 16).padding(.top, 8)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.6), lineWidth: 1))
+        .padding(.horizontal, 24).padding(.top, 8)
         .popover(isPresented: $showRule) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Always allow \(tool)").font(.headline)
-                TextField("Allow when it starts with", text: $prefix).font(.system(.body, design: .monospaced)).frame(width: 340)
+                Text("Always allow \(tool)").font(.system(size: Size.ui, weight: .semibold))
+                TextField("Allow when it starts with", text: $prefix).font(.system(size: Size.ui, design: .monospaced)).frame(width: 340)
                 Text("Saved for this project on this Mac. Rules only skip this question; they never widen the sandbox.")
-                    .font(.caption).foregroundStyle(.secondary).frame(width: 340, alignment: .leading)
+                    .font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 340, alignment: .leading)
                 Button("Save Rule and Allow") { showRule = false; model.answer(pending, allow: true, alwaysPrefix: prefix) }
                     .disabled(prefix.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(16)
         }
-    }
-}
-
-struct Composer: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-    @FocusState private var focused: Bool
-    var nothingToSend: Bool { model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (session.comments ?? []).isEmpty }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let comments = session.comments, !comments.isEmpty { CommentChips(comments: comments) }
-            TextEditor(text: $model.draft)
-                .font(.body)
-                .focused($focused)
-                .frame(height: 62)
-                .scrollContentBackground(.hidden)
-                .overlay(alignment: .topLeading) {
-                    if model.draft.isEmpty {
-                        Text("Describe a change, or ask about the project…").foregroundStyle(.tertiary).padding(.horizontal, 5).allowsHitTesting(false)
-                    }
-                }
-                .accessibilityLabel("Request")
-                // While an approval is waiting, Return answers "Allow Once" and Escape declines, even when the
-                // request box still has the keyboard, instead of typing into the box.
-                .onKeyPress(.return) {
-                    guard let pending = model.approval else { return .ignored }
-                    model.answer(pending, allow: true)
-                    return .handled
-                }
-                .onKeyPress(.escape) {
-                    if let pending = model.approval {
-                        model.answer(pending, allow: false)
-                        return .handled
-                    }
-                    // Escape also closes the Notes tray.
-                    if model.notesOpen {
-                        model.closeNotes()
-                        return .handled
-                    }
-                    return .ignored
-                }
-            // docs/design/run-screen.md §3: one control row, then a quiet footer. The worktree caption is Background's help.
-            ComposerControls(session: session, nothingToSend: nothingToSend)
-            ComposerFooter(session: session)
-        }
-        .padding(12)
-        .card(radius: 18)
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
-        // The Notes tab and tray sit behind the request box, reaching up from its top edge over the transcript.
-        .background(alignment: .top) {
-            NotesDrawer(session: session)
-                .alignmentGuide(.top) { dimensions in dimensions[.bottom] - NotesDrawer.tuck }
-        }
-        .frame(maxWidth: 900)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 6)
-        .onAppear { focused = true }
-        .onChange(of: model.approval == nil) { _, answered in focused = answered }
-        .onChange(of: model.notesOpen) { _, open in if !open { focused = true } }
     }
 }
 
@@ -429,9 +208,9 @@ struct SessionStatusChips: View {
     var body: some View {
         HStack(spacing: 6) {
             if let pullRequest {
-                SettingsLink { Label("Pull request", systemImage: "arrow.triangle.pull").lineLimit(1) }
+                Button { model.openCommit() } label: { Label("Pull request", systemImage: "arrow.triangle.pull").lineLimit(1) }
                     .buttonStyle(.plain).controlChip()
-                    .help("Opens Settings, where the Project tab shows the pull request (\(pullRequest)) and its checks")
+                    .help("The draft pull request (\(pullRequest)) and its feedback")
             }
             if let label = SessionChips.backgroundLabel(background) {
                 // The same Background list as Settings, Project, opened here.
@@ -464,59 +243,6 @@ struct SessionStatusChips: View {
     }
 }
 
-/// The side panel: one Moments-first surface. Its header carries "Moments" or the way back to it, and a shelf of the
-/// panel's other views (Changes, Plan, Files, Website), the opened moment, and what the latest run made so far.
-struct ChangesView: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-
-    var changes: [FileChange] { ActivityScenes.sessionChanges(session) }
-
-    var body: some View {
-        // The session's calls, with the ones the running request has reported so far.
-        let calls = model.runningHere ? session.activities + model.liveActivities : session.activities
-        VStack(spacing: 0) {
-            SurfaceHeader(session: session, calls: calls)
-            Divider()
-            if model.panel == "changes" {
-                HStack {
-                    Text("Changes").font(.headline).foregroundStyle(Brand.ink)
-                    Spacer()
-                    if model.reviewing { ProgressView().controlSize(.small) }
-                    Button("Review") { model.reviewChanges() }.disabled(model.running || model.reviewing || changes.isEmpty)
-                        .help("Have the model read these changes and pin what it finds as comments")
-                    Button("Undo") { model.undo() }.disabled(model.running).help("Put back everything the latest request changed")
-                    Button("Redo") { model.undo(redo: true) }.disabled(model.running)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                Divider()
-            }
-            if model.panel == "moment" {
-                MomentDetail(session: session, calls: calls)
-            } else if model.panel == "plan" {
-                MilestonesView(session: session)
-            } else if model.panel == "files" {
-                FilesPanel(session: session)
-            } else if model.panel == "website" {
-                WebsitePanel(state: model.website, session: session)
-            } else if model.panel != "changes" {
-                MomentsFeed(session: session, calls: calls)
-            } else if changes.isEmpty {
-                ContentUnavailableView("No changes", systemImage: "doc.text", description: Text("Files this session edits appear here."))
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(changes, id: \.path) { FileDiff(change: $0) }
-                        Text("Use the bubble beside a line to pin a comment to it. Comments go with your next request.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                }
-            }
-        }
-    }
-}
-
 struct FileDiff: View {
     @EnvironmentObject var model: AppModel
     let change: FileChange
@@ -535,27 +261,27 @@ struct FileDiff: View {
                 if change.isOpaque { Text("binary or large file").foregroundStyle(.secondary) }
                 if change.byCommand == true { Text("by a command").foregroundStyle(.secondary) }
             }
-            .font(.callout)
+            .font(.system(size: Size.ui))
             ScrollView(.horizontal) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(visible(rows).enumerated()), id: \.offset) { offset, row in
                         if let row {
                             HStack(spacing: 4) {
                                 let place = "\(change.path) · \(row.kind == .removed ? "original" : "updated") line \(row.number)"
-                                Button { commenting = offset } label: { Image(systemName: "plus.bubble").font(.caption2) }
+                                Button { commenting = offset } label: { Image(systemName: "plus.bubble").font(.system(size: 11)) }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                                     .help("Comment on this line").accessibilityLabel("Comment on \(place)")
                                     .popover(isPresented: Binding(get: { commenting == offset }, set: { if !$0 { commenting = nil } }), arrowEdge: .leading) {
                                         CommentEditor(location: place) { model.addComment(path: change.path, row: row, note: $0) }
                                     }
                                 Text("\(String(row.number).leftPadded(5)) \(String(row.kind.rawValue)) \(row.text)")
-                                    .font(.system(.caption, design: .monospaced))
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(row.kind == .added ? Brand.success : row.kind == .removed ? Brand.critical : Color.primary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .background(row.kind == .added ? Brand.success.opacity(0.10) : row.kind == .removed ? Brand.critical.opacity(0.10) : Color.clear)
                         } else {
-                            Text("      ⋯").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                            Text("      ⋯").font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         }
                     }
                 }
