@@ -175,22 +175,55 @@ internal static class Term
     /// <summary>Clips to a display width, counting each UTF-16 unit as one column (sufficient for status and summaries).</summary>
     public static string Clip(string text, int width) => width < 2 || text.Length <= width ? text : text[..(width - 1)] + "…";
 
-    /// <summary>Renders Markdown for a terminal: fenced code, headings, bullet and numbered lists, bold and inline code. Unknown syntax is left as written.</summary>
-    public static IEnumerable<string> Markdown(string text)
+    /// <summary>Where charts and diagrams are saved (rich-replies.md §8); the project's .mason/out when unset.</summary>
+    public static string? OutFolder { get; set; }
+
+    /// <summary>
+    /// Renders Markdown for a terminal: fenced code (coloured by language on a terminal), headings, bullet and numbered
+    /// lists, bold and inline code, and tables as aligned columns (box rules only on a terminal). A chart or diagram
+    /// block prints one line naming the SVG it was saved to, plus its source when the output is piped. Unknown syntax
+    /// is left as written.
+    /// </summary>
+    public static IEnumerable<string> Markdown(string text, bool save = true)
     {
-        bool code = false;
-        foreach (var raw in text.ReplaceLineEndings("\n").Split('\n'))
+        var lines = text.ReplaceLineEndings("\n").Split('\n');
+        for (int i = 0; i < lines.Length; i++)
         {
-            var line = raw.TrimEnd();
+            var line = lines[i].TrimEnd();
             if (line.TrimStart().StartsWith("```", StringComparison.Ordinal))
             {
-                code = !code;
-                var language = line.TrimStart()[3..].Trim();
-                yield return Paint(Dim, code ? "  ┌─ " + language : "  └─");
+                var info = line.TrimStart()[3..].Trim();
+                string before = i > 0 ? lines[i - 1] : "";
+                var body = new List<string>();
+                while (++i < lines.Length && !lines[i].TrimStart().StartsWith("```", StringComparison.Ordinal)) body.Add(lines[i].TrimEnd());
+                foreach (var output in Fence(info, body, before, save)) yield return output;
                 continue;
             }
-            if (code) { yield return Paint(Dim, "  │ ") + Paint(Cyan, line); continue; }
+            if (line.Contains('|') && i + 1 < lines.Length && System.Text.RegularExpressions.Regex.IsMatch(lines[i + 1], @"^\s*\|?\s*:?-{3,}:?\s*(\||$)"))
+            {
+                var table = new List<string> { line, lines[++i] };
+                while (i + 1 < lines.Length && lines[i + 1].Contains('|') && lines[i + 1].Trim().Length > 0) table.Add(lines[++i]);
+                Mason.Code.RichTable? parsed = null;
+                try { parsed = Mason.Code.RichTables.Parse(string.Join('\n', table)); } catch (FormatException) { }
+                if (parsed == null) { foreach (var row in table) yield return Inline(row); continue; }
+                bool header = true;
+                foreach (var column in parsed.Columns(Ansi, Math.Max(40, Width - 4)))
+                {
+                    var start = column.TrimStart();
+                    bool rule = start.Length > 0 && "┌├└─".Contains(start[0]);
+                    if (rule) { yield return Paint(Dim, column); continue; }
+                    yield return header ? Paint(Bold, column) : column;
+                    header = false;
+                }
+                continue;
+            }
             var trimmed = line.TrimStart();
+            if (System.Text.RegularExpressions.Regex.Match(trimmed, @"^!\[(?<alt>[^\]]*)\]\((?<src>[^)\s]+)[^)]*\)$") is { Success: true } picture)
+            {
+                var alt = picture.Groups["alt"].Value;
+                yield return Paint(Accent, "▸ ") + "Picture " + (alt.Length > 0 ? "“" + alt + "” " : "") + Paint(Dim, picture.Groups["src"].Value);
+                continue;
+            }
             if (trimmed.StartsWith('#'))
             {
                 yield return Paint(Bold + Accent, trimmed.TrimStart('#').Trim());
@@ -206,6 +239,78 @@ internal static class Term
             yield return indent + Inline(trimmed);
         }
     }
+
+    /// <summary>One fenced block: a chart or diagram as a saved SVG and one line, anything else as coloured code.</summary>
+    static IEnumerable<string> Fence(string info, List<string> body, string before, bool save)
+    {
+        var fence = Mason.Code.RichFence.Parse(info, before);
+        string source = string.Join('\n', body);
+        string? note = null;
+        if (fence.Language is "chart" or "mermaid")
+        {
+            bool chart = fence.Language == "chart";
+            string title = chart ? "Chart" : "Diagram", svg = "", slug = "";
+            try
+            {
+                if (chart) { var parsed = Mason.Code.RichCharts.Parse(source); title = parsed.Title; svg = Mason.Code.RichCharts.Svg(parsed); slug = Mason.Code.RichCharts.Slug(title.Length > 0 ? title : "chart"); }
+                else
+                {
+                    var diagram = Mason.Code.Mermaid.Parse(source);
+                    svg = Mason.Code.Mermaid.Svg(Mason.Code.Mermaid.Layout(diagram));
+                    slug = "diagram-" + Mason.Code.RichCharts.Slug(string.Join(" ", diagram.Nodes.Take(3).Select(n => n.Label)));
+                }
+            }
+            catch (FormatException e) { note = (chart ? "Couldn't draw this chart: " : "Couldn't draw this diagram: ") + e.Message; }
+            catch (NotSupportedException) { note = Mason.Code.Mermaid.Unsupported; }
+            if (note == null)
+            {
+                string? saved = null;
+                if (save)
+                {
+                    try { saved = SaveOut(slug, svg); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { note = "Couldn't save it: " + e.Message; }
+                }
+                yield return Paint(Accent, "▸ ") + (chart ? "Chart “" + title + "”" : "Diagram") + (saved != null ? " saved to " + saved : "");
+                // A terminal reader has the file; piped output keeps the source too, so nothing is lost.
+                if (Ansi && note == null) yield break;
+            }
+        }
+        yield return Paint(Dim, "  ┌─ " + Label(fence));
+        foreach (var code in body)
+            yield return Paint(Dim, "  │ ") + (Styled ? Colour(code, fence.Language) : code);
+        yield return Paint(Dim, "  └─");
+        if (note != null) yield return Paint(Dim, "  " + note);
+    }
+
+    static string Label(Mason.Code.RichFence fence) => fence.Path != null || fence.Language.Length > 0 ? fence.Label : "";
+
+    static string Colour(string code, string language)
+    {
+        var line = new StringBuilder();
+        foreach (var token in Mason.Code.RichCode.Tokens(code, language))
+            line.Append(token.Kind switch
+            {
+                Mason.Code.RichTokenKind.Keyword => Paint("\x1b[38;2;197;155;224m", token.Text),
+                Mason.Code.RichTokenKind.String => Paint(Green, token.Text),
+                Mason.Code.RichTokenKind.Number => Paint("\x1b[38;2;232;160;127m", token.Text),
+                Mason.Code.RichTokenKind.Comment => Paint(Dim, token.Text),
+                Mason.Code.RichTokenKind.Function => Paint(Cyan, token.Text),
+                _ => token.Text
+            });
+        return line.ToString();
+    }
+
+    /// <summary>Saves an SVG under .mason/out and returns its path as the reader would type it.</summary>
+    static string SaveOut(string name, string svg)
+    {
+        var folder = OutFolder ?? Path.Combine(Environment.CurrentDirectory, ".mason", "out");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, (name.Length > 0 ? name : "picture") + ".svg");
+        File.WriteAllText(path, svg);
+        var root = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(folder))) ?? folder;
+        return Path.GetRelativePath(root, path).Replace('\\', '/');
+    }
+
     static string Inline(string text)
     {
         if (!Styled) return text;
@@ -224,6 +329,35 @@ internal static class Term
         }
         return result.ToString();
     }
+
+    [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
+    struct KeyRecord
+    {
+        [FieldOffset(0)] public ushort EventType;
+        [FieldOffset(4)] public int KeyDown;
+        [FieldOffset(8)] public ushort Repeat;
+        [FieldOffset(10)] public ushort VirtualKey;
+        [FieldOffset(12)] public ushort ScanCode;
+        [FieldOffset(14)] public char Character;
+        [FieldOffset(16)] public uint Control;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WriteConsoleInputW(IntPtr handle, KeyRecord[] records, uint length, out uint written);
+
+    /// <summary>Puts keys back into the console's input, in order, so the next ReadLine sees them as typed: a prompt's
+    /// first key once Esc Esc was ruled out, or your message put back on the prompt line after /rewind.</summary>
+    public static void Type(IEnumerable<ConsoleKeyInfo> keys)
+    {
+        if (Console.IsInputRedirected) return;
+        var records = new List<KeyRecord>();
+        foreach (var key in keys)
+        {
+            uint control = (key.Modifiers.HasFlag(ConsoleModifiers.Shift) ? 0x10u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Control) ? 0x08u : 0) | (key.Modifiers.HasFlag(ConsoleModifiers.Alt) ? 0x02u : 0);
+            foreach (int down in new[] { 1, 0 })
+                records.Add(new KeyRecord { EventType = 1, KeyDown = down, Repeat = 1, VirtualKey = (ushort)key.Key, Character = key.KeyChar, Control = control });
+        }
+        if (records.Count > 0) WriteConsoleInputW(GetStdHandle(-10), records.ToArray(), (uint)records.Count, out _);
+    }
+    public static void Type(string text) => Type(text.ReplaceLineEndings(" ").Trim().Select(c => new ConsoleKeyInfo(c, 0, false, false, false)));
 
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
     [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr handle, out uint mode);

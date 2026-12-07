@@ -110,7 +110,7 @@ internal sealed partial class Interactive
         {
             Term.Line();
             Term.Line("  " + Term.Paint(Term.Bold, turn.Role == "user" ? "You" : turn.Model.Length > 0 ? turn.Model : "Assistant"));
-            foreach (var line in Term.Markdown(turn.Text).Take(12)) Term.Line("  " + Term.Paint(Term.Dim, "│ ") + line);
+            foreach (var line in Term.Markdown(turn.Text, save: false).Take(12)) Term.Line("  " + Term.Paint(Term.Dim, "│ ") + line);
         }
     }
 

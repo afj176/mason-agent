@@ -13,6 +13,7 @@ if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsCh
 if(args.Length==2 && args[0]=="--live-run-checks"){var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);int count=0;await LiveRunChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" live run checks passed.");return;}
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
+if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
     var ws=new CodeWorkspace(args[1]);
@@ -249,6 +250,7 @@ try
     EnvironmentChecks.Run(Check);
     await AccessToolsUpdateChecks.Run(root, Check);
     await UpdatesModelsChecks.Run(root, Check);
+    await StepsVisualsChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
