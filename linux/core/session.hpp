@@ -324,6 +324,13 @@ struct Session {
     std::vector<FileDecision> decisions = {};
 };
 
+/// A session nothing has happened in yet: "New session" with no request, activity, follow-up, comment or plan.
+bool untouched(const Session& session);
+/// The sidebar lists every session but an untouched one, which shows only while it is open on the session screen
+/// (`open_id`): leave the new-session screen without sending anything and its row goes away. The session stays on
+/// disk, and New session in that project opens it again.
+bool listed_in_sidebar(const Session& session, const std::string& open_id);
+
 json message_json(const ChatMessage& message);
 ChatMessage message_from_json(const json& item);
 json to_json(const Session& session);

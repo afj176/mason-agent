@@ -18,6 +18,7 @@
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
+#include "downloads.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
 #include "planning.hpp"
@@ -332,7 +333,7 @@ private:
 
     /// Runs work on another thread behind a status line. Esc or Ctrl+C cancels it.
     template <typename T>
-    T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work) {
+    T busy(const std::string& label, const std::function<T(const std::function<void(const std::string&)>&, const CancelToken&)>& work, const std::string& escape = "Esc to cancel") {
         const CancelToken cancel = make_cancel();
         std::mutex lock;
         std::string detail = label;
@@ -348,7 +349,7 @@ private:
             std::string shown;
             { std::lock_guard<std::mutex> guard(lock); shown = detail; }
             const long seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
-            term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + term::clip(shown, std::max(20, term::width() - 34)) + "  ·  " + std::to_string(seconds) + "s  ·  Esc to cancel");
+            term::set_status(std::string("  ") + kSpinner[frame++ % 10] + " " + term::clip(shown, std::max(20, term::width() - 34)) + "  ·  " + std::to_string(seconds) + "s  ·  " + escape);
         }
         g_running_cancel = nullptr;
         term::set_status("");
@@ -462,8 +463,8 @@ private:
             return;
         }
         OpenAIClient model(*endpoint);
-        // The Thinking choice from Models › In use, the same as the app.
-        if (const std::string level = models_view::thinking_level(Preferences::load().thinking, session_.permission, session_.ask_only); !level.empty()) Agent::apply_reasoning(level, model);
+        // The Thinking choice from Models › In use (or /thinking), kept per model, the same as the app.
+        Agent::apply_thinking(models_view::thinking_for(models_view::thinking_choice_for(*endpoint, model_in_use(), store_.home()), session_.permission, session_.ask_only), model);
         RunFeed feed;
         const CancelToken cancel = make_cancel();
         const size_t first_activity = session_.activities.size(), turns_before = session_.turns.size();
@@ -914,6 +915,7 @@ private:
             term::line(paint(term::dim, "  Reasoning: " + (level == "default" ? std::string("the server's default") : level)));
             return true;
         }
+        if (name == "/thinking") { thinking_command(to_lower(rest)); return true; }
         const std::vector<std::string> parts = split(rest, ' ', false);
         if ((name == "/agent" || name == "/agents" || name == "/commands") && !parts.empty() && to_lower(parts[0]) == "new") {
             const bool is_command = name == "/commands";
@@ -1169,6 +1171,7 @@ private:
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
+            {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},
             {"/agent [name|none]", "List your custom agents, or use one for this session"},
             {"/agent new NAME", "Make .mason/agents/NAME.md and open it"},
             {"/commands", "List your custom slash commands"},
@@ -1227,7 +1230,10 @@ private:
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
             {"/models search TEXT", "Search Hugging Face"},
-            {"/models download REPO [BUILD]", "List a repository's builds, or download one"},
+            {"/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"},
+            {"/models pause [NAME]", "List paused downloads; Esc pauses the one running"},
+            {"/models resume [NAME]", "Continue a paused download from where it stopped"},
+            {"/models cancel [NAME]", "Delete a paused download"},
             {"/models setup", "Suggest coding models that fit this computer and download one"},
             {"/models runtime [PATH|managed]", "Install or update llama.cpp, or use your own llama-server"},
             {"/status", "Session, model, permission and storage"},
@@ -1602,6 +1608,9 @@ private:
             term::line(paint(term::dim, "  Stopped " + name + "."));
         } else if (verb == "search") search(argument);
         else if (verb == "download") download(argument);
+        else if (verb == "pause") pause_download(argument);
+        else if (verb == "resume") resume_download(argument);
+        else if (verb == "cancel") cancel_download(argument);
         else if (verb == "setup") setup();
         else if (verb == "runtime") {
             // /models runtime PATH uses the user's own llama-server; /models runtime managed goes back to Mason's build.
@@ -1620,7 +1629,7 @@ private:
             }
             const std::string path = install_runtime(true);
             if (!path.empty()) term::line(paint(term::green, "  ✓ llama.cpp is ready") + paint(term::dim, "  " + path));
-        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, setup, runtime or connections."));
+        } else term::line(paint(term::yellow, "  Use /models, /models list, picks, library, search, test, start, stop, download, pause, resume, cancel, setup, runtime or connections."));
     }
 
     // ---- the Models page's views (docs/design/models-page.md), with the same words ----
@@ -1633,6 +1642,31 @@ private:
     std::optional<LocalModel> model_in_use() const {
         if (server_ && endpoint && *endpoint == server_->endpoint) return server_->model;
         return std::nullopt;
+    }
+
+    /// `/thinking off|on|planning`: Models › In use › Thinking for the model in use, kept per model in model-thinking.json.
+    void thinking_command(const std::string& choice) {
+        using namespace models_view;
+        const std::optional<LocalModel> model = model_in_use();
+        if (!model) throw Error("No model is running here. /models start NUMBER loads one; /thinking then sets how it thinks.");
+        const bool declares = declares_thinking(declared_of(*model));
+        const auto words = [](const std::string& key_word) {
+            for (const auto& [option, shown] : thinking_choices()) {
+                if (option == key_word) return shown;
+            }
+            return std::string("On");
+        };
+        std::vector<std::string> keys;
+        for (const auto& option : thinking_options(declares)) keys.push_back(option.first);
+        if (choice.empty()) {
+            const std::string current = thinking_choice(model->path, declares, store_.home());
+            term::line("  Thinking: " + paint(term::bold, words(current)) + paint(term::dim, (current == "planning" ? " · Faster edits, careful plans" : "") + std::string(" · ") + model->name + " · /thinking " + join(keys, " | ")));
+            return;
+        }
+        if (choice != "off" && choice != "on" && choice != "planning") throw Error("Use /thinking off, on or planning.");
+        if (choice == "planning" && !declares) throw Error(model->name + " doesn't declare thinking, so it can't think for planning only. Use /thinking off or on.");
+        save_thinking(model->path, choice, store_.home());
+        term::line("  Thinking: " + paint(term::bold, words(choice)) + paint(term::dim, (choice == "planning" ? " · Faster edits, careful plans" : "") + std::string(" · ") + model->name));
     }
 
     /// `/models`: the In use summary: the model, its state, memory, what it can do, and the jobs.
@@ -1686,11 +1720,10 @@ private:
                     term::line("  " + line + "  " + spare);
                 }
                 std::string thinking = "Off";
-                const std::string chosen = Preferences::load().thinking.empty() ? "planning" : Preferences::load().thinking;
+                const std::string chosen = thinking_choice(model->path, declares_thinking(declared), store_.home());
                 for (const auto& [key, words] : thinking_choices()) {
                     if (key == chosen) thinking = words;
                 }
-                if (!(declared.reasons || !declared.reasoning.empty())) thinking = "Off";
                 term::line("  " + paint(term::dim, "Context window ") + tokens_text(server_->context) + paint(term::dim, " · On the graphics card ") + (server_->cpu_only || !machine.has_gpu() ? "No layers · memory only" : "All layers") +
                            paint(term::dim, " · Thinking ") + thinking);
                 // WHAT IT CAN DO: declared and proven.
@@ -2552,20 +2585,91 @@ private:
         term::line(paint(term::dim, "  From huggingface.co, checked against the published file, saved under " + download_folder().string()));
         if (repository.gated) term::line(paint(term::yellow, "  This repository has access terms. Accept them on its model page if the download is refused."));
         if (!confirm("Download it?")) return false;
-        const fs::path file = busy<fs::path>("Downloading " + build.file, [&](const auto& progress, const CancelToken& cancel) {
-            auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-            return hub_download(build, repository, [&](int64_t done, int64_t total) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - last < std::chrono::milliseconds(250)) return;
-                last = now;
-                progress("Downloading " + build.file + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
-            }, cancel);
-        });
+        return run_download(downloads::prepare(repository, build));
+    }
+
+    /// Runs or resumes a download in this terminal. Esc pauses it and keeps what it has; /models resume continues it.
+    bool run_download(const UnfinishedDownload& download) {
+        fs::path file;
+        try {
+            file = busy<fs::path>("Downloading " + download.name, [&](const auto& progress, const CancelToken& cancel) {
+                auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                return downloads::run(download, [&](int64_t done, int64_t total) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last < std::chrono::milliseconds(250)) return;
+                    last = now;
+                    progress("Downloading " + download.name + " · " + std::to_string(total > 0 ? done * 100 / total : 0) + "% · " + byte_text(done) + " of " + byte_text(total));
+                }, cancel, store_.home());
+            }, "Esc to pause");
+        } catch (const DownloadPaused& paused) {
+            term::line(paint(term::yellow, std::string("  ⏸ ") + paused.what()) + paint(term::dim, "  /models resume continues it · /models cancel deletes it"));
+            return false;
+        } catch (const Cancelled&) {
+            term::line(paint(term::dim, "  Cancelled " + download.name + " and deleted its partial file."));
+            return false;
+        }
         term::line(paint(term::green, "  ✓ Downloaded and verified") + paint(term::dim, "  " + file.string()));
         listed_.clear();
-        const LocalModel model{file.stem().string(), file.string(), build.bytes, "Mason downloads"};
+        const LocalModel model{file.stem().string(), file.string(), download.files.front().bytes, "Mason downloads"};
         if (!model.startable() || !confirm("Start it now?")) return true;
         return start(model);
+    }
+
+    /// The downloads that haven't finished (`/models pause` with none running).
+    void list_downloads() {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        if (all.empty()) { term::line(paint(term::dim, "  No download is paused or running.")); return; }
+        term::line();
+        for (const UnfinishedDownload& item : all) {
+            const int64_t done = item.done(), total = item.total();
+            term::line("  " + paint(term::bold, term::clip(item.name, 48)) + "  " + paint(term::dim, models_view::gb_number(static_cast<double>(done)) + " of " + models_view::gb_text(static_cast<double>(total)) + " · " +
+                       std::to_string(total > 0 ? done * 100 / total : 0) + "% · ") + (item.running() ? paint(term::accent, "Downloading") : paint(term::yellow, "Paused")));
+        }
+        term::line(paint(term::dim, "  /models resume [NAME] continues one · /models cancel [NAME] deletes one"));
+    }
+
+    /// The unfinished download a command names, or the only one when none is named.
+    std::optional<UnfinishedDownload> named_download(const std::string& name) {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        if (all.empty()) { term::line(paint(term::dim, "  No download is paused or running.")); return std::nullopt; }
+        if (name.empty() && all.size() > 1 && !std::all_of(all.begin(), all.end(), [&](const UnfinishedDownload& item) { return item.key() == all.front().key(); })) {
+            term::line(paint(term::yellow, "  More than one download hasn't finished. Name one:"));
+            list_downloads();
+            return std::nullopt;
+        }
+        if (auto found = downloads::find(name, store_.home())) return found;
+        term::line(paint(term::yellow, "  No unfinished download matches \"" + name + "\".") + paint(term::dim, " /models pause lists them."));
+        return std::nullopt;
+    }
+
+    /// `/models pause [NAME]`: lists the paused downloads; one running in the app or another terminal stops and keeps
+    /// what it has. (Esc pauses the one running here.)
+    void pause_download(const std::string& name) {
+        const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
+        const bool any_running = std::any_of(all.begin(), all.end(), [](const UnfinishedDownload& item) { return item.running(); });
+        if (name.empty() && !any_running) { list_downloads(); return; }
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        if (!found->running()) { term::line(paint(term::dim, "  " + found->name + " is already paused. /models resume continues it.")); return; }
+        downloads::request_stop(found->key(), "pause", store_.home());
+        term::line(paint(term::dim, "  Pausing " + found->name + ". It keeps the " + byte_text(found->done()) + " it has; /models resume continues it."));
+    }
+
+    /// `/models resume [NAME]`: continues a paused download here, from where it stopped.
+    void resume_download(const std::string& name) {
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        if (found->running()) { term::line(paint(term::dim, "  " + found->name + " is downloading in another window.")); return; }
+        run_download(*found);
+    }
+
+    /// `/models cancel [NAME]`: stops a download and deletes its partial file.
+    void cancel_download(const std::string& name) {
+        const std::optional<UnfinishedDownload> found = named_download(name);
+        if (!found) return;
+        const bool running = found->running();
+        downloads::request_stop(found->key(), "cancel", store_.home());
+        term::line(paint(term::dim, running ? "  Cancelling " + found->name + "; its partial file is deleted when it stops." : "  Cancelled " + found->name + " and deleted its partial file."));
     }
 
     void setup() {

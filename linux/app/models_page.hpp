@@ -134,6 +134,8 @@ private:
     const MemoryProfile* profile_of(const std::string& path) const;
     DeclaredAbilities declared_of(const LocalModel& model) const;
     mutable std::map<std::string, DeclaredAbilities> declared_cache_;
+    /// When model-declared.json last changed; a newer one empties declared_cache_.
+    long long declared_stamp_ = -1;
 };
 
 }  // namespace mason::app

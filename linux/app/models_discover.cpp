@@ -282,34 +282,61 @@ void ModelsPage::build_discover(Gtk::Box& body) {
 
 Gtk::Widget* ModelsPage::downloads_strip() {
     Controller& c = controller_;
-    if (!c.download && !c.finished_download) return nullptr;
-    auto* strip = row(12, {"mp-strip"});
-    strip->append(*label("Downloads", {"mp-small-text", "mp-strong"}));
-    if (c.download) {
-        const DownloadState& d = *c.download;
-        auto* line = row(8);
-        line->set_hexpand(true);
-        line->append(*clipped(d.name.empty() ? d.title : d.name, {"mp-small-text", "mp-muted"}));
+    if (!c.download && !c.finished_download && c.paused_downloads.empty()) return nullptr;
+    const bool busy = !c.model_busy.empty() || c.download.has_value();
+    auto* strip = column(8, {"mp-strip"});
+    bool first = true;
+    // One line per download: "Downloads" leads the first; the others line up under it.
+    auto line_for = [&](const std::string& name) {
+        auto* line = row(12);
+        auto* title = label(first ? "Downloads" : "", {"mp-small-text", "mp-strong"});
+        title->set_size_request(72, -1);
+        first = false;
+        line->append(*title);
+        auto* body = row(8);
+        body->set_hexpand(true);
+        body->append(*clipped(name, {"mp-small-text", "mp-muted"}));
+        line->append(*body);
+        strip->append(*line);
+        return std::make_pair(line, body);
+    };
+    auto bar_of = [](double fraction, bool paused) {
         auto* bar = Gtk::make_managed<SegmentBar>(4, false);
         bar->set_size_request(160, 4);
         bar->set_hexpand(false);
-        bar->set_parts({{d.fraction, "accent_bg_color"}});
-        line->append(*bar);
+        bar->set_valign(Gtk::Align::CENTER);
+        bar->set_parts({{fraction, paused ? "mason_muted" : "accent_bg_color"}});
+        return bar;
+    };
+    if (c.download) {
+        const DownloadState& d = *c.download;
+        auto [line, body] = line_for(d.name.empty() ? d.title : d.name);
+        body->append(*bar_of(d.fraction, false));
         std::vector<std::string> facts = {gb_number(static_cast<double>(d.done)) + " of " + gb_text(static_cast<double>(d.total))};
-        if (d.bytes_per_second > 0) facts.push_back(speed_text(d.bytes_per_second));
-        if (const std::string left = left_text(d.seconds_left); !left.empty()) facts.push_back(left);
-        line->append(*label(join(facts, " · "), {"mp-small-text", "mp-muted"}));
-        strip->append(*line);
-        strip->append(*link("Cancel", [this] { controller_.cancel_model_work(); }));
-    } else {
+        if (d.pausing) facts.push_back("Pausing…");
+        else {
+            if (d.bytes_per_second > 0) facts.push_back(speed_text(d.bytes_per_second));
+            if (const std::string left = left_text(d.seconds_left); !left.empty()) facts.push_back(left);
+        }
+        body->append(*label(join(facts, " · "), {"mp-small-text", "mp-muted"}));
+        line->append(*link("Pause", [this] { controller_.pause_download(); }, !d.pausing && !d.key.empty()));
+        line->append(*link("Cancel", [this, key = d.key] { controller_.cancel_download(key); }, !d.key.empty()));
+    }
+    // Paused ones keep their bytes, here and after a restart, until Resume or Cancel.
+    for (const UnfinishedDownload& paused : c.paused_downloads) {
+        const int64_t done = paused.done(), total = paused.total();
+        auto [line, body] = line_for(paused.name);
+        body->append(*bar_of(total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, true));
+        body->append(*label(gb_number(static_cast<double>(done)) + " of " + gb_text(static_cast<double>(total)) + " · Paused", {"mp-small-text", "mp-muted"}));
+        line->append(*link("Resume", [this, key = paused.key()] { controller_.resume_download(key); }, !busy && !paused.running()));
+        line->append(*link("Cancel", [this, key = paused.key()] { controller_.cancel_download(key); }));
+    }
+    if (!c.download && c.finished_download) {
         const FinishedDownload done = *c.finished_download;
-        auto* line = row(8);
-        line->set_hexpand(true);
-        line->append(*clipped(done.name, {"mp-small-text", "mp-muted"}));
-        line->append(*label("Ready", {"mp-small-text", "mp-good"}));
-        strip->append(*line);
+        auto [line, body] = line_for(done.name);
+        body->append(*label("Ready", {"mp-small-text", "mp-good"}));
         const bool loaded = c.server() && c.server()->model.path == done.path;
-        strip->append(*link(loaded ? "In use" : "Use", [this, path = done.path] {
+        line->append(*link(loaded ? "In use" : "Use", [this, path = done.path] {
             for (const LocalModel& model : controller_.local_models) {
                 if (model.path == path) controller_.start_model(model);
             }

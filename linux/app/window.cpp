@@ -1430,8 +1430,10 @@ void MainWindow::refresh_sidebar() {
             show_center("code");
             controller_.new_session(project);
         });
+        // An untouched "New session" has a row only while it is open: left without a request, its row goes.
+        const std::string open_id = center_ == "code" ? controller_.selection : "";
         for (const Session& item : controller_.sessions()) {
-            if (item.listed_under() != project) continue;
+            if (item.listed_under() != project || !listed_in_sidebar(item, open_id)) continue;
             const bool running = controller_.running && item.id == controller_.running_session;
             auto* row = item_row(item.title, item.id, running, !running && has_review_cached(item));
             // Right-click: the session's own menu.

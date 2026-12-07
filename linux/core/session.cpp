@@ -499,6 +499,13 @@ std::optional<Session> SessionStore::reload(const std::string& id) {
     return found;
 }
 
+bool untouched(const Session& session) {
+    return session.turns.empty() && session.messages.empty() && session.activities.empty() && session.pending_input.empty() && session.comments.empty() &&
+           session.milestones.empty() && session.archived.empty() && session.project.empty() && session.title == "New session";
+}
+
+bool listed_in_sidebar(const Session& session, const std::string& open_id) { return !untouched(session) || session.id == open_id; }
+
 std::vector<Session> SessionStore::sessions_in(const std::string& workspace) const {
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;

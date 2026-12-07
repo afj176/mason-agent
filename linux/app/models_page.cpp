@@ -246,7 +246,8 @@ void ModelsPage::build_header() {
     }
     tabs_["in-use"]->set_active(true);
     header_.append(*spacer());
-    // While a download runs: a 44 × 4 bar and `Downloading <name> · <n>%`; it opens Discover's downloads strip.
+    // While a download runs: a 44 × 4 bar and `Downloading <name> · <n>%` (`Paused <name> · <n>%` once paused); it opens
+    // Discover's downloads strip.
     auto* chip = row(8);
     chip_bar_.set_size_request(44, 4);
     chip_bar_.set_hexpand(false);
@@ -287,8 +288,26 @@ void ModelsPage::refresh() {
         const int percent = static_cast<int>(std::lround(c.download->fraction * 100));
         chip_label_.set_text("Downloading " + (c.download->name.empty() ? c.download->title : c.download->name) + " · " + std::to_string(percent) + "%");
         chip_bar_.set_parts({{c.download->fraction, "accent_bg_color"}});
+    } else if (!c.paused_downloads.empty()) {
+        // A paused download keeps the chip, so it is never forgotten: `Paused <name> · <n>%`.
+        const UnfinishedDownload& paused = c.paused_downloads.front();
+        const double fraction = paused.total() > 0 ? static_cast<double>(paused.done()) / static_cast<double>(paused.total()) : 0;
+        chip_label_.set_text("Paused " + paused.name + " · " + std::to_string(static_cast<int>(std::lround(fraction * 100))) + "%");
+        chip_bar_.set_parts({{fraction, "mason_muted"}});
     }
-    download_chip_.set_visible(c.download.has_value());
+    download_chip_.set_visible(c.download.has_value() || !c.paused_downloads.empty());
+    // What a server declares is written down once it has loaded (model-declared.json): read it again then, so the
+    // In use card offers Thinking for a model that declares it without a restart.
+    {
+        std::error_code failure;
+        const auto written = fs::last_write_time(data_home() / "model-declared.json", failure);
+        const long long stamp = failure ? 0 : static_cast<long long>(written.time_since_epoch().count());
+        if (stamp != declared_stamp_) {
+            declared_stamp_ = stamp;
+            declared_cache_.clear();
+            shown_.clear();
+        }
+    }
     const std::string print = fingerprint(tab_);
     if (shown_[tab_] == print) return;
     shown_[tab_] = print;
@@ -303,7 +322,13 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
                         c.testing_path + "|" + std::to_string(machine_.has_gpu()) + gb_number(machine_.gpu_total) + gb_number(machine_.ram_total);
     for (const LocalModel& model : c.local_models) print += std::to_string(static_cast<int>(c.pick_state(model.path).kind));
     if (tab == "in-use") {
-        print += "|" + c.load_failure + "|" + std::to_string(c.ready_seconds) + "|" + (c.last_speed ? std::to_string(c.last_speed->tokens_per_second) : "") + (c.speed_testing ? "s" : "") + "|" + c.thinking() + "|" +
+        print += "|" + c.load_failure + "|" + std::to_string(c.ready_seconds) + "|" + (c.last_speed ? std::to_string(c.last_speed->tokens_per_second) : "") + (c.speed_testing ? "s" : "") + "|" + [] {
+                     try {
+                         return read_file(data_home() / "model-thinking.json");
+                     } catch (const std::exception&) {
+                         return std::string();
+                     }
+                 }() + "|" +
                  std::to_string(use_context_) + (use_cpu_ ? "c" : "g") + use_for_ + "|" + (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) : "") + "|" + std::to_string(c.profiles.size());
     } else if (tab == "picks") {
         print += "|" + std::to_string(c.picks_searched) + std::to_string(c.pick_candidates.size()) + "|" + c.testing_status + "|" + std::to_string(c.models_checked_at);
@@ -316,8 +341,9 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
         for (const LocalModel& model : c.local_models) print += model.path;
     } else if (tab == "discover") {
         print += "|" + discover_job_ + "|" + std::to_string(picture_reader_) + "|" + (c.repository ? c.repository->id : "") + "|" + std::to_string(c.search_results.size()) + "|" +
-                 (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) + std::to_string(static_cast<int>(c.download->seconds_left)) : "") + "|" + (c.finished_download ? c.finished_download->path : "");
+                 (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) + std::to_string(static_cast<int>(c.download->seconds_left)) : "") + "|" + (c.finished_download ? c.finished_download->path : "") + (c.download && c.download->pausing ? "|pausing" : "");
         for (const HubModel& result : c.search_results) print += result.id;
+        for (const UnfinishedDownload& paused : c.paused_downloads) print += "|" + paused.key() + std::to_string(paused.done());
     } else if (tab == "engines") {
         print += "|" + python_state_ + "|" + Preferences::load().runtime + "|" + std::to_string(c.servers.size());
         for (const RunningServer& server : c.servers) print += server.endpoint.url + server.endpoint.model;
@@ -647,18 +673,19 @@ Gtk::Widget* ModelsPage::loaded_card() {
                 Glib::signal_idle().connect_once([this] { refresh(); });
             }
         }, machine_.has_gpu());
-        const bool thinks = declared.reasons || !declared.reasoning.empty();
+        // "On for planning only" is offered only when the model declares thinking; Off and On always.
+        const std::vector<std::pair<std::string, std::string>> options = thinking_options(declares_thinking(declared));
         std::vector<Glib::ustring> choices;
-        guint chosen = 1;
-        const std::string current = c.thinking().empty() ? "planning" : c.thinking();
-        for (size_t i = 0; i < thinking_choices().size(); i++) {
-            choices.push_back(thinking_choices()[i].second);
-            if (thinking_choices()[i].first == current) chosen = static_cast<guint>(i);
+        guint chosen = 0;
+        const std::string current = c.thinking(*model);
+        for (size_t i = 0; i < options.size(); i++) {
+            choices.push_back(options[i].second);
+            if (options[i].first == current) chosen = static_cast<guint>(i);
         }
-        if (!thinks) chosen = 0;
-        select(2, "Thinking", choices, chosen, !thinks ? "Not declared" : chosen == 1 ? "Faster edits, careful plans" : "", false, [this](guint index) {
-            if (index < thinking_choices().size()) controller_.set_thinking(thinking_choices()[index].first);
-        }, thinks);
+        select(2, "Thinking", choices, chosen, options[chosen].first == "planning" ? "Faster edits, careful plans" : "", false,
+               [this, chosen_model = *model, options](guint index) {
+                   if (index < options.size()) controller_.set_thinking(chosen_model, options[index].first);
+               }, true);
         left->append(*selects);
 
         // Reload with changes, Test speed, Unload, and the last run.

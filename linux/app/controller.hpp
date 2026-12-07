@@ -23,6 +23,7 @@
 #include "updates.hpp"
 #include "models_view.hpp"
 #include "keep.hpp"
+#include "downloads.hpp"
 
 namespace mason::app {
 
@@ -33,6 +34,10 @@ struct DownloadState {
     std::string name;
     int64_t done = 0, total = 0;
     double bytes_per_second = 0, seconds_left = -1;
+    /// The download's key in the unfinished list, for Pause and Cancel.
+    std::string key;
+    /// Pause was pressed and the download is stopping.
+    bool pausing = false;
 };
 
 /// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
@@ -299,6 +304,14 @@ public:
     void suggest();
     /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
     void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
+    /// Downloads that stopped before they finished (Pause, or Mason quit), oldest first: the strip's paused rows.
+    std::vector<UnfinishedDownload> paused_downloads;
+    /// Reads the paused downloads again (another window or `mason` may have changed them).
+    void refresh_downloads();
+    /// Pause keeps the partial file; Resume continues from it; Cancel deletes it.
+    void pause_download();
+    void resume_download(const std::string& key);
+    void cancel_download(const std::string& key);
 
     // ---- the Models page (docs/design/models-page.md) ----
     /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
@@ -323,9 +336,10 @@ public:
     std::optional<SpeedReading> last_speed;
     bool speed_testing = false;
     void test_speed();
-    /// The Thinking choice ("off", "planning", "on"), saved with the preferences and sent with each request.
-    std::string thinking() const;
-    void set_thinking(const std::string& choice);
+    /// The model's Thinking choice ("off", "planning", "on"), kept per model with the preferences and sent with each
+    /// request (model-thinking.json, shared with `mason`).
+    std::string thinking(const LocalModel& model) const;
+    void set_thinking(const LocalModel& model, const std::string& choice);
     /// Mason's coding test: the model being tested (its path), and what it is doing.
     std::string testing_path, testing_status;
     /// Runs the coding test on a local model: loads it first when it isn't the one running.
@@ -408,6 +422,8 @@ private:
     void replace(const Session& session);
     /// Saves a changed session and shows it.
     void keep(Session& session);
+    /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
+    void run_download(const UnfinishedDownload& job);
     /// Starts model-page work on a thread. `work` gets a progress callback and a cancel token; `done` runs on the main thread.
     void model_task(const std::string& label, std::function<std::function<void()>(const std::function<void(const std::string&)>&, const CancelToken&)> work);
 

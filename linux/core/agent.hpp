@@ -162,6 +162,9 @@ public:
     /// Sends a session's reasoning level with its requests the way Chat sends it, in the client's extra body.
     /// Each run gets its own client, so this never reaches another session's requests.
     static void apply_reasoning(const std::string& level, ChatModel& model);
+    /// The Thinking choice of Models › In use: "off" for every request, "on" sends nothing, "planning" decided per request (thinks
+    /// on Mason's planning calls, not on tool-call steps). Empty sends nothing.
+    static void apply_thinking(const std::string& choice, ChatModel& model);
     /// A tool call without a result would make the next request invalid for the model, so calls that were cut short are closed.
     static void close_open_calls(Session& session);
 
