@@ -55,7 +55,7 @@ public sealed partial class MainWindow
         var views=new ViewSwitcher {UseSegments=true};
         // Tabs map to pages: My models (library and running), Discover, Downloads, Runtimes.
         int[] tabPages={0,3,5,4,2};
-        void ShowView(int page)=>views.SelectedIndex=Math.Max(0,Array.IndexOf(tabPages,page==1?0:page));
+        void ShowView(int page)=>selectModelView?.Invoke(page);
         var title = Heading("My models",28);
         var caption = Text("Your local AI, ready for work. Choose a model to see what it can do.",14);
         var summary = Text("Ready to discover your local collection.",13);
@@ -195,7 +195,7 @@ public sealed partial class MainWindow
         }
         var draftChoice=new ComboBox{Header="Draft model · faster agent turns",HorizontalAlignment=HorizontalAlignment.Stretch};
         var adapterChoice=new ComboBox{Header="Adapter · fine-tuned behaviour",HorizontalAlignment=HorizontalAlignment.Stretch};
-        LocalModel?[] draftOptions=[],adapterOptions=[];
+        LocalModel?[] draftOptions=[],adapterOptions=[];bool startThinking=true;
         Accessible(draftChoice,"Draft model for speculative decoding");Accessible(adapterChoice,"LoRA adapter to load on this model");
         var collectionStatus=Text("",12);
         var noMatchesTitle=Text("No models match",21);var noMatchesHelp=Text("Try a different name or capability, or clear your filters.",14);
@@ -522,7 +522,18 @@ public sealed partial class MainWindow
         {
             ServedModel? startedServed=null;
             if((list.SelectedItem as LibraryEntry)?.File is not ModelLibraryCard card || aiOperation!=null)return startedServed;var m=card.Model;
-            if(m.Format=="GGUF"&&runtimeFacts.Loads(m.Architecture)==false){activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Message=$"llama.cpp {runtimeFacts.BuildLabel} can't load the “{m.Architecture}” architecture. Update llama.cpp in Runtimes, then start again.";ShowView(2);selectRuntime?.Invoke(0);return startedServed;}
+            // Gated before anything starts: a build Mason manages offers "Update and load"; the user's own build points at the release page.
+            if(ModelPickState(m) is {CanPick:false} pick)
+            {
+                activity.IsOpen=true;activity.Severity=InfoBarSeverity.Warning;activity.Title="";
+                activity.Message=ModelCompatibility.CantRun(m.Architecture)+" "+pick.Text+".";
+                var picked=m;
+                activity.ActionButton=pick.Kind==ModelPickKind.NeedsRuntime
+                    ?Button("Update and load",async(_,_)=>{activity.ActionButton=null;await UpdateRuntimeAndLoad(picked);},true)
+                    :Button("Release page",async(_,_)=>await Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/ggml-org/llama.cpp/releases/latest")));
+                return startedServed;
+            }
+            activity.ActionButton=null;
             try{ReloadRuntimePaths();}catch(Exception error){await Notice("Model settings","Could not reload saved runtime paths: "+error.Message);return startedServed;}
             if(!readable){await Notice("Model settings","Repair the unreadable model settings before starting a server.");return startedServed;}
             if (!ModelServing.HasRuntime(m, settings))
@@ -546,7 +557,7 @@ public sealed partial class MainWindow
                 // Starting a model is a read of runtime selection, never a settings write.
                 var launchSettings = settings;
                 var draft=draftChoice.SelectedIndex>0?draftOptions[draftChoice.SelectedIndex]:null;var adapter=adapterChoice.SelectedIndex>0?adapterOptions[adapterChoice.SelectedIndex]:null;
-                var launchOptions = new ModelLaunchOptions(Context()){DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null};
+                var launchOptions = new ModelLaunchOptions(Context()){DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null,Thinking=startThinking};
                 if(adapter!=null&&adapter.Format!="GGUF")m=m with{AdapterPath=adapter.Path};
                 Task<ServedModel> StartOnDevice(bool gpu) => modelServing.Start(
                     m, launchSettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token,
@@ -592,6 +603,20 @@ public sealed partial class MainWindow
             ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;
             return (await StartSelected())?.Profile;
         };
+        // The Models page's Load, Reload with changes and coding test: a context, the graphics card or not, thinking, a draft.
+        async Task<AiEndpointProfile?> StartWith(LocalModel m,int? context,bool? gpu,bool thinking,string? draftPath)
+        {
+            if(aiOperation!=null)return null;
+            search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;Render();
+            list.SelectedItem=(list.ItemsSource as IEnumerable<LibraryEntry>)?.FirstOrDefault(e=>e.File?.Model.Path.Equals(m.Path,StringComparison.OrdinalIgnoreCase)==true);
+            if(list.SelectedItem==null)return null;
+            Selection();
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)));
+            ladder.Select(context??suggested.Context,false);device.SelectedIndex=(gpu??suggested.Gpu)?0:1;
+            draftChoice.SelectedIndex=draftPath==null?(draftOptions.Length>0?0:-1):Math.Max(0,Array.FindIndex(draftOptions,d=>d?.Path.Equals(draftPath,StringComparison.OrdinalIgnoreCase)==true));
+            startThinking=thinking;
+            try{return (await StartSelected())?.Profile;}finally{startThinking=true;refreshModelsPage?.Invoke();}
+        }
         var library=new Grid { ColumnSpacing=12,RowSpacing=12 };
         library.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});library.RowDefinitions.Add(new(){Height=new GridLength(0)});
         library.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});library.ColumnDefinitions.Add(new(){Width=new GridLength(370)});
@@ -738,44 +763,145 @@ public sealed partial class MainWindow
         // llama.cpp: which build is selected, what it can load, and a verified one-click update.
         var llamaVersion=Text("",15);llamaVersion.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var llamaDetail=Text("",12);var llamaLatest=Text("",12);var llamaProgress=Text("",12);
         var llamaBackend=new ComboBox{Header="Build for",ItemsSource=LlamaRuntime.Backends.Select(LlamaRuntime.BackendLabel).ToArray(),SelectedIndex=0,HorizontalAlignment=HorizontalAlignment.Stretch};
-        LlamaRelease? llamaRelease=null;Button? installLlama=null;
+        LlamaRelease? llamaRelease=null;Button? installLlama=null;bool llamaBackendChosen=false;
+        // Top of the Models page: "llama.cpp b<new> is out" for the build Mason manages, with Release notes and Update llama.cpp.
+        var llamaNoticeTitle=new TextBlock{FontSize=13,FontWeight=Microsoft.UI.Text.FontWeights.SemiBold,TextWrapping=TextWrapping.Wrap};
+        var llamaNoticeDetail=Muted("",12);llamaNoticeDetail.FontSize=12;llamaNoticeDetail.TextWrapping=TextWrapping.Wrap;
+        var llamaNoticeNotes=new HyperlinkButton{Content="Release notes",FontSize=12,Height=28,MinHeight=28,Padding=new Thickness(6,0,6,0),VerticalAlignment=VerticalAlignment.Center};
+        llamaNoticeNotes.Click+=async(_,_)=>{if(llamaNotice is {} n)await Windows.System.Launcher.LaunchUriAsync(n.Page);};
+        var llamaNoticeUpdate=Button("Update llama.cpp",async(_,_)=>{if(installLatestLlama!=null)await installLatestLlama(true);},true);
+        llamaNoticeUpdate.Height=28;llamaNoticeUpdate.MinHeight=28;llamaNoticeUpdate.Padding=new Thickness(10,0,10,0);llamaNoticeUpdate.FontSize=12;llamaNoticeUpdate.CornerRadius=new CornerRadius(6);
+        var llamaNoticeGrid=new Grid{ColumnSpacing=12};foreach(var w in new[]{new GridLength(1,GridUnitType.Star),GridLength.Auto,GridLength.Auto})llamaNoticeGrid.ColumnDefinitions.Add(new(){Width=w});
+        var llamaNoticeText=Stack2(llamaNoticeTitle,llamaNoticeDetail);llamaNoticeText.VerticalAlignment=VerticalAlignment.Center;
+        llamaNoticeGrid.Children.Add(llamaNoticeText);Grid.SetColumn(llamaNoticeNotes,1);llamaNoticeGrid.Children.Add(llamaNoticeNotes);Grid.SetColumn(llamaNoticeUpdate,2);llamaNoticeGrid.Children.Add(llamaNoticeUpdate);
+        var llamaNoticeCard=new Border{Child=llamaNoticeGrid,Padding=new Thickness(14,12,14,12),CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),Visibility=Visibility.Collapsed};
+        llamaNoticeCard.SetValue(Microsoft.UI.Xaml.Automation.AutomationProperties.NameProperty,"llama.cpp update");
+        void NoticeTint(){if(BrandHighContrast)return;bool dark=root.ActualTheme==ElementTheme.Dark;llamaNoticeCard.Background=new SolidColorBrush(ThemePalette.Card(dark));llamaNoticeCard.BorderBrush=new SolidColorBrush(ThemePalette.Line(dark));}
+        NoticeTint();root.ActualThemeChanged+=(_,_)=>NoticeTint();
+        void ShowLlamaNotice()
+        {
+            llamaNoticeCard.Visibility=llamaNotice!=null?Visibility.Visible:Visibility.Collapsed;
+            if(llamaNotice is not {} n)return;
+            llamaNoticeTitle.Text=$"llama.cpp b{n.New} is out";
+            if(aiOperation==null)llamaNoticeDetail.Text=$"You have b{n.Old} · {n.Label}";
+        }
+        RuntimeNoticeChanged+=ShowLlamaNotice;
+        // Checked at start and once a day (runtime-check.json); only the build Mason manages gets a notice.
+        async Task RefreshLlamaNotice(bool force)
+        {
+            try{var check=await Task.Run(()=>LlamaRuntime.CheckDaily(Store.Root,llama.Text,force,CancellationToken.None));SetLlamaNotice(LlamaRuntime.Notice(llamaBuild,check));}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or OperationCanceledException){}
+        }
+        extraCaptures.Add(("models-llama-notice",()=>{Navigate("Models and connections");selectModelView?.Invoke(0);SetLlamaNotice(new(7240,7102,"Vulkan","b7240",new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b7240"),"vulkan"));ShowLlamaNotice();}));
         void ShowLlama()
         {
             var blocked=discovered.Where(x=>x.Format=="GGUF"&&x.Architecture.Length>0&&runtimeFacts.Loads(x.Architecture)==false).GroupBy(x=>x.Architecture).Select(g=>g.Key+" ("+string.Join(", ",g.Select(x=>ModelLibraryCard.FriendlyName(x.Name)).Distinct().Take(2))+")").ToArray();
             llamaVersion.Text=llamaBuild==null?(File.Exists(llama.Text)?"llama.cpp · version unknown":"llama.cpp isn't set up"):$"llama.cpp {(llamaBuild.Build is {} b?"b"+b:"build unknown")} · {llamaBuild.Backend}";
             llamaDetail.Text=llamaBuild==null?"Install a build below, or choose an existing llama-server.exe.":(llamaBuild.Architectures.Count>0?"Mason reads which model architectures this build can load from its library, and flags models it can't run.":"Architecture support couldn't be read from this build; it is checked when a model starts.")+(blocked.Length>0?"\nCan't load: "+string.Join("; ",blocked)+". Update to run these.":"");
-            llamaLatest.Text=llamaRelease==null?"":llamaRelease.Build>(llamaBuild?.Build??0)?$"Update available: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":$"Up to date with {llamaRelease.Tag}.";
-            if(installLlama!=null){installLlama.Visibility=llamaRelease!=null&&llamaRelease.Build>(llamaBuild?.Build??0)?Visibility.Visible:Visibility.Collapsed;installLlama.Content=llamaRelease==null?"Install":"Install "+llamaRelease.Tag;}
+            // An unknown build is never called outdated; it can still be replaced by installing the latest.
+            bool newer=LlamaRuntime.Outdated(llamaBuild?.Build,llamaRelease);
+            llamaLatest.Text=llamaRelease==null?"":newer?$"Update available: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":llamaBuild?.Build==null?$"Latest release: {llamaRelease.Tag} · published {llamaRelease.Published.LocalDateTime:d}":$"Up to date with {llamaRelease.Tag}.";
+            if(installLlama!=null){installLlama.Visibility=llamaRelease!=null&&(newer||llamaBuild?.Build==null)?Visibility.Visible:Visibility.Collapsed;installLlama.Content=llamaRelease==null?"Install":"Install "+llamaRelease.Tag;}
         }
+        // Build for: the backend the current build uses, else the one this GPU suggests; never blindly the first entry.
+        void PreselectBackend()
+        {
+            var key=File.Exists(llama.Text)?LlamaRuntime.BackendKey(llama.Text):QuickSetup.Backend(gpuSample);
+            llamaBackend.SelectedIndex=Math.Max(0,Array.IndexOf(LlamaRuntime.Backends,key));
+        }
+        string SelectedBackend()=>LlamaRuntime.Backends[Math.Max(0,llamaBackend.SelectedIndex)];
+        llamaBackend.SelectionChanged+=async(_,_)=>{if(llamaBackendChosen&&llamaRelease!=null&&llamaRelease.For(SelectedBackend())==null)await CheckLlama();};
         runtimeFactsChanged+=()=>{ShowLlama();refreshRuntimeInventory?.Invoke();};
         async Task CheckLlama()
         {
             llamaProgress.Text="Checking ggml-org/llama.cpp releases…";
-            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};llamaRelease=await LlamaRuntime.Latest(http,CancellationToken.None);llamaProgress.Text=llamaRelease==null?"No Windows release was found.":"";}
+            if(!llamaBackendChosen){llamaBackendChosen=true;PreselectBackend();}
+            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};llamaRelease=await LlamaRuntime.Latest(http,SelectedBackend(),CancellationToken.None);llamaProgress.Text=llamaRelease==null?"No Windows release has a "+LlamaRuntime.BackendLabel(SelectedBackend())+" build.":"";}
             catch(Exception e) when(e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){llamaProgress.Text="Couldn't check for updates: "+e.Message;}
-            if(gpuSample?.Adapters.Length>0&&llamaBackend.SelectedIndex<0)llamaBackend.SelectedIndex=0;
             ShowLlama();
+        }
+        // Installs a release into a fresh folder (a loaded build is never deleted), switches new starts to it, and asks
+        // whether to reload a running GGUF model on it. Returns whether the install worked.
+        async Task<bool> InstallLlama(LlamaRelease release,string backend,bool askReload)
+        {
+            if(aiOperation!=null)return false;
+            var assets=release.For(backend);
+            if(assets==null){await Notice("llama.cpp",$"{release.Tag} has no {LlamaRuntime.BackendLabel(backend)} build for Windows x64. Choose another build.");return false;}
+            var dialog=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Install llama.cpp "+release.Tag,PrimaryButtonText="Download and install",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary,
+                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the SHA-256 the release publishes before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current build stays on disk; a running model keeps using it until you reload it.",12)))};
+            if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return false;
+            var oldPath=llama.Text;var oldLabel=runtimeFacts.BuildLabel;
+            using var ct=new CancellationTokenSource();aiOperation=ct;installLlama!.IsEnabled=false;llamaNoticeUpdate.IsEnabled=false;runtimeBusy?.Invoke(true);setupStages.Set(1);
+            void Say(string message){llamaProgress.Text=message;llamaNoticeDetail.Text=message;}
+            bool installed=false;
+            try
+            {
+                using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=Timeout.InfiniteTimeSpan};
+                var path=await LlamaRuntime.Install(http,release,backend,message=>DispatcherQueue.TryEnqueue(()=>Say(message)),ct.Token);
+                llama.Text=path;Save(0);ShowLocations();await RefreshRuntimeFacts(true);setupStages.Set(3);
+                llamaProgress.Text=$"Installed {release.Tag}. New starts use it.";installed=true;
+            }
+            catch(Exception e){llamaProgress.Text=e is OperationCanceledException?"Install cancelled. Your previous runtime is unchanged.":"Install failed: "+e.Message+" Your previous runtime is unchanged.";}
+            finally{aiOperation=null;installLlama.IsEnabled=true;llamaNoticeUpdate.IsEnabled=true;runtimeBusy?.Invoke(false);ShowLlama();}
+            await RefreshLlamaNotice(true);ShowLlamaNotice();
+            if(installed&&askReload)await ReloadOnNewBuild(oldPath,oldLabel,release.Tag);
+            return installed;
+        }
+        // "Reload <model> on b<new>?": the old build stays selected for that model until the new one has served a reply.
+        async Task ReloadOnNewBuild(string oldPath,string oldLabel,string tag)
+        {
+            var served=modelServing.Running.FirstOrDefault(s=>s.Owner.IsRunning&&!ModelAdapters.UsesPython(s.Model));
+            if(served==null||aiOperation!=null)return;
+            var name=ModelLibraryCard.FriendlyName(served.Model.Name);
+            var ask=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=$"Reload {name} on {tag}?",PrimaryButtonText="Reload",CloseButtonText="Later",DefaultButton=ContentDialogButton.Primary,
+                Content=Text("It keeps running on "+oldLabel+" until you reload it. If "+tag+" can't serve it, Mason goes back to "+oldLabel+".",13)};
+            if(await ask.ShowAsync()!=ContentDialogResult.Primary)return;
+            ModelServing.LaunchRecipe? recipe=null;
+            try{var path=ModelServing.RecipePath(served.Profile.Id);if(File.Exists(path))recipe=System.Text.Json.JsonSerializer.Deserialize<ModelServing.LaunchRecipe>(await File.ReadAllTextAsync(path));}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException){}
+            recipe??=new(served.Model,true,served.Options??new(4096));
+            using var ct=new CancellationTokenSource();aiOperation=ct;
+            activity.IsOpen=true;activity.Severity=InfoBarSeverity.Informational;activity.Message=$"Reloading {name} on {tag}…";
+            async Task<ServedModel> Launch()=>await modelServing.Start(recipe.Model,settings,recipe.Gpu,Path.Combine(AppContext.BaseDirectory,"model-runtime"),ct.Token,message=>activity.Message=name+" · "+message,recipe.Options);
+            void Keep(ServedModel again)
+            {
+                var saved=Store.Read<List<AiEndpointProfile>>("ai-connections.json")??[];
+                Store.Write("ai-connections.json",saved.Where(x=>x.Id!=again.Profile.Id).Append(again.Profile).ToList());
+                aiSessionKeys[again.Profile.Id]="";ProfilesChanged();
+            }
+            try
+            {
+                modelServing.Stop(served);
+                var again=await Launch();Keep(again);
+                activity.Severity=InfoBarSeverity.Success;activity.Message=$"{name} answered on {tag}.";
+            }
+            catch(OperationCanceledException){activity.Severity=InfoBarSeverity.Warning;activity.Message="Reload cancelled. "+name+" is stopped; start it again from My models.";}
+            catch(Exception e)
+            {
+                // The new build couldn't serve it: go back to the old one for every start, and bring the model back on it.
+                llama.Text=oldPath;try{Save(0);}catch(Exception){}
+                await RefreshRuntimeFacts(true);
+                activity.Severity=InfoBarSeverity.Error;activity.Message=$"{tag} couldn't run {name}: {e.Message} Mason went back to {oldLabel}.";
+                try{var back=await Launch();Keep(back);}catch(Exception){}
+                await RefreshLlamaNotice(true);ShowLlamaNotice();
+            }
+            finally{aiOperation=null;Render();Selection();}
         }
         installLlama=Button("Install",async(_,_)=>
         {
             if(aiOperation!=null||llamaRelease is not {} release)return;
-            var backend=LlamaRuntime.Backends[Math.Max(0,llamaBackend.SelectedIndex)];
-            var assets=release.For(backend);
-            if(assets==null){await Notice("llama.cpp",$"{release.Tag} has no {LlamaRuntime.BackendLabel(backend)} build for Windows x64. Choose another build.");return;}
-            var dialog=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Install llama.cpp "+release.Tag,PrimaryButtonText="Download and install",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary,
-                Content=ScrollPage(Stack(Text(LlamaRuntime.BackendLabel(backend),15),Text(string.Join("\n",assets.Select(a=>a.Name+" · "+HubFormat.Size(a.Size))),12),Text("Source: github.com/ggml-org/llama.cpp. Each file is checked against the SHA-256 the release publishes before it is unpacked.",12),Text("Installs to "+LlamaRuntime.ManagedRoot+". Your current runtime stays on disk; running models keep using it until restarted.",12)))};
-            if(await dialog.ShowAsync()!=ContentDialogResult.Primary)return;
-            using var ct=new CancellationTokenSource();aiOperation=ct;installLlama!.IsEnabled=false;runtimeBusy?.Invoke(true);setupStages.Set(1);
-            try
-            {
-                using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=Timeout.InfiniteTimeSpan};
-                var path=await LlamaRuntime.Install(http,release,backend,message=>DispatcherQueue.TryEnqueue(()=>{llamaProgress.Text=message;}),ct.Token);
-                llama.Text=path;Save(0);ShowLocations();await RefreshRuntimeFacts(true);setupStages.Set(3);
-                llamaProgress.Text=$"Installed {release.Tag}. New starts use it; restart running GGUF models to switch.";
-            }
-            catch(Exception e){llamaProgress.Text=e is OperationCanceledException?"Install cancelled. Your previous runtime is unchanged.":"Install failed: "+e.Message+" Your previous runtime is unchanged.";}
-            finally{aiOperation=null;installLlama.IsEnabled=true;runtimeBusy?.Invoke(false);ShowLlama();}
+            await InstallLlama(release,SelectedBackend(),askReload:true);
         },true);
+        // The picker's "Update and load", the Models card and the chip's "Why?" all install the newest build for the one in use.
+        installLatestLlama=async askReload=>
+        {
+            var backend=llamaNotice?.Backend??(File.Exists(llama.Text)?LlamaRuntime.BackendKey(llama.Text):QuickSetup.Backend(gpuSample??await GpuTelemetry.Read(CancellationToken.None)));
+            LlamaRelease? release;
+            try{using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};release=await LlamaRuntime.Latest(http,backend,CancellationToken.None);}
+            catch(Exception e) when(e is IOException or HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){await Notice("llama.cpp","Couldn't reach GitHub to find the newest llama.cpp: "+e.Message);return false;}
+            if(release==null){await Notice("llama.cpp","No llama.cpp release has a "+LlamaRuntime.BackendLabel(backend)+" build for Windows yet.");return false;}
+            return await InstallLlama(release,backend,askReload);
+        };
         var llamaCard=Card(Stack(llamaVersion,llamaDetail,llamaLatest,llamaBackend,Row(Button("Check for updates",async(_,_)=>await CheckLlama()),installLlama),llamaProgress));
         bool llamaChecked=false;
         llamaCard.Loaded+=async(_,_)=>{if(llamaChecked)return;llamaChecked=true;ShowLlama();await CheckLlama();};
@@ -817,35 +943,13 @@ public sealed partial class MainWindow
         void CloseLocations(){locationOverlay.Visibility=Visibility.Collapsed;foreach(var page in pages)page.IsEnabled=true;folderTools.Focus(FocusState.Programmatic);}
         closeLocations.Click+=(_,_)=>CloseLocations();locationOverlay.KeyDown+=(_,e)=>{if(e.Key==Windows.System.VirtualKey.Escape){e.Handled=true;CloseLocations();}};
         openModelLocations=()=>{managedLocations.Text=string.Join("\n\n",CompletedDownloads().Select(j=>j.Repository+" · Managed download\n"+j.Folder+"\n"+(Directory.Exists(j.Folder)?"Included · folder found":"Unavailable")));if(managedLocations.Text.Length==0)managedLocations.Text="Verified downloads are included automatically. No managed models yet.";ShowLocations();refreshDownloadStorage?.Invoke();locationSummary.Text="Managed downloads · "+(modelDownloads?.Snapshot().Count(j=>j.State=="Ready in library")??0)+" verified bundles\n"+(lastScan.HasValue?"Last scan · "+lastScan.Value.ToLocalTime().ToString("g"):"Not scanned yet");LocationWidth();foreach(var page in pages)page.IsEnabled=false;locationOverlay.Visibility=Visibility.Visible;closeLocations.Focus(FocusState.Programmatic);};
-        // One page, five sections. The rail replaces the tabs and the separate Connections page.
-        var sections=new (string Label,string Glyph,string Subtitle)[]{
-            ("My models","",""),
-            ("Discover","","Find models on Hugging Face. Every result says which agent job it can do and whether it runs on this PC."),
-            ("Connections","","Model servers on this PC that the agent can use. Mason finds the common ones for you."),
-            ("Downloads","","Pinned, SHA-256 verified downloads. Finished models appear in My models, stopped until you start them."),
-            ("Runtimes","","The engines that run models for the agent: llama.cpp for GGUF, Transformers and the quantized runtime.")};
-        foreach(var section in sections)views.Items.Add(new ViewOption{Header=section.Label});
-        var rail=SectionRail(i=>views.SelectedIndex=i,sections.Select(s=>(s.Label,s.Glyph)).ToArray());
-        var sectionSubtitle=Muted("",13);sectionSubtitle.MaxLines=2;sectionSubtitle.TextTrimming=TextTrimming.CharacterEllipsis;
-        int Page()=>tabPages[Math.Clamp(views.SelectedIndex,0,tabPages.Length-1)];
-        FrameworkElement? libraryActions=null;
-        void Show()
-        {
-            int page=Page();rail.Select(views.SelectedIndex);
-            title.Text=sections[Math.Clamp(views.SelectedIndex,0,sections.Length-1)].Label;
-            sectionSubtitle.Text=sections[Math.Clamp(views.SelectedIndex,0,sections.Length-1)].Subtitle;
-            summary.Visibility=page==0?Visibility.Visible:Visibility.Collapsed;sectionSubtitle.Visibility=page==0?Visibility.Collapsed:Visibility.Visible;
-            if(libraryActions!=null)libraryActions.Visibility=page==0?Visibility.Visible:Visibility.Collapsed;
-            for(int i=0;i<pages.Length;i++){pages[i].Visibility=page==i?Visibility.Visible:Visibility.Collapsed;pages[i].IsEnabled=true;}
-            locationOverlay.Visibility=Visibility.Collapsed;activity.Visibility=page is 0 or 2?Visibility.Visible:Visibility.Collapsed;
-            if(page==2)_=RefreshRuntimeFacts(true);
-            if(page==5)refreshAiConnectionList?.Invoke();
-        }
-        views.SelectionChanged+=(_,_)=>Show();Show();ShowLocations();Render();Selection();
-        selectModelView=ShowView;
+        foreach(var p in pages)p.Visibility=Visibility.Collapsed;
+        // One of the earlier panels, shown over the Models page: 2 runtimes, 5 connections; -1 none (the folders panel).
+        void Classic(int index){for(int i=0;i<pages.Length;i++){pages[i].Visibility=i==index?Visibility.Visible:Visibility.Collapsed;pages[i].IsEnabled=true;}locationOverlay.Visibility=Visibility.Collapsed;if(index==2)_=RefreshRuntimeFacts(true);if(index==5)refreshAiConnectionList?.Invoke();}
+        ShowLocations();Render();Selection();
         common.Toggled+=async(_,_)=>{try{Save();}catch(Exception e){await Notice("Model locations",e.Message);}};
         embedGguf.Toggled+=async(_,_)=>{try{Save();}catch(Exception e){await Notice("Runtime setup",e.Message);}};
-        refreshModelLibrary=()=>{Render();Selection();};
+        refreshModelLibrary=()=>{Render();Selection();refreshModelsPage?.Invoke();};
         cancelScan=Button("Cancel operation",(_,_)=>{scan?.Cancel();aiOperation?.Cancel();});cancelScan.Visibility=Visibility.Collapsed;
         // G2: one-click local setup. Detect the GPU, install the matching llama.cpp build if needed, recommend the
         // best-quality coding model that fits, download it after confirmation, then start it inside Mason.
@@ -862,10 +966,19 @@ public sealed partial class MainWindow
                 var backend=QuickSetup.Backend(gpuSample);var budget=QuickSetup.BudgetGiB(gpuSample);
                 bool needRuntime=!File.Exists(llama.Text)||EmbeddedLlamaServer.Unavailable(llama.Text)?.Contains("llama-server-impl")==true;
                 LlamaRelease? release=null;
-                using(var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)})
-                    if(needRuntime){Progress("Finding the current llama.cpp release…");release=await LlamaRuntime.Latest(http,ct.Token)??throw new InvalidOperationException("No llama.cpp release for Windows was found.");}
                 Progress("Finding coding models that fit "+budget.ToString("0.0")+" GiB…");
                 var found=await modelHub.Search("coder","","GGUF",ct.Token);
+                // A build that can't run the recommended architecture counts as missing: the plan installs the newest one.
+                var architectures=found.Where(m=>m.Role==AgentRole.Implementer&&QuickSetup.Suggestible(m.Id)).Select(m=>m.Architecture).Where(a=>a.Length>0).Distinct().ToList();
+                if(!needRuntime&&architectures.Count>0&&architectures.All(a=>runtimeFacts.Loads(a)==false))needRuntime=true;
+                if(needRuntime)
+                {
+                    Progress("Finding the current llama.cpp release…");
+                    using var http=new HttpClient(new SocketsHttpHandler{AllowAutoRedirect=false}){Timeout=TimeSpan.FromSeconds(30)};
+                    release=await LlamaRuntime.Latest(http,backend,ct.Token);
+                    if(release==null&&backend!="cpu"){backend="cpu";release=await LlamaRuntime.Latest(http,backend,ct.Token);}
+                    if(release==null)throw new InvalidOperationException("No llama.cpp release for Windows was found.");
+                }
                 var picks=new List<QuickSetup.Choice>();
                 foreach(var candidate in found.Where(m=>m.Role==AgentRole.Implementer&&QuickSetup.Suggestible(m.Id)).OrderByDescending(m=>QuickSetup.Trusted(m.Id)).Take(10))
                 {
@@ -917,15 +1030,6 @@ public sealed partial class MainWindow
             catch(Exception e){activity.Severity=InfoBarSeverity.Error;activity.Title="Quick setup";activity.Message=e.Message;activity.IsOpen=true;}
             finally{if(aiOperation==ct)aiOperation=null;cancelScan!.Visibility=Visibility.Collapsed;}
         }
-        var quickSetup=IconButton("\uE945","Quick setup",async(_,_)=>await QuickSetupFlow(),true);
-        ToolTipService.SetToolTip(quickSetup,"Detect your GPU, install llama.cpp if needed, download the best coding model that fits and start it inside Mason.");
-        var headerActions=ScrollTools(Row(quickSetup,Button("Scan library",async(_,_)=>await Scan()),folderTools,Button("Find models",(_,_)=>ShowView(3)),cancelScan));
-        var header=new Grid {ColumnSpacing=12};header.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});header.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        // Header: the page name with the collection summary under it; collection actions on the right.
-        summary.Opacity = .8; summary.MaxLines = 2; summary.TextTrimming = TextTrimming.CharacterEllipsis;
-        var titleBlock = Stack(title, summary, sectionSubtitle); titleBlock.Spacing = 2; titleBlock.VerticalAlignment = VerticalAlignment.Center;
-        header.Children.Add(titleBlock); headerActions.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(headerActions,1);header.Children.Add(headerActions);
         var gpuName=Text("GPU · waiting for first reading",14);
         gpuName.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
         var gpuStats=Text("",13);
@@ -960,102 +1064,26 @@ public sealed partial class MainWindow
         var gpuFlyoutBody=Stack(Text("GPU & compute processes",20),gpuPicker,gpuProcesses,gpuDetails);
         gpuFlyoutBody.Width=360;
         gpuDetailsButton.Flyout=Fluent.Acrylic(new Flyout {Content=new ScrollViewer {Content=gpuFlyoutBody,MaxHeight=360,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}});
-        // Status band: the GPU on the left, the facts that decide what can run in the middle, details on the right.
-        gpuName.VerticalAlignment = gpuStats.VerticalAlignment = VerticalAlignment.Center;
-        gpuStats.Opacity = .8; gpuStats.MaxLines = 1; gpuStats.TextTrimming = TextTrimming.CharacterEllipsis;
-        gpuStats.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ToolTipService.SetToolTip(gpuStats, gpuStats.Text));
-        var gpuBlock = Stack(gpuName, gpuStats, gpuMemory); gpuBlock.Spacing = 4; gpuBlock.MinWidth = 260; gpuBlock.VerticalAlignment = VerticalAlignment.Center;
-        var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        var band = new Grid { ColumnSpacing = 20 };
-        foreach (var width in new[] { new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto }) band.ColumnDefinitions.Add(new() { Width = width });
-        band.Children.Add(gpuBlock); var chipScroll = ScrollTools(chips); Grid.SetColumn(chipScroll, 1); band.Children.Add(chipScroll); Grid.SetColumn(gpuDetailsButton, 2); band.Children.Add(gpuDetailsButton);
-        gpuDetailsButton.VerticalAlignment = VerticalAlignment.Center;
-        var bandSurface = BrandSurface(band, new Thickness(18, 12, 12, 12), 12);
-        // Agent readiness: what the coding agent can do right now, each line a shortcut to fix it.
-        var readiness = new StackPanel { Spacing = 4 };
-        Button ReadinessRow(Tone tone, string label, string detail, Action go)
-        {
-            var text = Stack(Text(label, 13), Muted(detail, 11)); text.Spacing = 1; ((TextBlock)text.Children[0]).FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; ((TextBlock)text.Children[1]).TextTrimming = TextTrimming.CharacterEllipsis; ((TextBlock)text.Children[1]).MaxLines = 2;
-            var grid = new Grid { ColumnSpacing = 10, Padding = new Thickness(8, 7, 8, 7) }; grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            var dot = Dot(tone); dot.VerticalAlignment = VerticalAlignment.Top; dot.Margin = new Thickness(0, 6, 0, 0); grid.Children.Add(dot); Grid.SetColumn(text, 1); grid.Children.Add(text);
-            var button = new Button { Content = grid, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), CornerRadius = new CornerRadius(RadiusSmall) };
-            button.Click += (_, _) => go(); Accessible(button, label + " · " + detail); return button;
-        }
         refreshDeclarations = () => { describedCache.Clear(); describeGeneration++; };
-        void Filter(int index) { ShowView(0); task.SelectedIndex = index; }
-        void Find(int index) { ShowView(3); discoverRole?.Invoke(index); }
-        void UpdateShell()
-        {
-            List<AiEndpointProfile> endpoints; try { endpoints = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { endpoints = []; }
-            var live = modelServing.Running.Where(s => s.Owner.IsRunning).ToArray();
-            var jobs = modelDownloads?.Snapshot() ?? [];
-            bool update = llamaRelease != null && llamaRelease.Build > (llamaBuild?.Build ?? 0);
-            rail.Entries[0].Count.Text = discovered.Length > 0 ? discovered.Length.ToString() : "";
-            rail.Entries[2].Count.Text = endpoints.Count > 0 ? endpoints.Count.ToString() : "";
-            rail.Entries[3].Count.Text = jobs.Count(j => !j.Terminal) is > 0 and var active ? active + " active" : "";
-            rail.Entries[4].Count.Text = update ? "Update" : "";
-            chips.Children.Clear();
-            chips.Children.Add(Pill(llamaBuild?.Build is { } b ? $"llama.cpp b{b}" + (update ? " · update available" : "") : File.Exists(llama.Text) ? "llama.cpp" : "llama.cpp not set up", update || llamaBuild == null ? Tone.Warn : Tone.Neutral, 12));
-            chips.Children.Add(Pill(live.Length == 0 ? "Nothing running" : $"{live.Length} running", live.Length > 0 ? Tone.Accent : Tone.Neutral, 12));
-            chips.Children.Add(Pill(Mason.Code.CodeSemanticIndex.Available ? "Code search on" : "Code search off", Mason.Code.CodeSemanticIndex.Available ? Tone.Good : Tone.Neutral, 12));
-            string Name(LocalModel m) => ModelLibraryCard.FriendlyName(m.Name);
-            var chatLive = live.FirstOrDefault(s => s.Model.Task == "Chat"); var visionLive = live.FirstOrDefault(s => s.Model.Role == AgentRole.Vision);
-            var chatConnection = endpoints.FirstOrDefault(p => p.ManagedCapability == null && p.Checks.Any(c => c.Capability == AiCapability.Chat && c.State == "Passed"));
-            // Readiness per job: the best model by its record here, then by what it declares. A model whose card says it is
-            // for something else (OCR, speech) is not counted as ready for coding; it is listed under that job instead.
-            DescribeAll();
-            var chatModels = discovered.Where(m => m.Task == "Chat" && m.Launchable).Select(m => (Model: m, About: Described(m), Record: describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)))).ToArray();
-            bool reading = chatModels.Any(x => x.About == null);
-            var codingModels = chatModels.Where(x => x.About?.Specialty == null).ToArray();
-            var imageModels = chatModels.Where(x => x.About?.Merged?.ReadsImages == true).ToArray();
-            var specialties = chatModels.Where(x => x.About?.Specialty != null).GroupBy(x => x.About!.Value.Specialty!).ToArray();
-            var bestCoding = codingModels.Where(x => x.Record is { Jobs.Coding.Runs: > 0 }).OrderByDescending(x => x.Record!.Jobs.Coding.Completed / (double)x.Record.Jobs.Coding.Runs).ThenByDescending(x => x.Record!.Jobs.Coding.Runs).FirstOrDefault();
-            var bestVisual = imageModels.Where(x => x.Record is { Jobs.Visual.Looks: > 0 }).OrderByDescending(x => x.Record!.Jobs.Visual.Looks).FirstOrDefault();
-            int coding = codingModels.Length, vision = imageModels.Length;
-            int search = discovered.Count(m => m.Role is AgentRole.CodeSearch or AgentRole.Reranker && m.Launchable), drafts = discovered.Count(m => m.Role == AgentRole.Draft);
-            readiness.Children.Clear();
-            readiness.Children.Add(ReadinessRow(chatLive != null || chatConnection != null ? Tone.Good : coding > 0 ? Tone.Accent : Tone.Warn, "Coding agent",
-                chatLive != null ? "Running · " + Name(chatLive.Model) : chatConnection != null ? "Connected · " + chatConnection.DisplayName
-                    : bestCoding.Model != null ? $"Best here · {Name(bestCoding.Model)} · completed {bestCoding.Record!.Jobs.Coding.Completed} of {bestCoding.Record.Jobs.Coding.Runs} runs"
-                    : coding > 0 ? $"{coding} {(coding == 1 ? "model" : "models")} ready to start" : "Find a coding model",
-                () => { if (coding > 0) Filter(1); else Find(1); }));
-            var visionRunning = live.FirstOrDefault(s => s.Model.Task == "Chat" && imageModels.Any(x => x.Model.Path.Equals(s.Model.Path, StringComparison.OrdinalIgnoreCase)));
-            readiness.Children.Add(ReadinessRow(visionRunning != null ? Tone.Good : vision > 0 ? Tone.Accent : Tone.Neutral, "Visual checks",
-                visionRunning != null ? "Running · " + Name(visionRunning.Model)
-                    : bestVisual.Model != null ? $"Best here · {Name(bestVisual.Model)} · looked at {bestVisual.Record!.Jobs.Visual.Looks} pages"
-                    : vision > 0 ? $"{vision} {(vision == 1 ? "model reads" : "models read")} images · not tried yet" : reading ? "Reading what each model declares…" : "No model that reads images",
-                () => { if (vision > 0) Filter(2); else Find(2); }));
-            foreach (var group in specialties)
-                readiness.Children.Add(ReadinessRow(Tone.Neutral, group.Key, $"{group.Count()} {(group.Count() == 1 ? "model" : "models")} · its card says so · not counted for coding", () => Filter(0)));
-            readiness.Children.Add(ReadinessRow(Mason.Code.CodeSemanticIndex.Available ? Tone.Good : search > 0 ? Tone.Accent : Tone.Neutral, "Code search",
-                Mason.Code.CodeSemanticIndex.Available ? "On · the agent can search by meaning" : search > 0 ? "Start an embeddings model to turn it on" : "Off · add an embeddings model",
-                () => { if (search > 0) Filter(3); else Find(3); }));
-            readiness.Children.Add(ReadinessRow(drafts > 0 ? Tone.Accent : Tone.Neutral, "Faster turns", drafts > 0 ? $"{drafts} draft {(drafts == 1 ? "model" : "models")} · attach when starting" : "Optional · add a small draft model",
-                () => { if (drafts > 0) Filter(4); else Find(4); }));
-        }
+        // The page redraws from what is known now; declarations are read in the background and redraw it again.
+        void UpdateShell() { DescribeAll(); refreshModelsPage?.Invoke(); }
         updateModelsShell = UpdateShell;
         runtimeFactsChanged += UpdateShell;
-        // Layout: section rail on the left, the selected section on the right under a shared header and status band.
-        var railLabel = Text("AGENT READINESS", 11); railLabel.CharacterSpacing = 80; railLabel.Opacity = .7; railLabel.Margin = new Thickness(8, 14, 0, 2);
-        var railDivider = new Border { Height = 1, Margin = new Thickness(8, 10, 8, 0), Opacity = .5 };
-        void Divider() => railDivider.Background = new SolidColorBrush(BrandLine(railDivider.ActualTheme == ElementTheme.Dark)); railDivider.Loaded += (_, _) => Divider(); railDivider.ActualThemeChanged += (_, _) => Divider();
-        var railBody = Stack(rail.View, railDivider, railLabel, readiness); railBody.Spacing = 2;
-        var railSurface = BrandSurface(ScrollPage(railBody), new Thickness(8, 10, 8, 10), 12);
-        libraryActions = headerActions;
-        var intro = Stack(header, bandSurface, scanProgress, activity); intro.Spacing = 12;
-        var main = Vertical(intro, host);
-        var layout = new Grid { ColumnSpacing = 16 };
-        layout.ColumnDefinitions.Add(new() { Width = new GridLength(248) }); layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        layout.Children.Add(railSurface); Grid.SetColumn(main, 1); layout.Children.Add(main);
-        layout.SizeChanged += (_, _) =>
-        {
-            bool compact = layout.ActualWidth < 1100;
-            layout.ColumnDefinitions[0].Width = new GridLength(compact ? 60 : 248); rail.Compact(compact);
-            railDivider.Visibility = railLabel.Visibility = readiness.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-            gpuStats.Visibility = layout.ActualWidth < 900 ? Visibility.Collapsed : Visibility.Visible;
-        };
-        root.ActualThemeChanged += (_, _) => { Render(); UpdateShell(); };
-        Show(); UpdateShell();
+        // The Models page: header, five tabs and their bodies (MainWindow.ModelsPage.cs). The earlier panels stay in
+        // `host` and open over the page from the tab that owns them.
+        activity.IsOpen=false;
+        var status=new StackPanel{Spacing=8,Margin=new Thickness(32,0,32,0)};status.Children.Add(llamaNoticeCard);status.Children.Add(scanProgress);status.Children.Add(activity);status.Children.Add(cancelScan);
+        void Press(Button button){if(new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button) is Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider invoke)invoke.Invoke();}
+        var layout=BuildModelsPage(new ModelsHost{
+            Models=()=>discovered,Gpu=()=>gpuSample,Profile=m=>memoryProfiles.GetValueOrDefault(m.Path),Described=Described,
+            Record=m=>describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)),Start=StartWith,Scan=Scan,LastScan=()=>lastScan,
+            AddFolder=()=>Press(add),OpenLocations=()=>openModelLocations?.Invoke(),Classic=Classic,
+            LlamaPath=()=>llama.Text,PythonPath=()=>python.Text,QuantizedPath=()=>quantizedPython.Text,ChooseLlama=()=>PickRuntime(false),
+            CheckRuntimes=async()=>{await RefreshRuntimeFacts(true);refreshModelsPage?.Invoke();},
+            SetupRuntime=i=>{selectRuntime?.Invoke(i);if(i==2&&quantizedSetup!=null)quantizedSetup.IsExpanded=true;},
+            Status=status},host);
+        root.ActualThemeChanged += (_, _) => Render();
+        UpdateShell();
         var gpuTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(5)};
         CancellationTokenSource? gpuRead=null;bool gpuClosed=false;
         async Task RefreshGpu()
@@ -1084,7 +1112,10 @@ public sealed partial class MainWindow
         });
         layout.Loaded+=async(_,_)=>{if(layout.Visibility==Visibility.Visible){gpuTimer.Start();await RefreshGpu();}};
         Closed+=(_,_)=>{gpuClosed=true;gpuTimer.Stop();gpuRead?.Cancel();};
-        layout.Loaded+=async(_,_)=>{if(scanned)return;scanned=true;await RefreshRuntimeFacts();await Scan();};
+        layout.Loaded+=async(_,_)=>{if(scanned)return;scanned=true;await RefreshRuntimeFacts();_=RefreshLlamaNotice(false);await Scan();};
+        // The llama.cpp check is due once a day; looking every hour keeps a long-running window current.
+        var llamaNoticeTimer=new DispatcherTimer{Interval=TimeSpan.FromHours(1)};llamaNoticeTimer.Tick+=async(_,_)=>await RefreshLlamaNotice(false);llamaNoticeTimer.Start();Closed+=(_,_)=>llamaNoticeTimer.Stop();
+        RuntimeNoticeChanged+=UpdateShell;
         root.Unloaded+=(_,_)=>{scan?.Cancel();modelServing.Dispose();};
         return layout;
     }

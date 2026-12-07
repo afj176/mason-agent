@@ -7,6 +7,54 @@ using System.Text.Json;
 namespace Mason;
 
 public enum AiCapability { Models, Chat, Embeddings, Reranking }
+/// <summary>Stages of a model start. Loading covers "listed" and "/health is 200"; Checking is the warm-up reply.</summary>
+public enum ModelStartupPhase { Inspecting, Loading, Checking, Ready }
+
+/// <summary>A model start that failed, with the reason in plain words. The log and, for llama.cpp's "unknown model
+/// architecture", the architecture travel with it so the UI can offer the right next step.</summary>
+public sealed class ModelLoadException(string reason, string? log = null, string? architecture = null) : InvalidOperationException(reason)
+{
+    public string? Log => log;
+    public string? Architecture => architecture;
+}
+
+/// <summary>Reads a loading server's log: its load percent when it prints one, and the plain reason when it stops.</summary>
+public static partial class ModelLoadLog
+{
+    /// <summary>The newest "NN%" on a loading line, else null (most llama.cpp builds print no percent).</summary>
+    public static int? Percent(string tail)
+    {
+        int? found = null;
+        foreach (System.Text.RegularExpressions.Match m in PercentPattern().Matches(tail))
+            if (int.TryParse(m.Groups[1].Value, out var n) && n is >= 0 and <= 100) found = n;
+        return found;
+    }
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?im)^[^\n]*(?:load|progress|tensor)[^\n%]*?\b(\d{1,3})(?:\.\d+)?\s?%")] private static partial System.Text.RegularExpressions.Regex PercentPattern();
+
+    /// <summary>
+    /// The reason a load stopped, in plain words: an architecture this build can't run, not enough GPU memory (with the
+    /// sizes when the log names them), or the last line llama.cpp wrote.
+    /// </summary>
+    public static string Plain(string tail, double? freeGiB = null)
+    {
+        if (ModelCompatibility.UnknownArchitecture(tail) is { } architecture) return ModelCompatibility.CantRun(architecture);
+        var lines = tail.Replace("\r", "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+        if (lines.Any(l => OutOfMemory().IsMatch(l)))
+        {
+            double? need = null;
+            foreach (var l in lines) if (Allocation().Match(l) is { Success: true } a && double.TryParse(a.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var mib)) need = Math.Max(need ?? 0, mib / 1024);
+            return need is { } n && freeGiB is { } f ? $"Not enough GPU memory: needs {Math.Ceiling(n):0} GB, {Math.Floor(f):0} GB free"
+                : need is { } only ? $"Not enough GPU memory: needs {Math.Ceiling(only):0} GB" : "Not enough GPU memory to load this model";
+        }
+        var last = lines.LastOrDefault(l => Problem().IsMatch(l)) ?? lines.LastOrDefault();
+        if (last == null) return "llama.cpp stopped while loading before it wrote anything";
+        if (last.Length > 240) last = last[..240] + "…";
+        return "llama.cpp stopped while loading: " + last;
+    }
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?i)out of memory|failed to allocate .*buffer|cudaMalloc failed|ErrorOutOfDeviceMemory")] private static partial System.Text.RegularExpressions.Regex OutOfMemory();
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?i)allocat\w*\s+([0-9]+(?:\.[0-9]+)?)\s*MiB")] private static partial System.Text.RegularExpressions.Regex Allocation();
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?i)error|failed|invalid|fatal|exception|unable|cannot|can't")] private static partial System.Text.RegularExpressions.Regex Problem();
+}
 public sealed record AiCheck(AiCapability Capability, string State, string Detail, DateTimeOffset At, string[]? Models = null)
 {
     /// <summary>The words for a check's state. A passed check only proves one tiny request worked, so it reads "Server answered".</summary>
@@ -193,6 +241,89 @@ public sealed partial class LocalAiClient : IDisposable
         catch (HttpRequestException) { return new(capability, "Unreachable", "Could not complete a connection to the local endpoint. Check its address, TLS and server state.", DateTimeOffset.UtcNow); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or InvalidDataException or FormatException or OverflowException or IndexOutOfRangeException)
         { return new(capability, "Invalid response", "The response did not match the expected capability format, or exceeded the response limit.", DateTimeOffset.UtcNow); }
+    }
+
+    /// <summary>
+    /// "Loaded means ready": waits until the server lists <c>profile.Model</c>, then until GET /health answers 200 (503 is
+    /// still loading; 404, 405 or 501 is an older server without it), then sends one warm-up request ("Reply with OK.",
+    /// 8 tokens) and retries it on 503, timeouts and dropped connections until <paramref name="ct"/> ends. Only a real
+    /// answer returns. <paramref name="stopped"/> is asked between tries and gives the reason when the server has died.
+    /// </summary>
+    public async Task<(AiCheck Listing, AiCheck Reply)> WaitUntilReady(AiEndpointProfile profile, AiCapability capability, Func<string?> stopped, Action<ModelStartupPhase>? phase, CancellationToken ct, TimeSpan? poll = null)
+    {
+        var wait = poll ?? TimeSpan.FromMilliseconds(750);
+        var endpoint = ValidateEndpoint(profile.Endpoint);
+        void Alive() { ct.ThrowIfCancellationRequested(); if (stopped() is { } reason) throw new ModelLoadException(reason); }
+        AiCheck listing;
+        while (true)
+        {
+            Alive();
+            listing = await Check(profile, AiCapability.Models, "", ct);
+            if (listing.State == "Passed" && listing.Models?.Contains(profile.Model, StringComparer.Ordinal) == true) break;
+            await Task.Delay(wait, ct);
+        }
+        while (true)
+        {
+            Alive();
+            var health = await Health(endpoint, ct);
+            if (health is 200 or 404 or 405 or 501) break;
+            await Task.Delay(wait, ct);
+        }
+        phase?.Invoke(ModelStartupPhase.Checking);
+        while (true)
+        {
+            Alive();
+            var (passed, detail, retry) = await WarmUp(profile, capability, endpoint, ct);
+            if (passed) return (listing, new AiCheck(capability, "Passed", detail, DateTimeOffset.UtcNow));
+            if (!retry) throw new ModelLoadException(detail);
+            await Task.Delay(wait, ct);
+        }
+    }
+
+    /// <summary>GET /health: the status code, or null when the server can't be reached yet.</summary>
+    async Task<int?> Health(Uri endpoint, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        try
+        {
+            using var response = await http.GetAsync(new Uri(endpoint, "health"), HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            return (int)response.StatusCode;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (HttpRequestException) { return null; }
+    }
+
+    /// <summary>One warm-up request. A 503, a timeout or a dropped connection may be retried; any other failure may not.</summary>
+    async Task<(bool Passed, string Detail, bool Retry)> WarmUp(AiEndpointProfile profile, AiCapability capability, Uri endpoint, CancellationToken ct)
+    {
+        var path = capability switch { AiCapability.Embeddings => "v1/embeddings", AiCapability.Reranking => "v1/rerank", _ => "v1/chat/completions" };
+        object body = capability switch
+        {
+            AiCapability.Embeddings => new { model = profile.Model, input = new[] { "int add(int a, int b) => a + b;", "Return the sum of two integers." } },
+            AiCapability.Reranking => new { model = profile.Model, query = "Where are two numbers added?", documents = new[] { "int add(int a, int b) => a + b;", "void Log(string message) => Console.WriteLine(message);" } },
+            _ => new { model = profile.Model, messages = new[] { new { role = "user", content = "Reply with OK." } }, max_tokens = 8, stream = false, temperature = 0, chat_template_kwargs = new { enable_thinking = false }, reasoning_effort = "none" }
+        };
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct); timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, path)) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if ((int)response.StatusCode == 503) return (false, "The server is still loading the model.", true);
+            if (!response.IsSuccessStatusCode) return (false, $"The server answered HTTP {(int)response.StatusCode} to its first test reply.", false);
+            var bytes = await response.Content.ReadAsByteArrayAsync(timeout.Token);
+            if (bytes.Length > MaxBytes) return (false, "The server's first reply was larger than a test reply can be.", false);
+            using var json = JsonDocument.Parse(bytes);
+            // A chat reply counts once it has a choice; a thinking model may spend all 8 tokens before any text.
+            if (capability is AiCapability.Chat or AiCapability.Models)
+                return json.RootElement.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0
+                    ? (true, "Answered a short test reply. No user content was included.", false)
+                    : (false, "The server's first reply had no answer in it.", false);
+            return (true, ValidateResponse(capability, json.RootElement), false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (false, "The first test reply took longer than a minute.", true); }
+        catch (HttpRequestException) { return (false, "The server dropped the connection during its first test reply.", true); }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or InvalidDataException or FormatException or IndexOutOfRangeException)
+        { return (false, "The server's first reply wasn't in the expected format.", false); }
     }
 
     static string ValidateResponse(AiCapability capability, JsonElement root)

@@ -155,6 +155,7 @@ internal sealed partial class Interactive
         var cached = CodeUpdates.Load(host);
         if (CodeUpdates.Newer(cached, CodeUpdates.CurrentVersion()) is { } latest) Term.Line("  " + Term.Paint(Term.Dim, "Mason " + latest + " is available: " + cached.Url));
         _ = Task.Run(() => CodeUpdates.Check(host));
+        RuntimeNotice();
     }
     static void NoModelHelp()
     {
@@ -694,7 +695,7 @@ internal sealed partial class Interactive
                 return true;
             case "/tools": await Tools(rest); return true;
             case "/access": Access(rest); return true;
-            case "/update": Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion())); return true;
+            case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
@@ -757,7 +758,7 @@ internal sealed partial class Interactive
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/model [number|name]", "List running and saved connections, or switch model"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),

@@ -195,12 +195,36 @@ public sealed partial class LocalAiClient
             throw new ArgumentException("The request exceeds the application's 400-message / 4 Mi-character resource bound or contains an invalid message. Nothing is silently removed. The model's token context is checked separately when available.");
     }
 
+    /// <summary>How long chat and agent requests wait for a server that answers 503 "Loading model".</summary>
+    public static TimeSpan LoadingWait { get; set; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Sends a request, and while the server answers 503 (llama.cpp's "Loading model") sends it again every two seconds
+    /// for up to <see cref="LoadingWait"/>, so a message sent while a model loads waits instead of failing.
+    /// </summary>
+    async Task<HttpResponseMessage> SendWhileLoading(Func<HttpRequestMessage> build, CancellationToken ct)
+    {
+        var until = DateTime.UtcNow + LoadingWait;
+        while (true)
+        {
+            using var request = build();
+            var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (response.StatusCode != System.Net.HttpStatusCode.ServiceUnavailable || DateTime.UtcNow >= until) return response;
+            response.Dispose();
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        }
+    }
+
     async Task<JsonDocument?> ChatJson(AiEndpointProfile profile, string key, string path, object? body, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, new Uri(ValidateEndpoint(profile.Endpoint), path));
-        if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        HttpRequestMessage Request()
+        {
+            var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, new Uri(ValidateEndpoint(profile.Endpoint), path));
+            if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            return request;
+        }
+        using var response = await SendWhileLoading(Request, ct);
         if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed or System.Net.HttpStatusCode.NotImplemented) return null;
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(ct); using var buffer = new MemoryStream(); var chunk = new byte[8192];
@@ -290,10 +314,14 @@ public sealed partial class LocalAiClient
         options ??= new(); options.Validate(); ValidateChatMessages(messages);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromMinutes(options.TimeoutMinutes));
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "v1/chat/completions"));
-        if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         var body = JsonSerializer.Serialize(options.Body(profile, messages, maxTokens, server?.Llama == true, server?.RestrictedTextAdapter == true));
-        request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+        HttpRequestMessage Request()
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "v1/chat/completions"));
+            if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            return request;
+        }
         var trace = TraceSink.Value;
         var captured = trace == null ? null : new StringBuilder();
         void Record(string receipt)
@@ -304,7 +332,7 @@ public sealed partial class LocalAiClient
         var requestClock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            using var response = await SendWhileLoading(Request, timeout.Token);
             if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."));
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                 throw new InvalidDataException("The endpoint did not return an event stream.");

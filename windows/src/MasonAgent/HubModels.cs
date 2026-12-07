@@ -147,6 +147,9 @@ public sealed class HubClient : IDisposable
         }
         return await List((query.Length == 0 ? "" : "&search=" + Uri.EscapeDataString(query)) + Filters(), sort, ct).ConfigureAwait(false);
     }
+    /// <summary>Picks for this PC: one publisher's 20 most-downloaded GGUF repositories (ModelsPage.PickQuery).</summary>
+    public async Task<HubModel[]> ByPublisher(string publisher, CancellationToken ct) =>
+        await List("&author=" + Uri.EscapeDataString(publisher) + "&filter=gguf", "downloads", ct, 20).ConfigureAwait(false);
     /// <summary>Landing lists: what is trending for one agent job.</summary>
     public Task<HubModel[]> Trending(string pipelineTag, CancellationToken ct, string filter = "") =>
         List((pipelineTag.Length == 0 ? "" : "&pipeline_tag=" + Uri.EscapeDataString(pipelineTag)) + (filter.Length == 0 ? "" : "&filter=" + Uri.EscapeDataString(filter)), "trendingScore", ct, 24);
