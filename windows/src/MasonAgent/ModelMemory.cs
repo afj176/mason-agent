@@ -9,6 +9,8 @@ public sealed record ModelLaunchOptions(int ContextTokens=2048)
     public string? DraftPath {get;init;}
     /// <summary>Optional GGUF LoRA adapter applied on top of the base weights.</summary>
     public string? LoraPath {get;init;}
+    /// <summary>Whether the model may think before answering (llama-server --reasoning auto) or not (off).</summary>
+    public bool Thinking {get;init;}=true;
     public void Validate()
     {
         if(ContextTokens < 64)throw new ArgumentException("Choose a whole context window of at least 64 tokens, within the model's declared capacity.");

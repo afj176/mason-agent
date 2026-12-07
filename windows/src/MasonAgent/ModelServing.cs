@@ -75,7 +75,7 @@ public sealed class ModelServing : IDisposable
             // Embeddings and reranking batch whole inputs; the batch must cover the context.
             if(model.Task=="Embeddings")return [..common,"--embeddings","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
             if(model.Task=="Reranking")return [..common,"--reranking","-b",options.ContextTokens.ToString(),"-ub",options.ContextTokens.ToString()];
-            common.AddRange(new[] { "-b", "256", "-ub", "128", "--reasoning", "auto" });
+            common.AddRange(new[] { "-b", "256", "-ub", "128", "--reasoning", options.Thinking ? "auto" : "off" });
             if(options.DraftPath is {} draft)
             {
                 var head=GgufHeader.TryRead(draft)?.Architecture??"";

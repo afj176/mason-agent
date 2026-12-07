@@ -2,6 +2,7 @@
 #include "acceptance.hpp"
 #include "browser.hpp"
 #include "derived.hpp"
+#include "keep.hpp"
 #include "abilities.hpp"
 #include "model_memory.hpp"
 #include "navigation.hpp"
@@ -894,9 +895,20 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         });
+        const size_t turns_before = session.turns.size();
         run_turn(session, input, turn);
         finished.store(true);
         relay.join();
+        if (session.turns.size() > turns_before) {
+            Turn& ran = session.turns.back();
+            ran.finished = now_iso();
+            // "Also commit after each run" (docs/design/thread-first.md §5): a run that changed files and completed.
+            if (!ran.changes.empty() && session.state == "Completed" && keep::commits(session, store_.home())) {
+                const keep::Outcome committed = keep::commit(session, store_.home(), ran);
+                if (!committed.message.empty()) emit_({AgentEvent::Kind::Status, committed.message, {}});
+            }
+            store_.save(session);
+        }
 
         const bool stopping = is_cancelled(cancel);
         bool continuing = false, steering = false;
@@ -1141,6 +1153,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     Turn turn;
     turn.request = input;
     turn.first_activity = session.activities.size();
+    turn.started = now_iso();
     session.turns.push_back(std::move(turn));
     session.state = "Running";
     session.detail.clear();

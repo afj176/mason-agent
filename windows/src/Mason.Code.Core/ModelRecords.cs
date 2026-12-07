@@ -14,6 +14,8 @@ public sealed class ModelJobRecords
     public VisualJobRecord Visual { get; set; } = new();
     public ComputerUseJobRecord ComputerUse { get; set; } = new();
     public HelperJobRecord Helper { get; set; } = new();
+    /// <summary>Mason's coding test (shared/model-test): the latest result and how many runs, or null when never tested.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TestRecord? Test { get; set; }
 }
 public sealed class ToolRecord { public int Ok { get; set; } public int Failed { get; set; } }
 public sealed class ContextRecord
@@ -27,6 +29,21 @@ public sealed class ContextRecord
     public int Compactions { get; set; }
     public int RanOutOfRoom { get; set; }
 }
+/// <summary>Mason's coding test (shared/model-test): how many times it ran and the latest result. The same JSON shape on
+/// every platform: {"runs","finished","seconds","toolsRight","toolsWrong","toolsFixed","passing","of","tokensPerSecond","at"}.</summary>
+public sealed class TestRecord
+{
+    public int Runs { get; set; }
+    public bool Finished { get; set; }
+    public double Seconds { get; set; }
+    public int ToolsRight { get; set; }
+    public int ToolsWrong { get; set; }
+    public int ToolsFixed { get; set; }
+    public int Passing { get; set; }
+    public int Of { get; set; } = 4;
+    public double? TokensPerSecond { get; set; }
+    public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
+}
 public sealed class ModelRecord
 {
     public string Name { get; set; } = "";
@@ -35,7 +52,7 @@ public sealed class ModelRecord
     public Dictionary<string, int> Caught { get; set; } = [];
     public Dictionary<string, ContextRecord> Contexts { get; set; } = [];
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
-    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0;
+    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
 /// <summary>One row of the image-model chooser. Local means a library file that "Use" starts first.</summary>
@@ -312,6 +329,18 @@ public static class ModelRecords
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
     }
+
+    /// <summary>Records one coding-test result: the run count goes up by one and the other fields become this run's.</summary>
+    public static ModelRecord RecordTest(string dataRoot, string key, string name, TestRecord result) =>
+        Change(dataRoot, key, name, record =>
+        {
+            int runs = (record.Jobs.Test?.Runs ?? 0) + 1;
+            record.Jobs.Test = new()
+            {
+                Runs = runs, Finished = result.Finished, Seconds = Math.Round(result.Seconds, 1), ToolsRight = result.ToolsRight, ToolsWrong = result.ToolsWrong,
+                ToolsFixed = result.ToolsFixed, Passing = result.Passing, Of = result.Of, TokensPerSecond = result.TokensPerSecond is { } t ? Math.Round(t, 1) : null, At = result.At
+            };
+        });
 
     // ---- words shown for a record ---------------------------------------------------------------------------------
 

@@ -403,6 +403,7 @@ public final class Agent {
         var peakPrompt = 0
         func end(_ code: String, _ session: inout Session) {
             session.ending = RunEnding(code: code, kept: session.turns.count > turnsBefore ? Agent.keptFiles(session.turns[session.turns.count - 1]) : 0)
+            if session.turns.count > turnsBefore { session.turns[session.turns.count - 1].finished = Date() }
         }
         guard let workspace = try? Workspace(path: session.workspace) else {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
@@ -452,7 +453,9 @@ public final class Agent {
         let prepared = Customization.prepare(home: home, session: session, input: input)
         session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared))
         session.pendingNote = nil
-        session.turns.append(Turn(request: input, firstActivity: session.activities.count))
+        var started = Turn(request: input, firstActivity: session.activities.count)
+        started.started = Date()
+        session.turns.append(started)
         session.state = "Running"; session.detail = ""
         persist(session)
         // A test proof that was stopped while the original code was back is put back first; then, when the project has
@@ -742,7 +745,7 @@ public final class Agent {
                         session.detail = "Completed · \(files) \(files == 1 ? "file" : "files") changed · proven by \(proven) \(proven == 1 ? "test" : "tests")"
                     }
                 }
-                end(Agent.finishedCode(turn), &session)
+                end(Agent.finishedCode(turn, activities: Array(session.activities[min(turn.firstActivity, session.activities.count)...])), &session)
             } else if let blocked {
                 session.state = "Stopped"; session.detail = String(blocked.prefix(600))
                 end("blocked", &session)
@@ -765,6 +768,20 @@ public final class Agent {
         }
         // A tool call without a result would make the next request invalid for the model, so close any that were cut short.
         Agent.closeOpenCalls(&session)
+        // Also commit after each run: what this run changed and still has, in the project's Git repository.
+        if helperScope == nil, session.commitAfterRun == true, session.background == nil, session.turns.count > turnsBefore,
+           let turn = session.turns.last, Agent.keptFiles(turn) > 0, let workspace = try? Workspace(path: session.workspace) {
+            let paths = turn.changes.map { $0.path }
+            do {
+                if let said = try await Keeping.commit(workspace, paths: paths, message: turn.request) {
+                    session.detail = session.detail.isEmpty ? said : session.detail + " " + said
+                    emit(.status(said))
+                }
+            } catch {
+                let said = (error as? MasonError)?.description ?? error.localizedDescription
+                session.detail = session.detail.isEmpty ? said : session.detail + " " + said
+            }
+        }
         persist(session)
         // The model's track record learns from every run.
         if session.turns.count > turnsBefore, helperScope == nil {
@@ -890,11 +907,14 @@ public final class Agent {
         }.count
     }
 
-    /// A request the model finished is done, unless what Mason checked failed or could not be checked.
-    static func finishedCode(_ turn: Turn) -> String {
+    /// A request the model finished is done, unless something Mason checked failed (docs/design/thread-first.md §4).
+    /// A requirement with no automatic check, or a check that could not run here, is for you to try: it never makes a
+    /// request need verification on its own. `activities` are the request's own calls, so a failing page check counts.
+    static func finishedCode(_ turn: Turn, activities: [Activity] = []) -> String {
         if let proof = turn.testProof, !proof.blocking.isEmpty { return "unverified" }
-        if let receipt = turn.verification, receipt.verdict != .passed, receipt.verdict != .fixed { return "unverified" }
-        if let receipt = turn.checks, !receipt.passed || (!receipt.results.isEmpty && !receipt.results.contains(where: { $0.state != "notRun" })) { return "unverified" }
+        if let receipt = turn.verification, [.regression, .failed].contains(receipt.verdict) { return "unverified" }
+        if let receipt = turn.checks, !receipt.passed { return "unverified" }
+        if RunCard.pageRows(activities).contains(where: { $0.mark == .failed }) { return "unverified" }
         return "done"
     }
 
@@ -919,6 +939,7 @@ public final class Agent {
         let subject = Agent.subject(of: call, arguments: arguments)
         rejectedPath = false
         var activity = Activity(tool: call.name, subject: subject, state: .running, result: "")
+        if call.name == "check_page" { activity.clicked = Agent.clickedLabels(text("steps_json")) }
         session.activities.append(activity)
         emit(.activityStarted(activity))
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
@@ -1063,6 +1084,13 @@ public final class Agent {
         }
     }
 
+    /// The labels a check_page call's steps click, in order; nil when it clicks nothing.
+    static func clickedLabels(_ steps: String?) -> [String]? {
+        guard let steps, let list = try? JSONSerialization.jsonObject(with: Data(steps.utf8)) as? [[String: Any]] else { return nil }
+        let labels = list.filter { ($0["action"] as? String) == "click" }.compactMap { ($0["text"] as? String) ?? ($0["selector"] as? String) }
+        return labels.isEmpty ? nil : labels
+    }
+
     /// Asks the user unless a saved project rule already allows it.
     func allowed(_ request: ApprovalRequest, session: inout Session) async -> Bool {
         if ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace).allows(tool: request.tool, subject: request.subject) { return true }
@@ -1120,10 +1148,19 @@ public final class Agent {
     /// A file changed again since is left alone and reported.
     public static func undoLatest(_ session: inout Session, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
         guard let index = session.turns.lastIndex(where: { !$0.changes.isEmpty && $0.undone == redo }) else { return nil }
+        return try undoRun(&session, turn: session.turns[index].id, store: store, redo: redo)
+    }
+
+    /// UndoRun(turn): puts back every file one request changed (or, with `redo`, reapplies them), as the result card's
+    /// Undo run does. A file the user already undid on its own is not touched again; a file changed since is left alone.
+    public static func undoRun(_ session: inout Session, turn: UUID, store: SessionStore, redo: Bool = false) throws -> UndoResult? {
+        guard let index = session.turns.firstIndex(where: { $0.id == turn }), !session.turns[index].changes.isEmpty, session.turns[index].undone == redo else { return nil }
         let workspace = try Workspace(path: session.workspace)
         let blobs = BlobStore(home: store.folder.deletingLastPathComponent())
         var result = UndoResult()
+        let undoneAlone = Set((session.decisions ?? []).filter { $0.turn == turn && $0.state == Keeping.State.undone.rawValue }.map(\.path))
         for change in session.turns[index].changes {
+            if !redo, undoneAlone.contains(change.path) { result.restored.append(change.path); continue }
             // nil means "the file does not exist" on that side, so errors are kept apart from nil here.
             let before: Data?, after: Data?, current: Data?
             do { before = try change.beforeBytes(blobs); after = try change.afterBytes(blobs); current = try workspace.data(change.path) }
@@ -1135,6 +1172,9 @@ public final class Agent {
             result.restored.append(change.path)
         }
         session.turns[index].undone = !redo
+        // Reapplied files are to decide again; undone ones need no decision.
+        let paths = Set(session.turns[index].changes.map(\.path))
+        session.decisions = session.decisions?.filter { !($0.turn == turn && paths.contains($0.path)) }
         let note = redo ? "The user reapplied the changes of an earlier request." : "The user undid the file changes of the request \"\(session.turns[index].request.prefix(200))\"."
         session.pendingNote = note + " Read affected files again before relying on what you saw earlier."
         try store.save(session)

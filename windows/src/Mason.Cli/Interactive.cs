@@ -722,7 +722,7 @@ internal sealed partial class Interactive
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/model [number|name]", "List running and saved connections, or switch model"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),

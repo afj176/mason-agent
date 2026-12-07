@@ -55,7 +55,7 @@ public sealed partial class MainWindow
         var views=new ViewSwitcher {UseSegments=true};
         // Tabs map to pages: My models (library and running), Discover, Downloads, Runtimes.
         int[] tabPages={0,3,5,4,2};
-        void ShowView(int page)=>views.SelectedIndex=Math.Max(0,Array.IndexOf(tabPages,page==1?0:page));
+        void ShowView(int page)=>selectModelView?.Invoke(page);
         var title = Heading("My models",28);
         var caption = Text("Your local AI, ready for work. Choose a model to see what it can do.",14);
         var summary = Text("Ready to discover your local collection.",13);
@@ -195,7 +195,7 @@ public sealed partial class MainWindow
         }
         var draftChoice=new ComboBox{Header="Draft model · faster agent turns",HorizontalAlignment=HorizontalAlignment.Stretch};
         var adapterChoice=new ComboBox{Header="Adapter · fine-tuned behaviour",HorizontalAlignment=HorizontalAlignment.Stretch};
-        LocalModel?[] draftOptions=[],adapterOptions=[];
+        LocalModel?[] draftOptions=[],adapterOptions=[];bool startThinking=true;
         Accessible(draftChoice,"Draft model for speculative decoding");Accessible(adapterChoice,"LoRA adapter to load on this model");
         var collectionStatus=Text("",12);
         var noMatchesTitle=Text("No models match",21);var noMatchesHelp=Text("Try a different name or capability, or clear your filters.",14);
@@ -557,7 +557,7 @@ public sealed partial class MainWindow
                 // Starting a model is a read of runtime selection, never a settings write.
                 var launchSettings = settings;
                 var draft=draftChoice.SelectedIndex>0?draftOptions[draftChoice.SelectedIndex]:null;var adapter=adapterChoice.SelectedIndex>0?adapterOptions[adapterChoice.SelectedIndex]:null;
-                var launchOptions = new ModelLaunchOptions(Context()){DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null};
+                var launchOptions = new ModelLaunchOptions(Context()){DraftPath=draft?.Path,LoraPath=adapter?.Format=="GGUF"?adapter.Path:null,Thinking=startThinking};
                 if(adapter!=null&&adapter.Format!="GGUF")m=m with{AdapterPath=adapter.Path};
                 Task<ServedModel> StartOnDevice(bool gpu) => modelServing.Start(
                     m, launchSettings, gpu, Path.Combine(AppContext.BaseDirectory, "model-runtime"), ct.Token,
@@ -603,6 +603,20 @@ public sealed partial class MainWindow
             ladder.Select(suggested.Context,false);device.SelectedIndex=suggested.Gpu?0:1;
             return (await StartSelected())?.Profile;
         };
+        // The Models page's Load, Reload with changes and coding test: a context, the graphics card or not, thinking, a draft.
+        async Task<AiEndpointProfile?> StartWith(LocalModel m,int? context,bool? gpu,bool thinking,string? draftPath)
+        {
+            if(aiOperation!=null)return null;
+            search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;Render();
+            list.SelectedItem=(list.ItemsSource as IEnumerable<LibraryEntry>)?.FirstOrDefault(e=>e.File?.Model.Path.Equals(m.Path,StringComparison.OrdinalIgnoreCase)==true);
+            if(list.SelectedItem==null)return null;
+            Selection();
+            var suggested=ModelMemory.Recommend(memoryProfiles.GetValueOrDefault(m.Path),gpuSample,describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)));
+            ladder.Select(context??suggested.Context,false);device.SelectedIndex=(gpu??suggested.Gpu)?0:1;
+            draftChoice.SelectedIndex=draftPath==null?(draftOptions.Length>0?0:-1):Math.Max(0,Array.FindIndex(draftOptions,d=>d?.Path.Equals(draftPath,StringComparison.OrdinalIgnoreCase)==true));
+            startThinking=thinking;
+            try{return (await StartSelected())?.Profile;}finally{startThinking=true;refreshModelsPage?.Invoke();}
+        }
         var library=new Grid { ColumnSpacing=12,RowSpacing=12 };
         library.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});library.RowDefinitions.Add(new(){Height=new GridLength(0)});
         library.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});library.ColumnDefinitions.Add(new(){Width=new GridLength(370)});
@@ -929,35 +943,13 @@ public sealed partial class MainWindow
         void CloseLocations(){locationOverlay.Visibility=Visibility.Collapsed;foreach(var page in pages)page.IsEnabled=true;folderTools.Focus(FocusState.Programmatic);}
         closeLocations.Click+=(_,_)=>CloseLocations();locationOverlay.KeyDown+=(_,e)=>{if(e.Key==Windows.System.VirtualKey.Escape){e.Handled=true;CloseLocations();}};
         openModelLocations=()=>{managedLocations.Text=string.Join("\n\n",CompletedDownloads().Select(j=>j.Repository+" · Managed download\n"+j.Folder+"\n"+(Directory.Exists(j.Folder)?"Included · folder found":"Unavailable")));if(managedLocations.Text.Length==0)managedLocations.Text="Verified downloads are included automatically. No managed models yet.";ShowLocations();refreshDownloadStorage?.Invoke();locationSummary.Text="Managed downloads · "+(modelDownloads?.Snapshot().Count(j=>j.State=="Ready in library")??0)+" verified bundles\n"+(lastScan.HasValue?"Last scan · "+lastScan.Value.ToLocalTime().ToString("g"):"Not scanned yet");LocationWidth();foreach(var page in pages)page.IsEnabled=false;locationOverlay.Visibility=Visibility.Visible;closeLocations.Focus(FocusState.Programmatic);};
-        // One page, five sections. The rail replaces the tabs and the separate Connections page.
-        var sections=new (string Label,string Glyph,string Subtitle)[]{
-            ("My models","",""),
-            ("Discover","","Find models on Hugging Face. Every result says which agent job it can do and whether it runs on this PC."),
-            ("Connections","","Model servers on this PC that the agent can use. Mason finds the common ones for you."),
-            ("Downloads","","Pinned, SHA-256 verified downloads. Finished models appear in My models, stopped until you start them."),
-            ("Runtimes","","The engines that run models for the agent: llama.cpp for GGUF, Transformers and the quantized runtime.")};
-        foreach(var section in sections)views.Items.Add(new ViewOption{Header=section.Label});
-        var rail=SectionRail(i=>views.SelectedIndex=i,sections.Select(s=>(s.Label,s.Glyph)).ToArray());
-        var sectionSubtitle=Muted("",13);sectionSubtitle.MaxLines=2;sectionSubtitle.TextTrimming=TextTrimming.CharacterEllipsis;
-        int Page()=>tabPages[Math.Clamp(views.SelectedIndex,0,tabPages.Length-1)];
-        FrameworkElement? libraryActions=null;
-        void Show()
-        {
-            int page=Page();rail.Select(views.SelectedIndex);
-            title.Text=sections[Math.Clamp(views.SelectedIndex,0,sections.Length-1)].Label;
-            sectionSubtitle.Text=sections[Math.Clamp(views.SelectedIndex,0,sections.Length-1)].Subtitle;
-            summary.Visibility=page==0?Visibility.Visible:Visibility.Collapsed;sectionSubtitle.Visibility=page==0?Visibility.Collapsed:Visibility.Visible;
-            if(libraryActions!=null)libraryActions.Visibility=page==0?Visibility.Visible:Visibility.Collapsed;
-            for(int i=0;i<pages.Length;i++){pages[i].Visibility=page==i?Visibility.Visible:Visibility.Collapsed;pages[i].IsEnabled=true;}
-            locationOverlay.Visibility=Visibility.Collapsed;activity.Visibility=page is 0 or 2?Visibility.Visible:Visibility.Collapsed;
-            if(page==2)_=RefreshRuntimeFacts(true);
-            if(page==5)refreshAiConnectionList?.Invoke();
-        }
-        views.SelectionChanged+=(_,_)=>Show();Show();ShowLocations();Render();Selection();
-        selectModelView=ShowView;
+        foreach(var p in pages)p.Visibility=Visibility.Collapsed;
+        // One of the earlier panels, shown over the Models page: 2 runtimes, 5 connections; -1 none (the folders panel).
+        void Classic(int index){for(int i=0;i<pages.Length;i++){pages[i].Visibility=i==index?Visibility.Visible:Visibility.Collapsed;pages[i].IsEnabled=true;}locationOverlay.Visibility=Visibility.Collapsed;if(index==2)_=RefreshRuntimeFacts(true);if(index==5)refreshAiConnectionList?.Invoke();}
+        ShowLocations();Render();Selection();
         common.Toggled+=async(_,_)=>{try{Save();}catch(Exception e){await Notice("Model locations",e.Message);}};
         embedGguf.Toggled+=async(_,_)=>{try{Save();}catch(Exception e){await Notice("Runtime setup",e.Message);}};
-        refreshModelLibrary=()=>{Render();Selection();};
+        refreshModelLibrary=()=>{Render();Selection();refreshModelsPage?.Invoke();};
         cancelScan=Button("Cancel operation",(_,_)=>{scan?.Cancel();aiOperation?.Cancel();});cancelScan.Visibility=Visibility.Collapsed;
         // G2: one-click local setup. Detect the GPU, install the matching llama.cpp build if needed, recommend the
         // best-quality coding model that fits, download it after confirmation, then start it inside Mason.
@@ -1038,15 +1030,6 @@ public sealed partial class MainWindow
             catch(Exception e){activity.Severity=InfoBarSeverity.Error;activity.Title="Quick setup";activity.Message=e.Message;activity.IsOpen=true;}
             finally{if(aiOperation==ct)aiOperation=null;cancelScan!.Visibility=Visibility.Collapsed;}
         }
-        var quickSetup=IconButton("\uE945","Quick setup",async(_,_)=>await QuickSetupFlow(),true);
-        ToolTipService.SetToolTip(quickSetup,"Detect your GPU, install llama.cpp if needed, download the best coding model that fits and start it inside Mason.");
-        var headerActions=ScrollTools(Row(quickSetup,Button("Scan library",async(_,_)=>await Scan()),folderTools,Button("Find models",(_,_)=>ShowView(3)),cancelScan));
-        var header=new Grid {ColumnSpacing=12};header.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});header.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        // Header: the page name with the collection summary under it; collection actions on the right.
-        summary.Opacity = .8; summary.MaxLines = 2; summary.TextTrimming = TextTrimming.CharacterEllipsis;
-        var titleBlock = Stack(title, summary, sectionSubtitle); titleBlock.Spacing = 2; titleBlock.VerticalAlignment = VerticalAlignment.Center;
-        header.Children.Add(titleBlock); headerActions.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(headerActions,1);header.Children.Add(headerActions);
         var gpuName=Text("GPU · waiting for first reading",14);
         gpuName.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
         var gpuStats=Text("",13);
@@ -1081,102 +1064,26 @@ public sealed partial class MainWindow
         var gpuFlyoutBody=Stack(Text("GPU & compute processes",20),gpuPicker,gpuProcesses,gpuDetails);
         gpuFlyoutBody.Width=360;
         gpuDetailsButton.Flyout=Fluent.Acrylic(new Flyout {Content=new ScrollViewer {Content=gpuFlyoutBody,MaxHeight=360,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}});
-        // Status band: the GPU on the left, the facts that decide what can run in the middle, details on the right.
-        gpuName.VerticalAlignment = gpuStats.VerticalAlignment = VerticalAlignment.Center;
-        gpuStats.Opacity = .8; gpuStats.MaxLines = 1; gpuStats.TextTrimming = TextTrimming.CharacterEllipsis;
-        gpuStats.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ToolTipService.SetToolTip(gpuStats, gpuStats.Text));
-        var gpuBlock = Stack(gpuName, gpuStats, gpuMemory); gpuBlock.Spacing = 4; gpuBlock.MinWidth = 260; gpuBlock.VerticalAlignment = VerticalAlignment.Center;
-        var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        var band = new Grid { ColumnSpacing = 20 };
-        foreach (var width in new[] { new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto }) band.ColumnDefinitions.Add(new() { Width = width });
-        band.Children.Add(gpuBlock); var chipScroll = ScrollTools(chips); Grid.SetColumn(chipScroll, 1); band.Children.Add(chipScroll); Grid.SetColumn(gpuDetailsButton, 2); band.Children.Add(gpuDetailsButton);
-        gpuDetailsButton.VerticalAlignment = VerticalAlignment.Center;
-        var bandSurface = BrandSurface(band, new Thickness(18, 12, 12, 12), 12);
-        // Agent readiness: what the coding agent can do right now, each line a shortcut to fix it.
-        var readiness = new StackPanel { Spacing = 4 };
-        Button ReadinessRow(Tone tone, string label, string detail, Action go)
-        {
-            var text = Stack(Text(label, 13), Muted(detail, 11)); text.Spacing = 1; ((TextBlock)text.Children[0]).FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; ((TextBlock)text.Children[1]).TextTrimming = TextTrimming.CharacterEllipsis; ((TextBlock)text.Children[1]).MaxLines = 2;
-            var grid = new Grid { ColumnSpacing = 10, Padding = new Thickness(8, 7, 8, 7) }; grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            var dot = Dot(tone); dot.VerticalAlignment = VerticalAlignment.Top; dot.Margin = new Thickness(0, 6, 0, 0); grid.Children.Add(dot); Grid.SetColumn(text, 1); grid.Children.Add(text);
-            var button = new Button { Content = grid, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), CornerRadius = new CornerRadius(RadiusSmall) };
-            button.Click += (_, _) => go(); Accessible(button, label + " · " + detail); return button;
-        }
         refreshDeclarations = () => { describedCache.Clear(); describeGeneration++; };
-        void Filter(int index) { ShowView(0); task.SelectedIndex = index; }
-        void Find(int index) { ShowView(3); discoverRole?.Invoke(index); }
-        void UpdateShell()
-        {
-            List<AiEndpointProfile> endpoints; try { endpoints = Store.Read<List<AiEndpointProfile>>("ai-connections.json") ?? []; } catch { endpoints = []; }
-            var live = modelServing.Running.Where(s => s.Owner.IsRunning).ToArray();
-            var jobs = modelDownloads?.Snapshot() ?? [];
-            bool update = llamaNotice != null || LlamaRuntime.Outdated(llamaBuild?.Build, llamaRelease);
-            rail.Entries[0].Count.Text = discovered.Length > 0 ? discovered.Length.ToString() : "";
-            rail.Entries[2].Count.Text = endpoints.Count > 0 ? endpoints.Count.ToString() : "";
-            rail.Entries[3].Count.Text = jobs.Count(j => !j.Terminal) is > 0 and var active ? active + " active" : "";
-            rail.Entries[4].Count.Text = update ? "Update" : "";
-            chips.Children.Clear();
-            chips.Children.Add(Pill(llamaBuild?.Build is { } b ? $"llama.cpp b{b}" + (update ? " · update available" : "") : File.Exists(llama.Text) ? "llama.cpp" : "llama.cpp not set up", update || llamaBuild == null ? Tone.Warn : Tone.Neutral, 12));
-            chips.Children.Add(Pill(live.Length == 0 ? "Nothing running" : $"{live.Length} running", live.Length > 0 ? Tone.Accent : Tone.Neutral, 12));
-            chips.Children.Add(Pill(Mason.Code.CodeSemanticIndex.Available ? "Code search on" : "Code search off", Mason.Code.CodeSemanticIndex.Available ? Tone.Good : Tone.Neutral, 12));
-            string Name(LocalModel m) => ModelLibraryCard.FriendlyName(m.Name);
-            var chatLive = live.FirstOrDefault(s => s.Model.Task == "Chat"); var visionLive = live.FirstOrDefault(s => s.Model.Role == AgentRole.Vision);
-            var chatConnection = endpoints.FirstOrDefault(p => p.ManagedCapability == null && p.Checks.Any(c => c.Capability == AiCapability.Chat && c.State == "Passed"));
-            // Readiness per job: the best model by its record here, then by what it declares. A model whose card says it is
-            // for something else (OCR, speech) is not counted as ready for coding; it is listed under that job instead.
-            DescribeAll();
-            var chatModels = discovered.Where(m => m.Task == "Chat" && m.Launchable).Select(m => (Model: m, About: Described(m), Record: describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)))).ToArray();
-            bool reading = chatModels.Any(x => x.About == null);
-            var codingModels = chatModels.Where(x => x.About?.Specialty == null).ToArray();
-            var imageModels = chatModels.Where(x => x.About?.Merged?.ReadsImages == true).ToArray();
-            var specialties = chatModels.Where(x => x.About?.Specialty != null).GroupBy(x => x.About!.Value.Specialty!).ToArray();
-            var bestCoding = codingModels.Where(x => x.Record is { Jobs.Coding.Runs: > 0 }).OrderByDescending(x => x.Record!.Jobs.Coding.Completed / (double)x.Record.Jobs.Coding.Runs).ThenByDescending(x => x.Record!.Jobs.Coding.Runs).FirstOrDefault();
-            var bestVisual = imageModels.Where(x => x.Record is { Jobs.Visual.Looks: > 0 }).OrderByDescending(x => x.Record!.Jobs.Visual.Looks).FirstOrDefault();
-            int coding = codingModels.Length, vision = imageModels.Length;
-            int search = discovered.Count(m => m.Role is AgentRole.CodeSearch or AgentRole.Reranker && m.Launchable), drafts = discovered.Count(m => m.Role == AgentRole.Draft);
-            readiness.Children.Clear();
-            readiness.Children.Add(ReadinessRow(chatLive != null || chatConnection != null ? Tone.Good : coding > 0 ? Tone.Accent : Tone.Warn, "Coding agent",
-                chatLive != null ? "Running · " + Name(chatLive.Model) : chatConnection != null ? "Connected · " + chatConnection.DisplayName
-                    : bestCoding.Model != null ? $"Best here · {Name(bestCoding.Model)} · completed {bestCoding.Record!.Jobs.Coding.Completed} of {bestCoding.Record.Jobs.Coding.Runs} runs"
-                    : coding > 0 ? $"{coding} {(coding == 1 ? "model" : "models")} ready to start" : "Find a coding model",
-                () => { if (coding > 0) Filter(1); else Find(1); }));
-            var visionRunning = live.FirstOrDefault(s => s.Model.Task == "Chat" && imageModels.Any(x => x.Model.Path.Equals(s.Model.Path, StringComparison.OrdinalIgnoreCase)));
-            readiness.Children.Add(ReadinessRow(visionRunning != null ? Tone.Good : vision > 0 ? Tone.Accent : Tone.Neutral, "Visual checks",
-                visionRunning != null ? "Running · " + Name(visionRunning.Model)
-                    : bestVisual.Model != null ? $"Best here · {Name(bestVisual.Model)} · looked at {bestVisual.Record!.Jobs.Visual.Looks} pages"
-                    : vision > 0 ? $"{vision} {(vision == 1 ? "model reads" : "models read")} images · not tried yet" : reading ? "Reading what each model declares…" : "No model that reads images",
-                () => { if (vision > 0) Filter(2); else Find(2); }));
-            foreach (var group in specialties)
-                readiness.Children.Add(ReadinessRow(Tone.Neutral, group.Key, $"{group.Count()} {(group.Count() == 1 ? "model" : "models")} · its card says so · not counted for coding", () => Filter(0)));
-            readiness.Children.Add(ReadinessRow(Mason.Code.CodeSemanticIndex.Available ? Tone.Good : search > 0 ? Tone.Accent : Tone.Neutral, "Code search",
-                Mason.Code.CodeSemanticIndex.Available ? "On · the agent can search by meaning" : search > 0 ? "Start an embeddings model to turn it on" : "Off · add an embeddings model",
-                () => { if (search > 0) Filter(3); else Find(3); }));
-            readiness.Children.Add(ReadinessRow(drafts > 0 ? Tone.Accent : Tone.Neutral, "Faster turns", drafts > 0 ? $"{drafts} draft {(drafts == 1 ? "model" : "models")} · attach when starting" : "Optional · add a small draft model",
-                () => { if (drafts > 0) Filter(4); else Find(4); }));
-        }
+        // The page redraws from what is known now; declarations are read in the background and redraw it again.
+        void UpdateShell() { DescribeAll(); refreshModelsPage?.Invoke(); }
         updateModelsShell = UpdateShell;
         runtimeFactsChanged += UpdateShell;
-        // Layout: section rail on the left, the selected section on the right under a shared header and status band.
-        var railLabel = Text("AGENT READINESS", 11); railLabel.CharacterSpacing = 80; railLabel.Opacity = .7; railLabel.Margin = new Thickness(8, 14, 0, 2);
-        var railDivider = new Border { Height = 1, Margin = new Thickness(8, 10, 8, 0), Opacity = .5 };
-        void Divider() => railDivider.Background = new SolidColorBrush(BrandLine(railDivider.ActualTheme == ElementTheme.Dark)); railDivider.Loaded += (_, _) => Divider(); railDivider.ActualThemeChanged += (_, _) => Divider();
-        var railBody = Stack(rail.View, railDivider, railLabel, readiness); railBody.Spacing = 2;
-        var railSurface = BrandSurface(ScrollPage(railBody), new Thickness(8, 10, 8, 10), 12);
-        libraryActions = headerActions;
-        var intro = Stack(header, llamaNoticeCard, bandSurface, scanProgress, activity); intro.Spacing = 12;
-        var main = Vertical(intro, host);
-        var layout = new Grid { ColumnSpacing = 16 };
-        layout.ColumnDefinitions.Add(new() { Width = new GridLength(248) }); layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        layout.Children.Add(railSurface); Grid.SetColumn(main, 1); layout.Children.Add(main);
-        layout.SizeChanged += (_, _) =>
-        {
-            bool compact = layout.ActualWidth < 1100;
-            layout.ColumnDefinitions[0].Width = new GridLength(compact ? 60 : 248); rail.Compact(compact);
-            railDivider.Visibility = railLabel.Visibility = readiness.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
-            gpuStats.Visibility = layout.ActualWidth < 900 ? Visibility.Collapsed : Visibility.Visible;
-        };
-        root.ActualThemeChanged += (_, _) => { Render(); UpdateShell(); };
-        Show(); UpdateShell();
+        // The Models page: header, five tabs and their bodies (MainWindow.ModelsPage.cs). The earlier panels stay in
+        // `host` and open over the page from the tab that owns them.
+        activity.IsOpen=false;
+        var status=new StackPanel{Spacing=8,Margin=new Thickness(32,0,32,0)};status.Children.Add(llamaNoticeCard);status.Children.Add(scanProgress);status.Children.Add(activity);status.Children.Add(cancelScan);
+        void Press(Button button){if(new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button) is Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider invoke)invoke.Invoke();}
+        var layout=BuildModelsPage(new ModelsHost{
+            Models=()=>discovered,Gpu=()=>gpuSample,Profile=m=>memoryProfiles.GetValueOrDefault(m.Path),Described=Described,
+            Record=m=>describedRecords.GetValueOrDefault(ModelAbilities.KeyFor(m)),Start=StartWith,Scan=Scan,LastScan=()=>lastScan,
+            AddFolder=()=>Press(add),OpenLocations=()=>openModelLocations?.Invoke(),Classic=Classic,
+            LlamaPath=()=>llama.Text,PythonPath=()=>python.Text,QuantizedPath=()=>quantizedPython.Text,ChooseLlama=()=>PickRuntime(false),
+            CheckRuntimes=async()=>{await RefreshRuntimeFacts(true);refreshModelsPage?.Invoke();},
+            SetupRuntime=i=>{selectRuntime?.Invoke(i);if(i==2&&quantizedSetup!=null)quantizedSetup.IsExpanded=true;},
+            Status=status},host);
+        root.ActualThemeChanged += (_, _) => Render();
+        UpdateShell();
         var gpuTimer=new DispatcherTimer {Interval=TimeSpan.FromSeconds(5)};
         CancellationTokenSource? gpuRead=null;bool gpuClosed=false;
         async Task RefreshGpu()

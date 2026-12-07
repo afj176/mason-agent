@@ -10,6 +10,7 @@ using Mason.Code;
 
 // The relauncher check starts this program as a stand-in for Mason's Setup.
 if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsChecks.FakeSetup(args);return;}
+if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -570,6 +571,7 @@ try
     CheckWordsChecks.Run(Check);
     await TestProofChecks.Run(root, Check);
     ModelAbilityChecks.Run(root, Check);
+    ModelsPageChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);
