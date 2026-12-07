@@ -199,10 +199,11 @@ struct ActivityLine: View {
     var body: some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small).scaleEffect(0.8).frame(width: 16, height: 16)
-            Text(shown.isEmpty ? phrase : shown).lineLimit(1)
+            // The phase and the whole run's time (`Working · 9s`); a row's own label and counts stay on the row.
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(WorkLine.duration(max(0, context.date.timeIntervalSince(started)))).monospacedDigit()
+                Text(shown.isEmpty ? phrase : shown) + Text(" · ") + Text(WorkLine.duration(max(0, context.date.timeIntervalSince(started)))).monospacedDigit()
             }
+            .lineLimit(1)
             Spacer(minLength: 0)
         }
         .font(.system(size: 12))

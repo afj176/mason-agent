@@ -152,17 +152,16 @@ final class LiveScreen: @unchecked Sendable {
             lines.append(Term.paint(Term.dim, Term.clip("  " + spinner(now) + " Enter queues · start with ! to steer  › " + draft, width)))
             return lines
         }
-        // One phrase, changed at most every half second; while a row runs the row says what is happening.
-        var wanted = transcript.turn.status
-        if let thinking = transcript.thinking { wanted = "Thinking \(thinking.elapsed(now: now))s" }
-        else if rowRunning { wanted = "Working" }
-        if wanted != phrase, now.timeIntervalSince(phraseSince) >= 0.5 || phrase.isEmpty || transcript.thinking != nil {
-            if !(wanted.hasPrefix("Thinking ") && phrase.hasPrefix("Thinking ")) { phraseSince = now }
+        // One phase phrase (live-runs.md, "One activity line"): Getting ready, Thinking, Writing, Working or Checking, never a row's
+        // label or counts, changed at most every half second, with the whole run's time.
+        let wanted = transcript.turn.status
+        if wanted != phrase, phrase.isEmpty || now.timeIntervalSince(phraseSince) >= 0.5 {
+            phraseSince = now
             phrase = wanted
         }
-        let total = LiveScreen.seconds(Int(now.timeIntervalSince(started)))
+        let total = LiveScreen.seconds(Int(now.timeIntervalSince(started))).trimmingCharacters(in: .whitespaces)
         let marker = rowRunning ? " " : spinner(now)
-        let status = (["  " + marker + " " + phrase, total] + extras).joined(separator: "  ·  ")
+        let status = (["  " + marker + " " + phrase + " · " + total] + extras).joined(separator: "  ·  ")
         lines.append(Term.paint(Term.dim, Term.clip(status, width)))
         return lines
     }

@@ -263,10 +263,10 @@ struct TableCard: View {
         VStack(alignment: .leading, spacing: 12) {
             ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow { ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in Text(header).font(.system(size: Size.ui, weight: .semibold)) } }
+                    GridRow { ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in Text(MarkdownBlockView.inline(header)).font(.system(size: Size.ui, weight: .semibold)) } }
                     Divider()
                     ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                        GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in Text(cell).font(.system(size: Size.ui)).textSelection(.enabled) } }
+                        GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in Text(MarkdownBlockView.inline(cell)).font(.system(size: Size.ui)).textSelection(.enabled) } }
                     }
                 }
             }
