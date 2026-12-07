@@ -182,12 +182,14 @@ public enum CheckWords {
         if failed > 0, let first = rows.first(where: { $0.mark == .failed }) {
             return (.bad, "\(failed) of \(total) \(total == 1 ? "check" : "checks") failed", first.what)
         }
-        if ["Needs verification", "Stopped", "Blocked"].contains(state) || passed < total {
+        // A row nobody could check automatically is for you to try: it never turns a passing run into "take a look".
+        let checkable = rows.filter { $0.mark != .notChecked }.count
+        if ["Needs verification", "Stopped", "Blocked"].contains(state) || passed < checkable {
             let why = reason(detail)
             let lead = "\(passed) \(passed == 1 ? "check" : "checks") passed"
             return (.look, "Works, but take a look", why.isEmpty ? lead : lead + " · " + why)
         }
-        return (.good, total == 1 ? "The check passed" : "All \(total) checks passed", goodSubline(rows))
+        return (.good, passed == 1 ? "The check passed" : "All \(passed) checks passed", goodSubline(rows.filter { $0.mark != .notChecked }))
     }
 
     /// "In Edge at phone and desktop width" when every check opened the page in one browser, else how they ran.
@@ -211,7 +213,7 @@ public enum CheckWords {
         if detail.range(of: "disagree", options: .caseInsensitive) != nil { return "the model and Mason's checks disagree" }
         if detail.contains("kept repeating") { return "Mason stopped a loop" }
         // Drop a leading "N feature checks passed." and keep the next sentence.
-        var text = detail.replacingOccurrences(of: #"^\s*\d+ feature checks? passed\.\s*"#, with: "", options: .regularExpression)
+        var text = detail.replacingOccurrences(of: #"^\s*\d+(?:/\d+)? feature checks? passed\.?\s*"#, with: "", options: .regularExpression)
         text = text.replacingOccurrences(of: #"^(Completed|Needs verification)\s*·\s*"#, with: "", options: .regularExpression)
         if let stop = text.range(of: ". "), stop.lowerBound > text.startIndex { text = String(text[..<stop.lowerBound]) }
         while text.hasSuffix(".") { text.removeLast() }
@@ -375,6 +377,12 @@ public enum CheckWords {
     /// The status line above the request box: "6 feature checks passed. The model could not design…" becomes
     /// "6 checks passed · the extra review couldn't run on this page". Other details are left as they are.
     public static func statusLine(_ detail: String) -> String {
+        // "0/5 feature checks passed." (a Windows session) is never shown raw: the passed part, then the reason.
+        if let match = Rx.first(#"^\s*(\d+)/(\d+) feature checks? passed\.?\s*(.*)$"#, in: detail, options: [.dotMatchesLineSeparators]), let count = Int(match[1]) {
+            let why = reason(detail)
+            let lead = count == 0 ? "" : "\(count) checked"
+            return [lead, why].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         guard let match = Rx.first(#"^\s*(\d+) feature checks? passed\.\s*(.+)$"#, in: detail, options: [.dotMatchesLineSeparators]), let count = Int(match[1]) else { return detail }
         let why = reason(detail)
         return "\(count) \(count == 1 ? "check" : "checks") passed" + (why.isEmpty ? "" : " · " + why)

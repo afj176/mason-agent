@@ -21,12 +21,24 @@
 #include "model_memory.hpp"
 #include "background.hpp"
 #include "updates.hpp"
+#include "models_view.hpp"
+#include "keep.hpp"
 
 namespace mason::app {
 
 struct DownloadState {
     std::string title, detail;
     double fraction = 0;
+    /// For the downloads strip: the name, bytes done and in all, the speed, and the seconds left (-1 when not known).
+    std::string name;
+    int64_t done = 0, total = 0;
+    double bytes_per_second = 0, seconds_left = -1;
+};
+
+/// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
+struct FinishedDownload {
+    std::string name, path;
+    std::chrono::steady_clock::time_point at;
 };
 
 class Controller {
@@ -169,6 +181,28 @@ public:
     /// The mason program beside this app, which runs a background worker.
     std::string mason_program() const;
 
+    // ---- keeping and undoing (controller_keep.cpp, docs/design/thread-first.md §4–5) ----
+    /// When Mason changes files, for the session in view (or the default when none is).
+    mason::keep::Mode changes_mode() const;
+    bool commit_after_run() const;
+    void set_changes_mode(mason::keep::Mode mode);
+    void set_commit_after_run(bool on);
+    mason::keep::Defaults keep_defaults() const;
+    void set_keep_defaults(const mason::keep::Defaults& chosen);
+    /// The session's changed files with the user's decisions; one request's files.
+    std::vector<mason::keep::File> changed_files() const;
+    std::vector<mason::keep::File> changed_files(const std::string& turn_id) const;
+    bool has_review(const Session& session) const;
+    void keep_file(const std::string& path);
+    void keep_all();
+    void undo_file(const std::string& path);
+    void undo_all();
+    void undo_part(const std::string& path, size_t hunk);
+    void undo_run(const std::string& turn_id);
+    /// A for-you-to-try item the user tried and says looks right.
+    void looks_right(const std::string& turn_id, const std::string& item);
+    void rename_session(const std::string& id, const std::string& title);
+
     // ---- comments and milestones ----
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.
     bool add_comment(const std::string& path, const DiffLine& row, const std::string& note);
@@ -263,7 +297,42 @@ public:
     void search(const std::string& query);
     void inspect(const std::string& id);
     void suggest();
-    void fetch(const HubBuild& build, const HubRepository& from);
+    /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
+    void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
+
+    // ---- the Models page (docs/design/models-page.md) ----
+    /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
+    std::vector<models_view::Candidate> pick_candidates;
+    bool picks_searched = false;
+    /// Cached for 24 hours; `again` reads Hugging Face anew (Look again).
+    void find_picks(bool again = false);
+    /// The download that finished last, for `Ready · Use`.
+    std::optional<FinishedDownload> finished_download;
+    /// When the library was last scanned, and what changed: "nothing new", "1 new", "2 gone".
+    std::time_t models_checked_at = 0;
+    std::string models_change;
+    /// Adds a folder or drive to the library and scans again.
+    void add_model_folder(const std::string& path);
+    /// How long the loaded model took to answer its warm-up reply, in seconds, or 0 when not measured here.
+    double ready_seconds = 0;
+    /// Test speed: one short reply from the model in use, timed.
+    struct SpeedReading {
+        double tokens_per_second = 0, first_token = 0;
+        std::string model;
+    };
+    std::optional<SpeedReading> last_speed;
+    bool speed_testing = false;
+    void test_speed();
+    /// The Thinking choice ("off", "planning", "on"), saved with the preferences and sent with each request.
+    std::string thinking() const;
+    void set_thinking(const std::string& choice);
+    /// Mason's coding test: the model being tested (its path), and what it is doing.
+    std::string testing_path, testing_status;
+    /// Runs the coding test on a local model: loads it first when it isn't the one running.
+    void run_test(const LocalModel& model);
+    void cancel_test();
+    /// Uses a model for Looks at pages: loads it, then names it the visual model once it answers.
+    void use_for_pages(const LocalModel& model);
 
     // ---- a newer llama.cpp (§B) ----
     /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
@@ -324,6 +393,11 @@ private:
     sigc::connection update_wait_, runtime_timer_;
     /// The model the last runtime update left running on the old build.
     std::string reload_path_;
+    /// After a load: run the coding test on it, or name it the visual model.
+    std::string test_after_load_, pages_after_load_;
+    std::thread test_thread_, speed_thread_;
+    CancelToken test_cancel_;
+    void start_test_now(const LocalModel& model);
     bool held_in_chat_ = false;
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();

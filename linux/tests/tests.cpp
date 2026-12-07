@@ -24,6 +24,7 @@
 #include "agent.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
+#include "keep.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
 #include "acceptance.hpp"
@@ -56,6 +57,8 @@
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
 #include "test_proof.hpp"
+#include "models_view.hpp"
+#include "model_test.hpp"
 
 using namespace mason;
 
@@ -6203,8 +6206,8 @@ static void test_check_words() {
         "mason-chat-2ab9a710f231");
     std::vector<words::Row> rows;
     for (const words::Group& group : card.groups) rows.insert(rows.end(), group.rows.begin(), group.rows.end());
-    // A run that passed its checks but needs verification says so instead of celebrating.
-    CHECK(card.headline == "Works, but take a look" && card.subline == "3 checks passed · the extra review couldn't run on this page" && card.tone == words::Tone::Look);
+    // The headline comes from the checks, never from the session's state on its own (docs/design/thread-first.md §4).
+    CHECK(card.headline == "All 3 checks passed" && card.tone == words::Tone::Good);
     // Rows say what was checked and how, and a repeated check shows once.
     CHECK(rows.size() == 3 && rows[0].what == "Heading reads “About”" && rows[0].how == "Opened about.html in Chromium · desktop width" && rows[1].what == "Page says “Made with Mason”");
     // A model's look is named plainly, never by its served alias.
@@ -6255,15 +6258,451 @@ static void test_check_words() {
     CHECK(listed.find("  ✗ Clicking “Add” shows “1 item”\n      Opened index.html in Chromium · desktop width\n      Expected  1 item\n      Saw       Not on the page") != std::string::npos);
 }
 
+// ---- the Models page (docs/design/models-page.md) ------------------------------------------------------------------
+
+static models_view::Machine card_machine(double gib) {
+    models_view::Machine machine;
+    machine.gpu = "Test GPU";
+    machine.gpu_total = gib * kGiB;
+    machine.ram_total = 64 * kGiB;
+    return machine;
+}
+
+static void test_models_page_picks() {
+    using namespace models_view;
+    const Machine machine = card_machine(24);  // about 22.6 GB models can use
+    CHECK(gb_text(usable_bytes(machine)) == "22.6 GB" && gb_text(0.5 * kGiB) == "512 MB" && k_text(65536) == "64k" && tokens_text(16384) == "16,384 tokens");
+    // Sizing: the largest build that fits all on the card with a 16k context; picture readers are never picked.
+    HubRepository mid{"Qwen/Mid-GGUF", "main", "apache-2.0", false, {{"Mid-Q4_K_M.gguf", static_cast<int64_t>(9 * kGiB), ""}, {"Mid-Q8_0.gguf", static_cast<int64_t>(16 * kGiB), ""}, {"mmproj-Mid-F16.gguf", static_cast<int64_t>(2 * kGiB), ""}}};
+    HubRepository big{"bartowski/Big-GGUF", "main", "", false, {{"Big-Q4_K_M.gguf", static_cast<int64_t>(19 * kGiB), ""}, {"Big-Q8_0.gguf", static_cast<int64_t>(30 * kGiB), ""}}};
+    HubRepository small{"unsloth/Small-GGUF", "main", "", false, {{"Small-Q4_K_M.gguf", static_cast<int64_t>(4 * kGiB), ""}}};
+    CHECK(sized_build(mid, usable_bytes(machine))->file == "Mid-Q8_0.gguf" && sized_build(big, usable_bytes(machine))->file == "Big-Q4_K_M.gguf");
+    CHECK(!sized_build(big, usable_bytes(card_machine(12))));
+    // A part of a split model is never picked by its size; quantisations outside the short list still get a name.
+    HubRepository split{"unsloth/Huge-GGUF", "main", "", false, {{"Q8_0/Huge-Q8_0-00001-of-00004.gguf", static_cast<int64_t>(2 * kGiB), ""}, {"Huge-UD-Q3_K_XL.gguf", static_cast<int64_t>(12 * kGiB), ""}}};
+    CHECK(too_coarse({"Big-UD-IQ1_M.gguf", 1, ""}) && too_coarse({"Big-IQ2_XXS.gguf", 1, ""}) && too_coarse({"Big-Q2_K.gguf", 1, ""}) && too_coarse({"Big-IQ3_XS.gguf", 1, ""}) && too_coarse({"Big-Q3_K_S.gguf", 1, ""}));
+    CHECK(!too_coarse({"Big-Q3_K_M.gguf", 1, ""}) && !too_coarse({"Big-IQ3_M.gguf", 1, ""}) && !too_coarse({"Big-UD-Q3_K_XL.gguf", 1, ""}) && !too_coarse({"Big-Q4_K_M.gguf", 1, ""}));
+    CHECK(!sized_build(HubRepository{"unsloth/Tiny-GGUF", "main", "", false, {{"Tiny-UD-IQ1_M.gguf", static_cast<int64_t>(4 * kGiB), ""}}}, usable_bytes(machine)));
+    CHECK(draft_head({"MTP/mtp-Big-Q8_0.gguf", 1, ""}) && draft_head({"eagle3-big-BF16.gguf", 1, ""}) && !draft_head({"Big-Q8_0.gguf", 1, ""}));
+    CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q3_K_XL.gguf");
+    CHECK(quant_of(split.builds[1]) == "UD-Q3_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
+    CHECK(best_fit(mid, machine) == std::optional<std::string>("Mid-Q8_0.gguf") && !best_fit(big, card_machine(12)));
+    // Fit sentences.
+    CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 64k tokens");
+    CHECK(fit_sentence(19 * kGiB, machine) == "Just fits · keep the context near 16k");
+    CHECK(fit_sentence(30 * kGiB, machine) == "Graphics + memory · slower");
+    CHECK(fit_sentence(90 * kGiB, machine) == "Too large for this PC");
+    Machine no_card;
+    no_card.ram_total = 32 * kGiB;
+    CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 128k tokens");
+    CHECK(placement_text(Placement::Graphics, no_card) == "● In memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
+    CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
+    CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 64k context");
+    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 64k context · about 41 tok/s");
+    CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
+    {
+        MemoryProfile profile;
+        const std::vector<FitRow> rows = fit_rows(profile, 16 * kGiB, machine);
+        CHECK(rows.size() == 3 && rows[0].label == "8k" && rows[0].words == "fits" && rows[2].label == "128k" && rows[2].words == "spills to RAM");
+    }
+    // The three picks: QUICK the smallest that fits, MOST CAREFUL the largest, BALANCED the most downloaded in between.
+    Candidate a{small, false, ""}, b{mid, true, "qwen3"}, c{big, false, ""};
+    Sandbox box;
+    const std::string here = (box.base / "Small-Q4_K_M.gguf").string();
+    const std::vector<LocalModel> local = {{"Small-Q4_K_M", here, static_cast<int64_t>(4 * kGiB), "test"}, {"Older-Q4_K_M", (box.base / "older.gguf").string(), static_cast<int64_t>(8 * kGiB), "test"}};
+    std::map<std::string, ModelRecord> records;
+    records[abilities::key_of_file(local[1].path)].coding.runs = 4;
+    records[abilities::key_of_file(local[1].path)].coding.completed = 3;
+    const std::vector<Pick> picks = choose_picks({c, a, b}, machine, local, {{local[1].path, "qwen3"}}, records, "qwen3", {});
+    CHECK(picks.size() == 3);
+    if (picks.size() == 3) {
+        CHECK(picks[0].kind == "QUICK" && picks[0].name == "Small" && picks[0].button == "On this PC · Use" && picks[0].local_path == here);
+        CHECK(picks[1].kind == "BALANCED · RECOMMENDED" && picks[1].recommended && picks[1].name == "Mid" && picks[1].publisher == "Qwen" && picks[1].quant == "Q8_0");
+        CHECK(picks[1].purpose == "The best fit for coding on this PC" && picks[1].button == "Download and use · 16.0 GB" && !picks[1].tight);
+        CHECK(picks[1].checklist == (std::vector<std::pair<bool, std::string>>{{true, "Declares tool calls · thinking"}, {true, "Picture reader · 2.0 GB"}, {true, "Same family you use now: 3 of 4 runs finished"}}));
+        CHECK(picks[2].kind == "MOST CAREFUL" && picks[2].button == "Download · 19.0 GB" && picks[2].tight && picks[2].fit == "Just fits · keep the context near 16k");
+        CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
+    }
+    CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
+    {
+        // BALANCED is the most downloaded between the smallest and the largest; a family the user's runs finished with moves up.
+        auto sized = [](const std::string& id, double gib) { return HubRepository{id, "main", "", false, {{"M-Q4_K_M.gguf", static_cast<int64_t>(gib * kGiB), ""}}}; };
+        Candidate d{sized("unsloth/D-GGUF", 4), false, "", 10}, e{sized("unsloth/E-GGUF", 9), false, "llama", 100}, f{sized("unsloth/F-GGUF", 12), false, "gemma", 300}, g{sized("unsloth/G-GGUF", 19), false, "", 5};
+        std::vector<Pick> chosen = choose_picks({g, f, e, d}, machine, {}, {}, {}, "", {});
+        CHECK(chosen.size() == 3 && chosen[0].name == "D" && chosen[1].name == "F" && chosen[2].name == "G");
+        const std::vector<LocalModel> mine = {{"Mine", "/m/mine.gguf", 1, "test"}};
+        std::map<std::string, ModelRecord> mine_records;
+        mine_records["mine.gguf"].coding.runs = 4;
+        mine_records["mine.gguf"].coding.completed = 3;
+        chosen = choose_picks({g, f, e, d}, machine, mine, {{"/m/mine.gguf", "llama"}}, mine_records, "", {});
+        CHECK(chosen.size() == 3 && chosen[1].name == "E" && chosen[1].checklist.back() == (std::pair<bool, std::string>{true, "Same family as your llama models: 3 of 4 runs finished"}));
+        chosen = choose_picks({f, d}, machine, {}, {}, {}, "", {});
+        CHECK(chosen.size() == 2 && chosen[0].kind == "QUICK" && chosen[0].name == "D" && chosen[1].kind == "BALANCED · RECOMMENDED" && chosen[1].name == "F");
+        // Cached for 24 hours.
+        cache_candidates({e, f}, box.home, 1765022400);
+        const auto cached = cached_candidates(box.home, 1765022400 + 3600);
+        CHECK(cached && cached->size() == 2 && (*cached)[1].repository.id == "unsloth/F-GGUF" && (*cached)[1].downloads == 300 && (*cached)[1].repository.builds.size() == 1 && (*cached)[0].architecture == "llama");
+        CHECK(!cached_candidates(box.home, 1765022400 + 25 * 3600));
+    }
+    // Candidates are read live: each publisher's GGUF list, the 30 most downloaded changed in the last 12 months, and
+    // of those only the ones whose chat template declares tool calls.
+    const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{% if tools %}{{ tools }}{% endif %}"}})");
+    const json plain_entry = json::parse(R"({"gguf":{"chat_template":"{{ bos_token }}"}})");
+    const std::time_t today = 1765022400;  // 2025-12-06
+    for (const bool crowded : {false, true}) {
+        std::vector<std::string> asked, inspected;
+        const std::vector<Candidate> found = find_candidates(nullptr, make_cancel(), [&](const std::string& query) {
+            asked.push_back(query);
+            std::vector<HubModel> list;
+            if (query == "author:unsloth") {
+                list.push_back({"unsloth/Coder-GGUF", 500, 0, {"gguf"}, "text-generation", false, tools_entry, "2025-11-01T00:00:00.000Z"});
+                list.push_back({"unsloth/Old-GGUF", 900, 0, {"gguf"}, "text-generation", false, tools_entry, "2024-06-01T00:00:00.000Z"});
+                list.push_back({"unsloth/Plain-GGUF", 800, 0, {"gguf"}, "text-generation", false, plain_entry, "2025-10-01T00:00:00.000Z"});
+            }
+            if (query == "author:Qwen") list.push_back({"Qwen/Gated-GGUF", 700, 0, {"gguf"}, "text-generation", true, tools_entry, "2025-10-01T00:00:00.000Z"});
+            if (query == "author:bartowski") throw Error("Hugging Face did not answer.");
+            if (crowded && query == "author:lmstudio-community") {
+                for (int i = 0; i < 35; i++) list.push_back({"lmstudio-community/M" + std::to_string(i) + "-GGUF", 1000 + i, 0, {"gguf"}, "text-generation", false, tools_entry, "2025-12-01"});
+            }
+            return list;
+        }, [&](const std::string& id) {
+            inspected.push_back(id);
+            HubRepository repository{id, "main", "", false, {{"Coder-Q4_K_M.gguf", static_cast<int64_t>(5 * kGiB), ""}}};
+            repository.entry = tools_entry;
+            return repository;
+        }, today);
+        CHECK(asked == (std::vector<std::string>{"author:ggml-org", "author:unsloth", "author:bartowski", "author:Qwen", "author:lmstudio-community"}));
+        if (!crowded) {
+            CHECK(found.size() == 1 && found[0].repository.id == "unsloth/Coder-GGUF" && found[0].downloads == 500 && inspected == std::vector<std::string>{"unsloth/Coder-GGUF"});
+        } else {
+            CHECK(found.size() == 30 && found[0].repository.id == "lmstudio-community/M34-GGUF" && inspected.size() == 30);
+            CHECK(std::none_of(found.begin(), found.end(), [](const Candidate& item) { return item.repository.id == "unsloth/Coder-GGUF"; }));
+        }
+    }
+    // Discover's facts, counts and dates.
+    CHECK(downloads_text(11200000) == "11.2M" && downloads_text(908000) == "908k" && downloads_text(4120) == "4,120");
+    const std::time_t now = 1765022400;  // 2025-12-06 12:00 UTC
+    CHECK(date_text("2025-12-03T08:00:00.000Z", now) == "3 days ago" && date_text("2025-08-26", now) == "26 Aug" && date_text("2024-12-02", now) == "2 Dec 2024" && date_text("", now).empty());
+    const std::vector<Fact> facts = result_facts({"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, 2);
+    CHECK(facts.size() == 2 && facts[0].text == "tool calls" && facts[0].tone == Tone::Good && facts[1].text == "2 on this PC");
+    CHECK(result_facts({"x/y", 1, 0, {}, "text-generation", false, nullptr}, 0)[0].text == "tool calls not declared");
+    CHECK(discover_note(machine) == "Only GGUF releases that fit in 64 GB of memory");
+    // Thinking: planning thinks only for requests that can't change files.
+    CHECK(thinking_level("off", Permission::Auto, false) == "off" && thinking_level("on", Permission::Auto, false) == "medium");
+    CHECK(thinking_level("planning", Permission::Auto, false) == "off" && thinking_level("planning", Permission::ReadOnly, true) == "medium" && thinking_level("", Permission::Auto, false).empty());
+}
+
+static void test_models_page_library() {
+    using namespace models_view;
+    DeclaredAbilities tools;
+    tools.tool_calls = true;
+    DeclaredAbilities no_tools;
+    no_tools.tool_calls = false;
+    DeclaredAbilities sees = tools;
+    sees.vision = true;
+    const LocalModel coder{"Coder-Q4_K_M", "/m/coder.gguf", 1, "test"}, embed{"nomic-embed-text-v1.5", "/m/nomic-embed-text.gguf", 1, "test"}, reader{"mmproj-Coder-F16", "/m/mmproj-coder.gguf", 1, "test"};
+    CHECK(jobs_of(coder, tools) == std::vector<std::string>{"code"} && jobs_of(coder, DeclaredAbilities{}) == std::vector<std::string>{"code"});
+    CHECK(jobs_of(coder, sees) == (std::vector<std::string>{"code", "pages"}) && jobs_of(coder, no_tools) == std::vector<std::string>{"none"});
+    CHECK(jobs_of(embed, tools) == std::vector<std::string>{"search"} && jobs_of(reader, tools).empty());
+    CHECK(job_column({"code", "pages"}) == "Code and pages" && job_column({"code"}) == "Writes code" && job_column({"search"}) == "Searches code" && job_column({"none"}) == "Not for Mason");
+    CHECK(in_job({"code", "pages"}, "pages") && in_job({"code"}, "all") && !in_job({}, "all") && !in_job({"search"}, "code") && in_job({"none"}, "none"));
+    CHECK(parse_job("code") == "code" && parse_job("Writes code") == "code" && parse_job("pages") == "pages" && parse_job("search") == "search" && parse_job("none") == "none" && parse_job("all") == "all" && parse_job("fish").empty());
+    CHECK(job_keys() == (std::vector<std::string>{"all", "code", "pages", "search", "none"}) && job_title("pages") == "Looks at pages");
+    // Your runs and WHAT IT CAN DO.
+    ModelRecord record;
+    CHECK(runs_text(nullptr) == "not used yet" && runs_text(&record) == "not used yet");
+    record.coding.runs = 14;
+    record.coding.completed = 11;
+    CHECK(runs_text(&record) == "11 of 14 finished" && !runs_poor(&record));
+    record.coding.completed = 6;
+    CHECK(runs_poor(&record));
+    const std::vector<AbilityRow> rows = ability_rows(tools, nullptr, 32768);
+    CHECK(rows.size() == 5 && rows[0].ability == "Calls tools" && rows[0].declared == "declared" && rows[0].proven == "not yet used");
+    CHECK(rows[2].declared == "33K declared" && rows[4].declared == "no picture reader" && rows[4].pick_helper);
+    CHECK(std::string(kAbilityNote) == "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.");
+}
+
+static void test_models_page_coding_test() {
+    using namespace models_view;
+    Sandbox box;
+    // Read and write: the record sits with the model's other job records, and later record writes keep it.
+    CHECK(!load_test("coder.gguf", box.home));
+    TestRecord first;
+    first.finished = false;
+    first.seconds = 600;
+    first.tools_right = 6;
+    first.tools_wrong = 4;
+    first.passing = 1;
+    first.tokens_per_second = 31.26;
+    save_test("coder.gguf", "Coder", first, box.home);
+    records::update(box.home, "coder.gguf", [](ModelRecord& record) { record.coding.runs++; });
+    std::optional<TestRecord> kept = load_test("coder.gguf", box.home);
+    CHECK(kept && kept->runs == 1 && kept->tools_wrong == 4 && kept->passing == 1 && kept->of == 4 && kept->tokens_per_second == 31.3 && !kept->at.empty());
+    const json stored = json::parse(read_file(box.home / "model-records.json"));
+    CHECK(stored["models"]["coder.gguf"]["jobs"]["test"].is_object());
+    const json& shape = stored["models"]["coder.gguf"]["jobs"]["test"];
+    for (const char* key : {"runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}) CHECK(shape.contains(key));
+    CHECK(records::find("coder.gguf", box.home)->coding.runs == 1);
+    TestRecord second;
+    second.finished = true;
+    second.seconds = 190;
+    second.tools_right = 21;
+    second.tools_fixed = 1;
+    second.passing = 4;
+    second.tokens_per_second = 131;
+    save_test("coder.gguf", "Coder", second, box.home);
+    kept = load_test("coder.gguf", box.home);
+    CHECK(kept && kept->runs == 2 && kept->finished && kept->passing == 4);
+    CHECK(test_finished(*kept) == "yes · 3m 10s" && test_tools(*kept) == "21 right · 1 fixed" && test_tests(*kept) == "4 of 4 pass" && test_speed(*kept) == "131 tok/s");
+    CHECK(test_finished(first) == "no · stuck" && test_tools(first) == "6 right · 4 wrong" && test_tests(first) == "1 of 4 pass");
+    CHECK(test_button(4 * kGiB) == "Test · ~2 min" && test_button(20 * kGiB) == "Test · ~3 min" && duration_text(45) == "45s");
+    // Scoring from a recorded run: a failed call put right by a later call of the same tool counts as fixed.
+    Session session;
+    session.tokens_per_second = 44;
+    auto step = [&](const std::string& tool, const std::string& state) {
+        Activity activity;
+        activity.tool = tool;
+        activity.state = state;
+        session.activities.push_back(activity);
+    };
+    step("read_file", "completed");
+    step("edit_file", "failed");
+    step("edit_file", "completed");
+    step("run_command", "denied");
+    step("write_file", "completed");
+    step("run_checks", "running");
+    const TestRecord scored = score(session, 3, 4, 250);
+    CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 1 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
+    CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
+    // The fixture: Mason's coding test ships with four scenarios and a request; the copy leaves out the README.
+    const fs::path fixture = model_test::fixture_folder();
+    CHECK(!fixture.empty());
+    if (!fixture.empty()) {
+        const fs::path copy = model_test::prepare(fixture, box.base);
+        CHECK(fs::exists(copy / "request.txt") && fs::exists(copy / acceptance::kFilename) && !fs::exists(copy / "README.md"));
+        CHECK(acceptance::read(Workspace(copy.string())).scenarios.size() == 4);
+    }
+}
+
+// The result card and its honest status (docs/design/thread-first.md §4): the headline comes only from the checks, a
+// requirement with no automatic check is for you to try, Mason's own page checks count, and nothing says "0/5".
+static void test_honest_status() {
+    namespace words = check_words;
+    const auto page_check = [](const std::string& page, const std::string& state, const std::string& result) {
+        Activity activity;
+        activity.tool = "check_page";
+        activity.subject = page;
+        activity.state = state;
+        activity.result = result;
+        return activity;
+    };
+    words::RunFacts six;
+    six.files = 6;
+    six.added = 620;
+    six.undecided = 6;
+
+    // Only for-you-to-try items: never failed, never "0 passed".
+    Turn untried;
+    untried.request = "Make each page feel like its part of the Earth, and make it fun";
+    DerivedReceipt nothing;
+    nothing.unverified = {"Make each page feel like its part of the Earth", "make it fun"};
+    untried.checks = nothing;
+    std::optional<words::Result> card = words::result(untried, {}, six);
+    CHECK(card && card->outcome == words::Outcome::Couldnt && card->headline == "Couldn't check this one" && card->failed == 0 &&
+          card->count == "Nothing here had an automatic check · 2 for you to try" && card->actions == std::vector<std::string>{"Open preview"} && card->pose == "running-checks");
+    CHECK(card->files == "6 files +620 −0" && card->rows.size() == 2 && card->rows[0].mark == words::Mark::ToTry && card->rows[0].how == "Try it");
+    CHECK(words::result_text(*card).find("0 passed") == std::string::npos && words::result_text(*card).find("0/") == std::string::npos);
+
+    // Mason's own page checks count: one row per page, newest result wins; clicks say how many were tried.
+    const std::vector<Activity> steps = {
+        page_check("atmosphere.html", "failed", "FAILED: atmosphere.html\n1. click Next: FAILED (nothing on the page matches)"),
+        page_check("atmosphere.html", "completed", "PASSED: atmosphere.html\n1. click Next: ok\n2. click Next: ok\nWhat the page shows:\n  Layers"),
+        page_check("index.html", "completed", "PASSED: index.html  ·  title: Earth\nWhat the page shows:\n  Home"),
+        page_check("biosphere.html", "running", ""),
+    };
+    const std::vector<words::ResultRow> rows = words::page_rows(steps);
+    CHECK(rows.size() == 2 && rows[0].what == "Clicking “Next” works" && rows[0].how == "2 clicks tried" && rows[0].mark == words::Mark::Passed);
+    CHECK(rows[1].what == "index.html opens with no errors" && rows[1].how == "browser");
+    card = words::result(untried, steps, six);
+    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->count == "2 checked · 2 for you to try" && card->primary &&
+          card->actions == std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"} && card->pose == "ready-to-review");
+    // A failing page check is a failed row, with what was expected and what was seen.
+    const std::vector<Activity> broken = {page_check("biosphere.html", "failed", "FAILED: biosphere.html\n1. click Desert: ok\nScript errors:\n  TypeError: climate is undefined\nWhat the page shows:\n  Tundra"),
+                                          page_check("index.html", "completed", "PASSED: index.html")};
+    card = words::result(untried, broken, six);
+    CHECK(card && card->outcome == words::Outcome::Failed && card->headline == "1 check failed" && card->count == "1 passed" && card->actions == std::vector<std::string>{"Fix it", "Review anyway"} &&
+          card->pose == "needs-attention");
+    CHECK(card->rows[0].mark == words::Mark::Failed && card->rows[0].saw && card->rows[0].saw->find("climate is undefined") != std::string::npos && card->rows[0].expected);
+
+    // Keep automatically: "Kept N files" with See changes and Undo run; a request's checks and tried items count.
+    Turn built;
+    built.request = "Add a heading \"About\", and make it look calm";
+    DerivedReceipt receipt;
+    receipt.results = {{DerivedCheck{1, "About", "browser_heading", "about.html", "", "About", {}, ""}, "passed", ""}};
+    receipt.unverified = {"make it look calm"};
+    built.checks = receipt;
+    words::RunFacts kept;
+    kept.files = 2;
+    kept.mode = "keep";
+    kept.undecided = 2;
+    card = words::result(built, {}, kept);
+    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 2 files" && card->count == "1 checked · 1 for you to try" && card->actions == std::vector<std::string>{"See changes", "Undo run"});
+    built.looked_right = {"make it look calm"};
+    card = words::result(built, {}, kept);
+    CHECK(card && card->count == "2 checked" && card->to_try == 0);
+    // Review when done, every file decided: it reads as kept.
+    words::RunFacts decided;
+    decided.files = 2;
+    decided.kept = 1;
+    decided.undone = 1;
+    card = words::result(built, {}, decided);
+    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 1 file");
+    // No files changed; and an answer that changed and checked nothing gets no card at all.
+    Turn answered;
+    answered.request = "What does this do?";
+    CHECK(!words::result(answered, {}, words::RunFacts{}));
+    card = words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, words::RunFacts{});
+    CHECK(card && card->outcome == words::Outcome::Nothing && card->headline == "Nothing changed" && card->pose == "connected");
+    // An Ask request gets no card.
+    words::RunFacts asking;
+    asking.ask_only = true;
+    CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, asking));
+
+    // The detail's raw counts never reach the status line.
+    CHECK(words::status_line("0/5 feature checks passed.").find("0/5") == std::string::npos && words::status_line("0/5 feature checks passed.").find("0 ") == std::string::npos);
+    CHECK(words::status_line("0 feature checks passed. Mason stopped a loop.") == "Mason stopped a loop");
+    CHECK(words::reason("3/5 feature checks passed. The page did not load.") == "the page did not load");
+    // The old card counts a for-you-to-try requirement neither as failed nor as checked.
+    DerivedReceipt only_try;
+    only_try.unverified = {"It feels right"};
+    const words::Card old = words::build(only_try, {"It feels right"}, "Completed", "", false);
+    CHECK(old.total == 0 && old.failed == 0 && old.headline.find("0") == std::string::npos);
+
+    // verify_acceptance reads as "Checked the request" in Moments.
+    Activity acceptance;
+    acceptance.tool = "verify_acceptance";
+    acceptance.state = "completed";
+    CHECK(scenes::label(scenes::group({acceptance}).back(), {acceptance}) == "Checked the request");
+}
+
+// Keeping and undoing (docs/design/thread-first.md §4): Keep, Keep all, Undo of a file, of one part and of a run, each
+// leaving a file the user changed since alone; decisions saved with the session; and "When Mason changes files".
+static void test_keep_and_undo() {
+    Sandbox box;
+    SessionStore store(box.home);
+    Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+    const std::string before = "def add(a, b):\n    return a - b\n\n\n\n\n\ndef greet():\n    return 'hi'\n";
+    const std::string after = "def add(a, b):\n    return a + b\n\n\n\n\n\ndef greet():\n    return 'hello'\n";
+    box.write("calc.py", after);
+    box.write("new.txt", "made by Mason\n");
+    box.write("notes.md", "two\n");
+    Turn first;
+    first.request = "Fix add and greet, and make a note";
+    first.changes = {FileChange{"calc.py", before, after}, FileChange{"new.txt", std::nullopt, "made by Mason\n"}};
+    Turn second;
+    second.request = "Rewrite the notes";
+    second.changes = {FileChange{"notes.md", std::string("one\n"), "two\n"}};
+    session.turns = {first, second};
+
+    std::vector<keep::File> files = keep::files(session, box.home);
+    CHECK(files.size() == 3 && files[0].path == "calc.py" && files[0].added == 2 && files[0].removed == 2 && files[1].created && files[0].state.empty());
+    CHECK(keep::tally(files) == "0 kept · 0 undone · 3 to go. Nothing is final until you commit.");
+
+    // Parts: two functions, each its own part with a header that says what it is.
+    const std::vector<keep::Hunk> parts = keep::hunks(before, after);
+    CHECK(parts.size() == 2 && parts[0].title == "Function add · line 2" && parts[1].title == "Function greet · line 9");
+
+    // Keep marks the change decided and touches nothing.
+    CHECK(keep::keep_file(session, box.home, "notes.md").ok() && box.read("notes.md") == "two\n");
+    // Undo this part: only the greet part goes back.
+    keep::Outcome done = keep::undo_part(session, box.home, "calc.py", 1);
+    CHECK(done.ok() && box.read("calc.py") == "def add(a, b):\n    return a + b\n\n\n\n\n\ndef greet():\n    return 'hi'\n" && done.message == "Undid “Function greet” in calc.py.");
+    files = keep::files(session, box.home);
+    CHECK(files[0].added == 1 && keep::hunks(files[0].before, *files[0].after).size() == 1);
+    // A file the user changed since is a conflict and is left alone, with a plain message.
+    box.write("calc.py", "def add(a, b):\n    return 0\n");
+    done = keep::undo_file(session, box.home, "calc.py");
+    CHECK(!done.ok() && done.message == "calc.py changed after Mason edited it, so it was left alone." && box.read("calc.py") == "def add(a, b):\n    return 0\n");
+    box.write("calc.py", *files[0].after);
+    // Undo file puts it back as before the session; a file Mason created is removed.
+    CHECK(keep::undo_file(session, box.home, "calc.py").ok() && box.read("calc.py") == before);
+    CHECK(keep::undo_file(session, box.home, "new.txt").ok() && !fs::exists(box.project / "new.txt"));
+    files = keep::files(session, box.home);
+    CHECK(files[0].state == "undone" && files[1].state == "undone" && files[2].state == "kept");
+    CHECK(keep::tally(files) == "1 kept · 2 undone · 0 to go. Nothing is final until you commit.");
+    CHECK(!keep::has_review(session, box.home));
+
+    // Decisions are saved with the session.
+    session.changes_mode = "review";
+    session.commit_after_run = true;
+    const Session reread = session_from_json(to_json(session));
+    CHECK(reread.decisions.size() == 3 && reread.changes_mode == "review" && reread.commit_after_run == std::optional<bool>(true));
+    CHECK(keep::files(reread, box.home)[2].state == "kept");
+
+    // A later change to a kept file asks again.
+    Turn third;
+    third.request = "Add three";
+    third.changes = {FileChange{"notes.md", std::string("two\n"), "two\nthree\n"}};
+    session.turns.push_back(third);
+    box.write("notes.md", "two\nthree\n");
+    CHECK(keep::files(session, box.home)[2].state.empty() && keep::has_review(session, box.home));
+    CHECK(keep::keep_all(session, box.home).done == std::vector<std::string>{"notes.md"});
+
+    // Undo run: the request-level undo for one run's card; a file changed since is left alone.
+    box.write("notes.md", "two\nthree\nmine\n");
+    done = keep::undo_run(session, box.home, session.turns.back().id);
+    CHECK(!done.ok() && done.conflicts == std::vector<std::string>{"notes.md"} && session.turns.back().undone && box.read("notes.md") == "two\nthree\nmine\n");
+    box.write("notes.md", "two\n");
+    done = keep::undo_run(session, box.home, session.turns[1].id);
+    CHECK(done.ok() && box.read("notes.md") == "one\n" && session.turns[1].undone && done.message == "Undid the run: put back 1 file.");
+
+    // When Mason changes files: Ask is the review-edits permission; Review and Keep let edits land.
+    Session other = store.create(box.project.string(), Permission::ReviewEdits);
+    CHECK(keep::mode_of(other, box.home) == keep::Mode::Ask);
+    keep::set_mode(other, keep::Mode::Keep);
+    CHECK(other.permission == Permission::WorkspaceEdits && keep::mode_of(other, box.home) == keep::Mode::Keep);
+    other.permission = Permission::Auto;
+    keep::set_mode(other, keep::Mode::Review);
+    CHECK(other.permission == Permission::Auto);
+    keep::set_mode(other, keep::Mode::Ask);
+    CHECK(other.permission == Permission::ReviewEdits);
+    // The default comes from Settings.
+    keep::save_defaults(box.home, {keep::Mode::Keep, true});
+    Session fresh = store.create(box.project.string(), Permission::WorkspaceEdits);
+    CHECK(keep::mode_of(fresh, box.home) == keep::Mode::Keep && keep::commits(fresh, box.home));
+    // The CLI's /changes.
+    CHECK(keep::command("review", fresh, box.home) == "When Mason changes files: Review when done. Edits land, then you keep or undo each file." && fresh.changes_mode == "review");
+    CHECK(keep::command("commit off", fresh, box.home) == "Also commit after each run: off." && !keep::commits(fresh, box.home));
+    CHECK(keep::command("nonsense words here", fresh, box.home) == keep::kHelp);
+    CHECK(keep::command("", session, box.home).find("Nothing is final until you commit.") != std::string::npos);
+
+    // Through the agent: the turn says when it started and ended, and "Also commit after each run" commits.
+    if (shell::run("git --version", Workspace(box.project.string()), false, 10).exit_code == 0) {
+        Sandbox repo;
+        shell::run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m start", Workspace(repo.project.string()), false, 20);
+        shell::run("git config user.email t@t && git config user.name t", Workspace(repo.project.string()), false, 20);
+        SessionStore repo_store(repo.home);
+        Session committing = repo_store.create(repo.project.string(), Permission::WorkspaceEdits);
+        committing.commit_after_run = true;
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "hello.txt"}, {"content", "hello\n"}}), say("Done.")};
+        Agent(repo_store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(committing, "Say hello in a file");
+        const CommandResult log = shell::run("git log --oneline -1 --name-only", Workspace(repo.project.string()), false, 20);
+        CHECK(log.output.find("Say hello in a file") != std::string::npos && log.output.find("hello.txt") != std::string::npos);
+        CHECK(!committing.turns.back().started.empty() && !committing.turns.back().finished.empty());
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
+        {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

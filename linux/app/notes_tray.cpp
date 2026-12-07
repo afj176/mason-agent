@@ -131,7 +131,7 @@ void MainWindow::build_notes() {
     // ---- the empty state ----
     notes_empty_.set_margin_top(6);
     notes_empty_.set_margin_bottom(4);
-    notes_empty_.append(*pose_picture(pose::planning, 76, "planning"));
+    notes_empty_.append(*pose_picture(pose::planning, 88, "planning"));
     auto* empty_title = Gtk::make_managed<Gtk::Label>("Nothing to remember yet");
     empty_title->add_css_class("notes-title");
     notes_empty_.append(*empty_title);
@@ -252,6 +252,7 @@ void MainWindow::open_notes(bool open) {
         notes_editing_.clear();
     }
     notes_revealer_.set_reveal_child(open);
+    notes_tab_.set_visible(open);
     if (open) notes_tab_.add_css_class("open");
     else notes_tab_.remove_css_class("open");
     if (open && notes_entry_.get_sensitive()) notes_entry_.grab_focus();
@@ -301,7 +302,7 @@ void MainWindow::notes_changed() {
 
 void MainWindow::refresh_notes() {
     const Session* session = controller_.session();
-    notes_tab_.set_visible(session != nullptr);
+    notes_tab_.set_visible(session != nullptr && notes_open());
     if (!session && notes_open()) open_notes(false);
     const size_t count = notes_.size();
     notes_count_.set_text(std::to_string(count));

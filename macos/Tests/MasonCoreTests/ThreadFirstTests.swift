@@ -1,0 +1,233 @@
+import XCTest
+@testable import MasonCore
+
+/// docs/design/thread-first.md §4–5: the honest result card, Mason's own page checks, keeping and undoing a file or a
+/// part of one, the mode for changes and the folded "Worked" line. Mirrors the Windows and Linux checks of the same names.
+final class ThreadFirstTests: XCTestCase {
+    var folder: URL!
+    var home: URL!
+
+    override func setUpWithError() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("mason-tf-" + UUID().uuidString)
+        folder = base.appendingPathComponent("project"); home = base.appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n".write(to: folder.appendingPathComponent("list.txt"), atomically: true, encoding: .utf8)
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
+
+    func session(_ permission: Permission = .workspaceEdits) throws -> (SessionStore, Session) {
+        let store = try SessionStore(home: home)
+        return (store, try store.create(workspace: try Workspace(path: folder.path).root.path, permission: permission))
+    }
+
+    func read(_ name: String) -> String? { try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8) }
+
+    /// A finished run that changed list.txt and created page.html.
+    func ranOnce(_ store: SessionStore, _ session: inout Session) async throws {
+        let model = ScriptedModel([
+            call("edit_file", ["path": "list.txt", "old_text": "two\n", "new_text": "TWO\n"]),
+            call("edit_file", ["path": "list.txt", "old_text": "nine\n", "new_text": "NINE\nnine and a half\n"]),
+            call("write_file", ["path": "page.html", "content": "<h1>Hi</h1>\n"]),
+            ModelReply(text: "Done."),
+        ])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Change the list and add a page")
+    }
+
+    // MARK: honest status
+
+    func testRequirementsWithNoCheckAreForYouToTryAndNeverFailTheRun() {
+        var turn = Turn(request: "Make five pages, each one fun")
+        turn.changes = [FileChange(path: "a.html", before: nil, after: "<p>a</p>\n")]
+        turn.checks = DerivedReceipt(results: [], unverified: ["Make five pages", "each one fun"], repairs: 0)
+        XCTAssertEqual(Agent.finishedCode(turn), "done", "for-you-to-try items alone never make a run need verification")
+        let card = RunCard.build(turn: turn, activities: [], mode: .review)
+        XCTAssertEqual(card.state, .couldntCheck)
+        XCTAssertEqual(card.headline, "Couldn't check this one")
+        XCTAssertEqual(card.countLine, "No automatic check for this · 2 for you to try")
+        XCTAssertFalse(card.countLine.contains("0"), "never \"0 passed\"")
+        XCTAssertEqual(card.actions, [.openPreview])
+        XCTAssertEqual(card.pose, .runningChecks)
+    }
+
+    func testPageChecksTheAgentRanCountAsCheckedRowsNewestWins() {
+        var turn = Turn(request: "Make a page with a button")
+        turn.changes = [FileChange(path: "index.html", before: nil, after: "<button>Add</button>\n")]
+        turn.checks = DerivedReceipt(results: [], unverified: ["It feels friendly"], repairs: 0)
+        var failing = Activity(tool: "check_page", subject: "index.html", state: .failed, result: "FAILED: index.html\n1. click: FAILED (nothing on the page matches)\nWhat the page shows:\n  (nothing)")
+        failing.clicked = ["Add"]
+        var passing = Activity(tool: "check_page", subject: "index.html", state: .completed, result: "PASSED: index.html\n1. click: ok\n2. click: ok\nWhat the page shows:\nAdd")
+        passing.clicked = ["Add", "Add"]
+        let about = Activity(tool: "check_page", subject: "./about.html", state: .completed, result: "PASSED: about.html\nWhat the page shows:\nAbout")
+        let rows = RunCard.pageRows([failing, about, passing])
+        XCTAssertEqual(rows.map(\.what), ["Clicking “Add” works", "about.html opens with no errors"])
+        XCTAssertEqual(rows.map(\.how), ["2 clicks tried", "browser"])
+        XCTAssertEqual(rows.map(\.mark), [.checked, .checked], "the newest result for a page wins")
+        let activities = [failing, about, passing]
+        XCTAssertEqual(Agent.finishedCode(turn, activities: activities), "done")
+        let review = RunCard.build(turn: turn, activities: activities, mode: .review)
+        XCTAssertEqual(review.headline, "Ready to review")
+        XCTAssertEqual(review.countLine, "2 checked · 1 for you to try")
+        XCTAssertEqual(review.actions, [.reviewChanges, .keepAll, .undoAll, .commit])
+        XCTAssertEqual(review.primary, .reviewChanges)
+        XCTAssertEqual(review.filesText, "1 file +1 −0")
+        let kept = RunCard.build(turn: turn, activities: activities, mode: .keep)
+        XCTAssertEqual(kept.headline, "Kept 1 file")
+        XCTAssertEqual(kept.actions, [.seeChanges, .undoRun])
+
+        // The newest result failing makes a failed row, and the run needs a look.
+        let broken = RunCard.build(turn: turn, activities: [passing, failing], mode: .review)
+        XCTAssertEqual(broken.headline, "1 check failed")
+        XCTAssertEqual(broken.countLine, "0 passed")
+        XCTAssertEqual(broken.actions, [.fixIt, .reviewAnyway])
+        XCTAssertEqual(broken.rows.first { $0.mark == .failed }?.saw,"Nothing on the page matches it")
+        XCTAssertEqual(Agent.finishedCode(turn, activities: [passing, failing]), "unverified")
+    }
+
+    func testNothingChangedAndTheCardText() {
+        var turn = Turn(request: "What does this do?")
+        turn.checks = nil
+        let card = RunCard.build(turn: turn, activities: [], mode: .review)
+        XCTAssertEqual(card.state, .nothingChanged)
+        XCTAssertEqual(card.headline, "Nothing changed")
+        XCTAssertEqual(card.countLine, "")
+        XCTAssertTrue(card.actions.isEmpty)
+        XCTAssertEqual(card.pose, .connected)
+
+        var made = Turn(request: "Add a page")
+        made.changes = [FileChange(path: "index.html", before: nil, after: "<h1>Hi</h1>\n")]
+        made.checks = DerivedReceipt(results: [DerivedResult(check: DerivedCheck(unit: 1, feature: "Add a page", kind: "browser_heading", path: "index.html", expected: "Hi"), state: "passed", detail: "")], unverified: ["Make it pretty"], repairs: 0)
+        made.confirmed = ["Make it pretty"]
+        let text = RunCard.build(turn: made, activities: [], mode: .keep).text()
+        XCTAssertEqual(text, "Kept 1 file  ·  1 file +1 −0\n  2 checked\n  ✓ Heading reads “Hi”  · browser\n  ✓ Make it pretty  · you")
+        for hidden in ["browser_", "0/", "feature checks"] { XCTAssertFalse(text.contains(hidden), hidden) }
+    }
+
+    func testTheRawFeatureCountIsNeverShown() {
+        XCTAssertEqual(CheckWords.statusLine("0/5 feature checks passed. Look at the page yourself."), "look at the page yourself")
+        XCTAssertEqual(CheckWords.statusLine("3/5 feature checks passed."), "3 checked")
+        XCTAssertEqual(CheckWords.reason("0/5 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run."), "the extra review couldn't run on this page")
+        // The older card no longer says "take a look" because of rows nobody could check.
+        var receipt = DerivedReceipt(results: [DerivedResult(check: DerivedCheck(unit: 1, feature: "x", kind: "browser_heading", path: "a.html", expected: "A"), state: "passed", detail: "")], unverified: ["Feels right"], repairs: 0)
+        receipt.units = ["x", "Feels right"]
+        XCTAssertEqual(CheckWords.build(receipt, state: "Completed", detail: "", running: false).headline, "The check passed")
+    }
+
+    func testVerifyAcceptanceReadsAsCheckedTheRequest() {
+        let calls = [Activity(tool: "verify_acceptance", subject: "", state: .completed, result: "1 of 1 acceptance scenarios passed")]
+        let scenes = ActivityScenes.group(calls)
+        XCTAssertEqual(scenes.first.map { ActivityScenes.label($0, calls) }, "Checked the request")
+        let rows = RunCard.pageRows([Activity(tool: "verify_acceptance", subject: "", state: .failed, result: "1 of 2 acceptance scenarios passed, each at 390px and 1280px.\nPASSED cart — Adding shows one item (index.html)\nFAILED total — The total is right (index.html)\n  at 390px, step 2")])
+        XCTAssertEqual(rows.map(\.what), ["Adding shows one item", "The total is right"])
+        XCTAssertEqual(rows.map(\.mark), [.checked, .failed])
+    }
+
+    // MARK: the folded line
+
+    func testWorkLineSaysWhatTheRunDid() {
+        var turn = Turn(request: "x")
+        turn.started = Date(timeIntervalSince1970: 0); turn.finished = Date(timeIntervalSince1970: 72)
+        turn.changes = (1...6).map { FileChange(path: "p\($0).html", before: nil, after: "x") }
+        let activities = [Activity(tool: "run_shell", subject: "ls", state: .completed, result: ""), Activity(tool: "check_page", subject: "p1.html", state: .completed, result: "PASSED")]
+        XCTAssertEqual(WorkLine.text(turn: turn, activities: activities), "Worked 1m 12s · created 6 files · ran 1 command · checked in a browser")
+        XCTAssertEqual(WorkLine.duration(45), "45s")
+        XCTAssertEqual(WorkLine.duration(3780), "1h 3m")
+    }
+
+    // MARK: keeping and undoing
+
+    func testKeepAndUndoAFileWithItsChangedSinceSafety() async throws {
+        var (store, session) = try session()
+        ChangesMode.apply(.review, to: &session)
+        try await ranOnce(store, &session)
+        XCTAssertEqual(session.turns[0].changes.map(\.path).sorted(), ["list.txt", "page.html"])
+        XCTAssertTrue(Keeping.needsReview(session), "review when done leaves files to decide")
+        let workspace = try Workspace(path: folder.path)
+        var files = Keeping.files(session, workspace: workspace)
+        XCTAssertEqual(files.map(\.state), [.open, .open])
+        XCTAssertEqual(Keeping.tally(files), "2 to go. Nothing is final until you commit.")
+
+        // Keep: nothing on disk changes.
+        let before = read("list.txt")
+        _ = try Keeping.keep(&session, path: "list.txt", store: store)
+        XCTAssertEqual(read("list.txt"), before)
+        // Undo a created file: it is deleted.
+        let undone = try Keeping.undo(&session, path: "page.html", store: store)
+        XCTAssertEqual(undone.done, ["page.html"])
+        XCTAssertNil(read("page.html"))
+        files = Keeping.files(session, workspace: workspace)
+        XCTAssertEqual(files.map(\.state), [.kept, .undone])
+        XCTAssertEqual(Keeping.tally(files), "1 kept · 1 undone. Nothing is final until you commit.")
+        XCTAssertFalse(Keeping.needsReview(session))
+        // Decisions are saved with the session.
+        XCTAssertEqual(try SessionStore(home: home).sessions.first { $0.id == session.id }?.decisions?.count, 2)
+
+        // A file the user changed after Mason is a conflict and is left alone.
+        try "mine\n".write(to: folder.appendingPathComponent("list.txt"), atomically: true, encoding: .utf8)
+        let conflict = try Keeping.undo(&session, path: "list.txt", store: store)
+        XCTAssertEqual(conflict.conflicts, ["list.txt"])
+        XCTAssertEqual(conflict.message, "list.txt changed after Mason edited it, so it was left as it is.")
+        XCTAssertEqual(read("list.txt"), "mine\n")
+    }
+
+    func testUndoOnePartOfAFile() async throws {
+        var (store, session) = try session()
+        try await ranOnce(store, &session)
+        let workspace = try Workspace(path: folder.path)
+        let file = try XCTUnwrap(Keeping.files(session, workspace: workspace).first { $0.path == "list.txt" })
+        let parts = Keeping.hunks(before: file.before, current: try XCTUnwrap(file.current))
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[0].label, "Changed 1 line · line 2")
+        XCTAssertEqual(parts[1].label, "Changed 2 lines · lines 9–10")
+        let outcome = try Keeping.undoPart(&session, path: "list.txt", hunk: parts[1], store: store)
+        XCTAssertEqual(outcome.done, ["list.txt"])
+        XCTAssertEqual(read("list.txt"), "one\nTWO\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
+        // A part that is no longer there is refused.
+        let stale = try Keeping.undoPart(&session, path: "list.txt", hunk: parts[1], store: store)
+        XCTAssertEqual(stale.conflicts, ["list.txt"])
+        // Undoing the whole run afterwards still matches the file and puts everything back.
+        let run = try Agent.undoRun(&session, turn: session.turns[0].id, store: store)
+        XCTAssertEqual(Set(run?.restored ?? []), ["list.txt", "page.html"])
+        XCTAssertTrue(run?.skipped.isEmpty ?? false)
+        XCTAssertEqual(read("list.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
+        XCTAssertNil(read("page.html"))
+    }
+
+    func testUndoAllAndKeepAllAndARevertKeepsLineEndings() async throws {
+        var (store, session) = try session()
+        try await ranOnce(store, &session)
+        let kept = try Keeping.keepAll(&session, store: store)
+        XCTAssertEqual(kept.message, "Kept 2 files. Nothing is final until you commit.")
+        let all = try Keeping.undoAll(&session, store: store)
+        XCTAssertEqual(all.message, "Put back 2 files.")
+        XCTAssertNil(read("page.html"))
+        // An undone file that the whole-run undo meets again is counted as put back, not as a conflict.
+        let run = try Agent.undoRun(&session, turn: session.turns[0].id, store: store)
+        XCTAssertTrue(run?.skipped.isEmpty ?? false)
+
+        XCTAssertEqual(Keeping.revert(before: "a\r\nb\r\n", current: "a\r\nB\r\nc\r\n", hunk: 0), "a\r\nb\r\n")
+        XCTAssertEqual(Keeping.revert(before: "a\nb\n", current: "x\na\nb\ny\n", hunk: 1), "x\na\nb\n")
+    }
+
+    // MARK: when Mason changes files
+
+    func testChangesModesMapToPermissions() throws {
+        var (_, session) = try session(.reviewEdits)
+        XCTAssertEqual(session.changes, .ask, "review edits is Ask before each edit")
+        ChangesMode.apply(.keep, to: &session)
+        XCTAssertEqual(session.permission, .workspaceEdits)
+        XCTAssertEqual(session.changes, .keep)
+        session.permission = .auto
+        ChangesMode.apply(.review, to: &session)
+        XCTAssertEqual(session.permission, .auto, "review and keep leave the Access mode as it is")
+        XCTAssertEqual(session.changes, .review)
+        ChangesMode.apply(.ask, to: &session)
+        XCTAssertEqual(session.permission, .reviewEdits)
+        XCTAssertEqual(ChangesMode.allCases.map(\.title), ["Ask before each edit", "Review when done", "Keep automatically"])
+
+        try ChangesDefaults(mode: .keep, commit: true).save(home: home)
+        var fresh = Session(workspace: folder.path)
+        ChangesDefaults.load(home: home).apply(to: &fresh)
+        XCTAssertEqual(fresh.changes, .keep)
+        XCTAssertEqual(fresh.commitAfterRun, true)
+    }
+}

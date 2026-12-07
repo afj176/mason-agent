@@ -642,7 +642,7 @@ json to_json(const ModelRecord& record) {
                                             {"memoryGiB", context.memory_gib ? json(*context.memory_gib) : json(nullptr)}, {"runs", context.runs},
                                             {"peakPromptTokens", context.peak_prompt_tokens}, {"compactions", context.compactions}, {"ranOutOfRoom", context.ran_out_of_room}};
     }
-    return {{"name", record.name},
+    json result = {{"name", record.name},
             {"jobs", {{"coding", {{"runs", record.coding.runs}, {"completed", record.coding.completed}, {"needsVerification", record.coding.needs_verification}, {"stopped", record.coding.stopped}, {"failed", record.coding.failed}}},
                       {"visual", {{"looks", record.visual.looks}, {"yes", record.visual.yes}, {"no", record.visual.no}, {"unsure", record.visual.unsure}}},
                       {"computerUse", {{"steps", record.computer_use.steps}, {"worked", record.computer_use.worked}}},
@@ -651,6 +651,8 @@ json to_json(const ModelRecord& record) {
             {"caught", caught},
             {"contexts", contexts},
             {"updated", record.updated}};
+    if (record.test.is_object()) result["jobs"]["test"] = record.test;
+    return result;
 }
 
 ModelRecord from_json(const json& value) {
@@ -666,6 +668,7 @@ ModelRecord from_json(const json& value) {
         if (use.is_object()) record.computer_use = {use.value("steps", 0), use.value("worked", 0)};
         const json helper = jobs.value("helper", json::object());
         if (helper.is_object()) record.helper = {helper.value("runs", 0), helper.value("done", 0)};
+        if (jobs.contains("test") && jobs["test"].is_object()) record.test = jobs["test"];
     }
     const json tools = value.value("tools", json::object());
     if (tools.is_object()) {
@@ -739,6 +742,7 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
     into.computer_use.worked += delta.computer_use.worked;
     into.helper.runs += delta.helper.runs;
     into.helper.done += delta.helper.done;
+    if (delta.test.is_object()) into.test = delta.test;
     for (const auto& [family, tally] : delta.tools) {
         into.tools[family].ok += tally.ok;
         into.tools[family].failed += tally.failed;
