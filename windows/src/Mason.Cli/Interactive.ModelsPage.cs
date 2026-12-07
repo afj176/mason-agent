@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Mason;
 using Mason.Code;
 
@@ -48,6 +49,8 @@ internal sealed partial class Interactive
                 var (usedText, spare, spills) = ModelsPage.MemoryLine(used / 1024, gpu.TotalMiB!.Value / 1024);
                 Term.Line("  " + usedText + " graphics memory · " + Term.Paint(spills ? Term.Yellow : Term.Green, spare));
             }
+            var thinking = served?.Options?.Mode ?? ThinkingMode.On;
+            Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(thinking)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(thinking) + " · /thinking " + string.Join(" | ", ModelsPage.ThinkingChoices(DeclaresThinking(loaded.Declared)).Select(ModelThinking.Key))));
             Term.Line();
             Term.Line(Term.Paint(Term.Dim, "  WHAT IT CAN DO".PadRight(30) + "DECLARED".PadRight(16) + "PROVEN"));
             foreach (var (ability, declared, proven, good) in ModelsPage.CanDo(loaded.Declared, loaded.Record, null, ModelServing.Projector(m.Path) != null))
@@ -60,7 +63,43 @@ internal sealed partial class Interactive
         Term.Line("  " + Cell("Writes code", 18) + (loaded != null ? ModelsPage.Name(loaded.Model) + Term.Paint(Term.Green, "  ● Ready") : Pick(r => ModelsPage.Codes(r.Job)) + Term.Paint(Term.Dim, "  ○ Not loaded")));
         Term.Line("  " + Cell("Looks at pages", 18) + Pick(r => ModelsPage.LooksAtPages(r.Job)));
         Term.Line("  " + Cell("Searches code", 18) + Pick(r => r.Job == ModelJob.SearchesCode) + (CodeSemanticIndex.Available ? Term.Paint(Term.Green, "  ● Ready") : Term.Paint(Term.Dim, "  ○ Optional")));
+        DownloadsSection();
         Term.Line(Term.Paint(Term.Dim, "  /models library · picks · test · runtime · connections"));
+    }
+
+    static bool DeclaresThinking(ModelDeclaration? declared) => declared?.Thinks == true || declared?.Reasoning.Length > 0;
+
+    /// <summary>/thinking [off|on|planning]: the In use Thinking select for this session's model (or the last one it
+    /// started), with the same words. Saved per model in model-thinking.json, shared with the app; a running model
+    /// reloads to apply it. "planning" is offered only when the model declares thinking.</summary>
+    async Task ThinkingCommand(string rest)
+    {
+        var running = served is { } s && s.Owner.IsRunning ? s : null;
+        string? path = running?.Model.Path;
+        if (path == null)
+            try { if (File.Exists(LastModelFile)) path = JsonSerializer.Deserialize<LastModel>(File.ReadAllText(LastModelFile))?.Path; }
+            catch (Exception e) when (e is JsonException or IOException) { }
+        if (path == null) { Term.Line(Term.Paint(Term.Yellow, "  No model yet. /models start NUMBER loads one; /thinking then sets how it thinks.")); return; }
+        var (rows, _) = await PageRows();
+        var row = rows.FirstOrDefault(r => r.Model.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+        string name = row != null ? ModelsPage.Name(row.Model) : Path.GetFileNameWithoutExtension(path);
+        var current = running?.Options?.Mode ?? ModelThinking.Read(host, path);
+        var choices = ModelsPage.ThinkingChoices(DeclaresThinking(row?.Declared) || current == ThinkingMode.Planning);
+        if (rest.Trim().Length == 0)
+        {
+            Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(current)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(current) + " · " + name + " · /thinking " + string.Join(" | ", choices.Select(ModelThinking.Key))));
+            return;
+        }
+        var wanted = ModelThinking.Parse(rest) ?? throw new ArgumentException("Use /thinking off, on or planning.");
+        if (!choices.Contains(wanted)) throw new ArgumentException(name + " doesn't declare thinking, so it can't think for planning only. Use /thinking off or on.");
+        ModelThinking.Save(host, path, wanted);
+        Term.Line("  Thinking: " + Term.Paint(Term.Bold, ModelsPage.ThinkingWord(wanted)) + Term.Paint(Term.Dim, " · " + ModelsPage.ThinkingHint(wanted) + " · " + name));
+        if (running != null && wanted != current)
+        {
+            if (Confirm("Reload " + name + " with it now?")) await StartModel(running.Model, servedGpu, servedTokens);
+            else Term.Line(Term.Paint(Term.Dim, "  It applies the next time " + name + " loads."));
+        }
+        else if (running == null) Term.Line(Term.Paint(Term.Dim, "  It applies the next time " + name + " loads."));
     }
 
     /// <summary>/models library [job]: the Library table, filtered by job (code, pages, search, other).</summary>

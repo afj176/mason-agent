@@ -183,5 +183,8 @@ internal static class ModelsPageChecks
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 3, false, DateTimeOffset.UtcNow).Finished, "three of four passing is not finished");
         check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(20), 4, stoppedByLimit: true, DateTimeOffset.UtcNow).Finished, "a run stopped by the time limit is not finished");
         check(!ModelCodingTest.Score(new CodeSession { Workspace = copy }, 0, TimeSpan.Zero, 4, false, DateTimeOffset.UtcNow).Finished, "a run that never started is not finished");
+
+        // ---- M4 downloads strip: pause and resume against a local stub; M1 Thinking: on for planning only ------------
+        ModelDownloadChecks.Run(area, check).GetAwaiter().GetResult();
     }
 }

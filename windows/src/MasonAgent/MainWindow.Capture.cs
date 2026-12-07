@@ -62,6 +62,7 @@ public sealed partial class MainWindow
                 // A chip or update-card preview belongs to its own capture; the screens after it show the real state.
                 if (!name.StartsWith("chip-") && chipPreview != null) { chipPreview = null; titleModelShown = ""; UpdateTitleModel(); }
                 if (!name.StartsWith("update-") && updatePreview) { updatePreview = false; updateStage = UpdateStage.None; ShowUpdateNotice(); }
+                if (name != "models-inuse-thinking") inUsePreview = null;
                 try { go(); } catch (Exception error) { File.WriteAllText(Path.Combine(folder, name + "-error.txt"), error.ToString()); continue; }
                 await Task.Delay(900);
                 var bitmap = new RenderTargetBitmap();

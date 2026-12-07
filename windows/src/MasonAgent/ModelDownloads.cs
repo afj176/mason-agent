@@ -30,6 +30,15 @@ public sealed record ModelDownload
     public DateTimeOffset Created { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? Completed { get; init; }
     public DateTimeOffset? LastByteAt { get; init; }
+    /// <summary>The file whose partial copy (<see cref="PartialSuffix"/>) is on disk, the strong ETag its bytes came with
+    /// and the pinned revision they came from. A resume sends the ETag as If-Range and restarts the file from the
+    /// beginning when the server, the ETag, the size or the revision says the remote file is no longer the same.</summary>
+    public string ResumeFile { get; init; } = "";
+    public string ResumeTag { get; init; } = "";
+    public string ResumeRevision { get; init; } = "";
+    /// <summary>A file still arriving is kept beside where it will go, as "&lt;file&gt;.partial", and only takes its own
+    /// name once its hash, over the whole file, matches.</summary>
+    public const string PartialSuffix = ".partial";
     public long Total => Files.Sum(f=>f.Size);
     public double Percent => Total == 0 ? 0 : Math.Clamp(Received * 100d / Total,0,100);
     public string Name => Repository.Split('/').Last();
@@ -89,6 +98,7 @@ public sealed class ModelDownloads : IAsyncDisposable
         if(j.Id==Guid.Empty||!Regex.IsMatch(j.Revision,"^[a-fA-F0-9]{40}$")||!Path.IsPathFullyQualified(j.StorageRoot)||j.Files.Length is 0 or > 10000||j.Variant.Length>250)throw new InvalidDataException("Invalid saved download manifest. Existing state is preserved.");
         if(j.Files.Select(f=>f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=j.Files.Length)throw new InvalidDataException("Conflicting file names.");
         foreach(var f in j.Files){HubFormat.Relative(f.Path);if(f.Size<0||!Regex.IsMatch(f.Hash,f.Lfs?"^[a-fA-F0-9]{64}$":"^[a-fA-F0-9]{40}$"))throw new InvalidDataException("Invalid saved integrity metadata.");}
+        if(j.ResumeFile==null||j.ResumeTag==null||j.ResumeRevision==null||j.ResumeTag.Length>300||j.ResumeFile.Length>0&&!j.Files.Any(f=>f.Path==j.ResumeFile))throw new InvalidDataException("Invalid saved resume state.");
         checked { _=j.Total; }
     }
     public ModelDownload[] Snapshot(){lock(gate)return jobs.Select(j=>j with{Files=j.Files.ToArray()}).ToArray();}
@@ -115,9 +125,22 @@ public sealed class ModelDownloads : IAsyncDisposable
         lock(gate)
         {
             var j=Find(id);if(j.Terminal)return;
-            if(currentId==id){stopState=cancel?"Cancelled":"Paused";Set(j with{State="Pausing",Detail="Stopping safely · partial files retained",BytesPerSecond=0},true);current?.Cancel();}
-            else Set(j with{State=cancel?"Cancelled":"Paused",Detail="Partial files retained",BytesPerSecond=0},true);
+            if(currentId==id){stopState=cancel?"Cancelled":"Paused";Set(j with{State="Pausing",Detail=cancel?"Stopping · the partial file will be deleted":"Stopping safely · partial files retained",BytesPerSecond=0},true);current?.Cancel();}
+            else if(cancel)Set(j with{State="Cancelled",Detail=Discard(j),BytesPerSecond=0,ResumeFile="",ResumeTag="",ResumeRevision=""},true);
+            else Set(j with{State="Paused",Detail="Partial files retained",BytesPerSecond=0},true);
         }
+    }
+    /// <summary>Cancel deletes what this download had fetched: its staging folder, partial files included. Published
+    /// library folders are never touched.</summary>
+    static string Discard(ModelDownload j)
+    {
+        try
+        {
+            if(Directory.Exists(j.Folder)&&!Directory.Exists(j.Staging))return "Download cancelled";
+            if(Directory.Exists(j.Staging)){HubFormat.NoLinks(j.Staging);Directory.Delete(j.Staging,true);}
+            return "Download cancelled · partial file deleted";
+        }
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException){return "Download cancelled · the partial file couldn't be deleted: "+j.Staging;}
     }
     ModelDownload Find(Guid id)=>jobs.First(j=>j.Id==id);
     void Set(ModelDownload j,bool persist=false){jobs[jobs.FindIndex(x=>x.Id==j.Id)]=j;if(persist)Persist();}
@@ -146,8 +169,8 @@ public sealed class ModelDownloads : IAsyncDisposable
                 {
                     var state=ct.IsCancellationRequested?stopState:"Needs attention";
                     // Never persist raw HTTP exception strings, which can contain signed CDN URLs.
-                    string detail=ct.IsCancellationRequested?"Partial files retained · "+(state=="Cancelled"?"download cancelled":"resume when ready"):e is InvalidDataException?e.Message:e is IOException?SafeIo(e.Message):"Connection interrupted or timed out · partial files retained. Retry when available.";
-                    Set(Find(job.Id) with{State=state,Detail=detail,BytesPerSecond=0});
+                    string detail=ct.IsCancellationRequested?(state=="Cancelled"?Discard(Find(job.Id)):"Partial files retained · resume when ready"):e is InvalidDataException?e.Message:e is IOException?SafeIo(e.Message):"Connection interrupted or timed out · partial files retained. Retry when available.";
+                    Set(state=="Cancelled"?Find(job.Id) with{State=state,Detail=detail,BytesPerSecond=0,ResumeFile="",ResumeTag="",ResumeRevision=""}:Find(job.Id) with{State=state,Detail=detail,BytesPerSecond=0});
                     try{Persist();}catch(IOException){Set(Find(job.Id) with{State="Needs attention",Detail="Cannot save download state. Check free space and access to the app data folder. Partial files retained."});stopping=true;}
                     catch(UnauthorizedAccessException){Set(Find(job.Id) with{State="Needs attention",Detail="Cannot save download state. Restore access to the app data folder. Partial files retained."});stopping=true;}
                 }
@@ -166,51 +189,35 @@ public sealed class ModelDownloads : IAsyncDisposable
         {
             lock(gate){var j=Find(job.Id);Set(j with{Received=bytes,CurrentFile=file,BytesPerSecond=networkBytes/Math.Max(.1,clock.Elapsed.TotalSeconds),LastByteAt=DateTimeOffset.UtcNow,Detail="Downloading pinned files"},saveClock.Elapsed.TotalSeconds>=3);if(saveClock.Elapsed.TotalSeconds>=3)saveClock.Restart();}
         }
+        // Every file is hashed in full exactly once in this pass: a file already there by Verify, a cached copy before it
+        // is copied, and a fetched file as it is written (a resume first hashes the bytes already on disk).
+        var checkedNow=new HashSet<string>(StringComparer.Ordinal);
         foreach(var file in job.Files)
         {
-            ct.ThrowIfCancellationRequested();var path=HubFormat.Under(work,file.Path);HubFormat.NoLinks(path);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            if(File.Exists(path)&&new FileInfo(path).Length==file.Size)
+            ct.ThrowIfCancellationRequested();var path=HubFormat.Under(work,file.Path);var partial=path+ModelDownload.PartialSuffix;
+            HubFormat.NoLinks(path);HubFormat.NoLinks(partial);Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if(File.Exists(path))
             {
-                if(await Verify(path,file,ct).ConfigureAwait(false)){received+=file.Size;Progress(file.Path,received);continue;}
+                if(new FileInfo(path).Length==file.Size&&await Verify(path,file,ct).ConfigureAwait(false)){checkedNow.Add(file.Path);received+=file.Size;Progress(file.Path,received);continue;}
                 if(published)throw new InvalidDataException("A published file has changed. Existing library files were preserved; choose a fresh download after inspecting storage.");
-                // Only this job's staging file is invalidated. Other verified files remain intact.
-                using(var reset=new FileStream(path,FileMode.Truncate,FileAccess.Write,FileShare.None)){}
+                // Earlier releases kept the partial under the file's own name. Its bytes become the partial; the resume
+                // still hashes them, so a bad byte costs a restart of this one file, never a bad model.
+                if(!File.Exists(partial))File.Move(path,partial);else File.Delete(path);
             }
             if(published)throw new InvalidDataException("A published file is missing or incomplete. Existing library files were preserved.");
-            if(!File.Exists(path)&&await ReuseCache(job,file,path,ct).ConfigureAwait(false)){received+=file.Size;Progress(file.Path,received);continue;}
-            long offset=File.Exists(path)?new FileInfo(path).Length:0;
-            if(offset>file.Size)throw new InvalidDataException("Partial file is larger than its manifest. Inspect the staging folder before retrying.");
-            var drive=new DriveInfo(Path.GetPathRoot(work)!);if(drive.IsReady&&drive.AvailableFreeSpace<file.Size-offset+16*1024*1024)throw new IOException("Not enough disk space. Free space on the destination drive, then retry. Partial files were retained.");
-            using var response=await hub.Send(HubClient.FileUrl(job.Repository,job.Revision,file.Path),offset,ct).ConfigureAwait(false);
-            if(response.StatusCode==HttpStatusCode.PartialContent)
-            {
-                var range=response.Content.Headers.ContentRange;
-                if(range?.From!=offset||range.Length!=file.Size||range.To!=file.Size-1)throw new InvalidDataException("Server returned a mismatched byte range. Partial data was preserved.");
-            }
-            else offset=0; // Servers may ignore Range. Restart safely instead of appending a second full file.
-            await using var output=new FileStream(path,FileMode.OpenOrCreate,FileAccess.Write,FileShare.Read,131072,true);
-            output.SetLength(offset);output.Position=offset;
-            await using var input=await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var buffer=new byte[131072];long transferred=offset;
-            while(true)
-            {
-                using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);timeout.CancelAfter(TimeSpan.FromSeconds(45));
-                int count=await input.ReadAsync(buffer,timeout.Token).ConfigureAwait(false);if(count==0)break;
-                if(transferred+count>file.Size)throw new InvalidDataException("File exceeds the pinned size. Download stopped.");
-                await output.WriteAsync(buffer.AsMemory(0,count),ct).ConfigureAwait(false);transferred+=count;networkBytes+=count;Progress(file.Path,received+transferred);
-            }
-            await output.FlushAsync(ct).ConfigureAwait(false);
-            if(transferred!=file.Size)throw new IOException("Connection interrupted before the file was complete · partial files retained.");
-            received+=transferred;
+            if(!File.Exists(partial)&&await ReuseCache(job,file,path,ct).ConfigureAwait(false)){checkedNow.Add(file.Path);received+=file.Size;Progress(file.Path,received);continue;}
+            long before=received;
+            await Fetch(job,file,path,partial,(bytes,network)=>{networkBytes+=network;Progress(file.Path,before+bytes);},ct).ConfigureAwait(false);
+            checkedNow.Add(file.Path);received+=file.Size;
         }
         lock(gate)Set(Find(job.Id) with{State="Verifying files",Received=job.Total,BytesPerSecond=0,VerifiedFiles=0,Detail="Transfer complete · checking file integrity"},true);
         int verified=0;
         foreach(var file in job.Files)
         {
             var path=HubFormat.Under(work,file.Path);HubFormat.NoLinks(path);
-            if(!await Verify(path,file,ct).ConfigureAwait(false))
+            if(!checkedNow.Contains(file.Path)&&!await Verify(path,file,ct).ConfigureAwait(false))
             {
-                if(!published){using var reset=new FileStream(path,FileMode.Truncate,FileAccess.Write,FileShare.None);}
+                if(!published)File.Delete(path);
                 throw new InvalidDataException("Integrity check failed: "+file.Path+". Retry downloads this file again; other verified files are retained.");
             }
             lock(gate)Set(Find(job.Id) with{CurrentFile=file.Path,VerifiedFiles=++verified,Detail="Verified "+verified+" of "+job.Files.Length+" files"},true);
@@ -218,6 +225,80 @@ public sealed class ModelDownloads : IAsyncDisposable
         ct.ThrowIfCancellationRequested();
         if(!published){HubFormat.NoLinks(job.Folder);Directory.Move(work,job.Folder);}
         lock(gate){ct.ThrowIfCancellationRequested();Set(Find(job.Id) with{State="Ready in library",Detail="All selected files verified. Model has not been started.",Completed=DateTimeOffset.UtcNow,BytesPerSecond=0},true);}
+    }
+    /// <summary>Fetches one file into "&lt;file&gt;.partial", resuming with Range when part of it is already there. The
+    /// hash runs over the bytes already on disk first and then over each new byte, so the check covers the whole file.
+    /// When the server ignores Range, or the remote file isn't the one the partial came from (If-Range answered with
+    /// the whole file, another ETag, another size, another pinned revision), the file restarts cleanly from byte 0. A
+    /// resumed file whose hash doesn't match is fetched once more from the start before the download stops.</summary>
+    async Task Fetch(ModelDownload job,HubFile file,string path,string partial,Action<long,long> progress,CancellationToken ct)
+    {
+        var url=HubClient.FileUrl(job.Repository,job.Revision,file.Path);
+        void Forget(){lock(gate)Set(Find(job.Id) with{ResumeFile="",ResumeTag="",ResumeRevision=""},true);}
+        for(int attempt=0;;attempt++)
+        {
+            long offset=File.Exists(partial)?new FileInfo(partial).Length:0;string tag;
+            lock(gate)
+            {
+                var saved=Find(job.Id);bool same=saved.ResumeFile==file.Path&&saved.ResumeRevision==job.Revision;
+                // Longer than the pinned file, or saved for another file or revision: not this file's bytes.
+                if(offset>file.Size||offset>0&&saved.ResumeFile.Length>0&&!same)offset=0;
+                tag=offset>0&&same?saved.ResumeTag:"";
+            }
+            if(offset==file.Size)
+            {
+                // Complete but not yet renamed (Mason stopped between the last byte and the rename).
+                if(await Verify(partial,file,ct).ConfigureAwait(false)){File.Move(partial,path,false);Forget();progress(file.Size,0);return;}
+                offset=0;
+            }
+            var drive=new DriveInfo(Path.GetPathRoot(path)!);if(drive.IsReady&&drive.AvailableFreeSpace<file.Size-offset+16*1024*1024)throw new IOException("Not enough disk space. Free space on the destination drive, then retry. Partial files were retained.");
+            var response=await hub.Send(url,offset,ct,tag.Length>0?tag:null).ConfigureAwait(false);
+            try
+            {
+                static string Tag(HttpResponseMessage r)=>r.Headers.ETag is {IsWeak:false} e?e.Tag:"";
+                string etag=Tag(response);
+                if(offset>0)
+                {
+                    var range=response.Content.Headers.ContentRange;
+                    bool resumes=response.StatusCode==HttpStatusCode.PartialContent&&range?.From==offset&&range.To==file.Size-1&&range.Length==file.Size&&(tag.Length==0||etag.Length==0||etag==tag);
+                    if(!resumes)
+                    {
+                        // 200 is the whole file (Range ignored, or If-Range saw a change): write it from byte 0. A 206
+                        // that doesn't line up with the partial is dropped and the whole file asked for instead.
+                        if(response.StatusCode!=HttpStatusCode.OK){response.Dispose();response=await hub.Send(url,0,ct).ConfigureAwait(false);etag=Tag(response);}
+                        offset=0;
+                    }
+                }
+                if(offset==0&&response.StatusCode==HttpStatusCode.PartialContent)throw new InvalidDataException("Server returned a byte range that wasn't asked for. Download stopped.");
+                lock(gate)Set(Find(job.Id) with{ResumeFile=file.Path,ResumeTag=etag,ResumeRevision=job.Revision},true);
+                using var hash=IncrementalHash.CreateHash(file.Lfs?HashAlgorithmName.SHA256:HashAlgorithmName.SHA1);
+                if(!file.Lfs)hash.AppendData(Encoding.UTF8.GetBytes("blob "+file.Size+"\0"));
+                await using(var output=new FileStream(partial,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.Read,131072,true))
+                {
+                    output.SetLength(offset);var buffer=new byte[131072];
+                    // The bytes from before the pause are part of the hash.
+                    output.Position=0;long kept=0;
+                    while(kept<offset){int n=await output.ReadAsync(buffer.AsMemory(0,(int)Math.Min(buffer.Length,offset-kept)),ct).ConfigureAwait(false);if(n==0)throw new IOException("The partial file changed while it was being checked.");hash.AppendData(buffer,0,n);kept+=n;}
+                    output.Position=offset;progress(offset,0);
+                    await using var input=await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    long transferred=offset;
+                    while(true)
+                    {
+                        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);timeout.CancelAfter(TimeSpan.FromSeconds(45));
+                        int count=await input.ReadAsync(buffer,timeout.Token).ConfigureAwait(false);if(count==0)break;
+                        if(transferred+count>file.Size)throw new InvalidDataException("File exceeds the pinned size. Download stopped.");
+                        await output.WriteAsync(buffer.AsMemory(0,count),ct).ConfigureAwait(false);hash.AppendData(buffer,0,count);transferred+=count;progress(transferred,count);
+                    }
+                    await output.FlushAsync(ct).ConfigureAwait(false);
+                    if(transferred!=file.Size)throw new IOException("Connection interrupted before the file was complete · partial files retained.");
+                }
+                if(Convert.ToHexString(hash.GetHashAndReset()).Equals(file.Hash,StringComparison.OrdinalIgnoreCase)){File.Move(partial,path,false);Forget();return;}
+                File.Delete(partial);Forget();
+                if(offset>0&&attempt==0)continue;
+                throw new InvalidDataException("Integrity check failed: "+file.Path+". Retry downloads this file again; other verified files are retained.");
+            }
+            finally{response.Dispose();}
+        }
     }
     async Task<bool> ReuseCache(ModelDownload job,HubFile file,string target,CancellationToken ct)
     {

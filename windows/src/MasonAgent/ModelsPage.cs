@@ -99,6 +99,40 @@ public static class ModelsPage
     public static string Size(long bytes) => bytes >= 1L << 30 ? (bytes / GiB).ToString("0.0", CultureInfo.InvariantCulture) + " GB"
         : (bytes / 1048576d).ToString("0", CultureInfo.InvariantCulture) + " MB";
     public static string Gb(double gib) => gib.ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+
+    // ---- downloads (M4 strip, header chip, /models) ----------------------------------------------------------------
+
+    /// <summary>The strip's progress words: "3.1 of 7.4 GB · 38 MB/s · 2 min left" while bytes arrive,
+    /// "3.1 of 7.4 GB · Paused" when stopped. Same words in the app and the CLI.</summary>
+    public static string DownloadLine(long received, long total, string state, double bytesPerSecond)
+    {
+        string amount = (received / GiB).ToString("0.0", CultureInfo.InvariantCulture) + " of " + (total / GiB).ToString("0.0", CultureInfo.InvariantCulture) + " GB";
+        if (state == "Downloading" && bytesPerSecond > 0)
+            return amount + " · " + Size((long)bytesPerSecond) + "/s · " + Math.Max(1, (int)Math.Ceiling((total - received) / bytesPerSecond / 60)).ToString(CultureInfo.InvariantCulture) + " min left";
+        return state == "Downloading" ? amount : amount + " · " + state;
+    }
+    /// <summary>The header chip: "Downloading Gemma-4-12B · 42%", "Paused Gemma-4-12B · 42%".</summary>
+    public static string DownloadChip(string name, string state, double percent) =>
+        (state is "Paused" or "Pausing" ? "Paused " : "Downloading ") + name + " · " + percent.ToString("0", CultureInfo.InvariantCulture) + "%";
+    /// <summary>The actions beside an unfinished download, in order: Pause or Resume (Retry after a failure), then Cancel.</summary>
+    public static string[] DownloadActions(string state) => state switch
+    {
+        "Ready in library" or "Cancelled" => [],
+        "Paused" => ["Resume", "Cancel"],
+        "Needs attention" => ["Retry", "Cancel"],
+        _ => ["Pause", "Cancel"]
+    };
+    /// <summary>A download can be paused or resumed by name: its repository, its name, or any part of either.</summary>
+    public static bool DownloadNamed(string repository, string variant, string query) =>
+        query.Length == 0 || repository.Contains(query, StringComparison.OrdinalIgnoreCase) || variant.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+    // ---- thinking (M1 In use select, /thinking) ----------------------------------------------------------------
+
+    /// <summary>The Thinking select's words, in order. "On for planning only" is offered only when the model declares
+    /// thinking; without it the select is Off / On.</summary>
+    public static ThinkingMode[] ThinkingChoices(bool declaresThinking) => declaresThinking ? [ThinkingMode.Off, ThinkingMode.Planning, ThinkingMode.On] : [ThinkingMode.Off, ThinkingMode.On];
+    public static string ThinkingWord(ThinkingMode mode) => mode switch { ThinkingMode.Off => "Off", ThinkingMode.Planning => "On for planning only", _ => "On" };
+    public static string ThinkingHint(ThinkingMode mode) => mode switch { ThinkingMode.Off => "Answers straight away", ThinkingMode.Planning => "Faster edits, careful plans", _ => "Thinks before it answers" };
     /// <summary>"8k", "32k", "128k", "1M".</summary>
     public static string K(int tokens) => tokens >= 1_000_000 ? (tokens / 1_048_576d).ToString("0.#", CultureInfo.InvariantCulture) + "M" : (tokens / 1024).ToString(CultureInfo.InvariantCulture) + "k";
     /// <summary>"35B · 3B active" for a mixture of experts, else "35B".</summary>

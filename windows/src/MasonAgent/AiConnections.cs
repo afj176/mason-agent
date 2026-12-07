@@ -146,6 +146,10 @@ public sealed record AiEndpointProfile
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public ManagedEmbeddingProcessing? EmbeddingProcessing { get; init; }
     public string Secret { get; init; } = "";
+    /// <summary>A model Mason started with Thinking "On for planning only": it thinks on Mason's planning requests and
+    /// not on tool-call steps (CodeLocalModel sends chat_template_kwargs.enable_thinking per request).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PlanningOnlyThinking { get; init; }
     public List<AiCheck> Checks { get; init; } = [];
     /// <summary>Chat-capable for agent roles: not a managed or verified embeddings/reranking-only server.</summary>
     [System.Text.Json.Serialization.JsonIgnore] public bool ForChat => ManagedCapability is null or AiCapability.Chat &&
