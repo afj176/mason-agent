@@ -225,23 +225,13 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
         Glib::signal_idle().connect_once([this] { refresh_transcript(); });
     });
     box->append(*button);
-    if (open && (!activities.empty() || !turn.notes.empty())) {
-        // The items as they showed while the run was live (thinking, text, tool rows and checks), drawn by the same
-        // view, and the way to the full history.
-        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-        rows->add_css_class("worked-rows");
-        live::Turn replayed = live::replay(turn, activities);
-        LiveView items(false);
-        items.update(replayed);
-        rows->append(items.widget());
-        auto* moments = Gtk::make_managed<Gtk::Button>("Open in Moments");
-        moments->add_css_class("flat");
-        moments->add_css_class("link-button-small");
-        moments->set_halign(Gtk::Align::START);
-        const std::string first = activities.empty() ? "" : activities.front().id;
-        moments->signal_clicked().connect([this, first] { Glib::signal_idle().connect_once([this, first] { show_activity(first); }); });
-        rows->append(*moments);
-        box->append(*rows);
+    if (open && !activities.empty()) {
+        // Opened, the line heads a card of one row per step, each opening in place (board S1).
+        box->set_spacing(0);
+        box->add_css_class("worked-card");
+        button->add_css_class("worked-card-header");
+        button->set_halign(Gtk::Align::FILL);
+        box->append(*steps_view(turn, activities));
     }
     return box;
 }

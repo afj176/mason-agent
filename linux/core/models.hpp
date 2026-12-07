@@ -200,6 +200,8 @@ struct Preferences {
     /// The Thinking choice on Models › In use before it was kept per model (model-thinking.json): "off", "planning" or
     /// "on". Read as the choice of every model that has none of its own.
     std::string thinking;
+    /// "Show full step details" in a session's ⋯ menu: every step under "Worked …" opens with its full output.
+    bool full_step_details = false;
     static Preferences load();
     void save() const;
 };

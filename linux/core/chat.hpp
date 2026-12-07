@@ -78,7 +78,7 @@ struct TableData {
 namespace tables {
 /// A cell as a number: digits with an optional sign, thousands separators, a currency sign before or a percent sign after.
 std::optional<double> number(const std::string& cell);
-/// The tables written in Markdown in `text`: a header row, a row of dashes, then 1 to 40 rows of the same width.
+/// The tables written in Markdown in `text`: a header row, a row of dashes, then 1 to 2000 rows of the same width (at most 20 tables).
 std::vector<TableData> find(const std::string& text);
 /// `text` without the lines of its tables, for showing beside the tables laid out as grids.
 std::string prose(const std::string& text);

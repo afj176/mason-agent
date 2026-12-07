@@ -45,6 +45,7 @@ struct File {
     std::string state;    ///< "", "kept" or "undone"
     std::string version;  ///< A fingerprint of Mason's version, which a decision is tied to.
     std::string turn;     ///< The latest request that changed it.
+    bool outside = false; ///< Not one of the session's changes: a file Git shows as not committed.
 };
 /// The session's changed files in the order they were first changed. `home` reads large and binary files' contents.
 std::vector<File> files(const Session& session, const fs::path& home);
@@ -84,7 +85,70 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
 /// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch).
 Outcome commit(const Session& session, const fs::path& home, const Turn& turn);
 
-/// The CLI's "/changes" command: ask | review | keep, commit on | off, keep <file> | keep all, undo <file> |
+// ---- Changes: This run · Whole session · Not committed (docs/design/steps-and-rewind.md §3) ----
+
+enum class Filter { ThisRun, WholeSession, NotCommitted };
+std::string filter_key(Filter filter);          ///< "run", "session", "git"
+std::string filter_label(Filter filter);        ///< "This run", "Whole session", "Not committed"
+std::optional<Filter> filter_from(const std::string& key);
+/// The project is a Git repository, so Not committed can be offered.
+bool in_git(const Session& session);
+/// What the panel opens on: This run when the latest request changed files, else the whole session.
+Filter default_filter(const Session& session);
+/// The files a filter shows. This run: the latest request's files. Whole session: every change. Not committed: Git's
+/// working tree against HEAD, with the session's decisions where a file is also one of its changes.
+std::vector<File> filtered(const Session& session, const fs::path& home, Filter filter);
+/// Git's changed files against HEAD (at most 200), each with HEAD's version as `before`; files Mason did not change
+/// have `outside` set. Empty when the project is not a Git repository.
+std::vector<File> uncommitted(const Session& session, const fs::path& home);
+/// The caption beside the filter: `From “Make the atmosphere slider bigger…” · 2 files`.
+std::string filter_caption(const Session& session, Filter filter, size_t count);
+/// The line under the file list: what is outside the filter, such as "2 to go. The 6 files from the first run were
+/// kept earlier — see them under Whole session."
+std::string filter_footer(const Session& session, const fs::path& home, Filter filter, const std::vector<File>& shown);
+/// Keeps, or puts back, each of the given files not yet decided (the header's "Keep these" / "Undo these").
+Outcome keep_these(Session& session, const fs::path& home, const std::vector<std::string>& paths);
+Outcome undo_these(Session& session, const fs::path& home, const std::vector<std::string>& paths);
+
+/// The side panel a saved value opens on. The Moments feed is gone: "moments", "moment" and "activity" (and anything
+/// unknown) open Changes; "preview" is the Website panel.
+std::string panel_from_saved(const std::string& saved);
+
+// ---- Rewind to here (docs/design/steps-and-rewind.md §4) ----
+
+/// What to rewind: the files and the conversation (the default), only the files, or only the conversation.
+enum class Rewind { Both, Files, Conversation };
+/// "both", "files", "conversation" (or "b", "f", "c").
+std::optional<Rewind> rewind_from(const std::string& word);
+/// A file that goes back, with the lines rewinding removes (`added` by Mason) and puts back (`removed` by Mason).
+struct RewindFile {
+    std::string path;
+    int added = 0, removed = 0;
+    bool created = false, opaque = false;
+};
+/// What rewinding to before one request would do.
+struct RewindPlan {
+    size_t turn = 0;
+    std::string request;            ///< The request's text, which goes back in the box.
+    std::string quote;              ///< `“Make the atmosphere slider bigger…” and everything after it.`
+    std::vector<RewindFile> files;  ///< The files this and later requests changed that are not undone.
+    int replies = 0;                ///< The requests removed from the conversation (this one and every later one).
+    /// "Undo 2 files and remove 2 replies", "Keep the conversation, put the files back", "Keep the files as they are now".
+    std::string detail(Rewind what) const;
+};
+/// The plan for rewinding to before request `turn` (an index into the session's turns), or nothing when there is none.
+std::optional<RewindPlan> rewind_plan(const Session& session, const fs::path& home, size_t turn);
+/// Rewinds to before request `turn`. Files: each later request's files go back as Undo run puts them back, newest first,
+/// and a file changed outside Mason since is left as it is and named. Conversation: that request and every later one
+/// leave the session (messages, steps and turns), so the model no longer sees them. The caller puts the request's text
+/// back in the box.
+Outcome rewind(Session& session, const fs::path& home, size_t turn, Rewind what);
+/// The CLI's list: one line per request, newest last: "Lets build a 5 page website…" and "6 files".
+std::vector<std::pair<std::string, std::string>> rewind_choices(const Session& session, const fs::path& home);
+/// The first ~40 characters of a request on one line, with "…" when cut.
+std::string short_request(const std::string& request, size_t limit = 40);
+
+/// The CLI's "/changes" command:ask | review | keep, commit on | off, keep <file> | keep all, undo <file> |
 /// undo <file> <part> | undo run, or nothing to list the files. Changes the session; the caller saves it.
 std::string command(const std::string& rest, Session& session, const fs::path& home);
 extern const char* const kHelp;

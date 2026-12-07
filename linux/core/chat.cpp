@@ -1,4 +1,5 @@
 #include "chat.hpp"
+#include "visuals.hpp"
 
 #include "mcp.hpp"
 #include "shell.hpp"
@@ -422,7 +423,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
     const std::string content = compose(typed, attachments);
     if (utf8_length(content) > 400000) throw Error("That message is too long for a chat.");
     std::vector<ToolSpec> offered_tools = tools && tools->calls_tools && calls_tools(model) ? offered(conversation, *tools) : std::vector<ToolSpec>{};
-    std::string prompt = offered_tools.empty() ? kSystemPrompt : kToolsPrompt;
+    std::string prompt = std::string(offered_tools.empty() ? kSystemPrompt : kToolsPrompt) + "\n" + visuals::kPromptNote;
     if (!offered_tools.empty()) {
         if (std::any_of(offered_tools.begin(), offered_tools.end(), [](const ToolSpec& spec) { return spec.name == "read_skill"; })) {
             if (const std::string listed = skills::prompt(skills::computer(tools->home)); !listed.empty()) prompt += "\n" + listed;
@@ -518,7 +519,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             mark_cannot_call_tools(model);
             offered_tools.clear();
             sent.clear();
-            conversation.messages.front().content = std::string(kSystemPrompt) + pinned;
+            conversation.messages.front().content = std::string(kSystemPrompt) + "\n" + visuals::kPromptNote + pinned;
             reply = model.stream(conversation.messages, sent, sink, cancel);
         }
         check_cancel(cancel);
@@ -623,7 +624,7 @@ std::vector<TableData> scan(const std::string& text, std::vector<bool>* taken) {
     std::vector<TableData> found;
     bool fenced = false;
     size_t index = 0;
-    while (index < lines.size() && found.size() < 6) {
+    while (index < lines.size() && found.size() < 20) {
         if (trim(lines[index]).rfind("```", 0) == 0) { fenced = !fenced; index++; continue; }
         const auto headers = fenced || index + 2 >= lines.size() ? std::nullopt : cells(lines[index]);
         const auto rule = headers ? cells(lines[index + 1]) : std::nullopt;
@@ -635,7 +636,7 @@ std::vector<TableData> scan(const std::string& text, std::vector<bool>* taken) {
         TableData table;
         table.headers = *headers;
         size_t next = index + 2;
-        while (next < lines.size() && table.rows.size() < 40) {
+        while (next < lines.size() && table.rows.size() < 2000) {
             const auto row = cells(lines[next]);
             if (!row || row->size() != headers->size()) break;
             table.rows.push_back(*row);

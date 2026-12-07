@@ -140,6 +140,36 @@ void Controller::undo_run(const std::string& turn_id) {
     apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_run(s, where, turn_id); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
 }
 
+void Controller::keep_these(const std::vector<std::string>& paths) {
+    const fs::path where = home_or_default(home());
+    apply(*this, session(), running, [&](Session& s) { return mason::keep::keep_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, false, restored_at);
+}
+
+void Controller::undo_these(const std::vector<std::string>& paths) {
+    const fs::path where = home_or_default(home());
+    apply(*this, session(), running, [&](Session& s) { return mason::keep::undo_these(s, where, paths); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, true, restored_at);
+}
+
+std::optional<std::string> Controller::rewind(const std::string& turn_id, mason::keep::Rewind what) {
+    const Session* current = session();
+    if (!current) return std::nullopt;
+    if (running) {
+        notice.emit("Stop the run first, then rewind.");
+        return std::nullopt;
+    }
+    size_t index = current->turns.size();
+    for (size_t i = 0; i < current->turns.size(); ++i) {
+        if (current->turns[i].id == turn_id) index = i;
+    }
+    if (index == current->turns.size()) return std::nullopt;
+    const std::string request = current->turns[index].request;
+    const fs::path where = home_or_default(home());
+    bool done = false;
+    apply(*this, current, running, [&](Session& s) { done = true; return mason::keep::rewind(s, where, index, what); }, [this](Session& s) { keep(s); }, [this](const std::string& said) { notice.emit(said); }, what != mason::keep::Rewind::Conversation, restored_at);
+    if (!done) return std::nullopt;
+    return request;
+}
+
 void Controller::looks_right(const std::string& turn_id, const std::string& item) {
     const Session* current = session();
     if (!current) return;
