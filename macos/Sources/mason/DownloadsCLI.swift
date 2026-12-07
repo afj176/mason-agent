@@ -15,7 +15,7 @@ extension CLI {
         if !argument.isEmpty, PartialDownloads.find(argument, in: paused) == nil { Term.line(Term.paint(Term.yellow, "  No paused download matches \"\(argument)\".")) }
         Term.line()
         for (index, item) in paused.enumerated() {
-            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, item.download.name))" + Term.paint(Term.dim, "  " + PartialDownloads.pausedLine(received: item.received, total: item.download.bytes) + " · " + item.download.file))
+            Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.bold, item.download.name))" + Term.paint(Term.dim, "  " + PartialDownloads.pausedLine(received: item.received, total: item.download.build.bytes) + " · " + item.download.file))
         }
         Term.line(Term.paint(Term.dim, "  /models resume [NAME] continues one · /models cancel [NAME] deletes it."))
     }
@@ -28,7 +28,7 @@ extension CLI {
             if argument.isEmpty { modelsPaused(""); return }
             throw MasonError("No paused download matches \"\(argument)\". /models pause lists them.")
         }
-        Term.line("  " + Term.paint(Term.bold, item.download.name) + Term.paint(Term.dim, " · " + PartialDownloads.pausedLine(received: item.received, total: item.download.bytes)))
+        Term.line("  " + Term.paint(Term.bold, item.download.name) + Term.paint(Term.dim, " · " + PartialDownloads.pausedLine(received: item.received, total: item.download.build.bytes)))
         _ = try await runDownload(item.download.build, from: item.download.hubRepository)
     }
 
@@ -40,7 +40,7 @@ extension CLI {
             if argument.isEmpty { modelsPaused(""); return }
             throw MasonError("No paused download matches \"\(argument)\". /models pause lists them.")
         }
-        PartialDownloads.discard(item.target)
+        PartialDownloads.discard(item.download.build, repository: item.download.repository)
         Term.line(Term.paint(Term.dim, "  Cancelled \(item.download.name); its \(ModelsWords.gb(item.received)) were deleted."))
     }
 
@@ -53,8 +53,7 @@ extension CLI {
                 }
             }
         } catch is CancellationError {
-            let target = PartialDownloads.target(build.file, repository: repository.id)
-            Term.line(Term.paint(Term.yellow, "  " + PartialDownloads.pausedLine(received: PartialDownloads.received(target), total: build.bytes))
+            Term.line(Term.paint(Term.yellow, "  " + PartialDownloads.pausedLine(received: PartialDownloads.received(build, repository: repository.id), total: build.bytes))
                       + Term.paint(Term.dim, " · /models resume continues it · /models cancel deletes it"))
             return nil
         }

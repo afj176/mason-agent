@@ -289,8 +289,8 @@ extension Term {
             switch block.kind {
             case .table:
                 if let table = Tables.find(in: block.text).first {
-                    let printed = ReplyPrint.table(table, tty: tty)
-                    lines += printed.enumerated().map { index, line in (tty ? index == 1 : index == 0) ? paint(bold, line) : line }
+                    // On a terminal: markers become bold and long cells wrap to the width (less the two-column indent).
+                    lines += ReplyPrint.table(table, tty: tty, width: tty ? width - 2 : nil, bold: { paint(bold, $0) })
                 } else { lines += markdown(block.text) }
             case .code:
                 if let saved = ReplyPrint.save(block, in: root) {

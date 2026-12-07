@@ -654,7 +654,7 @@ extension TableData {
     /// The table as CSV, for Shift-Copy.
     public var csv: String {
         func cell(_ text: String) -> String {
-            let plain = text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            let plain = Tables.plain(text)
             return plain.contains(",") || plain.contains("\"") || plain.contains("\n") ? "\"" + plain.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : plain
         }
         return ([headers] + rows).map { $0.map(cell).joined(separator: ",") }.joined(separator: "\n") + "\n"
@@ -665,10 +665,49 @@ extension TableData {
         rows.sorted { a, b in
             let x = column < a.count ? a[column] : "", y = column < b.count ? b[column] : ""
             if let p = Tables.number(x), let q = Tables.number(y) { return ascending ? p < q : p > q }
-            let order = x.localizedStandardCompare(y)
+            let order = Tables.plain(x).localizedStandardCompare(Tables.plain(y))
             return ascending ? order == .orderedAscending : order == .orderedDescending
         }
     }
+}
+
+extension Tables {
+    /// A cell's inline Markdown as runs of text, bold or not: `**bold**` and `__bold__` are bold; `*italic*`,
+    /// `_italic_`, `~~struck~~` and `` `code` `` lose their markers; `[text](url)` keeps its text. For the command
+    /// line and CSV; the app draws the same Markdown itself.
+    public static func runs(_ text: String) -> [(text: String, bold: Bool)] {
+        let chars = Array(text)
+        var out: [(text: String, bold: Bool)] = [], current = "", bold = false, italic: Character? = nil, i = 0
+        func flush() { if !current.isEmpty { out.append((current, bold)); current = "" } }
+        func alnum(_ at: Int) -> Bool { at >= 0 && at < chars.count && (chars[at].isLetter || chars[at].isNumber) }
+        func space(_ at: Int) -> Bool { at < 0 || at >= chars.count || chars[at].isWhitespace }
+        func pair(_ marker: Character, from: Int) -> Bool {
+            var j = from
+            while j + 1 < chars.count { if chars[j] == marker && chars[j + 1] == marker { return true }; j += 1 }
+            return false
+        }
+        while i < chars.count {
+            let c = chars[i], next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            if c == "\\", let next, "\\`*_[]~()#|".contains(next) { current.append(next); i += 2; continue }
+            if c == "`", let end = chars[(i + 1)...].firstIndex(of: "`") { current += String(chars[(i + 1)..<end]); i = end + 1; continue }
+            if c == "*" || c == "_", next == c, bold || (!space(i + 2) && pair(c, from: i + 2)) { flush(); bold.toggle(); i += 2; continue }
+            if c == "~", next == "~" { i += 2; continue }
+            if c == "*" || c == "_" {
+                if italic == c, !space(i - 1), c == "*" || !alnum(i + 1) { italic = nil; i += 1; continue }
+                if italic == nil, !space(i + 1), c == "*" || !alnum(i - 1), chars[(i + 1)...].contains(c) { italic = c; i += 1; continue }
+            }
+            if c == "[", let close = chars[(i + 1)...].firstIndex(of: "]"), close + 1 < chars.count, chars[close + 1] == "(",
+               let end = chars[(close + 2)...].firstIndex(of: ")") {
+                current += String(chars[(i + 1)..<close]); i = end + 1; continue
+            }
+            current.append(c); i += 1
+        }
+        flush()
+        return out
+    }
+
+    /// A cell without its inline Markdown markers: "**Temporary structures**" → "Temporary structures".
+    public static func plain(_ text: String) -> String { runs(text).map(\.text).joined() }
 }
 
 public enum RichBlocks {

@@ -563,7 +563,7 @@ public enum Tables {
 
     /// A cell as a number: digits with an optional sign, thousands separators, a currency sign before or a percent sign after.
     public static func number(_ cell: String) -> Double? {
-        var text = cell.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "")
+        var text = plain(cell).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "")
         if let first = text.first, "$€£".contains(first) { text.removeFirst() }
         if text.hasSuffix("%") { text.removeLast() }
         guard !text.isEmpty, text.range(of: #"^[-+]?(\d+\.?\d*|\.\d+)$"#, options: .regularExpression) != nil else { return nil }

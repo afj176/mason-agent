@@ -29,24 +29,16 @@ struct ModelsDiscover: View {
             searchBar
             HStack(alignment: .top, spacing: 16) {
                 resultList.frame(width: 440)
-                VStack(spacing: 0) {
-                    repositoryPanel
-                    if model.download != nil || page.finished != nil || !page.paused.isEmpty { downloadsStrip }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .modelsCard(radius: 12)
+                // Downloads are listed under the header's Downloads button, on every tab.
+                repositoryPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .modelsCard(radius: 12)
             }
         }
         .padding(.horizontal, 32).padding(.vertical, 24)
         .task(id: model.runtimePath) {
             guard let runtime = model.runtimePath else { names = nil; return }
             names = await Task.detached { LlamaRuntime.architectures(for: runtime) }.value
-        }
-        .task(id: page.finished) {
-            // A finished download reads Ready · Use for a minute, then it is only in the Library.
-            guard let finished = page.finished else { return }
-            try? await Task.sleep(nanoseconds: UInt64(max(0, 60 - Date().timeIntervalSince(finished.at)) * 1_000_000_000))
-            if page.finished == finished { page.finished = nil }
         }
     }
 
@@ -158,49 +150,6 @@ struct ModelsDiscover: View {
         }
     }
 
-    // MARK: downloads
-
-    var downloadsStrip: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Rectangle().fill(Brand.seam).frame(height: 1)
-            Text("Downloads").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 18)
-            if let download = model.download {
-                HStack(spacing: 12) {
-                    Text(download.title).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(width: 180, alignment: .leading)
-                    SegmentBar(parts: [(download.fraction, Brand.accent)], height: 6)
-                    Text(download.detail).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
-                    QuietButton(title: ModelsWords.pause) { model.pauseDownload() }.disabled(page.downloadTask == nil)
-                    QuietButton(title: ModelsWords.cancel) { model.cancelDownload() }
-                }
-                .padding(.horizontal, 18)
-            }
-            // Paused ones, also those left when Mason quit: Resume continues from the bytes already here.
-            ForEach(page.paused) { paused in
-                HStack(spacing: 12) {
-                    Text(paused.download.name).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(width: 180, alignment: .leading)
-                    SegmentBar(parts: [(paused.fraction, Brand.muted)], height: 6)
-                    Text(PartialDownloads.pausedLine(received: paused.received, total: paused.download.bytes)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
-                    QuietButton(title: ModelsWords.resume) { model.resumeDownload(paused) }.disabled(model.download != nil)
-                    QuietButton(title: ModelsWords.cancel) { model.cancelPausedDownload(paused) }
-                }
-                .padding(.horizontal, 18)
-            }
-            if let finished = page.finished {
-                HStack(spacing: 12) {
-                    Text(finished.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                    Spacer()
-                    Text("Ready").font(.system(size: 12)).foregroundStyle(Brand.fitGood)
-                    QuietButton(title: "Use") {
-                        if let item = model.localModels.first(where: { $0.path == finished.path }) { model.start(item); page.tab = .inUse }
-                        page.finished = nil
-                    }
-                    .disabled(model.modelBusy != nil)
-                }
-                .padding(.horizontal, 18)
-            }
-        }
-        .padding(.bottom, 12)
-    }
 }
 
 /// One repository: what it is, its files against this Mac, and the picture reader.
@@ -231,7 +180,7 @@ struct RepositoryPanel: View {
                     .toggleStyle(.checkbox).font(.system(size: 12))
             }
             if repository.builds.filter({ !$0.isProjector }).isEmpty {
-                Text("This repository has no single-file GGUF builds to download.").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                Text("This repository has no GGUF builds to download.").font(.system(size: 12)).foregroundStyle(Brand.muted)
             } else {
                 filesTable
             }
@@ -283,7 +232,7 @@ struct RepositoryPanel: View {
         let withProjector = build.bytes + (page.includeProjector ? projector?.bytes ?? 0 : 0)
         let color: Color = fit.green ? Brand.fitGood : fit == .tooLarge ? Brand.fitOver : Brand.fitTight
         return HStack(spacing: 10) {
-            Text(build.quant.isEmpty ? URL(fileURLWithPath: build.file).deletingPathExtension().lastPathComponent : build.quant)
+            Text(build.variant.isEmpty ? URL(fileURLWithPath: build.file).deletingPathExtension().lastPathComponent : build.variant)
                 .font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle).frame(width: 120, alignment: .leading)
             Text(ModelsWords.gb(build.bytes)).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(width: 70, alignment: .leading)
             HStack(spacing: 6) {
@@ -296,7 +245,13 @@ struct RepositoryPanel: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Group {
-                if here {
+                if let state = model.downloadState(of: build, in: repository.id) {
+                    // A file in the downloads says where it stands; the Downloads list has its buttons.
+                    Button(DownloadsWords.cell(state)) { page.downloadsShown = true }
+                        .buttonStyle(.plain).font(.system(size: 12))
+                        .foregroundStyle(state == .attention ? Brand.fitOver : Brand.muted)
+                        .help("Show the downloads")
+                } else if here {
                     Text(ModelsWords.onThisPC).font(.system(size: 12)).foregroundStyle(Brand.fitGood)
                 } else if fit == .tooLarge {
                     Text(ModelsWords.tooLargeForThisPC).font(.system(size: 12)).foregroundStyle(Brand.muted)

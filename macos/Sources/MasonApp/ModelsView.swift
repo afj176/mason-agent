@@ -31,6 +31,12 @@ struct ModelsFrame: View {
         .background(Brand.background)
         .navigationTitle(ModelsWords.title)
         .task { await model.refreshModels(); model.refreshPausedDownloads() }
+        .task(id: page.finished) {
+            // A finished download reads Ready · Use for a minute, then it is only in the Library.
+            guard let finished = page.finished else { return }
+            try? await Task.sleep(nanoseconds: UInt64(max(0, 60 - Date().timeIntervalSince(finished.at)) * 1_000_000_000))
+            if page.finished == finished { page.finished = nil }
+        }
         // After a llama.cpp install with a model running: Reload <model> on b<new>?
         .alert(model.reloadAsk?.question ?? "", isPresented: Binding(get: { model.reloadAsk != nil }, set: { if !$0 { model.reloadAsk = nil } })) {
             Button(RuntimeCheck.reload) { model.reloadOnNewRuntime() }
@@ -45,11 +51,7 @@ struct ModelsFrame: View {
             HStack(alignment: .center) {
                 Text(ModelsWords.title).font(.system(size: 20, weight: .semibold)).foregroundStyle(Brand.ink)
                 Spacer()
-                if let download = model.download {
-                    downloadChip(ModelsWords.downloadingChip(download.title, fraction: download.fraction), fraction: download.fraction, paused: false)
-                } else if let paused = page.paused.first {
-                    downloadChip(ModelsWords.pausedChip(paused.download.name, fraction: paused.fraction), fraction: paused.fraction, paused: true)
-                }
+                downloadsButton
             }
             HStack(spacing: 22) {
                 ForEach(ModelsTab.allCases) { tab in tabButton(tab) }
@@ -85,36 +87,101 @@ struct ModelsFrame: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// While a download runs (or waits paused): a 28 px chip with a 44×4 bar; it opens Discover's downloads strip.
-    /// The small button beside the words pauses the running download or resumes the paused one.
-    func downloadChip(_ words: String, fraction: Double, paused: Bool) -> some View {
-        HStack(spacing: 6) {
-            Button { page.tab = .discover } label: {
+    /// The Downloads button, on every tab whenever a download is running, paused, needs attention or finished in the
+    /// last minute: while one runs, its chip with a 44×4 bar; otherwise what waits. It opens the Downloads list.
+    @ViewBuilder var downloadsButton: some View {
+        let running = model.download.map { (name: $0.title, fraction: $0.fraction) }
+        if let words = DownloadsWords.button(running: running, paused: page.paused.count, attention: page.failed.count, ready: page.finished?.name) {
+            Button { page.downloadsShown.toggle() } label: {
                 HStack(spacing: 8) {
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Brand.track)
-                        Capsule().fill(paused ? Brand.muted : Brand.accent).frame(width: 44 * min(1, max(0, fraction)))
+                    if let running {
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Brand.track)
+                            Capsule().fill(Brand.accent).frame(width: 44 * min(1, max(0, running.fraction)))
+                        }
+                        .frame(width: 44, height: 4)
+                    } else if !page.failed.isEmpty {
+                        Circle().fill(Brand.fitOver).frame(width: 6, height: 6)
                     }
-                    .frame(width: 44, height: 4)
-                    Text(words).font(.system(size: 12)).foregroundStyle(Brand.ink).lineLimit(1)
+                    Text(words).font(.system(size: 12)).foregroundStyle(page.failed.isEmpty || running != nil ? Brand.ink : Brand.fitOver).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Brand.muted)
                 }
+                .padding(.horizontal, 10).frame(height: 28)
+                .background(Brand.surface, in: Capsule())
+                .overlay(Capsule().strokeBorder(Brand.seam))
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .help("Show the downloads")
-            Button {
-                if paused, let first = page.paused.first { model.resumeDownload(first) } else { model.pauseDownload() }
-            } label: {
-                Image(systemName: paused ? "play.fill" : "pause.fill").font(.system(size: 9)).foregroundStyle(Brand.muted).frame(width: 16, height: 16)
+            .popover(isPresented: $page.downloadsShown, arrowEdge: .bottom) {
+                DownloadsList(page: page).environmentObject(model)
             }
-            .buttonStyle(.plain)
-            .help(paused ? ModelsWords.resume : ModelsWords.pause)
-            .accessibilityLabel(paused ? ModelsWords.resume : ModelsWords.pause)
         }
-        .padding(.horizontal, 10).frame(height: 28)
-        .background(Brand.surface, in: Capsule())
-        .overlay(Capsule().strokeBorder(Brand.seam))
+    }
+}
+
+/// The Downloads list under the header's Downloads button: one row per download with its bar, its line and its buttons.
+struct DownloadsList: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var page: ModelsPage
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(DownloadsWords.title).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 16).frame(height: 40)
+            Rectangle().fill(Brand.seam).frame(height: 1)
+            VStack(alignment: .leading, spacing: 0) {
+                if let download = model.download, let running = page.running {
+                    row(running.name, fraction: download.fraction, color: Brand.accent, line: download.detail) {
+                        QuietButton(title: ModelsWords.pause) { model.pauseDownload() }.disabled(page.downloadTask == nil)
+                        QuietButton(title: ModelsWords.cancel) { model.cancelDownload() }
+                    }
+                }
+                ForEach(page.failed) { failed in
+                    let total = failed.download.total
+                    row(failed.download.name, fraction: total > 0 ? Double(failed.received) / Double(total) : 0, color: Brand.fitOver,
+                        line: DownloadsWords.line(.attention, received: failed.received, total: total), help: failed.problem) {
+                        QuietButton(title: DownloadsWords.retry) { model.retryDownload(failed) }.disabled(model.download != nil)
+                        QuietButton(title: ModelsWords.cancel) { model.cancelFailedDownload(failed) }
+                    }
+                }
+                // Paused ones, also those left when Mason quit: Resume continues from the bytes already here.
+                ForEach(page.paused) { paused in
+                    row(paused.download.name, fraction: paused.fraction, color: Brand.muted, line: DownloadsWords.line(.paused, received: paused.received, total: paused.total)) {
+                        QuietButton(title: ModelsWords.resume) { model.resumeDownload(paused) }.disabled(model.download != nil)
+                        QuietButton(title: ModelsWords.cancel) { model.cancelPausedDownload(paused) }
+                    }
+                }
+                if let finished = page.finished {
+                    row(finished.name, fraction: 1, color: Brand.fitGood, line: DownloadsWords.ready) {
+                        AccentButton(title: DownloadsWords.ready + " · " + DownloadsWords.use) {
+                            if let item = model.localModels.first(where: { $0.path == finished.path }) { model.start(item); page.tab = .inUse }
+                            page.finished = nil
+                            page.downloadsShown = false
+                        }
+                        .disabled(model.modelBusy != nil)
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .frame(width: 400)
     }
 
+    func row<Buttons: View>(_ name: String, fraction: Double, color: Color, line: String, help: String? = nil, @ViewBuilder buttons: () -> Buttons) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(name).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
+                SegmentBar(parts: [(fraction, color)], height: 4)
+                Text(line).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
+            }
+            .help(help ?? "")
+            HStack(spacing: 6) { buttons() }.fixedSize()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+}
+
+extension ModelsFrame {
     /// Work in progress and the last load that failed, above every tab.
     @ViewBuilder var notices: some View {
         if model.modelBusy != nil || (model.modelFailure != nil && model.startingPath == nil) {

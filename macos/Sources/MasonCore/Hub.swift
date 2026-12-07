@@ -243,10 +243,28 @@ public struct HubBuild: Equatable {
     public let file: String
     public let bytes: Int64
     public let sha256: String
-    public var quant: String {
-        let upper = file.uppercased()
-        return ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q4_0", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "Q3_K_S", "IQ3_M", "Q2_K", "F16", "FP16", "BF16"].first { upper.contains($0) } ?? ""
+    /// The files of a build split across several (`…-00001-of-00002.gguf`, …), in order; empty for one file. `file`
+    /// is then the first part, `bytes` all parts together and `sha256` the first part's.
+    public var parts: [HubBuild] = []
+
+    /// Every file to download, in order.
+    public var files: [HubBuild] { parts.isEmpty ? [self] : parts }
+
+    static let quantPattern = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d[A-Za-z0-9_]*|MXFP\d[A-Za-z0-9_]*|TQ\d_\d|BF16|FP16|F16|F32))(?![A-Za-z0-9])"#, options: [.caseInsensitive])
+
+    /// The quantisation as the file names it, with unsloth's `UD-` mark: "UD-Q4_K_XL", "Q8_0", "BF16"; "" when the
+    /// name has none. The last such part of the name counts.
+    public var variant: String {
+        var stem = (file as NSString).lastPathComponent
+        if stem.lowercased().hasSuffix(".gguf") { stem.removeLast(5) }
+        if let range = stem.range(of: #"-\d{5}-of-\d{5}$"#, options: .regularExpression) { stem.removeSubrange(range) }
+        let matches = HubBuild.quantPattern.matches(in: stem, range: NSRange(stem.startIndex..., in: stem))
+        guard let last = matches.last, let range = Range(last.range(at: 1), in: stem) else { return "" }
+        return stem[range].uppercased()
     }
+
+    /// The quantisation without the `UD-` mark, for comparing with the quality order: "Q4_K_XL", "Q8_0", "BF16".
+    public var quant: String { variant.hasPrefix("UD-") ? String(variant.dropFirst(3)) : variant }
     public var isProjector: Bool { file.lowercased().contains("mmproj") }
 }
 
@@ -312,17 +330,43 @@ public enum Hub {
         return parseList(list)
     }
 
+    static let splitPattern = try! NSRegularExpression(pattern: #"^(.*)-(\d{5})-of-(\d{5})\.gguf$"#, options: [.caseInsensitive])
+
+    /// The builds in a repository's file list (`siblings` with `lfs`), smallest first: every GGUF at the top level or
+    /// in a folder, the parts of a split build as one build, picture readers (`mmproj-*`) kept for the picture-reader
+    /// line. Prediction heads (`mtp-*`) and importance matrices ride beside a model and are not builds of their own.
+    static func builds(siblings: [[String: Any]]) -> [HubBuild] {
+        var builds: [HubBuild] = []
+        var splits: [String: [(index: Int, total: Int, build: HubBuild)]] = [:]
+        for file in siblings {
+            guard let name = file["rfilename"] as? String, name.lowercased().hasSuffix(".gguf"), !name.contains(".."), !name.hasPrefix("/"),
+                  let lfs = file["lfs"] as? [String: Any], let hash = lfs["sha256"] as? String, hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                  let size = (lfs["size"] as? NSNumber ?? file["size"] as? NSNumber)?.int64Value else { continue }
+            let base = (name as NSString).lastPathComponent.lowercased()
+            if ModelPicks.isPredictionHead(name) || base.contains("imatrix") { continue }
+            let build = HubBuild(file: name, bytes: size, sha256: hash)
+            if let match = splitPattern.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
+               let stem = Range(match.range(at: 1), in: name), let index = Range(match.range(at: 2), in: name), let total = Range(match.range(at: 3), in: name),
+               let part = Int(name[index]), let count = Int(name[total]) {
+                splits[String(name[stem]) + "/" + String(count), default: []].append((part, count, build))
+            } else {
+                builds.append(build)
+            }
+        }
+        for (_, found) in splits {
+            let parts = found.sorted { $0.index < $1.index }
+            // Only a split whose parts are all there can be downloaded and loaded.
+            guard let first = parts.first, parts.map(\.index) == Array(1...first.total) else { continue }
+            builds.append(HubBuild(file: first.build.file, bytes: parts.reduce(0) { $0 + $1.build.bytes }, sha256: first.build.sha256, parts: parts.map(\.build)))
+        }
+        return builds.sorted { ($0.bytes, $0.file) < ($1.bytes, $1.file) }
+    }
+
     /// The repository's GGUF files with sizes and hashes, pinned to its current commit.
     public static func inspect(_ id: String) async throws -> HubRepository {
         guard let info = try await get("models/\(try checked(id))?blobs=true") as? [String: Any], let revision = info["sha"] as? String,
               revision.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil else { throw MasonError("Hugging Face did not return a pinned commit for \(id).") }
-        let builds = (info["siblings"] as? [[String: Any]] ?? []).compactMap { file -> HubBuild? in
-            guard let name = file["rfilename"] as? String, name.lowercased().hasSuffix(".gguf"), !name.contains(".."), !name.hasPrefix("/"),
-                  let lfs = file["lfs"] as? [String: Any], let hash = lfs["sha256"] as? String, hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-                  let size = (lfs["size"] as? NSNumber ?? file["size"] as? NSNumber)?.int64Value,
-                  name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) == nil else { return nil }
-            return HubBuild(file: name, bytes: size, sha256: hash)
-        }.sorted { $0.bytes < $1.bytes }
+        let builds = builds(siblings: info["siblings"] as? [[String: Any]] ?? [])
         let card = info["cardData"] as? [String: Any]
         let gated: Bool = { if let flag = info["gated"] as? Bool { return flag }; return info["gated"] is String }()
         // The gguf summary (parameters, context, chat template) comes from the same entry, expanded; without it the rest still stands.
@@ -343,8 +387,27 @@ public enum Hub {
     }
 
     /// `site` and `allowLoopbackHTTP` are for tests, which serve the file from 127.0.0.1.
+    /// A split build downloads its parts one after another into the same folder (llama.cpp loads them from the first)
+    /// and reports progress over all of them; the first part's file is returned.
     static func download(_ build: HubBuild, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL = ModelLibrary.downloadFolder,
                          progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
+        guard !build.parts.isEmpty else {
+            return try await downloadFile(build, of: nil, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder, progress: progress)
+        }
+        var before: Int64 = 0, first: URL?
+        for part in build.parts {
+            let offset = before
+            let file = try await downloadFile(part, of: build, from: repository, site: site, allowLoopbackHTTP: allowLoopbackHTTP, folder: folder) { done, _ in
+                progress(offset + done, build.bytes)
+            }
+            first = first ?? file
+            before += part.bytes
+        }
+        return first!
+    }
+
+    static func downloadFile(_ build: HubBuild, of whole: HubBuild?, from repository: HubRepository, site: URL, allowLoopbackHTTP: Bool, folder: URL,
+                             progress: @escaping (Int64, Int64) -> Void) async throws -> URL {
         let target = PartialDownloads.target(build.file, repository: repository.id, folder: folder)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let size = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.size] as? NSNumber, size.int64Value == build.bytes {
@@ -361,7 +424,7 @@ public enum Hub {
             state = known
         } else {
             PartialDownloads.discard(target)
-            state = PartialDownload(build, of: repository)
+            state = PartialDownload(build, of: repository, whole: whole)
             PartialDownloads.write(state, target)
         }
         var startedAgain = false
