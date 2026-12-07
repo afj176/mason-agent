@@ -512,7 +512,11 @@ public sealed partial class MainWindow
         {
             if (on == compactComposer) return;
             compactComposer = on;
-            foreach (var part in new FrameworkElement[] { draft, reviewButton, sendSlot }) if (part.Parent is Panel host) host.Children.Remove(part);
+            // Each part is taken out of every box it can live in. FrameworkElement.Parent is not reliable for this (it can
+            // be null while the part is still a child), and adding a part that still has a parent crashes the window.
+            foreach (var part in new UIElement[] { draft, reviewButton, sendSlot })
+                foreach (var host in new Panel[] { references, composerBody, composerTools, compactRow })
+                    if (host.Children.IndexOf(part) is var at and >= 0) host.Children.RemoveAt(at);
             if (on)
             {
                 Grid.SetColumn(draft, 0); compactRow.Children.Add(draft);
