@@ -312,7 +312,7 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
         } catch (const std::exception&) {
         }
     } else if (tab == "library") {
-        print += "|" + library_job_ + "|" + library_text_ + "|" + selected_path_ + "|" + std::to_string(c.models_checked_at) + c.models_change + "|" + std::to_string(c.profiles.size()) + "|" + Preferences::load().runtime;
+        print += "|" + library_job_ + "|" + library_text_ + "|" + selected_path_ + "|" + std::to_string(c.models_checked_at) + c.models_change + "|" + std::to_string(c.profiles.size()) + "|" + Preferences::load().runtime + (library_narrow_ ? "|narrow" : "|wide");
         for (const LocalModel& model : c.local_models) print += model.path;
     } else if (tab == "discover") {
         print += "|" + discover_job_ + "|" + std::to_string(picture_reader_) + "|" + (c.repository ? c.repository->id : "") + "|" + std::to_string(c.search_results.size()) + "|" +
