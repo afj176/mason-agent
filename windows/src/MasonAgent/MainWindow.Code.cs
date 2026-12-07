@@ -1982,7 +1982,8 @@ public sealed partial class MainWindow
                             draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
                         }),
                         runChanges.Select(c => { var s = CodeChangeDecisions.Size(owner, [c]); return (c.Path.Replace('\\', '/'), s.Added, s.Removed); }).ToList(),
-                        path => OpenTab("file", path, true));
+                        // rich-replies.md §7: a page opens in Preview, any other file in the file viewer.
+                        path => { if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase)) OpenPreview("site:" + path); else OpenTab("file", path, true); });
                     resultCards[request] = cached = (key, card);
                 }
                 desired.Add(cached.View);
@@ -2132,7 +2133,11 @@ public sealed partial class MainWindow
             RenderSurfaceHeader(); Save();
         }
         // A file a reply names: its viewer tab (the line is not scrolled to yet).
-        void OpenReplyFile(string path, int? line) => OpenTab("file", path, true);
+        void OpenReplyFile(string path, int? line)
+        {
+            if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase)) OpenPreview("site:" + path);
+            else OpenTab("file", path, true);
+        }
         // "Open in Changes" under an edit step: the Changes panel on that file, in a scope that lists it.
         void OpenInChanges(string path)
         {
