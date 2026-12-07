@@ -162,6 +162,18 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         string? reviewIncomplete = null;
         string IndependentReviewIncomplete(int passed) =>
             $"{passed} feature {(passed == 1 ? "check" : "checks")} passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself, or run again with a larger model.";
+        // thread-first.md §4: requirements with no automatic check are for the user to try, never failed. A plan whose only
+        // open items are those is done as far as checks can tell.
+        static bool OnlyToTry(CodeAcceptancePlan plan) => plan.Results.Count > 0 && plan.Results.Where(r => !r.Passed).All(r => r.Check.Kind == "unverified");
+        // What is still open, in plain words (never "0/5 feature checks passed").
+        static string Outstanding(CodeAcceptancePlan plan)
+        {
+            int failed = plan.Results.Count(r => !r.Passed && CodeAcceptance.Ran(r)), passed = plan.Results.Count(r => r.Passed);
+            int notRun = plan.Results.Count(r => !r.Passed && !CodeAcceptance.Ran(r) && r.Check.Kind != "unverified");
+            if (failed > 0) return (failed == 1 ? "1 check failed" : $"{failed} checks failed") + (passed > 0 ? $" · {passed} passed." : ".");
+            if (notRun > 0) return (notRun == 1 ? "1 check couldn't run" : $"{notRun} checks couldn't run") + (passed > 0 ? $" · {passed} passed." : ".");
+            return "Some checks still need to run.";
+        }
         string? endCode = null;
         string? previousReadResult = null;
         Guid? previousFileRead = null;
@@ -459,7 +471,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         try { await VerifyWithReview(acceptance,browserApproved==true); }
                         catch (OperationCanceledException) { proof.State="Interrupted"; proof.Result="Acceptance verification was interrupted. Resume to check the current workspace."; throw; }
                         var passed = acceptance.Results.Count(r => r.Passed);
-                        bool complete = passed > 0 && passed == acceptance.Checks.Count && acceptance.Results.All(r => r.Passed);
+                        // A requirement with no automatic check is for the user to try: it never holds a run open on its own.
+                        bool complete = (passed > 0 && passed == acceptance.Checks.Count && acceptance.Results.All(r => r.Passed)) || OnlyToTry(acceptance);
                         if (complete && reviewIncomplete != null)
                         {
                             proof.State = "Completed"; proof.Result = CodeAcceptance.Receipt(acceptance);
@@ -468,7 +481,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         proof.State = complete ? "Completed" : "Failed"; proof.Result = CodeAcceptance.Receipt(acceptance);
                         if (!complete)
                         {
-                            turn.Text = $"{passed}/{acceptance.Checks.Count} feature checks passed. See activity for each result.";
+                            turn.Text = Outstanding(acceptance) + " See activity for each result.";
                             if (Assists && !verificationOnly && session.Permission!=CodePermission.ReadOnly && browserApproved!=false && acceptance.Results.Any(r => !r.Passed && r.Check.Kind != "unverified") && ++acceptanceAttempts < 3 && step+1 < session.ActionLimit)
                             {
                                 repairingAcceptance = true;
@@ -496,7 +509,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     session.Detail = commandSucceeded
                         ? changedFiles.Count == 0 ? "Completed · command ran" : $"Completed · {changedFiles.Count} file-tool changes · command ran"
                         : "Completed · " + changedFiles.Count + (changedFiles.Count == 1 ? " file changed" : " files changed");
-                    if(acceptance!=null) session.Detail=session.Detail.Replace("Completed · ",$"Completed · {acceptance.Checks.Count} feature {(acceptance.Checks.Count==1 ? "check" : "checks")} passed · ");
+                    if(acceptance!=null) session.Detail=session.Detail.Replace("Completed · ","Completed · "+CodeCheckWords.CountLine(acceptance.Results.Count(r=>r.Passed),acceptance.Results.Count(r=>!r.Passed && r.Check.Kind=="unverified"))+" · ");
                     if(lastProof is { Proven: > 0 } proven) session.Detail+=$" · proven by {proven.Proven} {(proven.Proven==1?"test":"tests")}";
                     Save(); return;
                 }
@@ -690,10 +703,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     delivered && activity.State=="Completed" && failedCommands.Count==0 && acceptance.VerifiedRevision!=null))
                 {
                     var passed=acceptance.Results.Count(r=>r.Passed);
-                    bool complete=failedCommands.Count==0 && activity.State=="Completed" && passed==acceptance.Checks.Count && passed>0;
+                    bool complete=failedCommands.Count==0 && (activity.State=="Completed" && passed==acceptance.Checks.Count && passed>0 || OnlyToTry(acceptance));
                     if(complete&&!verificationOnly){if(await VerifyCurrentWork(acceptance))return;continue;}
                     session.State=complete?"Completed":"Needs verification";
-                    session.Detail=$"{passed}/{acceptance.Checks.Count} feature checks passed."+(failedCommands.Count==0?"":" Outstanding command checks remain.");
+                    session.Detail=(complete?"Completed · "+CodeCheckWords.CountLine(passed,acceptance.Results.Count(r=>!r.Passed && r.Check.Kind=="unverified"))+".":Outstanding(acceptance))+(failedCommands.Count==0?"":" Outstanding command checks remain.");
                     turn.Text=session.Detail; Save();return;
                 }
                 Save();
@@ -760,6 +773,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State), changedFiles.Count);
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                // "Also commit after each run" (thread-first.md §5): a finished run's files become one local commit.
+                if (session.State == "Completed" && session.Mode == "build" && changedFiles.Count > 0 && session.BackgroundTask == null &&
+                    CodeChangesSettings.CommitOf(session, store.SettingsRoot))
+                {
+                    var commit = new CodeActivity { Tool = "commit_run", State = "Running" };
+                    session.Activities.Add(commit);
+                    try { commit.Result = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None) ?? "Nothing to commit."; commit.State = "Completed"; }
+                    catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException)
+                    { commit.State = "Failed"; commit.Result = "Not committed: " + e.Message; }
+                    try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
             }
         }
         // The before-and-after test proof (docs/design/test-proof.md): the project's own suites, run on the change and on the
@@ -843,10 +867,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Turns.Add(new(){Role="assistant",Text=session.Detail,FirstActivity=session.Activities.Count-1,ActivityCount=1});
                 Save();return true;
             }
-            if(missing.Length==0 && plan.VerifiedRevision!=null && plan.Results.Count==plan.Checks.Count && plan.Checks.Count>0)
+            // Only for-you-to-try items left (and something did pass a check): the work is done as far as checks can tell.
+            bool onlyToTry=missing.Length>0 && missing.All(r=>r.Check.Kind=="unverified") && plan.Results.Any(r=>r.Passed && CodeAcceptance.Ran(r));
+            if((missing.Length==0 || onlyToTry) && plan.VerifiedRevision!=null && plan.Results.Count==plan.Checks.Count && plan.Checks.Count>0)
             {
                 session.State="Completed";
-                session.Detail=$"Completed · {plan.Results.Count} feature checks passed · {changedFiles.Count} "+(changedFiles.Count==1?"file changed":"files changed");
+                session.Detail="Completed · "+CodeCheckWords.CountLine(plan.Results.Count(r=>r.Passed),missing.Length)+$" · {changedFiles.Count} "+(changedFiles.Count==1?"file changed":"files changed");
                 session.Turns.Add(new(){Role="assistant",Text=session.Detail,FirstActivity=session.Activities.Count-1,ActivityCount=1});
                 Save();return true;
             }
@@ -1293,6 +1319,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     await Review(new(tool, "Check " + page + " in a browser?", "Opens " + page + " in an offline headless Edge with a fresh profile and carries out " + steps.Length + (steps.Length == 1 ? " step" : " steps") + ". Nothing outside this project is reachable from the page.") { Subject = page });
                 session.Detail = "Checking " + page + " in a browser"; changed();
                 var checkedPage = await CodePageCheck.Run(scope, page, steps, ct);
+                // Mason's own page checks count on the result card: one row per page, the newest result wins.
+                CodePageResult.Record(session.Turns.LastOrDefault(t => t.Role == "user"), CodePageResult.From(scope.Relative(scope.Resolve(page)), steps, checkedPage));
                 return new(CodePageCheck.Report(checkedPage, scope.Relative(scope.Resolve(page))), Failed: !checkedPage.Passed);
             }
             case "list_files": CodeProtocol.Exact(a, "path", "limit"); return new(JsonSerializer.Serialize(await Task.Run(() => scope.ListForAgent(S(a, "path"), a.GetProperty("limit").GetInt32()), ct)));
@@ -1379,6 +1407,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var change = session.Changes.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase) && !c.Restored);
                 var created = change == null;
                 if (change == null) { change = new() { Path = path, Before = prior?.Content, BeforeBom = prior?.Bom == true }; session.Changes.Add(change); }
+                else change.Decision = null; // a kept file Mason changes again is undecided again
                 try
                 {
                     var turn=session.Turns.Last(t=>t.Role=="user");
