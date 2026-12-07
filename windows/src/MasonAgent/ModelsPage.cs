@@ -188,13 +188,17 @@ public static class ModelsPage
 
     // ---- picks -----------------------------------------------------------------------------------------------------
 
+    static readonly System.Text.RegularExpressions.Regex TooSmallQuant = new(@"(?<![A-Z0-9])(IQ[12]_|TQ[12]_|Q[12]_|Q3_K_S(?![A-Z0-9])|IQ3_(XXS|XS|S)(?![A-Z0-9]))",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    /// <summary>Picks never go below Q3_K_M / IQ3_M: a model that only fits at IQ1, IQ2, Q2 or a small Q3 is left out.</summary>
+    public static bool BelowPickFloor(HubVariant v) => TooSmallQuant.IsMatch(v.Name) || TooSmallQuant.IsMatch(Path.GetFileName(v.Files[0].Path));
     // mtp- files are multi-token prediction heads that ride beside a model, not models of their own.
     static bool Weights(HubVariant v) => v.Format == "GGUF" && v.Role is AgentRole.Implementer or AgentRole.Vision && Path.GetFileName(v.Files[0].Path) is var name
         && !name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) && !name.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase);
     /// <summary>The repository's largest GGUF chat file that fits this PC with a 16k context (all on the graphics card or
     /// just fitting), with its projector when the repository bundles one. Null when none fits.</summary>
     public static HubVariant? LargestThatFits(IEnumerable<HubVariant> variants, PcMemory pc) =>
-        variants.Where(Weights).Where(v => Fit(v.Bytes, pc) is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).OrderByDescending(v => v.Bytes).FirstOrDefault();
+        variants.Where(Weights).Where(v => !BelowPickFloor(v)).Where(v => Fit(v.Bytes, pc) is PcFitKind.OnGraphicsCard or PcFitKind.JustFits).OrderByDescending(v => v.Bytes).FirstOrDefault();
     /// <summary>Discover's BEST FIT: the largest file that fits all on the graphics card at 16k.</summary>
     public static HubVariant? BestFit(IEnumerable<HubVariant> variants, PcMemory pc) =>
         variants.Where(Weights).Where(v => pc.UsableGiB is { } usable && NeededGiB(v.Bytes, PickContext) <= usable).OrderByDescending(v => v.Bytes).FirstOrDefault();
@@ -336,7 +340,7 @@ public static class ModelsPage
     }
     public const string CanDoFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.";
     public const string PicksFootnote = "Picks are models that declare tool calls, from publishers whose conversions are widely used. Sizes include a 16k context. Your own results below count for more than any list.";
-    public const string TestCaption = "The same small task each time: add a feature to a sample project and make its tests pass. Runs on this PC; nothing leaves it.";
+    public const string TestCaption = "The same small task each time: fix a small chores page until Mason's 4 browser scenarios pass. Runs on this PC; nothing leaves it.";
 
     // ---- the coding test row ---------------------------------------------------------------------------------------
 

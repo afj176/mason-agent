@@ -113,7 +113,7 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, "How your models do on Mason's coding test"));
         Term.Line(Term.Paint(Term.Dim, "  " + ModelsPage.TestCaption));
-        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("TESTS", 14) + "SPEED"));
+        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 40) + Cell("FINISHED", 16) + Cell("TOOL CALLS", 24) + Cell("SCENARIOS", 14) + "SPEED"));
         foreach (var r in rows.Where(r => r.Model.Task == "Chat" && r.Job is not ModelJob.Companion and not ModelJob.SearchesCode))
         {
             string name = $"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40);

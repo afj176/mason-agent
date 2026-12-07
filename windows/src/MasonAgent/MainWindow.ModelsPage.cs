@@ -331,10 +331,18 @@ public sealed partial class MainWindow
                 double loaded = chat != null ? ModelsPage.NeededGiB(h.Profile(chat.Model), chat.Options?.ContextTokens ?? ModelsPage.PickContext) ?? chat.Model.Bytes / GiB : 0;
                 var balanced = picksState?.Picks.Balanced;
                 thisPc.Children.Add(Columns("* auto", 8, Txt("Graphics memory models can use", 12, Ink.Muted), Txt($"about {u:0.0} GB", 12, strong: true)));
-                thisPc.Children.Add(Segments(8, (Math.Min(loaded, u) / u, Ink.Accent)));
+                // As on board M2: the model in use in a neutral fill, the balanced pick laid over it in the accent.
+                var bar = Meter(loaded / u, Ink.Neutral, 8);
+                if (balanced != null)
+                {
+                    var over = Meter(balanced.NeededGiB / u, Ink.Accent, 8, Ink.Track);
+                    over.Children.RemoveAt(0); over.Opacity = .85; bar.Children.Add(over);
+                }
+                thisPc.Children.Add(bar);
                 var marks = Across(16);
-                if (chat != null) marks.Children.Add(Txt($"In use now: {ModelsPage.Name(chat.Model)} · {loaded:0.0} GB", 12, Ink.Muted));
-                if (balanced != null) marks.Children.Add(Txt($"Balanced pick · about {balanced.NeededGiB:0.0} GB", 12, Ink.Muted));
+                UIElement Dot(Ink ink) => Painted(new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(4), VerticalAlignment = VerticalAlignment.Center }, (b, dark) => b.Background = InkBrush(ink, dark));
+                if (chat != null) marks.Children.Add(Across(5, Dot(Ink.Neutral), Txt($"In use now: {ModelsPage.Name(chat.Model)} · {loaded:0.0} GB", 12, Ink.Muted)));
+                if (balanced != null) marks.Children.Add(Across(5, Dot(Ink.Accent), Txt($"Balanced pick · about {balanced.NeededGiB:0.0} GB", 12, Ink.Muted)));
                 thisPc.Children.Add(marks);
             }
             var cards = new UIElement[3];
@@ -362,7 +370,7 @@ public sealed partial class MainWindow
                 cards[i] = Panel(lines, new Thickness(18), 12, recommended ? Ink.Accent : Ink.Line);
             }
             // The coding test table: every model on this PC that could write code.
-            var rows = Down(0, TableHead("* 120 150 90 90 120", "MODEL", "FINISHED", "TOOL CALLS", "TESTS", "SPEED", ""));
+            var rows = Down(0, TableHead("* 120 150 90 90 120", "MODEL", "FINISHED", "TOOL CALLS", "SCENARIOS", "SPEED", ""));
             foreach (var i in items.Where(i => i.Job is not ModelJob.Companion and not ModelJob.SearchesCode && i.Model.Task == "Chat").OrderByDescending(i => LiveFor(i.Model) != null).ThenByDescending(i => i.Record?.Jobs.Test != null))
             {
                 var name = Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.Quant(i.Model) ?? "", 11, Ink.Muted, mono: true));

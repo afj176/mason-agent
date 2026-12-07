@@ -55,7 +55,10 @@ internal static class ModelsPageChecks
         check(ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "BEST FIT is the largest that fits all on the graphics card at 16k");
         check(ModelsPage.LargestThatFits([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
         var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
-        check(ModelsPage.LargestThatFits([head, Gguf("Q2_K", 12)], pc)?.Name == "Q2_K", "a multi-token prediction head (mtp-) is never a pick");
+        check(ModelsPage.LargestThatFits([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
+        check(ModelsPage.LargestThatFits([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
+        check(new[] { "Q3_K_M", "UD-Q3_K_XL", "IQ3_M", "Q4_K_M", "IQ4_XS", "Q8_0", "BF16" }.All(n => !ModelsPage.BelowPickFloor(Gguf(n, 1))) &&
+              new[] { "IQ3_XXS", "IQ3_XS", "IQ3_S", "TQ1_0", "Q2_K_L" }.All(n => ModelsPage.BelowPickFloor(Gguf(n, 1))), "the pick floor is Q3_K_M / IQ3_M");
         var declared = new ModelDeclaration { ToolCalls = true, Thinks = true };
         var options = new[]
         {
