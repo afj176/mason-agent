@@ -187,11 +187,11 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     auto* limit_label = Gtk::make_managed<Gtk::Label>("Most tokens in one answer");
     limit_label->set_xalign(0);
     options_limit_.set_placeholder_text("Left to the server");
-    auto* reference_label = Gtk::make_managed<Gtk::Label>("Reference: text the model is given with every message");
+    auto* reference_label = Gtk::make_managed<Gtk::Label>("Pinned notes: text the model is given with every message");
     reference_label->set_xalign(0);
     reference_label->set_wrap(true);
     options_reference_.set_wrap_mode(Gtk::WrapMode::WORD_CHAR);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(options_reference_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Reference", -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(options_reference_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Pinned notes", -1);
     auto* reference_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
     reference_scroll->set_min_content_height(140);
     reference_scroll->add_css_class("card");

@@ -956,6 +956,7 @@ Preferences Preferences::load() {
         preferences.last_cpu = saved.value("lastCpu", false);
         preferences.python = saved.value("python", "");
         preferences.runtime = saved.value("runtime", "");
+        preferences.full_step_details = saved.value("fullStepDetails", false);
         if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
@@ -973,6 +974,7 @@ void Preferences::save() const {
     if (!python.empty()) saved["python"] = python;
     if (!runtime.empty()) saved["runtime"] = runtime;
     if (!thinking.empty()) saved["thinking"] = thinking;
+    if (full_step_details) saved["fullStepDetails"] = true;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}

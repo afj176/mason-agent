@@ -12,9 +12,15 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <filesystem>
+#include <optional>
+
+#include "chat.hpp"
+#include "live.hpp"
 #include "pixel_icon.hpp"
 #include "theme.hpp"
 #include "util.hpp"
+#include "visuals.hpp"
 
 namespace term {
 
@@ -354,6 +360,109 @@ inline std::vector<std::string> markdown(const std::string& text) {
         lines.push_back(indent + inline_markdown(trimmed));
     }
     return lines;
+}
+
+/// The colour of a piece of code, as the app colours it (rich-replies.md §8).
+inline std::string code_colour(mason::visuals::Token kind) {
+    switch (kind) {
+        case mason::visuals::Token::Keyword: return "\x1b[38;2;199;155;230m";
+        case mason::visuals::Token::Name: return "\x1b[38;2;130;170;230m";
+        case mason::visuals::Token::String: return "\x1b[38;2;120;200;140m";
+        case mason::visuals::Token::Number: return "\x1b[38;2;230;150;110m";
+        case mason::visuals::Token::Comment: return dim;
+        default: return "";
+    }
+}
+
+/// A reply for the terminal (docs/design/rich-replies.md §8): tables as aligned columns (box rules only when
+/// `colour`), code under a header with the file and lines, coloured when `colour`, and each chart or diagram saved as
+/// an SVG under `<root>/.mason/out` and named in one line. Pictures are one line too. The rest is Markdown as before.
+inline std::vector<std::string> rich(const std::string& text, const std::string& root, bool colour) {
+    namespace visuals = mason::visuals;
+    const auto tint = [colour](const std::string& style, const std::string& words) { return colour && !words.empty() ? style + words + reset : words; };
+    std::vector<std::string> lines;
+    std::string line_before;
+    const std::filesystem::path base = root.empty() ? std::filesystem::current_path() : std::filesystem::path(root);
+    for (const mason::live::Block& block : mason::live::blocks(text, true)) {
+        if (block.kind == "code") {
+            const std::string language = visuals::fence_language(block.text);
+            const std::string body = visuals::fence_body(block.text);
+            if (language == "chart") {
+                std::string problem;
+                const std::optional<visuals::Chart> chart = visuals::parse_chart(body, problem);
+                if (!chart) {
+                    lines.push_back(tint(red, "▸ Couldn't draw this chart: " + problem));
+                } else {
+                    const std::string title = chart->title.empty() ? "Chart" : chart->title;
+                    const std::string where = visuals::save_svg(visuals::draw_chart(*chart, 640, 320), title, base, base / ".mason" / "out", problem);
+                    lines.push_back(where.empty() ? tint(red, "▸ Couldn't save the chart: " + problem) : tint(accent, "▸") + " " + visuals::saved_line("Chart", title, where).substr(std::string("▸ ").size()));
+                }
+                lines.push_back("");
+                continue;
+            }
+            if (language == "mermaid") {
+                const visuals::Diagram diagram = visuals::parse_mermaid(body);
+                if (diagram.kind.empty()) {
+                    lines.push_back(tint(dim, "▸ " + std::string(visuals::kNotDrawn)));
+                } else {
+                    std::string problem;
+                    const std::string where = visuals::save_svg(visuals::draw_diagram(diagram), "Diagram", base, base / ".mason" / "out", problem);
+                    lines.push_back(where.empty() ? tint(red, "▸ Couldn't save the diagram: " + problem) : tint(accent, "▸") + " " + visuals::saved_line("Diagram", "Diagram", where).substr(std::string("▸ ").size()));
+                }
+                lines.push_back("");
+                continue;
+            }
+            const std::string fence = mason::split(mason::replace_all(block.text, "\r\n", "\n"), '\n').front();
+            const visuals::CodeInfo info = visuals::code_info(fence, line_before);
+            lines.push_back(tint(dim, "┌─ " + info.label()));
+            for (const std::vector<visuals::Piece>& row : visuals::highlight(body, info.language)) {
+                std::string shown;
+                for (const visuals::Piece& piece : row) shown += colour ? tint(code_colour(piece.kind), piece.text) : piece.text;
+                lines.push_back(tint(dim, "│ ") + shown);
+            }
+            lines.push_back(tint(dim, "└─"));
+            line_before.clear();
+            continue;
+        }
+        if (block.kind == "table") {
+            const std::vector<mason::TableData> found = mason::tables::find(block.text);
+            if (found.empty()) {
+                for (const std::string& line : mason::split(block.text, '\n')) lines.push_back(line);
+                continue;
+            }
+            const std::vector<std::string> rows = visuals::table_lines(found.front(), colour);
+            for (size_t i = 0; i < rows.size(); ++i) lines.push_back(colour && i == (colour ? 1u : 0u) ? bold + rows[i] + reset : rows[i]);
+            lines.push_back("");
+            continue;
+        }
+        for (const visuals::Picture& picture : visuals::pictures(block.text)) {
+            const std::string title = picture.alt.empty() ? std::filesystem::path(picture.source).filename().string() : picture.alt;
+            lines.push_back(tint(accent, "▸") + " Picture “" + title + "” at " + picture.source);
+        }
+        const std::string rest = visuals::without_pictures(block.text);
+        std::string trimmed = rest;
+        while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
+        if (mason::trim(trimmed).empty()) continue;
+        if (colour) {
+            for (const std::string& line : markdown(trimmed)) lines.push_back(line);
+        } else {
+            for (const std::string& line : mason::split(trimmed, '\n')) lines.push_back(line);
+        }
+        const std::vector<std::string> split_lines = mason::split(trimmed, '\n');
+        line_before = split_lines.empty() ? "" : mason::trim(split_lines.back());
+    }
+    while (!lines.empty() && lines.back().empty()) lines.pop_back();
+    return lines;
+}
+
+/// The one-line notes for a reply's charts and diagrams when the output is not a terminal: the raw text went through
+/// already, so only what was saved is added.
+inline std::vector<std::string> saved_notes(const std::string& text, const std::string& root) {
+    std::vector<std::string> notes;
+    for (const std::string& line : rich(text, root, false)) {
+        if (mason::starts_with(line, "▸ Chart") || mason::starts_with(line, "▸ Diagram") || mason::starts_with(line, "▸ Couldn't")) notes.push_back(line);
+    }
+    return notes;
 }
 
 }  // namespace term

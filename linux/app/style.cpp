@@ -160,56 +160,9 @@ const char* const kWidgets = R"css(
 .ending-card.tone-danger .ending-glyph { color: @error_color; }
 .ending-card .ending-title { font-weight: 700; }
 .ending-card .changed-link { padding: 0 4px; min-height: 0; }
-/* Moments: the side panel's header and shelf, the feed of cards and quiet lines, and an opened moment's lens. */
+/* The side panel's header. */
 .surface-header { padding: 0 12px 0 14px; border-bottom: 1px solid @mason_seam; }
 .surface-title { font-weight: 800; font-size: 1.08em; }
-.surface-back { padding: 3px 10px; min-height: 0; border-radius: 8px; font-weight: 700; }
-.surface-shelf { margin-left: 6px; }
-/* Room under the chips for the overlay scrollbar, so it never covers them. */
-.surface-shelf > viewport > box { padding-bottom: 9px; padding-top: 9px; }
-.shelf-chip { padding: 3px 10px; min-height: 0; border-radius: 8px; font-size: 0.9em; font-weight: 600; box-shadow: none;
-  background: alpha(@view_fg_color, 0.05); border: 1px solid @mason_seam; }
-.shelf-chip:hover { background: alpha(@view_fg_color, 0.10); }
-.shelf-chip.shelf-made { font-weight: 500; }
-.shelf-chip.shelf-selected { background: @card_bg_color; border: 2px solid @accent_bg_color; padding: 2px 9px; }
-.viewer-where { font-weight: 700; font-size: 1.05em; }
-.viewer-jump { padding: 2px 12px; min-height: 0; font-size: 0.88em; font-weight: 700; }
-.viewer-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 10px 12px; }
-.viewer-card .code-block { padding: 6px 8px; }
-.viewer-card .changed-link { min-height: 0; }
-.moment-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 12px 14px; }
-.moment-card.moment-live { border: 2px solid @accent_bg_color; padding: 11px 13px; }
-.moment-card .changed-link { min-height: 0; padding: 2px 6px; }
-.end-moment { padding: 14px 16px; }
-.caught-moment { border-left: 3px solid @accent_bg_color; }
-.helper-moment { border-left: 3px solid @accent_bg_color; }
-.helper-row { font-size: 12px; }
-.caught-strip { color: @accent_color; }
-.end-title { font-size: 1.05em; }
-.moment-title { font-size: 1.0em; }
-.moment-badge { min-width: 26px; min-height: 26px; border-radius: 7px; font-weight: 700; font-size: 0.95em; }
-.key-badge { min-width: 28px; min-height: 22px; border-radius: 5px; font-size: 1em; }
-.badge-good { color: @success_color; background: alpha(@success_color, 0.16); }
-.badge-accent { color: @accent_color; background: alpha(@accent_bg_color, 0.18); }
-.badge-bad { color: @error_color; background: alpha(@error_color, 0.16); }
-.badge-search { color: mix(@purple_3, @window_fg_color, 0.25); background: alpha(@purple_3, 0.18); }
-.badge-neutral { color: @mason_muted; background: alpha(@view_fg_color, 0.08); }
-.moment-peek { opacity: 0.75; }
-.moment-added { color: @success_color; background: alpha(@success_color, 0.14); border-radius: 4px; padding: 2px 8px; }
-.moment-action { padding: 3px 12px; min-height: 0; }
-.pass-bar trough { min-height: 6px; border-radius: 3px; background: @error_color; }
-.pass-bar progress { min-height: 6px; border-radius: 3px; background: @success_color; }
-.quiet-moment { padding: 5px 14px; border-radius: 10px; font-weight: normal; }
-.quiet-moment label { font-size: 0.95em; }
-.moment-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: alpha(@view_fg_color, 0.35); }
-.moment-dot.moment-dot-failed { background: @error_color; }
-.asked-moment { font-size: 0.92em; padding: 8px 14px 2px 14px; }
-.moments-empty-title { font-weight: 800; font-size: 1.35em; }
-.failure-line { border-left: 3px solid @error_color; padding-left: 8px; color: @error_color; }
-.folder-bar { background: @accent_bg_color; border-radius: 4px; min-height: 8px; }
-.stat-value { font-size: 1.5em; font-weight: 800; font-feature-settings: "tnum"; }
-.viewer-card grid > box { padding: 2px 4px; }
-.viewer-actions > flowboxchild { padding: 0; }
 /* The session bar's chips: the published pull request, and background tasks while any is going. */
 .session-chip { padding: 2px 10px; min-height: 0; border-radius: 999px; font-size: 0.88em; font-weight: 700; box-shadow: none;
   background: alpha(@view_fg_color, 0.07); }
@@ -405,6 +358,97 @@ button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_co
 .line-comment { font-size: 12px; margin: 2px 8px 4px 54px; padding: 6px 10px; border-left: 2px solid @accent_bg_color; background: alpha(@view_fg_color, 0.03); }
 .comment-box { margin: 4px 8px 8px 54px; padding: 8px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
 .review-hint { font-size: 11px; color: @mason_muted; padding: 8px 12px; border-top: 1px solid @mason_seam; }
+/* Steps under the "Worked …" line (board S1). */
+.worked-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; }
+.worked-card-header { min-height: 34px; padding: 0 6px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
+.worked-card-header button.worked-line { border-color: transparent; background: transparent; }
+.step-list { padding: 4px 0; }
+button.step-row { min-height: 30px; padding: 0 12px; border-radius: 0; font-weight: normal; background: transparent; box-shadow: none; }
+button.step-row:hover { background: alpha(@view_fg_color, 0.035); }
+.step-chevron { font-size: 10px; color: @mason_muted; min-width: 10px; }
+.step-glyph { font-family: monospace; font-size: 12px; color: @mason_muted; min-width: 18px; }
+.step-glyph-good { color: @success_color; }
+.step-glyph-bad { color: @error_color; }
+.step-glyph-command { font-weight: 600; }
+.step-label { font-size: 13px; }
+.step-detail { font-size: 12px; color: @mason_muted; font-family: monospace; }
+.step-detail-good { color: @success_color; }
+.step-detail-bad { color: @error_color; }
+.step-body { padding: 2px 12px 10px 40px; }
+.step-diff { border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
+.step-diff-row { font-family: monospace; font-size: 12px; min-height: 20px; }
+.step-diff-row.step-added { background: alpha(@success_color, 0.07); }
+.step-diff-row.step-removed { background: alpha(@error_color, 0.07); }
+.step-line-number { min-width: 34px; padding-right: 8px; color: @mason_muted; font-size: 11px; }
+.step-line-text { font-family: monospace; font-size: 12px; }
+.step-diff-footer { padding: 4px 10px; border-top: 1px solid alpha(@view_fg_color, 0.05); font-size: 12px; color: @mason_muted; }
+.step-diff-footer button { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }
+.step-terminal { background: #1F1D1A; border-radius: 8px; padding: 10px 12px; }
+.step-terminal label { font-family: monospace; font-size: 12px; color: #E8E4DE; }
+.step-terminal .step-terminal-command { color: #FFFFFF; }
+.step-terminal .step-terminal-output { color: alpha(#E8E4DE, 0.8); }
+.step-terminal .step-note { color: alpha(#E8E4DE, 0.6); }
+.step-file-name { font-family: monospace; font-size: 12px; color: @mason_muted; }
+.step-output { font-family: monospace; font-size: 12px; }
+.step-note { font-size: 12px; color: @mason_muted; }
+/* Your message: Copy · Edit · Rewind to here under it, and the rewind dialog (board Rewind). */
+.request-actions { margin-top: 2px; }
+button.request-action { min-height: 22px; padding: 0 6px; font-size: 12px; font-weight: normal; color: @mason_muted; background: none; box-shadow: none; }
+button.request-action:hover { color: @window_fg_color; background: alpha(@view_fg_color, 0.05); }
+.rewind-hint { font-size: 11px; color: @mason_muted; }
+.rewind-title { font-weight: 600; font-size: 16px; }
+.rewind-quote { font-size: 13px; color: @mason_muted; }
+.rewind-heading { font-size: 11px; font-weight: 600; color: @mason_muted; margin-top: 4px; }
+checkbutton.rewind-choice { border: 1px solid @mason_seam; border-radius: 8px; padding: 8px 10px; }
+checkbutton.rewind-choice:checked { border-color: @accent_bg_color; background: alpha(@accent_bg_color, 0.05); }
+.rewind-choice-title { font-size: 13px; font-weight: 500; }
+.rewind-choice-detail { font-size: 12px; color: @mason_muted; }
+.rewind-chip { font-family: monospace; font-size: 12px; padding: 3px 8px; border-radius: 6px; background: alpha(@view_fg_color, 0.05); }
+.rewind-chip-removed { color: @error_color; }
+.rewind-chip-added { color: @success_color; }
+.rewind-note { font-size: 12px; color: @mason_muted; }
+/* The Changes filter (board ChangesThisRun). */
+.changes-filter { padding: 10px 12px; border-bottom: 1px solid @mason_seam; }
+.changes-caption { font-size: 12px; color: @mason_muted; }
+/* Rich replies (boards V1–V3): every block in a card with a 34 px header and word buttons. */
+.block-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; }
+.block-card.block-showing { border-color: alpha(@accent_bg_color, 0.6); }
+.block-header { min-height: 34px; padding: 0 6px 0 12px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
+.block-title { font-size: 12px; color: @mason_muted; }
+.block-title-mono { font-family: monospace; }
+button.block-button { min-height: 24px; padding: 0 8px; font-size: 12px; font-weight: normal; color: @mason_muted; background: none; box-shadow: none; border-radius: 5px; }
+button.block-button:hover { color: @window_fg_color; background: alpha(@view_fg_color, 0.05); }
+.block-showing-note { font-size: 12px; color: @accent_color; padding: 0 8px; }
+.block-table { padding: 0; }
+.table-head { font-size: 12px; font-weight: 500; color: @mason_muted; padding: 7px 12px; background: alpha(@view_fg_color, 0.025); }
+.block-card label { line-height: 1.25; }
+.table-cell { font-size: 13px; padding: 5px 12px; font-feature-settings: "tnum"; }
+separator.table-rule { min-height: 1px; margin: 0; background: alpha(@view_fg_color, 0.06); }
+button.table-sort { min-height: 0; padding: 0; font-size: 12px; font-weight: 500; color: @mason_muted; background: none; box-shadow: none; }
+.block-footer { min-height: 30px; padding: 0 12px; border-top: 1px solid alpha(@view_fg_color, 0.05); }
+.block-footer-text { font-size: 12px; color: @mason_muted; }
+.block-footer button { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }
+.block-problem { font-size: 12px; color: @error_color; padding: 8px 12px 0 12px; }
+.block-note { font-size: 12px; color: @mason_muted; padding: 8px 12px 0 12px; }
+.block-drawing { padding: 10px 12px; }
+.block-picture { padding: 10px 12px; }
+.code-body { padding: 10px 12px; }
+.code-text { font-family: monospace; font-size: 12.5px; }
+.file-row { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; padding: 8px 8px 8px 10px; }
+.file-badge { font-family: monospace; font-size: 10px; font-weight: 600; text-transform: uppercase; color: @accent_color; background: alpha(@accent_bg_color, 0.1); border-radius: 5px; padding: 3px 6px; }
+.file-row-name { font-family: monospace; font-size: 13px; }
+.file-row-detail { font-size: 12px; color: @mason_muted; }
+/* Preview: the picker, then the item (board VisualsOpen). */
+.preview-picker { padding: 0 0 4px 0; }
+menubutton.preview-pick > button { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; }
+.preview-section { font-size: 11px; font-weight: 600; color: @mason_muted; margin: 8px 4px 2px 4px; }
+button.preview-choice { min-height: 30px; padding: 0 8px; border-radius: 6px; font-weight: normal; }
+.preview-kind { font-size: 12px; color: @mason_muted; }
+button.preview-choice.preview-choice-current { background: alpha(@accent_bg_color, 0.08); }
+.preview-tools { min-height: 34px; }
+.preview-title { font-weight: 600; font-size: 14px; }
+.preview-caption { font-size: 12px; color: @mason_muted; }
+.preview-body { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 10px; padding: 12px; }
 )css";
 
 Glib::RefPtr<Gtk::CssProvider> palette() {

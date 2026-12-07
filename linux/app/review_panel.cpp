@@ -1,6 +1,6 @@
-// The side panel's tabs and the review panel (docs/design/thread-first.md §3): the files this session changed at the
-// left, one file's diff at the right with Keep file, Undo file and "Undo this part" on each part, and comments on lines
-// that Mason can be asked to fix.
+// The side panel's tabs and the review panel (docs/design/thread-first.md §3, steps-and-rewind.md §3): This run ·
+// Whole session · Not committed with a caption, the files at the left, one file's diff at the right with Keep file,
+// Undo file and "Undo this part" on each part, and comments on lines that Mason can be asked to fix.
 #include "window.hpp"
 
 namespace mason::app {
@@ -27,25 +27,18 @@ Gtk::Widget* figures(int added, int removed) {
 
 void MainWindow::refresh_surface() {
     const Session* session = controller_.session();
-    const std::vector<keep::File> files = controller_.changed_files();
+    const std::vector<keep::File> files = shown_changes();
+    const keep::Filter filter = changes_filter();
     size_t undecided = 0;
     for (const keep::File& file : files) {
-        if (file.state.empty()) undecided++;
+        if (file.state.empty() && !file.outside) undecided++;
     }
-    std::string print = panel_ + "|" + (session ? session->id : "") + "|" + std::to_string(files.size()) + "|" + std::to_string(undecided) + (controller_.running ? "|run" : "|idle");
+    std::string print = panel_ + "|" + (session ? session->id : "") + "|" + keep::filter_key(filter) + "|" + std::to_string(files.size()) + "|" + std::to_string(undecided) + (controller_.running ? "|run" : "|idle");
     if (print == surface_shown_) return;
     surface_shown_ = print;
     clear(surface_);
-    // Moments and Plan come from the ⋯ menu; while one is shown its name stands before the tabs.
-    if (panel_ == "moments" || panel_ == "plan") {
-        auto* title = words(panel_ == "moments" ? "Moments" : "Plan", "surface-title");
-        surface_.append(*title);
-        if (panel_ == "moments" && controller_.running) {
-            auto* live = words("Live", "live-pill");
-            live->set_tooltip_text("Showing each step as it happens");
-            surface_.append(*live);
-        }
-    }
+    // Plan comes from the ⋯ menu; while it is shown its name stands before the tabs.
+    if (panel_ == "plan") surface_.append(*words("Plan", "surface-title"));
     const auto tab = [this](const std::string& id, const std::string& label, const std::string& tip) {
         auto* button = Gtk::make_managed<Gtk::Button>(label);
         button->add_css_class("panel-tab");
@@ -62,19 +55,25 @@ void MainWindow::refresh_surface() {
     gap->set_hexpand(true);
     surface_.append(*gap);
     if (panel_ == "changes" && undecided > 0) {
-        auto* undo = Gtk::make_managed<Gtk::Button>("Undo all");
+        // "Undo these" / "Keep these" act on the files This run shows; elsewhere on every file shown.
+        const bool run = filter == keep::Filter::ThisRun;
+        std::vector<std::string> paths;
+        for (const keep::File& file : files) {
+            if (file.state.empty() && !file.outside) paths.push_back(file.path);
+        }
+        auto* undo = Gtk::make_managed<Gtk::Button>(run ? "Undo these" : "Undo all");
         undo->add_css_class("header-button");
         undo->set_valign(Gtk::Align::CENTER);
-        undo->set_tooltip_text("Put back every file not yet kept");
+        undo->set_tooltip_text(run ? "Put back the files this run changed" : "Put back every file shown that is not yet kept");
         undo->set_sensitive(!controller_.running);
-        undo->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.undo_all(); }); });
-        auto* keep_all = Gtk::make_managed<Gtk::Button>("Keep all");
+        undo->signal_clicked().connect([this, paths] { Glib::signal_idle().connect_once([this, paths] { controller_.undo_these(paths); }); });
+        auto* keep_all = Gtk::make_managed<Gtk::Button>(run ? "Keep these" : "Keep all");
         keep_all->add_css_class("suggested-action");
         keep_all->add_css_class("header-button");
         keep_all->set_valign(Gtk::Align::CENTER);
-        keep_all->set_tooltip_text("Keep every file not yet undone");
+        keep_all->set_tooltip_text(run ? "Keep the files this run changed" : "Keep every file shown that is not yet undone");
         keep_all->set_sensitive(!controller_.running);
-        keep_all->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.keep_all(); }); });
+        keep_all->signal_clicked().connect([this, paths] { Glib::signal_idle().connect_once([this, paths] { controller_.keep_these(paths); }); });
         surface_.append(*undo);
         surface_.append(*keep_all);
     }
@@ -89,12 +88,49 @@ void MainWindow::refresh_surface() {
     surface_.append(*close);
 }
 
+Gtk::Widget* MainWindow::changes_filter_row(const std::vector<keep::File>& files) {
+    const Session* session = controller_.session();
+    const keep::Filter filter = changes_filter();
+    auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
+    column->add_css_class("changes-filter");
+    auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+    auto* segments = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+    segments->add_css_class("segmented");
+    std::vector<keep::Filter> offered = {keep::Filter::ThisRun, keep::Filter::WholeSession};
+    if (session && keep::in_git(*session)) offered.push_back(keep::Filter::NotCommitted);
+    for (const keep::Filter choice : offered) {
+        auto* button = Gtk::make_managed<Gtk::ToggleButton>(keep::filter_label(choice));
+        button->add_css_class("segment");
+        button->set_active(choice == filter);
+        button->signal_clicked().connect([this, choice] {
+            changes_filter_ = choice;
+            Glib::signal_idle().connect_once([this] {
+                review_shown_.clear();
+                surface_shown_.clear();
+                refresh_surface();
+                refresh_review();
+            });
+        });
+        segments->append(*button);
+    }
+    row->append(*segments);
+    if (session) {
+        auto* caption = words(keep::filter_caption(*session, filter, files.size()), "changes-caption");
+        caption->set_ellipsize(Pango::EllipsizeMode::END);
+        caption->set_hexpand(true);
+        row->append(*caption);
+    }
+    column->append(*row);
+    return column;
+}
+
 void MainWindow::refresh_review() {
     const Session* session = controller_.session();
-    const std::vector<keep::File> files = controller_.changed_files();
+    const std::vector<keep::File> files = shown_changes();
+    const keep::Filter filter = changes_filter();
     if (!files.empty() && std::none_of(files.begin(), files.end(), [&](const keep::File& file) { return file.path == review_path_; })) review_path_ = files.front().path;
     if (files.empty()) review_path_.clear();
-    std::string print = (session ? session->id : "") + "|" + review_path_ + "|" + comment_at_ + (controller_.running ? "|run|" : "|idle|");
+    std::string print = (session ? session->id : "") + "|" + keep::filter_key(filter) + "|" + review_path_ + "|" + comment_at_ + (controller_.running ? "|run|" : "|idle|");
     for (const keep::File& file : files) print += file.path + file.state + file.version + std::to_string(file.added) + "," + std::to_string(file.removed) + "|";
     if (session) {
         for (const ReviewComment& item : session->comments) print += item.id;
@@ -102,14 +138,15 @@ void MainWindow::refresh_review() {
     if (print == review_shown_) return;
     review_shown_ = print;
     while (Gtk::Widget* child = review_.get_first_child()) review_.remove(*child);
+    if (session && (!session->turns.empty() || !files.empty())) review_.append(*changes_filter_row(files));
     if (files.empty()) {
         auto* empty = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
         empty->set_valign(Gtk::Align::CENTER);
         empty->set_vexpand(true);
         empty->set_halign(Gtk::Align::CENTER);
-        auto* title = words("No changes yet", "review-empty-title");
+        auto* title = words(filter == keep::Filter::NotCommitted ? "Nothing to commit" : filter == keep::Filter::ThisRun ? "This run changed no files" : "No changes yet", "review-empty-title");
         title->set_xalign(0.5);
-        auto* lede = dim_label("Files this session changes appear here, to keep or undo.");
+        auto* lede = dim_label(filter == keep::Filter::NotCommitted ? "Git's working tree matches the last commit." : "Files this session changes appear here, to keep or undo.");
         lede->set_xalign(0.5);
         empty->append(*title);
         empty->append(*lede);
@@ -152,9 +189,9 @@ void MainWindow::refresh_review() {
         if (file.state == "undone") name->add_css_class("dim-label");
         line->append(*name);
         if (!file.state.empty()) line->append(*words(file.state, "review-state"));
-        else if (!file.opaque) line->append(*figures(file.added, 0));
+        else if (!file.opaque) line->append(*figures(file.added, file.removed));
         button->set_child(*line);
-        const std::string state = file.state.empty() ? "to review" : file.state;
+        const std::string state = file.outside ? "not changed by Mason" : file.state.empty() ? "to review" : file.state;
         button->set_tooltip_text(file.path + " · " + state);
         gtk_accessible_update_property(GTK_ACCESSIBLE(button->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (file.path + ", " + state).c_str(), -1);
         const std::string path = file.path;
@@ -170,7 +207,7 @@ void MainWindow::refresh_review() {
     list_scroll->set_vexpand(true);
     list_scroll->set_child(*list);
     list_column->append(*list_scroll);
-    auto* tally = words(keep::tally(files), "review-tally");
+    auto* tally = words(session ? keep::filter_footer(*session, controller_.home().empty() ? data_home() : controller_.home(), filter, files) : keep::tally(files), "review-tally");
     tally->set_wrap(true);
     list_column->append(*tally);
     body->append(*list_column);
@@ -189,6 +226,7 @@ void MainWindow::refresh_review() {
     naming->append(*title);
     std::string kind = file.deleted ? "deleted" : file.created ? "new file" : "changed";
     if (file.by_command) kind += " by a command";
+    if (file.outside) kind += " outside Mason";
     if (file.state == "kept") kind += " · kept";
     else if (file.state == "undone") kind += " · undone";
     naming->append(*words(kind, "review-file-kind"));
@@ -198,14 +236,14 @@ void MainWindow::refresh_review() {
     undo->add_css_class("header-button");
     undo->add_css_class("file-button");
     undo->set_valign(Gtk::Align::CENTER);
-    undo->set_sensitive(file.state != "undone" && !controller_.running);
-    undo->set_tooltip_text("Put this file back as it was before Mason changed it");
+    undo->set_sensitive(file.state != "undone" && !file.outside && !controller_.running);
+    undo->set_tooltip_text(file.outside ? "Mason did not change this file" : "Put this file back as it was before Mason changed it");
     undo->signal_clicked().connect([this, path] { Glib::signal_idle().connect_once([this, path] { controller_.undo_file(path); }); });
     auto* keep_button = Gtk::make_managed<Gtk::Button>("Keep file");
     keep_button->add_css_class("header-button");
     keep_button->add_css_class("file-button");
     keep_button->set_valign(Gtk::Align::CENTER);
-    keep_button->set_sensitive(file.state.empty() && !controller_.running);
+    keep_button->set_sensitive(file.state.empty() && !file.outside && !controller_.running);
     keep_button->set_tooltip_text("Keep this file (Ctrl+Enter)");
     keep_button->signal_clicked().connect([this, path] {
         Glib::signal_idle().connect_once([this, path] {
@@ -248,7 +286,7 @@ void MainWindow::refresh_review() {
             auto* undo_part = Gtk::make_managed<Gtk::Button>("Undo this part");
             undo_part->add_css_class("flat");
             undo_part->add_css_class("result-link");
-            undo_part->set_sensitive(file.state != "undone" && !controller_.running);
+            undo_part->set_sensitive(file.state != "undone" && !file.outside && !controller_.running);
             undo_part->set_tooltip_text("Put back only these lines");
             undo_part->signal_clicked().connect([this, path, h] { Glib::signal_idle().connect_once([this, path, h] { controller_.undo_part(path, h); }); });
             top->append(*undo_part);
@@ -346,7 +384,7 @@ void MainWindow::refresh_review() {
 }
 
 void MainWindow::review_step(int step) {
-    const std::vector<keep::File> files = controller_.changed_files();
+    const std::vector<keep::File> files = shown_changes();
     if (files.empty()) return;
     size_t at = 0;
     for (size_t i = 0; i < files.size(); i++) {

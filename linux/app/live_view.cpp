@@ -1,5 +1,6 @@
 #include "live_view.hpp"
 
+#include "rich_view.hpp"
 #include "window.hpp"
 
 #include <cctype>
@@ -74,7 +75,7 @@ ListLine list_line(const std::string& line) {
 
 Gtk::Widget* table_grid(const std::string& text) {
     const std::vector<TableData> found = tables::find(text);
-    return found.empty() ? nullptr : table_card(found.front());
+    return found.empty() ? nullptr : table_block(found.front());
 }
 
 Gtk::Widget* list_widget(const std::string& text) {
@@ -116,11 +117,18 @@ Gtk::Widget* list_widget(const std::string& text) {
     return box;
 }
 
-Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table) {
+Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table, const std::string& line_before) {
     if (block.kind == "code") {
-        Gtk::Widget* root = nullptr;
-        code_label(root, fence_body(block.text));
-        return root;
+        if (!block.closed) {
+            Gtk::Widget* root = nullptr;
+            code_label(root, fence_body(block.text));
+            return root;
+        }
+        // A chart or a diagram is drawn; any other code sits in a card with its file or language, Copy and Open file.
+        const std::string language = visuals::fence_language(block.text);
+        if (language == "chart") return chart_block(fence_body(block.text));
+        if (language == "mermaid") return diagram_block(fence_body(block.text));
+        return code_block(block.text, line_before);
     }
     if (block.kind == "table") {
         if (table && block.closed) {
@@ -131,14 +139,40 @@ Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table) 
         return label;
     }
     if (block.kind == "list") return list_widget(block.text);
+    // Pictures in a paragraph are shown under its words.
+    const std::vector<visuals::Picture> pictures = block.closed ? visuals::pictures(block.text) : std::vector<visuals::Picture>{};
     auto* label = text_label("");
-    label->set_markup(block_markup(block));
-    return label;
+    if (pictures.empty()) {
+        label->set_markup(block_markup(block));
+        return label;
+    }
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    live::Block words = block;
+    words.text = visuals::without_pictures(block.text);
+    if (!trim(words.text).empty()) {
+        label->set_markup(block_markup(words));
+        box->append(*label);
+    }
+    for (const visuals::Picture& picture : pictures) box->append(*picture_block(picture));
+    return box;
 }
+
+namespace {
+/// The last line of a prose block, which may name the file of the code under it.
+std::string last_line(const live::Block& block) {
+    if (block.kind == "code" || block.kind == "table") return "";
+    const std::vector<std::string> lines = split(trim(replace_all(block.text, "\r\n", "\n")), '\n');
+    return lines.empty() ? "" : lines.back();
+}
+}  // namespace
 
 Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table) {
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
-    for (const live::Block& block : live::blocks(text, true)) box->append(*block_widget(block, table));
+    std::string before;
+    for (const live::Block& block : live::blocks(text, true)) {
+        box->append(*block_widget(block, table, before));
+        before = last_line(block);
+    }
     return box;
 }
 
@@ -160,7 +194,7 @@ void StreamingText::set(const std::string& text, bool final) {
             break;
         }
         const std::string kind = block.kind == "code" || block.kind == "table" || block.kind == "list" ? block.kind : "prose";
-        if (tail_ && kind == tail_kind_ && kind != "list" && !(kind == "table" && table_)) {
+        if (tail_ && kind == tail_kind_ && kind != "list" && kind != "code" && !(kind == "table" && table_) && visuals::pictures(block.text).empty()) {
             // The tail was this block while it was open: it stays where it is, with its last words, and is kept.
             if (kind == "code") tail_label_->set_text(fence_body(block.text));
             else if (kind == "table") tail_label_->set_text(trim(block.text));
@@ -171,7 +205,7 @@ void StreamingText::set(const std::string& text, bool final) {
             tail_text_.clear();
         } else {
             // A closed block is made once, in front of the tail, and never touched again.
-            Gtk::Widget* made = block_widget(block, table_);
+            Gtk::Widget* made = block_widget(block, table_, line_before_);
             if (tail_) {
                 box_->insert_child_after(*made, *tail_);
                 box_->reorder_child_after(*tail_, *made);
@@ -181,6 +215,7 @@ void StreamingText::set(const std::string& text, bool final) {
         }
         frozen_count_++;
         advanced = block.end;
+        line_before_ = last_line(block);
     }
     frozen_ += advanced;
     set_tail(open);

@@ -21,6 +21,7 @@
 #include "models_page.hpp"
 #include "keep.hpp"
 #include "live_view.hpp"
+#include "rich_view.hpp"
 
 #include <set>
 
@@ -48,10 +49,8 @@ std::string label_of(const std::string& tool);
 std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows);
 /// A model's answer: prose with headings, bullets and inline code, and fenced code as scrollable blocks.
 Gtk::Widget* answer_view(const std::string& text);
-/// The same, with closed tables drawn by `table` (Chat's grid and chart).
+/// The same, with closed tables drawn by `table`.
 Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table);
-/// A table from an answer: its cells in a grid, and its numeric columns as bars against the first column.
-Gtk::Widget* table_card(const TableData& table);
 
 /// The Settings page: saved approvals, agents and commands, MCP servers, and schedules.
 class SettingsPage : public Gtk::ScrolledWindow {
@@ -263,9 +262,27 @@ private:
     Gtk::Widget* result_card(const Turn& turn, const std::vector<Activity>& activities);
     Gtk::Widget* try_items(const Turn& turn);
     std::set<std::string> worked_open_;
+    /// The steps under an opened "Worked …" line (steps_view.cpp, docs/design/steps-and-rewind.md §2): one row per
+    /// step, each opening in place. `steps_open_` holds "<turn id>|<first call>" of the rows opened.
+    Gtk::Widget* steps_view(const Turn& turn, const std::vector<Activity>& activities);
+    std::string steps_print(const Turn& turn) const;
+    std::set<std::string> steps_open_;
+    /// "Show full step details" in the ⋯ menu, kept with the app's preferences: every step opens with its whole output.
+    bool full_steps_ = false;
+    void set_full_steps(bool on);
+    /// Rewind to here (docs/design/steps-and-rewind.md §4): the dialog for one of your messages, the picker that Esc
+    /// Esc in an empty request box opens, and when Esc was last pressed there.
+    void show_rewind(const std::string& turn_id);
+    void show_rewind_picker();
+    gint64 last_escape_ = 0;
+    Gtk::Label rewind_hint_;
+    /// A request's Copy · Edit · Rewind to here, shown under its bubble on hover or focus.
+    Gtk::Widget* request_actions(const Turn& turn);
+    /// Files a reply made or names that have something to look at (pages, PDFs, pictures, CSV), as rows with Open.
+    Gtk::Widget* reply_files(const Turn& turn);
     /// Acts on a result card's button.
     void card_action(const std::string& action, const Turn& turn, const check_words::Result& result);
-    /// Opens the side panel on a tab: "changes", "website" (Preview), "files", "moments" or "plan".
+    /// Opens the side panel on a tab: "changes", "website" (Preview), "files" or "plan". A saved "moments" opens Changes.
     void open_panel(const std::string& panel);
     /// The composer's "+" menu (Notes, Access, Tools, a window, Run in the background) and the "When Mason changes
     /// files" chip with its menu.
@@ -289,6 +306,7 @@ private:
     std::string review_shown_;
     std::string comment_at_;     ///< The line with an open comment box: "<path>|<kind>|<number>".
     void refresh_review();
+    Gtk::Widget* changes_filter_row(const std::vector<keep::File>& files);
     void review_step(int step);
     /// Asks Mason to fix the thing a line comment says, now, or with the next message while a run is going.
     void ask_to_fix(const std::string& path, const DiffLine& row, const std::string& note);
@@ -384,8 +402,13 @@ private:
     void choose_export(const std::string& id, const std::string& title, bool sanitize);
     void choose_import(const std::string& workspace);
     std::string comments_shown_;
-    /// The side panel shows Moments (the run as a feed), the changes, the plan, the project's files or its pages.
-    std::string panel_ = "moments";
+    /// The side panel shows the changes (the default), the plan, the project's files or Preview.
+    std::string panel_ = "changes";
+    /// Changes: This run, Whole session or Not committed; nothing follows the latest run (keep::default_filter).
+    std::optional<keep::Filter> changes_filter_;
+    keep::Filter changes_filter() const;
+    /// The files the Changes panel shows for its filter.
+    std::vector<keep::File> shown_changes();
     bool adding_milestone_ = false;
     /// The Files panel: the list, or one file being read.
     std::string file_open_;
@@ -413,22 +436,18 @@ private:
     void show_page(const std::string& page);
     void open_address(const std::string& address);
     void element_picked(const std::string& message);
-    /// Moments (activity_panel.cpp): the run as a feed, newest first, with a card for each thing a step made and a
-    /// quiet line for the rest. Opening a moment shows its change, report or reads in the panel.
-    void refresh_activity();
-    /// Opens Moments on the scene that holds this call, or on the feed when the id is empty.
-    void show_activity(const std::string& activity_id);
-    /// Shows Moments: the feed when `location` is empty, else "end" or "<call id>" or "<call id>|<path>" opened.
-    void show_moments(const std::string& location);
-    std::string activity_scene_;  ///< What Moments has open: "" for the feed, "end", a call's id, or "<call id>|<path>".
-    bool activity_raw_ = false;   ///< Show each call's subject and result exactly as kept.
-    double activity_scroll_ = 0;  ///< Where Moments was scrolled, kept while the same view is rebuilt.
-    std::string activity_scroll_scene_;
-    sigc::connection activity_scroll_watch_;
+    /// Preview (docs/design/rich-replies.md §6): what it shows from the conversation (a chart, table, diagram, picture or
+    /// page), or nothing for the project's pages; the picker at its top; and an HTML page's source.
+    PreviewItem preview_item_;
+    bool preview_source_ = false;
+    void show_in_preview(const PreviewItem& item);
+    Gtk::Widget* preview_picker();
+    /// The picker's entries: what the conversation showed, in reply order, then the project's pages.
+    std::vector<PreviewItem> preview_choices(bool project);
     /// The side panel: its header over whichever panel is shown. The header stays put while the panel scrolls.
     Gtk::Box side_{Gtk::Orientation::VERTICAL, 0};
-    /// The header: "Moments" (and Live while a request runs) or "← Moments", then a shelf of chips for the other
-    /// panels and for what the latest run made. Rebuilt only when what it shows changes.
+    /// The header: the panel tabs (Changes, Preview, Files), the header buttons for the panel, and Close. Rebuilt only
+    /// when what it shows changes.
     Gtk::Box surface_{Gtk::Orientation::HORIZONTAL, 8};
     std::string surface_shown_;
     std::string panel_session_;  ///< The session the side panel was last shown for.

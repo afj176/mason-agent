@@ -14,14 +14,15 @@ namespace mason::app {
 /// Draws a closed table block, or returns nullptr to show it as text.
 using TableRenderer = std::function<Gtk::Widget*(const std::string& table)>;
 
-/// A closed table as a grid with a chart of each numeric column, the same in a session's thread and in Chat; nullptr
-/// when the text is not a table after all.
+/// A closed table as a card with Copy, Chart it and Open (docs/design/rich-replies.md §2), the same in a session's
+/// thread and in Chat; nullptr when the text is not a table after all.
 Gtk::Widget* table_grid(const std::string& text);
 /// A list block as rows: a marker (•, ◦, ▪ or the item's number) and its wrapped text, nested items indented.
 Gtk::Widget* list_widget(const std::string& text);
 
-/// One block of an answer: prose, a heading, a list, a fenced code block or a table.
-Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = table_grid);
+/// One block of an answer: prose (with its pictures), a heading, a list, a fenced code block (a chart or diagram is
+/// drawn) or a table. `line_before` is the last line of prose above it, which may name a code block's file.
+Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = table_grid, const std::string& line_before = "");
 
 /// Markdown that grows: closed blocks are made once and never touched again; only the open tail is updated.
 class StreamingText {
@@ -41,6 +42,7 @@ private:
     Gtk::Widget* tail_ = nullptr;
     Gtk::Label* tail_label_ = nullptr;
     std::string tail_kind_, tail_text_;
+    std::string line_before_;
 };
 
 class LiveView {
