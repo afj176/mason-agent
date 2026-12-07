@@ -2,37 +2,9 @@ import SwiftUI
 import Charts
 import MasonCore
 
-/// The chats in the sidebar while the Chat pane is showing.
-struct ChatSidebar: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        List(selection: $model.chatSelection) {
-            Section("Chats") {
-                ForEach(model.chats) { chat in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(chat.title).lineLimit(1)
-                        Text(chat.model ?? "No answer yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    .tag(chat.id)
-                    .contextMenu {
-                        Button("Delete Chat", role: .destructive) { model.deleteChat(chat) }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .background(Brand.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            Button { model.newChat() } label: { Label("New Chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading) }
-                .buttonStyle(.borderless)
-                .padding(10)
-        }
-    }
-}
-
-/// A conversation with the running model. Chat has no tools: it cannot read the project or change anything.
+/// A chat (docs/design/thread-first.md §1): an Ask session with no project, in the same centred 720 point column and
+/// composer as a session, without a result card. Its tools are the web, skills and MCP servers; it cannot read a
+/// project or change anything.
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @FocusState private var focused: Bool
@@ -40,69 +12,102 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let chat = model.chat {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            ForEach(Array(chat.messages.enumerated()), id: \.offset) { _, message in
-                                if message.role == "user" {
-                                    Speaker(mason: false)
-                                    Text(ChatView.shown(message.content)).textSelection(.enabled).messageBody()
-                                } else if message.role == "assistant", let calls = message.toolCalls, !calls.isEmpty {
-                                    // A round of tools shows as compact steps: the host, query or tool, and how it ended.
-                                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                        MarkdownText(text: message.content).textSelection(.enabled).messageBody()
-                                    }
-                                    ForEach(calls, id: \.id) { call in
-                                        if let step = chat.steps?.first(where: { $0.id == call.id }) { ChatStepRow(step: step).messageBody() }
-                                    }
-                                } else if message.role == "assistant" {
-                                    Speaker(mason: true)
-                                    MarkdownText(text: Tables.prose(message.content)).textSelection(.enabled).messageBody()
-                                    // A table in the answer is laid out as a grid, with a chart of each numeric column.
-                                    ForEach(Array(Tables.find(in: message.content).enumerated()), id: \.offset) { _, table in
-                                        TableCard(table: table).messageBody()
-                                    }
-                                }
-                            }
-                            if model.chatRunning {
-                                ForEach(Array(model.chatSteps.enumerated()), id: \.offset) { _, step in
-                                    ChatStepRow(step: step).messageBody()
-                                }
-                                HStack(spacing: 8) {
-                                    PoseImage(pose: .planning, height: 20, meaning: "working on the answer")
-                                    if model.chatLive.isEmpty { ProgressView().controlSize(.small); Text("Thinking").foregroundStyle(.secondary) }
-                                }
-                                if !model.chatLive.isEmpty {
-                                    MarkdownText(text: model.chatLive)
-                                }
-                            }
-                            Color.clear.frame(height: 1).id("end")
-                        }
-                        .frame(maxWidth: Size.thread, alignment: .leading)
-                        .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 12)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end") }
-                    .onChange(of: model.chatLive) { _, _ in proxy.scrollTo("end") }
-                    .onChange(of: model.chatSteps.count) { _, _ in proxy.scrollTo("end") }
-                }
                 if chat.messages.count <= 1, !model.chatRunning {
-                    PoseImage(pose: .listening, height: 88)
-                    Text("Ask anything. With Tools on, Chat can search and read the web, read your skills and use your MCP servers, asking before each new host or call. It cannot read your project, edit files or run commands. Use Code for that.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 60).padding(.bottom, 12)
+                    empty
+                } else {
+                    thread(chat)
                 }
                 if let pending = model.chatApproval { ChatApprovalCard(pending: pending) }
+                composer
             } else {
-                ContentUnavailableView {
-                    Label("No chat selected", systemImage: "bubble.left.and.bubble.right")
-                } description: {
+                VStack(spacing: 14) {
+                    PoseImage(pose: .listening, height: 88)
+                    Text("No chat is open").font(.system(size: 20, weight: .semibold)).foregroundStyle(Brand.ink)
                     Text("Talk a problem through with the running model. Chats are saved on this Mac.")
-                } actions: {
-                    Button("New Chat") { model.newChat() }.keyboardShortcut(.defaultAction)
+                        .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+                    Button("New chat") { model.newChat() }
+                        .buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                        .keyboardShortcut(.defaultAction)
                 }
-                .frame(maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if model.chat != nil { composer }
+        }
+    }
+
+    /// A chat with no messages yet: the 88 point pose and what a chat can do.
+    var empty: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            PoseImage(pose: .listening, height: 88)
+            Text("Ask anything").font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.ink)
+            Text("With Tools on, a chat can search and read the web, read your skills and use your MCP servers, asking before each new host or call. It can't read a project, edit files or run commands: start a session in a project for that.")
+                .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).multilineTextAlignment(.center).lineSpacing(2)
+                .frame(maxWidth: 520)
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    func thread(_ chat: ChatConversation) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(Array(chat.messages.enumerated()), id: \.offset) { _, message in
+                        if message.role == "user" {
+                            HStack {
+                                Spacer(minLength: 60)
+                                Text(ChatView.shown(message.content))
+                                    .font(.system(size: Size.chat)).lineSpacing(3)
+                                    .foregroundStyle(Brand.ink)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 14).padding(.vertical, 10)
+                                    .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 12))
+                                    .frame(maxWidth: 520, alignment: .trailing)
+                            }
+                        } else if message.role == "assistant", let calls = message.toolCalls, !calls.isEmpty {
+                            // A round of tools shows as compact steps: the host, query or tool, and how it ended.
+                            VStack(alignment: .leading, spacing: 4) {
+                                if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)
+                                }
+                                ForEach(calls, id: \.id) { call in
+                                    if let step = chat.steps?.first(where: { $0.id == call.id }) { ChatStepRow(step: step) }
+                                }
+                            }
+                        } else if message.role == "assistant" {
+                            VStack(alignment: .leading, spacing: 10) {
+                                MarkdownText(text: Tables.prose(message.content)).font(.system(size: Size.chat)).lineSpacing(5)
+                                // A table in the answer is laid out as a grid, with a chart of each numeric column.
+                                ForEach(Array(Tables.find(in: message.content).enumerated()), id: \.offset) { _, table in
+                                    TableCard(table: table)
+                                }
+                            }
+                        }
+                    }
+                    if model.chatRunning {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(model.chatSteps.enumerated()), id: \.offset) { _, step in ChatStepRow(step: step) }
+                        }
+                        HStack(alignment: .top, spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            if model.chatLive.isEmpty {
+                                Text("Thinking").font(.system(size: Size.chat)).foregroundStyle(Brand.muted)
+                            } else {
+                                MarkdownText(text: model.chatLive).font(.system(size: Size.chat)).lineSpacing(5)
+                            }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("end")
+                }
+                .frame(maxWidth: Size.thread, alignment: .leading)
+                .padding(.horizontal, 24).padding(.top, 28).padding(.bottom, 12)
+                .frame(maxWidth: .infinity)
+            }
+            .onChange(of: chat.messages.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.chatLive) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.chatSteps.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
         }
     }
 
@@ -117,69 +122,124 @@ struct ChatView: View {
         return parts.joined(separator: "\n")
     }
 
+    var nothingToSend: Bool { model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.chatAttachments.isEmpty }
+
+    /// The same composer as a session's: the message field, then +, Build/Ask (a chat only asks), a gap and Send.
     var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine(inset: 2) }
+        VStack(alignment: .leading, spacing: 0) {
+            if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine() }
             if !model.chatAttachments.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(model.chatAttachments, id: \.name) { file in
                         HStack(spacing: 4) {
                             Image(systemName: "paperclip")
                             Text(file.name).lineLimit(1)
-                            Button { model.chatAttachments.removeAll { $0.name == file.name } } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.borderless).accessibilityLabel("Remove \(file.name)")
+                            Button { model.chatAttachments.removeAll { $0.name == file.name } } label: { Image(systemName: "xmark") }
+                                .buttonStyle(.plain).accessibilityLabel("Remove \(file.name)")
                         }
-                        .font(.caption).padding(.horizontal, 8).padding(.vertical, 4).background(.quaternary, in: Capsule())
+                        .font(.system(size: 11)).foregroundStyle(Brand.muted)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Brand.selected, in: RoundedRectangle(cornerRadius: 5))
                     }
                 }
+                .padding(.horizontal, 14).padding(.top, 10)
             }
             TextEditor(text: $model.chatDraft)
                 .font(.system(size: Size.chat))
                 .focused($focused)
                 .frame(height: 52)
                 .scrollContentBackground(.hidden)
+                .padding(.horizontal, 9).padding(.top, 10)
                 .overlay(alignment: .topLeading) {
                     if model.chatDraft.isEmpty {
-                        Text("Message the model…").foregroundStyle(.tertiary).padding(.horizontal, 5).allowsHitTesting(false)
+                        Text("Ask anything")
+                            .font(.system(size: Size.chat)).foregroundStyle(Brand.muted.opacity(0.8))
+                            .padding(.horizontal, 14).padding(.top, 10).allowsHitTesting(false)
                     }
                 }
                 .accessibilityLabel("Message")
-            HStack {
-                Button { model.attachToChat() } label: { Label("Attach", systemImage: "paperclip") }
-                    .disabled(model.chatRunning || model.chatAttachments.count >= ChatAttachment.maxPerMessage)
-                    .help("Attach text files, pictures, PDFs or Word documents to this message (up to 5)")
-                if let chat = model.chat {
-                    ChatOptionsButton(chat: chat).disabled(model.chatRunning)
-                    ChatToolsMenu(chat: chat).disabled(model.chatRunning || !model.chatCanCallTools)
-                    if !model.chatCanCallTools { Text("This model can't call tools.").font(.caption).foregroundStyle(.secondary) }
-                }
-                Text(model.endpoint == nil ? "No model is running" : model.endpointName).font(.caption).foregroundStyle(.secondary)
-                Spacer()
+            HStack(spacing: 6) {
+                if let chat = model.chat { ChatPlusButton(chat: chat) }
+                ChatModeSegment()
+                Spacer(minLength: 6)
                 if model.chatRunning {
-                    Button(role: .cancel) { model.stopChat() } label: { Label("Stop", systemImage: "stop.fill") }
+                    SquareButton(icon: "stop.fill", help: "Stop (⌘.)") { model.stopChat() }
                 } else {
-                    Button { model.sendChat() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(Brand.onAccent)
-                            .frame(width: Size.control, height: Size.control).background(Brand.accent, in: RoundedRectangle(cornerRadius: 7))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.chatAttachments.isEmpty)
-                    .accessibilityLabel("Send")
-                    .help("Send (⌘Return)")
+                    SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.sendChat() }.disabled(nothingToSend)
                 }
             }
+            .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
         }
-        .padding(12)
-        .card(radius: 14)
-        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.seam, lineWidth: 1))
+        .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
         .frame(maxWidth: Size.thread)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24).padding(.bottom, 16).padding(.top, 6)
+        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 18)
         // The message box takes the keyboard whenever a chat is shown. The short wait lets the pane finish appearing;
         // asking for focus in the same pass as the switch is ignored.
         .task(id: model.chatSelection) {
             try? await Task.sleep(nanoseconds: 200_000_000)
             focused = true
+        }
+    }
+}
+
+/// Build/Ask in a chat: Ask is on, and Build is off because a chat has no project.
+struct ChatModeSegment: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            Text("Build")
+                .font(.system(size: 12)).foregroundStyle(Brand.muted.opacity(0.6))
+                .padding(.horizontal, 10).frame(maxHeight: .infinity)
+            Text("Ask")
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.ink)
+                .padding(.horizontal, 10).frame(maxHeight: .infinity)
+                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 5))
+                .shadow(color: .black.opacity(0.06), radius: 0.5, y: 0.5)
+        }
+        .padding(2)
+        .frame(height: Size.control)
+        .background(Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
+        .help("A chat only asks. Start a session in a project to build.")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Mode: Ask")
+    }
+}
+
+/// `+` in a chat: attach files, this chat's options and its tools.
+struct ChatPlusButton: View {
+    @EnvironmentObject var model: AppModel
+    let chat: ChatConversation
+    @State private var open = false
+
+    var body: some View {
+        Button { open = true } label: {
+            Image(systemName: "plus").font(.system(size: 14))
+                .foregroundStyle(Brand.muted)
+                .frame(width: Size.control, height: Size.control)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Attach, options and tools")
+        .accessibilityLabel("More for this message")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Button { open = false; model.attachToChat() } label: { Label("Attach files…", systemImage: "paperclip") }
+                    .buttonStyle(ShellButtonStyle(size: 13))
+                    .disabled(model.chatRunning || model.chatAttachments.count >= ChatAttachment.maxPerMessage)
+                    .help("Attach text files, pictures, PDFs or Word documents to this message (up to 5)")
+                HStack(spacing: 8) {
+                    ChatOptionsButton(chat: chat).disabled(model.chatRunning)
+                    ChatToolsMenu(chat: chat).disabled(model.chatRunning || !model.chatCanCallTools)
+                }
+                .buttonStyle(ShellButtonStyle(size: 13))
+                if !model.chatCanCallTools {
+                    Text("This model can't call tools.").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                }
+            }
+            .padding(12)
+            .environmentObject(model)
         }
     }
 }
@@ -207,16 +267,16 @@ struct TableCard: View {
         VStack(alignment: .leading, spacing: 12) {
             ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                    GridRow { ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in Text(header).font(.callout.weight(.semibold)) } }
+                    GridRow { ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in Text(header).font(.system(size: Size.ui, weight: .semibold)) } }
                     Divider()
                     ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                        GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in Text(cell).font(.callout).textSelection(.enabled) } }
+                        GridRow { ForEach(Array(row.enumerated()), id: \.offset) { _, cell in Text(cell).font(.system(size: Size.ui)).textSelection(.enabled) } }
                     }
                 }
             }
             // Each numeric column has its own chart, so columns on different scales can both be read.
             ForEach(Array(table.series.enumerated()), id: \.offset) { _, series in
-                Text(series.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(series.name).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Chart(points.filter { $0.series == series.name }) { point in
                     BarMark(x: .value(table.headers.first ?? "", point.label), y: .value(series.name, point.value))
                 }
@@ -244,16 +304,15 @@ struct ChatStepRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 16)
-            Text(Activity.label(step.tool)).font(.callout.weight(.medium))
-            Text(step.subject).font(.callout).lineLimit(1).truncationMode(.middle)
-            Text(step.outcome).font(.caption)
-                .foregroundStyle(step.state == .completed ? Color.secondary : step.state == .denied ? Brand.caution : Brand.critical)
+            Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Brand.muted).frame(width: 14)
+            Text(Activity.label(step.tool)).font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.ink.opacity(0.85))
+            Text(step.subject).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+            Text(step.outcome).font(.system(size: 12))
+                .foregroundStyle(step.state == .completed ? Brand.muted : step.state == .denied ? Brand.caution : Brand.critical)
                 .lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+        .frame(height: 24)
         .accessibilityElement(children: .combine)
     }
 }
@@ -265,27 +324,30 @@ struct ChatApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(pending.request.title, systemImage: "hand.raised.fill").font(.headline)
+            Label(pending.request.title, systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
             if !pending.request.detail.isEmpty {
                 ScrollView {
-                    Text(pending.request.detail).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(pending.request.detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 120)
             }
             HStack {
                 Button("Once") { model.answerChat(pending, .once) }.keyboardShortcut(.defaultAction)
+                    .buttonStyle(ShellButtonStyle(primary: true, size: 13))
                 Button(pending.request.tool == "network" ? "Always, in every chat" : "Always") { model.answerChat(pending, .always) }
+                    .buttonStyle(ShellButtonStyle(size: 13))
                 Spacer()
                 Button("No", role: .cancel) { model.answerChat(pending, .no) }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(ShellButtonStyle(size: 13))
             }
         }
         .padding(14)
-        .background(Brand.caution.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.5)))
-        .frame(maxWidth: 900)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.6), lineWidth: 1))
+        .frame(maxWidth: Size.thread)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16).padding(.top, 8)
+        .padding(.horizontal, 24).padding(.top, 8)
     }
 }
 
@@ -312,8 +374,8 @@ struct ChatToolsMenu: View {
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ToolRows.title).font(.title3.weight(.semibold))
-                    Text("This chat · \(count) on").font(.caption).foregroundStyle(.secondary)
+                    Text(ToolRows.title).font(.system(size: 14, weight: .semibold))
+                    Text("This chat · \(count) on").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Web search and pages", isOn: Binding(get: { current.switches.web }, set: { model.setChatTools("web", $0) }))
@@ -359,8 +421,8 @@ struct ChatOptionsButton: View {
                     }
                     TextField("Most tokens in one answer (left to the server)", text: $limit).textFieldStyle(.roundedBorder)
                     Toggle("Automatic conversation compaction", isOn: Binding(get: { chat.compactsAutomatically }, set: { model.setChatAutomaticCompaction($0) }))
-                    Text("Reference: text the model is given with every message").font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: $reference).font(.callout).frame(height: 150)
+                    Text("Reference: text the model is given with every message").font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextEditor(text: $reference).font(.system(size: Size.ui)).frame(height: 150)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
                         .accessibilityLabel("Reference")
                     HStack {

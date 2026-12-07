@@ -124,7 +124,7 @@ enum Brand {
     }()
 }
 
-/// The app icon at a given size: the brand mark and the speaker mark beside Mason's answers.
+/// The app icon at a given size: the brand mark in the title bar.
 struct AppIconMark: View {
     let size: CGFloat
     var body: some View {
@@ -134,19 +134,6 @@ struct AppIconMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityLabel("Mason Agent")
-    }
-}
-
-/// The app icon with "Mason Agent" beside it, in Manrope when it is bundled.
-struct BrandHeader: View {
-    var iconSize: CGFloat = 26
-    var textSize: CGFloat = 15
-    var body: some View {
-        HStack(spacing: 8) {
-            AppIconMark(size: iconSize)
-            Text("Mason Agent").font(Brand.display(textSize)).foregroundStyle(Brand.ink)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -167,38 +154,14 @@ struct PoseImage: View {
     }
 }
 
-/// The line that says who is speaking: "You", or the app icon and "Mason Agent".
-struct Speaker: View {
-    let mason: Bool
-    var body: some View {
-        HStack(spacing: 10) {
-            if mason {
-                AppIconMark(size: 28)
-                Text("Mason Agent").fontWeight(.bold)
-            } else {
-                Image(systemName: "person.fill")
-                    .font(.system(size: 13))
-                    .frame(width: 28, height: 28)
-                    .background(Color.primary.opacity(0.09), in: Circle())
-                Text("You").fontWeight(.semibold).foregroundStyle(Brand.muted)
-            }
-        }
-    }
-}
-
 extension View {
-    /// Indents a message under its speaker line.
-    func messageBody() -> some View { padding(.leading, 38) }
-
     /// A raised card in Mason's surface colour.
     func card(radius: CGFloat = 12) -> some View {
         background(Brand.surface, in: RoundedRectangle(cornerRadius: radius))
             .overlay(RoundedRectangle(cornerRadius: radius).stroke(Brand.seam, lineWidth: 1))
     }
 
-    /// A control in the request box's control row (docs/design/run-screen.md §3): 32 points high, 13 point text, the
-    /// same border, radius and padding as every other control there. Under 640 points the row folds and the chips
-    /// share the width of their cell.
+    /// A chip in the composer's + menu: 28 points high, 12 point text.
     func controlChip() -> some View { modifier(ControlChip()) }
 
     /// A small rounded control, like the choices in the composer.
@@ -233,7 +196,7 @@ struct ThemeFamilyPicker: View {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) { half(family.light); half(family.dark) }
                             .frame(height: 34)
-                        Text(family.name).font(.caption).lineLimit(1).truncationMode(.tail)
+                        Text(family.name).font(.system(size: 11)).lineLimit(1).truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 8).padding(.vertical, 5)
                     }
@@ -260,159 +223,6 @@ struct ThemeFamilyPicker: View {
     }
 }
 
-/// A quiet line at the bottom of the window: what Mason is doing, and where the session lives.
-struct StatusBar: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(left).lineLimit(1)
-            Spacer()
-            Text(right).lineLimit(1).truncationMode(.head)
-        }
-        .font(.caption)
-        .foregroundStyle(Brand.muted)
-        .padding(.horizontal, 16).padding(.vertical, 5)
-        .background(Brand.background)
-        .overlay(alignment: .top) { Rectangle().fill(Brand.seam).frame(height: 1) }
-    }
-
-    var left: String {
-        if model.pane == .chat { return model.chatRunning ? "Answering" : "Ready" }
-        if model.running { return model.liveStatus.isEmpty ? "Working" : model.liveStatus }
-        if !model.scheduleStatus.isEmpty { return model.scheduleStatus }
-        guard let session = model.session, session.state != "Ready" else { return "Ready" }
-        let detail: String = CheckWords.statusLine(session.detail)
-        return session.state + (detail.isEmpty ? "" : " · " + detail)
-    }
-
-    var right: String {
-        guard model.pane == .code, let session = model.session else { return "Everything stays on this Mac" }
-        // Mason caught N · X of Y checks pass · tok/s · used / window, beside where the session lives.
-        let strip = LiveStrip.parts(session, caught: model.running ? model.liveCaught.count : nil)
-        return (strip.isEmpty ? "" : strip.joined(separator: " · ") + " · ") + URL(fileURLWithPath: session.workspace).lastPathComponent + " · " + (session.askOnly ? Permission.readOnly : session.permission).label.lowercased() + " · Session saved on this Mac"
-    }
-}
-
-/// The session's state with its pose, about 46 points tall, above the composer: reading, editing, running checks
-/// or planning while it runs; then waiting, ready to review, finished, restored or a failed check.
-struct StatusPose: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-
-    var body: some View {
-        // Re-read every few seconds so "restored" gives way once its 30 seconds are over.
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            let shown = currentPose(at: context.date)
-            if shown != nil || ended != nil {
-                StatusStrip(pose: shown, ended: ended, running: model.running, text: text, live: live)
-                    .frame(maxWidth: 900)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 20).padding(.top, 4)
-                    .transition(.opacity)
-            }
-        }
-    }
-
-    func currentPose(at now: Date) -> Pose? {
-        let tool = model.running ? model.liveActivities.last(where: { $0.state == .running })?.tool : nil
-        let restored = model.restoredAt.map { now.timeIntervalSince($0) < 30 } ?? false
-        let reviewable = session.turns.contains { !$0.undone && !$0.changes.isEmpty }
-        return Pose.forStatus(state: model.running ? "Running" : session.state, hasTurns: !session.turns.isEmpty,
-                              runningTool: tool, restoredRecently: restored, reviewableChanges: reviewable, ending: session.ending?.code)
-    }
-
-    /// How the latest request ended, when it is a known ending and nothing is running.
-    var ended: (code: String, style: RunEnding.Style)? {
-        guard !model.running, !session.turns.isEmpty, let ending = session.ending, let style = ending.style else { return nil }
-        return (ending.code, style)
-    }
-
-    var text: String {
-        if model.running { return model.liveStatus.isEmpty ? "Working" : model.liveStatus }
-        // The pill already names the ending, so the text is what happened, shortened to one clause.
-        let detail: String = CheckWords.statusLine(session.detail)
-        if ended != nil { return detail }
-        return session.state + (detail.isEmpty ? "" : " · " + detail)
-    }
-
-    /// While a run works: Mason caught N · X of Y checks pass · tok/s. Afterwards the checks card says the same in full.
-    var live: String {
-        guard model.running else { return "" }
-        return LiveStrip.parts(session, caught: model.liveCaught.count, context: false).joined(separator: " · ")
-    }
-}
-
-/// The status strip above the request box (docs/design/run-screen.md §2): the pose, a state pill, then the reason on
-/// one line, ellipsised, with the full text as its help. It ends before the Notes tab, so its text never runs under it.
-struct StatusStrip: View {
-    let pose: Pose?
-    let ended: (code: String, style: RunEnding.Style)?
-    let running: Bool
-    let text: String
-    let live: String
-
-    /// The room the Notes tab takes at the trailing end of the request box.
-    static let notesClearance: CGFloat = 130
-
-    var body: some View {
-        HStack(spacing: 10) {
-            if let pose { PoseImage(pose: pose, height: 28) }
-            if let ended {
-                EndingPill(code: ended.code, style: ended.style)
-            } else if running {
-                WorkingPill()
-            }
-            Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(Brand.muted)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(text)
-            if !live.isEmpty {
-                Text(live)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Brand.muted)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.trailing, StatusStrip.notesClearance)
-    }
-}
-
-/// "Working", with a spinner, in the accent tone: the state pill while a request runs.
-struct WorkingPill: View {
-    var body: some View {
-        HStack(spacing: 5) {
-            ProgressView().controlSize(.mini)
-            Text("Working")
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(Brand.accent)
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(Brand.accent.opacity(0.14), in: Capsule())
-        .fixedSize()
-    }
-}
-
-/// How a request ended, as a small pill in the ending's tone: its icon and headline.
-struct EndingPill: View {
-    let code: String
-    let style: RunEnding.Style
-
-    var body: some View {
-        let color = Brand.tone(style.tone)
-        Label(style.headline, systemImage: Brand.endingIcon(code))
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(color.opacity(0.14), in: Capsule())
-            .fixedSize()
-    }
-}
-
 /// A message from Mason in a sheet, with a pose when it reports a problem: needs-attention when the Mac needs the
 /// person to act (a runtime, a download, a model folder), check-failed when something broke.
 struct NoticeSheet: View {
@@ -435,7 +245,7 @@ struct NoticeSheet: View {
             HStack(alignment: .top, spacing: 16) {
                 if let shown = pose { PoseImage(pose: shown, height: 28) } else { AppIconMark(size: 48) }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Mason Agent").font(.headline)
+                    Text("Mason Agent").font(.system(size: Size.ui, weight: .semibold))
                     if text.count > 600 {
                         ScrollView {
                             Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -468,11 +278,12 @@ struct WelcomeView: View {
             } else {
                 PoseImage(pose: .openProject, height: 88)
             }
-            Text("Make the next move clear").font(Brand.display(30))
-            Text("Open a project folder and ask Mason to read, explain or change it.\nIt runs on your own local model, and asks before each edit and command.")
-                .font(.title3).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
-            Button("Open Project…") { model.openFolder() }
-                .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
+            Text("Make the next move clear").font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.ink)
+            Text("Add a project folder and ask Mason to read, explain or change it. It runs on your own local model.")
+                .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
+            Button("Add project…") { model.openFolder() }
+                .buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                .keyboardShortcut(.defaultAction)
                 .padding(.top, 8)
         }
         .padding(32)
@@ -480,31 +291,16 @@ struct WelcomeView: View {
     }
 }
 
-/// True while the request box's choices are folded into a 2 × 2 grid, so each chip fills its cell.
-struct ComposerFillKey: EnvironmentKey {
-    static let defaultValue: Bool = false
-}
-
-extension EnvironmentValues {
-    var composerFill: Bool {
-        get { self[ComposerFillKey.self] }
-        set { self[ComposerFillKey.self] = newValue }
-    }
-}
-
-/// The request box's control shape: 32 points high, 13 point text, a hairline border and an 8 point radius.
+/// The shape of a chip in the composer's + menu: 28 points high, 12 point text, a hairline border and a 6 point radius.
 struct ControlChip: ViewModifier {
-    @Environment(\.composerFill) private var fill: Bool
-
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: Size.radius)
-        let width: CGFloat? = fill ? CGFloat.infinity : nil
         return content
             .font(.system(size: 12))
             .lineLimit(1)
-            .fixedSize(horizontal: !fill, vertical: false)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 10)
-            .frame(maxWidth: width, minHeight: Size.control, maxHeight: Size.control)
+            .frame(minHeight: Size.control, maxHeight: Size.control)
             .background(Color.primary.opacity(0.07), in: shape)
             .overlay(shape.stroke(Brand.seam, lineWidth: 1))
             .contentShape(shape)

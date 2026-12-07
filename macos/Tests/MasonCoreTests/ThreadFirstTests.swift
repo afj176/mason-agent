@@ -176,8 +176,8 @@ final class ThreadFirstTests: XCTestCase {
         let file = try XCTUnwrap(Keeping.files(session, workspace: workspace).first { $0.path == "list.txt" })
         let parts = Keeping.hunks(before: file.before, current: try XCTUnwrap(file.current))
         XCTAssertEqual(parts.count, 2)
-        XCTAssertEqual(parts[0].label, "Changed 1 line · line 2")
-        XCTAssertEqual(parts[1].label, "Changed 2 lines · lines 9–10")
+        XCTAssertEqual(parts[0].label, "Changed lines · line 2")
+        XCTAssertEqual(parts[1].label, "Changed lines · lines 9–10")
         let outcome = try Keeping.undoPart(&session, path: "list.txt", hunk: parts[1], store: store)
         XCTAssertEqual(outcome.done, ["list.txt"])
         XCTAssertEqual(read("list.txt"), "one\nTWO\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
@@ -190,6 +190,18 @@ final class ThreadFirstTests: XCTestCase {
         XCTAssertTrue(run?.skipped.isEmpty ?? false)
         XCTAssertEqual(read("list.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")
         XCTAssertNil(read("page.html"))
+    }
+
+    /// A part is named for what it is, with the same words as Linux: `<what it is> · lines a–b`.
+    func testPartsAreNamedForWhatTheyAre() {
+        let before = "def add(a, b):\n    return a+b\n\n\n\n\n\ndef greet():\n    return 'hello'\n"
+        let after = "def add(a, b):\n    return a + b\n\n\n\n\n\ndef greet():\n    return 'hi'\n"
+        XCTAssertEqual(Keeping.hunks(before: before, current: after).map(\.label), ["Function add · line 2", "Function greet · line 9"])
+        XCTAssertEqual(Keeping.whatPart(added: ["<h2 class=\"t\">Water cycle</h2>"], removed: [], above: []), "Heading “Water cycle”")
+        XCTAssertEqual(Keeping.whatPart(added: ["  <canvas width=\"400\"></canvas>"], removed: [], above: []), "The <canvas> element")
+        XCTAssertEqual(Keeping.whatPart(added: [".nav a {"], removed: [], above: []), "Style .nav a")
+        XCTAssertEqual(Keeping.whatPart(added: [], removed: ["plain words"], above: []), "Removed lines")
+        XCTAssertEqual(Keeping.whatPart(added: ["x"], removed: ["y"], above: ["top level"]), "Changed lines")
     }
 
     func testUndoAllAndKeepAllAndARevertKeepsLineEndings() async throws {

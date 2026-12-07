@@ -256,7 +256,7 @@ struct ModelsInUse: View {
                 jobRow("Looks at pages", pagesName, pagesName == "None" ? "○ Optional" : "● Ready", menu: AnyView(pagesMenu))
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 jobRow("Searches code", embeddings.map { "\($0.model) · \($0.url)" } ?? "None", embeddings == nil ? "○ Optional" : "● Ready",
-                       menu: AnyView(QuietButton(title: "Change") { page.discoverJob = "Searches code"; page.tab = .discover }))
+                       menu: AnyView(Button("Change") { page.discoverJob = "Searches code"; page.tab = .discover }.buttonStyle(LinkButtonStyle())))
                 Rectangle().fill(Brand.seam).frame(height: 1)
                 jobRow("Drafts ahead", "None", "○ Optional", menu: nil)
             }
@@ -275,15 +275,9 @@ struct ModelsInUse: View {
         .padding(.horizontal, 16).frame(height: 46)
     }
 
-    /// Change: the library models that write code and fit, to load one.
-    var codeMenu: some View {
-        Menu("Change") {
-            ForEach(model.libraryRows.filter { $0.job.writesCode && model.libraryFit($0.model) != .tooLarge }, id: \.model.path) { row in
-                Button(row.model.name) { model.start(row.model) }.disabled(!model.pickState(row.model).isSelectable)
-            }
-        }
-        .menuStyle(.borderlessButton).fixedSize().disabled(model.modelBusy != nil)
-    }
+    /// Change: the library models that write code and fit, to load one. A model this llama.cpp can't run says so,
+    /// with Update and load.
+    var codeMenu: some View { CodeModelChange() }
 
     /// Change: the library models that read pictures, or the model doing the work.
     var pagesMenu: some View {
@@ -298,7 +292,7 @@ struct ModelsInUse: View {
                 model.objectWillChange.send()
             }
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).foregroundStyle(Brand.accent).font(.system(size: 12)).fixedSize()
     }
 
     // MARK: this Mac
@@ -345,4 +339,18 @@ struct ModelsInUse: View {
         guard sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0) == 0 else { return "Processor" }
         return String(cString: bytes)
     }()
+}
+
+/// Change on the Writes code job: the same picker as the title-bar chip, limited to the files that fit.
+struct CodeModelChange: View {
+    @EnvironmentObject var model: AppModel
+    @State private var open = false
+
+    var body: some View {
+        Button("Change") { open = true }.buttonStyle(LinkButtonStyle())
+            .disabled(model.modelBusy != nil)
+            .popover(isPresented: $open, arrowEdge: .bottom) {
+                ModelPicker(fitting: true) { open = false }.environmentObject(model)
+            }
+    }
 }

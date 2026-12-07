@@ -212,7 +212,6 @@ struct WorkFold: View {
 /// row per check; then the actions for the state.
 struct ResultCard: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.openSettings) private var openSettings
     let turn: Turn
     let card: RunCard
     @State private var trying: String?
@@ -234,7 +233,8 @@ struct ResultCard: View {
         }
         .background(Brand.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
+        // A card with a failed check has a faint red edge, as on the boards.
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(card.rows.contains { $0.mark == .failed } ? Brand.critical.opacity(0.3) : Brand.seam, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(card.headline)
     }
@@ -281,13 +281,26 @@ struct ResultCard: View {
             }
             if trying == row.what {
                 // For you to try: open it, then say how it went. "Not quite…" puts it in the request box.
-                HStack(spacing: 8) {
-                    Button("Open preview") { model.openPreview(row.page ?? model.previewPage(of: turn, rows: card.rows)) }
-                    Button("Looks right") { model.confirmTried(turn.id, row.what); trying = nil }
-                    Button("Not quite…") { model.notQuite(row.what); trying = nil }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("One thing for you to try").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
+                    Text(row.what.trimmingCharacters(in: CharacterSet(charactersIn: ".")) + "?").font(.system(size: Size.ui)).foregroundStyle(Brand.ink.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("Open preview") { model.openPreview(row.page ?? model.previewPage(of: turn, rows: card.rows)) }
+                            .buttonStyle(ShellButtonStyle())
+                        Button("Looks right") { model.confirmTried(turn.id, row.what); trying = nil }
+                            .buttonStyle(GoodButtonStyle())
+                        Button("Not quite…") { model.notQuite(row.what); trying = nil }
+                            .buttonStyle(ShellButtonStyle())
+                    }
+                    Text("“Not quite” opens the request box with your note, so Mason fixes it next.")
+                        .font(.system(size: 12)).foregroundStyle(Brand.muted)
                 }
-                .buttonStyle(ShellButtonStyle())
-                .padding(.leading, 26).padding(.bottom, 6)
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Brand.seam, lineWidth: 1))
+                .padding(.leading, 26).padding(.bottom, 8)
             }
         }
     }
@@ -301,14 +314,14 @@ struct ResultCard: View {
             } else {
                 ForEach(card.actions.filter { $0 != .commit }, id: \.self) { action in
                     Button(action.title) { perform(action) }
-                        .buttonStyle(ShellButtonStyle(primary: action == card.primary, height: 30, size: 13))
+                        .buttonStyle(ShellButtonStyle(primary: action == card.primary, height: 30, size: 13, padding: 12))
                         .disabled(model.running)
                 }
                 Spacer(minLength: 0)
                 if card.actions.contains(.commit) {
                     Button(RunCard.Action.commit.title) { perform(.commit) }
                         .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Brand.muted)
-                        .help("Commit the kept changes and open a pull request (Settings, Project)")
+                        .help("Commit the changes you choose and open a draft pull request")
                 }
             }
         }
@@ -322,10 +335,28 @@ struct ResultCard: View {
         case .undoRun: model.undoRun(turn.id)
         case .keepAll: model.keepAllFiles()
         case .undoAll: model.undoAllFiles()
-        case .commit: model.settingsTab = "project"; openSettings()
+        case .commit: model.openCommit()
         case .fixIt: model.fixFailures(card)
         case .openPreview: model.openPreview(model.previewPage(of: turn, rows: card.rows))
         }
+    }
+}
+
+/// "Looks right": a 28 point button in the success tint.
+struct GoodButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Size.radius)
+        return configuration.label
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .foregroundStyle(Brand.success)
+            .padding(.horizontal, 10)
+            .frame(height: Size.control)
+            .background(Brand.success.opacity(0.10), in: shape)
+            .overlay(shape.stroke(Brand.success.opacity(0.35), lineWidth: 1))
+            .contentShape(shape)
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .fixedSize()
     }
 }
 
@@ -359,6 +390,9 @@ struct ThreadComposer: View {
     var newSession = false
     @FocusState private var focused: Bool
 
+    /// The new-session screen's composer is 680 points wide with a taller field; a session's is 720.
+    var width: CGFloat { newSession ? 680 : Size.thread }
+
     var nothingToSend: Bool { model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (session.comments ?? []).isEmpty }
 
     var body: some View {
@@ -370,14 +404,14 @@ struct ThreadComposer: View {
             TextEditor(text: $model.draft)
                 .font(.system(size: Size.chat))
                 .focused($focused)
-                .frame(height: 52)
+                .frame(height: newSession ? 72 : 52)
                 .scrollContentBackground(.hidden)
-                .padding(.horizontal, 9).padding(.top, 10)
+                .padding(.horizontal, newSession ? 11 : 9).padding(.top, newSession ? 14 : 10)
                 .overlay(alignment: .topLeading) {
                     if model.draft.isEmpty {
                         Text(newSession ? "Describe a change, ask about the repo, or @ a file" : "Ask for a change, or @ a file")
                             .font(.system(size: Size.chat)).foregroundStyle(Brand.muted.opacity(0.8))
-                            .padding(.horizontal, 14).padding(.top, 10).allowsHitTesting(false)
+                            .padding(.horizontal, newSession ? 16 : 14).padding(.top, newSession ? 14 : 10).allowsHitTesting(false)
                     }
                 }
                 .accessibilityLabel("Message")
@@ -415,31 +449,32 @@ struct ThreadComposer: View {
                 NotesDrawer(session: session).alignmentGuide(.top) { dimensions in dimensions[.bottom] - NotesDrawer.tuck }
             }
         }
-        .frame(maxWidth: Size.thread)
+        .frame(maxWidth: width)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, newSession ? 0 : 18)
+        .padding(.horizontal, newSession ? 0 : 24).padding(.top, newSession ? 0 : 12).padding(.bottom, newSession ? 0 : 18)
         .onAppear { focused = true }
         .onChange(of: model.approval == nil) { _, answered in focused = answered }
     }
 }
 
 /// "Your message will send when the model is ready." with Cancel, at the top of a composer while the model loads.
+/// Cancel puts a held message back in the box and stops the load, as on Windows.
 struct HoldLine: View {
     @EnvironmentObject var model: AppModel
-    var inset: CGFloat = 14
 
     var body: some View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.mini)
-            Text(ModelChipState.holdLine).lineLimit(1)
+            Text(ModelChipState.holdLine).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
             Spacer(minLength: 6)
-            if model.heldMessage != nil {
-                Button("Cancel") { model.cancelHeldMessage() }.buttonStyle(LinkButtonStyle())
+            Button("Cancel") {
+                model.cancelHeldMessage()
+                if model.modelChip.isLoading { model.cancelModelWork() }
             }
+            .buttonStyle(ShellButtonStyle())
+            .help("Keep the message in the box and stop loading the model")
         }
-        .font(.system(size: 12))
-        .foregroundStyle(Brand.muted)
-        .padding(.horizontal, inset).padding(.top, inset == 14 ? 8 : 0)
+        .padding(.horizontal, 12).padding(.top, 10)
     }
 }
 
@@ -666,15 +701,32 @@ struct ProjectChip: View {
                 .font(.system(size: 12))
         }
         .menuStyle(.borderlessButton)
+        .foregroundStyle(Brand.muted)
         .fixedSize()
         .padding(.horizontal, 8)
         .frame(height: Size.control)
-        .background(Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
         .help("The project this session works in")
     }
 }
 
 // MARK: new session
+
+/// A suggestion under the new-session composer: a 30 point pill with a hairline.
+struct SuggestionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: Size.ui))
+            .lineLimit(1)
+            .foregroundStyle(Brand.ink.opacity(0.85))
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(Brand.surface, in: Capsule())
+            .overlay(Capsule().stroke(Brand.seam, lineWidth: 1))
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .fixedSize()
+    }
+}
 
 /// The new-session screen: the 88 point pose, "What should we build in <project>?", the composer, and three suggestions.
 struct NewSessionView: View {
@@ -688,7 +740,7 @@ struct NewSessionView: View {
     }
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 22) {
             Spacer()
             PoseImage(pose: .listening, height: 88)
             Text("What should we build in \(project)?")
@@ -698,7 +750,7 @@ struct NewSessionView: View {
             ThreadComposer(session: session, newSession: true)
             HStack(spacing: 8) {
                 ForEach(suggestions, id: \.self) { text in
-                    Button(text) { model.draft = text }.buttonStyle(ShellButtonStyle(size: 13))
+                    Button(text) { model.draft = text }.buttonStyle(SuggestionStyle())
                 }
             }
             Spacer()
