@@ -48,7 +48,9 @@ Rules:
 
 ## One activity line
 
-One steady indicator per run: a single small spinner and a phrase under the last item, fixed height, mounted for the
+One steady indicator per run: a single small spinner and a phase phrase under the last item — `Thinking`, `Writing`,
+`Checking the request`, `Working` — with the whole run's elapsed (`Working · 9s`). It never repeats a row's label or
+counts (the row carries those), and each row's own timer counts only its step. Fixed height, mounted for the
 whole run (no appearing/disappearing). Phrase changes at most every 500 ms; elapsed uses tabular digits and ticks once
 a second. No pose swaps or fades during a run (pose shows on the result card). Sidebar row: one dot, no spinner per
 row.
