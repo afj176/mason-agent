@@ -1046,10 +1046,15 @@ std::string HubBuild::quant() const {
 
 bool HubBuild::is_projector() const { return to_lower(file).find("mmproj") != std::string::npos; }
 
+std::vector<HubBuild> HubBuild::files() const {
+    if (parts.empty()) return {HubBuild{file, bytes, sha256}};
+    return parts;
+}
+
 std::optional<HubBuild> HubRepository::suggested(int64_t budget) const {
     for (const char* quality : kQuality) {
         for (const HubBuild& build : builds) {
-            if (!build.is_projector() && build.quant() == quality && memory_needed_bytes(build.bytes) <= budget) return build;
+            if (!build.is_projector() && build.parts.empty() && build.quant() == quality && memory_needed_bytes(build.bytes) <= budget) return build;
         }
     }
     return std::nullopt;
@@ -1117,25 +1122,66 @@ HubRepository hub_inspect(const std::string& id, const CancelToken& cancel) {
             if (tag.is_string()) repository.tags.push_back(tag.get<std::string>());
         }
     }
-    static const std::regex split_part(R"(-\d{5}-of-\d{5}\.gguf$)");
-    for (const json& file : info.value("siblings", json::array())) {
+    repository.builds = hub_builds(info.value("siblings", json::array()));
+    return repository;
+}
+
+std::vector<HubBuild> hub_builds(const json& siblings) {
+    // A split model's parts ("…-00001-of-00003.gguf") become one build, under the name of its first part; they may sit
+    // in a folder of their own (BF16/…). The parts must all be listed, or the build is left out.
+    static const std::regex split_part(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    std::vector<HubBuild> builds;
+    std::map<std::string, std::vector<std::pair<int, HubBuild>>> splits;
+    std::map<std::string, int> counts;
+    if (!siblings.is_array()) return builds;
+    for (const json& file : siblings) {
+        if (!file.is_object()) continue;
         const std::string name = file.value("rfilename", "");
-        if (!ends_with(to_lower(name), ".gguf") || name.find("..") != std::string::npos || starts_with(name, "/") || std::regex_search(name, split_part)) continue;
+        if (!ends_with(to_lower(name), ".gguf") || name.find("..") != std::string::npos || starts_with(name, "/")) continue;
+        // An importance matrix (imatrix*.gguf) is what the quantiser used, not a model.
+        if (starts_with(to_lower(fs::path(name).filename().string()), "imatrix")) continue;
         if (!file.contains("lfs") || !file["lfs"].is_object()) continue;
         const std::string hash = file["lfs"].value("sha256", "");
         if (!std::regex_match(hash, std::regex("[a-f0-9]{64}"))) continue;
         const int64_t size = file["lfs"].value("size", file.value("size", int64_t{0}));
         if (size <= 0) continue;
-        repository.builds.push_back({name, size, hash});
+        std::smatch part;
+        if (std::regex_match(name, part, split_part)) {
+            const std::string stem = part[1].str() + "|" + part[3].str();
+            splits[stem].push_back({std::stoi(part[2].str()), HubBuild{name, size, hash}});
+            counts[stem] = std::stoi(part[3].str());
+            continue;
+        }
+        builds.push_back({name, size, hash});
     }
-    std::sort(repository.builds.begin(), repository.builds.end(), [](const HubBuild& a, const HubBuild& b) { return a.bytes < b.bytes; });
-    return repository;
+    for (auto& [stem, found] : splits) {
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        bool whole = static_cast<int>(found.size()) == counts[stem];
+        for (size_t i = 0; whole && i < found.size(); i++) whole = found[i].first == static_cast<int>(i) + 1;
+        if (!whole) continue;
+        HubBuild build = found.front().second;
+        build.bytes = 0;
+        for (const auto& [index, piece] : found) {
+            build.bytes += piece.bytes;
+            build.parts.push_back(piece);
+        }
+        builds.push_back(std::move(build));
+    }
+    std::sort(builds.begin(), builds.end(), [](const HubBuild& a, const HubBuild& b) { return a.bytes < b.bytes; });
+    return builds;
 }
 
 fs::path hub_download(const HubBuild& build, const HubRepository& repository, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
     checked_repository(repository.id);
     // A partial file of the same published file is resumed; Cancelled and interruptions keep it for later.
-    const fs::path target = downloads::fetch_file(repository, build, progress, cancel);
+    // A split model is fetched part by part; the first part is the one returned.
+    fs::path target;
+    int64_t before = 0;
+    for (const HubBuild& file : build.files()) {
+        const fs::path saved = downloads::fetch_file(repository, file, [&](int64_t done, int64_t) { if (progress) progress(before + done, build.bytes); }, cancel);
+        if (target.empty()) target = saved;
+        before += file.bytes;
+    }
     // What the model card declares stays with the download, so the model can show it before it is ever started.
     try {
         abilities::save_download(data_home(), target, repository);

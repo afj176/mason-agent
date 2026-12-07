@@ -6262,6 +6262,36 @@ static void test_models_page_picks() {
     CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q3_K_XL.gguf");
     CHECK(quant_of(split.builds[1]) == "UD-Q3_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
     CHECK(best_fit(mid, machine) == std::optional<std::string>("Mid-Q8_0.gguf") && !best_fit(big, card_machine(12)));
+    // The variants of a repository shaped like unsloth/Qwen3.8-27B-GGUF: every quantisation at the top level, BF16 split
+    // in a folder of its own (one variant), a prediction head in MTP/, two projectors and an importance matrix.
+    {
+        const auto sibling = [](const std::string& name, int64_t bytes, char fill) { return json{{"rfilename", name}, {"lfs", {{"size", bytes}, {"sha256", std::string(64, fill)}}}}; };
+        json siblings = json::array({json{{"rfilename", ".gitattributes"}}, sibling("BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf", 4671576000, 'b'),
+                                     sibling("BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", 49986159616, 'a'), sibling("MTP/mtp-Qwen3.8-27B-Q4_0.gguf", 1369590656, 'c'),
+                                     sibling("Qwen3.8-27B-Q4_0.gguf", 16056478688, 'd'), sibling("Qwen3.8-27B-Q8_0.gguf", 29047086048, 'e'),
+                                     sibling("Qwen3.8-27B-UD-IQ1_M.gguf", 6729166848, 'f'), sibling("Qwen3.8-27B-UD-Q4_K_XL.gguf", 17659407264, '0'),
+                                     sibling("Qwen3.8-27B-UD-Q8_K_XL.gguf", 31457991680, '1'), sibling("imatrix_unsloth.gguf", 13642656, '2'),
+                                     sibling("mmproj-BF16.gguf", 931146432, '3'), sibling("mmproj-F16.gguf", 927607488, '4'), json{{"rfilename", "README.md"}}});
+        const std::vector<HubBuild> builds = hub_builds(siblings);
+        std::vector<std::string> rows;
+        for (const HubBuild& build : builds) {
+            if (!build.is_projector() && !draft_head(build)) rows.push_back(quant_of(build));
+        }
+        CHECK((rows == std::vector<std::string>{"UD-IQ1_M", "Q4_0", "UD-Q4_K_XL", "Q8_0", "UD-Q8_K_XL", "BF16"}));
+        const auto bf16 = std::find_if(builds.begin(), builds.end(), [](const HubBuild& build) { return quant_of(build) == "BF16" && !build.is_projector(); });
+        CHECK(bf16 != builds.end() && bf16->file == "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf" && bf16->bytes == 49986159616 + 4671576000 && bf16->parts.size() == 2 &&
+              bf16->parts[1].file == "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf" && bf16->files().size() == 2);
+        // The head and the projectors are still listed (the picture-reader checkbox uses a projector); the matrix is not.
+        CHECK(std::count_if(builds.begin(), builds.end(), [](const HubBuild& build) { return build.is_projector(); }) == 2);
+        CHECK(std::count_if(builds.begin(), builds.end(), [](const HubBuild& build) { return draft_head(build); }) == 1);
+        CHECK(std::none_of(builds.begin(), builds.end(), [](const HubBuild& build) { return build.file.find("imatrix") != std::string::npos; }));
+        // A split model with a part missing is not offered; a download of a split model fetches every part.
+        json missing = json::array({sibling("Q8_0/Huge-Q8_0-00001-of-00003.gguf", 10, 'a'), sibling("Q8_0/Huge-Q8_0-00003-of-00003.gguf", 10, 'b')});
+        CHECK(hub_builds(missing).empty());
+        const HubRepository repository{"unsloth/Qwen3.8-27B-GGUF", std::string(40, 'a'), "", false, builds};
+        const UnfinishedDownload job = downloads::prepare(repository, *bf16);
+        CHECK(job.files.size() == 2 && job.total() == bf16->bytes && job.key() == "unsloth/Qwen3.8-27B-GGUF/BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf" && job.name == "Qwen3.8-27B BF16");
+    }
     // Fit sentences.
     CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 64k tokens");
     CHECK(fit_sentence(19 * kGiB, machine) == "Just fits · keep the context near 16k");
@@ -6830,7 +6860,7 @@ static void test_resumable_downloads() {
         try {
             downloads::run(job, nullptr, nullptr, home, source);
         } catch (const DownloadPaused& stopped) {
-            paused = std::string(stopped.what()).find("Resume continues from") != std::string::npos;
+            paused = std::string(stopped.what()).find("Retry continues from") != std::string::npos;
         }
         CHECK(paused);
         std::error_code ignored;
@@ -6841,6 +6871,8 @@ static void test_resumable_downloads() {
         const std::vector<UnfinishedDownload> listed = downloads::unfinished(home);
         CHECK(listed.size() == 1 && listed[0].key() == job.key() && !listed[0].running() && listed[0].pid == 0 && listed[0].done() == 200 * 1024 && listed[0].use_after);
         CHECK(listed[0].repository.revision == revision && listed[0].repository.pipeline_tag == "text-generation" && listed[0].files[0].sha256 == whole.hex());
+        // It stopped by itself, so it needs attention and says why; a pause asked for has no problem.
+        CHECK(!listed[0].problem.empty() && !downloads::complete(listed[0]) && downloads::prune(home) == 0 && downloads::unfinished(home).size() == 1);
         CHECK(downloads::find("coder q4", home).has_value() && !downloads::find("nothing like it", home).has_value());
     }
 
@@ -6996,7 +7028,7 @@ static void test_resumable_downloads() {
         } catch (const DownloadPaused&) {
             paused = true;
         }
-        CHECK(paused && downloads::unfinished(home).size() == 1 && downloads::unfinished(home).front().pid == 0);
+        CHECK(paused && downloads::unfinished(home).size() == 1 && downloads::unfinished(home).front().pid == 0 && downloads::unfinished(home).front().problem.empty());
         downloads::discard(downloads::unfinished(home).front(), home);
     }
 
@@ -7013,6 +7045,22 @@ static void test_resumable_downloads() {
         CHECK(json::parse(read_file(home / "model-downloads.json")).contains("downloads"));
         downloads::forget(left.key(), home);
         CHECK(downloads::unfinished(home).empty());
+    }
+
+    // One whose files are all in place has nothing left to fetch: it leaves the list. A model moved to the Trash from
+    // the Library takes its download with it.
+    {
+        fs::create_directories(target.parent_path());
+        std::ofstream(target, std::ios::binary | std::ios::trunc) << content;
+        UnfinishedDownload left = job;
+        left.pid = 0;
+        downloads::remember(left, home);
+        CHECK(downloads::complete(left) && downloads::prune(home) == 1 && downloads::unfinished(home).empty());
+        fs::remove(target, ignored);
+        downloads::remember(left, home);
+        CHECK(!downloads::complete(left) && downloads::prune(home) == 0 && downloads::unfinished(home).size() == 1);
+        CHECK(downloads::forget_files({fs::path("/elsewhere/model.gguf")}, home) == 0 && downloads::unfinished(home).size() == 1);
+        CHECK(downloads::forget_files({target}, home) == 1 && downloads::unfinished(home).empty());
     }
 
     // Only Hugging Face hosts, as before: a test server is reached only when it is named outright.
@@ -7450,6 +7498,44 @@ static void test_rich_replies() {
         CHECK(from_table && from_table->x.size() == 2 && from_table->series.size() == 1);
         const TableData by_revenue = sorted(table, 1, true);
         CHECK(by_revenue.rows[0][0] == "Jan");
+    }
+    // Inline Markdown in a line or a cell: bold, italic, code and links; markers that open nothing stay as written.
+    {
+        const std::vector<Span> spans = inline_spans("**Temporary structures** hold *some* `x` and [docs](https://example.com/a)");
+        CHECK(spans.size() == 7 && spans[0].bold && spans[0].text == "Temporary structures" && spans[2].italic && spans[2].text == "some" && spans[4].code && spans[4].text == "x");
+        CHECK(spans[6].link == "https://example.com/a" && spans[6].text == "docs");
+        CHECK(plain_inline("**Temporary structures**") == "Temporary structures" && plain_inline("2 * 3 * 4") == "2 * 3 * 4" && plain_inline("snake_case_name") == "snake_case_name");
+        CHECK(plain_inline("_lean_ and __bold__ and \\*stars\\*") == "lean and bold and *stars*" && plain_inline("a ** b") == "a ** b");
+    }
+    // A table whose cells carry Markdown: CSV drops the markers, numbers in bold still count as numbers, and in a
+    // terminal the cells show their words (bold when styled) and long text wraps to the width instead of running over.
+    {
+        const std::vector<TableData> found = tables::find(
+            "| **Approach** | **Why** | Cost |\n|---|---|---|\n| **Temporary structures** | Scaffolding that holds the walls while the concrete sets, then comes down once the structure carries itself | **1,200** |\n"
+            "| *Permanent* | Stays | 300 |\n");
+        CHECK(found.size() == 1);
+        if (!found.empty()) {
+            const TableData& table = found.front();
+            CHECK(numeric_column(table, 2) && !numeric_column(table, 1));
+            CHECK(table_csv(table).rfind("Approach,Why,Cost\nTemporary structures,\"Scaffolding that holds", 0) == 0 && table_csv(table).find("**") == std::string::npos);
+            CHECK(table_markdown(table).find("**Temporary structures**") != std::string::npos);
+            const std::vector<std::string> wide = table_lines(table, false);
+            CHECK(wide.size() == 3 && wide[0].rfind("Approach", 0) == 0 && wide[1].find("**") == std::string::npos);
+            const std::vector<std::string> narrow = table_lines(table, true, 60);
+            bool fits = true, numbers_whole = false;
+            for (const std::string& line : narrow) {
+                fits = fits && utf8_length(line) <= 60;
+                numbers_whole = numbers_whole || line.find("1,200 │") != std::string::npos;
+            }
+            CHECK(fits && numbers_whole && narrow.size() > 6 && narrow[1].find("**") == std::string::npos);
+            const std::vector<std::string> bold = table_lines(table, true, 60, true);
+            CHECK(bold[1].find("\x1b[1mApproach") != std::string::npos && bold[3].find("\x1b[1mTemporary") != std::string::npos);
+            const std::vector<std::string> wrapped_terminal = term::rich("| **Approach** | **Why** | Cost |\n|---|---|---|\n| **Temporary structures** | Scaffolding that holds the walls while the concrete sets, then comes down once the structure carries itself | **1,200** |\n",
+                                                                         "", true, 50);
+            bool all_fit = true;
+            for (const std::string& line : wrapped_terminal) all_fit = all_fit && utf8_length(std::regex_replace(line, std::regex("\x1b\\[[0-9;]*m"), "")) <= 50;
+            CHECK(all_fit && wrapped_terminal.size() > 6);
+        }
     }
     // Pictures and files named in a reply.
     CHECK(pictures("See ![the chart](out/rev.png) here.").size() == 1 && pictures("![a](b.png)")[0].source == "b.png");

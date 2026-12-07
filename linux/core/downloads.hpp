@@ -28,6 +28,9 @@ struct UnfinishedDownload {
     int pid = 0;
     /// "pause" or "cancel" when another window or `mason` asked the one downloading to stop.
     std::string stop;
+    /// Why it stopped when nobody paused it (the connection broke, a file did not match what was published): it needs
+    /// attention, and Retry picks it up again. Empty for a download that is running or paused on purpose.
+    std::string problem;
     std::string key() const;
     int64_t total() const;
     /// Bytes on disk: finished files and partial ones.
@@ -64,6 +67,14 @@ void forget(const std::string& key, const fs::path& home = data_home());
 bool request_stop(const std::string& key, const std::string& how, const fs::path& home = data_home());
 /// Deletes the partial files and forgets the download.
 void discard(const UnfinishedDownload& download, const fs::path& home = data_home());
+/// Every file of the download is in Mason's model folder at its full size, so there is nothing left to fetch.
+bool complete(const UnfinishedDownload& download);
+/// Forgets downloads that are not running and have nothing left to fetch (Mason stopped between the last file and
+/// taking it off the list). Returns how many it forgot.
+size_t prune(const fs::path& home = data_home());
+/// Forgets every download that has one of these files (a model moved to the Trash from the Library), deleting its
+/// partial files, so it is not offered again. A running one is asked to cancel. Returns how many it forgot.
+size_t forget_files(const std::vector<fs::path>& files, const fs::path& home = data_home());
 
 /// One file, resuming its partial when the bytes there belong to the same published file (revision, SHA-256, size);
 /// anything else starts again from nothing. Verifies the SHA-256 of the whole file before it takes the file's name.

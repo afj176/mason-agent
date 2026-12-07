@@ -300,26 +300,22 @@ inline void overwrite(const std::string& text) {
 
 inline std::string inline_markdown(const std::string& text) {
     if (!styled) return text;
+    // Bold, italic, `code` and links as the app draws them; a link keeps its address after its words.
     std::string out;
-    size_t at = 0;
-    while (at < text.size()) {
-        if (text[at] == '`') {
-            const size_t end = text.find('`', at + 1);
-            if (end != std::string::npos) {
-                out += cyan + text.substr(at + 1, end - at - 1) + reset;
-                at = end + 1;
-                continue;
-            }
-        }
-        if (text.compare(at, 2, "**") == 0) {
-            const size_t end = text.find("**", at + 2);
-            if (end != std::string::npos) {
-                out += bold + text.substr(at + 2, end - at - 2) + reset;
-                at = end + 2;
-                continue;
-            }
-        }
-        out += text[at++];
+    const std::vector<mason::visuals::Span> spans = mason::visuals::inline_spans(text);
+    std::string words;
+    for (size_t i = 0; i < spans.size(); i++) {
+        const mason::visuals::Span& span = spans[i];
+        std::string style;
+        if (span.bold) style += bold;
+        if (span.italic) style += "\x1b[3m";
+        if (span.code) style += cyan;
+        out += style.empty() ? span.text : style + span.text + reset;
+        if (span.link.empty()) continue;
+        words += span.text;
+        if (i + 1 < spans.size() && spans[i + 1].link == span.link) continue;
+        if (span.link != words) out += std::string(dim) + " (" + span.link + ")" + reset;
+        words.clear();
     }
     return out;
 }
@@ -377,7 +373,8 @@ inline std::string code_colour(mason::visuals::Token kind) {
 /// A reply for the terminal (docs/design/rich-replies.md §8): tables as aligned columns (box rules only when
 /// `colour`), code under a header with the file and lines, coloured when `colour`, and each chart or diagram saved as
 /// an SVG under `<root>/.mason/out` and named in one line. Pictures are one line too. The rest is Markdown as before.
-inline std::vector<std::string> rich(const std::string& text, const std::string& root, bool colour) {
+/// With `columns`, a table wraps its text columns to fit that many characters.
+inline std::vector<std::string> rich(const std::string& text, const std::string& root, bool colour, int columns = 0) {
     namespace visuals = mason::visuals;
     const auto tint = [colour](const std::string& style, const std::string& words) { return colour && !words.empty() ? style + words + reset : words; };
     std::vector<std::string> lines;
@@ -430,8 +427,8 @@ inline std::vector<std::string> rich(const std::string& text, const std::string&
                 for (const std::string& line : mason::split(block.text, '\n')) lines.push_back(line);
                 continue;
             }
-            const std::vector<std::string> rows = visuals::table_lines(found.front(), colour);
-            for (size_t i = 0; i < rows.size(); ++i) lines.push_back(colour && i == (colour ? 1u : 0u) ? bold + rows[i] + reset : rows[i]);
+            // Cells show their words without Markdown markers (bold on a terminal) and wrap to fit the width.
+            for (const std::string& row : visuals::table_lines(found.front(), colour, columns, colour)) lines.push_back(row);
             lines.push_back("");
             continue;
         }

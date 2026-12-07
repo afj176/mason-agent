@@ -224,11 +224,17 @@ struct HubModel {
 };
 
 struct HubBuild {
+    /// The file, or a split model's first part (the one llama.cpp is given).
     std::string file;
+    /// All of it: a split model counts every part.
     int64_t bytes = 0;
     std::string sha256;
+    /// A split model's parts in order (each with its own size and SHA-256); empty for a single file.
+    std::vector<HubBuild> parts = {};
     std::string quant() const;
     bool is_projector() const;
+    /// The files a download fetches: the parts of a split model, else the file itself.
+    std::vector<HubBuild> files() const;
 };
 
 struct HubRepository {
@@ -240,6 +246,9 @@ struct HubRepository {
     std::vector<std::string> tags = {};
     /// What the Hugging Face entry declares (its gguf block, task and tags), as JSON, before anything is downloaded.
     json entry = nullptr;
+    /// Every variant of the model: one per single file and one per split model (its parts grouped, wherever they are in
+    /// the repository), plus projectors and prediction heads, which the Discover table leaves out as rows. Smallest
+    /// first. Importance-matrix files are not models and are not listed.
     /// Best quality first; the first single-file build that fits the memory budget.
     std::optional<HubBuild> suggested(int64_t budget = memory_budget_bytes()) const;
 };
@@ -251,8 +260,10 @@ json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
 /// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict. "task:<task>"
 /// lists GGUF builds by declared task, "author:<publisher>" one publisher's GGUF repositories, most downloaded first.
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
-/// The repository's single-file GGUF builds with sizes and hashes, pinned to its current commit.
+/// The repository's GGUF builds (single files and split models) with sizes and hashes, pinned to its current commit.
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nullptr);
+/// The variants among a repository's files (Hugging Face's "siblings" with their lfs size and SHA-256), as hub_inspect lists them.
+std::vector<HubBuild> hub_builds(const json& siblings);
 /// Downloads one build into Mason's model folder and verifies it against the hash Hugging Face publishes. Returns the file.
 fs::path hub_download(const HubBuild& build, const HubRepository& repository, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel = nullptr);
 struct HubSuggestion {

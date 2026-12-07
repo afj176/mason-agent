@@ -54,9 +54,17 @@ private:
     std::map<std::string, std::string> shown_;  ///< what each tab shows, so unchanged state doesn't rebuild it
     Gtk::Label library_count_;
     Gtk::Box engines_dot_;
-    Gtk::Button download_chip_;
+    /// Downloads, at the right of the header on every tab while any download is running, paused, needs attention or
+    /// finished in the last minute: the chip while one runs, else a count; it opens the Downloads popover.
+    Gtk::MenuButton download_chip_;
     SegmentBar chip_bar_{4, false};
     Gtk::Label chip_label_;
+    Gtk::Popover downloads_popover_;
+    Gtk::Box downloads_list_{Gtk::Orientation::VERTICAL, 0};
+    std::string downloads_shown_;  ///< what the popover's rows are, so progress alone doesn't rebuild them
+    SegmentBar* running_bar_ = nullptr;
+    Gtk::Label* running_facts_ = nullptr;
+    void refresh_downloads();
     bool switching_ = false;
     void build_header();
     std::string fingerprint(const std::string& tab) const;
@@ -112,7 +120,10 @@ private:
     std::string discover_job_ = "code";
     bool picture_reader_ = true;
     void build_discover(Gtk::Box& body);
-    Gtk::Widget* downloads_strip();
+    /// The Downloads popover's rows: one per download, with its bar, its bytes or state, and what can be done.
+    void fill_downloads();
+    /// "Downloading · 42%", "Paused" or "Needs attention" for the file a download (by its key) is fetching.
+    std::string queue_state(const std::string& key) const;
 
     // ---- M5 Engines ----
     std::string python_state_;

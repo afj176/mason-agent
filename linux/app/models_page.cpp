@@ -246,18 +246,27 @@ void ModelsPage::build_header() {
     }
     tabs_["in-use"]->set_active(true);
     header_.append(*spacer());
-    // While a download runs: a 44 × 4 bar and `Downloading <name> · <n>%` (`Paused <name> · <n>%` once paused); it opens
-    // Discover's downloads strip.
+    // Downloads: while one runs, a 44 × 4 bar and `Downloading <name> · <n>%`; otherwise how many are paused or need
+    // attention, or `Ready · <name>` for a minute. It opens the Downloads popover, the same on every tab.
     auto* chip = row(8);
     chip_bar_.set_size_request(44, 4);
     chip_bar_.set_hexpand(false);
+    chip_bar_.set_valign(Gtk::Align::CENTER);
     chip->append(chip_bar_);
     chip->append(chip_label_);
     download_chip_.set_child(*chip);
     download_chip_.add_css_class("mp-chip");
     download_chip_.set_valign(Gtk::Align::END);
     download_chip_.set_visible(false);
-    download_chip_.signal_clicked().connect([this] { show_tab("discover"); });
+    download_chip_.set_tooltip_text("Downloads");
+    auto* sheet = column(10);
+    sheet->set_margin(14);
+    sheet->set_size_request(400, -1);
+    sheet->append(*label("Downloads", {"mp-strong"}));
+    sheet->append(downloads_list_);
+    downloads_popover_.set_child(*sheet);
+    downloads_popover_.set_position(Gtk::PositionType::BOTTOM);
+    download_chip_.set_popover(downloads_popover_);
     header_.append(download_chip_);
 }
 
@@ -284,18 +293,7 @@ void ModelsPage::refresh() {
     for (const LocalModel& model : c.local_models) count += model.role() == "projector" ? 0 : 1;
     library_count_.set_text(std::to_string(count));
     engines_dot_.set_visible(c.runtime_update.has_value() && !c.runtime_path.empty());
-    if (c.download) {
-        const int percent = static_cast<int>(std::lround(c.download->fraction * 100));
-        chip_label_.set_text("Downloading " + (c.download->name.empty() ? c.download->title : c.download->name) + " · " + std::to_string(percent) + "%");
-        chip_bar_.set_parts({{c.download->fraction, "accent_bg_color"}});
-    } else if (!c.paused_downloads.empty()) {
-        // A paused download keeps the chip, so it is never forgotten: `Paused <name> · <n>%`.
-        const UnfinishedDownload& paused = c.paused_downloads.front();
-        const double fraction = paused.total() > 0 ? static_cast<double>(paused.done()) / static_cast<double>(paused.total()) : 0;
-        chip_label_.set_text("Paused " + paused.name + " · " + std::to_string(static_cast<int>(std::lround(fraction * 100))) + "%");
-        chip_bar_.set_parts({{fraction, "mason_muted"}});
-    }
-    download_chip_.set_visible(c.download.has_value() || !c.paused_downloads.empty());
+    refresh_downloads();
     // What a server declares is written down once it has loaded (model-declared.json): read it again then, so the
     // In use card offers Thinking for a model that declares it without a restart.
     {
@@ -341,9 +339,9 @@ std::string ModelsPage::fingerprint(const std::string& tab) const {
         for (const LocalModel& model : c.local_models) print += model.path;
     } else if (tab == "discover") {
         print += "|" + discover_job_ + "|" + std::to_string(picture_reader_) + "|" + (c.repository ? c.repository->id : "") + "|" + std::to_string(c.search_results.size()) + "|" +
-                 (c.download ? std::to_string(static_cast<int>(c.download->fraction * 100)) + std::to_string(static_cast<int>(c.download->seconds_left)) : "") + "|" + (c.finished_download ? c.finished_download->path : "") + (c.download && c.download->pausing ? "|pausing" : "");
+                 (c.download ? c.download->key + std::to_string(static_cast<int>(c.download->fraction * 100)) : "") + "|" + (c.finished_download ? c.finished_download->path : "") + (c.download && c.download->pausing ? "|pausing" : "");
         for (const HubModel& result : c.search_results) print += result.id;
-        for (const UnfinishedDownload& paused : c.paused_downloads) print += "|" + paused.key() + std::to_string(paused.done());
+        for (const UnfinishedDownload& paused : c.paused_downloads) print += "|" + paused.key() + paused.problem + (paused.running() ? "r" : "");
     } else if (tab == "engines") {
         print += "|" + python_state_ + "|" + Preferences::load().runtime + "|" + std::to_string(c.servers.size());
         for (const RunningServer& server : c.servers) print += server.endpoint.url + server.endpoint.model;

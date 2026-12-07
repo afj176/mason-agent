@@ -1713,6 +1713,13 @@ void Controller::trash_model(const LocalModel& model) {
         g_object_unref(file);
     }
     notice.emit(problem.empty() ? "Moved " + model.name + " to the Trash." : model.name + " was not fully moved to the Trash: " + problem);
+    // Its download is forgotten too, so Downloads does not offer it again.
+    try {
+        downloads::forget_files(paths, store_ ? store_->home() : data_home());
+    } catch (const std::exception&) {
+    }
+    if (finished_download && std::find(paths.begin(), paths.end(), fs::path(finished_download->path)) != paths.end()) finished_download.reset();
+    refresh_downloads();
     refresh_models();
 }
 
@@ -1831,6 +1838,13 @@ void Controller::run_download(const UnfinishedDownload& job) {
             };
         } catch (const Cancelled&) {
             return [this] { refresh_downloads(); };
+        } catch (const std::exception& error) {
+            // It stays in Downloads as needing attention, with Retry.
+            const std::string why = error.what();
+            return [this, why] {
+                notice.emit(why);
+                refresh_downloads();
+            };
         }
         const LocalModel model{file.stem().string(), file.string(), job.files.front().bytes, "Mason downloads"};
         const bool use_after = job.use_after;
@@ -1850,6 +1864,8 @@ void Controller::run_download(const UnfinishedDownload& job) {
 void Controller::refresh_downloads() {
     std::vector<UnfinishedDownload> found;
     try {
+        // One whose files are all here already is done, not paused: it leaves the list.
+        downloads::prune(store_ ? store_->home() : data_home());
         for (UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
             if (download && item.key() == download->key) continue;
             found.push_back(std::move(item));
