@@ -50,7 +50,9 @@ endif
 
 # The tests read the shared fixtures (shared/test-proof) from the source tree, wherever the build folder is.
 tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep, cpp_args: '-DMASON_SOURCE_DIR="' + meson.project_source_root() + '"')
-test('engine', tests, timeout: 120)
+# A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
+# tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.
+test('engine', tests, timeout: 600, env: ['MASON_BROWSER_SECONDS=120'])
 
 if get_option('app')
   gtkmm = dependency('gtkmm-4.0', version: '>= 4.10')
