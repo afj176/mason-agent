@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -17,6 +18,16 @@
 namespace mason::browser {
 
 namespace {
+
+// How long one browser may take to load a page and run its steps. A busy build machine can be far slower than a
+// person's computer, so the test run sets MASON_BROWSER_SECONDS; nothing else does.
+int browser_seconds() {
+    if (const char* named = std::getenv("MASON_BROWSER_SECONDS"); named && *named) {
+        const int seconds = std::atoi(named);
+        if (seconds >= 10 && seconds <= 600) return seconds;
+    }
+    return 45;
+}
 
 // Added at the top of every HTML page the server sends, so errors are recorded from the first script on.
 const char* const kRecorder =
@@ -420,7 +431,7 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     }
     close(out[1]);
     std::string dom;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(browser_seconds());
     stopped = false;
     char buffer[8192];
     while (true) {
@@ -444,7 +455,7 @@ Result run(const Workspace& workspace, const std::string& page, const json& step
     if (object.is_object() || !stopped) break;
     }
     if (!object.is_object()) {
-        throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within 45 seconds." : ". It may have been stopped, or it could not load the page."));
+        throw Error("The browser gave no result for " + page + (stopped ? ". It did not finish within " + std::to_string(browser_seconds()) + " seconds." : ". It may have been stopped, or it could not load the page."));
     }
     Result result;
     result.title = object.value("title", "");
