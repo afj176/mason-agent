@@ -86,7 +86,7 @@ final class UpdatesModelsTests: XCTestCase {
         // Nothing published: refused.
         let bare = UpdateCheck.Asset(name: "a.pkg", size: 1, url: "https://github.com/x", sha256: nil)
         XCTAssertThrowsError(try AppUpdate.verify(bare, sha256: Self.sha, sums: nil)) { error in
-            XCTAssertEqual((error as? MasonError)?.description, "The release publishes no SHA-256 for a.pkg, so it was not installed.")
+            XCTAssertEqual((error as? MasonError)?.description, "This release gives no way to check a.pkg, so it was not installed.")
         }
     }
 

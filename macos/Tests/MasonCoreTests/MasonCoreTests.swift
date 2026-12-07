@@ -34,6 +34,21 @@ final class ThrowingModel: ChatModel {
     func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply { throw error }
 }
 
+/// Runs `work`, but gives up after `seconds`: the work is cancelled and the test fails with a plain message instead of
+/// stalling the whole run. Browser checks stop within a few seconds of being cancelled.
+@discardableResult
+func bounded<T>(_ seconds: UInt64, _ what: String, _ work: @escaping () async throws -> T) async throws -> T {
+    try await withThrowingTaskGroup(of: T?.self) { group in
+        group.addTask { try await work() }
+        group.addTask { try await Task.sleep(nanoseconds: seconds * 1_000_000_000); return nil }
+        defer { group.cancelAll() }
+        guard let first = try await group.next(), let value = first else {
+            throw MasonError("\(what) did not finish within \(seconds) seconds.")
+        }
+        return value
+    }
+}
+
 func call(_ name: String, _ arguments: [String: String], id: String = UUID().uuidString) -> ModelReply {
     let json = String(decoding: try! JSONSerialization.data(withJSONObject: arguments), as: UTF8.self)
     return ModelReply(toolCalls: [ToolCall(id: id, name: name, arguments: json)])
@@ -1034,38 +1049,43 @@ final class MasonCoreTests: XCTestCase {
 
     func testAModelCarriesOutATaskOnAPageOneStepAtATime() async throws {
         try XCTSkipIf(BrowserCheck.findBrowser() == nil, "no browser on this computer")
-        try "<!doctype html><title>Shop</title><h1>Corner Shop</h1><p id=\"status\">Nothing in the cart.</p><input id=\"name\" placeholder=\"Name\"><button id=\"add\" onclick=\"document.getElementById('status').textContent = '1 tea in the cart for ' + document.getElementById('name').value + '.'\">Add tea</button>"
-            .write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
-        let workspace = try Workspace(path: folder.path)
-        let model = ScriptedModel([
-            ModelReply(text: ##"{"action": "click", "selector": "#missing"}"##),
-            ModelReply(text: ##"{"action": "fill", "selector": "#name", "value": "Ada"}"##),
-            ModelReply(text: "I will press it now: {\"action\": \"click\", \"selector\": \"#add\"}"),
-            ModelReply(text: #"{"action": "done", "answer": "The cart shows 1 tea for Ada."}"#),
-        ])
-        let outcome = try await Browse.run(workspace, page: "index.html", task: "Add a tea for Ada and say what the cart shows.", model: model)
-        XCTAssertTrue(outcome.completed)
-        XCTAssertEqual(outcome.answer, "The cart shows 1 tea for Ada.")
-        XCTAssertEqual(outcome.steps.count, 2, "the step that did not work was taken back")
-        let prompts = model.seen.map { $0.last?.content ?? "" }
-        XCTAssertTrue(prompts[0].contains("Nothing in the cart.") && prompts[0].contains("#add"), "the model is shown the page and its controls")
-        XCTAssertTrue(prompts[1].contains("did not work"), "a failed step is reported back")
-        XCTAssertTrue(prompts[3].contains("1 tea in the cart for Ada."), "the model sees what its steps really led to")
+        // A headless browser that stalls costs each check up to its own deadline; the whole test gets four minutes, then
+        // fails with a plain message instead of holding the run until the job's watchdog stops it.
+        let folder = self.folder!
+        try await bounded(240, "Carrying out the task on the page") { () async throws -> Void in
+            try "<!doctype html><title>Shop</title><h1>Corner Shop</h1><p id=\"status\">Nothing in the cart.</p><input id=\"name\" placeholder=\"Name\"><button id=\"add\" onclick=\"document.getElementById('status').textContent = '1 tea in the cart for ' + document.getElementById('name').value + '.'\">Add tea</button>"
+                .write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+            let workspace = try Workspace(path: folder.path)
+            let model = ScriptedModel([
+                ModelReply(text: ##"{"action": "click", "selector": "#missing"}"##),
+                ModelReply(text: ##"{"action": "fill", "selector": "#name", "value": "Ada"}"##),
+                ModelReply(text: "I will press it now: {\"action\": \"click\", \"selector\": \"#add\"}"),
+                ModelReply(text: #"{"action": "done", "answer": "The cart shows 1 tea for Ada."}"#),
+            ])
+            let outcome = try await Browse.run(workspace, page: "index.html", task: "Add a tea for Ada and say what the cart shows.", model: model)
+            XCTAssertTrue(outcome.completed)
+            XCTAssertEqual(outcome.answer, "The cart shows 1 tea for Ada.")
+            XCTAssertEqual(outcome.steps.count, 2, "the step that did not work was taken back")
+            let prompts = model.seen.map { $0.last?.content ?? "" }
+            XCTAssertTrue(prompts[0].contains("Nothing in the cart.") && prompts[0].contains("#add"), "the model is shown the page and its controls")
+            XCTAssertTrue(prompts[1].contains("did not work"), "a failed step is reported back")
+            XCTAssertTrue(prompts[3].contains("1 tea in the cart for Ada."), "the model sees what its steps really led to")
 
-        // An independent check reads the page afresh, with a picture, and an answer it does not support is not counted as done.
-        let claims = ScriptedModel([ModelReply(text: #"{"action": "done", "answer": "The cart holds three teas."}"#)])
-        let judge = ScriptedModel([ModelReply(text: #"{"supported": false, "reason": "The page says nothing is in the cart."}"#)])
-        let checked = try await Browse.run(workspace, page: "index.html", task: "Say what is in the cart.", model: claims, reviewer: judge, picture: true)
-        XCTAssertFalse(checked.completed)
-        XCTAssertEqual(checked.supported, false)
-        XCTAssertEqual(checked.review, "The page says nothing is in the cart.")
-        XCTAssertTrue(judge.seen.first?.last?.content.contains("Nothing in the cart.") ?? false, "the checker is shown the page as it is")
-        XCTAssertTrue(judge.seen.first?.last?.images?.first?.hasPrefix("data:image/png;base64,iVBOR") ?? false, "and a picture of it")
+            // An independent check reads the page afresh, with a picture, and an answer it does not support is not counted as done.
+            let claims = ScriptedModel([ModelReply(text: #"{"action": "done", "answer": "The cart holds three teas."}"#)])
+            let judge = ScriptedModel([ModelReply(text: #"{"supported": false, "reason": "The page says nothing is in the cart."}"#)])
+            let checked = try await Browse.run(workspace, page: "index.html", task: "Say what is in the cart.", model: claims, reviewer: judge, picture: true)
+            XCTAssertFalse(checked.completed)
+            XCTAssertEqual(checked.supported, false)
+            XCTAssertEqual(checked.review, "The page says nothing is in the cart.")
+            XCTAssertTrue(judge.seen.first?.last?.content.contains("Nothing in the cart.") ?? false, "the checker is shown the page as it is")
+            XCTAssertTrue(judge.seen.first?.last?.images?.first?.hasPrefix("data:image/png;base64,iVBOR") ?? false, "and a picture of it")
 
-        var lines: [String] = []
-        let code = await ScriptOperations.run(["browse", "--workspace", folder.path, "--prompt", "Is there a checkout?"], model: ScriptedModel([ModelReply(text: #"{"action": "fail", "answer": "There is no checkout on this page."}"#)])) { lines.append($0) }
-        XCTAssertEqual(code, 2)
-        XCTAssertTrue(lines.joined().contains("There is no checkout on this page."))
+            var lines: [String] = []
+            let code = await ScriptOperations.run(["browse", "--workspace", folder.path, "--prompt", "Is there a checkout?"], model: ScriptedModel([ModelReply(text: #"{"action": "fail", "answer": "There is no checkout on this page."}"#)])) { lines.append($0) }
+            XCTAssertEqual(code, 2)
+            XCTAssertTrue(lines.joined().contains("There is no checkout on this page."))
+        }
     }
 
     func testChatAttachesPicturesAndTheTextOfDocuments() async throws {

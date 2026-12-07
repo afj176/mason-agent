@@ -126,8 +126,23 @@ struct ChatView: View {
 
     /// The same composer as a session's: the message field, then +, Build/Ask (a chat only asks), a gap and Send.
     var composer: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine() }
+            composerBox
+        }
+        .frame(maxWidth: Size.thread)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 18)
+        // The message box takes the keyboard whenever a chat is shown. The short wait lets the pane finish appearing;
+        // asking for focus in the same pass as the switch is ignored.
+        .task(id: model.chatSelection) {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            focused = true
+        }
+    }
+
+    var composerBox: some View {
+        VStack(alignment: .leading, spacing: 0) {
             if !model.chatAttachments.isEmpty {
                 HStack(spacing: 6) {
                     ForEach(model.chatAttachments, id: \.name) { file in
@@ -173,15 +188,6 @@ struct ChatView: View {
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.seam, lineWidth: 1))
         .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
-        .frame(maxWidth: Size.thread)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 24).padding(.top, 12).padding(.bottom, 18)
-        // The message box takes the keyboard whenever a chat is shown. The short wait lets the pane finish appearing;
-        // asking for focus in the same pass as the switch is ignored.
-        .task(id: model.chatSelection) {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            focused = true
-        }
     }
 }
 

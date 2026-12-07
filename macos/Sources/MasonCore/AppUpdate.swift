@@ -67,10 +67,10 @@ public enum AppUpdate {
     /// Checks a downloaded file's SHA-256 against what GitHub and SHA256SUMS.txt publish. At least one must be published.
     public static func verify(_ asset: UpdateCheck.Asset, sha256 actual: String, sums: [String: String]?) throws {
         let listed = sums?[asset.name]
-        if sums != nil, listed == nil { throw MasonError("\(sumsName) does not list \(asset.name), so it was not installed.") }
-        guard asset.sha256 != nil || listed != nil else { throw MasonError("The release publishes no SHA-256 for \(asset.name), so it was not installed.") }
+        if sums != nil, listed == nil { throw MasonError("The release's list of files doesn't include \(asset.name), so it was not installed.") }
+        guard asset.sha256 != nil || listed != nil else { throw MasonError("This release gives no way to check \(asset.name), so it was not installed.") }
         for expected in [asset.sha256, listed].compactMap({ $0 }) where expected.lowercased() != actual.lowercased() {
-            throw MasonError("\(asset.name) did not match its published SHA-256, so it was discarded.")
+            throw MasonError("The download didn't match the published file, so it was discarded.")
         }
     }
 
@@ -130,14 +130,14 @@ public enum AppUpdate {
         let name = method == .replaceApp ? zipName(release.version) : packageName(release.version)
         guard let asset = release.asset(name) else { throw MasonError("Release \(release.version) has no \(name) to download.") }
         let sumsAsset = release.asset(sumsName)
-        guard asset.sha256 != nil || sumsAsset != nil else { throw MasonError("The release publishes no SHA-256 for \(asset.name), so it was not installed.") }
+        guard asset.sha256 != nil || sumsAsset != nil else { throw MasonError("This release gives no way to check \(asset.name), so it was not installed.") }
         let target = folder(home).appendingPathComponent(release.version)
         let files = FileManager.default
         try files.createDirectory(at: target, withIntermediateDirectories: true)
 
         var listed: [String: String]?
         if let sumsAsset, let url = URL(string: sumsAsset.url) {
-            guard sumsAsset.size <= 64 * 1024 else { throw MasonError("\(sumsName) is larger than expected.") }
+            guard sumsAsset.size <= 64 * 1024 else { throw MasonError("The release's list of files is larger than expected, so nothing was installed.") }
             let file = target.appendingPathComponent(sumsName)
             _ = try await fetch(url, file, sumsAsset.size) { _, _ in }
             listed = sums(String(decoding: try Data(contentsOf: file), as: UTF8.self))

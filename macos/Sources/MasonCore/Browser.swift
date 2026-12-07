@@ -290,11 +290,22 @@ public enum BrowserCheck {
             thread.start()
         }
 
+        private var over: Bool { stopped.lock(); defer { stopped.unlock() }; return isStopped }
+
+        /// Accepts one connection at a time until stopped. The listener is closed here, by this thread, once it has seen
+        /// the stop: closing it from `stop()` while this thread waits in accept does not wake it on macOS, and the number
+        /// could then be reused by the next check's listener, whose connections this stale thread would take and drop,
+        /// leaving that browser waiting until its deadline.
         private func serve() {
-            while true {
+            defer { close(listener) }
+            while !over {
+                // Wait at most a fifth of a second at a time, so a stop is noticed without relying on accept waking.
+                var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&waiting, 1, 200)
+                if ready < 0, errno != EINTR { return }
+                if ready <= 0 || over { continue }
                 let client = accept(listener, nil, nil)
-                if client < 0 { return }
-                stopped.lock(); let over = isStopped; stopped.unlock()
+                if client < 0 { if errno == EINTR || errno == EAGAIN || errno == ECONNABORTED { continue }; return }
                 if over { close(client); return }
                 handle(client)
                 close(client)
@@ -304,6 +315,8 @@ public enum BrowserCheck {
         private func handle(_ client: Int32) {
             var timeout = timeval(tv_sec: 5, tv_usec: 0)
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            // A browser that stops reading cannot hold the server in send either.
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var request = Data(), buffer = [UInt8](repeating: 0, count: 4096)
             while request.count < 16384, request.range(of: Data("\r\n\r\n".utf8)) == nil {
                 let count = recv(client, &buffer, buffer.count, 0)
@@ -352,10 +365,10 @@ public enum BrowserCheck {
             }
         }
 
+        /// Stops serving. The serving thread notices within a fifth of a second and closes the listener itself.
         func stop() {
             stopped.lock(); isStopped = true; stopped.unlock()
             shutdown(listener, Int32(SHUT_RDWR))
-            close(listener)
         }
     }
 

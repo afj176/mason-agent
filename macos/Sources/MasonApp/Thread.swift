@@ -395,12 +395,61 @@ struct ThreadComposer: View {
 
     var nothingToSend: Bool { model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (session.comments ?? []).isEmpty }
 
+    /// Beside the side panel the composer is the one-line box from the Review board.
+    var compact: Bool { model.showChanges && !newSession }
+
+    /// While the model loads, a message sent waits and goes when it is ready.
+    var holding: Bool { model.modelChip.isLoading || (model.heldMessage.map { !$0.chat } ?? false) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // While the model loads, a message sent waits and goes when it is ready; Cancel puts it back in the box.
-            if model.modelChip.isLoading || (model.heldMessage.map { !$0.chat } ?? false) {
-                HoldLine()
+        VStack(alignment: .leading, spacing: 8) {
+            if holding { HoldLine() }
+            Group {
+                if compact { oneLine } else { full }
             }
+            .background(Brand.surface, in: RoundedRectangle(cornerRadius: compact ? 12 : 14))
+            .overlay(RoundedRectangle(cornerRadius: compact ? 12 : 14).stroke(Brand.seam, lineWidth: 1))
+            .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
+        }
+        // The Notes tab and tray sit behind the request box, reaching up from its top edge.
+        .background(alignment: .top) {
+            if !newSession, !compact {
+                NotesDrawer(session: session).alignmentGuide(.top) { dimensions in dimensions[.bottom] - NotesDrawer.tuck }
+            }
+        }
+        .frame(maxWidth: compact ? .infinity : width)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, newSession ? 0 : compact ? 16 : 24).padding(.top, newSession ? 0 : compact ? 10 : 12).padding(.bottom, newSession ? 0 : compact ? 16 : 18)
+        .onAppear { focused = true }
+        .onChange(of: model.approval == nil) { _, answered in focused = answered }
+    }
+
+    /// One line: the message, the comments going with it, and Send.
+    var oneLine: some View {
+        HStack(spacing: 8) {
+            TextField("Ask for a change…", text: $model.draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: Size.chat))
+                .lineLimit(1...5)
+                .focused($focused)
+                .accessibilityLabel("Message")
+                .onKeyPress(.return) {
+                    if let pending = model.approval { model.answer(pending, allow: true); return .handled }
+                    return .ignored
+                }
+                .onKeyPress(.escape) {
+                    if let pending = model.approval { model.answer(pending, allow: false); return .handled }
+                    return .ignored
+                }
+            if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
+            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend) }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    /// The full composer: the message field, then +, Build/Ask, When Mason changes files, the context and Send.
+    var full: some View {
+        VStack(alignment: .leading, spacing: 0) {
             TextEditor(text: $model.draft)
                 .font(.system(size: Size.chat))
                 .focused($focused)
@@ -440,31 +489,16 @@ struct ThreadComposer: View {
             }
             .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
         }
-        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.seam, lineWidth: 1))
-        .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
-        // The Notes tab and tray sit behind the request box, reaching up from its top edge.
-        .background(alignment: .top) {
-            if !newSession {
-                NotesDrawer(session: session).alignmentGuide(.top) { dimensions in dimensions[.bottom] - NotesDrawer.tuck }
-            }
-        }
-        .frame(maxWidth: width)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, newSession ? 0 : 24).padding(.top, newSession ? 0 : 12).padding(.bottom, newSession ? 0 : 18)
-        .onAppear { focused = true }
-        .onChange(of: model.approval == nil) { _, answered in focused = answered }
     }
 }
 
-/// "Your message will send when the model is ready." with Cancel, at the top of a composer while the model loads.
-/// Cancel puts a held message back in the box and stops the load, as on Windows.
+/// "Your message will send when the model is ready." with Cancel, in a box of its own above the composer while the
+/// model loads (board 5, D). Cancel puts a held message back in the box and stops the load, as on Windows.
 struct HoldLine: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView().controlSize(.mini)
             Text(ModelChipState.holdLine).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
             Spacer(minLength: 6)
             Button("Cancel") {
@@ -474,7 +508,9 @@ struct HoldLine: View {
             .buttonStyle(ShellButtonStyle())
             .help("Keep the message in the box and stop loading the model")
         }
-        .padding(.horizontal, 12).padding(.top, 10)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
     }
 }
 
