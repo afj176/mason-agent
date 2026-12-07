@@ -65,6 +65,18 @@ final class ModelsPageTests: XCTestCase {
         XCTAssertNil(ModelPicks.sized(builds, graphics: 6 * gb))
     }
 
+    func testNeverBelowQ3KMAndNeverAPredictionHead() {
+        let low = [build("x-Q2_K.gguf", 5), build("x-UD-IQ2_XXS.gguf", 4), build("x-UD-IQ1_S.gguf", 3), build("x-IQ3_XS.gguf", 6), build("x-Q3_K_S.gguf", 6.5), build("mtp-x-Q8_0.gguf", 1), build("x-Q4_K_M.gguf", 20)]
+        XCTAssertNil(ModelPicks.sized(low, graphics: 12 * gb), "fits only at IQ1/IQ2/Q2/IQ3_XS/Q3_K_S: left out")
+        XCTAssertEqual(ModelPicks.sized(low + [build("x-IQ3_M.gguf", 7)], graphics: 12 * gb)?.file, "x-IQ3_M.gguf")
+        XCTAssertEqual(ModelPicks.sized(low + [build("x-UD-Q3_K_XL.gguf", 7.5)], graphics: 12 * gb)?.file, "x-UD-Q3_K_XL.gguf")
+        XCTAssertTrue(ModelPicks.tooLow("x-Q2_K_L.gguf"))
+        XCTAssertFalse(ModelPicks.tooLow("x-Q3_K_M.gguf"))
+        XCTAssertFalse(ModelPicks.tooLow("x-IQ3_M.gguf"))
+        XCTAssertFalse(ModelPicks.tooLow("x-MXFP4.gguf"))
+        XCTAssertTrue(ModelPicks.isPredictionHead("mtp-Qwen4-Q8_0.gguf"))
+    }
+
     func candidate(_ id: String, _ builds: [HubBuild], downloads: Int = 100, tools: Bool = true, thinking: Bool = false) -> PickCandidate {
         PickCandidate(repository(id, builds, tools: tools, thinking: thinking), downloads: downloads, lastModified: "2026-10-01T00:00:00.000Z")
     }

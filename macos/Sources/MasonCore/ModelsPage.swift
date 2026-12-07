@@ -442,12 +442,22 @@ public enum ModelPicks {
     public static let cacheHours = 24.0
 
     /// Best quality first; the largest of these that fits with a 16k context is the one sized for this computer.
-    static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M", "Q2_K"]
+    static let quality = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q3_K_L", "Q3_K_M", "IQ3_M"]
+
+    /// A build below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, IQ3_XXS/XS/S, Q3_K_S): never a pick.
+    public static func tooLow(_ file: String) -> Bool {
+        URL(fileURLWithPath: file).lastPathComponent.uppercased()
+            .range(of: #"(TQ1_|TQ2_|IQ1_|IQ2_|Q2_K|Q2_0|IQ3_XXS|IQ3_XS|IQ3_S\b|Q3_K_S\b)"#, options: .regularExpression) != nil
+    }
+
+    /// A prediction head (`mtp-*`) rides along with a model; it is not one.
+    public static func isPredictionHead(_ file: String) -> Bool { URL(fileURLWithPath: file).lastPathComponent.lowercased().hasPrefix("mtp-") }
 
     /// The build of a repository for this computer: the largest single-file build (by the quality order, else MXFP4
-    /// or F16 releases) that sits on the graphics card at 16k context; nil when none does.
+    /// or F16 releases) that sits on the graphics card at 16k context; nil when none does. Never below Q3_K_M / IQ3_M,
+    /// so a model that only fits at IQ1/IQ2/Q2 is left out.
     public static func sized(_ builds: [HubBuild], graphics: Int64) -> HubBuild? {
-        let models = builds.filter { !$0.isProjector }
+        let models = builds.filter { !$0.isProjector && !isPredictionHead($0.file) && !tooLow($0.file) }
         let fitting = models.filter { PickSizing.needed(weights: $0.bytes, context: 16384) <= graphics }
         for quant in quality { if let build = fitting.filter({ $0.quant == quant }).max(by: { $0.bytes < $1.bytes }) { return build } }
         return fitting.max { $0.bytes < $1.bytes }
