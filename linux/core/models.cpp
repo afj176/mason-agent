@@ -1061,8 +1061,10 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
     // With expand the listing returns only the fields named (plus the id), so every field read below is named, and
     // gguf brings parameters, context and the chat template into the list itself.
     const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf&expand%5B%5D=lastModified";
-    const std::string address = (starts_with(text, "task:") ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
-                                                             : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
+    // "author:unsloth" lists one publisher's GGUF repositories, most downloaded first (Models › Picks for this PC).
+    const std::string address = (starts_with(text, "task:")     ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
+                                 : starts_with(text, "author:") ? "models?author=" + url_encode(trim(text.substr(7))) + "&filter=gguf&sort=downloads&direction=-1&limit=20"
+                                                                : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
     const json list = hub_get(address, cancel);
     std::vector<HubModel> gguf, other;
     if (!list.is_array()) return gguf;

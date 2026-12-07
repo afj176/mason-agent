@@ -139,7 +139,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
     auto* table = parts::card();
     table->set_hexpand(true);
     table->set_valign(Gtk::Align::START);
-    const int widths[] = {-1, 130, 140, 130, 72, 120};
+    const int widths[] = {-1, 118, 132, 112, 64, 92};
     auto make_row = [&](std::initializer_list<const char*> classes) {
         auto* grid = Gtk::make_managed<Gtk::Grid>();
         grid->set_column_spacing(12);
@@ -187,6 +187,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         // Model: name and quantisation, then publisher · architecture · shape, or why llama.cpp can't load it.
         auto* name = column(2);
         name->set_hexpand(true);
+        name->set_size_request(190, -1);
         name->set_valign(Gtk::Align::CENTER);
         auto* top = row(6);
         const std::string quant = quant_in_name(fs::path(model.path).filename().string());
@@ -228,7 +229,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
             cell(label("—", {"mp-small-text", "mp-muted"}), 2);
         } else {
             const Placement where = place(need_at(profile ? *profile : MemoryProfile{}, weights, in_job(model_jobs, "search") ? 2048 : 16384), machine_);
-            cell(label(placement_text(where), {"mp-small-text", tone_class(placement_tone(where))}), 2);
+            cell(label(placement_text(where, machine_), {"mp-small-text", tone_class(placement_tone(where))}), 2);
         }
         const auto record = all.find(abilities::key_of_file(model.path));
         const ModelRecord* runs = record == all.end() ? nullptr : &record->second;
@@ -429,7 +430,7 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
     }
     for (Gtk::Widget* child = actions->get_first_child(); child; child = child->get_next_sibling()) child->add_css_class("mp-tall");
     auto* more = Gtk::make_managed<Gtk::MenuButton>();
-    more->set_label("⋯");
+    more->set_child(*Gtk::make_managed<Gtk::Label>("⋯"));
     more->add_css_class("mp-button");
     more->set_always_show_arrow(false);
     accessible(*more, "More");

@@ -796,7 +796,7 @@ void ModelsPage::job_picker(Gtk::Widget& anchor, const std::string& job) {
         auto* name = column(2);
         name->set_hexpand(true);
         name->append(*label(model.name, {"mp-strong"}));
-        name->append(*label(placement_text(where), {"mp-note", tone_class(placement_tone(where))}));
+        name->append(*label(placement_text(where, machine_), {"mp-note", tone_class(placement_tone(where))}));
         line->append(*name);
         const bool pages = job == "pages";
         line->append(*button(pages ? "Use for pages" : "Load", [this, model, pages, popover] {
@@ -1093,7 +1093,7 @@ void ModelsPage::build_picks(Gtk::Box& body) {
             }
         } else {
             card->append(*label("No release that declares tool calls fits this PC.", {"mp-muted"}));
-            auto* look = button("Look again", [this] { controller_.find_picks(); }, false, !busy);
+            auto* look = button("Look again", [this] { controller_.find_picks(true); }, false, !busy);
             look->set_halign(Gtk::Align::START);
             card->append(*look);
         }

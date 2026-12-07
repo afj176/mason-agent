@@ -1220,9 +1220,9 @@ private:
             {"/models info NUMBER", "What a model declares, the jobs it can take and its track record here"},
             {"/models all", "The list with vision companion files as rows of their own"},
             {"/models picks [NUMBER]", "Three picks sized to this PC and how your models did on Mason's coding test; a number downloads one"},
-            {"/models library [JOB]", "The models on this PC by job: code, pages, search or none"},
+            {"/models library [code|pages|search|other]", "The models on this PC by job"},
             {"/models test [NAME]", "Mason's coding test with the model in use, or the named one"},
-            {"/models connections", "The model servers running on this computer"},
+            {"/models connections [add URL]", "The model servers running on this computer; add one to use for code"},
             {"/models stop", "Stop the model this session started"},
             {"/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"},
             {"/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"},
@@ -1572,7 +1572,7 @@ private:
             else take_pick(static_cast<size_t>(std::max(0, std::atoi(argument.c_str()))));
         }
         else if (verb == "library") library(argument);
-        else if (verb == "connections") connections();
+        else if (verb == "connections") connections(argument);
         else if (verb == "test") coding_test(argument);
         else if (verb == "info") model_info(argument);
         else if (verb == "start") start_named(argument);
@@ -1745,7 +1745,7 @@ private:
         using namespace models_view;
         const Machine machine = read_machine();
         if (listed_.empty()) listed_ = scan_models();
-        const auto candidates = busy<std::vector<Candidate>>("Finding picks for this PC", [](const auto& progress, const CancelToken& cancel) { return find_candidates(8, progress, cancel); });
+        const auto candidates = busy<std::vector<Candidate>>("Finding picks for this PC", [this](const auto& progress, const CancelToken& cancel) { return load_candidates(progress, cancel, false, store_.home()); });
         std::map<std::string, std::string> architectures;
         for (const LocalModel& model : listed_) {
             if (model.startable() && !profile_of(model).architecture.empty()) architectures[model.path] = profile_of(model).architecture;
@@ -1820,7 +1820,7 @@ private:
     void library(const std::string& argument) {
         using namespace models_view;
         const std::string job = argument.empty() ? "all" : parse_job(argument);
-        if (job.empty()) throw Error("Use /models library, or /models library code, pages, search or none.");
+        if (job.empty()) throw Error("Use /models library, or /models library code, pages, search or other.");
         listed_ = scan_models();
         const Machine machine = read_machine();
         const std::map<std::string, ModelRecord> all = records::load(store_.home());
@@ -1851,7 +1851,7 @@ private:
             const char* fit_style = term::dim;
             if (!not_for_mason) {
                 const Placement where = place(need_at(profile, weights, searching ? 2048 : 16384), machine);
-                fits = placement_text(where);
+                fits = placement_text(where, machine);
                 fit_style = tone_style(placement_tone(where));
             }
             const auto record = all.find(abilities::key_of_file(model.path));
@@ -1867,8 +1867,23 @@ private:
         term::line(paint(term::dim, "  /models info NUMBER · /models start NUMBER · /models test NAME"));
     }
 
-    /// `/models connections`: the model servers running on this computer, by address.
-    void connections() {
+    /// `/models connections`: the model servers running on this computer, by address. `add URL [MODEL]` adds one and
+    /// uses it for code, like Engines › Add a server… in the app.
+    void connections(const std::string& argument) {
+        const std::vector<std::string> words = split(argument, ' ', false);
+        if (!words.empty()) {
+            if (to_lower(words[0]) != "add" || words.size() < 2) throw Error("Use /models connections, or /models connections add URL [MODEL].");
+            const std::string url = validated_endpoint(words[1]);
+            std::string name = words.size() > 2 ? words[2] : "";
+            if (name.empty()) {
+                const auto listed = OpenAIClient::models(url, "", 3);
+                if (!listed || listed->empty()) throw Error("Nothing answered at " + url + ".");
+                name = listed->front();
+            }
+            use(ModelEndpoint{url, name, ""}, name);
+            term::line(paint(term::green, "  ✓ ") + "Using " + name + paint(term::dim, " at " + url + " for code"));
+            return;
+        }
         const auto servers = busy<std::vector<RunningServer>>("Looking for running model servers", [](const auto&, const CancelToken&) { return detect_servers(); });
         term::line();
         term::line("  " + paint(term::bold, "Connections"));

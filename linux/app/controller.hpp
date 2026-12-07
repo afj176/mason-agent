@@ -304,7 +304,8 @@ public:
     /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
     std::vector<models_view::Candidate> pick_candidates;
     bool picks_searched = false;
-    void find_picks();
+    /// Cached for 24 hours; `again` reads Hugging Face anew (Look again).
+    void find_picks(bool again = false);
     /// The download that finished last, for `Ready · Use`.
     std::optional<FinishedDownload> finished_download;
     /// When the library was last scanned, and what changed: "nothing new", "1 new", "2 gone".

@@ -1774,9 +1774,9 @@ void Controller::fetch(const HubBuild& build, const HubRepository& from, bool us
 
 // ---- the Models page ---------------------------------------------------------------------------------------------
 
-void Controller::find_picks() {
-    model_task("Finding models for this PC…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
-        std::vector<models_view::Candidate> found = models_view::find_candidates(8, progress, cancel);
+void Controller::find_picks(bool again) {
+    model_task("Finding models for this PC…", [this, again](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        std::vector<models_view::Candidate> found = models_view::load_candidates(progress, cancel, again);
         return [this, found] {
             pick_candidates = found;
             picks_searched = true;

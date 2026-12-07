@@ -245,7 +245,8 @@ struct HubRepository {
 bool widely_used_publisher(const std::string& id);
 /// One repository's card as Hugging Face lists it: its task (pipeline_tag) and tags.
 json hub_card(const std::string& id, const CancelToken& cancel = nullptr);
-/// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict.
+/// Every matching repository, GGUF builds first. Nothing is filtered out; each result carries a verdict. "task:<task>"
+/// lists GGUF builds by declared task, "author:<publisher>" one publisher's GGUF repositories, most downloaded first.
 std::vector<HubModel> hub_search(const std::string& query, const CancelToken& cancel = nullptr);
 /// The repository's single-file GGUF builds with sizes and hashes, pinned to its current commit.
 HubRepository hub_inspect(const std::string& id, const CancelToken& cancel = nullptr);

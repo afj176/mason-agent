@@ -225,7 +225,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 panel->append(*none);
             }
             for (const HubBuild& build : repository.builds) {
-                if (build.is_projector()) continue;
+                if (build.is_projector() || draft_head(build)) continue;  // a prediction head is not a model
                 const bool is_best = best && *best == build.file;
                 auto* grid = make_row({"mp-row"});
                 if (is_best) grid->add_css_class("mp-best-row");
@@ -478,6 +478,7 @@ void ModelsPage::build_engines(Gtk::Box& body) {
                 refresh();
             }, false, !python_checking_);
             again->add_css_class("mp-tall");
+            actions->append(*spacer());
             actions->append(*again);
             grid->attach(*actions, 2, 0);
             card->append(*grid);
@@ -492,7 +493,7 @@ void ModelsPage::build_engines(Gtk::Box& body) {
         auto* head = section_head("Connections", "Model servers already running on this PC. Mason finds the common ones; only this computer can be reached.");
         head->append(*spacer());
         auto* add = Gtk::make_managed<Gtk::MenuButton>();
-        add->set_label("Add a server…");
+        add->set_child(*Gtk::make_managed<Gtk::Label>("Add a server…"));
         add->add_css_class("mp-button");
         add->set_always_show_arrow(false);
         add_server(*add);

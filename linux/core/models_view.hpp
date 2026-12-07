@@ -55,6 +55,8 @@ enum class Placement { Graphics, Split, TooLarge };
 Placement place(double need, const Machine& machine);
 /// "● On graphics card", "◐ Graphics + memory", "● Too large".
 std::string placement_text(Placement placement);
+/// The same for this PC: without a graphics card, a model that fits is "● In memory".
+std::string placement_text(Placement placement, const Machine& machine);
 /// good, tight or over, for the colour.
 Tone placement_tone(Placement placement);
 
@@ -144,15 +146,25 @@ struct Candidate {
     HubRepository repository;
     bool thinking = false;
     std::string architecture;
+    int64_t downloads = 0;
 };
 /// The candidate from a repository read with hub_inspect: what its entry declares (tool calls, thinking, architecture).
 /// Nothing when it doesn't declare tool calls or its card names another specialty.
 std::optional<Candidate> candidate_of(const HubRepository& repository);
-/// Asks Hugging Face for the most downloaded GGUF releases from widely used publishers, and reads up to `limit` that
-/// declare tool calls. `search` and `inspect` stand in for Hugging Face in tests.
-std::vector<Candidate> find_candidates(size_t limit, const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
+/// The publishers picks are read from: ggml-org, unsloth, bartowski, Qwen, lmstudio-community.
+const std::vector<std::string>& pick_publishers();
+/// Picks are read live, never from a hand-kept list: each publisher's 20 most downloaded GGUF repositories
+/// ("author:<publisher>"), the 30 with the most downloads updated in the last 12 months, then those whose chat
+/// template declares tool calls, each read in full for its files. `search` and `inspect` stand in for Hugging Face in
+/// tests; `now` is the time the 12 months count back from.
+std::vector<Candidate> find_candidates(const std::function<void(const std::string&)>& progress, const CancelToken& cancel,
                                        const std::function<std::vector<HubModel>(const std::string&)>& search = nullptr,
-                                       const std::function<HubRepository(const std::string&)>& inspect = nullptr);
+                                       const std::function<HubRepository(const std::string&)>& inspect = nullptr, std::time_t now = std::time(nullptr));
+/// The candidates read within the last 24 hours (picks-cache.json), or nothing.
+std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home = data_home(), std::time_t now = std::time(nullptr));
+void cache_candidates(const std::vector<Candidate>& candidates, const fs::path& home = data_home(), std::time_t now = std::time(nullptr));
+/// The cached candidates when fresh, else find_candidates and cache them. `again` skips the cache (Look again).
+std::vector<Candidate> load_candidates(const std::function<void(const std::string&)>& progress, const CancelToken& cancel, bool again = false, const fs::path& home = data_home());
 struct Pick {
     std::string kind;     ///< "QUICK", "BALANCED · RECOMMENDED", "MOST CAREFUL"
     std::string purpose;  ///< the one line under it
@@ -171,10 +183,14 @@ struct Pick {
 std::string quant_of(const HubBuild& build);
 /// One part of a model split across files (…-00001-of-00003.gguf).
 bool split_part(const HubBuild& build);
+/// A small draft head shipped beside the model for speculative decoding (mtp-…, eagle3-…, …-draft), not the model.
+bool draft_head(const HubBuild& build);
+/// Below Q3_K_M / IQ3_M (IQ1, IQ2, Q2, Q3_K_S, IQ3_XXS/XS/S): never a pick; a model that only fits that small is left out.
+bool too_coarse(const HubBuild& build);
 /// The largest single-file build (not a picture reader) that fits all on the card with a 16k context.
 std::optional<HubBuild> sized_build(const HubRepository& repository, double usable);
-/// Up to three picks: QUICK (the smallest that fits), BALANCED · RECOMMENDED (the largest with room for 32k), and MOST
-/// CAREFUL (the largest that fits at 16k). Each checklist adds the picture reader and the user's own record for the
+/// Up to three picks, each sized to this PC: QUICK (the smallest that fits), MOST CAREFUL (the largest that fits), and
+/// BALANCED · RECOMMENDED (the most downloaded in between; a family the user's own runs finished with moves up). Each checklist adds the picture reader and the user's own record for the
 /// same architecture; `speeds` are measured tok/s by weight size from the coding test.
 std::vector<Pick> choose_picks(const std::vector<Candidate>& candidates, const Machine& machine, const std::vector<LocalModel>& local,
                                const std::map<std::string, std::string>& architectures, const std::map<std::string, ModelRecord>& records,

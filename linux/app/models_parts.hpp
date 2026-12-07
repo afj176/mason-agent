@@ -59,6 +59,8 @@ inline void center_cells(Gtk::Grid& grid) {
         child->set_vexpand(true);
         child->set_valign(Gtk::Align::CENTER);
     }
+    // The cells' expand stops at the row, so the row keeps its own height in the table.
+    grid.set_vexpand(false);
 }
 
 /// A Change link that opens a picker: no arrow, like the other links.

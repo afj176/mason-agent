@@ -6279,9 +6279,13 @@ static void test_models_page_picks() {
     CHECK(sized_build(mid, usable_bytes(machine))->file == "Mid-Q8_0.gguf" && sized_build(big, usable_bytes(machine))->file == "Big-Q4_K_M.gguf");
     CHECK(!sized_build(big, usable_bytes(card_machine(12))));
     // A part of a split model is never picked by its size; quantisations outside the short list still get a name.
-    HubRepository split{"unsloth/Huge-GGUF", "main", "", false, {{"Q8_0/Huge-Q8_0-00001-of-00004.gguf", static_cast<int64_t>(2 * kGiB), ""}, {"Huge-UD-Q2_K_XL.gguf", static_cast<int64_t>(12 * kGiB), ""}}};
-    CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q2_K_XL.gguf");
-    CHECK(quant_of(split.builds[1]) == "UD-Q2_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
+    HubRepository split{"unsloth/Huge-GGUF", "main", "", false, {{"Q8_0/Huge-Q8_0-00001-of-00004.gguf", static_cast<int64_t>(2 * kGiB), ""}, {"Huge-UD-Q3_K_XL.gguf", static_cast<int64_t>(12 * kGiB), ""}}};
+    CHECK(too_coarse({"Big-UD-IQ1_M.gguf", 1, ""}) && too_coarse({"Big-IQ2_XXS.gguf", 1, ""}) && too_coarse({"Big-Q2_K.gguf", 1, ""}) && too_coarse({"Big-IQ3_XS.gguf", 1, ""}) && too_coarse({"Big-Q3_K_S.gguf", 1, ""}));
+    CHECK(!too_coarse({"Big-Q3_K_M.gguf", 1, ""}) && !too_coarse({"Big-IQ3_M.gguf", 1, ""}) && !too_coarse({"Big-UD-Q3_K_XL.gguf", 1, ""}) && !too_coarse({"Big-Q4_K_M.gguf", 1, ""}));
+    CHECK(!sized_build(HubRepository{"unsloth/Tiny-GGUF", "main", "", false, {{"Tiny-UD-IQ1_M.gguf", static_cast<int64_t>(4 * kGiB), ""}}}, usable_bytes(machine)));
+    CHECK(draft_head({"MTP/mtp-Big-Q8_0.gguf", 1, ""}) && draft_head({"eagle3-big-BF16.gguf", 1, ""}) && !draft_head({"Big-Q8_0.gguf", 1, ""}));
+    CHECK(split_part(split.builds[0]) && !split_part(split.builds[1]) && sized_build(split, usable_bytes(machine))->file == "Huge-UD-Q3_K_XL.gguf");
+    CHECK(quant_of(split.builds[1]) == "UD-Q3_K_XL" && quant_of({"Model-MXFP4_MOE.gguf", 1, ""}) == "MXFP4_MOE" && quant_of({"Model-Q4_K_M.gguf", 1, ""}) == "Q4_K_M" && quant_of({"model.gguf", 1, ""}).empty());
     CHECK(best_fit(mid, machine) == std::optional<std::string>("Mid-Q8_0.gguf") && !best_fit(big, card_machine(12)));
     // Fit sentences.
     CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 64k tokens");
@@ -6291,6 +6295,7 @@ static void test_models_page_picks() {
     Machine no_card;
     no_card.ram_total = 32 * kGiB;
     CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 128k tokens");
+    CHECK(placement_text(Placement::Graphics, no_card) == "● In memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
     CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
     CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 64k context");
     CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 64k context · about 41 tok/s");
@@ -6300,7 +6305,7 @@ static void test_models_page_picks() {
         const std::vector<FitRow> rows = fit_rows(profile, 16 * kGiB, machine);
         CHECK(rows.size() == 3 && rows[0].label == "8k" && rows[0].words == "fits" && rows[2].label == "128k" && rows[2].words == "spills to RAM");
     }
-    // The three picks: QUICK the smallest, BALANCED the largest with room for 32k, MOST CAREFUL the largest that fits.
+    // The three picks: QUICK the smallest that fits, MOST CAREFUL the largest, BALANCED the most downloaded in between.
     Candidate a{small, false, ""}, b{mid, true, "qwen3"}, c{big, false, ""};
     Sandbox box;
     const std::string here = (box.base / "Small-Q4_K_M.gguf").string();
@@ -6319,20 +6324,61 @@ static void test_models_page_picks() {
         CHECK(picks[2].checklist[1] == (std::pair<bool, std::string>{false, "No picture reader"}));
     }
     CHECK(choose_picks({c}, card_machine(12), {}, {}, {}, "", {}).empty());
-    // Candidates: only GGUF releases from widely used publishers that declare tool calls are read.
+    {
+        // BALANCED is the most downloaded between the smallest and the largest; a family the user's runs finished with moves up.
+        auto sized = [](const std::string& id, double gib) { return HubRepository{id, "main", "", false, {{"M-Q4_K_M.gguf", static_cast<int64_t>(gib * kGiB), ""}}}; };
+        Candidate d{sized("unsloth/D-GGUF", 4), false, "", 10}, e{sized("unsloth/E-GGUF", 9), false, "llama", 100}, f{sized("unsloth/F-GGUF", 12), false, "gemma", 300}, g{sized("unsloth/G-GGUF", 19), false, "", 5};
+        std::vector<Pick> chosen = choose_picks({g, f, e, d}, machine, {}, {}, {}, "", {});
+        CHECK(chosen.size() == 3 && chosen[0].name == "D" && chosen[1].name == "F" && chosen[2].name == "G");
+        const std::vector<LocalModel> mine = {{"Mine", "/m/mine.gguf", 1, "test"}};
+        std::map<std::string, ModelRecord> mine_records;
+        mine_records["mine.gguf"].coding.runs = 4;
+        mine_records["mine.gguf"].coding.completed = 3;
+        chosen = choose_picks({g, f, e, d}, machine, mine, {{"/m/mine.gguf", "llama"}}, mine_records, "", {});
+        CHECK(chosen.size() == 3 && chosen[1].name == "E" && chosen[1].checklist.back() == (std::pair<bool, std::string>{true, "Same family as your llama models: 3 of 4 runs finished"}));
+        chosen = choose_picks({f, d}, machine, {}, {}, {}, "", {});
+        CHECK(chosen.size() == 2 && chosen[0].kind == "QUICK" && chosen[0].name == "D" && chosen[1].kind == "BALANCED · RECOMMENDED" && chosen[1].name == "F");
+        // Cached for 24 hours.
+        cache_candidates({e, f}, box.home, 1765022400);
+        const auto cached = cached_candidates(box.home, 1765022400 + 3600);
+        CHECK(cached && cached->size() == 2 && (*cached)[1].repository.id == "unsloth/F-GGUF" && (*cached)[1].downloads == 300 && (*cached)[1].repository.builds.size() == 1 && (*cached)[0].architecture == "llama");
+        CHECK(!cached_candidates(box.home, 1765022400 + 25 * 3600));
+    }
+    // Candidates are read live: each publisher's GGUF list, the 30 most downloaded changed in the last 12 months, and
+    // of those only the ones whose chat template declares tool calls.
     const json tools_entry = json::parse(R"({"gguf":{"chat_template":"{% if tools %}{{ tools }}{% endif %}"}})");
-    std::vector<std::string> inspected;
-    const std::vector<Candidate> found = find_candidates(5, nullptr, make_cancel(), [&](const std::string&) {
-        return std::vector<HubModel>{{"unsloth/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}, {"someone/Coder-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry},
-                                     {"bartowski/Plain-GGUF", 10, 0, {"gguf"}, "text-generation", false, json::parse(R"({"gguf":{"chat_template":"{{ bos_token }}"}})")},
-                                     {"Qwen/Coder-abliterated-GGUF", 10, 0, {"gguf"}, "text-generation", false, tools_entry}};
-    }, [&](const std::string& id) {
-        inspected.push_back(id);
-        HubRepository repository{id, "main", "", false, {{"Coder-Q4_K_M.gguf", static_cast<int64_t>(5 * kGiB), ""}}};
-        repository.entry = tools_entry;
-        return repository;
-    });
-    CHECK(found.size() == 1 && found[0].repository.id == "unsloth/Coder-GGUF" && inspected == std::vector<std::string>{"unsloth/Coder-GGUF"});
+    const json plain_entry = json::parse(R"({"gguf":{"chat_template":"{{ bos_token }}"}})");
+    const std::time_t today = 1765022400;  // 2025-12-06
+    for (const bool crowded : {false, true}) {
+        std::vector<std::string> asked, inspected;
+        const std::vector<Candidate> found = find_candidates(nullptr, make_cancel(), [&](const std::string& query) {
+            asked.push_back(query);
+            std::vector<HubModel> list;
+            if (query == "author:unsloth") {
+                list.push_back({"unsloth/Coder-GGUF", 500, 0, {"gguf"}, "text-generation", false, tools_entry, "2025-11-01T00:00:00.000Z"});
+                list.push_back({"unsloth/Old-GGUF", 900, 0, {"gguf"}, "text-generation", false, tools_entry, "2024-06-01T00:00:00.000Z"});
+                list.push_back({"unsloth/Plain-GGUF", 800, 0, {"gguf"}, "text-generation", false, plain_entry, "2025-10-01T00:00:00.000Z"});
+            }
+            if (query == "author:Qwen") list.push_back({"Qwen/Gated-GGUF", 700, 0, {"gguf"}, "text-generation", true, tools_entry, "2025-10-01T00:00:00.000Z"});
+            if (query == "author:bartowski") throw Error("Hugging Face did not answer.");
+            if (crowded && query == "author:lmstudio-community") {
+                for (int i = 0; i < 35; i++) list.push_back({"lmstudio-community/M" + std::to_string(i) + "-GGUF", 1000 + i, 0, {"gguf"}, "text-generation", false, tools_entry, "2025-12-01"});
+            }
+            return list;
+        }, [&](const std::string& id) {
+            inspected.push_back(id);
+            HubRepository repository{id, "main", "", false, {{"Coder-Q4_K_M.gguf", static_cast<int64_t>(5 * kGiB), ""}}};
+            repository.entry = tools_entry;
+            return repository;
+        }, today);
+        CHECK(asked == (std::vector<std::string>{"author:ggml-org", "author:unsloth", "author:bartowski", "author:Qwen", "author:lmstudio-community"}));
+        if (!crowded) {
+            CHECK(found.size() == 1 && found[0].repository.id == "unsloth/Coder-GGUF" && found[0].downloads == 500 && inspected == std::vector<std::string>{"unsloth/Coder-GGUF"});
+        } else {
+            CHECK(found.size() == 30 && found[0].repository.id == "lmstudio-community/M34-GGUF" && inspected.size() == 30);
+            CHECK(std::none_of(found.begin(), found.end(), [](const Candidate& item) { return item.repository.id == "unsloth/Coder-GGUF"; }));
+        }
+    }
     // Discover's facts, counts and dates.
     CHECK(downloads_text(11200000) == "11.2M" && downloads_text(908000) == "908k" && downloads_text(4120) == "4,120");
     const std::time_t now = 1765022400;  // 2025-12-06 12:00 UTC
