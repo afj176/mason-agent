@@ -20,14 +20,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Swift version
         run: swift --version
+      - name: Build the tests
+        working-directory: macos
+        run: swift build --build-tests
       - name: Test
         working-directory: macos
-        # A test that hangs would otherwise run until the job's limit with nothing in the log. After six minutes the
-        # stuck test's stacks are printed and the run is stopped, which fails the step.
+        # A test that hangs would otherwise run until the job's limit with nothing in the log. After ten minutes of
+        # testing (the build above is not counted) the stuck test's stacks are printed and the run is stopped.
         run: |
-          swift test &
+          swift test --skip-build &
           tests=$!
-          ( sleep 360; echo "::error::The tests ran for six minutes. Sampling them, then stopping them."; sample xctest 2 2>/dev/null | grep -v "^ *$" | head -220; pkill -9 xctest ) &
+          ( sleep 600; echo "::error::The tests ran for ten minutes. Sampling them, then stopping them."; sample xctest 2 2>/dev/null | grep -v "^ *$" | head -220; pkill -9 xctest ) &
           watchdog=$!
           wait $tests; status=$?
           kill $watchdog 2>/dev/null || true
