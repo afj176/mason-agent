@@ -774,11 +774,11 @@ public enum DownloadsWords {
     public static let retry = "Retry", use = "Use", ready = "Ready"
 
     /// The header button: the running download's chip ("Downloading <name> · <n>%", "· +<k> more" with others
-    /// running or waiting), else "Downloads · <n> need attention", "Downloads · <n> paused" or "Ready · <name>";
+    /// running or waiting), else "Downloads · 1 needs attention" (or "<n> need attention"), "Downloads · <n> paused" or "Ready · <name>";
     /// nil when there is no download, and the button is hidden.
     public static func button(running: (name: String, fraction: Double)?, more: Int = 0, paused: Int, attention: Int, ready: String?) -> String? {
         if let running { return ModelsWords.downloadingChip(running.name, fraction: running.fraction) + (more > 0 ? " · +\(more) more" : "") }
-        if attention > 0 { return "Downloads · \(attention) need attention" }
+        if attention > 0 { return "Downloads · \(attention) \(attention == 1 ? "needs" : "need") attention" }
         if paused > 0 { return "Downloads · \(paused) paused" }
         if let ready { return "Ready · \(ready)" }
         return nil
