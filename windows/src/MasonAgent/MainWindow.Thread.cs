@@ -225,9 +225,10 @@ public sealed partial class MainWindow
 
     /// <summary>
     /// The new session screen (§2): the 88 px pose, "What should we build in &lt;project&gt;?", the request box (placed into
-    /// <paramref name="composerSlot"/> by the page) and three suggestions that fill it.
+    /// <paramref name="composerSlot"/> by the page) and three suggestions that fill it. The suggestions name a real file
+    /// of the project (<see cref="Mason.Code.CodeStarters.For"/>), the same words as on macOS and Linux.
     /// </summary>
-    static Grid NewSessionScreen(string project, ContentControl composerSlot, Action<string> fill)
+    static Grid NewSessionScreen(string project, string? workspace, ContentControl composerSlot, Action<string> fill)
     {
         var stack = new StackPanel { Spacing = 22, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(24, 0, 24, 80) };
         var pose = MascotImage(PoseListening, 88, "ready for your request"); pose.HorizontalAlignment = HorizontalAlignment.Center;
@@ -236,15 +237,10 @@ public sealed partial class MainWindow
         composerSlot.Width = 680; composerSlot.MaxWidth = 680; composerSlot.HorizontalAlignment = HorizontalAlignment.Center; composerSlot.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         stack.Children.Add(composerSlot);
         var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
-        foreach (var (label, prompt) in new[]
-        {
-            ("Map this project", "Give me a short map of this project: what it does, the main folders, and where to start reading."),
-            ("Find a safe first improvement", "Look through this project and suggest one small, low-risk improvement. Explain what you would change before editing anything."),
-            ("Explain how it builds and tests", "How is this project built and tested? List the commands you would use and what each one checks.")
-        })
+        foreach (var label in Mason.Code.CodeStarters.For(workspace))
         {
             var chip = new Button { Content = label, Style = Token("MasonToolButton"), CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 0, 12, 0) };
-            chip.Click += (_, _) => fill(prompt);
+            chip.Click += (_, _) => fill(label);
             AutomationProperties.SetName(chip, "Use prompt: " + label);
             chips.Children.Add(chip);
         }

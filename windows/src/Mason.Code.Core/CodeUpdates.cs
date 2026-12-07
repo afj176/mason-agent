@@ -28,7 +28,7 @@ public static partial class CodeUpdates
     public const string ReleasePages = "https://github.com/" + Repository + "/releases/";
     public const string DownloadPrefix = "https://github.com/" + Repository + "/releases/download/";
     public const string UserAgent = "MasonAgent-UpdateCheck";
-    public const string SettingNote = "Once a day, Mason asks GitHub for the latest release. Updates download from GitHub only when you choose Update or turn on automatic installs, and install only after their SHA-256 matches the release. Nothing about you or your projects is sent.";
+    public const string SettingNote = "Once a day, Mason asks GitHub for the latest release. Updates download from GitHub only when you choose Update or turn on automatic installs, and install only after they match the published files. Nothing about you or your projects is sent.";
     public static readonly TimeSpan Interval = TimeSpan.FromHours(24);
     /// <summary>No Mason download is larger than this; a bigger one is refused before it is written.</summary>
     public const long MaxAssetBytes = 1L << 30;

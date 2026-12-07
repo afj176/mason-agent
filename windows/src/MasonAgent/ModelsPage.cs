@@ -149,37 +149,42 @@ public static class ModelsPage
     public static PcFitKind Fit(ModelMemoryProfile? profile, long bytes, PcMemory pc) => Fit(t => NeededGiB(profile, t), bytes, pc);
     public static PcFitKind Fit(long bytes, PcMemory pc) => Fit(t => NeededGiB(bytes, t), bytes, pc);
 
-    /// <summary>The Library's Fits column.</summary>
-    public static string FitCell(PcFitKind fit, bool gpu = true) => fit switch
+    /// <summary>The one set of words for how a model fits this PC. In use, Picks, Library and Discover all start from it,
+    /// so the same model reads the same everywhere: "All on the graphics card", "Just fits", "Graphics + memory" (or
+    /// "System memory" with no graphics card reading), "Too large for this PC".</summary>
+    public static string FitWords(PcFitKind fit, bool gpu = true) => fit switch
     {
-        PcFitKind.OnGraphicsCard or PcFitKind.JustFits => "● On graphics card",
-        PcFitKind.GraphicsAndMemory => gpu ? "◐ Graphics + memory" : "◐ System memory",
-        PcFitKind.TooLarge => "● Too large",
-        PcFitKind.Tiny => "● Tiny",
-        _ => "—"
-    };
-    /// <summary>The fit sentence under a pick: "All on the graphics card, room for 64k tokens", "Just fits · keep the context
-    /// near 16k", "Graphics + memory · slower than all on the graphics card", "Too large for this PC".</summary>
-    public static string FitSentence(PcFitKind fit, int? room) => fit switch
-    {
-        PcFitKind.OnGraphicsCard or PcFitKind.Tiny => "All on the graphics card" + (room is { } r ? ", room for " + K(r) + " tokens" : ""),
-        PcFitKind.JustFits => "Just fits · keep the context near 16k",
-        PcFitKind.GraphicsAndMemory => "Graphics + memory · slower than all on the graphics card",
+        PcFitKind.OnGraphicsCard or PcFitKind.Tiny => "All on the graphics card",
+        PcFitKind.JustFits => "Just fits",
+        PcFitKind.GraphicsAndMemory => gpu ? "Graphics + memory" : "System memory",
         PcFitKind.TooLarge => "Too large for this PC",
         _ => "Fit is checked when it loads"
     };
-    /// <summary>A Discover file row: "● All on graphics card · 16k context · about 130 tok/s", "◐ Just fits · keep context
-    /// near 16k", "◐ Graphics + memory · about 40 tok/s", "● Too large for this PC".</summary>
+    /// <summary>The dot in front of the words: full when it is all on the card or too large, half when it is close or split.</summary>
+    static string FitDot(PcFitKind fit) => fit is PcFitKind.JustFits or PcFitKind.GraphicsAndMemory ? "◐ " : "● ";
+    /// <summary>The Library's Fits column: the dot and <see cref="FitWords"/>.</summary>
+    public static string FitCell(PcFitKind fit, bool gpu = true) => fit == PcFitKind.Unknown ? "—" : FitDot(fit) + FitWords(fit, gpu);
+    /// <summary>The fit sentence under a pick: "All on the graphics card, room for 64k tokens", "Just fits · keep the context
+    /// near 16k", "Graphics + memory · slower than all on the graphics card", "Too large for this PC".</summary>
+    public static string FitSentence(PcFitKind fit, int? room) => FitWords(fit) + fit switch
+    {
+        PcFitKind.OnGraphicsCard or PcFitKind.Tiny => room is { } r ? ", room for " + K(r) + " tokens" : "",
+        PcFitKind.JustFits => " · keep the context near 16k",
+        PcFitKind.GraphicsAndMemory => " · slower than all on the graphics card",
+        _ => ""
+    };
+    /// <summary>A Discover file row: "● All on the graphics card · 16k context · about 130 tok/s", "◐ Just fits · keep
+    /// context near 16k", "◐ Graphics + memory · about 40 tok/s", "● Too large for this PC".</summary>
     public static string FileFit(PcFitKind fit, int? room, double? tokensPerSecond)
     {
+        if (fit == PcFitKind.Unknown) return FitWords(fit);
         string speed = tokensPerSecond is > 0 ? " · about " + tokensPerSecond.Value.ToString("0", CultureInfo.InvariantCulture) + " tok/s" : "";
-        return fit switch
+        return FitCell(fit) + fit switch
         {
-            PcFitKind.OnGraphicsCard or PcFitKind.Tiny => "● All on graphics card" + (room is { } r ? " · " + K(r) + " context" : "") + speed,
-            PcFitKind.JustFits => "◐ Just fits · keep context near 16k",
-            PcFitKind.GraphicsAndMemory => "◐ Graphics + memory" + speed,
-            PcFitKind.TooLarge => "● Too large for this PC",
-            _ => "Fit is checked when it loads"
+            PcFitKind.OnGraphicsCard or PcFitKind.Tiny => (room is { } r ? " · " + K(r) + " context" : "") + speed,
+            PcFitKind.JustFits => " · keep context near 16k",
+            PcFitKind.GraphicsAndMemory => speed,
+            _ => ""
         };
     }
     /// <summary>A measured speed for a file of about this size on this PC (within a quarter of its size), else null.</summary>
