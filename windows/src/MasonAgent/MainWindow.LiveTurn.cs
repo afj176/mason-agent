@@ -17,7 +17,7 @@ public sealed partial class MainWindow
     /// <summary>How often the live views rebuilt a container (should stay 0 while streaming) and how many rows they made.</summary>
     internal static class LiveStats { public static int ThreadRebuilds, RowsCreated, TailRenders, Flushes; }
 
-    sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Action<Guid>? openActivity = null)
+    sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Func<Guid, (string Key, Func<FrameworkElement> Build)?>? detail = null, Func<bool>? full = null)
     {
         public StackPanel Panel { get; } = new() { Spacing = 14 };
         readonly Dictionary<int, Action<CodeLiveView>> rows = [];
@@ -97,14 +97,32 @@ public sealed partial class MainWindow
             Grid.SetColumn(label, 1); Grid.SetColumn(time, 2);
             grid.Children.Add(icon); grid.Children.Add(label); grid.Children.Add(time);
             FrameworkElement view = grid;
-            if (activity is { } id && openActivity != null)
+            // A step opens in place (steps-and-rewind.md §2); with full step details on, it starts open and follows the output.
+            var holder = new StackPanel();
+            FrameworkElement? shown = null; string shownKey = ""; bool? chosen = null;
+            void Refresh()
+            {
+                if (activity is not { } id || detail?.Invoke(id) is not { } next) return;
+                bool open = chosen ?? full?.Invoke() == true;
+                if (!open) { if (shown != null) shown.Visibility = Visibility.Collapsed; return; }
+                if (shown == null || shownKey != next.Key)
+                {
+                    var built = next.Build();
+                    if (shown != null) holder.Children[holder.Children.IndexOf(shown)] = built; else holder.Children.Add(built);
+                    shown = built; shownKey = next.Key;
+                }
+                shown.Visibility = Visibility.Visible;
+            }
+            if (activity is { } && detail != null)
             {
                 var button = new Button { Content = grid, Style = Token("MasonQuietButton"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(4, 2, 4, 2) };
-                button.Click += (_, _) => openActivity(id); view = button;
+                button.Click += (_, _) => { chosen = shown?.Visibility != Visibility.Visible; Refresh(); };
+                holder.Children.Add(button); view = holder;
             }
             bool wasDone = false; string lastLabel = "", lastTime = "";
             return (view, item =>
             {
+                if (detail != null && (chosen ?? full?.Invoke() == true)) Refresh();
                 if (item.Kind == CodeLiveKind.Ready && item.Done) { view.Visibility = Visibility.Collapsed; return; }
                 string words = item.Kind == CodeLiveKind.Ready ? "Getting ready" : item.Label;
                 if (words != lastLabel) { label.Text = words; lastLabel = words; AutomationProperties.SetName(view, words); }

@@ -668,3 +668,9 @@ public static class Mermaid
         return svg.Append("</svg>").ToString();
     }
 }
+
+/// <summary>What the chat and Ask prompts teach the model about drawable blocks (rich-replies.md).</summary>
+public static class RichReplies
+{
+    public const string Guide = "When a chart or diagram helps, draw it with a fenced block. A chart: ```chart with JSON {\"kind\":\"bar\",\"title\":\"Revenue by month\",\"x\":[\"Jan\",\"Feb\"],\"series\":[{\"name\":\"Revenue\",\"values\":[4200,5100]}],\"unit\":\"$\"}; kinds are bar, line, area, donut and number. A diagram: ```mermaid with a flowchart (flowchart LR or TD) or a sequenceDiagram. Put tables in Markdown. When code comes from a project file, name it on the fence: ```js path=src/app.js:18-22.";
+}

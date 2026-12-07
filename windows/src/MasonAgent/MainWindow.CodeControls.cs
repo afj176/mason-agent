@@ -42,7 +42,7 @@ public sealed partial class MainWindow
             var automatic = new ToggleSwitch { Header = "Automatic compaction", IsOn = session.AutomaticCompaction, IsEnabled = !running };
             automatic.Toggled += (_, _) => { session.AutomaticCompaction = automatic.IsOn; save(); };
             var compact = Button("Compact now", async (_, _) => { if (compactCodeContext != null) await compactCodeContext(); }); compact.IsEnabled = !running && session.Messages.Count > 0;
-            var body = Stack(Text("Coding context", 19), CodeNote("Checkpoints shorten model context. The full conversation, original requests, tool receipts, approvals and file snapshots remain in this session."), automatic, Row(compact, CodeLink("View full tool receipts", (_, _) => open("activity", ""))));
+            var body = Stack(Text("Coding context", 19), CodeNote("Checkpoints shorten model context. The full conversation, original requests, tool receipts, approvals and file snapshots remain in this session."), automatic, Row(compact));
             var active = CodeContext.Active(session);
             if (active == null) body.Children.Add(CodeNote("No verified checkpoint yet. Context is measured with the selected model's tokenizer before every action."));
             foreach (var checkpoint in session.Checkpoints.AsEnumerable().Reverse())
