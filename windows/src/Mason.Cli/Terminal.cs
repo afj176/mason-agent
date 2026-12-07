@@ -175,7 +175,7 @@ internal static class Term
     /// <summary>Clips to a display width, counting each UTF-16 unit as one column (sufficient for status and summaries).</summary>
     public static string Clip(string text, int width) => width < 2 || text.Length <= width ? text : text[..(width - 1)] + "…";
 
-    /// <summary>Renders Markdown for a terminal: fenced code, headings, bullets, bold and inline code. Unknown syntax is left as written.</summary>
+    /// <summary>Renders Markdown for a terminal: fenced code, headings, bullet and numbered lists, bold and inline code. Unknown syntax is left as written.</summary>
     public static IEnumerable<string> Markdown(string text)
     {
         bool code = false;
@@ -197,9 +197,10 @@ internal static class Term
                 continue;
             }
             string indent = line[..(line.Length - trimmed.Length)];
-            if (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed.StartsWith("* ", StringComparison.Ordinal))
+            if (Mason.Code.MarkdownList.TryItem(line, out int width, out var marker, out var item))
             {
-                yield return indent + Paint(Accent, "•") + " " + Inline(trimmed[2..]);
+                // Bullets and numbers as in the app: nested bullets change shape, numbers stay as written.
+                yield return indent + Paint(Accent, char.IsDigit(marker[0]) ? marker[..^1] + "." : Mason.Code.MarkdownList.Bullet(width / 2)) + " " + Inline(item);
                 continue;
             }
             yield return indent + Inline(trimmed);

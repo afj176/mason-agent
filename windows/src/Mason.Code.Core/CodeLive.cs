@@ -374,6 +374,77 @@ public static class CodeStreamText
     public static bool OpenTable(string tail) => tail.Split('\n').Count(l => l.Contains('|')) >= 1 && tail.Split('\n').Any(l => l.Contains("---", StringComparison.Ordinal) && l.Contains('|'));
 }
 
+/// <summary>One Markdown list item: its nesting depth, whether it is numbered, the marker to show and its text.</summary>
+public sealed record MarkdownListItem(int Depth, bool Ordered, string Marker, string Text);
+
+/// <summary>
+/// Markdown lists for the app and mason: bullets (-, *, +) and numbers (1. or 1)), nested by indent, with indented
+/// continuation lines and blank lines between items. Numbers are shown as written, so a list cut by streaming keeps
+/// its numbering.
+/// </summary>
+public static class MarkdownList
+{
+    static readonly System.Text.RegularExpressions.Regex Item = new(@"^([ \t]*)([-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$", System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly System.Text.RegularExpressions.Regex Rule = new(@"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$", System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+    static readonly string[] Bullets = ["•", "◦", "▪"];
+    static bool Fence(string line) => line.TrimStart().StartsWith("```", StringComparison.Ordinal);
+    /// <summary>Leading width, a tab counting as four spaces.</summary>
+    public static int Indent(string line) { int width = 0; foreach (char c in line) { if (c == ' ') width++; else if (c == '\t') width += 4; else break; } return width; }
+    /// <summary>Reads one list line: its indent, the marker as written (-, 1.) and its text. A rule (---, * * *) is not an item.</summary>
+    public static bool TryItem(string line, out int indent, out string marker, out string text)
+    {
+        line = line.TrimEnd('\r'); indent = 0; marker = text = "";
+        var match = Item.Match(line);
+        if (!match.Success || Rule.IsMatch(line)) return false;
+        indent = Indent(match.Groups[1].Value); marker = match.Groups[2].Value; text = match.Groups[3].Value.Trim(); return true;
+    }
+    public static bool IsItem(string line) => TryItem(line, out _, out _, out _);
+    /// <summary>The bullet for a depth: •, then ◦, then ▪.</summary>
+    public static string Bullet(int depth) => Bullets[depth % Bullets.Length];
+    /// <summary>The index just past the list starting at <paramref name="start"/>: items, indented continuation lines, and blank lines followed by another item.</summary>
+    public static int End(IReadOnlyList<string> lines, int start)
+    {
+        int i = start + 1;
+        while (i < lines.Count)
+        {
+            var line = lines[i];
+            if (Fence(line)) break;
+            if (line.Trim().Length == 0)
+            {
+                int next = i + 1; while (next < lines.Count && lines[next].Trim().Length == 0) next++;
+                if (next < lines.Count && !Fence(lines[next]) && (IsItem(lines[next]) || Indent(lines[next]) >= 2)) { i = next; continue; }
+                break;
+            }
+            if (IsItem(line) || Indent(line) >= 2) { i++; continue; }
+            break;
+        }
+        return i;
+    }
+    /// <summary>The items of a list block. A line that is not an item continues the item above it.</summary>
+    public static List<MarkdownListItem> Items(string text)
+    {
+        var items = new List<MarkdownListItem>(); var levels = new List<int>();
+        foreach (var raw in text.Replace("\r", "").Split('\n'))
+        {
+            if (raw.Trim().Length == 0) continue;
+            if (!TryItem(raw, out int indent, out var marker, out var body))
+            {
+                if (items.Count > 0) items[^1] = items[^1] with { Text = (items[^1].Text + " " + raw.Trim()).Trim() };
+                else items.Add(new(0, false, "", raw.Trim()));
+                continue;
+            }
+            if (levels.Count == 0 && indent >= 2) levels.Add(0);
+            // A level is kept while this item is not left of it; two or more columns further in starts a nested level.
+            while (levels.Count > 0 && indent + 1 < levels[^1]) levels.RemoveAt(levels.Count - 1);
+            if (levels.Count == 0 || indent >= levels[^1] + 2) levels.Add(indent);
+            int depth = Math.Min(levels.Count - 1, 5);
+            bool ordered = char.IsDigit(marker[0]);
+            items.Add(new(depth, ordered, ordered ? marker[..^1] + "." : Bullet(depth), body));
+        }
+        return items;
+    }
+}
+
 /// <summary>
 /// Reads JSON as it streams and reports string values by their key path ("message", "tool.name",
 /// "tool.arguments.path") as decoded pieces, so the agent's message shows while the model is still writing it.

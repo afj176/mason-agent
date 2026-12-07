@@ -24,6 +24,8 @@
     <Compile Include="../../src/MasonAgent/LlamaRuntime.cs" Link="LlamaRuntime.cs" />
     <Compile Include="../../src/MasonAgent/ModelMemory.cs" Link="ModelMemory.cs" />
     <Compile Include="../../src/MasonAgent/ChatLibrary.cs" Link="ChatLibrary.cs" />
+    <Compile Include="../../src/MasonAgent/ChatWorkspace.cs" Link="ChatWorkspace.cs" />
+    <Compile Include="../../src/MasonAgent/ChartModel.cs" Link="ChartModel.cs" />
     <Compile Include="../../src/MasonAgent/ChatCompaction.cs" Link="ChatCompaction.cs" />
     <Compile Include="../../src/MasonAgent/ChatRetention.cs" Link="ChatRetention.cs" />
     <Compile Include="../../src/MasonAgent/ChatTools.cs" Link="ChatTools.cs" />
