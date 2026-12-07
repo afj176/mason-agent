@@ -127,7 +127,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             var feedback = ChatCompletionFeedback.From(result, plan);
             if (feedback.State == "Complete") return new(text.ToString(), attempt, rejectedHash);
             var hash = CodeProtocol.Hash(Encoding.UTF8.GetBytes(text.ToString()));
-            if (attempt == 2) throw new InvalidDataException("The coding digest remained incomplete after two attempts. Rejected response SHA-256: " + hash + ". No checkpoint was committed.");
+            if (attempt == 2) throw new InvalidDataException("The model's summary of the work was still incomplete after two tries, so no checkpoint was saved.");
             rejectedHash = hash;
             request = request.Concat(new[] { new AiMessage("user", "The previous digest was incomplete and discarded. Retry using AT MOST 150 WORDS total. Only concise progress, key decisions, actual failures and the next concrete step. No code blocks, copied requirements or test output; the deterministic ledger retains requests and receipts. Do not invent completion.") }).ToArray();
         }

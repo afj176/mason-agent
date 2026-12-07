@@ -310,7 +310,7 @@ internal sealed partial class Interactive
         var assets = release.For(backend);
         if (assets == null) { Term.Line(Term.Paint(Term.Red, "  Release " + release.Tag + " has no Windows x64 build.")); return null; }
         Term.Line($"  llama.cpp {release.Tag} · {LlamaRuntime.BackendLabel(backend)} · {HubFormat.Size(assets.Sum(a => a.Size))}");
-        Term.Line(Term.Paint(Term.Dim, "  From the official ggml-org release on GitHub, SHA-256 verified, installed under " + LlamaRuntime.ManagedRoot));
+        Term.Line(Term.Paint(Term.Dim, "  From the official ggml-org release on GitHub, checked against the release, installed under " + LlamaRuntime.ManagedRoot));
         if (!Confirm("Download and install it?")) return null;
         string installed = await Busy("Installing llama.cpp", (ct, progress) => LlamaRuntime.Install(http, release, backend, progress, ct));
         string server = Path.GetFileName(installed).Equals("llama-server.exe", StringComparison.OrdinalIgnoreCase) ? installed : Path.Combine(installed, "llama-server.exe");
@@ -498,7 +498,7 @@ internal sealed partial class Interactive
         }
         if (CodeUpdates.SetupAsset(state) is not { } setup) { Term.Line(Term.Paint(Term.Yellow, $"  Mason {latest} has no Windows installer yet. Its release page: {state.Url}")); return true; }
         if (Mutex.TryOpenExisting(@"Local\MasonAgent.Desktop.App", out var open)) { open.Dispose(); Term.Line(Term.Paint(Term.Yellow, "  Mason Agent is open. Close it first (or update from its sidebar card), then run /update install again.")); return true; }
-        Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", SHA-256 checked"));
+        Term.Line($"  Mason {latest} · {setup.Name} · {setup.Size / 1048576d:0} MB" + Term.Paint(Term.Dim, " · from github.com/" + CodeUpdates.Repository + ", checked against the release"));
         if (!Confirm("Download and install it? This session ends while it installs.")) return true;
         string path;
         try
@@ -510,7 +510,7 @@ internal sealed partial class Interactive
             Term.Line(Term.Paint(Term.Red, "  ✗ Couldn't update. ") + error.Message + Term.Paint(Term.Dim, "  Download page: " + state.Url));
             return true;
         }
-        Term.Line(Term.Paint(Term.Green, "  ✓ Verified") + Term.Paint(Term.Dim, " · SHA-256 matches the release"));
+        Term.Line(Term.Paint(Term.Green, "  ✓ Verified") + Term.Paint(Term.Dim, " · matches the release"));
         try { StopAllModels(); CodeUpdates.StartInstaller(host, path, Environment.ProcessId, relaunch: null); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
