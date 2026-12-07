@@ -14,13 +14,19 @@ namespace mason::app {
 /// Draws a closed table block, or returns nullptr to show it as text.
 using TableRenderer = std::function<Gtk::Widget*(const std::string& table)>;
 
+/// A closed table as a grid with a chart of each numeric column, the same in a session's thread and in Chat; nullptr
+/// when the text is not a table after all.
+Gtk::Widget* table_grid(const std::string& text);
+/// A list block as rows: a marker (•, ◦, ▪ or the item's number) and its wrapped text, nested items indented.
+Gtk::Widget* list_widget(const std::string& text);
+
 /// One block of an answer: prose, a heading, a list, a fenced code block or a table.
-Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = nullptr);
+Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table = table_grid);
 
 /// Markdown that grows: closed blocks are made once and never touched again; only the open tail is updated.
 class StreamingText {
 public:
-    explicit StreamingText(TableRenderer table = nullptr);
+    explicit StreamingText(TableRenderer table = table_grid);
     Gtk::Box& widget() { return *box_; }
     /// Shows `text`. It must start with what was shown before (text only grows). `final` closes the last block.
     void set(const std::string& text, bool final);
@@ -40,7 +46,7 @@ private:
 class LiveView {
 public:
     /// `line`: show the activity line under the last item (a running turn). `table` draws closed tables.
-    explicit LiveView(bool line, TableRenderer table = nullptr);
+    explicit LiveView(bool line, TableRenderer table = table_grid);
     Gtk::Box& widget() { return *box_; }
     /// Adds rows for new items and updates the ones whose version moved. Returns true when a row was added.
     bool update(live::Turn& turn);

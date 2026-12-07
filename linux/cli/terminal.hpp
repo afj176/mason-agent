@@ -337,9 +337,21 @@ inline std::vector<std::string> markdown(const std::string& text) {
             lines.push_back(paint(std::string(bold) + accent, mason::trim(trimmed.substr(trimmed.find_first_not_of('#') == std::string::npos ? trimmed.size() : trimmed.find_first_not_of('#')))));
             continue;
         }
-        const std::string indent = raw_line.substr(0, raw_line.find_first_not_of(' ') == std::string::npos ? 0 : raw_line.find_first_not_of(' '));
-        if (mason::starts_with(trimmed, "- ") || mason::starts_with(trimmed, "* ")) lines.push_back(indent + paint(accent, "•") + " " + inline_markdown(trimmed.substr(2)));
-        else lines.push_back(indent + inline_markdown(trimmed));
+        const std::string indent = raw_line.substr(0, raw_line.find_first_not_of(" \t") == std::string::npos ? 0 : raw_line.find_first_not_of(" \t"));
+        const size_t depth = mason::replace_all(indent, "\t", "    ").size();
+        if (mason::starts_with(trimmed, "- ") || mason::starts_with(trimmed, "* ") || mason::starts_with(trimmed, "+ ")) {
+            // A nested item gets a hollow bullet, deeper ones a square, as in the app.
+            const char* const bullet = depth < 2 ? "\u2022" : depth < 4 ? "\u25e6" : "\u25aa";
+            lines.push_back(std::string(depth, ' ') + paint(accent, bullet) + " " + inline_markdown(mason::trim(trimmed.substr(2))));
+            continue;
+        }
+        size_t digits = 0;
+        while (digits < trimmed.size() && trimmed[digits] >= '0' && trimmed[digits] <= '9') digits++;
+        if (digits > 0 && digits + 1 < trimmed.size() && (trimmed[digits] == '.' || trimmed[digits] == ')') && trimmed[digits + 1] == ' ') {
+            lines.push_back(std::string(depth, ' ') + paint(accent, trimmed.substr(0, digits) + ".") + " " + inline_markdown(mason::trim(trimmed.substr(digits + 2))));
+            continue;
+        }
+        lines.push_back(indent + inline_markdown(trimmed));
     }
     return lines;
 }

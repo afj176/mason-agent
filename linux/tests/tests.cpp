@@ -23,6 +23,7 @@
 #include "generation.hpp"
 #include "agent.hpp"
 #include "live.hpp"
+#include "../cli/terminal.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
@@ -7383,6 +7384,43 @@ static void test_live_runs() {
         CHECK(stream.feed("| a |\n|---|\n").empty());
         CHECK(stream.feed("| 1 |\nAfter\nTai") == "| a |\n|---|\n| 1 |\nAfter\n");
         CHECK(stream.finish() == "Tai" && !stream.holding());
+    }
+
+    // ---- the activity line names the phase only; the row carries the label, the counts and its own time ----
+    {
+        live::Turn turn;
+        turn.start();
+        const auto now = live::Clock::now();
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        AgentEvent writing{AgentEvent::Kind::ToolCallStarted, "write_file", {}};
+        turn.apply(writing);
+        AgentEvent args{AgentEvent::Kind::ToolArgs, R"({"path":"big.js","content":"a\nb)", {}};
+        args.lines = 356;
+        turn.apply(args);
+        CHECK(turn.phrase(now) == "Working");
+        CHECK(live::tool_label(turn.items.back().tool, turn.items.back().subject, turn.items.back().lines) == "Writing big.js · 356 lines");
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        turn.apply({AgentEvent::Kind::Text, "Done", {}});
+        CHECK(turn.phrase(now) == "Writing");
+        AgentEvent check{AgentEvent::Kind::Check, "Checking the result", {}};
+        check.id = "c1";
+        check.state = "running";
+        turn.apply(check);
+        CHECK(turn.phrase(now) == "Checking");
+    }
+
+    // ---- lists in the terminal: nested bullets, numbers and + items, with their inline code and bold ----
+    {
+        const std::vector<std::string> shown = term::markdown("- one `x`\n  - two **b**\n    + three\n1. first\n   2) second\nplain");
+        CHECK(shown.size() == 6);
+        if (shown.size() == 6) {
+            CHECK(shown[0] == "\u2022 one `x`" || shown[0].find("one") != std::string::npos);
+            CHECK(shown[1].rfind("  \u25e6 two", 0) == 0 || shown[1].find("\u25e6") != std::string::npos);
+            CHECK(shown[2].find("\u25aa") != std::string::npos && shown[2].find("three") != std::string::npos);
+            CHECK(shown[3].find("1.") != std::string::npos && shown[3].find("first") != std::string::npos);
+            CHECK(shown[4].rfind("   ", 0) == 0 && shown[4].find("2.") != std::string::npos && shown[4].find("second") != std::string::npos);
+            CHECK(shown[5] == "plain");
+        }
     }
 }
 

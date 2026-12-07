@@ -32,10 +32,7 @@ Gtk::Label* request_bubble(const std::string& text) {
 }
 
 /// A closed table in an answer, as a grid with a chart of each numeric column.
-Gtk::Widget* chat_tables(const std::string& text) {
-    const std::vector<TableData> found = tables::find(text);
-    return found.empty() ? nullptr : table_card(found.front());
-}
+Gtk::Widget* chat_tables(const std::string& text) { return table_grid(text); }
 
 /// A message with attached files shows the file names, not their whole content.
 std::string shown(const std::string& content) {
