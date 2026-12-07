@@ -11,23 +11,23 @@ struct SidePanel: View {
     let session: Session
 
     var changedCount: Int { ActivityScenes.sessionChanges(session).count }
+    var filter: ChangesFilter { model.changesFilter ?? ChangesFilter.preferred(session) }
 
     var body: some View {
-        let calls = model.runningHere ? session.activities + model.liveActivities : session.activities
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 tab(changedCount > 0 ? "Changes \(changedCount)" : "Changes", "changes")
                 tab("Preview", "website")
                 tab("Files", "files")
-                if ["moments", "moment"].contains(model.panel) { tab("Moments", "moments") }
                 if model.panel == "plan" { tab("Plan", "plan") }
                 if model.panel == "commit" { tab("Commit", "commit") }
                 Spacer(minLength: 8)
                 if model.panel == "changes", changedCount > 0 {
-                    Button("Undo all") { model.undoAllFiles() }
-                        .buttonStyle(ShellButtonStyle(height: Size.toolbarControl, size: 13)).disabled(model.running)
-                    Button("Keep all") { model.keepAllFiles() }
-                        .buttonStyle(ShellButtonStyle(primary: true, height: Size.toolbarControl, size: 13)).disabled(model.running)
+                    // The header buttons follow the filter: "Undo these" / "Keep these" for This run.
+                    Button(filter.undoTitle) { filter == .thisRun ? model.undoFiles(ChangesFilter.latestPaths(session)) : model.undoAllFiles() }
+                        .buttonStyle(ShellButtonStyle(height: Size.toolbarControl, size: 13)).disabled(model.running || filter == .notCommitted)
+                    Button(filter.keepTitle) { filter == .thisRun ? model.keepFiles(ChangesFilter.latestPaths(session)) : model.keepAllFiles() }
+                        .buttonStyle(ShellButtonStyle(primary: true, height: Size.toolbarControl, size: 13)).disabled(model.running || filter == .notCommitted)
                 }
                 Button { model.showChanges = false } label: {
                     Image(systemName: "xmark").font(.system(size: 12)).foregroundStyle(Brand.muted)
@@ -45,8 +45,7 @@ struct SidePanel: View {
                 case "files": FilesPanel(session: session)
                 case "plan": MilestonesView(session: session)
                 case "commit": CommitPanel(session: session)
-                case "moment": MomentDetail(session: session, calls: calls)
-                default: MomentsFeed(session: session, calls: calls)
+                default: ChangesReview(session: session)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -55,7 +54,7 @@ struct SidePanel: View {
     }
 
     func tab(_ title: String, _ key: String) -> some View {
-        let on = model.panel == key || (key == "moments" && model.panel == "moment")
+        let on = model.panel == key
         return Button { model.panel = key } label: {
             Text(title)
                 .font(.system(size: Size.ui, weight: on ? .medium : .regular))
@@ -70,44 +69,69 @@ struct SidePanel: View {
     }
 }
 
-/// Changes: the file list (220 points) and the chosen file's diff.
+/// Changes (board S2): This run · Whole session · Not committed with its caption, the file list (220 points) with what
+/// the filter leaves out, and the chosen file's diff.
 struct ChangesReview: View {
     @EnvironmentObject var model: AppModel
     let session: Session
-    @State private var files: [Keeping.File] = []
+    /// Every file the session changed.
+    @State private var all: [Keeping.File] = []
+    /// Git's not-committed files, or nil when the project is not a Git repository.
+    @State private var uncommitted: [Keeping.File]?
 
     var key: String { "\(session.id)-\(model.reviewRevision)-\(session.updated.timeIntervalSince1970)-\(session.turns.count)-\(session.decisions?.count ?? 0)" }
+    var filter: ChangesFilter {
+        let chosen = model.changesFilter ?? ChangesFilter.preferred(session)
+        return chosen == .notCommitted && uncommitted == nil ? .wholeSession : chosen
+    }
+    var files: [Keeping.File] {
+        filter == .notCommitted ? (uncommitted ?? []) : ChangesFilter.files(all, filter: filter, session: session)
+    }
     var chosen: Keeping.File? { files.first { $0.path == model.reviewPath } ?? files.first }
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 1) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(files, id: \.path) { file in fileRow(file) }
-                    }
-                }
-                .scrollIndicators(.never)
-                Text(files.isEmpty ? "Files this session changes appear here." : Keeping.tally(files))
-                    .font(.system(size: 11.5)).foregroundStyle(Brand.muted).lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(8)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                FilterSegments(options: ChangesFilter.offered(git: uncommitted != nil), chosen: filter, title: \.title) { model.changesFilter = $0 }
+                Text(ChangesFilter.caption(session, filter: filter, count: files.count))
+                    .font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
             }
-            .padding(8)
-            .frame(width: 220)
-            .frame(maxHeight: .infinity, alignment: .top)
-            Rectangle().fill(Brand.seam.opacity(0.6)).frame(width: 1)
-            if let file = chosen {
-                FileReview(session: session, file: file, next: { step($0) }).id(file.path + key)
-            } else {
-                Text("No changes yet.").font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .overlay(alignment: .bottom) { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(files, id: \.path) { file in fileRow(file) }
+                        }
+                    }
+                    .scrollIndicators(.never)
+                    Text(ChangesFilter.footer(session, filter: filter, all: filter == .notCommitted ? files : all, shown: files))
+                        .font(.system(size: 11.5)).foregroundStyle(Brand.muted).lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                }
+                .padding(8)
+                .frame(width: 220)
+                .frame(maxHeight: .infinity, alignment: .top)
+                Rectangle().fill(Brand.seam.opacity(0.6)).frame(width: 1)
+                if let file = chosen {
+                    FileReview(session: session, file: file, next: { step($0) }, ours: all.contains { $0.path == file.path }).id(file.path + key + filter.rawValue)
+                } else {
+                    Text("No changes yet.").font(.system(size: Size.ui)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
-        .task(id: key) { load() }
+        .task(id: key) { await load() }
+        .onChange(of: session.turns.count) { model.changesFilter = nil }
     }
 
-    func load() {
-        files = Keeping.files(session, workspace: try? Workspace(path: session.workspace))
+    func load() async {
+        let workspace = try? Workspace(path: session.workspace)
+        all = Keeping.files(session, workspace: workspace)
+        if let workspace { uncommitted = await ChangesFilter.uncommitted(session, files: all, workspace: workspace) } else { uncommitted = nil }
         if let path = model.reviewPath, !files.contains(where: { $0.path == path }) { model.reviewPath = nil }
     }
 
@@ -159,6 +183,8 @@ struct FileReview: View {
     let session: Session
     let file: Keeping.File
     let next: (Int) -> Void
+    /// False for a file Git sees as not committed that this session did not change: there is nothing to keep or undo.
+    var ours = true
     @State private var commenting: Int?
     @State private var note = ""
     @FocusState private var focused: Bool
@@ -173,8 +199,8 @@ struct FileReview: View {
                 Text((file.path as NSString).lastPathComponent).font(.system(size: Size.ui, weight: .medium)).lineLimit(1).truncationMode(.middle).help(file.path)
                 Text(file.created ? "new file" : file.deleted ? "deleted" : "changed").font(.system(size: 12)).foregroundStyle(Brand.muted)
                 Spacer(minLength: 6)
-                Button("Undo file") { model.undoFile(file.path) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.running || file.state == .undone)
-                Button("Keep file") { model.keepFile(file.path) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.running || file.state != .open)
+                Button("Undo file") { model.undoFile(file.path) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.running || file.state == .undone || !ours)
+                Button("Keep file") { model.keepFile(file.path) }.buttonStyle(ShellButtonStyle(height: 26)).disabled(model.running || file.state != .open || !ours)
                     .keyboardShortcut(.return, modifiers: .control)
                 Button("Open ↗") { open() }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Brand.muted).disabled(file.state == .undone && file.created)
                     .help("Open in the app that edits this kind of file")

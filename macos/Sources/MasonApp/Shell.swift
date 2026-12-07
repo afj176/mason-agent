@@ -499,21 +499,27 @@ struct SessionHeader: View {
     /// Everything else a session can do, so nothing from the earlier window is out of reach.
     var more: some View {
         Menu {
+            // Rename · Notes · — · Show full step details · — · Session settings · Delete session
+            // (docs/design/steps-and-rewind.md §2); the session's other tools sit in one submenu so none is out of reach.
             Button("Rename…") { newTitle = session.title; renaming = true }
-            Divider()
-            Button("Moments History") { model.showActivity(nil) }
-            Button("Plan") { model.panel = "plan"; model.showChanges = true }
-            Button("Files") { model.panel = "files"; model.showChanges = true }
-            Button("Commit…") { model.openCommit() }
             Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }
             Divider()
-            Button("Have the Model Review the Changes") { model.reviewChanges() }.disabled(model.running || model.reviewing)
-            Button("Undo Last Request's Edits") { model.undo() }.disabled(model.running)
-            Button("Redo Last Request's Edits") { model.undo(redo: true) }.disabled(model.running)
-            Button("Compact Conversation") { model.compact() }.disabled(model.running)
+            Toggle("Show Full Step Details", isOn: $model.fullStepDetails)
+                .help("Opens every step with its full output, as it happens. Off: one line each.")
             Divider()
-            Button("Export Session…") { model.exportSession(session, sanitize: false) }
-            Button("Settings…") { openSettings() }
+            Button("Session Settings…") { openSettings() }
+            Menu("Session Tools") {
+                Button("Plan") { model.panel = "plan"; model.showChanges = true }
+                Button("Files") { model.panel = "files"; model.showChanges = true }
+                Button("Commit…") { model.openCommit() }
+                Divider()
+                Button("Have the Model Review the Changes") { model.reviewChanges() }.disabled(model.running || model.reviewing)
+                Button("Undo Last Request's Edits") { model.undo() }.disabled(model.running)
+                Button("Redo Last Request's Edits") { model.undo(redo: true) }.disabled(model.running)
+                Button("Compact Conversation") { model.compact() }.disabled(model.running)
+                Divider()
+                Button("Export Session…") { model.exportSession(session, sanitize: false) }
+            }
             Divider()
             Button("Delete Session…", role: .destructive) { confirmDelete = true }
         } label: {

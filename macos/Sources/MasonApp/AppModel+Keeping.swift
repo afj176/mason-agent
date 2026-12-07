@@ -21,6 +21,24 @@ extension AppModel {
     func keepAllFiles() { keeping { try Keeping.keepAll(&$0, store: $1) } }
     func undoFile(_ path: String) { keeping { try Keeping.undo(&$0, path: path, store: $1) } }
     func undoAllFiles() { keeping { try Keeping.undoAll(&$0, store: $1) } }
+    /// Keep these / Undo these: the files the latest run changed (docs/design/steps-and-rewind.md §3).
+    func keepFiles(_ paths: Set<String>) { keeping { try Keeping.keep(&$0, paths: paths, store: $1) } }
+    func undoFiles(_ paths: Set<String>) { keeping { try Keeping.undo(&$0, paths: paths, store: $1) } }
+
+    /// Rewind to here (docs/design/steps-and-rewind.md §4): files, conversation or both go back to before `turn`, and
+    /// the request goes back in the box. Refused while a run goes.
+    func rewind(to turn: Turn, choice: RewindChoice) {
+        guard var current = session, let store, !running, let index = current.turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        do {
+            let result = try Rewind.apply(&current, turn: index, choice: choice, store: store)
+            replace(current)
+            reviewRevision += 1
+            if choice != .conversation, !result.restored.isEmpty { restoredAt = Date() }
+            if choice != .files { draft = result.request }
+            notice = Rewind.summary(result, choice: choice)
+        } catch { notice = describe(error) }
+        rewinding = nil
+    }
     func undoPart(_ path: String, _ hunk: Keeping.Hunk) { keeping { try Keeping.undoPart(&$0, path: path, hunk: hunk, store: $1) } }
 
     /// The result card's Undo run: everything one request changed goes back.
@@ -64,7 +82,7 @@ extension AppModel {
 
     /// Opens the side panel on Preview, on a page when one is named.
     func openPreview(_ page: String? = nil) {
-        if let page { pageShown = page }
+        if let page { pageShown = page; previewItem = nil }
         panel = "website"
         showChanges = true
     }

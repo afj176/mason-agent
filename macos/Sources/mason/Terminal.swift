@@ -278,3 +278,52 @@ enum Term {
         return result + rest
     }
 }
+
+extension Term {
+    /// A reply for the terminal (docs/design/rich-replies.md §8): tables as aligned columns (box rules only on a
+    /// terminal), code with colours, and a chart or diagram as one line naming the SVG it was saved to, with its source
+    /// when the output is piped. Lines come without the two-column indent.
+    static func reply(_ text: String, root: URL) -> [String] {
+        var lines: [String] = []
+        for block in MarkdownBlocks.split(text, final: true) {
+            switch block.kind {
+            case .table:
+                if let table = Tables.find(in: block.text).first {
+                    let printed = ReplyPrint.table(table, tty: tty)
+                    lines += printed.enumerated().map { index, line in (tty ? index == 1 : index == 0) ? paint(bold, line) : line }
+                } else { lines += markdown(block.text) }
+            case .code:
+                if let saved = ReplyPrint.save(block, in: root) {
+                    lines.append(paint(accent, saved))
+                    if !tty { lines += ["```" + block.language] + block.text.components(separatedBy: "\n") + ["```"] }
+                } else {
+                    lines.append(paint(dim, "┌─ " + CodeHeader.parse(info: block.language).label))
+                    for line in block.text.components(separatedBy: "\n") { lines.append(paint(dim, "│ ") + coloured(line, block.fenceLanguage)) }
+                    lines.append(paint(dim, "└─"))
+                }
+            case .prose:
+                for line in block.text.components(separatedBy: "\n") {
+                    if let picture = ReplyPicture.only(line) { lines.append(paint(accent, ReplyPrint.picture(picture))) }
+                    else { lines += markdown(line) }
+                }
+            }
+            lines.append("")
+        }
+        if lines.last == "" { lines.removeLast() }
+        return lines
+    }
+
+    /// A line of code with colours by language on a terminal; as written otherwise.
+    static func coloured(_ line: String, _ language: String) -> String {
+        guard styled else { return line }
+        return Syntax.tokens(line, language: language).map { token in
+            switch token.kind {
+            case .keyword: return paint(accent, token.text)
+            case .string: return paint(green, token.text)
+            case .number: return paint(yellow, token.text)
+            case .comment: return paint(dim, token.text)
+            case .plain: return paint(cyan, token.text)
+            }
+        }.joined()
+    }
+}

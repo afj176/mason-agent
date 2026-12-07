@@ -33,6 +33,7 @@ struct SessionView: View {
                         SidePanel(session: session).frame(maxWidth: .infinity)
                     }
                 }
+                .sheet(item: $model.rewinding) { turn in RewindDialog(session: session, turn: turn).environmentObject(model) }
             }
         } else {
             WelcomeView()
@@ -122,6 +123,10 @@ struct ThreadTurn: View {
                     if !live, !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)
                     }
+                    // Pages, PDFs, pictures and CSV files the reply made or names, each with Open (rich-replies.md §5).
+                    if !live, case let files = ReplyFile.rows(answer: turn.answer, changes: turn.undone ? [] : turn.changes), !files.isEmpty {
+                        ReplyFileRows(files: files)
+                    }
                     if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id { NoteSuggestionCard(suggestion: suggestion) }
                     if let card { ResultCard(turn: turn, card: card) }
                     if !live, last, let session = model.session, let ending = session.ending, RunEnding.carded.contains(ending.code), let style = ending.style {
@@ -133,73 +138,165 @@ struct ThreadTurn: View {
     }
 }
 
-/// The request, right-aligned in a bubble at most 520 points wide.
+/// The request, right-aligned in a bubble at most 520 points wide. On hover or focus, small actions sit under it:
+/// Copy · Edit · Rewind to here (docs/design/steps-and-rewind.md §4, board S3).
 struct RequestBubble: View {
     @EnvironmentObject var model: AppModel
     let turn: Turn
+    @State private var hovering = false
+    @FocusState private var focused: Bool
 
     var body: some View {
-        HStack {
-            Spacer(minLength: 60)
-            Text(turn.request)
-                .font(.system(size: Size.chat)).lineSpacing(3)
-                .foregroundStyle(Brand.ink)
-                .textSelection(.enabled)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 12))
-                .frame(maxWidth: 520, alignment: .trailing)
-                .contextMenu {
-                    Button("Fork From Before This Request") { model.forkSession(before: turn, restoreFiles: false) }
-                    Button("Fork and Put the Files Back as They Were") { model.forkSession(before: turn, restoreFiles: true) }
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack {
+                Spacer(minLength: 60)
+                Text(turn.request)
+                    .font(.system(size: Size.chat)).lineSpacing(3)
+                    .foregroundStyle(Brand.ink)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(maxWidth: 520, alignment: .trailing)
+                    .contextMenu {
+                        Button("Copy") { copy() }
+                        Button("Edit") { model.draft = turn.request }
+                        Button("Rewind to Here…") { model.rewinding = turn }.disabled(model.running)
+                        Divider()
+                        Button("Fork From Before This Request") { model.forkSession(before: turn, restoreFiles: false) }
+                        Button("Fork and Put the Files Back as They Were") { model.forkSession(before: turn, restoreFiles: true) }
+                    }
+            }
+            HStack(spacing: 12) {
+                Button("Copy") { copy() }
+                Button("Edit") { model.draft = turn.request }
+                    .help("Put this message in the box to change it and send again")
+                Button("Rewind to here") { model.rewinding = turn }
+                    .disabled(model.running)
+                    .help(model.running ? RewindPlan.running : "Go back to before this message")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(Brand.muted)
+            .focused($focused)
+            .opacity(hovering || focused ? 1 : 0)
+            .accessibilityHidden(!(hovering || focused))
+        }
+        .onHover { hovering = $0 }
+    }
+
+    func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(turn.request, forType: .string)
+    }
+}
+
+/// "Rewind to before this message?" (board S3): what goes, three choices, the files that change, Cancel · Rewind.
+struct RewindDialog: View {
+    @EnvironmentObject var model: AppModel
+    let session: Session
+    let turn: Turn
+    @State private var choice = RewindChoice.both
+
+    var plan: RewindPlan? { session.turns.firstIndex { $0.id == turn.id }.flatMap { Rewind.plan(session, turn: $0) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let plan {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(RewindPlan.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Brand.ink)
+                    Text(plan.line).font(.system(size: 13)).foregroundStyle(Brand.muted)
                 }
+                Text("What to rewind").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted)
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(RewindChoice.allCases, id: \.self) { option in
+                        Button { choice = option } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Image(systemName: choice == option ? "largecircle.fill.circle" : "circle")
+                                    .foregroundStyle(choice == option ? Brand.accent : Brand.muted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.ink)
+                                    Text(plan.detail(option)).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .background(choice == option ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(choice == option ? .isSelected : [])
+                    }
+                }
+                if choice != .conversation, !plan.files.isEmpty {
+                    RewindFileChips(files: plan.files)
+                }
+                Text(RewindPlan.note).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { model.rewinding = nil }.keyboardShortcut(.cancelAction)
+                        .buttonStyle(ShellButtonStyle(height: 30, size: 13))
+                    Button("Rewind") { model.rewind(to: turn, choice: choice) }.keyboardShortcut(.defaultAction)
+                        .buttonStyle(ShellButtonStyle(primary: true, height: 30, size: 13))
+                        .disabled(model.running)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .background(Brand.surface)
+    }
+}
+
+/// The files a rewind changes, as chips with their − / + counts.
+struct RewindFileChips: View {
+    let files: [RewindPlan.File]
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
+            ForEach(files, id: \.path) { file in
+                HStack(spacing: 6) {
+                    Text((file.path as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle).foregroundStyle(Brand.ink)
+                    if file.removed > 0 { Text("−\(file.removed)").foregroundStyle(Brand.critical) }
+                    if file.added > 0 { Text("+\(file.added)").foregroundStyle(Brand.success) }
+                }
+                .font(.system(size: 11.5, design: .monospaced))
+                .padding(.horizontal, 8).frame(height: 24)
+                .background(Brand.background, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Brand.seam, lineWidth: 1))
+                .help(file.path)
+            }
         }
     }
 }
 
-/// `Worked 1m 12s · created 6 files · ran 1 command · checked in a browser`; expanded, the run's moments as compact rows.
-struct WorkFold: View {
+/// Esc Esc in an empty composer: your messages, newest first, each leading to the rewind dialog.
+struct RewindPicker: View {
     @EnvironmentObject var model: AppModel
-    let turn: Turn
-    let activities: [Activity]
-    let live: Bool
-    @State private var open = false
+    let session: Session
+    @Binding var shown: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            TimelineView(.periodic(from: .now, by: live ? 1 : 3600)) { context in
-                Button { open.toggle() } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                            .rotationEffect(.degrees(open ? 90 : 0))
-                        Text(WorkLine.text(turn: turn, activities: activities, running: live, now: context.date)).lineLimit(1)
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Rewind to before…").font(.system(size: 11, weight: .semibold)).foregroundStyle(Brand.muted).padding(.horizontal, 10).padding(.bottom, 4)
+            ForEach(Array(Rewind.list(session).reversed()), id: \.number) { row in
+                Button {
+                    shown = false
+                    model.rewinding = session.turns[row.number - 1]
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(row.request).lineLimit(1).foregroundStyle(Brand.ink)
+                        Spacer(minLength: 8)
+                        Text(row.files).foregroundStyle(Brand.muted)
                     }
-                    .font(.system(size: 12))
-                    .foregroundStyle(Brand.muted)
-                    .padding(.horizontal, 10)
-                    .frame(height: Size.control)
-                    .background(Brand.surface, in: RoundedRectangle(cornerRadius: Size.radius))
-                    .overlay(RoundedRectangle(cornerRadius: Size.radius).stroke(Brand.seam, lineWidth: 1))
-                    .contentShape(RoundedRectangle(cornerRadius: Size.radius))
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(open ? "Fold the steps" : "Show each step")
-            }
-            if open {
-                // The same items the run showed live: the thinking, what the model said before each call, the calls.
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(LiveTurn.finished(turn, activities: activities)) { item in
-                        if item.kind == .tool, let id = item.activity {
-                            Button { model.showActivity(id) } label: { LiveToolRow(item: item).contentShape(Rectangle()) }
-                                .buttonStyle(.plain)
-                                .help("Open this moment beside the thread")
-                        } else {
-                            LiveItemView(item: item).foregroundStyle(Brand.ink.opacity(0.85))
-                        }
-                    }
-                }
-                .padding(.leading, 12)
             }
         }
+        .padding(10)
+        .frame(width: 420)
     }
 }
 
@@ -386,6 +483,18 @@ struct ThreadComposer: View {
     let session: Session
     var newSession = false
     @FocusState private var focused: Bool
+    /// Esc Esc in an empty composer opens the rewind picker (docs/design/steps-and-rewind.md §4).
+    @State private var lastEscape = Date.distantPast
+    @State private var pickingRewind = false
+
+    /// The second Esc within 0.6 s, in an empty box with nothing waiting, opens the picker of your messages.
+    func escapeTwice() -> KeyPress.Result {
+        guard model.draft.isEmpty, !session.turns.isEmpty, !model.running else { return .ignored }
+        let now = Date()
+        if now.timeIntervalSince(lastEscape) < 0.6 { lastEscape = .distantPast; pickingRewind = true; return .handled }
+        lastEscape = now
+        return .ignored
+    }
 
     /// The new-session screen's composer is 680 points wide with a taller field; a session's is 720.
     var width: CGFloat { newSession ? 680 : Size.thread }
@@ -436,8 +545,9 @@ struct ThreadComposer: View {
                 }
                 .onKeyPress(.escape) {
                     if let pending = model.approval { model.answer(pending, allow: false); return .handled }
-                    return .ignored
+                    return escapeTwice()
                 }
+                .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
             if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend) }
         }
@@ -470,8 +580,9 @@ struct ThreadComposer: View {
                 .onKeyPress(.escape) {
                     if let pending = model.approval { model.answer(pending, allow: false); return .handled }
                     if model.notesOpen { model.closeNotes(); return .handled }
-                    return .ignored
+                    return escapeTwice()
                 }
+                .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             HStack(spacing: 6) {
                 if newSession { ProjectChip(session: session) } else { PlusButton(session: session) }
                 BuildAsk(session: session)
@@ -479,6 +590,9 @@ struct ThreadComposer: View {
                 Spacer(minLength: 6)
                 if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
                 if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.system(size: 11)).foregroundStyle(Brand.muted) }
+                if !newSession, model.draft.isEmpty, !session.turns.isEmpty, !model.running {
+                    Text("Esc Esc to rewind").font(.system(size: 11)).foregroundStyle(Brand.muted)
+                }
                 Text(LiveStrip.contextCount(session) == "none yet" ? "" : LiveStrip.contextCount(session))
                     .font(.system(size: 11)).foregroundStyle(Brand.muted).monospacedDigit()
                     .help("Context used of the model's window")

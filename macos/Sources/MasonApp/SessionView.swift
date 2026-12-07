@@ -110,32 +110,60 @@ struct StreamingMarkdown: View {
     var body: some View {
         let blocks = MarkdownBlocks.split(text, final: final)
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block).equatable()
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                // A code block can name its file on the line before it.
+                let before = index > 0 && blocks[index - 1].kind == .prose ? blocks[index - 1].text.components(separatedBy: "\n").last : nil
+                MarkdownBlockView(block: block, lineBefore: before).equatable()
             }
         }
     }
 }
 
+/// One block of a reply (docs/design/rich-replies.md): code, ```chart```, ```mermaid```, a table, pictures and prose.
 struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
+    var lineBefore: String?
 
     var body: some View {
         switch block.kind {
         case .code:
-            ScrollView(.horizontal) {
-                Text(block.text).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).padding(10)
+            if !block.closed {
+                // Still arriving: plain until the fence closes, so a chart or diagram is drawn once.
+                ScrollView(.horizontal) {
+                    Text(block.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted).padding(10)
+                }
+                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Brand.seam, lineWidth: 1))
+            } else if block.fenceLanguage == "chart" {
+                switch ChartSpec.parse(block.text) {
+                case .success(let spec): ChartCard(spec: spec, source: block.text)
+                case .failure(let problem): CodeCard(block: block, note: problem.message)
+                }
+            } else if block.fenceLanguage == "mermaid" {
+                DiagramCard(source: block.text)
+            } else {
+                CodeCard(block: block, lineBefore: lineBefore)
             }
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
         case .table:
             if block.closed, let table = Tables.find(in: block.text).first {
-                TableCard(table: table)
+                TableCard(table: table, source: block.text)
             } else {
                 Text(block.text).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .prose:
-            ProseView(lines: ProseLine.parse(block.text))
+            let pictures = ReplyPicture.find(block.text)
+            if pictures.isEmpty {
+                ProseView(lines: ProseLine.parse(block.text))
+            } else {
+                // Lines that are only a picture show it inline; the rest stays text.
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(block.text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
+                        if let picture = ReplyPicture.only(line) { PictureCard(picture: picture) }
+                        else if !line.trimmingCharacters(in: .whitespaces).isEmpty { ProseView(lines: ProseLine.parse(line)) }
+                    }
+                }
+            }
         }
     }
 

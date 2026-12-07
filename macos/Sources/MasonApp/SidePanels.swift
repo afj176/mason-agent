@@ -367,8 +367,39 @@ struct WebsitePanel: View {
     @State private var address = "index.html"
     @State private var workflow = ""
     @State private var port = ""
+    @State private var projectPages: [PreviewItem] = []
+
+    /// Charts, tables, diagrams, pictures and pages from this session's replies, in reply order.
+    var conversation: [PreviewItem] {
+        var seen: Set<String> = [], items: [PreviewItem] = []
+        for turn in session.turns {
+            for item in PreviewItem.items(in: turn.answer, changes: turn.undone ? [] : turn.changes) where seen.insert(item.id).inserted { items.append(item) }
+        }
+        return items
+    }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                PreviewPicker(conversation: conversation, project: projectPages, current: model.previewItem?.title ?? (state.page.isEmpty ? "The project" : state.page))
+                Spacer()
+                if model.previewItem != nil { Button("Project pages") { model.previewItem = nil }.buttonStyle(LinkButtonStyle()) }
+            }
+            .padding(.horizontal, 12).frame(height: 36)
+            .overlay(alignment: .bottom) { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
+            if let item = model.previewItem {
+                PreviewItemView(item: item).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                website
+            }
+        }
+        .task(id: session.workspace) {
+            let listing = try? Workspace(path: session.workspace).files(limit: 2000)
+            projectPages = PreviewItem.projectPages(listing?.paths ?? [])
+        }
+    }
+
+    var website: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 TextField("index.html, or http://127.0.0.1:3000/", text: $address).textFieldStyle(.roundedBorder).onSubmit { state.open(address) }

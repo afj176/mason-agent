@@ -310,9 +310,8 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertTrue(summary.contains("1 tool call recovered"))
         XCTAssertEqual(CaughtKinds.label("script_error"), "Caught a JavaScript error")
         XCTAssertEqual(CaughtKinds.phrase("loop", 2), "2 loops stopped")
-        // The feed places each entry beside its call, and the record counts them.
-        let feed = Moments.feed(scenes: ActivityScenes.group(session.activities), requests: [], caught: Moments.caughtMoments(session.caught!, activities: session.activities))
-        XCTAssertEqual(feed.filter { if case .caught = $0 { return true }; return false }.count, kinds.count)
+        // Each entry is placed beside its call, and the record counts them.
+        XCTAssertTrue(session.caught!.allSatisfy { CaughtKinds.position($0, activities: session.activities) <= session.activities.count })
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.caught["loop"], kinds.filter { $0 == "loop" }.count)
         XCTAssertEqual(LiveStrip.parts(session).first, "Mason caught \(kinds.count)")
     }
@@ -386,6 +385,6 @@ final class ModelAbilitiesTests: XCTestCase {
         var session = Session(workspace: "/tmp")
         var turn = Turn(request: "x"); turn.checks = DerivedReceipt.waiting(plan)
         session.turns = [turn]
-        XCTAssertEqual(Moments.endChecks(session), "2 checks not run · the request stopped before checking")
+        XCTAssertEqual(Steps.endChecks(session), "2 checks not run · the request stopped before checking")
     }
 }
