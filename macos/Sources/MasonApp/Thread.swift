@@ -320,6 +320,10 @@ struct ResultCard: View {
                 }
                 .padding(.horizontal, 14).padding(.vertical, 6)
             }
+            if !card.changed.isEmpty {
+                Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1)
+                fileList
+            }
             if !card.actions.isEmpty || turn.undone {
                 Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1)
                 footer
@@ -349,6 +353,42 @@ struct ResultCard: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
+    }
+
+    /// rich-replies.md §7: each file the run changed, its size, and Open — Preview for a page, the file viewer otherwise.
+    var fileList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(card.changed.prefix(RunCard.listedFiles).enumerated()), id: \.offset) { _, file in
+                HStack(spacing: 10) {
+                    Text(file.path).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Brand.ink)
+                        .lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !file.opaque {
+                        HStack(spacing: 4) {
+                            Text("+\(file.added)").foregroundStyle(Brand.success)
+                            Text("−\(file.removed)").foregroundStyle(Brand.critical)
+                        }
+                        .font(.system(size: 12, design: .monospaced))
+                    }
+                    if !file.deleted {
+                        Button("Open") { open(file) }
+                            .buttonStyle(LinkButtonStyle())
+                            .accessibilityLabel("Open " + file.path)
+                    }
+                }
+                .frame(minHeight: 28)
+            }
+            if card.changed.count > RunCard.listedFiles {
+                Text("\(card.changed.count - RunCard.listedFiles) more in Changes")
+                    .font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    .padding(.top, 2).padding(.bottom, 4)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 4)
+    }
+
+    func open(_ file: RunCard.ChangedFile) {
+        if file.isPage { model.openPreview(file.path) } else { model.openFile(file.path) }
     }
 
     @ViewBuilder
