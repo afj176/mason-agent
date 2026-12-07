@@ -59,7 +59,7 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
             }
         }
     }
-    /// <summary>The one status line: the row that is working, with a spinner and its time at a fixed width.</summary>
+    /// <summary>The one status line: the phase (Getting ready, Thinking, Writing, Working, Checking) with a spinner and its time at a fixed width; the rows carry their own words.</summary>
     public string Status(IReadOnlyList<CodeLiveView> items, string idle)
     {
         var open = items.FirstOrDefault(i => !closed.Contains(i.Id) && !i.Done && i.Kind != CodeLiveKind.Text)
@@ -70,7 +70,8 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
             CodeLiveKind.Ready => "Getting ready",
             CodeLiveKind.Thinking => "Thinking",
             CodeLiveKind.Text => "Writing",
-            _ => open.Label
+            CodeLiveKind.Check => "Checking",
+            _ => "Working"
         };
         return $"  {Term.Spinner} {Term.Clock(open.Seconds)}  {words}";
     }

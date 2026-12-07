@@ -26,6 +26,12 @@ public sealed partial class MainWindow
         // Combo items are announced by ToString; without this a screen reader hears the type name.
         public override string ToString() => DisplayName + ", " + ConnectionDetail;
     }
+    /// <summary>Two lines in the open list (a ComboBoxItem holds the item); one line in the closed chip.</summary>
+    sealed partial class ChatModelTemplates(DataTemplate list, DataTemplate chip) : DataTemplateSelector
+    {
+        protected override DataTemplate SelectTemplateCore(object item, DependencyObject container) => container is ComboBoxItem ? list : chip;
+        protected override DataTemplate SelectTemplateCore(object item) => chip;
+    }
     static AiEndpointProfile? SelectedChatProfile(ComboBox box) => (box.SelectedItem as ChatModelChoice)?.Unwrap();
     void PresentChatModels(ComboBox box, IEnumerable<AiEndpointProfile> profiles)
     {
@@ -35,7 +41,12 @@ public sealed partial class MainWindow
             var availability=owned!=null?(owned.Owner.IsRunning?"Running · managed":"Stopped · managed; start in Models"):profile.ManagedCapability!=null||profile.Model.StartsWith("mason-",StringComparison.Ordinal)||profile.Model.StartsWith("cowboy-",StringComparison.Ordinal)?"Saved managed · checked on use":"External · checked on use";
             return new(profile,availability);
         }
-        box.ItemTemplate=(DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Spacing='3' Padding='2,4'><TextBlock Text='{Binding DisplayName}' FontWeight='SemiBold' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding ConnectionDetail}' FontSize='11' Opacity='.65' TextTrimming='CharacterEllipsis'/></StackPanel></DataTemplate>");
+        // The open list shows the name and how it connects; the closed chip is the name on one line (composer boards).
+        static DataTemplate Template(string body) => (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" + body + "</DataTemplate>");
+        box.ItemTemplate=null;
+        box.ItemTemplateSelector??=new ChatModelTemplates(
+            Template("<StackPanel Spacing='3' Padding='2,4'><TextBlock Text='{Binding DisplayName}' FontWeight='SemiBold' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding ConnectionDetail}' FontSize='11' Opacity='.65' TextTrimming='CharacterEllipsis'/></StackPanel>"),
+            Template("<TextBlock Text='{Binding DisplayName}' FontWeight='SemiBold' TextTrimming='CharacterEllipsis' VerticalAlignment='Center'/>"));
         // X3: favourites first, then the most recently used, then the rest (OpenCode's model picker order).
         var picks=ModelPicks.Read();
         var ordered=profiles.OrderBy(p=>picks.Favourites.Contains(p.Id)?0:picks.Recent.Contains(p.Id)?1:2).ThenBy(p=>picks.Recent.IndexOf(p.Id) is var i&&i>=0?i:int.MaxValue).ToArray();
@@ -428,8 +439,13 @@ public sealed partial class MainWindow
             if (turn.State is not ("Complete" or "Streaming"))
                 content.Children.Add(new TextBlock { Text = turn.State + " · incomplete answers are left out of later messages", Style = Token(turn.State is "Failed" or "No final answer" ? "MasonCaptionSecondary" : "MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap });
             if (turn.StatusDetail.Length > 0) content.Children.Add(new TextBlock { Text = turn.StatusDetail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-            if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary)) content.Children.Add(new TextBlock { Text = turn.PerformanceSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
-            if (turn.BudgetSummary.Length > 0) content.Children.Add(new TextBlock { Text = turn.BudgetSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            // One quiet line of figures; the token budget behind them is in its tooltip, not in the default view.
+            if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary))
+            {
+                var figures = new TextBlock { Text = turn.PerformanceSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap };
+                if (turn.BudgetSummary.Length > 0) ToolTipService.SetToolTip(figures, turn.BudgetSummary);
+                content.Children.Add(figures);
+            }
             var block = new StackPanel { Spacing = 4 };
             if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
             else block.Children.Add(content);
@@ -725,6 +741,7 @@ public sealed partial class MainWindow
             RenderDraft(); History(); Save();
             // Text from every round is kept: a preamble before a tool call stays in the answer, and each tool row sits where it ran.
             var text = new StringBuilder(); var reasoning = new StringBuilder(); var starts = new Queue<int>(); var steps = new List<ChatToolStep>();
+            double? firstText = null; // seconds from Send to the first streamed answer text, measured here rather than by the server
             try
             {
                 var tools = new ChatTools.Session(Store.Root, (ask, token) =>
@@ -735,12 +752,13 @@ public sealed partial class MainWindow
                 });
                 var result = await ChatTools.Run(client, profile, key, request, plan.Output, conversation.MaxTokens, generationOptions, verifiedServer, conversation.Tools, tools,
                     step => { lock (text) { step.At = starts.Count > 0 ? starts.Dequeue() : text.Length; steps.Add(step); } live.ToolFinished(step.Failed, step.Label); },
-                    chunk => { lock (text) text.Append(chunk); live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
+                    chunk => { lock (text) { if (chunk.Length > 0) firstText ??= clock.Elapsed.TotalSeconds; text.Append(chunk); } live.Text(chunk); }, chunk => { lock (reasoning) reasoning.Append(chunk); live.Reasoning(chunk); },
                     () => { }, cancellation.Token,
                     name => { lock (text) starts.Enqueue(text.Length); live.ToolCallStarted(name); });
                 var feedback = ChatCompletionFeedback.From(result, plan);
-                answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.PerformanceSummary;
-                state.Text = answer.State + " · " + result.PerformanceSummary + $" · {clock.Elapsed.TotalSeconds:0.0}s" + (feedback.Detail.Length > 0 ? " · See the message for details and recovery." : $" · {result.Characters:N0} characters");
+                answer.State = feedback.State; answer.StatusDetail = feedback.Detail; answer.PerformanceSummary = result.ChatFigures(firstText);
+                // The figures sit under the reply only; the composer line speaks up only when something needs attention.
+                state.Text = feedback.Detail.Length > 0 ? answer.State + " · See the message for details and recovery." : "";
             }
             catch (Exception error) { answer.State = error is OperationCanceledException ? "Cancelled" : error is ChatNoFinalAnswerException ? "No final answer" : "Failed"; answer.StatusDetail = error is OperationCanceledException && cancellation.IsCancellationRequested ? "Stopped before the answer finished." : error.Message; state.Text = answer.State + " · " + answer.StatusDetail; }
             finally
