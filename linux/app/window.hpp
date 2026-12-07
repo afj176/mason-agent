@@ -20,6 +20,7 @@
 #include "style.hpp"
 #include "models_page.hpp"
 #include "keep.hpp"
+#include "live_view.hpp"
 
 #include <set>
 
@@ -47,6 +48,8 @@ std::string label_of(const std::string& tool);
 std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows);
 /// A model's answer: prose with headings, bullets and inline code, and fenced code as scrollable blocks.
 Gtk::Widget* answer_view(const std::string& text);
+/// The same, with closed tables drawn by `table` (Chat's grid and chart).
+Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table);
 /// A table from an answer: its cells in a grid, and its numeric columns as bars against the first column.
 Gtk::Widget* table_card(const TableData& table);
 
@@ -141,7 +144,22 @@ private:
     /// The card that asks about a host or an MCP call, with Once, Always and No.
     Gtk::Widget* approval_card(const ApprovalRequest& request);
     Gtk::Label model_label_;
-    Gtk::Label* live_label_ = nullptr;  ///< Owned by the transcript and reset when it is rebuilt.
+    /// The answer being written (docs/design/live-runs.md): the message sent and the live items, after the saved
+    /// messages. The saved messages' widgets are kept and only new ones are added.
+    std::unique_ptr<LiveView> live_view_;
+    Gtk::Box* live_box_ = nullptr;
+    Gtk::Box* approval_slot_ = nullptr;
+    std::string shown_chat_;
+    size_t shown_messages_ = 0;
+    std::string live_shown_;
+    bool pinned_ = true, scrolling_ = false;
+    void scroll_to_latest();
+    Gtk::Widget* message_widget(const ChatConversation& chat, size_t index);
+public:
+    /// The live rows, at most once a frame, and the elapsed times once a second (called by the window).
+    void live_frame();
+    void live_tick();
+private:
     /// The thread look (docs/design/thread-first.md §1): a 48 px header with the chat's title and ⋯, and the + menu
     /// in the request box that holds Attach, Options and Tools.
     Gtk::Label header_title_;
@@ -167,7 +185,31 @@ private:
     /// The search box over sessions, projects, files, commands and chats (Ctrl+K), and going to what was chosen.
     void show_palette();
     void open_palette_item(const PaletteItem& item);
-    Gtk::Widget* turn_widget(const Turn& turn, const std::vector<Activity>& activities, bool live);
+    /// One request in the thread. With `live`, its items stream into that view; `has_card` hears whether a result card shows.
+    Gtk::Widget* turn_widget(const Turn& turn, const std::vector<Activity>& activities, LiveView* live, bool* has_card);
+    /// Each request's widget, kept until that request changes; the running one owns its live view.
+    struct TurnView {
+        std::string id, print;
+        Gtk::Widget* widget = nullptr;
+        std::unique_ptr<LiveView> live;
+        bool has_card = false;
+    };
+    std::vector<TurnView> turn_views_;
+    std::string thread_session_, tail_shown_, approval_shown_;
+    /// The turns, then how the run ended or a suggested note.
+    Gtk::Box turns_{Gtk::Orientation::VERTICAL, 18}, thread_tail_{Gtk::Orientation::VERTICAL, 18};
+    LiveView* live_view();
+    /// The live rows, at most once a frame, and the elapsed times once a second.
+    void live_frame();
+    void live_tick();
+    bool frame_pending_ = false;
+    sigc::connection live_timer_;
+    /// The thread follows new content only while it is within 40 px of the bottom; otherwise `Jump to latest` shows.
+    Gtk::Overlay thread_overlay_;
+    Gtk::Button jump_;
+    bool pinned_ = true, scrolling_ = false;
+    bool near_bottom();
+    void scroll_to_latest();
     Gtk::Widget* activity_widget(const Activity& activity);
     Gtk::Widget* answer_widget(const std::string& text);
 
@@ -403,7 +445,6 @@ private:
     ModelsPage models_;
     ChatPage chat_;
     SettingsPage settings_;
-    Gtk::Label* live_label_ = nullptr;  ///< Shows the model's streamed words; owned by the transcript and reset when it is rebuilt.
     /// The welcome page's pose: first launch until a project exists, then the open-project pose.
     PoseView* welcome_pose_ = nullptr;
 
@@ -456,12 +497,10 @@ private:
     /// The card at the end of an answer that offers the note Mason suggested.
     Gtk::Widget* suggestion_widget(const std::string& text);
     bool updating_ = false;
-    std::string sidebar_shown_, transcript_shown_, changes_shown_;
+    std::string sidebar_shown_, changes_shown_;
     /// Whether each session waits for review, by session id: the fingerprint it was read for, and the answer.
     std::map<std::string, std::pair<std::string, bool>> review_cache_;
     bool has_review_cached(const Session& item);
-    /// The latest request showed a result card, so no ending card follows it.
-    bool last_card_ = false;
 };
 
 }  // namespace mason::app

@@ -289,6 +289,16 @@ json to_json(const Session& session) {
         if (!turn.started.empty()) saved["started"] = turn.started;
         if (!turn.finished.empty()) saved["finished"] = turn.finished;
         if (!turn.looked_right.empty()) saved["lookedRight"] = turn.looked_right;
+        if (!turn.notes.empty()) {
+            json notes = json::array();
+            for (const TurnNote& note : turn.notes) {
+                json one = {{"kind", note.kind}, {"text", note.text}, {"at", note.at}};
+                if (note.seconds > 0) one["seconds"] = note.seconds;
+                if (!note.state.empty()) one["state"] = note.state;
+                notes.push_back(std::move(one));
+            }
+            saved["notes"] = std::move(notes);
+        }
         turns.push_back(std::move(saved));
     }
     json result = {{"version", 1}, {"id", session.id}, {"title", session.title}, {"workspace", session.workspace},
@@ -418,6 +428,12 @@ Session session_from_json(const json& value) {
         turn.started = item.value("started", "");
         turn.finished = item.value("finished", "");
         turn.looked_right = item.value("lookedRight", std::vector<std::string>{});
+        if (item.contains("notes") && item["notes"].is_array()) {
+            for (const json& one : item["notes"]) {
+                if (!one.is_object()) continue;
+                turn.notes.push_back({one.value("kind", ""), one.value("text", ""), one.value("at", size_t{0}), one.value("seconds", 0), one.value("state", "")});
+            }
+        }
         if (item.contains("verification") && item["verification"].is_object()) {
             const json& saved = item["verification"];
             Verification receipt;

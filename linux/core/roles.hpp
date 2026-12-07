@@ -25,6 +25,7 @@ public:
     std::string name() const override { return base_.name(); }
     int context_window() override { return base_.context_window(); }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override;
+    ModelReply stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) override;
     ChatModel& base() { return base_; }
 
 private:

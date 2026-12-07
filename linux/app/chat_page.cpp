@@ -4,6 +4,8 @@
 #include "window.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <tuple>
 
 namespace mason::app {
@@ -27,6 +29,12 @@ Gtk::Label* request_bubble(const std::string& text) {
     label->set_halign(Gtk::Align::END);
     label->set_max_width_chars(60);
     return label;
+}
+
+/// A closed table in an answer, as a grid with a chart of each numeric column.
+Gtk::Widget* chat_tables(const std::string& text) {
+    const std::vector<TableData> found = tables::find(text);
+    return found.empty() ? nullptr : table_card(found.front());
 }
 
 /// A message with attached files shows the file names, not their whole content.
@@ -89,6 +97,18 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     transcript_scroll_.set_vexpand(true);
     transcript_scroll_.set_hexpand(true);
     transcript_scroll_.set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+    {
+        // New words are followed only while the chat is within 40 px of the bottom.
+        const auto adjustment = transcript_scroll_.get_vadjustment();
+        adjustment->signal_value_changed().connect([this] {
+            if (scrolling_) return;
+            const auto now = transcript_scroll_.get_vadjustment();
+            pinned_ = now->get_value() + now->get_page_size() >= now->get_upper() - 40;
+        });
+        adjustment->signal_changed().connect([this] {
+            if (pinned_) scroll_to_latest();
+        });
+    }
 
     draft_.set_wrap_mode(Gtk::WrapMode::WORD_CHAR);
     draft_.set_accepts_tab(false);
@@ -552,83 +572,70 @@ void ChatPage::refresh() {
     }
 
     // ---- conversation ----
+    // The saved messages' widgets are kept; new messages are added after them; the answer being written is one live
+    // part at the end, updated row by row (docs/design/live-runs.md).
     const ChatConversation* chat = controller_.chat();
-    std::string print = chat ? chat->id + std::to_string(chat->messages.size()) + (controller_.chat_running ? "r" : "-") : "none";
-    for (const Activity& step : controller_.chat_steps) print += "|" + step.id + step.state;
-    if (controller_.chat_approval) print += "|ask:" + controller_.chat_approval->title;
-    if (print != transcript_shown_) {
-        transcript_shown_ = print;
-        live_label_ = nullptr;
+    const std::string chat_id = chat ? chat->id : "none";
+    const size_t count = chat ? chat->messages.size() : 0;
+    const bool hint = (!chat || chat->messages.size() <= 1) && !controller_.chat_running;
+    const std::string start = chat_id + (hint ? "|hint" : "");
+    if (start != shown_chat_ || count < shown_messages_) {
+        shown_chat_ = start;
+        shown_messages_ = 0;
+        live_box_ = nullptr;
+        live_view_.reset();
+        live_shown_.clear();
         clear(transcript_);
-        if ((!chat || chat->messages.size() <= 1) && !controller_.chat_running) {
-            auto* hint = dim_label(chat ? "Ask anything. Chat cannot read your project, edit files or run commands; use Code for that. With Tools it can read the web, use skills and call your MCP servers, asking first."
+        pinned_ = true;
+        if (hint) {
+            auto* note = dim_label(chat ? "Ask anything. Chat cannot read your project, edit files or run commands; use Code for that. With Tools it can read the web, use skills and call your MCP servers, asking first."
                                         : "Talk a problem through with the running model. Chats are saved on this computer. Choose New Chat to begin.");
-            hint->set_wrap(true);
-            hint->set_justify(Gtk::Justification::CENTER);
-            hint->set_halign(Gtk::Align::CENTER);
+            note->set_wrap(true);
+            note->set_justify(Gtk::Justification::CENTER);
+            note->set_halign(Gtk::Align::CENTER);
             auto* face = pose_picture(pose::listening, 88, "listening");
             face->set_margin_top(60);
             transcript_.append(*face);
-            transcript_.append(*hint);
+            transcript_.append(*note);
         }
-        if (chat) {
-            for (const ChatMessage& message : chat->messages) {
-                if (message.role == "user") {
-                    transcript_.append(*request_bubble(shown(message.content)));
-                } else if (message.role == "assistant") {
-                    if (!message.tool_calls.empty()) {
-                        // Tool calls show as compact steps: the tool, the host or query, and how it went.
-                        auto* steps = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
-                        if (!trim(message.content).empty()) steps->append(*dim_label(utf8_prefix(trim(message.content), 600)));
-                        for (const ToolCall& call : message.tool_calls) {
-                            const auto found = std::find_if(chat->steps.begin(), chat->steps.end(), [&](const Activity& step) { return step.id == call.id; });
-                            Activity shown_step;
-                            if (found != chat->steps.end()) shown_step = *found;
-                            else { shown_step.tool = call.name; shown_step.state = "failed"; shown_step.subject = "not run"; }
-                            steps->append(*step_row(shown_step));
-                        }
-                        transcript_.append(*steps);
-                        continue;
-                    }
-                    // A reply is plain text in the column, with no speaker line.
-                    Gtk::Widget* answer = answer_view(tables::prose(message.content));
-                    answer->add_css_class("answer");
-                    transcript_.append(*answer);
-                    // A table in the answer is laid out as a grid, with a chart of each numeric column.
-                    for (const TableData& table : tables::find(message.content)) transcript_.append(*table_card(table));
-                }
-            }
+        Glib::signal_idle().connect_once([this] { scroll_to_latest(); });
+    }
+    const bool failed = !controller_.chat_running && chat && !chat->messages.empty() && chat->messages.back().role == "user";
+    std::string live_print;
+    if (controller_.chat_running) live_print = "run|" + controller_.chat_sending + "|" + (controller_.chat_approval ? controller_.chat_approval->title : "");
+    else if (failed) live_print = "failed|" + controller_.chat_problem;
+    if (count > shown_messages_ || live_print != live_shown_) {
+        // The live part goes before the saved messages that now hold it are added; an approval changes only its card.
+        const bool same_run = live_box_ && controller_.chat_running && count == shown_messages_ && starts_with(live_shown_, "run|" + controller_.chat_sending + "|");
+        if (live_box_ && !same_run) {
+            transcript_.remove(*live_box_);
+            live_box_ = nullptr;
+            live_view_.reset();
+            live_shown_.clear();
         }
-        if (controller_.chat_running && !trim(controller_.chat_sending).empty()) {
-            // The message being answered, until the saved conversation holds it.
-            transcript_.append(*request_bubble(controller_.chat_sending));
+        if (same_run) {
+            clear(*approval_slot_);
+            if (controller_.chat_approval) approval_slot_->append(*approval_card(*controller_.chat_approval));
+            live_shown_ = live_print;
         }
-        if (controller_.chat_running && !controller_.chat_steps.empty()) {
-            // This answer's steps so far; the saved conversation shows the finished ones once it is done.
-            auto* steps = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
-            for (const Activity& step : controller_.chat_steps) {
-                const bool saved = chat && std::any_of(chat->steps.begin(), chat->steps.end(), [&](const Activity& item) { return item.id == step.id; });
-                if (!saved) steps->append(*step_row(step));
-            }
-            transcript_.append(*steps);
-        }
-        if (controller_.chat_approval) transcript_.append(*approval_card(*controller_.chat_approval));
+    }
+    for (size_t i = shown_messages_; chat && i < count; i++) {
+        if (Gtk::Widget* made = message_widget(*chat, i)) transcript_.append(*made);
+    }
+    shown_messages_ = count;
+    if (!live_box_ && !live_print.empty()) {
+        live_shown_ = live_print;
+        live_box_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 16);
         if (controller_.chat_running) {
-            // The answer being written: the planning pose beside the streamed words.
-            auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-            auto* face = pose_picture(pose::planning, 28, "working on the answer");
-            face->set_valign(Gtk::Align::START);
-            auto* spinner = Gtk::make_managed<Gtk::Spinner>();
-            spinner->start();
-            spinner->set_valign(Gtk::Align::CENTER);
-            live_label_ = wrapped("Thinking");
-            live_label_->add_css_class("dim-label");
-            live_label_->set_hexpand(true);
-            row->append(*face);
-            row->append(*spinner);
-            row->append(*live_label_);
-            transcript_.append(*row);
-        } else if (chat && !chat->messages.empty() && chat->messages.back().role == "user") {
+            // The message being answered, until the saved conversation holds it, then the answer as it is written.
+            if (!trim(controller_.chat_sending).empty()) live_box_->append(*request_bubble(controller_.chat_sending));
+            live_view_ = std::make_unique<LiveView>(true, chat_tables);
+            live_box_->append(live_view_->widget());
+            live_view_->update(controller_.chat_turn);
+            approval_slot_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+            if (controller_.chat_approval) approval_slot_->append(*approval_card(*controller_.chat_approval));
+            live_box_->append(*approval_slot_);
+        } else {
             // The question was saved but no answer came back.
             auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
             row->append(*pose_picture(pose::failed, 28, "no answer"));
@@ -636,16 +643,89 @@ void ChatPage::refresh() {
             note->add_css_class("error");
             note->set_hexpand(true);
             row->append(*note);
-            transcript_.append(*row);
+            live_box_->append(*row);
         }
-        // Show the newest message once the new rows have a size.
-        Glib::signal_idle().connect_once([this] {
-            auto adjustment = transcript_scroll_.get_vadjustment();
-            adjustment->set_value(adjustment->get_upper());
-        });
+        transcript_.append(*live_box_);
     }
-    if (live_label_ && !controller_.chat_live.empty()) live_label_->set_text(utf8_suffix(controller_.chat_live, 600));
     refresh_buttons();
+}
+
+Gtk::Widget* ChatPage::message_widget(const ChatConversation& chat, size_t index) {
+    const ChatMessage& message = chat.messages[index];
+    if (message.role == "user") return request_bubble(shown(message.content));
+    if (message.role != "assistant") return nullptr;
+    // What the model thought, its text before tool calls and the calls themselves, drawn as they were live.
+    live::Turn items;
+    const auto thought = std::find_if(chat.steps.begin(), chat.steps.end(), [&](const Activity& step) { return step.id == "thinking:" + std::to_string(index); });
+    const auto now = live::Clock::now();
+    if (thought != chat.steps.end()) {
+        live::Item item;
+        item.kind = live::ItemKind::Thinking;
+        item.text = thought->result;
+        item.state = "completed";
+        item.closed = true;
+        item.started = now - std::chrono::seconds(std::atoi(thought->subject.c_str()));
+        item.ended = now;
+        items.add(std::move(item));
+    }
+    if (!message.tool_calls.empty()) {
+        if (!trim(message.content).empty()) {
+            live::Item text;
+            text.kind = live::ItemKind::Text;
+            text.text = message.content;
+            text.state = "completed";
+            text.closed = true;
+            items.add(std::move(text));
+        }
+        for (const ToolCall& call : message.tool_calls) {
+            const auto found = std::find_if(chat.steps.begin(), chat.steps.end(), [&](const Activity& step) { return step.id == call.id; });
+            Activity step;
+            if (found != chat.steps.end()) step = *found;
+            else {
+                step.tool = call.name;
+                step.state = "failed";
+                step.subject = "not run";
+            }
+            live::Item row;
+            row.kind = live::ItemKind::Tool;
+            row.tool = step.tool;
+            row.subject = step.subject;
+            row.state = step.state == "running" ? "failed" : step.state;
+            row.activity = step;
+            row.closed = true;
+            row.started = row.ended = now;
+            items.add(std::move(row));
+        }
+    }
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    if (!items.items.empty()) {
+        LiveView view(false, chat_tables);
+        view.update(items);
+        box->append(view.widget());
+    }
+    if (message.tool_calls.empty()) {
+        // A reply is plain text in the column, with no speaker line; a table in it is laid out as a grid with a chart.
+        Gtk::Widget* answer = answer_view(message.content, chat_tables);
+        answer->add_css_class("answer");
+        box->append(*answer);
+    }
+    return box;
+}
+
+void ChatPage::scroll_to_latest() {
+    const auto adjustment = transcript_scroll_.get_vadjustment();
+    scrolling_ = true;
+    adjustment->set_value(adjustment->get_upper() - adjustment->get_page_size());
+    scrolling_ = false;
+    pinned_ = true;
+}
+
+void ChatPage::live_frame() {
+    if (live_view_ && controller_.chat_running) live_view_->update(controller_.chat_turn);
+}
+
+void ChatPage::live_tick() {
+    if (live_view_ && controller_.chat_running) live_view_->tick(controller_.chat_turn);
 }
 
 }  // namespace mason::app

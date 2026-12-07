@@ -535,7 +535,37 @@ std::string validated_endpoint(const std::string& text) {
 
 // ---- streaming -------------------------------------------------------------------------------------------------
 
-std::string StreamAssembler::feed(const std::string& line) {
+namespace {
+/// How much of `tag` ends `text`: a tag the stream cut in two.
+size_t partial_tag(const std::string& text, const std::string& tag) {
+    for (size_t length = std::min(text.size(), tag.size() - 1); length > 0; length--) {
+        if (text.compare(text.size() - length, length, tag, 0, length) == 0) return length;
+    }
+    return 0;
+}
+}  // namespace
+
+std::string StreamAssembler::split_thinking(const std::string& piece, std::string& reasoning) {
+    static const std::string open = "<think>", close = "</think>";
+    std::string rest = held_ + piece, text;
+    held_.clear();
+    while (!rest.empty()) {
+        const std::string& tag = in_think_ ? close : open;
+        const size_t at = rest.find(tag);
+        if (at == std::string::npos) {
+            const size_t cut = partial_tag(rest, tag);
+            held_ = rest.substr(rest.size() - cut);
+            (in_think_ ? reasoning : text) += rest.substr(0, rest.size() - cut);
+            break;
+        }
+        (in_think_ ? reasoning : text) += rest.substr(0, at);
+        rest.erase(0, at + tag.size());
+        in_think_ = !in_think_;
+    }
+    return text;
+}
+
+std::string StreamAssembler::feed(const std::string& line, const StreamSink* sink) {
     if (!starts_with(line, "data:")) return "";
     const std::string payload = trim(line.substr(5));
     if (payload == "[DONE]" || payload.empty()) return "";
@@ -554,29 +584,55 @@ std::string StreamAssembler::feed(const std::string& line) {
     if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) reply_.finish_reason = choice["finish_reason"].get<std::string>();
     if (!choice.contains("delta") || !choice["delta"].is_object()) return "";
     const json& delta = choice["delta"];
+    std::string thought;
+    // Servers that separate the reasoning send it as reasoning_content (llama.cpp, LM Studio) or reasoning (Ollama).
+    for (const char* field : {"reasoning_content", "reasoning"}) {
+        if (delta.contains(field) && delta[field].is_string()) thought += delta[field].get<std::string>();
+    }
     if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
         for (const json& call : delta["tool_calls"]) {
             const size_t index = call.value("index", size_t{0});
             if (index > 16) continue;
-            if (partial_.size() <= index) partial_.resize(index + 1);
+            if (partial_.size() <= index) {
+                partial_.resize(index + 1);
+                lines_.resize(index + 1, 0);
+            }
             ToolCall& current = partial_[index];
             if (call.contains("id") && call["id"].is_string() && !call["id"].get<std::string>().empty()) current.id = call["id"].get<std::string>();
             if (call.contains("function") && call["function"].is_object()) {
                 const json& function = call["function"];
-                if (function.contains("name") && function["name"].is_string()) current.name += function["name"].get<std::string>();
-                if (function.contains("arguments") && function["arguments"].is_string()) current.arguments += function["arguments"].get<std::string>();
+                if (function.contains("name") && function["name"].is_string()) {
+                    const bool first = current.name.empty();
+                    current.name += function["name"].get<std::string>();
+                    if (first && !current.name.empty() && sink && sink->tool_call_started) sink->tool_call_started(index, current.name);
+                }
+                if (function.contains("arguments") && function["arguments"].is_string()) {
+                    const std::string piece = function["arguments"].get<std::string>();
+                    // A line break inside a JSON string travels as the two characters \ and n.
+                    const size_t from = current.arguments.empty() ? 0 : current.arguments.size() - 1;
+                    current.arguments += piece;
+                    for (size_t at = current.arguments.find("\\n", from); at != std::string::npos; at = current.arguments.find("\\n", at + 2)) lines_[index]++;
+                    if (sink && sink->tool_args && !piece.empty()) sink->tool_args(index, current.arguments.size(), lines_[index], current.arguments.substr(0, 400));
+                }
             }
         }
     }
-    if (delta.contains("content") && delta["content"].is_string()) {
-        const std::string text = delta["content"].get<std::string>();
-        reply_.text += text;
-        return text;
+    std::string text;
+    if (delta.contains("content") && delta["content"].is_string()) text = split_thinking(delta["content"].get<std::string>(), thought);
+    if (!thought.empty()) {
+        reply_.reasoning += thought;
+        if (sink && sink->reasoning) sink->reasoning(thought);
     }
-    return "";
+    reply_.text += text;
+    return text;
 }
 
 ModelReply StreamAssembler::finish() {
+    // A cut tag that never completed was text after all.
+    if (!held_.empty()) {
+        (in_think_ ? reply_.reasoning : reply_.text) += held_;
+        held_.clear();
+    }
     for (size_t index = 0; index < partial_.size(); index++) {
         ToolCall call = partial_[index];
         if (call.name.empty()) continue;
@@ -594,6 +650,12 @@ OpenAIClient::OpenAIClient(ModelEndpoint endpoint) : endpoint_(std::move(endpoin
 
 ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                                   const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) {
+    StreamSink sink;
+    sink.text = on_text;
+    return stream(messages, tools, sink, cancel);
+}
+
+ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) {
     // One request at a time on the GPU, across every Mason on this computer: the turn is held until the reply is in.
     const gpu_lock::Turn turn(cancel);
     json wire = json::array();
@@ -645,8 +707,8 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
         error_body.clear();
         status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
                                  [&](const std::string& line) {
-                                     const std::string text = assembler.feed(line);
-                                     if (!text.empty() && on_text) on_text(text);
+                                     const std::string text = assembler.feed(line, &sink);
+                                     if (!text.empty() && sink.text) sink.text(text);
                                  },
                                  cancel, &error_body);
         if (status != 503 || std::chrono::steady_clock::now() >= patience) break;
@@ -663,6 +725,8 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
 }
 
 int OpenAIClient::context_window() {
+    if (window_) return *window_;
+    window_ = 0;
     try {
         const HttpResponse response = http_get(base_ + "props", {}, 3);
         if (response.status != 200) return 0;
@@ -670,12 +734,12 @@ int OpenAIClient::context_window() {
         if (!object.is_object()) return 0;
         if (object.contains("default_generation_settings") && object["default_generation_settings"].is_object()) {
             const json& settings = object["default_generation_settings"];
-            if (settings.contains("n_ctx") && settings["n_ctx"].is_number_integer()) return std::max(0, settings["n_ctx"].get<int>());
+            if (settings.contains("n_ctx") && settings["n_ctx"].is_number_integer()) window_ = std::max(0, settings["n_ctx"].get<int>());
         }
-        if (object.contains("n_ctx") && object["n_ctx"].is_number_integer()) return std::max(0, object["n_ctx"].get<int>());
+        if (*window_ == 0 && object.contains("n_ctx") && object["n_ctx"].is_number_integer()) window_ = std::max(0, object["n_ctx"].get<int>());
     } catch (const std::exception&) {
     }
-    return 0;
+    return *window_;
 }
 
 std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& url, const std::string& key, double timeout_seconds) {

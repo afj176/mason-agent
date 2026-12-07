@@ -6,13 +6,19 @@
 namespace mason {
 
 ModelReply RoleModel::complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) {
+    StreamSink sink;
+    sink.text = on_text;
+    return stream(messages, tools, sink, cancel);
+}
+
+ModelReply RoleModel::stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) {
     int number = 0;
     {
         std::lock_guard<std::mutex> guard(lock_);
         number = ++calls_;
     }
     if (limit_ > 0 && number > limit_) throw Error("The " + role_ + " has been asked " + std::to_string(limit_) + " times, which is its limit (/roles limit N changes it).");
-    const ModelReply reply = base_.complete(messages, tools, on_text, cancel);
+    const ModelReply reply = base_.stream(messages, tools, sink, cancel);
     if (!trace_.empty()) {
         try {
             json sent = json::array();

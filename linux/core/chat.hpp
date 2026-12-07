@@ -137,6 +137,10 @@ std::string compose(const std::string& text, const std::vector<ChatAttachment>& 
 /// With `tools`, the model may call the conversation's tools, at most 8 rounds per message, and then must answer.
 void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
           const std::function<void(const std::string&)>& on_text, const CancelToken& cancel = nullptr, const ChatTools* tools = nullptr);
+/// The same, streaming thinking and tool calls as they start too (docs/design/live-runs.md). What the model thought is
+/// kept with the conversation as a "thinking" step whose id is "thinking:" and the index of the message it came before.
+void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
+          const StreamSink& sink, const CancelToken& cancel = nullptr, const ChatTools* tools = nullptr);
 
 }  // namespace chat
 

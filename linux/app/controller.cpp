@@ -85,26 +85,105 @@ Controller::~Controller() {
     if (update.on_quit && update.stage == UpdateStage::Ready) install_update(false);
 }
 
-void Controller::post(std::function<void()> work) {
+void Controller::post(std::function<void()> work, bool state) {
     {
         std::lock_guard<std::mutex> guard(queue_lock_);
-        queue_.push_back(std::move(work));
+        queue_.emplace_back(std::move(work), state);
     }
     dispatcher_.emit();
 }
 
 void Controller::drain() {
+    bool state = false;
     while (true) {
-        std::function<void()> work;
+        std::pair<std::function<void()>, bool> work;
         {
             std::lock_guard<std::mutex> guard(queue_lock_);
             if (queue_.empty()) break;
             work = std::move(queue_.front());
             queue_.pop_front();
         }
-        work();
+        work.first();
+        state = state || work.second;
     }
-    changed.emit();
+    if (state) changed.emit();
+}
+
+void Controller::feed(bool chat, AgentEvent event) {
+    {
+        std::lock_guard<std::mutex> guard(feed_lock_);
+        feed_.push_back({chat, std::move(event)});
+        if (feed_posted_) return;
+        feed_posted_ = true;
+    }
+    post([this] { flush_feed(); }, false);
+}
+
+void Controller::flush_feed() {
+    std::vector<FeedEntry> taken;
+    {
+        std::lock_guard<std::mutex> guard(feed_lock_);
+        taken.swap(feed_);
+        feed_posted_ = false;
+    }
+    bool state = false;
+    for (FeedEntry& entry : taken) {
+        const AgentEvent& event = entry.event;
+        if (entry.chat) {
+            switch (event.kind) {
+                case AgentEvent::Kind::ActivityStarted:
+                case AgentEvent::Kind::ActivityFinished: {
+                    const auto found = std::find_if(chat_steps.begin(), chat_steps.end(), [&](const Activity& item) { return item.id == event.activity.id; });
+                    if (found != chat_steps.end()) *found = event.activity;
+                    else chat_steps.push_back(event.activity);
+                    break;
+                }
+                default: break;
+            }
+            chat_turn.apply(event);
+            continue;
+        }
+        if (!running) continue;
+        switch (event.kind) {
+            case AgentEvent::Kind::ActivityStarted:
+                live_activities.push_back(event.activity);
+                state = true;
+                break;
+            case AgentEvent::Kind::ActivityFinished:
+            case AgentEvent::Kind::Helper:
+                for (Activity& item : live_activities) {
+                    if (item.id == event.activity.id) item = event.activity;
+                }
+                if (event.kind == AgentEvent::Kind::Helper) {
+                    // The helper's card is on its delegate_task call; its live step shows in the activity line.
+                    if (const auto card = helpers::Card::from_text(event.activity.helper); card && card->running) live.set_phrase(helpers::title(*card) + " · step " + std::to_string(std::max(1, card->step)));
+                }
+                state = true;
+                break;
+            case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); state = true; break;
+            case AgentEvent::Kind::Progress: live_progress = event.progress; break;
+            case AgentEvent::Kind::FollowUp: {
+                // The previous request is finished: show it as it ended, and the follow-up as the request now running.
+                Session shown = *event.session;
+                Turn turn;
+                turn.request = event.text;
+                turn.first_activity = shown.activities.size();
+                live_turn_id = turn.id;
+                shown.turns.push_back(std::move(turn));
+                shown.state = "Running";
+                replace(shown);
+                live_activities.clear();
+                live_caught.clear();
+                waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
+                state = true;
+                break;
+            }
+            default: break;
+        }
+        live.apply(event);
+    }
+    stream_changed.emit();
+    if (state) changed.emit();
 }
 
 // ---- sessions --------------------------------------------------------------------------------------------------
@@ -629,8 +708,7 @@ void Controller::send(const std::string& text) {
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
-    live_text.clear();
-    live_status = "Thinking";
+    live.start();
     live_activities.clear();
     live_caught.clear();
     live_progress = RunProgress{};
@@ -641,6 +719,7 @@ void Controller::send(const std::string& text) {
         Turn turn;
         turn.request = review::request(input, shown.comments);
         turn.first_activity = shown.activities.size();
+        live_turn_id = turn.id;
         shown.turns.push_back(std::move(turn));
         shown.state = "Running";
         replace(shown);
@@ -670,50 +749,7 @@ void Controller::send(const std::string& text) {
                     approval_answer_.reset();
                     return allow;
                 },
-                [&](const AgentEvent& event) {
-                    post([this, event] {
-                        switch (event.kind) {
-                            case AgentEvent::Kind::Text: live_text += event.text; break;
-                            case AgentEvent::Kind::ActivityStarted:
-                                live_text.clear();
-                                live_status = replace_all(event.activity.tool, "_", " ") + " " + event.activity.subject;
-                                live_activities.push_back(event.activity);
-                                break;
-                            case AgentEvent::Kind::ActivityFinished:
-                                for (Activity& item : live_activities) {
-                                    if (item.id == event.activity.id) item = event.activity;
-                                }
-                                live_status = "Thinking";
-                                break;
-                            case AgentEvent::Kind::Status: live_status = event.text; break;
-                            case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); break;
-                            case AgentEvent::Kind::Progress: live_progress = event.progress; break;
-                            case AgentEvent::Kind::Helper: {
-                                // The helper's card is on its delegate_task call; its live step shows in the status.
-                                for (Activity& item : live_activities) {
-                                    if (item.id == event.activity.id) item = event.activity;
-                                }
-                                if (const auto card = helpers::Card::from_text(event.activity.helper); card && card->running) live_status = helpers::title(*card) + " · step " + std::to_string(std::max(1, card->step));
-                                break;
-                            }
-                            case AgentEvent::Kind::FollowUp: {
-                                // The previous request is finished: show it as it ended, and the follow-up as the request now running.
-                                Session shown = *event.session;
-                                Turn turn;
-                                turn.request = event.text;
-                                turn.first_activity = shown.activities.size();
-                                shown.turns.push_back(std::move(turn));
-                                shown.state = "Running";
-                                replace(shown);
-                                live_text.clear();
-                                live_activities.clear();
-                                live_caught.clear();
-                                waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
-                                break;
-                            }
-                        }
-                    });
-                });
+                [&](const AgentEvent& event) { feed(false, event); });
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
             agent.run(working, input, cancel);
@@ -733,8 +769,8 @@ void Controller::send(const std::string& text) {
             notification.emit(working.title, (look ? look->headline : working.state) + (working.detail.empty() ? "" : ": " + working.detail));
             running = false;
             waiting_follow_ups = 0;
-            live_text.clear();
-            live_status.clear();
+            live.finish();
+            live_turn_id.clear();
             live_activities.clear();
         });
     });
@@ -912,7 +948,7 @@ void Controller::send_chat(const std::string& text) {
     }
     if (chat_thread_.joinable()) chat_thread_.join();
     chat_running = true;
-    chat_live.clear();
+    chat_turn.start();
     chat_problem.clear();
     chat_steps.clear();
     chat_approval.reset();
@@ -946,17 +982,25 @@ void Controller::send_chat(const std::string& text) {
                 return answer;
             };
             tools.step = [this](const Activity& step) {
-                post([this, step] {
-                    const auto found = std::find_if(chat_steps.begin(), chat_steps.end(), [&](const Activity& item) { return item.id == step.id; });
-                    if (found != chat_steps.end()) *found = step;
-                    else chat_steps.push_back(step);
-                    chat_live.clear();
-                    changed.emit();
-                });
+                AgentEvent event{step.state == "running" ? AgentEvent::Kind::ActivityStarted : AgentEvent::Kind::ActivityFinished, "", step};
+                feed(true, event);
             };
-            chat::send(working, text, files, model, *chat_store_, [this](const std::string& piece) {
-                post([this, piece] { chat_live += piece; changed.emit(); });
-            }, cancel, &tools);
+            StreamSink sink;
+            sink.text = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Text, piece, {}}); };
+            sink.reasoning = [this](const std::string& piece) { feed(true, {AgentEvent::Kind::Reasoning, piece, {}}); };
+            sink.tool_call_started = [this](size_t index, const std::string& name) {
+                AgentEvent event{AgentEvent::Kind::ToolCallStarted, name, {}};
+                event.index = index;
+                feed(true, event);
+            };
+            sink.tool_args = [this](size_t index, size_t bytes, size_t lines, const std::string& head) {
+                AgentEvent event{AgentEvent::Kind::ToolArgs, head, {}};
+                event.index = index;
+                event.bytes = bytes;
+                event.lines = lines;
+                feed(true, event);
+            };
+            chat::send(working, text, files, model, *chat_store_, sink, cancel, &tools);
         } catch (const Cancelled&) {
         } catch (const std::exception& error) {
             problem = error.what();
@@ -965,7 +1009,7 @@ void Controller::send_chat(const std::string& text) {
             // The store has the conversation as far as it got: with the answer, or with the question alone.
             chats_ = chat_store_->conversations();
             chat_running = false;
-            chat_live.clear();
+            chat_turn.finish();
             chat_steps.clear();
             chat_approval.reset();
             chat_sending.clear();
@@ -1020,8 +1064,9 @@ void Controller::compact() {
     if (run_thread_.joinable()) run_thread_.join();
     running = true;
     running_session = current->id;
-    live_text.clear();
-    live_status = "Compacting the conversation";
+    live.start();
+    live.set_phrase("Compacting the conversation");
+    live_turn_id.clear();
     live_activities.clear();
     changed.emit();
     run_cancel_ = make_cancel();
@@ -1044,7 +1089,7 @@ void Controller::compact() {
         post([this, working, done, message] {
             if (done) replace(working);
             running = false;
-            live_status.clear();
+            live.finish();
             changed.emit();
             notice.emit(message);
         });

@@ -202,6 +202,16 @@ struct TestProofResult {
 json test_proof_json(const TestProofResult& proof);
 TestProofResult test_proof_from_json(const json& saved);
 
+/// Something a request showed between its steps that is not an activity (docs/design/live-runs.md): what the model
+/// thought ("thinking"), text it wrote before a tool call ("text"), or a check Mason ran itself ("check"). `at` is the
+/// session activity index it came before, so the thread shows it in the same place after the run as during it.
+struct TurnNote {
+    std::string kind, text;
+    size_t at = 0;
+    int seconds = 0;
+    std::string state = "";  ///< For a check: "completed" or "failed".
+};
+
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
@@ -226,6 +236,8 @@ struct Turn {
     std::string started = "", finished = "";
     /// For-you-to-try items the user tried and said look right (docs/design/thread-first.md §3).
     std::vector<std::string> looked_right = {};
+    /// Thinking, text before tool calls and Mason's own checks, in the order they happened.
+    std::vector<TurnNote> notes = {};
 };
 
 /// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's

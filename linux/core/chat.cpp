@@ -5,7 +5,9 @@
 #include "tools.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <optional>
 #include <map>
 #include <set>
 
@@ -407,6 +409,13 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
 
 void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
           const std::function<void(const std::string&)>& on_text, const CancelToken& cancel, const ChatTools* tools) {
+    StreamSink sink;
+    sink.text = on_text;
+    send(conversation, text, attachments, model, store, sink, cancel, tools);
+}
+
+void send(ChatConversation& conversation, const std::string& text, const std::vector<ChatAttachment>& attachments, ChatModel& model, ChatStore& store,
+          const StreamSink& given, const CancelToken& cancel, const ChatTools* tools) {
     const std::string typed = trim(text);
     if (typed.empty() && attachments.empty()) throw Error("Type a message first.");
     if (attachments.size() > ChatAttachment::kMaxPerMessage) throw Error("Attach at most " + std::to_string(ChatAttachment::kMaxPerMessage) + " files to one message.");
@@ -460,7 +469,39 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         }
         conversation.prompt_tokens = 0;
     }
-    const std::function<void(const std::string&)> sink = on_text ? on_text : std::function<void(const std::string&)>([](const std::string&) {});
+    // Thinking is timed from its first word to the first word of the answer or tool call.
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> thinking_from, thinking_to;
+    const auto stop_thinking = [&] {
+        if (thinking_from && !thinking_to) thinking_to = Clock::now();
+    };
+    StreamSink sink = given;
+    sink.text = [&](const std::string& piece) {
+        stop_thinking();
+        if (given.text) given.text(piece);
+    };
+    sink.reasoning = [&](const std::string& piece) {
+        if (!thinking_from) thinking_from = Clock::now();
+        if (given.reasoning) given.reasoning(piece);
+    };
+    sink.tool_call_started = [&](size_t index, const std::string& name) {
+        stop_thinking();
+        if (given.tool_call_started) given.tool_call_started(index, name);
+    };
+    const auto keep_thinking = [&](const ModelReply& reply) {
+        stop_thinking();
+        if (trim(reply.reasoning).empty()) return;
+        Activity thought;
+        thought.id = "thinking:" + std::to_string(conversation.messages.size());
+        thought.tool = "thinking";
+        thought.state = "completed";
+        const int seconds = thinking_from ? static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(*thinking_to - *thinking_from).count()) : 0;
+        thought.subject = std::to_string(std::max(1, seconds));
+        thought.result = utf8_length(reply.reasoning) > 20000 ? utf8_prefix(reply.reasoning, 20000) : reply.reasoning;
+        conversation.steps.push_back(thought);
+        thinking_from.reset();
+        thinking_to.reset();
+    };
     std::unique_ptr<web::Access> access;
     for (int round = 0;; round++) {
         // After eight rounds of tools the model is sent none, and told to answer.
@@ -470,7 +511,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         if (last && !offered_tools.empty()) asked.push_back({"system", "You have used every tool round for this message. Answer now from what you have.", {}, ""});
         ModelReply reply;
         try {
-            reply = model.complete(asked, sent, sink, cancel);
+            reply = model.stream(asked, sent, sink, cancel);
         } catch (const ModelUnavailable& error) {
             if (sent.empty() || !refuses_tools(error)) throw;
             // The server will not take tools: remember it for this run, and ask once more without them.
@@ -478,9 +519,10 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             offered_tools.clear();
             sent.clear();
             conversation.messages.front().content = std::string(kSystemPrompt) + pinned;
-            reply = model.complete(conversation.messages, sent, sink, cancel);
+            reply = model.stream(conversation.messages, sent, sink, cancel);
         }
         check_cancel(cancel);
+        keep_thinking(reply);
         if (reply.tool_calls.empty() && !sent.empty()) {
             if (auto written = recover_tool_call(reply.text, sent)) reply.tool_calls.push_back(*written);
         }
