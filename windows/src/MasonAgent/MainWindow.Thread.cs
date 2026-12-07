@@ -103,6 +103,8 @@ public sealed partial class MainWindow
     /// One card per run (§2, §4): the 28 px pose, the headline, the count line and the size; a row per check with how it
     /// was checked or a Try it link; and the state's actions in the footer when <paramref name="act"/> is given.
     /// </summary>
+    const double NarrowCardWidth = 600;
+
     static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox)
     {
         var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 14, 12) };
@@ -114,10 +116,12 @@ public sealed partial class MainWindow
         Grid.SetColumn(headline, 1); head.Children.Add(headline);
         var count = new TextBlock { Text = result.CountLine, Style = Token("MasonBodySecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
         Grid.SetColumn(count, 2); head.Children.Add(count);
+        head.RowDefinitions.Add(new() { Height = GridLength.Auto }); head.RowDefinitions.Add(new() { Height = GridLength.Auto });
         if (result.Files > 0) { var size = ChangeSize(result.Files, result.Added, result.Removed); Grid.SetColumn(size, 3); head.Children.Add(size); }
         var card = new StackPanel();
         card.Children.Add(head);
 
+        var narrowSwaps = new List<(FrameworkElement Right, FrameworkElement Below)>();
         if (result.Rows.Count > 0)
         {
             var rows = new StackPanel { Padding = new Thickness(14, 6, 14, 6) };
@@ -145,8 +149,17 @@ public sealed partial class MainWindow
                 }
                 else
                 {
-                    var how = new TextBlock { Text = row.ToTry ? "for you to try" : row.How, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, MaxWidth = 220, TextTrimming = TextTrimming.CharacterEllipsis };
+                    var howText = row.ToTry ? "for you to try" : row.How;
+                    var how = new TextBlock { Text = howText, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, MaxWidth = 220, TextTrimming = TextTrimming.CharacterEllipsis };
                     Grid.SetColumn(how, 2); line.Children.Add(how);
+                    // A narrow card (the thread beside the review panel) moves how it was checked to a second muted line.
+                    if (howText.Length > 0)
+                    {
+                        var below = new TextBlock { Text = howText, Style = Token("MasonCaptionTertiary"), TextTrimming = TextTrimming.CharacterEllipsis, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 1, 0, 5) };
+                        var words = new StackPanel(); line.Children.Remove(what); words.Children.Add(what); words.Children.Add(below);
+                        words.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(words, 1); line.Children.Add(words);
+                        narrowSwaps.Add((how, below));
+                    }
                 }
                 if (row.Expected != null || row.Saw != null)
                 {
@@ -178,6 +191,18 @@ public sealed partial class MainWindow
             card.Children.Add(new Border { Child = footer, Style = Token("MasonCardFooter") });
         }
         var surface = new Border { Child = card, Style = Token("MasonResultCard") };
+        // Under 600 px the count line drops under the headline and each row's how-checked text goes to a second line,
+        // so a check sentence never wraps to three lines beside the review panel.
+        bool? narrowShown = null;
+        surface.SizeChanged += (_, e) =>
+        {
+            bool narrow = e.NewSize.Width < NarrowCardWidth;
+            if (narrow == narrowShown) return;
+            narrowShown = narrow;
+            foreach (var (right, below) in narrowSwaps) { right.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible; below.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed; }
+            Grid.SetColumn(count, narrow ? 1 : 2); Grid.SetRow(count, narrow ? 1 : 0); Grid.SetColumnSpan(count, narrow ? 3 : 1);
+            Grid.SetRowSpan(pose, narrow ? 2 : 1);
+        };
         AutomationProperties.SetName(surface, result.Headline + (result.CountLine.Length > 0 ? ", " + result.CountLine : ""));
         return surface;
     }

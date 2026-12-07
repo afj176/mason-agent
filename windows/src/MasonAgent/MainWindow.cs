@@ -139,7 +139,7 @@ public sealed partial class MainWindow : Window
         AutomationProperties.SetName(status, "Status");
         AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         // Long errors are trimmed in the strip; the tooltip carries the full text.
-        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ToolTipService.SetToolTip(status, status.Text));
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { ToolTipService.SetToolTip(status, status.Text); ShowStrip(); });
         pageContext.MaxWidth = 420;
 
         var strip = new Grid { ColumnSpacing = 16, Padding = new Thickness(20, 6, 20, 6) };
@@ -192,11 +192,20 @@ public sealed partial class MainWindow : Window
         if(name == "Models and connections") refreshModelLibrary?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;
-        if (stripFrame != null) stripFrame.Visibility = name is "Code" or "Settings" ? Visibility.Collapsed : Visibility.Visible;
+        ShowStrip();
         if (changed) RefreshSidebar();
         // A model row's Code or Chat button hands off to its page (connected animation); otherwise the page
         // enters the way navigation moved, like the stacked pages of Windows Settings.
         if (changed && !Fluent.Connect("workspace-card", pages[name])) Fluent.PageIn(pages[name], MotionFor(from, name));
+    }
+
+    /// <summary>thread-first.md §1 removes the status strip: it shows on Chat and Models only while it has something to
+    /// say (an error or a step in progress), never the idle "Ready".</summary>
+    void ShowStrip()
+    {
+        if (stripFrame == null) return;
+        bool idle = string.IsNullOrWhiteSpace(status.Text) || status.Text.Trim() is "Ready" or "Ready.";
+        stripFrame.Visibility = currentRoute is "Code" or "Settings" || idle ? Visibility.Collapsed : Visibility.Visible;
     }
 
     void Navigate(string name)

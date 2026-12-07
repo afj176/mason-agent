@@ -774,7 +774,7 @@ public sealed partial class MainWindow
         var llamaNoticeGrid=new Grid{ColumnSpacing=12};foreach(var w in new[]{new GridLength(1,GridUnitType.Star),GridLength.Auto,GridLength.Auto})llamaNoticeGrid.ColumnDefinitions.Add(new(){Width=w});
         var llamaNoticeText=Stack2(llamaNoticeTitle,llamaNoticeDetail);llamaNoticeText.VerticalAlignment=VerticalAlignment.Center;
         llamaNoticeGrid.Children.Add(llamaNoticeText);Grid.SetColumn(llamaNoticeNotes,1);llamaNoticeGrid.Children.Add(llamaNoticeNotes);Grid.SetColumn(llamaNoticeUpdate,2);llamaNoticeGrid.Children.Add(llamaNoticeUpdate);
-        var llamaNoticeCard=new Border{Child=llamaNoticeGrid,Padding=new Thickness(14,12,14,12),CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),Visibility=Visibility.Collapsed};
+        var llamaNoticeCard=new Border{Child=llamaNoticeGrid,Padding=new Thickness(14,12,14,12),Margin=new Thickness(0,16,0,0),CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),Visibility=Visibility.Collapsed};
         llamaNoticeCard.SetValue(Microsoft.UI.Xaml.Automation.AutomationProperties.NameProperty,"llama.cpp update");
         void NoticeTint(){if(BrandHighContrast)return;bool dark=root.ActualTheme==ElementTheme.Dark;llamaNoticeCard.Background=new SolidColorBrush(ThemePalette.Card(dark));llamaNoticeCard.BorderBrush=new SolidColorBrush(ThemePalette.Line(dark));}
         NoticeTint();root.ActualThemeChanged+=(_,_)=>NoticeTint();

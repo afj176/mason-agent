@@ -118,7 +118,7 @@ public sealed partial class MainWindow
         var pending = session?.ReviewComments;
         button.Visibility = pending?.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (session == null || pending == null || pending.Count == 0) { button.Flyout = null; return; }
-        button.Content = $"Review comments ({pending.Count})";
+        button.Content = pending.Count == 1 ? "1 comment attached" : $"{pending.Count} comments attached";
         AutomationProperties.SetName(button, $"{pending.Count} review {(pending.Count == 1 ? "comment" : "comments")} attached to the next message");
         var menu = new MenuFlyout();
         menu.Opening += (_, _) =>
