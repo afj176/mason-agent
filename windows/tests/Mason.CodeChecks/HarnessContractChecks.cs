@@ -1,4 +1,4 @@
-using Mason.Code;
+﻿using Mason.Code;
 using Mason;
 using System.Text.Json;
 
@@ -63,9 +63,9 @@ internal static class HarnessContractChecks
             var session=store.New(web);session.Permission=CodePermission.Auto;
             var flow=new BrowserRecovery();
             await new CodeEngine(store,flow,(_,_)=>throw new Exception("Unexpected approval"),()=>{}).Run(session,"Build a map viewer",default);
-            check(flow.Repaired && session.State=="Needs verification" && session.Activities.Any(a=>a.Tool=="browser_load" && a.Result.Contains("index.html:")) &&
+            check(flow.Repaired && session.State=="Completed" && session.Activities.Any(a=>a.Tool=="browser_load" && a.Result.Contains("index.html:")) &&
                 session.Turns.Single(t=>t.Acceptance!=null).Acceptance!.Results.Any(r=>r.Passed && r.Check.Kind=="browser_text"),
-                "an inline syntax error on a page over 4 KB is repaired autonomously while a subjective requirement stays open");
+                "an inline syntax error on a page over 4 KB is repaired autonomously while a subjective requirement stays for you to try");
             File.WriteAllText(Path.Combine(web,"handler.js"),"document.querySelector('button').onclick=()=>{throw Error('broken click')};");
             File.WriteAllText(Path.Combine(web,"index.html"),"<button>Open</button><script src='handler.js'></script>");
             var checkedPage=new AcceptanceCheck(1,"Open map","browser_click","index.html","Open","Map opened");

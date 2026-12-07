@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Text;
 using System.Text.Json;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -112,7 +112,7 @@ public sealed partial class MainWindow
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
         void Save()
         {
-            try { library.Save(); }
+            try { library.Save(); RefreshSidebar(); }
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
@@ -484,6 +484,8 @@ public sealed partial class MainWindow
         // The title bar search opens conversations and starts new ones through these.
         openChatConversation = chosen => { if (busy) { status.Text = "Stop the current answer before opening another conversation."; return; } Navigate("Chat"); if (chosen != conversation) Select(chosen); };
         newNativeChat = () => New();
+        currentChat = () => conversation;
+        libraryToggle.Visibility = Visibility.Collapsed;
         profiles.SelectionChanged += async (_, _) => { if (!loading) { conversation.ProfileId = SelectedChatProfile(profiles)?.Id; SaveSoon(); ProfileState(); await RefreshServer(); } };
         history.SelectionChanged += (_, _) => { if (!refreshingHistory && !busy && history.SelectedItem is ChatHistoryItem item) Select(item.Conversation); };
         historySearch.TextChanged += (_, _) => History();
@@ -503,7 +505,8 @@ public sealed partial class MainWindow
             double width = layout.ActualWidth > 0 ? layout.ActualWidth : 1300;
             // The library is the way back to earlier conversations, so it stays at ordinary window sizes.
             // The reference panel needs a wide window unless it was opened on purpose.
-            bool showLibrary = saved.LibraryOpen && (width >= 700 || forcedPanel == "library");
+            // Conversations are listed in the window sidebar (thread-first.md §1), so the page keeps no library column.
+            bool showLibrary = false;
             bool showPreview = saved.PreviewOpen && (width >= 1100 || forcedPanel == "preview");
             if (width < 1100 && showLibrary && showPreview) { if (forcedPanel == "preview") showLibrary = false; else showPreview = false; }
             libraryPanel.Visibility = showLibrary ? Visibility.Visible : Visibility.Collapsed; previewPanel.Visibility = showPreview ? Visibility.Visible : Visibility.Collapsed;

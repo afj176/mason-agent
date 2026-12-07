@@ -250,8 +250,9 @@ static class EngineBuildChecks
         var blind = store.New(Directory.CreateDirectory(Path.Combine(area, "blind")).FullName); blind.Mode = "build"; blind.Permission = CodePermission.Auto;
         await new CodeEngine(store, new Judge([_ => Tool("create_file", new { path = "index.html", content = darkPage }), _ => Done()], Plan, null),
             (_, _) => Task.FromResult(true), () => { }).Run(blind, "In index.html show a heading named \"Moon Shop\". The page uses a dark theme.", default);
-        check(blind.Activities.Single(a => a.Tool == CodeVisualCheck.Tool).Result == "No model that reads images is set, so the page was not looked at." && blind.State == "Needs verification",
-            "with no model that reads images the page is not looked at, it says so, and the requirement stays unverified");
+        check(blind.Activities.Single(a => a.Tool == CodeVisualCheck.Tool).Result == "No model that reads images is set, so the page was not looked at." && blind.State == "Completed" &&
+              blind.Turns.Last(t => t.Acceptance != null).Acceptance!.Results.Any(r => r.Check.Kind == "unverified" && !r.Passed),
+            "with no model that reads images the page is not looked at, it says so, and the requirement stays for you to try");
 
         // ── C3 assists off ───────────────────────────────────────────────────────────────────────────
         var bare = store.New(project); bare.Mode = "build"; bare.Permission = CodePermission.WorkspaceEdits;

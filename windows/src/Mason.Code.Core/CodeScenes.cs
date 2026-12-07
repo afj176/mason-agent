@@ -87,6 +87,7 @@ public static partial class CodeScenes
                 return items.Length == 1 && PathOf(items[0]) is { } one ? "Edited " + Path.GetFileName(one) : "Edited " + Plural(Distinct(items), "file", "files");
             case CodeSceneKind.Command:
             {
+                if (items.All(a => a.Tool == "verify_acceptance")) return items.Length == 1 ? "Checked the request" : $"Checked the request {items.Length} times";
                 var command = CodeActivityText.Command(items[^1]);
                 // Name the program, not the folder it was found in: C:\Python314\python.exe -m unittest → python -m unittest.
                 if (CodeScenes.Argument(items[^1], "executable") is { Length: > 0 } program && command.StartsWith(program, StringComparison.OrdinalIgnoreCase))

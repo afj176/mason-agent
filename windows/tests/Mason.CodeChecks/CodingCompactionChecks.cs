@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using Mason.Code;
 
 static class CodingCompactionChecks
@@ -9,7 +9,7 @@ static class CodingCompactionChecks
         CodeSession Seed()
         {
             var session = new CodeSession { Workspace = workspace };
-            session.Messages.Add(new("user", JsonSerializer.Serialize(new { request = "Preserve invoice_key ZX-9042, dry-run bytes, and Unicode café 😀.", references = Array.Empty<object>() })));
+            session.Messages.Add(new("user", JsonSerializer.Serialize(new { request = "Preserve invoice_key ZX-9042, dry-run bytes, and Unicode cafÃ© ðŸ˜€.", references = Array.Empty<object>() })));
             for (int i = 0; i < 12; i++)
             {
                 session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "Inspect source.", tool = new { name = "read_file", arguments = new { path = "module" + i + ".py" } } })));
@@ -27,7 +27,7 @@ static class CodingCompactionChecks
         using (var memory = JsonDocument.Parse(prepared[1].Content))
         {
             var ledger = memory.RootElement.GetProperty("ledger");
-            check(ledger.GetProperty("retained_user_requests")[0].GetProperty("request").GetString() == "Preserve invoice_key ZX-9042, dry-run bytes, and Unicode café 😀.", "checkpoint protects exact user identifiers, constraints and Unicode outside the digest");
+            check(ledger.GetProperty("retained_user_requests")[0].GetProperty("request").GetString() == "Preserve invoice_key ZX-9042, dry-run bytes, and Unicode cafÃ© ðŸ˜€.", "checkpoint protects exact user identifiers, constraints and Unicode outside the digest");
             check(ledger.GetProperty("recent_command_receipts")[0].GetProperty("state").GetString() == "Failed" && ledger.GetProperty("session_changes")[0].GetProperty("last_written_sha256").GetString() == new string('a', 64), "checkpoint carries actual command state and written hashes without fabricating success");
         }
         check(prepared[0] == system && prepared.Skip(2).SequenceEqual(session.Messages.Skip(session.Checkpoints[0].ThroughMessages)), "current protocol and repository instructions plus recent action/result pairs remain verbatim");
@@ -68,7 +68,7 @@ static class CodingCompactionChecks
             var engineSession = Seed(); engineSession.Permission = CodePermission.ReadOnly;
             var engineModel = new ContextFixture { Actions = [Tool("create_file", new { path = "compaction-escape.txt", content = "bad" }), Tool("create_file", new { path = "compaction-escape.txt", content = "bad" }), Tool("open_file", new { path = "README.md" }), new("Actual read-only artifact opened.", null, default)] };
             await new CodeEngine(store, engineModel, (_, _) => Task.FromResult(true), () => { }).Run(engineSession, "Inspect the README; do not write.", default);
-            check(engineSession.State == "Needs verification" && engineSession.Checkpoints.Count > 0 && engineModel.NextCalls == 4 && !File.Exists(Path.Combine(workspace, "compaction-escape.txt")), "engine continues after compaction without weakening file permissions, replaying tools or claiming unsupported acceptance");
+            check(engineSession.State == "Completed" && engineSession.Turns.Where(t => t.Acceptance != null).SelectMany(t => t.Acceptance!.Results).All(r => !r.Passed && r.Check.Kind == "unverified") && engineSession.Checkpoints.Count > 0 && engineModel.NextCalls == 4 && !File.Exists(Path.Combine(workspace, "compaction-escape.txt")), "engine continues after compaction without weakening file permissions, replaying tools or claiming unsupported acceptance");
             check(engineSession.Activities.Count(a => a.Tool == "create_file" && a.State == "Denied") == 2 && engineSession.Activities.Count(a => a.Tool == "open_file") == 1, "denied-operation guard and exactly-once successful tool receipt survive compacted context");
         }
         static CodeAction Tool(string name, object arguments) => new("Observed fixture operation.", name, JsonSerializer.SerializeToElement(arguments));
