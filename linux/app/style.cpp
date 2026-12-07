@@ -284,6 +284,12 @@ button.link-button-small { font-size: 12px; color: @accent_color; padding: 0 4px
 .result-rows { padding: 6px 14px; }
 .result-row { min-height: 30px; }
 .result-how { font-size: 12px; color: @mason_muted; }
+.result-file-list { padding: 4px 14px; }
+.result-rows + .result-file-list { border-top: 1px solid alpha(@view_fg_color, 0.05); }
+.result-file { min-height: 28px; }
+.result-file-path { font-family: monospace; font-size: 12.5px; }
+.result-file-size .figure-added, .result-file-size .figure-removed { font-size: 12px; }
+.result-file-more { font-size: 12px; color: @mason_muted; margin: 2px 0 4px 0; }
 button.result-link { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; }
 .result-footer { padding: 10px 14px; border-top: 1px solid alpha(@view_fg_color, 0.05); background: @window_bg_color; border-radius: 0 0 12px 12px; }
 button.result-action { min-height: 30px; padding: 0 12px; border-radius: 6px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; }
