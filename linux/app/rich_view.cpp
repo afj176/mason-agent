@@ -134,7 +134,7 @@ Gtk::Label* table_words(const std::string& text, const char* css, bool number, b
     return label;
 }
 
-/// The grid of a table: bold muted headers, numbers right-aligned with tabular figures, a line between rows. Text
+/// The grid of a table: semibold headers in the text colour, numbers right-aligned with tabular figures, a line between rows. Text
 /// columns share the width and wrap; numbers keep to one line at the right.
 /// `on_header` (when set) makes each header a button that sorts by its column.
 Gtk::Widget* table_grid_of(const TableData& table, size_t limit, std::function<void(size_t)> on_header = nullptr) {
