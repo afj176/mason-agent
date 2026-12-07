@@ -843,14 +843,34 @@ const FollowUp* next_follow_up(const std::vector<FollowUp>& pending) {
 }
 }  // namespace
 
-void Agent::apply_reasoning(const std::string& level, ChatModel& model) {
+namespace {
+/// The client under role and turn-taking wrappers, when there is one.
+OpenAIClient* client_of(ChatModel& model) {
     ChatModel* inner = &model;
     for (int depth = 0; depth < 4; depth++) {
         if (auto* role = dynamic_cast<RoleModel*>(inner)) inner = &role->base();
         else if (auto* turns = dynamic_cast<gpu_lock::TakingTurns*>(inner)) inner = &turns->inner();
         else break;
     }
-    if (auto* client = dynamic_cast<OpenAIClient*>(inner)) client->add_extra_body(chat::reasoning_body(level));
+    return dynamic_cast<OpenAIClient*>(inner);
+}
+}  // namespace
+
+void Agent::apply_reasoning(const std::string& level, ChatModel& model) {
+    OpenAIClient* client = client_of(model);
+    if (!client) return;
+    const json body = chat::reasoning_body(level);
+    client->add_extra_body(body);
+    // A level for every request replaces the planning-only choice.
+    if (!body.empty()) client->set_thinking_for_planning(false);
+}
+
+void Agent::apply_thinking(const std::string& choice, ChatModel& model) {
+    // "on" sends nothing: the server's own, with thinking available.
+    if (choice == "off") apply_reasoning("off", model);
+    else if (choice == "planning") {
+        if (OpenAIClient* client = client_of(model)) client->set_thinking_for_planning(true);
+    }
 }
 
 void Agent::run(Session& session, const std::string& request, const CancelToken& cancel) {

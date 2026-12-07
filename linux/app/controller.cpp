@@ -43,6 +43,7 @@ Controller::Controller() {
         // Chat stays empty when its folder cannot be opened; the coding sessions are unaffected.
     }
     runtime_path = llama::find();
+    refresh_downloads();
     refresh_models(true);
     // Scheduled requests are checked shortly after launch and then every minute while the app is open.
     Glib::signal_timeout().connect_seconds_once([this] { run_due_schedules(); }, 8);
@@ -652,12 +653,13 @@ void Controller::send(const std::string& text) {
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const std::shared_ptr<bool> alive = alive_;
-    // Models › In use › Thinking; a session's own reasoning level, when it has one, is applied after it and wins.
-    const std::string thinking_level = models_view::thinking_level(thinking(), working.permission, working.ask_only);
-    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_level]() mutable {
+    // Models › In use › Thinking, kept per model; a session's own reasoning level, when it has one, is applied after it and wins.
+    const std::optional<LocalModel> file = server() && server()->endpoint == target ? std::optional<LocalModel>(server()->model) : std::nullopt;
+    const std::string thinking_choice = models_view::thinking_for(models_view::thinking_choice_for(target, file, store_->home()), working.permission, working.ask_only);
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_choice]() mutable {
         try {
             OpenAIClient model(target);
-            if (!thinking_level.empty()) Agent::apply_reasoning(thinking_level, model);
+            Agent::apply_thinking(thinking_choice, model);
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
@@ -1730,46 +1732,113 @@ void Controller::suggest() {
 }
 
 void Controller::fetch(const HubBuild& build, const HubRepository& from, bool use_after, std::optional<HubBuild> companion) {
+    run_download(downloads::prepare(from, build, companion, use_after));
+}
+
+void Controller::run_download(const UnfinishedDownload& job) {
     if (download || !model_busy.empty()) return;
     const std::shared_ptr<bool> alive = alive_;
-    // The name a person reads: the repository's model name and the quantisation ("Qwen3-8B Q4_K_M").
-    std::string shown = from.id.substr(from.id.find('/') + 1);
-    for (const char* suffix : {"-GGUF", "-gguf"}) {
-        if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
-    }
-    if (!build.quant().empty()) shown += " " + build.quant();
     finished_download.reset();
-    model_task("Downloading " + build.file + "…", [this, build, from, alive, use_after, companion, shown](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        const int64_t all = build.bytes + (companion ? companion->bytes : 0);
+    // The strip shows it at once, before the first bytes arrive.
+    DownloadState first;
+    first.title = first.name = job.name;
+    first.key = job.key();
+    first.done = job.done();
+    first.total = job.total();
+    first.fraction = first.total > 0 ? static_cast<double>(first.done) / static_cast<double>(first.total) : 0;
+    paused_downloads.erase(std::remove_if(paused_downloads.begin(), paused_downloads.end(), [&](const UnfinishedDownload& item) { return item.key() == job.key(); }), paused_downloads.end());
+    const fs::path home = store_ ? store_->home() : data_home();
+    model_task("Downloading " + job.name + "…", [this, job, alive, home](const auto&, const CancelToken& cancel) -> std::function<void()> {
         const auto began = std::chrono::steady_clock::now();
+        const int64_t had = job.done();
         auto last = began - std::chrono::seconds(1);
-        auto report = [&](int64_t before, int64_t done) {
+        auto report = [&](int64_t done, int64_t all) {
             const auto now = std::chrono::steady_clock::now();
             if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
             DownloadState state;
-            state.title = shown;
-            state.name = shown;
-            state.done = before + done;
+            state.title = job.name;
+            state.name = job.name;
+            state.key = job.key();
+            state.done = done;
             state.total = all;
             state.fraction = all > 0 ? static_cast<double>(state.done) / static_cast<double>(all) : 0;
+            // The speed counts this session's bytes only, not the ones a resume found on disk.
             const double seconds = std::chrono::duration<double>(now - began).count();
-            state.bytes_per_second = seconds > 1 ? static_cast<double>(state.done) / seconds : 0;
+            state.bytes_per_second = seconds > 1 ? static_cast<double>(std::max<int64_t>(0, state.done - had)) / seconds : 0;
             state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
             state.detail = byte_text(state.done) + " of " + byte_text(all);
-            post([this, state] { download = state; changed.emit(); });
+            post([this, state] {
+                const bool pausing = download && download->pausing;
+                download = state;
+                download->pausing = pausing;
+                changed.emit();
+            });
         };
-        const fs::path file = hub_download(build, from, [&](int64_t done, int64_t) { report(0, done); }, cancel);
-        // The picture reader goes beside the model, where llama.cpp finds it.
-        if (companion) hub_download(*companion, from, [&](int64_t done, int64_t) { report(build.bytes, done); }, cancel);
-        const LocalModel model{file.stem().string(), file.string(), build.bytes, "Mason downloads"};
+        fs::path file;
+        try {
+            file = downloads::run(job, report, cancel, home);
+        } catch (const DownloadPaused& paused) {
+            const std::string why = paused.what();
+            return [this, why] {
+                notice.emit(why);
+                refresh_downloads();
+            };
+        } catch (const Cancelled&) {
+            return [this] { refresh_downloads(); };
+        }
+        const LocalModel model{file.stem().string(), file.string(), job.files.front().bytes, "Mason downloads"};
+        const bool use_after = job.use_after;
+        const std::string shown = job.name;
         return [this, model, use_after, shown] {
             notice.emit("Downloaded and verified " + model.name + ".");
             finished_download = FinishedDownload{shown, model.path, std::chrono::steady_clock::now()};
+            refresh_downloads();
             if (use_after && model.startable() && !runtime_path.empty()) post([this, model] { start_model(model); });
             else post([this] { refresh_models(); });
         };
     });
+    download = first;
+    changed.emit();
+}
+
+void Controller::refresh_downloads() {
+    std::vector<UnfinishedDownload> found;
+    try {
+        for (UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+            if (download && item.key() == download->key) continue;
+            found.push_back(std::move(item));
+        }
+    } catch (const std::exception&) {
+    }
+    paused_downloads = found;
+    changed.emit();
+}
+
+void Controller::pause_download() {
+    if (!download || download->pausing) return;
+    download->pausing = true;
+    // The download stops within a second and keeps its partial file; the strip shows it paused.
+    downloads::request_stop(download->key, "pause", store_ ? store_->home() : data_home());
+    changed.emit();
+}
+
+void Controller::resume_download(const std::string& key) {
+    for (const UnfinishedDownload& item : downloads::unfinished(store_ ? store_->home() : data_home())) {
+        if (item.key() != key) continue;
+        if (item.running()) {
+            notice.emit(item.name + " is downloading in another Mason window.");
+            return;
+        }
+        run_download(item);
+        return;
+    }
+    refresh_downloads();
+}
+
+void Controller::cancel_download(const std::string& key) {
+    downloads::request_stop(key, "cancel", store_ ? store_->home() : data_home());
+    if (!download || download->key != key) refresh_downloads();
 }
 
 // ---- the Models page ---------------------------------------------------------------------------------------------
@@ -1793,12 +1862,17 @@ void Controller::add_model_folder(const std::string& path) {
     refresh_models();
 }
 
-std::string Controller::thinking() const { return Preferences::load().thinking; }
+std::string Controller::thinking(const LocalModel& model) const {
+    const fs::path home = store_ ? store_->home() : data_home();
+    return models_view::thinking_choice(model.path, models_view::declares_thinking(abilities::known(model, home)), home);
+}
 
-void Controller::set_thinking(const std::string& choice) {
-    Preferences preferences = Preferences::load();
-    preferences.thinking = choice;
-    preferences.save();
+void Controller::set_thinking(const LocalModel& model, const std::string& choice) {
+    try {
+        models_view::save_thinking(model.path, choice, store_ ? store_->home() : data_home());
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
     changed.emit();
 }
 

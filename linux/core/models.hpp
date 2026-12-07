@@ -197,7 +197,8 @@ struct Preferences {
     std::string runtime;
     /// Folders and drives the user added to the library (Models › Library › Add a folder or drive…).
     std::vector<std::string> model_folders;
-    /// The Thinking choice on Models › In use: "off", "planning" or "on"; empty sends nothing.
+    /// The Thinking choice on Models › In use before it was kept per model (model-thinking.json): "off", "planning" or
+    /// "on". Read as the choice of every model that has none of its own.
     std::string thinking;
     static Preferences load();
     void save() const;

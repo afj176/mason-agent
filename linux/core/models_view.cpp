@@ -791,10 +791,72 @@ const std::vector<std::pair<std::string, std::string>>& thinking_choices() {
     return choices;
 }
 
-std::string thinking_level(const std::string& choice, Permission permission, bool ask_only) {
-    if (choice == "off") return "off";
-    if (choice == "on") return "medium";
-    if (choice == "planning") return permission == Permission::ReadOnly || ask_only ? "medium" : "off";
+bool declares_thinking(const DeclaredAbilities& declared) { return declared.reasons || !declared.reasoning.empty(); }
+
+std::vector<std::pair<std::string, std::string>> thinking_options(bool declares) {
+    std::vector<std::pair<std::string, std::string>> options;
+    for (const auto& option : thinking_choices()) {
+        if (option.first != "planning" || declares) options.push_back(option);
+    }
+    return options;
+}
+
+namespace {
+std::string full_path(const std::string& path) {
+    std::error_code failure;
+    const fs::path absolute = fs::absolute(path, failure);
+    return (failure ? fs::path(path) : absolute).lexically_normal().string();
+}
+json saved_thinking_all(const fs::path& home) {
+    try {
+        const json saved = json::parse(read_file(home / "model-thinking.json"), nullptr, false);
+        if (saved.is_object()) return saved;
+    } catch (const std::exception&) {
+    }
+    return json::object();
+}
+bool known_choice(const std::string& choice) { return choice == "off" || choice == "planning" || choice == "on"; }
+}  // namespace
+
+std::string saved_thinking(const std::string& path, const fs::path& home) {
+    const json saved = saved_thinking_all(home);
+    const std::string key = full_path(path);
+    if (saved.contains(key) && saved[key].is_string() && known_choice(saved[key].get<std::string>())) return saved[key].get<std::string>();
+    // Before Thinking was kept per model, one choice was kept for every model.
+    const std::string older = Preferences::load().thinking;
+    return known_choice(older) ? older : "on";
+}
+
+void save_thinking(const std::string& path, const std::string& choice, const fs::path& home) {
+    if (!known_choice(choice)) throw Error("Use off, on or planning.");
+    json saved = saved_thinking_all(home);
+    saved[full_path(path)] = choice;
+    write_file_atomic(home / "model-thinking.json", saved.dump(1));
+}
+
+std::string thinking_choice(const std::string& path, bool declares, const fs::path& home) {
+    const std::string saved = saved_thinking(path, home);
+    return saved == "planning" && !declares ? "on" : saved;
+}
+
+std::string thinking_choice_for(const ModelEndpoint& endpoint, const std::optional<LocalModel>& file, const fs::path& home) {
+    if (file && !file->path.empty()) return thinking_choice(file->path, declares_thinking(abilities::known(*file, home)), home);
+    // A server Mason started earlier (another window, a background run) is known by its file's record key.
+    const std::string key = abilities::key_for(endpoint);
+    const json saved = saved_thinking_all(home);
+    for (auto item = saved.begin(); item != saved.end(); ++item) {
+        if (abilities::key_of_file(item.key()) != key || !item.value().is_string()) continue;
+        const std::optional<DeclaredAbilities> declared = abilities::remembered(key, home);
+        const std::string choice = item.value().get<std::string>();
+        if (!known_choice(choice)) return "on";
+        return choice == "planning" && !(declared && declares_thinking(*declared)) ? "on" : choice;
+    }
+    return "";
+}
+
+std::string thinking_for(const std::string& choice, Permission permission, bool ask_only) {
+    if (choice == "off" || choice == "on") return choice;
+    if (choice == "planning") return permission == Permission::ReadOnly || ask_only ? "on" : "planning";
     return "";
 }
 

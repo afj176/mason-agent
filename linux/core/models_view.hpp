@@ -229,8 +229,23 @@ std::string discover_note(const Machine& machine);
 
 /// "off", "planning", "on": the Thinking select. "Off", "On for planning only", "On".
 const std::vector<std::pair<std::string, std::string>>& thinking_choices();
-/// The reasoning level a request is sent with: off sends "off"; planning thinks only for requests that can't change
-/// files (Read only or Ask); on leaves it to the model. Empty sends nothing.
-std::string thinking_level(const std::string& choice, Permission permission, bool ask_only);
+/// The model says it can think: its chat template or server declares it. Only then is "On for planning only" offered.
+bool declares_thinking(const DeclaredAbilities& declared);
+/// The choices the select offers: Off and On always, "On for planning only" between them when the model declares thinking.
+std::vector<std::pair<std::string, std::string>> thinking_options(bool declares);
+/// Thinking is kept per model file in model-thinking.json ({"<full path of the model file>": "off" | "planning" |
+/// "on"}, as on Windows and macOS), shared by the app and `mason`. The saved choice for a file, else the older single
+/// choice in preferences.json, else "on".
+std::string saved_thinking(const std::string& path, const fs::path& home = data_home());
+void save_thinking(const std::string& path, const std::string& choice, const fs::path& home = data_home());
+/// The choice in force for a model file: the saved one, with "planning" read as "on" when the model doesn't declare thinking.
+std::string thinking_choice(const std::string& path, bool declares, const fs::path& home = data_home());
+/// The choice for the model behind an endpoint: the file Mason started there; else the saved file whose record key
+/// the server is known by; else empty (a server Mason didn't start: nothing is sent).
+std::string thinking_choice_for(const ModelEndpoint& endpoint, const std::optional<LocalModel>& file, const fs::path& home = data_home());
+/// How a session sends the choice: "off" for every request; "on" sends nothing (the server's own, thinking available);
+/// "planning" per request (thinks on Mason's planning calls, not on tool-call steps), except in Read only and Ask,
+/// where every request is planning, so "on". Empty sends nothing.
+std::string thinking_for(const std::string& choice, Permission permission, bool ask_only);
 
 }  // namespace mason::models_view

@@ -33,6 +33,26 @@ long http_post_lines(const std::string& url, const std::vector<std::string>& hea
 std::string http_download(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
 
+/// The connection dropped or the server failed part way (no answer, a 5xx): the bytes already written are good to resume.
+struct DownloadInterrupted : Error {
+    using Error::Error;
+};
+/// What a resumable download did: the SHA-256 of the whole file, the ETag the server named it by, and whether the bytes
+/// already on disk were kept (resumed) or thrown away (restarted) because the server ignored the range or the file changed.
+struct DownloadResult {
+    std::string sha256, etag;
+    bool resumed = false, restarted = false;
+};
+/// Like http_download, but keeps what `file` already holds: asks for the rest with an HTTP Range (and If-Range with a
+/// strong `etag`) and appends to it. Starts again from nothing when the server sends the whole file instead (200), says
+/// the range can't be served (416), or its Content-Range, size or ETag says the file is not the one those bytes came
+/// from. The hash covers the whole file: the bytes already there are read first. `on_etag` hears the server's ETag
+/// before any byte is written. Throws DownloadInterrupted when the transfer breaks, Cancelled when cancelled; either way
+/// the bytes received so far stay in `file`.
+DownloadResult http_download_resume(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
+                                    const std::string& etag, const std::function<void(const std::string& etag)>& on_etag,
+                                    const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
+
 // ---- models ----------------------------------------------------------------------------------------------------
 
 struct ToolSpec {
@@ -90,6 +110,10 @@ public:
     /// Adds fields to the extra body, keeping the ones already there (such as the generation settings).
     void add_extra_body(const json& fields) { extra_body_.update(fields); }
     const json& extra_body() const { return extra_body_; }
+    /// Thinking "On for planning only": each request says itself whether the model thinks (chat_template_kwargs
+    /// enable_thinking): on for Mason's planning calls (PlanningCall), off for tool-call steps. Not a server setting.
+    void set_thinking_for_planning(bool on) { thinking_for_planning_ = on; }
+    bool thinking_for_planning() const { return thinking_for_planning_; }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                         const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override;
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
@@ -100,7 +124,21 @@ private:
     ModelEndpoint endpoint_;
     std::string base_;
     json extra_body_ = json::object();
+    bool thinking_for_planning_ = false;
 };
+
+/// While one lives on this thread, the requests it makes are Mason's planning calls: working out the checks and the
+/// plan before the work starts. With Thinking "On for planning only" the model thinks on these and not on tool-call steps.
+class PlanningCall {
+public:
+    PlanningCall();
+    ~PlanningCall();
+    PlanningCall(const PlanningCall&) = delete;
+    PlanningCall& operator=(const PlanningCall&) = delete;
+private:
+    bool outer_;
+};
+bool in_planning_call();
 
 /// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
 /// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
