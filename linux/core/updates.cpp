@@ -408,17 +408,17 @@ fs::path download(const State& state, const Asset& asset, const fs::path& home, 
         if (other.name != "SHA256SUMS.txt" || other.size > 256 * 1024) continue;
         const fs::path sums = folder / "SHA256SUMS.txt";
         const std::string sums_hash = http_download(other.url, sums, other.size, {"github.com", "githubusercontent.com"}, nullptr, cancel);
-        if (!other.sha256.empty() && sums_hash != other.sha256) throw Error("The release's list of checksums did not match GitHub's. Nothing was installed.");
+        if (!other.sha256.empty() && sums_hash != other.sha256) throw Error("The release's list of files didn't match what GitHub published, so nothing was installed.");
         listed = sum_for(read_file(sums), asset.name);
     }
-    if (asset.sha256.empty() && listed.empty()) throw Error("GitHub did not publish a checksum for " + asset.name + ", so Mason won't install it.");
+    if (asset.sha256.empty() && listed.empty()) throw Error("This release has nothing to check " + asset.name + " against, so Mason won't install it.");
     const fs::path file = folder / asset.name;
     fs::path partial = file;
     partial += ".partial";
     try {
         // Only github.com, and the githubusercontent.com download host it redirects to.
         const std::string hash = http_download(asset.url, partial, asset.size, {"github.com", "githubusercontent.com"}, progress, cancel);
-        if ((!asset.sha256.empty() && hash != asset.sha256) || (!listed.empty() && hash != listed)) throw Error("The download didn't match its published SHA-256, so it was discarded.");
+        if ((!asset.sha256.empty() && hash != asset.sha256) || (!listed.empty() && hash != listed)) throw Error("The download didn't match the published file, so it was discarded.");
         fs::rename(partial, file);
         fs::path marker = file;
         marker += ".verified";

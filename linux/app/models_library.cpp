@@ -75,9 +75,14 @@ void ModelsPage::build_library(Gtk::Box& body) {
         flow->set_column_spacing(8);
         flow->set_row_spacing(8);
         flow->set_max_children_per_line(4);
+        flow->set_homogeneous(false);
+        flow->set_halign(Gtk::Align::START);
+        flow->add_css_class("mp-places");
         const auto folders = common_model_folders();
         for (const auto& [source, totals] : places) {
             auto* chip = row(8, {"mp-card", "mp-place"});
+            chip->set_valign(Gtk::Align::CENTER);
+            chip->set_halign(Gtk::Align::START);
             chip->append(*label(source, {"mp-small-text", "mp-strong"}));
             std::string where = std::to_string(totals.first) + (totals.first == 1 ? " model" : " models") + " · " + gb_text(totals.second);
             for (const auto& [name, folder] : folders) {
@@ -139,7 +144,11 @@ void ModelsPage::build_library(Gtk::Box& body) {
     auto* table = parts::card();
     table->set_hexpand(true);
     table->set_valign(Gtk::Align::START);
-    const int widths[] = {-1, 118, 132, 112, 64, 92};
+    // Fixed columns, so every row lines up and the table shrinks (the model column gives way, names end in "…") instead
+    // of widening the window when the detail panel opens. In a narrow window Job and Your runs step aside; the detail
+    // panel says both.
+    const int widths[] = {-1, 104, 124, 108, 60, 128};
+    const bool narrow = library_narrow_;
     auto make_row = [&](std::initializer_list<const char*> classes) {
         auto* grid = Gtk::make_managed<Gtk::Grid>();
         grid->set_column_spacing(12);
@@ -154,6 +163,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
             heading->set_size_request(widths[i], 32);
             heading->set_hexpand(i == 0);
             if (i == 4) heading->set_xalign(1);
+            if (narrow && (i == 1 || i == 3)) continue;
             head->attach(*heading, i, 0);
         }
         table->append(*head);
@@ -187,7 +197,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         // Model: name and quantisation, then publisher · architecture · shape, or why llama.cpp can't load it.
         auto* name = column(2);
         name->set_hexpand(true);
-        name->set_size_request(190, -1);
+        name->set_size_request(100, -1);
         name->set_valign(Gtk::Align::CENTER);
         auto* top = row(6);
         const std::string quant = quant_in_name(fs::path(model.path).filename().string());
@@ -220,6 +230,13 @@ void ModelsPage::build_library(Gtk::Box& body) {
         grid->attach(*name, 0, 0);
         auto cell = [&](Gtk::Widget* widget, int at) {
             widget->set_size_request(widths[at], -1);
+            widget->set_visible(!(narrow && (at == 1 || at == 3)));
+            // A label asks for no more than its column: longer words end in "…" with the whole text as a tooltip.
+            if (auto* text = dynamic_cast<Gtk::Label*>(widget)) {
+                text->set_ellipsize(Pango::EllipsizeMode::END);
+                text->set_max_width_chars(1);
+                text->set_tooltip_text(text->get_text());
+            }
             widget->set_valign(Gtk::Align::CENTER);
             grid->attach(*widget, at, 0);
         };
@@ -250,7 +267,7 @@ void ModelsPage::build_library(Gtk::Box& body) {
         else if (pick.kind == Controller::PickState::Kind::OwnRuntimeTooOld) action->append(*button("Release page", [this] { updates::open("https://github.com/ggml-org/llama.cpp/releases/latest"); }));
         else if (not_for_mason) {
             auto* why = Gtk::make_managed<Gtk::MenuButton>();
-            why->set_label("Why?");
+            why->set_child(*Gtk::make_managed<Gtk::Label>("Why?"));
             why->add_css_class("mp-link");
             auto* popover = Gtk::make_managed<Gtk::Popover>();
             auto* words = wrapped(model.verdict() + (abilities::card_specialty(declared).empty() ? ". Its model file doesn't declare tool calls, which Mason needs to write code." : ". Its card says it is for " + abilities::card_specialty(declared) + "."), {"mp-small-text"});
@@ -348,7 +365,7 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
         if (record) {
             for (const auto& [tokens, at] : record->contexts) {
                 if (at.starts > 0 || at.start_failures > 0) {
-                    rows->append(*wrapped(context_label(tokens) + " · " + records::context_note(tokens, &*record), {"mp-note"}));
+                    rows->append(*wrapped(k_text(tokens) + " · " + records::context_note(tokens, &*record), {"mp-note"}));
                     break;
                 }
             }
@@ -380,10 +397,6 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
         item(images, "Reads pictures", std::string(images ? "declared" : "not declared") + (images ? (record && record->visual.looks > 0 ? " · looked at " + std::to_string(record->visual.looks) + " pages" : " · not used yet") : ""));
         const bool thinks = declared.reasons || !declared.reasoning.empty();
         item(thinks, "Thinking", thinks ? "declared" : "not declared");
-        for (const AbilityGroup& group : abilities::chips(declared)) {
-            if (group.source == "Not declared") continue;
-            list->append(*wrapped(group.source + ": " + join(group.chips, " · "), {"mp-note"}));
-        }
         panel->append(*list);
     }
 

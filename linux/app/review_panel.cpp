@@ -181,7 +181,8 @@ void MainWindow::refresh_review() {
     view->set_hexpand(true);
     auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     header->add_css_class("review-file-header");
-    auto* naming = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+    // One line, as drawn: the name, then what happened to it in muted words.
+    auto* naming = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     naming->set_hexpand(true);
     auto* title = words(file.path, "review-file-name");
     title->set_ellipsize(Pango::EllipsizeMode::START);
@@ -195,13 +196,14 @@ void MainWindow::refresh_review() {
     const std::string path = file.path;
     auto* undo = Gtk::make_managed<Gtk::Button>("Undo file");
     undo->add_css_class("header-button");
+    undo->add_css_class("file-button");
     undo->set_valign(Gtk::Align::CENTER);
     undo->set_sensitive(file.state != "undone" && !controller_.running);
     undo->set_tooltip_text("Put this file back as it was before Mason changed it");
     undo->signal_clicked().connect([this, path] { Glib::signal_idle().connect_once([this, path] { controller_.undo_file(path); }); });
     auto* keep_button = Gtk::make_managed<Gtk::Button>("Keep file");
     keep_button->add_css_class("header-button");
-    if (file.state.empty()) keep_button->add_css_class("suggested-action");
+    keep_button->add_css_class("file-button");
     keep_button->set_valign(Gtk::Align::CENTER);
     keep_button->set_sensitive(file.state.empty() && !controller_.running);
     keep_button->set_tooltip_text("Keep this file (Ctrl+Enter)");
@@ -213,6 +215,7 @@ void MainWindow::refresh_review() {
     });
     auto* open = Gtk::make_managed<Gtk::Button>("Open ↗");
     open->add_css_class("header-button");
+    open->add_css_class("file-button");
     open->add_css_class("flat");
     open->set_valign(Gtk::Align::CENTER);
     open->set_sensitive(!file.deleted);

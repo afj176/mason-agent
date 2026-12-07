@@ -551,7 +551,7 @@ void ModelsPage::build_engines(Gtk::Box& body) {
                 else action->append(*button("Use for code", [this, server] { controller_.use(server.endpoint, server.endpoint.model); }));
             } else {
                 auto* show = Gtk::make_managed<Gtk::MenuButton>();
-                show->set_label("Show models");
+                show->set_child(*Gtk::make_managed<Gtk::Label>("Show models"));
                 show->add_css_class("mp-link");
                 auto* popover = Gtk::make_managed<Gtk::Popover>();
                 auto* list = column(6);

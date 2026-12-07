@@ -55,7 +55,7 @@ enum class Placement { Graphics, Split, TooLarge };
 Placement place(double need, const Machine& machine);
 /// "● On graphics card", "◐ Graphics + memory", "● Too large".
 std::string placement_text(Placement placement);
-/// The same for this PC: without a graphics card, a model that fits is "● In memory".
+/// The same for this PC: without a graphics card, a model that fits is "● All in memory".
 std::string placement_text(Placement placement, const Machine& machine);
 /// good, tight or over, for the colour.
 Tone placement_tone(Placement placement);

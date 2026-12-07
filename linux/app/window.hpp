@@ -142,6 +142,12 @@ private:
     Gtk::Widget* approval_card(const ApprovalRequest& request);
     Gtk::Label model_label_;
     Gtk::Label* live_label_ = nullptr;  ///< Owned by the transcript and reset when it is rebuilt.
+    /// The thread look (docs/design/thread-first.md §1): a 48 px header with the chat's title and ⋯, and the + menu
+    /// in the request box that holds Attach, Options and Tools.
+    Gtk::Label header_title_;
+    Gtk::MenuButton more_, plus_;
+    Gtk::Popover plus_popover_;
+    Gtk::Label* placeholder_ = nullptr;
     bool updating_ = false;
     std::string list_shown_, transcript_shown_, attachments_shown_;
 };
@@ -403,7 +409,13 @@ private:
 
     // ---- Notes (notes_tray.cpp): a tab on the request box, and the tray that slides up from behind it ----
     Gtk::Overlay conversation_overlay_;
+    /// The new-session suggestions on screen, so they are built again only when the project's change.
+    std::string suggestions_shown_;
     Gtk::Box* composer_card_ = nullptr;
+    /// Parts of the request box that move or hide when it becomes the one-line box beside the review panel.
+    Gtk::Widget *composer_pills_ = nullptr, *composer_draft_ = nullptr, *composer_row_ = nullptr, *composer_mode_ = nullptr;
+    Gtk::Label* composer_placeholder_ = nullptr;
+    void set_compact_composer(bool compact);
     Gtk::Button notes_tab_;
     Gtk::Label notes_count_;
     Gtk::Revealer notes_revealer_;

@@ -9,11 +9,6 @@ namespace mason::app {
 
 namespace {
 
-/// "38 of 61 MB".
-std::string megabytes(int64_t done, int64_t total) {
-    return std::to_string(done / 1'000'000) + " of " + std::to_string(std::max<int64_t>(1, (total + 999'999) / 1'000'000)) + " MB";
-}
-
 std::string model_name_of(const std::vector<LocalModel>& models, const std::string& path) {
     for (const LocalModel& model : models) {
         if (model.path == path) return model.name;
