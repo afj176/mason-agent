@@ -32,7 +32,9 @@ const char* const kCss = R"css(
 .mp-count { font-size: 11px; color: @mason_muted; }
 .mp-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @accent_bg_color; }
 .mp-dot-good { background: @mason_fit_good; }
-.mp-chip { min-height: 28px; padding: 0 10px; margin-bottom: 8px; border: 1px solid @mason_seam; border-radius: 6px; background: @card_bg_color; box-shadow: none; font-size: 12px; font-weight: 400; }
+menubutton.mp-chip { margin-bottom: 8px; }
+menubutton.mp-chip > button { min-height: 28px; padding: 0 10px; border: 1px solid @mason_seam; border-radius: 6px; background: @card_bg_color; box-shadow: none; font-size: 12px; font-weight: 400; }
+menubutton.mp-chip > button:hover { background: alpha(@view_fg_color, 0.05); }
 .mp-body { padding: 24px 32px; }
 .mp-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; }
 .mp-small { border-radius: 10px; padding: 12px 14px; }
@@ -258,7 +260,6 @@ void ModelsPage::build_header() {
     download_chip_.add_css_class("mp-chip");
     download_chip_.set_valign(Gtk::Align::END);
     download_chip_.set_visible(false);
-    download_chip_.set_tooltip_text("Downloads");
     auto* sheet = column(10);
     sheet->set_margin(14);
     sheet->set_size_request(400, -1);

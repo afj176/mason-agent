@@ -169,7 +169,14 @@ std::string shown_name(const HubRepository& repository, const HubBuild& build) {
     for (const char* suffix : {"-GGUF", "-gguf"}) {
         if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
     }
-    if (!build.quant().empty()) shown += " " + build.quant();
+    // The last quantisation-shaped part of the name, so UD-Q4_K_XL or Q4_1 are named in full.
+    static const std::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
+    const std::string stem = fs::path(build.file).stem().string();
+    std::string quant;
+    for (auto it = std::sregex_iterator(stem.begin(), stem.end(), shaped); it != std::sregex_iterator(); ++it) quant = it->str();
+    std::transform(quant.begin(), quant.end(), quant.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (quant.empty()) quant = build.quant();
+    if (!quant.empty()) shown += " " + quant;
     return shown;
 }
 

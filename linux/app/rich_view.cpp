@@ -116,9 +116,11 @@ Gtk::Widget* code_body(const std::string& code, const std::string& language) {
 
 /// One cell's words with their inline Markdown drawn (bold, italic, code, links). A text cell wraps, at most about
 /// 48 characters wide before it wraps and never narrower than a short word; a number stays on one line.
-Gtk::Label* table_words(const std::string& text, const char* css, bool number) {
+Gtk::Label* table_words(const std::string& text, const char* css, bool number, bool header = false) {
     auto* label = words("", css);
-    label->set_markup(inline_markup(text));
+    // A header reads as one plain name in the header's own weight: its words without Markdown markers.
+    if (header) label->set_text(visuals::plain_inline(text));
+    else label->set_markup(inline_markup(text));
     label->set_valign(Gtk::Align::START);
     if (number) {
         label->set_xalign(1);
@@ -146,7 +148,7 @@ Gtk::Widget* table_grid_of(const TableData& table, size_t limit, std::function<v
         Gtk::Widget* cell;
         if (on_header) {
             auto* button = Gtk::make_managed<Gtk::Button>();
-            button->set_child(*table_words(table.headers[column], "", numbers[column]));
+            button->set_child(*table_words(table.headers[column], "table-head", numbers[column], true));
             button->add_css_class("flat");
             button->add_css_class("table-sort");
             button->set_halign(numbers[column] ? Gtk::Align::END : Gtk::Align::FILL);
@@ -154,7 +156,7 @@ Gtk::Widget* table_grid_of(const TableData& table, size_t limit, std::function<v
             button->signal_clicked().connect([on_header, column] { Glib::signal_idle().connect_once([on_header, column] { on_header(column); }); });
             cell = button;
         } else {
-            cell = table_words(table.headers[column], "table-head", numbers[column]);
+            cell = table_words(table.headers[column], "table-head", numbers[column], true);
             cell->set_valign(Gtk::Align::FILL);
         }
         cell->set_hexpand(!numbers[column] || !any_text);
