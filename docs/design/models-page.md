@@ -55,7 +55,8 @@ Library rows and the detail panel, context ladder → In use's context select an
   list: Mason asks Hugging Face for the GGUF repositories of the publishers `ggml-org`, `unsloth`, `bartowski`, `Qwen`,
   `lmstudio-community` (`/api/models?author=<p>&filter=gguf&sort=downloads&direction=-1&limit=20`), takes the 30 with
   the most downloads updated in the last 12 months, keeps those whose chat template declares tool calls, sizes each to
-  this PC (largest quant that fits with 16k context), then QUICK = smallest that fits, MOST CAREFUL = largest that fits,
+  this PC (largest quant that fits with 16k context, never below `Q3_K_M`/`IQ3_M` — a model that only fits at IQ1/IQ2/Q2
+  is left out; prediction heads such as `mtp-*` files are not models), then QUICK = smallest that fits, MOST CAREFUL = largest that fits,
   BALANCED = the most-downloaded fitting one in between (the user's own record for a family moves it up). Cached 24 h.
   Footnote exactly: `Picks are models that declare tool calls, from publishers whose conversions are widely
   used. Sizes include a 16k context. Your own results below count for more than any list.`
