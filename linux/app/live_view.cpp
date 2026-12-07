@@ -2,6 +2,8 @@
 
 #include "window.hpp"
 
+#include <cctype>
+
 namespace mason::app {
 
 namespace {
@@ -15,8 +17,7 @@ std::string block_markup(const live::Block& block) {
         std::string shown;
         // A heading still being written may be only its hashes so far.
         if (starts_with(trimmed, "#")) shown = "<b>" + escape(trim(trimmed.substr(std::min(trimmed.size(), trimmed.find_first_not_of('#'))))) + "</b>";
-        else if (starts_with(trimmed, "- ") || starts_with(trimmed, "* ") || starts_with(trimmed, "+ ")) shown = "• " + inline_markup(trimmed.substr(2));
-        else shown = inline_markup(block.kind == "list" ? trimmed : line);
+        else shown = inline_markup(line);
         markup += (markup.empty() ? "" : "\n") + shown;
     }
     return markup;
@@ -43,7 +44,77 @@ Gtk::Label* code_label(Gtk::Widget*& root, const std::string& code) {
     return label;
 }
 
+/// One list line: how deep it is indented, its marker (empty for a continuation line) and its text.
+struct ListLine {
+    size_t indent = 0;
+    std::string marker, text;
+};
+ListLine list_line(const std::string& line) {
+    ListLine found;
+    size_t at = 0;
+    while (at < line.size() && (line[at] == ' ' || line[at] == '\t')) found.indent += line[at++] == '\t' ? 4 : 1;
+    const std::string rest = line.substr(at);
+    if (starts_with(rest, "- ") || starts_with(rest, "* ") || starts_with(rest, "+ ")) {
+        found.marker = "-";
+        found.text = trim(rest.substr(2));
+        return found;
+    }
+    size_t digits = 0;
+    while (digits < rest.size() && std::isdigit(static_cast<unsigned char>(rest[digits]))) digits++;
+    if (digits > 0 && digits + 1 < rest.size() && (rest[digits] == '.' || rest[digits] == ')') && rest[digits + 1] == ' ') {
+        found.marker = rest.substr(0, digits) + ".";
+        found.text = trim(rest.substr(digits + 2));
+        return found;
+    }
+    found.text = trim(rest);
+    return found;
+}
+
 }  // namespace
+
+Gtk::Widget* table_grid(const std::string& text) {
+    const std::vector<TableData> found = tables::find(text);
+    return found.empty() ? nullptr : table_card(found.front());
+}
+
+Gtk::Widget* list_widget(const std::string& text) {
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+    box->add_css_class("md-list");
+    std::vector<size_t> indents;
+    Gtk::Label* last = nullptr;
+    std::string last_text;
+    for (const std::string& line : split(replace_all(text, "\r\n", "\n"), '\n')) {
+        if (trim(line).empty()) continue;
+        const ListLine item = list_line(line);
+        if (item.marker.empty() && last) {
+            // A line that carries on the item above joins its text.
+            last_text += " " + item.text;
+            last->set_markup(inline_markup(last_text));
+            continue;
+        }
+        // How deep it is: each deeper indent than the one before opens a level, a shallower one closes levels.
+        while (!indents.empty() && indents.back() > item.indent) indents.pop_back();
+        if (indents.empty() || indents.back() < item.indent) indents.push_back(item.indent);
+        const size_t level = indents.size() - 1;
+        auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        row->set_margin_start(static_cast<int>(std::min<size_t>(level, 6) * 20));
+        static const char* const bullets[] = {"\u2022", "\u25e6", "\u25aa"};
+        auto* marker = Gtk::make_managed<Gtk::Label>(item.marker == "-" ? bullets[level % 3] : item.marker.empty() ? "\u2022" : item.marker);
+        marker->set_valign(Gtk::Align::START);
+        marker->set_xalign(1);
+        marker->set_width_chars(item.marker.size() > 1 ? static_cast<int>(item.marker.size()) : 2);
+        marker->add_css_class(item.marker.size() > 1 ? "tabular" : "list-marker");
+        auto* words = text_label("");
+        words->set_hexpand(true);
+        words->set_markup(inline_markup(item.text));
+        row->append(*marker);
+        row->append(*words);
+        box->append(*row);
+        last = words;
+        last_text = item.text;
+    }
+    return box;
+}
 
 Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table) {
     if (block.kind == "code") {
@@ -59,6 +130,7 @@ Gtk::Widget* block_widget(const live::Block& block, const TableRenderer& table) 
         label->add_css_class("monospace");
         return label;
     }
+    if (block.kind == "list") return list_widget(block.text);
     auto* label = text_label("");
     label->set_markup(block_markup(block));
     return label;
@@ -70,7 +142,7 @@ Gtk::Widget* answer_view(const std::string& text, const TableRenderer& table) {
     return box;
 }
 
-Gtk::Widget* answer_view(const std::string& text) { return answer_view(text, nullptr); }
+Gtk::Widget* answer_view(const std::string& text) { return answer_view(text, table_grid); }
 
 // ---- StreamingText ----------------------------------------------------------------------------------------------
 
@@ -87,8 +159,8 @@ void StreamingText::set(const std::string& text, bool final) {
             open = &block;
             break;
         }
-        const std::string kind = block.kind == "code" ? "code" : block.kind == "table" ? "table" : "prose";
-        if (tail_ && kind == tail_kind_ && !(kind == "table" && table_)) {
+        const std::string kind = block.kind == "code" || block.kind == "table" || block.kind == "list" ? block.kind : "prose";
+        if (tail_ && kind == tail_kind_ && kind != "list" && !(kind == "table" && table_)) {
             // The tail was this block while it was open: it stays where it is, with its last words, and is kept.
             if (kind == "code") tail_label_->set_text(fence_body(block.text));
             else if (kind == "table") tail_label_->set_text(trim(block.text));
@@ -115,7 +187,7 @@ void StreamingText::set(const std::string& text, bool final) {
 }
 
 void StreamingText::set_tail(const live::Block* block) {
-    const std::string kind = block ? (block->kind == "code" ? "code" : block->kind == "table" ? "table" : "prose") : "";
+    const std::string kind = !block ? "" : block->kind == "code" || block->kind == "table" || block->kind == "list" ? block->kind : "prose";
     if (kind != tail_kind_ && tail_) {
         box_->remove(*tail_);
         tail_ = nullptr;
@@ -126,6 +198,19 @@ void StreamingText::set_tail(const live::Block* block) {
     if (!block) return;
     if (block->text == tail_text_ && tail_) return;
     tail_text_ = block->text;
+    if (kind == "list") {
+        // An open list is laid out again as it grows: it is small, and it is the only part read again.
+        Gtk::Widget* made = list_widget(block->text);
+        if (tail_) {
+            box_->insert_child_after(*made, *tail_);
+            box_->remove(*tail_);
+        } else {
+            box_->append(*made);
+        }
+        tail_ = made;
+        tail_label_ = nullptr;
+        return;
+    }
     if (!tail_) {
         if (kind == "code") {
             tail_label_ = code_label(tail_, "");
@@ -157,9 +242,8 @@ LiveView::LiveView(bool line, TableRenderer table)
     line_spinner_->start();
     line_phrase_ = Gtk::make_managed<Gtk::Label>("Getting ready");
     line_phrase_->set_xalign(0);
-    line_phrase_->set_ellipsize(Pango::EllipsizeMode::END);
     line_phrase_->add_css_class("dim-label");
-    line_time_ = Gtk::make_managed<Gtk::Label>("0s");
+    line_time_ = Gtk::make_managed<Gtk::Label>("\u00b7 0s");
     line_time_->add_css_class("dim-label");
     line_time_->add_css_class("tabular");
     line_->append(*line_spinner_);
@@ -255,7 +339,7 @@ void LiveView::refresh(Row& row, const live::Item& item) {
         }
         case live::ItemKind::Tool: {
             const std::string subject = item.activity ? item.activity->subject : item.subject;
-            row.label->set_markup("<b>" + escape(live::tool_label(item.tool, subject, item.activity ? 0 : item.lines, running)) + "</b>" +
+            row.label->set_markup(escape(live::tool_label(item.tool, subject, item.activity ? 0 : item.lines, running)) +
                                   (item.state == "denied" ? "  <span alpha=\"60%\">· declined</span>" : item.state == "skipped" ? "  <span alpha=\"60%\">· skipped, repeated</span>" : ""));
             if (item.activity && !running) row.body->set_text(item.activity->result.empty() ? "No output." : utf8_prefix(item.activity->result, 6000));
             break;
@@ -281,7 +365,7 @@ bool LiveView::update(live::Turn& turn) {
     }
     if (line_) {
         line_phrase_->set_text(turn.phrase());
-        line_time_->set_text(live::elapsed(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(live::Clock::now() - turn.started).count())));
+        line_time_->set_text("\u00b7 " + live::elapsed(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(live::Clock::now() - turn.started).count())));
     }
     return added;
 }
@@ -295,7 +379,7 @@ void LiveView::tick(live::Turn& turn) {
     }
     if (line_) {
         line_phrase_->set_text(turn.phrase());
-        line_time_->set_text(live::elapsed(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(live::Clock::now() - turn.started).count())));
+        line_time_->set_text("\u00b7 " + live::elapsed(static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(live::Clock::now() - turn.started).count())));
     }
 }
 

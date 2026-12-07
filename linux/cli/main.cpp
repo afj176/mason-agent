@@ -105,14 +105,8 @@ public:
         }
         return made;
     }
-    /// What the status says now: `Thinking 8s`, what is running when no row says it, or the engine's own phrase.
-    std::string doing(Clock::time_point now) {
-        if (!turn_.items.empty()) {
-            const live::Item& last = turn_.items.back();
-            if (last.kind == live::ItemKind::Thinking && last.running()) return "Thinking " + live::elapsed(last.seconds(now));
-        }
-        return turn_.phrase(now);
-    }
+    /// The phase the status names: Getting ready, Thinking, Writing, Working, Checking. Never a row's label or counts.
+    std::string doing(Clock::time_point now) { return turn_.phrase(now); }
     /// The words the last text item streamed, so the end of the run does not print the answer again.
     std::string last_text() const {
         for (auto it = turn_.items.rbegin(); it != turn_.items.rend(); ++it) {
@@ -721,19 +715,19 @@ private:
                 typed += static_cast<char>(pressed);
             }
             if (cancel->load() && !stopping) { stopping = true; term::line(paint(term::dim, "  Stopping…")); }
-            // One status line: the spinner and time, what is happening when no row says it, then the strip.
+            // One status line: the phase and the whole run's time (`Writing · 4s`), then the strip. Rows carry the rest.
             const auto now = std::chrono::steady_clock::now();
             const std::vector<std::string> rows = printer.rows(now);
             term::set_rows(rows);
             const std::string helper = feed.helper_doing();
-            const std::string doing = !helper.empty() ? helper : rows.empty() ? printer.doing(now) : "";
+            const std::string doing = !helper.empty() ? helper : printer.doing(now);
             const std::string strip = feed.strip();
             const int room = std::max(20, term::width() - 44 - static_cast<int>(utf8_length(strip)));
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
             const std::string spin = rows.empty() ? LivePrinter::spinner(now) : " ";
-            const std::string time = term::right_align(live::elapsed(seconds), 6);
+            const std::string time = term::pad(live::elapsed(seconds), 6);
             if (typed.empty()) {
-                term::set_status("  " + spin + " " + time + "  " + (doing.empty() ? "" : (static_cast<int>(utf8_length(doing)) > room ? utf8_prefix(doing, static_cast<size_t>(room - 1)) + "…" : doing) + "  ·  ") +
+                term::set_status("  " + spin + " " + (static_cast<int>(utf8_length(doing)) > room ? utf8_prefix(doing, static_cast<size_t>(room - 1)) + "…" : doing) + " · " + time + "  ·  " +
                                  (strip.empty() ? "" : paint(term::accent, strip) + "  ·  ") + "Esc to stop · type to queue");
             } else {
                 term::set_status("  " + spin + " " + paint(term::dim, "Enter queues · start with ! to steer  › ") +
@@ -3129,11 +3123,11 @@ private:
             const auto now = std::chrono::steady_clock::now();
             const std::vector<std::string> rows = printer.rows(now);
             term::set_rows(rows);
-            const std::string shown = rows.empty() ? printer.doing(now) : "";
+            const std::string shown = printer.doing(now);
             const int room = std::max(20, term::width() - 34);
             const int seconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - started).count());
-            term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " + term::right_align(live::elapsed(seconds), 6) + "  " +
-                             (shown.empty() ? "" : (static_cast<int>(utf8_length(shown)) > room ? utf8_prefix(shown, static_cast<size_t>(room - 1)) + "…" : shown) + "  ·  ") + "Esc to stop");
+            term::set_status("  " + (rows.empty() ? LivePrinter::spinner(now) : std::string(" ")) + " " +
+                             (static_cast<int>(utf8_length(shown)) > room ? utf8_prefix(shown, static_cast<size_t>(room - 1)) + "…" : shown) + " · " + term::pad(live::elapsed(seconds), 6) + "  ·  Esc to stop");
         }
         worker.join();
         g_running_cancel = nullptr;

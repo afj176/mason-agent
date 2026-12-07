@@ -225,8 +225,9 @@ std::string Turn::phrase(Clock::time_point now) {
                 case ItemKind::Preparing: wanted = last.running() ? "Getting ready" : wanted; break;
                 case ItemKind::Thinking: if (last.running()) wanted = "Thinking"; break;
                 case ItemKind::Text: if (last.running()) wanted = "Writing"; break;
-                case ItemKind::Tool: if (last.running()) wanted = tool_label(last.tool, last.subject, last.lines); break;
-                case ItemKind::Check: if (last.running()) wanted = last.text; break;
+                // The row says what the tool or check is; the line says only the phase.
+                case ItemKind::Tool: if (last.running()) wanted = "Working"; break;
+                case ItemKind::Check: if (last.running()) wanted = "Checking"; break;
             }
             if (last.running()) kind = static_cast<int>(last.kind);
         }

@@ -52,8 +52,9 @@ public:
     void model_call();
     /// The run ended: every open item closes, running rows end.
     void finish();
-    /// The one activity line under the last item. A new stage (getting ready, thinking, writing, a tool, a check) shows
-    /// at once; within one stage the phrase changes at most every 500 ms, so quick steps do not flicker.
+    /// The phase on the one activity line under the last item: Getting ready, Thinking, Writing, Working (a tool),
+    /// Checking, or what the engine said it is doing. Never a row's label or counts; the row carries those. A new phase
+    /// shows at once; an engine phrase changes at most every 500 ms, so quick steps do not flicker.
     std::string phrase(Clock::time_point now = Clock::now());
     void set_phrase(const std::string& text);
     /// Appends an item as it is (for a finished turn drawn again).
