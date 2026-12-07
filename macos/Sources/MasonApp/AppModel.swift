@@ -763,7 +763,7 @@ final class AppModel: ObservableObject {
         guard current.messages.count > 2 else { notice = "There is nothing to compact yet."; return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else { notice = "Compaction needs a running model. Open Models to start one."; return }
         running = true; runningSession = current.id; liveActivities = []
-        live.begin(status: LiveWords.compacting)
+        live.begin(status: LiveWords.checkingPhase)
         live.push(.check(LiveWords.compacting))
         runTask = Task {
             var working = current

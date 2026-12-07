@@ -152,7 +152,7 @@ final class LiveScreen: @unchecked Sendable {
             lines.append(Term.paint(Term.dim, Term.clip("  " + spinner(now) + " Enter queues · start with ! to steer  › " + draft, width)))
             return lines
         }
-        // One phase phrase (live-runs.md, "One activity line"): Thinking, Writing, Working or a check, never a row's
+        // One phase phrase (live-runs.md, "One activity line"): Getting ready, Thinking, Writing, Working or Checking, never a row's
         // label or counts, changed at most every half second, with the whole run's time.
         let wanted = transcript.turn.status
         if wanted != phrase, phrase.isEmpty || now.timeIntervalSince(phraseSince) >= 0.5 {

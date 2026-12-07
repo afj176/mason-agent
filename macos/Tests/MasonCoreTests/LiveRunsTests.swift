@@ -229,7 +229,8 @@ final class LiveRunsTests: XCTestCase {
         turn.apply(.modelCallStarted("step"), now: start.addingTimeInterval(9))
         XCTAssertEqual(turn.items[3].elapsed(now: start.addingTimeInterval(60)), 2, "a call that never ran stops counting at the next model call")
         turn.apply(.check(LiveWords.verifying), now: start.addingTimeInterval(10))
-        XCTAssertEqual(turn.status, "Verifying")
+        XCTAssertEqual(turn.status, "Checking", "a check's own label stays on its row")
+        XCTAssertEqual(turn.items.last?.text, "Verifying")
     }
 
     func testListsAreRealListsWithTheirDepthAndNumbers() {

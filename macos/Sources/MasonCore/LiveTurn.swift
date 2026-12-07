@@ -45,6 +45,8 @@ public enum LiveWords {
     public static let thinking = "Thinking"
     public static let working = "Working"
     public static let writing = "Writing"
+    /// The activity line's phase while a check runs; the check's own label is on its row.
+    public static let checkingPhase = "Checking"
     public static let planning = "Working out how to check this"
     public static let checking = "Checking the result"
     public static let verifying = "Verifying"
@@ -78,8 +80,8 @@ public enum LiveWords {
 /// The live turn: an ordered list of items with stable ids, and the one phrase for the activity line.
 public struct LiveTurn: Equatable {
     public private(set) var items: [LiveItem] = []
-    /// The phrase under the last item: the phase Mason is in (Getting ready, Thinking, Writing, Working, or a check
-    /// such as Verifying). Never a row's label or counts: the row carries those (live-runs.md, "One activity line").
+    /// The phrase under the last item: the phase Mason is in (Getting ready, Thinking, Writing, Working, Checking).
+    /// Never a row's label or counts: the row carries those (live-runs.md, "One activity line").
     public private(set) var status: String
     public let started: Date
     private var nextId = 0
@@ -165,15 +167,15 @@ public struct LiveTurn: Equatable {
         case .check(let label):
             closeStreams(now)
             append(.check, label, now: now)
-            status = label
+            status = LiveWords.checkingPhase
         case .checkFinished(let passed):
             guard let row = items.lastIndex(where: { $0.kind == .check && $0.open }) else { return }
             items[row].state = passed ? .completed : .failed
             items[row].ended = now
         case .status(let text):
-            // Inside a call the row already says what is happening; the line stays on the phase.
-            if items.contains(where: { $0.kind == .tool && $0.open }) { return }
-            status = text
+            // The line names only the phase; what the engine says (inside a call or around one) is Working.
+            _ = text
+            if status != LiveWords.preparing || !items.isEmpty { status = LiveWords.working }
         case .followUp, .caught, .progress:
             break
         }
