@@ -230,7 +230,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         }
     }
     /// <summary>The phrase for the one activity line: the phase of the newest live row (Getting ready, Thinking, Writing,
-    /// Working, or a check such as "Checking the request"), never a copy of a tool row.</summary>
+    /// Working, Checking), never a row's label; a tool or check row carries its own words (as on Linux and macOS).</summary>
     public string Phrase()
     {
         lock (gate)
@@ -242,7 +242,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 CodeLiveKind.Thinking => "Thinking",
                 CodeLiveKind.Text => "Writing",
                 // A tool row already says what it does and how long; the line under the turn only names the phase.
-                CodeLiveKind.Check => open.Label,
+                CodeLiveKind.Check => "Checking",
                 _ => "Working"
             };
         }

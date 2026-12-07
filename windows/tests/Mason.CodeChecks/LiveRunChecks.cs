@@ -136,6 +136,15 @@ internal static class LiveRunChecks
               && !measured.ChatFigures(null).Contains("first") && !measured.ChatFigures(2.14).Contains("prompt") && !measured.ChatFigures(2.14).Contains("context"),
             $"chat figures: speed, the measured time from Send to the first text (left out when not measured) and tokens; the budget is not in the line ({measured.ChatFigures(2.14)})");
 
+        // The activity line names the phase only: Getting ready, Thinking, Writing, Working, Checking (as on Linux and macOS).
+        var phases = new CodeLiveTurn(); var said = new List<string> { phases.Phrase() };
+        phases.ModelCallStarted("step"); phases.Reasoning("hm"); said.Add(phases.Phrase());
+        phases.Text("Hello"); said.Add(phases.Phrase());
+        phases.ToolCallStarted("read_file"); phases.ToolArgs("README.md", 10, 1); said.Add(phases.Phrase());
+        phases.ModelCallEnded("step"); phases.ModelCallStarted("review", "Checking the request"); said.Add(phases.Phrase());
+        check(string.Join(", ", said) == "Getting ready, Thinking, Writing, Working, Checking",
+            $"the activity line says Getting ready, Thinking, Writing, Working, Checking, never a row's label ({string.Join(", ", said)})");
+
         // The chat reference panel opens only when the user opens something in it.
         check(!new ChatLibraryState().PreviewOpen && !ChatReference.Visible(false, 1600, false) && ChatReference.Visible(true, 1600, false)
               && !ChatReference.Visible(true, 900, false) && ChatReference.Visible(true, 900, true),

@@ -137,7 +137,12 @@ public static partial class CodeUpdates
             "set tries=0",
             ":wait",
             $"tasklist /FI \"PID eq {waitFor}\" /NH 2>nul | find \" {waitFor} \" >nul",
+            "if not errorlevel 1 goto again",
+            // Gone on two looks a second apart: a busy machine can make one tasklist miss a running process.
+            "ping -n 2 127.0.0.1 >nul",
+            $"tasklist /FI \"PID eq {waitFor}\" /NH 2>nul | find \" {waitFor} \" >nul",
             "if errorlevel 1 goto install",
+            ":again",
             "set /a tries+=1",
             "if %tries% GEQ 120 goto install",
             "ping -n 2 127.0.0.1 >nul",
