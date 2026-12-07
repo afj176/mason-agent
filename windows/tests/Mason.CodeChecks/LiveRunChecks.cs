@@ -200,6 +200,8 @@ internal static class LiveRunChecks
         var items = session.Live!.Snapshot();
         var tool = items.FirstOrDefault(i => i.Kind == CodeLiveKind.Tool);
         check(tool is { Done: true, Failed: false } && tool.Activity != null && tool.Label.Contains("notes.txt", StringComparison.Ordinal), "the tool row is linked to its activity and turns ✓ when the engine records the result (" + tool?.Label + ")");
+        await Task.Delay(300);
+        check(session.Live.Snapshot().First(i => i.Kind == CodeLiveKind.Tool).Seconds == tool!.Seconds, "a finished tool row's clock stops; it does not keep counting with the run");
         check(items.Count(i => i.Kind == CodeLiveKind.Text) == 2 && items.Last(i => i.Kind == CodeLiveKind.Text).TurnIndex is int at && session.Turns[at].Text == "All done.", "streamed replies are linked to their turns, so the finished thread reuses them in place");
     }
 

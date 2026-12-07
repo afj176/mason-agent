@@ -67,7 +67,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 int turnsBefore=session.Turns.Count;
                 // A test proof that was stopped while the original code was back is put back first.
                 try{CodeTestProof.Recover(store.SettingsRoot,session.Workspace);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException){diagnostic?.Invoke(e);}
-                var before=session.EditScope==null?Snapshot(session):null;
+                // The undo snapshot copies the workspace: it is taken off the UI thread (live-runs.md: no UI-thread IO).
+                var before=session.EditScope==null?await Task.Run(()=>Snapshot(session)):null;
                 requestStart=before;
                 try{
                     try{await RunTurn(session,next?.Text??input,turn.Token,next,next?.Review ?? review);}
@@ -75,7 +76,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 finally{
                     if(session.Turns.Skip(turnsBefore).FirstOrDefault(t=>t.Role=="user") is {} started && before!=null){
-                        started.SnapshotBefore=before;started.SnapshotAfter=Snapshot(session);
+                        started.SnapshotBefore=before;started.SnapshotAfter=await Task.Run(()=>Snapshot(session));
                         try{store.Save(session);}catch(IOException){}
                     }
                 }

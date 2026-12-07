@@ -441,6 +441,7 @@ public sealed partial class MainWindow
         {
             // A rebuild (another conversation) appears at once; only the messages Send appends animate in (AppendMessages).
             transcript.ChildrenTransitions = null;
+            if (LiveTrace.On) LiveTrace.Log("render", $"chat removed={transcript.Children.Count} rebuilt={transcript.Children.Count > 1}");
             transcript.Children.Clear(); welcomeHost = null; turnActions.Clear(); lastActions.Clear();
             if (conversation.Turns.Count == 0)
             {
@@ -764,6 +765,7 @@ public sealed partial class MainWindow
                 if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
             }
         }
+        liveDemoChat = async text => { Navigate("Chat"); await Task.Delay(1500); if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; await Task.Delay(500); message.Text = text; await Send(); LiveTrace.Log("state", state.Text); };
         async Task Retry()
         {
             if (busy) return; int index = conversation.Turns.FindLastIndex(t => t.Role == "user"); if (index < 0) return;

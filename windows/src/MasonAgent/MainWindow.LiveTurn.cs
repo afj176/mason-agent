@@ -35,6 +35,7 @@ public sealed partial class MainWindow
         public void Update(IReadOnlyList<CodeLiveView> items)
         {
             LiveStats.Flushes++;
+            if (LiveTrace.On) LiveTrace.Log("flush", $"items={items.Count} text={items.Where(i => i.Kind == CodeLiveKind.Text).Sum(i => i.Text.Length)}");
             foreach (var item in items)
             {
                 if (!rows.TryGetValue(item.Id, out var update))
@@ -169,6 +170,7 @@ public sealed partial class MainWindow
             children.Add(desired[i]);
         }
         if (same == 0 && removed > 1) LiveStats.ThreadRebuilds++;
+        if (LiveTrace.On) LiveTrace.Log("render", $"kept={same} removed={removed} added={desired.Count - same} rebuilt={same == 0 && removed > 1}");
         return removed;
     }
 

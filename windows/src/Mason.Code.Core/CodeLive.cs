@@ -221,14 +221,16 @@ public sealed class CodeLiveTurn : ICodeLiveSink
             {
                 bool done = i.Ended != null, failed = i.Failed;
                 // A linked row follows its activity: ✓ or ✗ the moment the engine records the result.
-                if (i.Activity is { } a && !done && a.State is not ("Pending" or "Running")) { done = true; failed = Failed(a); }
+                // Its clock stops the first time it is seen finished, so a finished row does not keep counting.
+                if (i.Activity is { } a && !done && a.State is not ("Pending" or "Running")) { i.Ended = now; i.Failed = Failed(a); done = true; failed = i.Failed; version++; }
                 double seconds = Seconds(i.Started, i.Ended ?? now);
                 string label = i.Activity is { } linked && done ? CodeLiveLabels.Done(linked, i.Label) : i.Label;
                 return new CodeLiveView(i.Id, i.Kind, label, i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking ? i.Text.ToString() : "", seconds, done, failed, i.TurnIndex, i.Activity?.Id);
             }).ToList();
         }
     }
-    /// <summary>The phrase for the one activity line: the newest live row's words, without its clock.</summary>
+    /// <summary>The phrase for the one activity line: the phase of the newest live row (Getting ready, Thinking, Writing,
+    /// Working, or a check such as "Checking the request"), never a copy of a tool row.</summary>
     public string Phrase()
     {
         lock (gate)
@@ -239,7 +241,8 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 CodeLiveKind.Ready => "Getting ready",
                 CodeLiveKind.Thinking => "Thinking",
                 CodeLiveKind.Text => "Writing",
-                CodeLiveKind.Tool or CodeLiveKind.Check => open.Label,
+                // A tool row already says what it does and how long; the line under the turn only names the phase.
+                CodeLiveKind.Check => open.Label,
                 _ => "Working"
             };
         }

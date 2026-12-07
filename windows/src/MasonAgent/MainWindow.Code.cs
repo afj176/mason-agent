@@ -539,14 +539,13 @@ public sealed partial class MainWindow
         // reading, editing or running checks, and planning between calls. Hidden for states without a pose
         // and while the intro already shows one.
         stateMood = new Image { Height = 28, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-        // One steady pose while a run works (live-runs.md): the activity line carries what it is doing, so the pose does not swap.
-        (string, string) RunningPose() => (PosePlanning, "working");
         void ShowMood()
         {
             bool restored = (DateTimeOffset.Now - restoredAt).TotalSeconds < 30;
             var (mood, meaning) = session == null || session.Turns.Count == 0 ? ("", "") : session.State switch
             {
-                "Running" => RunningPose(),
+                // No pose while a run works (live-runs.md): the spinner and one phase phrase carry it.
+                "Running" => ("", ""),
                 _ when restored => (PoseRestored, "files restored"),
                 "Awaiting review" => (PoseApproval, "waiting for your decision"),
                 "Waiting for input" => (PoseListening, "waiting for your answer"),
@@ -1061,7 +1060,7 @@ public sealed partial class MainWindow
             var view = new LiveTurnView(markdown => CodeMarkdown(markdown, a => OpenTextArtifact(a)));
             view.Update(turn.Snapshot());
             if (livePreviewPanel != null) transcript.Children.Remove(livePreviewPanel);
-            livePreviewPanel = view.Panel; endingHost.Child = null;
+            livePreviewPanel = view.Panel; endingHost.Child = null; stateMood.Visibility = Visibility.Collapsed; spinner.Visibility = Visibility.Visible; spinner.IsActive = true;
             transcript.Children.Add(view.Panel); followTail = true;
             state.Text = turn.Phrase() + " · " + CodeLiveTurn.Elapsed(stage == 0 ? 4 : stage == 1 ? 6 : 9);
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, transcriptScroll.ScrollableHeight, null, true); });
@@ -1245,6 +1244,8 @@ public sealed partial class MainWindow
         removeCodeProject = RemoveProject;
         Select(session);
         Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); };
+        // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
+        liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask; session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
         return page;
 
         void RenderProjects()
@@ -2214,8 +2215,11 @@ public sealed partial class MainWindow
                 if (shape == shownShape) return;
                 bool files = shownShape.Length == 0 || !shape.StartsWith(shownShape.Split('|')[0], StringComparison.Ordinal) || session.Changes.Count.ToString() != shownShape.Split('|').ElementAtOrDefault(2);
                 shownShape = shape;
-                RenderTranscript(); RenderTabs(); Arrange(); RefreshReviewDesk();
-                if (files || !live) { RenderFiles(); _ = RefreshWorkspaceFiles(session); }
+                var spent = System.Diagnostics.Stopwatch.StartNew(); var parts = new List<string>();
+                void Part(string name, Action work) { long at = spent.ElapsedTicks; work(); if (LiveTrace.On) parts.Add(name + "=" + ((spent.ElapsedTicks - at) * 1000.0 / System.Diagnostics.Stopwatch.Frequency).ToString("0.0")); }
+                Part("transcript", RenderTranscript); Part("tabs", RenderTabs); Part("arrange", Arrange); Part("review", RefreshReviewDesk);
+                if (files || !live) { Part("files", RenderFiles); _ = RefreshWorkspaceFiles(session); }
+                if (LiveTrace.On) LiveTrace.Log("refresh", string.Join(" ", parts));
             });
         }
         async Task<bool> Approve(CodeApproval request, CancellationToken cancellation)
