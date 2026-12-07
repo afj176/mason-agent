@@ -67,6 +67,20 @@ struct ModelReply {
     std::string finish_reason;
     /// Generation speed the server reported for this reply, or 0 when it did not.
     double tokens_per_second = 0;
+    /// What the model thought before answering (reasoning_content, or <think>…</think> taken out of the text). Not sent back.
+    std::string reasoning;
+};
+
+/// Everything a streamed reply reports while it arrives (docs/design/live-runs.md). Any callback may be empty.
+struct StreamSink {
+    /// Answer text, with any <think>…</think> taken out.
+    std::function<void(const std::string&)> text;
+    /// Reasoning text: reasoning_content / reasoning, or what was inside <think>…</think>.
+    std::function<void(const std::string&)> reasoning;
+    /// The moment a tool call's name arrives, before its arguments.
+    std::function<void(size_t index, const std::string& name)> tool_call_started;
+    /// The running size of a tool call's arguments, and their first bytes (enough for a path or a command).
+    std::function<void(size_t index, size_t bytes, size_t lines, const std::string& head)> tool_args;
 };
 
 /// Anything that can produce the next assistant message. The engine and its tests depend only on this.
@@ -76,6 +90,10 @@ public:
     virtual std::string name() const = 0;
     virtual ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                                 const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) = 0;
+    /// Like complete, reporting reasoning and tool calls as they arrive too. A model that cannot reports text only.
+    virtual ModelReply stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) {
+        return complete(messages, tools, sink.text ? sink.text : std::function<void(const std::string&)>([](const std::string&) {}), cancel);
+    }
     /// How many tokens the model can take in one request, or 0 when the server does not say. Automatic compaction needs it.
     virtual int context_window() { return 0; }
 };
@@ -91,12 +109,18 @@ std::string validated_endpoint(const std::string& text);
 /// Assembles a streamed chat completion from server-sent events. Separate from the network so it can be tested with recorded lines.
 class StreamAssembler {
 public:
-    /// Feeds one line of the event stream. Returns newly received assistant text, if any.
-    std::string feed(const std::string& line);
+    /// Feeds one line of the event stream. Returns newly received assistant text, if any (without <think> parts).
+    /// With a sink, reasoning, tool-call starts and argument sizes are reported as they arrive.
+    std::string feed(const std::string& line, const StreamSink* sink = nullptr);
     ModelReply finish();
 private:
+    /// Splits content into answer text and <think> reasoning, holding back a tag cut in two by the stream.
+    std::string split_thinking(const std::string& piece, std::string& reasoning);
     ModelReply reply_;
     std::vector<ToolCall> partial_;
+    std::vector<size_t> lines_;
+    bool in_think_ = false;
+    std::string held_;
 };
 
 /// An OpenAI-compatible chat completions client (llama.cpp, LM Studio, Ollama and others) with streaming and native tool calls.
@@ -116,7 +140,9 @@ public:
     bool thinking_for_planning() const { return thinking_for_planning_; }
     ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools,
                         const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override;
+    ModelReply stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) override;
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
+    /// Asked once per client: a client lives for one run, so a run asks the server once.
     int context_window() override;
     /// Model IDs the server lists, or nothing when it does not answer.
     static std::optional<std::vector<std::string>> models(const std::string& url, const std::string& key = "", double timeout_seconds = 2);
@@ -125,6 +151,7 @@ private:
     std::string base_;
     json extra_body_ = json::object();
     bool thinking_for_planning_ = false;
+    std::optional<int> window_;
 };
 
 /// While one lives on this thread, the requests it makes are Mason's planning calls: working out the checks and the

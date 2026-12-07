@@ -295,6 +295,7 @@ menubutton.why-button > button { min-height: 26px; padding: 0 6px; font-size: 12
 button.group-add { min-width: 20px; min-height: 20px; padding: 0; opacity: 0; -gtk-icon-size: 12px; }
 row.group-row:hover button.group-add, button.group-add:focus { opacity: 1; }
 .review-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @accent_bg_color; }
+.running-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: alpha(@accent_bg_color, 0.55); }
 .sidebar-pane.rail { padding: 10px 6px; }
 .session-header { min-height: 48px; padding: 0 20px; border-bottom: 1px solid @mason_seam; }
 .session-title { font-weight: 600; font-size: 14px; }
@@ -310,7 +311,12 @@ button.header-button.flat { border-color: transparent; background: transparent; 
 .turn { margin-bottom: 0; }
 label.request-bubble { background: alpha(@view_fg_color, 0.055); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
 .answer label { font-size: 14px; line-height: 1.6; }
-.live-text { font-size: 13px; }
+.live-row { min-height: 24px; font-size: 13px; }
+.live-row label { font-size: 13px; }
+.thinking-row .live-row label { color: @mason_muted; }
+.activity-line { min-height: 24px; font-size: 12px; }
+.tabular { font-feature-settings: "tnum"; }
+button.jump-pill { padding: 4px 14px; min-height: 0; font-size: 12px; box-shadow: 0 2px 8px alpha(black, 0.18); }
 button.worked-line { min-height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: normal; box-shadow: none;
   border: 1px solid @mason_seam; background: @card_bg_color; color: @mason_muted; }
 .worked-rows { padding: 6px 0 0 12px; }

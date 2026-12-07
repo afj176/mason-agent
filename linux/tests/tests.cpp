@@ -22,6 +22,7 @@
 #include "gpu.hpp"
 #include "generation.hpp"
 #include "agent.hpp"
+#include "live.hpp"
 #include "derived.hpp"
 #include "check_words.hpp"
 #include "keep.hpp"
@@ -5387,6 +5388,8 @@ static void test_caught_ledger() {
     strip.prompt_tokens = 8100;
     strip.window = 32768;
     CHECK(strip.strip() == (std::vector<std::string>{"Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K"}));
+    strip.caught = 0;
+    CHECK(strip.strip().front() == "1 of 3 checks pass");  // no zero counters
     // A request that planned checks and stopped before them says so instead of "0 of N checks passed".
     Turn stopped;
     stopped.planned_checks = 3;
@@ -7123,7 +7126,7 @@ static void test_thinking_for_planning() {
             std::string name() const override { return "watching"; }
             ModelReply complete(const std::vector<ChatMessage>&, const std::vector<ToolSpec>&, const std::function<void(const std::string&)>&, const CancelToken&) override {
                 planning.push_back(in_planning_call());
-                return ModelReply{"{}", {}, 0, "stop", 0};
+                return ModelReply{"{}", {}, 0, "stop", 0, ""};
             }
         } watching;
         catalog::extract("A catalog page with three products", watching, nullptr);
@@ -7188,6 +7191,201 @@ static void test_draft_session_row() {
     CHECK(listed_in_sidebar(background, ""));
 }
 
+/// A streaming OpenAI-compatible server on 127.0.0.1 that writes each server-sent event on its own, `gap_ms` apart, and
+/// notes when each one left, so a test can tell what the client saw before the stream ended.
+struct PacedSse {
+    int listener = -1, port = 0;
+    std::vector<std::string> events;
+    int gap_ms = 40;
+    std::vector<std::chrono::steady_clock::time_point> sent;
+    std::thread thread;
+    explicit PacedSse(std::vector<std::string> lines, int gap) : events(std::move(lines)), gap_ms(gap) {
+        listener = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int yes = 1;
+        ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(listener, 4);
+        socklen_t length = sizeof address;
+        ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+        port = ntohs(address.sin_port);
+        thread = std::thread([this] {
+            pollfd ready{listener, POLLIN, 0};
+            if (::poll(&ready, 1, 5000) <= 0) return;
+            const int client = ::accept(listener, nullptr, nullptr);
+            if (client < 0) return;
+            std::string request;
+            char buffer[4096];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t count = ::recv(client, buffer, sizeof buffer, 0);
+                if (count <= 0) break;
+                request.append(buffer, static_cast<size_t>(count));
+            }
+            const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            ::send(client, head.data(), head.size(), MSG_NOSIGNAL);
+            for (const std::string& event : events) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+                const std::string line = "data: " + event + "\n\n";
+                ::send(client, line.data(), line.size(), MSG_NOSIGNAL);
+                sent.push_back(std::chrono::steady_clock::now());
+            }
+            ::shutdown(client, SHUT_RDWR);
+            ::close(client);
+        });
+    }
+    std::string url() const { return "http://127.0.0.1:" + std::to_string(port) + "/"; }
+    ~PacedSse() {
+        if (thread.joinable()) thread.join();
+        ::close(listener);
+    }
+};
+
+/// Live runs (docs/design/live-runs.md): thinking, tool calls and text stream as they arrive, the text before a tool call
+/// stays, and the terminal gets the answer line by line.
+static void test_live_runs() {
+    // ---- the stream: reasoning, <think> split across pieces, a tool call's name before its arguments ----
+    {
+        StreamAssembler assembler;
+        std::string text, thought;
+        std::vector<std::string> events;
+        StreamSink sink;
+        sink.text = [&](const std::string& piece) { text += piece; events.push_back("text"); };
+        sink.reasoning = [&](const std::string& piece) { thought += piece; };
+        sink.tool_call_started = [&](size_t index, const std::string& name) { events.push_back("call " + std::to_string(index) + " " + name); };
+        size_t last_lines = 0, last_bytes = 0;
+        std::string head;
+        sink.tool_args = [&](size_t, size_t bytes, size_t lines, const std::string& first) { last_bytes = bytes; last_lines = lines; head = first; events.push_back("args"); };
+        assembler.feed(R"(data: {"choices":[{"delta":{"reasoning_content":"Look at "}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"<thi"}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"nk>the file</th"}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"content":"ink>I'll write it."}}]})", &sink);
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":""}}]}}]})", &sink);
+        CHECK(!events.empty() && events.back() == "call 0 write_file");  // the row can show before any argument arrives
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"big.js\",\"content\":\"a\\nb\\n"}}]}}]})", &sink);
+        CHECK(last_lines == 2 && head.find("big.js") != std::string::npos && live::subject_from_arguments(head) == "big.js");
+        assembler.feed(R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"c\\n\"}"}}]},"finish_reason":"tool_calls"}]})", &sink);
+        CHECK(last_lines == 3 && last_bytes > 30);
+        const ModelReply reply = assembler.finish();
+        CHECK(reply.text == "I'll write it.");  // the caller hands the returned text on
+        CHECK(thought == "Look at the file" && reply.reasoning == "Look at the file");
+        CHECK(reply.tool_calls.size() == 1 && reply.tool_calls[0].name == "write_file");
+        CHECK(live::tool_label("write_file", "big.js", 412) == "Writing big.js · 412 lines");
+    }
+
+    // ---- a real stream, paced: text and the tool row arrive while the server is still writing ----
+    {
+        std::vector<std::string> lines = {R"({"choices":[{"delta":{"reasoning_content":"Plan."}}]})", R"({"choices":[{"delta":{"content":"Writing "}}]})",
+                                          R"({"choices":[{"delta":{"content":"the file.\n"}}]})",
+                                          R"({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write_file","arguments":"{\"path\":\"a.js\","}}]}}]})"};
+        for (int i = 0; i < 6; i++) lines.push_back(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\\n"}}]}}]})");
+        lines.push_back(R"({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":"tool_calls"}]})");
+        lines.push_back("[DONE]");
+        PacedSse server(lines, 40);
+        OpenAIClient client({server.url(), "m", ""});
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point first_text{}, first_thought{}, call_started{};
+        StreamSink sink;
+        sink.text = [&](const std::string&) { if (first_text == Clock::time_point{}) first_text = Clock::now(); };
+        sink.reasoning = [&](const std::string&) { if (first_thought == Clock::time_point{}) first_thought = Clock::now(); };
+        sink.tool_call_started = [&](size_t, const std::string&) { call_started = Clock::now(); };
+        const ModelReply reply = client.stream(std::vector<ChatMessage>(1, ChatMessage{"user", "hi", {}, ""}), {}, sink, nullptr);
+        server.thread.join();
+        CHECK(reply.tool_calls.size() == 1 && reply.text.find("Writing the file.") != std::string::npos);
+        CHECK(server.sent.size() == lines.size());
+        if (server.sent.size() == lines.size()) {
+            // Within one flush: each piece is handed on long before the next one is even written (40 ms later).
+            CHECK(first_thought != Clock::time_point{} && first_thought - server.sent[0] < std::chrono::milliseconds(30));
+            CHECK(first_text != Clock::time_point{} && first_text - server.sent[1] < std::chrono::milliseconds(30));
+            // The row shows before the call's arguments are finished.
+            CHECK(call_started != Clock::time_point{} && call_started < server.sent[lines.size() - 2]);
+        }
+    }
+
+    // ---- the live turn: Getting ready, thinking, the text before a tool call stays, rows claimed by their activity ----
+    {
+        live::Turn turn;
+        turn.start();
+        CHECK(turn.items.size() == 1 && turn.items[0].kind == live::ItemKind::Preparing && turn.phrase() == "Getting ready");
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        CHECK(turn.items[0].state == "completed");
+        CHECK(turn.apply({AgentEvent::Kind::Reasoning, "Hmm", {}}));
+        CHECK(turn.apply({AgentEvent::Kind::Text, "I'll read it.", {}}));
+        CHECK(turn.items[1].kind == live::ItemKind::Thinking && turn.items[1].closed);
+        AgentEvent started{AgentEvent::Kind::ToolCallStarted, "read_file", {}};
+        CHECK(turn.apply(started));
+        Activity reading;
+        reading.id = "a1";
+        reading.tool = "read_file";
+        reading.subject = "calc.py";
+        reading.state = "running";
+        CHECK(!turn.apply({AgentEvent::Kind::ActivityStarted, "", reading}));  // claims the row the call started
+        reading.state = "completed";
+        turn.apply({AgentEvent::Kind::ActivityFinished, "", reading});
+        turn.apply({AgentEvent::Kind::ModelCallStarted, "step", {}});
+        turn.apply({AgentEvent::Kind::Text, "Done.", {}});
+        turn.finish();
+        CHECK(turn.items.size() == 5);
+        CHECK(turn.items[2].kind == live::ItemKind::Text && turn.items[2].text == "I'll read it.");  // the preamble is kept
+        CHECK(turn.items[3].kind == live::ItemKind::Tool && turn.items[3].activity && turn.items[3].state == "completed" && turn.items[3].subject == "calc.py");
+        CHECK(turn.items[4].text == "Done." && turn.items[4].closed);
+    }
+
+    // ---- the engine keeps what was thought and said before the tool calls with the turn ----
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        ScriptedModel model;
+        ModelReply first = call("read_file", {{"path", "calc.py"}});
+        first.text = "I'll read calc.py first.";
+        model.replies = {first, say("It subtracts.")};
+        live::Turn shown;
+        shown.start();
+        std::vector<AgentEvent::Kind> kinds;
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { kinds.push_back(event.kind); shown.apply(event); });
+        agent.run(session, "Why does add fail?");
+        CHECK(session.turns.back().answer == "It subtracts.");
+        const std::vector<TurnNote>& notes = session.turns.back().notes;
+        CHECK(std::any_of(notes.begin(), notes.end(), [](const TurnNote& note) { return note.kind == "text" && note.text == "I'll read calc.py first."; }));
+        CHECK(std::count(kinds.begin(), kinds.end(), AgentEvent::Kind::ModelCallStarted) >= 2);
+        // Drawn again from the saved turn, the preamble comes before the read.
+        const live::Turn replayed = live::replay(session.turns.back(), session.activities);
+        size_t text_at = 99, tool_at = 99;
+        for (size_t i = 0; i < replayed.items.size(); i++) {
+            if (replayed.items[i].kind == live::ItemKind::Text && replayed.items[i].text == "I'll read calc.py first.") text_at = i;
+            if (replayed.items[i].kind == live::ItemKind::Tool && replayed.items[i].tool == "read_file") tool_at = i;
+        }
+        CHECK(text_at < tool_at && tool_at != 99);
+        // The saved session keeps the notes.
+        SessionStore reloaded(box.home);
+        CHECK(!reloaded.sessions().empty() && reloaded.sessions()[0].turns.back().notes.size() == notes.size());
+    }
+
+    // ---- Markdown that grows: closed blocks stay, only the tail is open ----
+    {
+        const std::vector<live::Block> growing = live::blocks("# Title\n\nFirst para.\n\nSecond", false);
+        CHECK(growing.size() == 3 && growing[0].closed && growing[1].closed && !growing[2].closed && growing[2].kind == "prose");
+        const std::vector<live::Block> fence = live::blocks("```js\nlet a;\n", false);
+        CHECK(fence.size() == 1 && fence[0].kind == "code" && !fence[0].closed);
+        const std::vector<live::Block> done = live::blocks("| a |\n|---|\n| 1 |", true);
+        CHECK(done.size() == 1 && done[0].kind == "table" && done[0].closed);
+    }
+
+    // ---- the terminal: whole lines go out as they arrive; an open fence or table waits ----
+    {
+        live::LineStream stream;
+        CHECK(stream.feed("Hel").empty() && stream.holding());
+        CHECK(stream.feed("lo\nwor") == "Hello\n");
+        CHECK(stream.feed("ld\n```js\nlet a;\n") == "world\n");  // the fence waits
+        CHECK(stream.feed("```\n") == "```js\nlet a;\n```\n");
+        CHECK(stream.feed("| a |\n|---|\n").empty());
+        CHECK(stream.feed("| 1 |\nAfter\nTai") == "| a |\n|---|\n| 1 |\nAfter\n");
+        CHECK(stream.finish() == "Tai" && !stream.holding());
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -7198,7 +7396,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

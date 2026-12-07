@@ -35,7 +35,11 @@ struct RunProgress {
 
 struct AgentEvent {
     /// Helper: a helper (delegate_task) moved on; `activity` is the parent's delegate_task call with its card updated.
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper } kind;
+    /// Reasoning: thinking text as it streams. ModelCallStarted: a model call begins (`text` is its purpose: "step",
+    /// "planning", "reviewer", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
+    /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
+    /// `text`, their first bytes). Check: one of Mason's own checks (`id`, `text` its label, `state` running/completed/failed).
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
@@ -44,6 +48,10 @@ struct AgentEvent {
     Caught caught = {};
     /// For Progress, and with Caught: where the request stands.
     RunProgress progress = {};
+    /// For ToolCallStarted and ToolArgs.
+    size_t index = 0, bytes = 0, lines = 0;
+    /// For Check.
+    std::string id = "", state = "";
 };
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
@@ -209,6 +217,13 @@ private:
     bool allowed(const ApprovalRequest& request, Session& session);
     /// Puts an entry on the session's and the request's "Mason caught" ledger and tells the app.
     void note(Session& session, const std::string& kind, const std::string& detail, const std::string& activity_id = "");
+    /// Asks the model for the next step, streaming what it sends as events (text, thinking, tool calls as they start),
+    /// and keeps its thinking and any text before a tool call on the turn, so the thread shows them after the run too.
+    ModelReply ask_model(Session& session, const std::vector<ToolSpec>& tools, const CancelToken& cancel);
+    /// One of Mason's own checks: a live row while it runs and, with a session, a note on the turn when it ends.
+    std::string begin_check(const std::string& label);
+    void end_check(Session* session, const std::string& id, const std::string& label, const std::string& state);
+    std::map<std::string, std::chrono::steady_clock::time_point> checks_started_;
     /// After every check passed: a picture of each checked page at 1280 px, looked at by a model that reads images.
     /// Returns what to hand back to the coding model when the judge said no, or an empty string.
     std::string look_at_pages(Session& session, const Workspace& workspace, const std::string& request, const CancelToken& cancel);

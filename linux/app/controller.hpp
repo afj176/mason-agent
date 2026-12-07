@@ -24,6 +24,7 @@
 #include "models_view.hpp"
 #include "keep.hpp"
 #include "downloads.hpp"
+#include "live.hpp"
 
 namespace mason::app {
 
@@ -51,8 +52,12 @@ public:
     Controller();
     ~Controller();
 
-    /// Emitted on the main thread whenever something the window shows has changed.
+    /// Emitted on the main thread whenever the structure of what the window shows has changed: sessions, turns, files,
+    /// approvals, pages ("state changed").
     sigc::signal<void()> changed;
+    /// Emitted on the main thread when only the live turn moved on: streamed text, thinking, a tool row, a status
+    /// ("stream changed"). The window updates just the live rows, at most once a frame (docs/design/live-runs.md).
+    sigc::signal<void()> stream_changed;
     /// A short message for the user (a toast).
     sigc::signal<void(const std::string&)> notice;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").
@@ -113,7 +118,10 @@ public:
     std::string running_title() const;
     /// Shows the session the running request belongs to.
     void go_to_running();
-    std::string live_text, live_status;
+    /// The running request's live turn: thinking, text, tool rows and checks, in order, appended to and never cleared.
+    live::Turn live;
+    /// The turn of the running session it belongs to; empty while only compaction runs.
+    std::string live_turn_id;
     std::vector<Activity> live_activities;
     /// Where the running request stands, for the strip beside the context counter, and what Mason caught so far.
     RunProgress live_progress;
@@ -245,7 +253,8 @@ public:
     const ChatConversation* chat() const;
     std::string chat_selection;
     bool chat_running = false;
-    std::string chat_live;
+    /// The answer being written: thinking, text and tool steps, as they arrive.
+    live::Turn chat_turn;
     /// Why the last answer did not arrive, until the next message is sent.
     std::string chat_problem;
     /// Files waiting to go with the next message.
@@ -416,8 +425,8 @@ private:
     /// Runs after a load succeeds: sends a held message and removes older managed builds.
     void model_ready_now();
 
-    /// Runs `work` on the main thread soon. Safe to call from any thread.
-    void post(std::function<void()> work);
+    /// Runs `work` on the main thread soon. Safe to call from any thread. With `state` false, `changed` does not follow.
+    void post(std::function<void()> work, bool state = true);
     void drain();
     void replace(const Session& session);
     /// Saves a changed session and shows it.
@@ -444,7 +453,21 @@ private:
 
     Glib::Dispatcher dispatcher_;
     std::mutex queue_lock_;
-    std::deque<std::function<void()>> queue_;
+    /// Work for the main thread, and whether it changes state (then `changed` follows) or only the live turn.
+    std::deque<std::pair<std::function<void()>, bool>> queue_;
+    /// Engine events on their way to the main thread, in order. A worker adds to it and wakes the main thread once;
+    /// the main thread takes everything that piled up since, so a fast stream is applied in batches.
+    struct FeedEntry {
+        bool chat;
+        AgentEvent event;
+    };
+    std::mutex feed_lock_;
+    std::vector<FeedEntry> feed_;
+    bool feed_posted_ = false;
+    void feed(bool chat, AgentEvent event);
+    void flush_feed();
+    /// Changed files by session, kept until the session's changes or decisions change.
+    mutable std::map<std::string, std::pair<std::string, std::vector<mason::keep::File>>> files_cache_;
 
     std::thread run_thread_, model_thread_;
     CancelToken run_cancel_, model_cancel_;
