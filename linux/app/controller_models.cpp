@@ -1,0 +1,401 @@
+// The update card, the llama.cpp notice, models that need a newer llama.cpp, and the title-bar model chip
+// (docs/design/updates-models.md). State lives on the main thread; downloads and installs run on threads and come back
+// through `post`.
+#include "controller.hpp"
+
+#include <glibmm/main.h>
+
+namespace mason::app {
+
+namespace {
+
+std::string model_name_of(const std::vector<LocalModel>& models, const std::string& path) {
+    for (const LocalModel& model : models) {
+        if (model.path == path) return model.name;
+    }
+    return fs::path(path).stem().string();
+}
+
+}  // namespace
+
+// ---- a new Mason -------------------------------------------------------------------------------------------------
+
+void Controller::check_updates() {
+    if (!store_) return;
+    const fs::path home = store_->home();
+    auto apply = [this, home](const updates::State& state) {
+        update_version = updates::notice(state, true);
+        update_url = state.url;
+        // A download or an install in progress keeps its card.
+        if (update.stage == UpdateStage::Downloading || update.stage == UpdateStage::Ready) return;
+        if (update_version.empty()) {
+            update = UpdateCard{};
+            return;
+        }
+        update.version = update_version;
+        update.notes = state.notes;
+        update.stage = UpdateStage::Available;
+        update_kind_ = updates::install_kind(updates::self());
+        // Already downloaded and verified: ready to install.
+        if (const fs::path file = updates::downloaded(state, update_kind_, home); !file.empty()) {
+            update_file_ = file;
+            update.stage = UpdateStage::Ready;
+        } else if (state.automatic && update_kind_ != updates::Kind::None) {
+            start_update();
+        }
+    };
+    apply(updates::load(home));
+    changed.emit();
+    if (!updates::due(updates::load(home), std::time(nullptr))) return;
+    // In the background, and silent when it fails: startup never waits for GitHub.
+    const std::shared_ptr<bool> alive = alive_;
+    std::thread([this, alive, home, apply] {
+        const updates::State checked = updates::check(home, false, std::time(nullptr));
+        if (!*alive) return;
+        post([this, alive, checked, apply] {
+            if (!*alive) return;
+            apply(checked);
+            changed.emit();
+        });
+    }).detach();
+}
+
+void Controller::dismiss_update() {
+    if (!store_ || update_version.empty()) return;
+    try {
+        updates::dismiss(update_version, store_->home());
+    } catch (const std::exception&) {
+    }
+    update_version.clear();
+    update = UpdateCard{};
+    changed.emit();
+}
+
+void Controller::start_update() {
+    if (!store_ || update.stage == UpdateStage::Downloading) return;
+    const fs::path home = store_->home();
+    const updates::State state = updates::load(home);
+    update_kind_ = updates::install_kind(updates::self());
+    // A copy that was not installed from a release (a build folder) can't replace itself: the release page opens.
+    if (update_kind_ == updates::Kind::None) {
+        open_update_page();
+        return;
+    }
+    const std::optional<updates::Asset> asset = updates::asset_for(state, update_kind_);
+    update.version = state.latest;
+    update.notes = state.notes;
+    if (!asset) {
+        update.stage = UpdateStage::Failed;
+        update.reason = "This release has no " + updates::asset_name(update_kind_, state.latest) + " to download.";
+        changed.emit();
+        return;
+    }
+    if (const fs::path file = updates::downloaded(state, update_kind_, home); !file.empty()) {
+        update_file_ = file;
+        update.stage = UpdateStage::Ready;
+        changed.emit();
+        return;
+    }
+    if (update_thread_.joinable()) update_thread_.join();
+    update.stage = UpdateStage::Downloading;
+    update.done = 0;
+    update.total = asset->size;
+    update.reason.clear();
+    update_cancel_ = make_cancel();
+    const CancelToken cancel = update_cancel_;
+    const std::shared_ptr<bool> alive = alive_;
+    update_thread_ = std::thread([this, alive, cancel, state, asset = *asset, home] {
+        int64_t shown = 0;
+        std::string reason;
+        fs::path file;
+        bool cancelled = false;
+        try {
+            file = updates::download(state, asset, home, [&](int64_t done, int64_t total) {
+                // About a hundred steps, not one per network packet.
+                if (done - shown < std::max<int64_t>(total / 100, 256 * 1024) && done < total) return;
+                shown = done;
+                if (*alive) post([this, alive, done, total] {
+                    if (!*alive || update.stage != UpdateStage::Downloading) return;
+                    update.done = done;
+                    update.total = total;
+                    changed.emit();
+                });
+            }, cancel);
+        } catch (const Cancelled&) {
+            cancelled = true;
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        if (!*alive) return;
+        post([this, alive, file, reason, cancelled] {
+            if (!*alive) return;
+            if (cancelled) update.stage = UpdateStage::Available;
+            else if (!reason.empty()) {
+                update.stage = UpdateStage::Failed;
+                update.reason = reason;
+            } else {
+                update_file_ = file;
+                update.stage = UpdateStage::Ready;
+            }
+            changed.emit();
+        });
+    });
+    changed.emit();
+}
+
+void Controller::cancel_update() {
+    if (update_cancel_) update_cancel_->store(true);
+}
+
+bool Controller::install_update(bool relaunch) {
+    const fs::path program = updates::self();
+    try {
+        updates::install(update_file_, update_kind_, program);
+        if (relaunch) {
+            // The model Mason started stops with it; the new version starts on its own a moment later.
+            server_.reset();
+            updates::relaunch_later(updates::relaunch_target(update_kind_, program));
+        }
+        return true;
+    } catch (const std::exception& error) {
+        update.stage = UpdateStage::Failed;
+        update.reason = error.what();
+        update.restart_waiting = false;
+        return false;
+    }
+}
+
+void Controller::restart_to_update() {
+    if (update.stage != UpdateStage::Ready) return;
+    // While a run is working, Restart now waits for it to end.
+    if (running || chat_running) {
+        update.restart_waiting = true;
+        update_wait_.disconnect();
+        update_wait_ = Glib::signal_timeout().connect_seconds([this] {
+            if (running || chat_running) return true;
+            update.restart_waiting = false;
+            restart_to_update();
+            return false;
+        }, 1);
+        changed.emit();
+        return;
+    }
+    // The installer can ask for a password (pkexec), so it runs off the main loop.
+    if (update_thread_.joinable()) update_thread_.join();
+    update_file_ = update_file_.empty() ? updates::downloaded(updates::load(home()), update_kind_, home()) : update_file_;
+    const fs::path file = update_file_;
+    const updates::Kind kind = update_kind_;
+    const std::shared_ptr<bool> alive = alive_;
+    update.restart_waiting = true;
+    changed.emit();
+    update_thread_ = std::thread([this, alive, file, kind] {
+        std::string reason;
+        try {
+            updates::install(file, kind, updates::self());
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        if (!*alive) return;
+        post([this, alive, reason, kind] {
+            if (!*alive) return;
+            update.restart_waiting = false;
+            if (!reason.empty()) {
+                update.stage = UpdateStage::Failed;
+                update.reason = reason;
+                changed.emit();
+                return;
+            }
+            server_.reset();
+            updates::relaunch_later(updates::relaunch_target(kind, updates::self()));
+            update = UpdateCard{};
+            quit_requested.emit();
+        });
+    });
+}
+
+void Controller::update_when_quit() {
+    if (update.stage != UpdateStage::Ready) return;
+    update.on_quit = true;
+    changed.emit();
+}
+
+void Controller::open_update_page() {
+    // Always this project's release page on GitHub; never an address from anywhere else.
+    std::string page = update_url;
+    if (!starts_with(page, "https://github.com/afj176/mason-agent/releases/")) page = "https://github.com/afj176/mason-agent/releases/latest";
+    updates::open(page);
+}
+
+// ---- a newer llama.cpp -------------------------------------------------------------------------------------------
+
+void Controller::check_runtime() {
+    const fs::path home = data_home();
+    runtime_update = llama::update_for(runtime_path, llama::load_check(home));
+    if (!runtime_timer_.connected()) {
+        // Once a day while the app stays open: both checks are asked hourly and answer only when a day has passed.
+        runtime_timer_ = Glib::signal_timeout().connect_seconds([this] {
+            check_runtime();
+            check_updates();
+            return true;
+        }, 3600);
+    }
+    const std::shared_ptr<bool> alive = alive_;
+    std::thread([this, alive, home] {
+        const llama::CheckState state = llama::check(home, false, std::time(nullptr));
+        if (!*alive) return;
+        post([this, alive, state] {
+            if (!*alive) return;
+            runtime_update = llama::update_for(runtime_path, state);
+            changed.emit();
+        });
+    }).detach();
+}
+
+void Controller::update_runtime() {
+    const std::optional<llama::Release> known = runtime_update;
+    model_task("Finding the current llama.cpp release…", [this, known](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        const llama::Release release = known ? *known : llama::latest(cancel);
+        const std::string path = llama::install(release, progress, cancel);
+        auto library = std::make_shared<const llama::Library>(llama::read_library(path));
+        return [this, release, path, library] {
+            const std::string previous = runtime_path;
+            runtime_path = llama::find();
+            if (runtime_path == path) {
+                runtime_library_ = library;
+                runtime_library_path_ = path;
+            }
+            runtime_update.reset();
+            notice.emit("llama.cpp " + release.tag + " is installed.");
+            // A model running on the old build is reloaded only when the user says so.
+            if (server_ && !server_->model.transformers && runtime_path != previous) {
+                reload_path_ = server_->model.path;
+                reload_asked.emit(server_->model.name, release.tag);
+            }
+            changed.emit();
+        };
+    });
+}
+
+void Controller::reload_on_new_runtime() {
+    if (reload_path_.empty()) return;
+    const std::string path = reload_path_;
+    reload_path_.clear();
+    const int context = server_ ? server_->context : 0;
+    const bool cpu = server_ ? server_->cpu_only : false;
+    for (const LocalModel& model : local_models) {
+        if (model.path == path) {
+            start_model(model, context, cpu);
+            return;
+        }
+    }
+}
+
+void Controller::choose_runtime(const std::string& path) {
+    Preferences preferences = Preferences::load();
+    preferences.runtime = path;
+    preferences.save();
+    runtime_path = llama::find();
+    runtime_library_.reset();
+    runtime_library_path_.clear();
+    runtime_update = llama::update_for(runtime_path, llama::load_check(data_home()));
+    refresh_models();
+}
+
+// ---- a model that needs a newer llama.cpp ----------------------------------------------------------------------
+
+Controller::PickState Controller::pick_state(const std::string& path) const {
+    PickState state;
+    const auto model = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& m) { return m.path == path; });
+    if (model == local_models.end() || model->transformers || runtime_path.empty()) return state;
+    // Until the build's library has been read, nothing is known and the model can be picked.
+    if (!runtime_library_ || runtime_library_path_ != runtime_path) return state;
+    const auto profile = profiles.find(path);
+    const std::string architecture = profile == profiles.end() ? "" : profile->second.architecture;
+    if (llama::loads(*runtime_library_, architecture) != false) return state;
+    if (llama::managed(runtime_path)) {
+        state.kind = PickState::Kind::NeedsRuntime;
+        state.text = "Needs a newer llama.cpp · you have b" + std::to_string(llama::build_of(runtime_path));
+    } else {
+        state.kind = PickState::Kind::OwnRuntimeTooOld;
+        state.text = "Needs a newer llama.cpp than the one at " + fs::path(runtime_path).parent_path().string();
+    }
+    return state;
+}
+
+void Controller::update_runtime_and_load(const std::string& path) {
+    const auto found = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& m) { return m.path == path; });
+    if (found == local_models.end()) return;
+    const LocalModel model = *found;
+    model_task("Updating llama.cpp for " + model.name + "…", [this, model](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        const llama::Release release = llama::latest(cancel);
+        const std::string server = llama::install(release, progress, cancel);
+        auto library = std::make_shared<const llama::Library>(llama::read_library(server));
+        return [this, model, server, library, release] {
+            runtime_path = llama::find();
+            if (runtime_path == server) {
+                runtime_library_ = library;
+                runtime_library_path_ = server;
+            }
+            runtime_update.reset();
+            notice.emit("llama.cpp " + release.tag + " is installed.");
+            start_model(model);
+        };
+    });
+}
+
+// ---- loaded means ready ------------------------------------------------------------------------------------------
+
+Controller::ModelChip Controller::model_chip() const {
+    ModelChip chip;
+    if (!starting_path.empty()) {
+        const std::string name = model_name_of(local_models, starting_path);
+        // "check" is the warm-up: the server is up and a test reply is on its way.
+        if (starting_stage == kStartStages[2]) {
+            chip.state = ModelChip::State::WarmingUp;
+            chip.text = "Warming up " + name;
+        } else {
+            chip.state = ModelChip::State::Loading;
+            chip.text = "Loading " + name + (load_percent >= 0 ? " · " + std::to_string(load_percent) + "%" : "");
+        }
+        return chip;
+    }
+    if (!load_failure.empty() && !endpoint) {
+        chip.state = ModelChip::State::Failed;
+        chip.text = "Couldn't load " + load_failure_model;
+        chip.reason = load_failure;
+        return chip;
+    }
+    if (endpoint) {
+        chip.state = ModelChip::State::Ready;
+        chip.text = (endpoint_name.empty() ? endpoint->model : endpoint_name) + " · local";
+        return chip;
+    }
+    chip.text = "No model";
+    return chip;
+}
+
+bool Controller::model_ready() const { return endpoint.has_value() && starting_path.empty(); }
+
+void Controller::cancel_load() {
+    held_message.clear();
+    if (!starting_path.empty()) cancel_model_work();
+    changed.emit();
+}
+
+void Controller::model_ready_now() {
+    // The new build has served a reply: older builds nothing uses can go.
+    if (server_ && !server_->model.transformers && llama::managed(runtime_path)) {
+        const std::string kept = runtime_path;
+        std::thread([kept] { llama::prune_older(kept); }).detach();
+    }
+    if (!held_message.empty()) {
+        const std::string text = held_message;
+        const bool chat = held_in_chat_;
+        held_message.clear();
+        held_in_chat_ = false;
+        if (chat) send_chat(text);
+        else send(text);
+    }
+}
+
+}  // namespace mason::app

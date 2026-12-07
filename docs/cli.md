@@ -16,16 +16,24 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
+| `/changes ask\|review\|keep` | When Mason changes files: ask before each edit, review when done, or keep automatically |
+| `/changes commit on\|off` | Also commit after each run |
 | `/permission read\|review\|edits\|auto` | What Mason may do without asking. `auto` runs commands in your system's sandbox |
 | `/ask` · `/build` | Answer questions only, or make changes |
 | `/new` · `/resume` · `/compact` · `/status` | Start, continue, shrink or inspect a session |
 | `/sessions delete N` · `/fork N` · `/export` · `/import FILE` | Delete a session (asks first), start over from before request N, or move a session between computers |
 | `/reasoning off\|low\|medium\|high` | How long the model thinks before answering |
 | `/model` | Switch between running models |
-| `/models` | The models on this computer and what each can do for the agent |
-| `/models start` · `/models stop` | Run one of your models, with a context size that fits your memory |
+| `/models` | The model in use: its state, memory, what it can do, and which model does each job |
+| `/models picks` | Three models sized to this computer, and how yours do on Mason's coding test |
+| `/models library [JOB]` · `/models list` | Every model on this computer with its job, fit, your runs and size; a numbered list to start one from |
+| `/models test [NAME]` | Run Mason's coding test on the model in use, or on NAME |
+| `/models connections` | Model servers running on this computer |
+| `/models start` · `/models stop` | Run one of your models, with a context size that fits your memory. It is Ready only after it has answered |
 | `/models search TEXT` · `/models download REPO` | Find and download a model from Hugging Face |
 | `/models setup` | Install llama.cpp and download a model that fits |
+| `/models runtime` | Install or update llama.cpp. `mason` says at start when a newer one is out |
+| `/update` · `/update install` · `/update on\|off` | Check for a newer Mason, install it, or switch the daily check |
 | `/rules` · `/agent` · `/commands` | Saved approvals, and your agents and commands; `/agent new NAME` and `/commands new NAME` make one |
 | `/skills` · `/skills new NAME` · `/skills on\|off NAME` | Every skill and where it comes from; make one; switch one for this project |
 | `/skill NAME request` | Run a request that follows a skill |

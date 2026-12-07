@@ -7,6 +7,9 @@
 #include <map>
 #include <regex>
 #include <thread>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -100,6 +103,11 @@ std::vector<std::pair<std::string, fs::path>> common_model_folders() {
         {"Models folder", home / "models"},
     };
     if (const char* custom = std::getenv("HF_HOME"); custom && *custom) folders.push_back({"Hugging Face cache", fs::path(custom) / "hub"});
+    // Folders and drives the user added to the library, named by their own folder name.
+    for (const std::string& added : Preferences::load().model_folders) {
+        const fs::path folder(added);
+        if (!added.empty()) folders.push_back({folder.filename().empty() ? folder.string() : folder.filename().string(), folder});
+    }
     return folders;
 }
 
@@ -210,18 +218,72 @@ namespace llama {
 
 fs::path managed_folder() { return data_home() / "runtimes" / "llama.cpp"; }
 
-std::string find() {
-    // Builds Mason installed come first, newest first. Release archives have changed their inner layout over time, so look for the program by name.
+int build_number(const std::string& tag) {
+    static const std::regex pattern(R"(^b([0-9]{1,9})(-[0-9]+)?$)");
+    std::smatch match;
+    if (!std::regex_match(tag, match, pattern)) return 0;
+    try { return std::stoi(match[1].str()); } catch (const std::exception&) { return 0; }
+}
+
+std::vector<fs::path> managed_builds() {
     std::vector<fs::path> builds;
     std::error_code failure;
     for (fs::directory_iterator it(managed_folder(), failure), end; !failure && it != end; it.increment(failure)) {
-        if (it->is_directory(failure)) builds.push_back(it->path());
+        if (it->is_directory(failure) && build_number(it->path().filename().string()) > 0) builds.push_back(it->path());
     }
-    std::sort(builds.rbegin(), builds.rend());
-    for (const fs::path& build : builds) {
-        for (fs::recursive_directory_iterator it(build, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) {
-            if (it->path().filename() == "llama-server" && ::access(it->path().c_str(), X_OK) == 0) return it->path().string();
-        }
+    // By build number, not as text: b10000 is newer than b9999. Within one number, the later fresh folder first.
+    std::sort(builds.begin(), builds.end(), [](const fs::path& a, const fs::path& b) {
+        const int na = build_number(a.filename().string()), nb = build_number(b.filename().string());
+        return na != nb ? na > nb : a.filename().string().size() != b.filename().string().size() ? a.filename().string().size() > b.filename().string().size() : a.filename() > b.filename();
+    });
+    return builds;
+}
+
+namespace {
+/// llama-server inside one build folder. Release archives have changed their inner layout over time, so look for it by name.
+std::string server_in(const fs::path& build) {
+    std::error_code failure;
+    for (fs::recursive_directory_iterator it(build, fs::directory_options::skip_permission_denied, failure), end; !failure && it != end; it.increment(failure)) {
+        if (it->path().filename() == "llama-server" && ::access(it->path().c_str(), X_OK) == 0) return it->path().string();
+    }
+    return "";
+}
+
+/// The managed build folder a runtime path sits in, or empty.
+fs::path build_folder_of(const std::string& runtime) {
+    if (runtime.empty()) return {};
+    std::error_code failure;
+    const fs::path root = fs::weakly_canonical(managed_folder(), failure);
+    const fs::path path = fs::weakly_canonical(runtime, failure);
+    if (failure) return {};
+    const fs::path relative = path.lexically_relative(root);
+    if (relative.empty() || *relative.begin() == ".." || relative == ".") return {};
+    return root / *relative.begin();
+}
+}  // namespace
+
+bool managed(const std::string& runtime) { return !build_folder_of(runtime).empty(); }
+
+int build_of(const std::string& runtime) {
+    const fs::path folder = build_folder_of(runtime);
+    return folder.empty() ? 0 : build_number(folder.filename().string());
+}
+
+std::string backend_of(const std::string& runtime) {
+    const fs::path folder = build_folder_of(runtime);
+    std::error_code failure;
+    for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, failure), end; !folder.empty() && !failure && it != end; it.increment(failure)) {
+        if (starts_with(it->path().filename().string(), "libggml-vulkan")) return "Vulkan";
+    }
+    return "CPU";
+}
+
+std::string find() {
+    // The user's own build, chosen in settings, comes first and is never shadowed by a managed one.
+    if (const std::string chosen = Preferences::load().runtime; !chosen.empty() && ::access(chosen.c_str(), X_OK) == 0) return chosen;
+    // Then builds Mason installed, newest build number first.
+    for (const fs::path& build : managed_builds()) {
+        if (const std::string server = server_in(build); !server.empty()) return server;
     }
     const char* search = std::getenv("PATH");
     for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
@@ -249,26 +311,60 @@ std::string asset_suffix() {
     return std::string("bin-ubuntu-") + (vulkan && gpu ? "vulkan-" : "") + arch + ".tar.gz";
 }
 
-Release latest(const CancelToken& cancel) {
-    const HttpResponse response = http_get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5", {"Accept: application/vnd.github+json"}, 30, cancel);
-    const json releases = json::parse(response.body, nullptr, false);
-    if (response.status != 200 || !releases.is_array()) throw Error("GitHub did not return the llama.cpp releases (HTTP " + std::to_string(response.status) + ").");
-    const std::string suffix = asset_suffix();
+std::optional<Release> parse_releases(const std::string& body, const std::string& suffix) {
+    const json releases = json::parse(body, nullptr, false);
+    if (!releases.is_array()) return std::nullopt;
+    std::optional<Release> best;
     for (const json& release : releases) {
-        const std::string tag = release.value("tag_name", "");
-        for (const json& asset : release.value("assets", json::array())) {
-            const std::string name = asset.value("name", ""), url = asset.value("browser_download_url", "");
-            if (name != "llama-" + tag + "-" + suffix || !starts_with(url, "https://github.com/")) continue;
-            const std::string digest = asset.contains("digest") && asset["digest"].is_string() ? asset["digest"].get<std::string>() : "";
-            return {tag, name, url, starts_with(digest, "sha256:") ? digest.substr(7) : "", asset.value("size", int64_t{0})};
+        if (!release.is_object() || release.value("draft", false) || release.value("prerelease", false)) continue;
+        const std::string tag = release.contains("tag_name") && release["tag_name"].is_string() ? release["tag_name"].get<std::string>() : "";
+        if (build_number(tag) == 0 || !release.contains("assets") || !release["assets"].is_array()) continue;
+        for (const json& asset : release["assets"]) {
+            if (!asset.is_object()) continue;
+            const std::string name = asset.value("name", ""), url = asset.contains("browser_download_url") && asset["browser_download_url"].is_string() ? asset["browser_download_url"].get<std::string>() : "";
+            // Only the official release's own file for this computer.
+            if (name != "llama-" + tag + "-" + suffix || url != "https://github.com/ggml-org/llama.cpp/releases/download/" + tag + "/" + name) continue;
+            const std::string digest = asset.contains("digest") && asset["digest"].is_string() ? to_lower(asset["digest"].get<std::string>()) : "";
+            const std::string sha = starts_with(digest, "sha256:") && std::regex_match(digest.substr(7), std::regex("[a-f0-9]{64}")) ? digest.substr(7) : "";
+            Release found{tag, name, url, sha, asset.contains("size") && asset["size"].is_number_integer() ? asset["size"].get<int64_t>() : 0, "https://github.com/ggml-org/llama.cpp/releases/tag/" + tag};
+            if (!best || found.build() > best->build()) best = found;
+            break;
         }
     }
+    return best;
+}
+
+Release latest(const CancelToken& cancel) {
+    const HttpResponse response = http_get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", {"Accept: application/vnd.github+json"}, 30, cancel);
+    if (response.status != 200) throw Error("GitHub did not return the llama.cpp releases (HTTP " + std::to_string(response.status) + ").");
+    const std::string suffix = asset_suffix();
+    if (auto release = parse_releases(response.body, suffix)) return *release;
     throw Error("No llama.cpp release has a build for this computer (" + suffix + ").");
 }
 
+namespace {
+/// Every process whose program lies inside the folder.
+bool folder_in_use(const fs::path& folder) {
+    std::error_code failure;
+    const std::string prefix = fs::weakly_canonical(folder, failure).string() + "/";
+    for (fs::directory_iterator it("/proc", failure), end; !failure && it != end; it.increment(failure)) {
+        const std::string name = it->path().filename().string();
+        if (name.empty() || !std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; })) continue;
+        std::error_code ignored;
+        const fs::path program = fs::read_symlink(it->path() / "exe", ignored);
+        if (!ignored && starts_with(program.string(), prefix)) return true;
+    }
+    return false;
+}
+}  // namespace
+
 std::string install(const Release& release, const std::function<void(const std::string&)>& progress, const CancelToken& cancel) {
-    if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+"))) throw Error("That release has an unexpected name.");
+    if (!std::regex_match(release.tag, std::regex("[A-Za-z0-9._-]+")) || release.tag.find("..") != std::string::npos) throw Error("That release has an unexpected name.");
     fs::create_directories(managed_folder());
+    // The build already here is used as it is.
+    if (const fs::path existing = managed_folder() / release.tag; !folder_in_use(existing)) {
+        if (const std::string server = server_in(existing); !server.empty()) return server;
+    }
     const fs::path archive = managed_folder() / (release.asset + ".partial");
     struct Cleanup {
         fs::path file;
@@ -276,19 +372,130 @@ std::string install(const Release& release, const std::function<void(const std::
     } cleanup{archive};
     const std::string digest = http_download(release.url, archive, release.size, {"github.com", "githubusercontent.com"},
         [&](int64_t done, int64_t total) { if (progress) progress("Downloading " + release.asset + " · " + byte_text(done) + " of " + byte_text(total)); }, cancel);
-    if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("SHA-256 check failed for " + release.asset + ". The file was discarded.");
-    const fs::path target = managed_folder() / release.tag;
+    if (!release.sha256.empty() && to_lower(release.sha256) != digest) throw Error("The download of " + release.asset + " didn't match the published file, so it was discarded.");
+    // A loaded build is never deleted: when its folder is in use, the new one gets a fresh name beside it.
+    fs::path target = managed_folder() / release.tag;
     std::error_code failure;
+    for (int attempt = 2; fs::exists(target, failure) && folder_in_use(target) && attempt < 100; attempt++) target = managed_folder() / (release.tag + "-" + std::to_string(attempt));
     fs::remove_all(target, failure);
     fs::create_directories(target);
     if (progress) progress("Unpacking " + release.asset);
     capture({"tar", "-xzf", archive.string(), "-C", target.string()});
-    const std::string server = find();
-    if (!starts_with(server, target.string() + "/")) {
+    const std::string server = server_in(target);
+    if (server.empty()) {
         fs::remove_all(target, failure);
         throw Error("The llama.cpp release did not unpack to a usable llama-server.");
     }
     return server;
+}
+
+void prune_older(const std::string& kept) {
+    const int build = build_of(kept);
+    const fs::path keep = build_folder_of(kept);
+    if (build == 0) return;
+    for (const fs::path& folder : managed_builds()) {
+        if (folder == keep || build_number(folder.filename().string()) >= build || folder_in_use(folder)) continue;
+        std::error_code ignored;
+        fs::remove_all(folder, ignored);
+    }
+}
+
+// ---- what a build can load ----
+
+bool Library::valid() const { return names("llama") && names("qwen2") && names("gemma"); }
+
+bool Library::names(const std::string& name) const {
+    if (name.empty() || name.size() > 64 || std::any_of(name.begin(), name.end(), [](unsigned char c) { return c > 127 || c < 32; })) return false;
+    // Names are stored NUL-terminated in the architecture table; a name followed by its terminator is that name, not a
+    // longer one that starts with it ("qwen3" in "qwen3moe").
+    std::string exact = name;
+    exact.push_back('\0');
+    return bytes.find(exact) != std::string::npos;
+}
+
+fs::path library_path(const std::string& runtime) {
+    if (runtime.empty()) return {};
+    std::error_code failure;
+    const fs::path server = fs::weakly_canonical(runtime, failure);
+    const fs::path folder = server.parent_path();
+    for (const fs::path& place : {folder, folder.parent_path() / "lib", folder.parent_path() / "lib64"}) {
+        for (fs::directory_iterator it(place, failure), end; !failure && it != end; it.increment(failure)) {
+            const std::string file = it->path().filename().string();
+            if (starts_with(file, "libllama.so")) return it->path();
+        }
+        failure.clear();
+    }
+    return server;
+}
+
+Library read_library(const std::string& runtime) {
+    Library library;
+    const fs::path path = library_path(runtime);
+    if (path.empty()) return library;
+    std::error_code failure;
+    const auto size = fs::file_size(path, failure);
+    // A library past 512 MiB is not read; then nothing is known and loading is simply tried.
+    if (failure || size > 512ull * 1024 * 1024) return library;
+    try { library.bytes = read_file(path); } catch (const std::exception&) { library.bytes.clear(); }
+    return library;
+}
+
+std::optional<bool> loads(const Library& library, const std::string& architecture) {
+    if (architecture.empty() || !library.valid()) return std::nullopt;
+    return library.names(architecture);
+}
+
+// ---- the daily check ----
+
+namespace {
+fs::path check_path(const fs::path& home) { return home / "runtime-check.json"; }
+}  // namespace
+
+CheckState load_check(const fs::path& home) {
+    CheckState state;
+    try {
+        const json value = json::parse(read_file(check_path(home)), nullptr, false);
+        if (!value.is_object()) return state;
+        state.checked_at = value.value("checkedAt", std::time_t{0});
+        if (value.contains("latest") && value["latest"].is_object()) {
+            const json& r = value["latest"];
+            Release release{r.value("tag", ""), r.value("asset", ""), r.value("url", ""), r.value("sha256", ""), r.value("size", int64_t{0}), r.value("page", "")};
+            const std::string pinned = "https://github.com/ggml-org/llama.cpp/releases/download/" + release.tag + "/" + release.asset;
+            if (release.build() > 0 && release.url == pinned && starts_with(release.page, "https://github.com/ggml-org/llama.cpp/releases/")) state.latest = release;
+        }
+    } catch (const std::exception&) {
+        // A damaged or missing cache is the same as none.
+    }
+    return state;
+}
+
+CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get) {
+    CheckState state = load_check(home);
+    if (!force && state.checked_at != 0 && now >= state.checked_at && now - state.checked_at < 24 * 60 * 60) return state;
+    state.checked_at = now;
+    try {
+        if (get) state.latest = get();
+        else state.latest = latest();
+    } catch (const std::exception&) {
+        // Offline: asked again tomorrow, and the last answer stays.
+    }
+    try {
+        json value = {{"checkedAt", state.checked_at}};
+        if (state.latest) {
+            value["latest"] = {{"tag", state.latest->tag}, {"asset", state.latest->asset}, {"url", state.latest->url}, {"sha256", state.latest->sha256}, {"size", state.latest->size}, {"page", state.latest->page}};
+        }
+        fs::create_directories(home);
+        write_file_atomic(check_path(home), value.dump(2));
+    } catch (const std::exception&) {
+    }
+    return state;
+}
+
+std::optional<Release> update_for(const std::string& runtime, const CheckState& state) {
+    const int have = build_of(runtime);
+    // Only the build Mason manages, and an unknown build number never counts as outdated.
+    if (have == 0 || !state.latest || state.latest->build() <= have) return std::nullopt;
+    return state.latest;
 }
 
 }  // namespace llama
@@ -304,12 +511,119 @@ std::string last_lines(const fs::path& log, size_t count) {
     if (lines.size() > count) lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(count));
     return join(lines, " · ");
 }
+
+/// The tail of a log as raw text.
+std::string log_tail(const fs::path& log) {
+    std::string text;
+    try { text = read_file(log); } catch (const Error&) { return ""; }
+    return text.size() > 8000 ? text.substr(text.size() - 8000) : text;
+}
 }  // namespace
+
+std::string runtime_too_old_text(const std::string& architecture) {
+    return "This llama.cpp can't run " + (architecture.empty() ? std::string("these") : architecture) + " models yet. Update llama.cpp and try again.";
+}
+
+RuntimeTooOld::RuntimeTooOld(const std::string& arch, const std::string& server) : Error(runtime_too_old_text(arch)), architecture(arch), runtime(server) {}
+
+std::string load_failure(const std::string& tail, std::string* architecture) {
+    static const std::regex unknown(R"(unknown model architecture:?\s*'([^']{1,64})')");
+    std::smatch match;
+    if (std::regex_search(tail, match, unknown)) {
+        if (architecture) *architecture = match[1].str();
+        return runtime_too_old_text(match[1].str());
+    }
+    const std::string lower = to_lower(tail);
+    if (lower.find("out of memory") != std::string::npos || lower.find("outofdevicememory") != std::string::npos || lower.find("failed to allocate") != std::string::npos) return "Not enough GPU memory";
+    std::vector<std::string> lines = split(tail, '\n', false);
+    while (!lines.empty() && trim(lines.back()).empty()) lines.pop_back();
+    return lines.empty() ? "" : "llama.cpp stopped while loading: " + utf8_prefix(trim(lines.back()), 300);
+}
+
+int load_percent(const std::string& line) {
+    static const std::regex percent(R"((\d{1,3})(\.\d+)?\s*%)");
+    std::smatch match;
+    if (!std::regex_search(line, match, percent)) return -1;
+    const int value = std::stoi(match[1].str());
+    return value <= 100 ? value : -1;
+}
+
+bool port_free(int port) {
+    const int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return false;
+    const int yes = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool free = ::bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0;
+    ::close(sock);
+    return free;
+}
+
+void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::time_point deadline, const CancelToken& cancel, const std::function<void()>& warming,
+                      const std::function<bool()>& alive) {
+    using clock = std::chrono::steady_clock;
+    auto left = [&] { return std::chrono::duration<double>(deadline - clock::now()).count(); };
+    auto still_there = [&] {
+        if (alive && !alive()) throw Error("The model server stopped while loading.");
+    };
+    // 1. /health: 503 while the weights load, 200 when it takes requests, 404 on builds without it.
+    std::string last;
+    while (true) {
+        check_cancel(cancel);
+        still_there();
+        if (left() <= 0) throw Error(endpoint.model + " did not finish loading in time." + (last.empty() ? "" : " " + last));
+        try {
+            const HttpResponse response = http_get(endpoint.url + "health", {}, std::min(5.0, std::max(0.5, left())), cancel);
+            if (response.status == 200 || response.status == 404) break;
+            if (response.status != 503) last = "The server answered HTTP " + std::to_string(response.status) + ".";
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const Error& error) {
+            last = error.what();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    // 2. Warm-up: one short real reply. A 503 means still loading, and a timeout is tried again, until the deadline.
+    if (warming) warming();
+    const json body = {{"model", endpoint.model}, {"messages", json::array({{{"role", "user"}, {"content", "Reply with OK."}}})}, {"max_tokens", 8}, {"stream", false}};
+    std::vector<std::string> headers = {"Content-Type: application/json"};
+    if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
+    while (true) {
+        check_cancel(cancel);
+        still_there();
+        if (left() <= 0) throw Error(endpoint.model + " loaded but did not answer a test reply in time." + (last.empty() ? "" : " " + last));
+        try {
+            const HttpResponse response = http_send("POST", endpoint.url + "v1/chat/completions", headers, body.dump(), std::min(120.0, std::max(1.0, left())), 1 << 20, nullptr, cancel);
+            if (response.status == 200) return;
+            if (response.status != 503) {
+                const json reply = json::parse(response.body, nullptr, false);
+                std::string message = reply.is_object() && reply.contains("error") && reply["error"].is_object() ? reply["error"].value("message", "") : "";
+                throw ModelUnavailable("The test reply failed (HTTP " + std::to_string(response.status) + ")" + (message.empty() ? "." : ": " + utf8_prefix(message, 300)), static_cast<int>(response.status));
+            }
+            last = "The server is still loading.";
+        } catch (const Cancelled&) {
+            throw;
+        } catch (const ModelUnavailable&) {
+            throw;
+        } catch (const Error& error) {
+            last = error.what();  // a timeout: tried again
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
 
 std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
                                                 const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage) {
     if (!model.startable()) throw Error(model.name + " is not a chat model: " + model.verdict() + ".");
     if (stage) stage(0);
+    // Every load path comes here: a model whose architecture this llama.cpp build doesn't know is not tried.
+    if (!model.transformers) {
+        const std::string architecture = read_gguf_profile(model.path).architecture;
+        if (llama::loads(llama::read_library(runtime), architecture) == false) throw RuntimeTooOld(architecture, runtime);
+    }
     if (context <= 0) {
         // Nothing chosen: the largest context that likely fits the free memory now, as the panel suggests.
         const Recommendation suggestion = recommend(read_profile(model), read_memory());
@@ -329,6 +643,16 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         try {
             records::record_start(data_home(), key, model.name, context, false, error.what(), std::nullopt);
         } catch (const std::exception&) {
+        }
+        // Out of GPU memory, in numbers when the model's needs can be estimated.
+        if (std::string(error.what()) == "Not enough GPU memory" && !cpu_only) {
+            const FitAssessment fit = assess(read_profile(model), before, context);
+            if (fit.estimated && before.gpu) {
+                char text[160];
+                std::snprintf(text, sizeof text, "Not enough GPU memory: needs %.0f GB, %.0f GB free", fit.high_gib, before.free_gib());
+                throw Error(text);
+            }
+            throw Error("Not enough GPU memory to load " + model.name + ".");
         }
         throw;
     }
@@ -350,8 +674,9 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
                                                         const std::function<void(const std::string&)>& progress, const CancelToken& cancel, const std::function<void(int)>& stage) {
     if (model.transformers) return start_transformers(model, context, cpu_only, progress, cancel, stage);
     int port = 0;
+    // A port is free only when nothing listens on it at all, whatever that program speaks.
     for (int candidate = 18310; candidate < 18330 && port == 0; candidate++) {
-        if (!OpenAIClient::models("http://127.0.0.1:" + std::to_string(candidate), "", 0.4)) port = candidate;
+        if (port_free(candidate)) port = candidate;
     }
     if (port == 0) throw Error("Ports 18310–18329 on this computer are all in use.");
     const int tokens = context;
@@ -373,32 +698,40 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
 
+    // Loaded means ready: listed, healthy, and one real reply. Any failure stops the server (when `server` goes away)
+    // and says why in plain words.
+    ModelServer* raw = server.get();
+    // Always throws: why the server stopped, from its log.
+    auto stopped = [&]() {
+        std::string architecture;
+        const std::string why = load_failure(log_tail(raw->log), &architecture);
+        if (!architecture.empty()) throw RuntimeTooOld(architecture, runtime);
+        throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
+    };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
-    bool listed_once = false;
-    while (std::chrono::steady_clock::now() < deadline) {
+    // 1. The server lists the alias.
+    while (true) {
         if (is_cancelled(cancel)) throw Cancelled();  // the server stops when `server` is destroyed
-        if (!server->running()) throw Error("llama-server stopped while loading " + model.name + ". " + last_lines(server->log, 4));
-        if (!listed_once) {
-            if (const auto listed = OpenAIClient::models(server->endpoint.url, "", 1); listed && std::find(listed->begin(), listed->end(), alias) != listed->end()) {
-                listed_once = true;
-                if (stage) stage(2);
-            }
-        }
-        if (listed_once) {
-            // The model is listed; the server's own health check says when it takes requests.
-            try {
-                const long status = http_get(server->endpoint.url + "health", {}, 2, cancel).status;
-                if (status == 200 || status == 404) {  // a build without /health is ready once it lists the model
-                    if (stage) stage(3);
-                    return server;
-                }
-            } catch (const Error&) {
-            }
-        }
-        if (progress) progress(last_lines(server->log, 1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(listed_once ? 300 : 700));
+        if (!raw->running()) stopped();
+        if (std::chrono::steady_clock::now() >= deadline) throw Error(model.name + " did not finish loading in five minutes. Log: " + raw->log.string());
+        if (const auto listed = OpenAIClient::models(raw->endpoint.url, "", 1); listed && std::find(listed->begin(), listed->end(), alias) != listed->end()) break;
+        if (progress) progress(last_lines(raw->log, 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    throw Error(model.name + " did not finish loading in five minutes. Log: " + server->log.string());
+    // 2–3. /health, then the warm-up reply. "check" begins with the warm-up; "ready" only after its reply.
+    try {
+        wait_until_ready(raw->endpoint, deadline, cancel, [&] { if (stage) stage(2); }, [&] {
+            if (progress) progress(last_lines(raw->log, 1));
+            return raw->running();
+        });
+    } catch (const Cancelled&) {
+        throw;
+    } catch (const Error& error) {
+        if (!raw->running()) stopped();
+        throw;
+    }
+    if (stage) stage(3);
+    return server;
 }
 
 // ---- Transformers weights through Python ------------------------------------------------------------------------
@@ -546,7 +879,7 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
     if (program.empty()) throw Error("No python3 was found. Install Python with PyTorch and Transformers, or choose one with /models python PATH.");
     int port = 0;
     for (int candidate = 18310; candidate < 18330 && port == 0; candidate++) {
-        if (!OpenAIClient::models("http://127.0.0.1:" + std::to_string(candidate), "", 0.4)) port = candidate;
+        if (port_free(candidate)) port = candidate;
     }
     if (port == 0) throw Error("Ports 18310–18329 on this computer are all in use.");
     const std::string alias = "mason-" + new_id().substr(0, 8);
@@ -568,8 +901,10 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
         const transformers::Status found = transformers::read_status(manifest);
         if (!server->running() || found.failed) throw Error(found.text.empty() ? "Python stopped while loading " + model.name + ". " + last_lines(server->log, 4) : found.text);
         if (const auto listed = OpenAIClient::models(server->endpoint.url, "", 1); listed && std::find(listed->begin(), listed->end(), alias) != listed->end()) {
-            if (stage) stage(2);
             if (found.context > 0) server->context = found.context;
+            // Ready only after a real reply, as for llama.cpp.
+            ModelServer* raw = server.get();
+            wait_until_ready(raw->endpoint, deadline, cancel, [&] { if (stage) stage(2); }, [raw] { return raw->running(); });
             if (stage) stage(3);
             return server;
         }
@@ -619,6 +954,13 @@ Preferences Preferences::load() {
         preferences.last_context = saved.value("lastContext", 0);
         preferences.last_cpu = saved.value("lastCpu", false);
         preferences.python = saved.value("python", "");
+        preferences.runtime = saved.value("runtime", "");
+        preferences.thinking = saved.value("thinking", "");
+        if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
+            for (const json& folder : saved["modelFolders"]) {
+                if (folder.is_string()) preferences.model_folders.push_back(folder.get<std::string>());
+            }
+        }
     } catch (const Error&) {
         // Nothing remembered yet.
     }
@@ -628,6 +970,9 @@ Preferences Preferences::load() {
 void Preferences::save() const {
     json saved = {{"lastModelPath", last_model_path}, {"lastContext", last_context}, {"lastCpu", last_cpu}};
     if (!python.empty()) saved["python"] = python;
+    if (!runtime.empty()) saved["runtime"] = runtime;
+    if (!thinking.empty()) saved["thinking"] = thinking;
+    if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}
 }
@@ -667,6 +1012,10 @@ const char* const kQuality[] = {"Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q
 const char* const kTrusted[] = {"Qwen/", "unsloth/", "bartowski/", "ggml-org/", "lmstudio-community/", "mistralai/", "google/", "microsoft/", "deepseek-ai/", "ibm-granite/", "LiquidAI/", "openai/"};
 
 }  // namespace
+
+bool widely_used_publisher(const std::string& id) {
+    return std::any_of(std::begin(kTrusted), std::end(kTrusted), [&](const char* owner) { return starts_with(id, owner); });
+}
 
 bool HubModel::is_gguf() const { return has_tag(*this, "gguf"); }
 
@@ -711,9 +1060,11 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
     // "task:image-text-to-text" lists GGUF builds by the task their card declares, instead of by name.
     // With expand the listing returns only the fields named (plus the id), so every field read below is named, and
     // gguf brings parameters, context and the chat template into the list itself.
-    const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf";
-    const std::string address = (starts_with(text, "task:") ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
-                                                             : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
+    const std::string fields = "&expand%5B%5D=downloads&expand%5B%5D=likes&expand%5B%5D=tags&expand%5B%5D=pipeline_tag&expand%5B%5D=gated&expand%5B%5D=gguf&expand%5B%5D=lastModified";
+    // "author:unsloth" lists one publisher's GGUF repositories, most downloaded first (Models › Picks for this PC).
+    const std::string address = (starts_with(text, "task:")     ? "models?pipeline_tag=" + url_encode(trim(text.substr(5))) + "&filter=gguf&sort=downloads&direction=-1&limit=40"
+                                 : starts_with(text, "author:") ? "models?author=" + url_encode(trim(text.substr(7))) + "&filter=gguf&sort=downloads&direction=-1&limit=20"
+                                                                : "models?search=" + url_encode(text) + "&sort=downloads&direction=-1&limit=40") + fields;
     const json list = hub_get(address, cancel);
     std::vector<HubModel> gguf, other;
     if (!list.is_array()) return gguf;
@@ -731,6 +1082,7 @@ std::vector<HubModel> hub_search(const std::string& query, const CancelToken& ca
         }
         model.task = item.contains("pipeline_tag") && item["pipeline_tag"].is_string() ? item["pipeline_tag"].get<std::string>() : "";
         model.gated = gated_flag(item);
+        model.modified = item.contains("lastModified") && item["lastModified"].is_string() ? item["lastModified"].get<std::string>() : "";
         model.entry = item;
         (model.is_gguf() ? gguf : other).push_back(std::move(model));
     }
@@ -790,7 +1142,7 @@ fs::path hub_download(const HubBuild& build, const HubRepository& repository, co
     const std::string url = "https://huggingface.co/" + repository.id + "/resolve/" + repository.revision + "/" + join(parts, "/");
     try {
         const std::string digest = http_download(url, partial, build.bytes, {"huggingface.co", "hf.co"}, progress, cancel);
-        if (digest != to_lower(build.sha256)) throw Error("SHA-256 check failed for " + build.file + ". The file was discarded.");
+        if (digest != to_lower(build.sha256)) throw Error("The download of " + build.file + " didn't match the published file, so it was discarded.");
     } catch (...) {
         fs::remove(partial, failure);
         throw;

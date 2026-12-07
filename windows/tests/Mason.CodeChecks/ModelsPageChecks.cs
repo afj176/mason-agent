@@ -1,0 +1,187 @@
+using System.Text.Json;
+using Mason;
+using Mason.Code;
+
+/// <summary>
+/// docs/design/models-page.md on Windows, without a window: pick sizing and the three picks, fit sentences, the
+/// Library's job filters and counts, the Discover best fit, the coding test's record in model-records.json (read and
+/// write, same JSON shape on every platform) and the test's score from a recorded run. Nothing reaches the network.
+/// </summary>
+internal static class ModelsPageChecks
+{
+    static HubVariant Gguf(string name, double gib, bool projector = false)
+    {
+        var files = new List<HubFile> { new(name + ".gguf", (long)(gib * ModelsPage.GiB), new string('a', 64), true) };
+        if (projector) files.Add(new("mmproj-F16.gguf", 858L << 20, new string('b', 64), true));
+        return new(name + (projector ? " + vision" : ""), "GGUF", files.ToArray(), "") { Role = projector ? AgentRole.Vision : AgentRole.Implementer };
+    }
+    static LocalModel Local(string file, string task = "Chat", AgentRole? role = null, long bytes = 4L << 30) =>
+        new(Path.GetFileNameWithoutExtension(file), Path.Combine(@"C:\models", file), "test", "GGUF", task, bytes, "") { Role = role ?? (task == "Chat" ? AgentRole.Implementer : task == "Embeddings" ? AgentRole.CodeSearch : AgentRole.NotUsed) };
+
+    internal static void Run(string root, Action<bool, string> check)
+    {
+        var area = Path.Combine(root, "models-page"); Directory.CreateDirectory(area);
+
+        // ---- new-session suggestions name a real file (same rules and words as Linux starter_suggestions) ----------
+        var starters = Path.Combine(area, "starters-" + Guid.NewGuid().ToString("N")[..8]); Directory.CreateDirectory(starters);
+        File.WriteAllText(Path.Combine(starters, "calc.py"), "def add(a, b): return a + b\n");
+        check(Mason.Code.CodeStarters.For(starters).SequenceEqual(["Explain this project", "Find bugs in calc.py", "Add tests for calc.py"]), "starters: the first source file is named");
+        File.WriteAllText(Path.Combine(starters, "app.py"), "print('hi')\n");
+        check(Mason.Code.CodeStarters.For(starters)[1] == "Find bugs in app.py", "starters: a usual entry file wins");
+        File.WriteAllText(Path.Combine(starters, "index.html"), "<h1>Hi</h1>\n");
+        check(Mason.Code.CodeStarters.For(starters).SequenceEqual(["Explain this project", "Find bugs in index.html", "Add a dark mode"]), "starters: a site gets the dark mode suggestion");
+        var empty = Path.Combine(starters, "empty"); Directory.CreateDirectory(empty);
+        check(Mason.Code.CodeStarters.For(empty).SequenceEqual(["Explain this project", "Find likely bugs", "Add tests for the main code"]), "starters: an empty project gets the general three");
+
+        // ---- sizing -----------------------------------------------------------------------------------------------
+        var pc = new PcMemory(23.9, 63.4, "NVIDIA GeForce RTX 5090 Laptop GPU", "cuda");
+        check(Math.Abs(pc.UsableGiB!.Value - 22.466) < .01, "graphics memory models can use is the total less a 6% reserve (about 22.5 GB of 23.9)");
+        check(ModelsPage.NeededGiB(15L << 30, 16384) > 15 && ModelsPage.NeededGiB(15L << 30, 32768) > ModelsPage.NeededGiB(15L << 30, 16384), "a file's estimate includes its context and grows with it");
+        check(ModelsPage.Fit((long)(9.1 * ModelsPage.GiB), pc) == PcFitKind.OnGraphicsCard, "a 9.1 GB file is all on a 24 GB graphics card");
+        check(ModelsPage.Fit((long)(19.4 * ModelsPage.GiB), pc) == PcFitKind.JustFits, "a 19.4 GB file just fits at 16k on a 24 GB card");
+        check(ModelsPage.Fit((long)(28.9 * ModelsPage.GiB), pc) == PcFitKind.GraphicsAndMemory, "a 28.9 GB file needs graphics + memory");
+        check(ModelsPage.Fit((long)(70.1 * ModelsPage.GiB), pc) == PcFitKind.TooLarge, "a 70 GB file is too large for 24 GB + 63 GB");
+        check(ModelsPage.Fit(35L << 20, pc) == PcFitKind.Tiny, "a 35 MB code-search file is tiny");
+        check(ModelsPage.Fit((long)(9.1 * ModelsPage.GiB), new PcMemory(null, 32)) == PcFitKind.GraphicsAndMemory && ModelsPage.FitCell(PcFitKind.GraphicsAndMemory, gpu: false) == "◐ System memory", "with no graphics card reading nothing is said to be on the graphics card");
+        var room = ModelsPage.Room(t => ModelsPage.NeededGiB((long)(9.1 * ModelsPage.GiB), t), pc.UsableGiB);
+        check(room >= 65536, "a 9.1 GB file has room for 64k tokens or more on a 24 GB card (" + room + ")");
+        check(ModelsPage.Room(t => ModelsPage.NeededGiB((long)(9.1 * ModelsPage.GiB), t), pc.UsableGiB, max: 32768) == 32768, "room never passes the model's own maximum");
+        check(ModelsPage.Room(t => 5, null) == null, "no graphics card, no room line");
+        // A local file's profile is used when Mason read it.
+        var profile = new ModelMemoryProfile(19.8 * ModelsPage.GiB, 20_000, 300 << 20, 262144, "test");
+        check(ModelsPage.NeededGiB(profile, 16384) is { } local && local > 19.8 * 1.12 && ModelsPage.NeededGiB(null, 16384) == null, "a local estimate uses the model's own cache size, and none without metadata");
+
+        // ---- fit sentences ----------------------------------------------------------------------------------------
+        check(ModelsPage.FitSentence(PcFitKind.OnGraphicsCard, 65536) == "All on the graphics card, room for 64k tokens", "fit sentence: all on the graphics card with room");
+        check(ModelsPage.FitSentence(PcFitKind.JustFits, 16384) == "Just fits · keep the context near 16k", "fit sentence: just fits");
+        check(ModelsPage.FitSentence(PcFitKind.TooLarge, null) == "Too large for this PC", "fit sentence: too large");
+        check(ModelsPage.FileFit(PcFitKind.OnGraphicsCard, 16384, 131.4) == "● All on the graphics card · 16k context · about 131 tok/s", "Discover file fit with a measured speed says about");
+        check(ModelsPage.FileFit(PcFitKind.GraphicsAndMemory, null, null) == "◐ Graphics + memory", "no measured speed, no speed");
+        check(ModelsPage.SimilarSpeed(15L << 30, [(19L << 30, 130), (16L << 30, 90)]) == 90 && ModelsPage.SimilarSpeed(4L << 30, [(19L << 30, 130)]) == null, "a speed is borrowed only from a measured file of about the same size");
+        check(ModelsPage.FitCell(PcFitKind.JustFits) == "◐ Just fits" && ModelsPage.FitCell(PcFitKind.TooLarge) == "● Too large for this PC", "Library Fits column words");
+        // One set of fit words: the Library column, the In use / Picks sentence and Discover rows start the same for every fit.
+        foreach (var kind in new[] { PcFitKind.OnGraphicsCard, PcFitKind.JustFits, PcFitKind.GraphicsAndMemory, PcFitKind.TooLarge })
+            check(ModelsPage.FitCell(kind)[2..] == ModelsPage.FitWords(kind) && ModelsPage.FitSentence(kind, 32768).StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal)
+                && ModelsPage.FileFit(kind, 32768, null)[2..].StartsWith(ModelsPage.FitWords(kind), StringComparison.Ordinal), "the same fit words everywhere: " + kind);
+
+        // ---- picks ------------------------------------------------------------------------------------------------
+        var repo = new[] { Gguf("Q2_K", 12), Gguf("Q3_K_XL", 15.3), Gguf("Q4_K_XL", 21.6), Gguf("Q6_K", 28.9), Gguf("BF16", 70.1) };
+        check(ModelsPage.LargestThatFits(repo, pc)?.Name == "Q4_K_XL" || ModelsPage.LargestThatFits(repo, pc)?.Name == "Q3_K_XL", "the largest quant that fits with 16k is picked");
+        check(ModelsPage.BestFit(repo, pc)?.Name == "Q3_K_XL", "BEST FIT is the largest that fits all on the graphics card at 16k");
+        check(ModelsPage.LargestThatFits([Gguf("Q8_0", 40)], pc) == null, "a repository with nothing that fits has no pick");
+        var head = Gguf("BF16", 4.1); head = head with { Files = [head.Files[0] with { Path = "mtp-Model-BF16.gguf" }] };
+        check(ModelsPage.LargestThatFits([head, Gguf("Q3_K_M", 12)], pc)?.Name == "Q3_K_M", "a multi-token prediction head (mtp-) is never a pick");
+        check(ModelsPage.LargestThatFits([Gguf("UD-IQ1_S", 10), Gguf("IQ2_XXS", 11), Gguf("Q2_K", 12), Gguf("Q3_K_S", 13)], pc) == null, "a model that only fits at IQ1, IQ2, Q2 or Q3_K_S is left out");
+        check(new[] { "Q3_K_M", "UD-Q3_K_XL", "IQ3_M", "Q4_K_M", "IQ4_XS", "Q8_0", "BF16" }.All(n => !ModelsPage.BelowPickFloor(Gguf(n, 1))) &&
+              new[] { "IQ3_XXS", "IQ3_XS", "IQ3_S", "TQ1_0", "Q2_K_L" }.All(n => ModelsPage.BelowPickFloor(Gguf(n, 1))), "the pick floor is Q3_K_M / IQ3_M");
+        var declared = new ModelDeclaration { ToolCalls = true, Thinks = true };
+        var options = new[]
+        {
+            ModelsPage.Option("unsloth/Flash-GGUF", Gguf("Q4_K_M", 9.1), pc, new ModelDeclaration { ToolCalls = true }),
+            ModelsPage.Option("unsloth/Qwen4-35B-A3B-GGUF", Gguf("UD-Q3_K_XL", 15.3), pc, declared),
+            ModelsPage.Option("unsloth/Qwen3.8-27B-GGUF", Gguf("Q5_K_M", 19.4), pc, declared),
+            ModelsPage.Option("someone/NoTools-GGUF", Gguf("Q4_K_M", 12), pc, new ModelDeclaration { ToolCalls = false }),
+        };
+        var (quick, balanced, careful) = ModelsPage.Choose(options);
+        check(balanced?.Repository == "unsloth/Qwen4-35B-A3B-GGUF" && careful?.Repository == "unsloth/Qwen3.8-27B-GGUF" && quick?.Repository == "unsloth/Flash-GGUF", $"picks: quick {quick?.Name}, balanced {balanced?.Name}, careful {careful?.Name}");
+        check(!new[] { quick, balanced, careful }.Any(p => p?.Repository == "someone/NoTools-GGUF"), "a model that doesn't declare tool calls is never a pick");
+        check(balanced!.Name == "Qwen4-35B-A3B" && balanced.Publisher == "unsloth", "a pick's name drops -GGUF");
+        check(ModelsPage.PickButton(balanced, true, false) == "Download and use · 15.3 GB" && ModelsPage.PickButton(quick!, false, false) == "Download · 9.1 GB" && ModelsPage.PickButton(careful!, false, true) == "On this PC · Use", "pick buttons");
+        check(ModelsPage.Declares(true, true) == "Declares tool calls · thinking", "pick checklist line");
+        check(ModelsPage.Choose([]) == (null, null, null), "no options, no picks");
+        // BALANCED is the most-downloaded fitting one between the smallest and the largest; the user's own family moves up.
+        var middle = new[]
+        {
+            ModelsPage.Option("a/Small-GGUF", Gguf("Q4_K_M", 4), pc, declared) with { Downloads = 10 },
+            ModelsPage.Option("a/MidLess-GGUF", Gguf("Q4_K_M", 12), pc, declared) with { Downloads = 500 },
+            ModelsPage.Option("a/MidMore-GGUF", Gguf("Q4_K_M", 14), pc, declared) with { Downloads = 900 },
+            ModelsPage.Option("a/Large-GGUF", Gguf("Q4_K_M", 19.4), pc, declared) with { Downloads = 5 },
+        };
+        check(ModelsPage.Choose(middle) is ({ Name: "Small" }, { Name: "MidMore" }, { Name: "Large" }), "quick is the smallest, careful the largest, balanced the most downloaded in between");
+        middle[1] = middle[1] with { OwnRecord = true };
+        check(ModelsPage.Choose(middle).Balanced?.Name == "MidLess", "the user's own family record moves a pick up for balanced");
+        check(ModelsPage.Choose(middle.Take(1)) is (null, { Name: "Small" }, null) && ModelsPage.Choose([middle[0], middle[3]]) is (null, { Name: "Small" }, { Name: "Large" }), "with one or two that fit, balanced is still filled");
+        // Candidates: the 30 most downloaded updated within 12 months, then only those declaring tool calls.
+        var pickDay = new DateTimeOffset(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        HubModel Hub(string id, long downloads, string updated, bool? tools) => new(id, "text-generation", ["gguf"], downloads, updated) { Declared = new ModelDeclaration { ToolCalls = tools } };
+        var hubs = Enumerable.Range(0, 35).Select(i => Hub("unsloth/M" + i + "-GGUF", 1000 - i, "2026-10-01T00:00:00Z", i % 2 == 0)).Append(Hub("unsloth/Old-GGUF", 99999, "2025-06-01T00:00:00Z", true)).ToArray();
+        var candidates = ModelsPage.PickCandidates(hubs, pickDay);
+        check(candidates.Length == 15 && candidates.All(c => c.Declared!.ToolCalls == true) && !candidates.Any(c => c.Id == "unsloth/Old-GGUF") && !candidates.Any(c => c.Id == "unsloth/M30-GGUF"), "pick candidates: the 30 most downloaded of the last 12 months, keeping those that declare tool calls");
+        check(ModelsPage.PickQuery("bartowski") == "https://huggingface.co/api/models?author=bartowski&filter=gguf&sort=downloads&direction=-1&limit=20" && ModelsPage.PickPublishers.SequenceEqual(["ggml-org", "unsloth", "bartowski", "Qwen", "lmstudio-community"]), "picks are read live from the five publishers, never a hand-kept list");
+        var vision = Gguf("Q4_K_M", 9, projector: true);
+        check(ModelsPage.Option("x/y-GGUF", vision, pc, declared).PictureReader, "a bundled projector is a picture reader");
+
+        // ---- library jobs and counts ------------------------------------------------------------------------------
+        var images = new ModelDeclaration { ToolCalls = true, Vision = true };
+        var jobs = new[]
+        {
+            ModelsPage.Job(Local("Qwen4-35B-A3B-UD-IQ1_S.gguf"), new ModelDeclaration { ToolCalls = true }, null),
+            ModelsPage.Job(Local("Inkling-2-Mini-IQ4_NL.gguf"), images, null),
+            ModelsPage.Job(Local("Qwen4-Next-80B-A3B-Q2_K.gguf"), null, null),
+            ModelsPage.Job(Local("LFM3-Omni-2B-BF16.gguf"), new ModelDeclaration { Vision = true, ToolCalls = false }, null),
+            ModelsPage.Job(Local("bge-small-en-v1.5-Q8_0.gguf", "Embeddings"), null, null),
+            ModelsPage.Job(Local("OCRia-1-Q8_0.gguf"), new ModelDeclaration { Vision = true }, "OCR"),
+            ModelsPage.Job(Local("mmproj-F16.gguf", "Projector", AgentRole.Projector), null, null),
+        };
+        check(jobs.SequenceEqual([ModelJob.WritesCode, ModelJob.CodeAndPages, ModelJob.WritesCode, ModelJob.LooksAtPages, ModelJob.SearchesCode, ModelJob.NotForMason, ModelJob.Companion]), "each model's job: " + string.Join(", ", jobs));
+        var counts = ModelsPage.Counts(jobs);
+        check(counts.SequenceEqual([6, 3, 2, 1, 1]), "filter counts All 6, Writes code 3, Looks at pages 2, Searches code 1, Not for Mason 1 (" + string.Join(",", counts) + ")");
+        check(ModelsPage.FilterLabel(1, 3) == "Writes code 3" && !ModelsPage.InFilter(ModelJob.Companion, 0), "companion files are never rows; labels carry counts");
+        check(ModelsPage.JobLabel(ModelJob.CodeAndPages) == "Code and pages", "a coding model that reads pictures does code and pages");
+        check(ModelsPage.Name(Local("Qwen4-35B-A3B-UD-IQ1_S.gguf")) == "Qwen4-35B-A3B" && ModelsPage.Name(Local("bge-small-en-v1.5-Q8_0.gguf")) == "bge-small-en-v1.5", "a model's name drops its quantization");
+        check(ModelsPage.Size(35L << 20) == "35 MB" && ModelsPage.Size((long)(19.8 * ModelsPage.GiB)) == "19.8 GB", "sizes read as the boards show them");
+
+        // ---- records and words ------------------------------------------------------------------------------------
+        var record = new ModelRecord(); record.Jobs.Coding.Runs = 3; record.Jobs.Coding.Completed = 1;
+        check(ModelsPage.Runs(record) == ("1 of 3 finished", true) && ModelsPage.Runs(null) == ("not used yet", false), "your runs: red when under half finished");
+        record.Tools["edit"] = new() { Ok = 6, Failed = 4 }; record.Contexts["32768"] = new() { Runs = 2, PeakPromptTokens = 31000 };
+        var can = ModelsPage.CanDo(new ModelDeclaration { ToolCalls = true, Thinks = true }, record, 1048576, pictureReader: false);
+        check(can[0] == ("Calls tools", "declared", "proven · 3 runs", true) && can[1].Proven == "1 of 3" && !can[1].Good && can[2].Declared == "1M declared" && can[2].Proven == "proven to 32k" && can[4].Proven == "Pick a helper",
+            "what it can do: " + string.Join(" | ", can.Select(c => c.Ability + "=" + c.Declared + "/" + c.Proven)));
+        check(ModelsPage.StateLine(ModelJob.WritesCode, .42) == "WRITES CODE · READY · ANSWERED IN 0.4 S", "the loaded model's state line");
+        check(ModelsPage.MemoryLine(21.1, 23.9) == ("21.1 of 23.9 GB", "2.8 GB to spare", false) && ModelsPage.MemoryLine(25, 23.9).Spills, "memory line spare or spill");
+        var now = DateTimeOffset.UtcNow;
+        check(ModelsPage.LibraryLine(6, (long)(45.1 * ModelsPage.GiB), 2, now.AddMinutes(-1), 0, now) == ("6 models on this PC", "45.1 GB · found in 2 places · checked 1 min ago, nothing new"), "the Library line");
+
+        // ---- the coding test: fixture, record, score --------------------------------------------------------------
+        var copy = ModelCodingTest.Prepare(area);
+        check(ModelCodingTest.Files.All(f => File.Exists(Path.Combine(copy, f))) && !File.Exists(Path.Combine(copy, "README.md")), "the fixture is copied without its README");
+        check(ModelCodingTest.Request.Contains("Clear done") && File.ReadAllText(Path.Combine(copy, "app.js")).Contains("chores.length + \" left\""), "the copy is the fixture with its bugs");
+        var plan = ModelCodingTest.Plan(new CodeWorkspace(copy));
+        check(plan.Checks.Count == 4 && plan.Checks.All(c => c.Kind == "browser_flow" && c.FromContract) && plan.Checks.Select(c => c.Target).SequenceEqual(["count", "clear", "add", "empty"]), "the four scenarios are the score");
+        File.WriteAllText(Path.Combine(copy, "mason.acceptance.json"), "{\"Version\":1,\"Scenarios\":[{\"Id\":\"x\",\"Requirement\":\"x\",\"Page\":\"index.html\",\"Steps\":[{\"Op\":\"text\",\"Target\":\"#left\",\"Value\":\"\"}]}]}");
+        check(ModelCodingTest.Plan(new CodeWorkspace(copy)).Checks.Count == 4, "an edited acceptance file in the copy can't change the score");
+
+        var data = Path.Combine(area, "data"); Directory.CreateDirectory(data);
+        var first = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = true, Seconds = 190.04, ToolsRight = 21, ToolsFixed = 1, Passing = 4, TokensPerSecond = 131.26, At = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) });
+        var second = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = false, Seconds = 300, ToolsRight = 6, ToolsWrong = 4, Passing = 1, At = DateTimeOffset.UtcNow });
+        check(first.Jobs.Test!.Runs == 1 && second.Jobs.Test!.Runs == 2 && !second.Jobs.Test.Finished && second.Jobs.Test.Passing == 1, "each test run counts and the latest result is kept");
+        using (var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, ModelRecords.FileName))))
+        {
+            var test = json.RootElement.GetProperty("models").GetProperty("qwen4.gguf").GetProperty("jobs").GetProperty("test");
+            string[] keys = ["runs", "finished", "seconds", "toolsRight", "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"];
+            check(keys.All(k => test.TryGetProperty(k, out _)) && test.GetProperty("of").GetInt32() == 4 && test.GetProperty("runs").GetInt32() == 2, "model-records.json keeps the test at models[key].jobs.test with the shared keys");
+        }
+        ModelRecords.Change(data, "other.gguf", "Other", r => r.Jobs.Coding.Runs = 1);
+        check(!File.ReadAllText(Path.Combine(data, ModelRecords.FileName)).Contains("\"test\": null"), "an untested model has no test entry");
+        File.WriteAllText(Path.Combine(data, ModelRecords.FileName), "{\"version\":1,\"models\":{\"mac.gguf\":{\"name\":\"From macOS\",\"jobs\":{\"test\":{\"runs\":3,\"finished\":true,\"seconds\":95.5,\"toolsRight\":12,\"toolsWrong\":0,\"toolsFixed\":2,\"passing\":4,\"of\":4,\"tokensPerSecond\":88,\"at\":\"2026-12-06T09:00:00Z\"}}}}}");
+        var read = ModelRecords.Find(data, "mac.gguf")?.Jobs.Test;
+        check(read is { Runs: 3, Finished: true, ToolsFixed: 2, Passing: 4, TokensPerSecond: 88 }, "a test record written by another platform reads back");
+        check(ModelsPage.TestRow(read!) == ("yes · 1m 35s", "12 right · 2 fixed", "4 of 4 pass", "88 tok/s", true), "the test row words");
+        check(ModelsPage.TestRow(second.Jobs.Test!) is { Finished: "no · stuck", Tools: "6 right · 4 wrong", Tests: "1 of 4 pass", Speed: "" }, "a run that didn't finish");
+        check(ModelsPage.TestButton(2L << 30, null) == "Test · ~2 min" && ModelsPage.TestButton(20L << 30, 100) == "Test · ~2 min", "the test button says about how long");
+
+        // Scoring from a recorded run: the model's tool calls, Mason's repairs, the server's speed and the four checks.
+        var session = new CodeSession { Workspace = copy, Mode = "build", Permission = CodePermission.Auto };
+        session.Turns.Add(new CodeTurn { Role = "user", Text = ModelCodingTest.Request });
+        void Step(string tool, string state) => session.Activities.Add(new CodeActivity { Tool = tool, State = state });
+        Step("read_file", "Completed"); Step("edit_file", "Failed"); Step("edit_file", "Completed"); Step("edit_file", "Completed"); Step("run_command", "Completed"); Step("model_response", "Completed");
+        session.Caught.Add(new(CodeCaught.RecoveredCall, null, DateTimeOffset.UtcNow, "")); session.Caught.Add(new(CodeCaught.Loop, null, DateTimeOffset.UtcNow, ""));
+        session.Turns.Add(new CodeTurn { Role = "assistant", Text = "Done.", PerformanceSummary = "131.2 tok/s generation · first token 0.48s" });
+        var scored = ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 4, stoppedByLimit: false, DateTimeOffset.UtcNow);
+        check(scored is { Finished: true, ToolsRight: 4, ToolsWrong: 1, ToolsFixed: 1, Passing: 4, Of: 4, TokensPerSecond: 131.2 }, $"score from a recorded run: {scored.ToolsRight} right, {scored.ToolsWrong} wrong, {scored.ToolsFixed} fixed, {scored.TokensPerSecond} tok/s");
+        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromSeconds(190), 3, false, DateTimeOffset.UtcNow).Finished, "three of four passing is not finished");
+        check(!ModelCodingTest.Score(session, 0, TimeSpan.FromMinutes(20), 4, stoppedByLimit: true, DateTimeOffset.UtcNow).Finished, "a run stopped by the time limit is not finished");
+        check(!ModelCodingTest.Score(new CodeSession { Workspace = copy }, 0, TimeSpan.Zero, 4, false, DateTimeOffset.UtcNow).Finished, "a run that never started is not finished");
+    }
+}

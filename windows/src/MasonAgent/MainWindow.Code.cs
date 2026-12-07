@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 using Mason.Code;
 using Microsoft.UI.Xaml;
@@ -62,7 +62,19 @@ public sealed partial class MainWindow
         var reviewHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         ComboBox viewPicker = null!;
         var viewModes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
-        CodeWorkspaceView View() => session?.WorkspaceView == CodeWorkspaceView.Review ? CodeWorkspaceView.Review : CodeWorkspaceView.Workbench;
+        // thread-first.md removes the Workbench / Review views: review happens in the side panel beside the thread.
+        CodeWorkspaceView View() => CodeWorkspaceView.Workbench;
+        // The side panel: "changes", "files" or "tab" (Preview and every other viewer page), or null when closed.
+        string? panelMode = null;
+        ChangesPanel changesPanel = null!;
+        // Declared early: the page's local functions use them before their builders run.
+        TextBlock changesLabel = null!, contextText = null!; Button contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
+        Button changesTab = null!, previewTab = null!, filesPanelTab = null!; StackPanel shelfRow = null!; ContentControl? homeSlot = null;
+        var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
+        bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
+        Border holdLine = null!;
+        ScrollViewer referencesRow = null!; bool compactComposer = false; Grid compactRow = null!, sendSlot = null!; StackPanel composerBody = null!;
+        ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
         Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
@@ -86,18 +98,15 @@ public sealed partial class MainWindow
         Thumb splitter = null!;
         var draftSave = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         var viewerEntries = new Dictionary<string, CodeViewerEntry>();
-        var page = new Grid { RowSpacing = 12, ColumnSpacing = 12 };
-        page.ColumnDefinitions.Add(new() { Width = new GridLength(projectPanelWidth) }); page.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        page.RowDefinitions.Add(new() { Height = GridLength.Auto }); page.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        page.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        // The session page is the thread and, when open, the review side panel (thread-first.md §2–3).
+        var page = new Grid();
         // Project, branch and save state are shown on the right of the window's status strip.
         var footerText = pageContext; footerText.Text = "Sessions stay on this computer";
         var layout = new Grid { ColumnSpacing = 0 };
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star), MinWidth = 300 });
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(8) });
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        Grid.SetRow(layout, 1); Grid.SetColumn(layout, 1); page.Children.Add(layout);
-        Grid.SetRow(reviewHost, 1); Grid.SetColumn(reviewHost, 1); page.Children.Add(reviewHost);
+        page.Children.Add(layout);
         var folderLabel = Text("Choose project", 14); folderLabel.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; folderLabel.MaxLines = 1; folderLabel.MaxWidth=155; folderLabel.TextTrimming = TextTrimming.CharacterEllipsis;
         var folderPath = CodeNote(""); folderPath.MaxLines = 1; folderPath.TextTrimming = TextTrimming.CharacterEllipsis;
         var projectSwitcher=Button("Choose project",(_,_)=>{}); projectSwitcher.MaxWidth=225;
@@ -203,7 +212,7 @@ public sealed partial class MainWindow
         fileSearch.TextChanged += (_, _) => RenderFiles();
         var fileState = CodeNote("");
         var fileProject=CodeNote("",11);fileProject.MaxWidth=150;fileProject.MaxLines=1;fileProject.TextTrimming=TextTrimming.CharacterEllipsis;
-        var transcript = new StackPanel { Spacing = 20, Margin = new Thickness(28, 32, 28, 20), MaxWidth = 820, HorizontalAlignment = HorizontalAlignment.Center };
+        var transcript = new StackPanel { Spacing = 18, Margin = new Thickness(24, 28, 24, 20), MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center };
         StackPanel? resultActions = null;
         var transcriptScroll = CodeScroll(transcript); bool followTail = true, pendingTranscriptTail = true;
         // The shape of a file list while the project's files are being listed (added to the Files area below).
@@ -326,72 +335,200 @@ public sealed partial class MainWindow
         refreshFiles.MinWidth = refreshFiles.MinHeight = 28; refreshFiles.Padding = new Thickness(5);
         var fileHeader = Toolbar(Stack(Row(Text("Files", 16), fileState),fileProject), refreshFiles, filterFiles, reference);
         fileArea = Vertical(Stack(fileHeader, fileSearch), files); fileArea.RowSpacing = 6; fileArea.Padding = new Thickness(0, 12, 0, 0); Grid.SetRow(fileArea, 1); sideBody.Children.Add(fileArea); Grid.SetRow(fileSkeleton, 1); fileArea.Children.Add(fileSkeleton);
-        projectSurface=SurfaceCard(sideBody);projectSurface.Padding=new Thickness(0);projectSurface.CornerRadius=new CornerRadius(8);Grid.SetRow(projectSurface,1);page.Children.Add(projectSurface);
-        void SidebarTab(bool showFiles){if(session!=null)session.SidebarFiles=showFiles;projectList.Visibility=showFiles?Visibility.Collapsed:Visibility.Visible;fileArea.Visibility=showFiles?Visibility.Visible:Visibility.Collapsed;projectsTab.IsChecked=!showFiles;filesTab.IsChecked=showFiles;}
+        projectSurface=SurfaceCard(sideBody);projectSurface.Padding=new Thickness(0);projectSurface.CornerRadius=new CornerRadius(8);
+        // Projects and their sessions are in the window sidebar now; the file list moves to the side panel's Files tab.
+        sideBody.Children.Remove(fileArea); fileArea.Padding = new Thickness(12, 8, 12, 8);
+        // The Files list opens from the side panel now (OpenPanel("files")); this only remembers the old choice.
+        void SidebarTab(bool showFiles){if(session!=null)session.SidebarFiles=showFiles;projectsTab.IsChecked=!showFiles;filesTab.IsChecked=showFiles;}
         projectsTab.Click+=(_,_)=>{SidebarTab(false);Save();};filesTab.Click+=(_,_)=>{SidebarTab(true);Save();};
 // Composer: the message, then how the agent will work (mode, model, the Access chip and the Tools chip),
         // then a quiet footer with the keyboard hint, context use and Send.
         // The four choices sit on one line when there is room and fold into a 2 x 2 grid when there is not.
         // docs/design/run-screen.md §3: every control in this row is 32 px high, with the same font size and padding.
-        composerTools = new Grid { ColumnSpacing = 8, RowSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-        agentMode.Fit(32);
+        // thread-first.md §2: the request box is 720 px wide with a 14 px radius: the message, then one row with +, Build / Ask,
+        // the "When Mason changes files" chip, a gap, the context count and a 28 px Send square.
+        composerTools = new Grid { ColumnSpacing = 6, Padding = new Thickness(8, 6, 8, 8) };
+        agentMode.Fit(28, 12);
         followUpButtons=Row(Button("Steer",(_,_)=>SubmitFollowUp(true)),Button("Queue",(_,_)=>SubmitFollowUp(false)));
-        followUpButtons.Visibility=Visibility.Collapsed;
-        foreach (var control in new Control[] { profiles, accessChip, toolsChip, runBackground, send }.Concat(followUpButtons.Children.OfType<Control>()))
+        followUpButtons.Spacing = 6; followUpButtons.Visibility=Visibility.Collapsed;
+        foreach (var control in followUpButtons.Children.OfType<Button>()) control.Style = Token("MasonToolButton");
+        foreach (var control in new Control[] { profiles, accessChip, toolsChip, runBackground })
         {
             control.Height = 32; control.MinHeight = 0; control.FontSize = 13; control.VerticalAlignment = VerticalAlignment.Center;
             if (control is Button) control.Padding = new Thickness(12, 0, 12, 0);
         }
-        foreach (var tool in new FrameworkElement[] { agentMode.View, profiles, accessChip, toolsChip })
+        // + : attach a file, Notes, Access, Tools and the background runs.
+        var plus = new Button { Content = Glyph("", 14), Style = Token("MasonIconSquare") };
+        AutomationProperties.SetName(plus, "Add to the request"); ToolTipService.SetToolTip(plus, "Attach a file, Notes, Access, Tools");
+        var plusMenu = Fluent.Acrylic(new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
+        MenuFlyoutItem PlusItem(string text, string glyph, Action run) { var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } }; item.Click += (_, _) => run(); plusMenu.Items.Add(item); return item; }
+        PlusItem("Attach a file…", "", () => OpenPanel("files"));
+        PlusItem("Notes", "", () => notesTray.Open());
+        var accessItem = PlusItem("Access…", "", () => accessFlyout.ShowAt(plus));
+        var toolsItem = PlusItem("Tools…", "", () => toolsFlyout.ShowAt(plus));
+        plusMenu.Items.Add(new MenuFlyoutSeparator());
+        var backgroundItem = PlusItem("Run in the background", "", () => _ = SendBackground());
+        var backgroundFolderItem = PlusItem("Run in the background in the project folder", "", () => _ = SendBackground(sameFolder: true));
+        plusMenu.Opening += (_, _) =>
         {
-            tool.HorizontalAlignment = HorizontalAlignment.Stretch;
-            composerTools.Children.Add(tool);
+            accessItem.Text = "Access · " + accessLabel.Text; toolsItem.Text = "Tools · " + toolsCount.Text + " on";
+            backgroundItem.IsEnabled = backgroundFolderItem.IsEnabled = runBackground.IsEnabled && draft.Text.Trim().Length > 0;
+            ToolTipService.SetToolTip(backgroundItem, CodeBackground.Caption);
+        };
+        plus.Flyout = plusMenu;
+        // "When Mason changes files": Ask before each edit, Review when done or Keep automatically, and the commit switch.
+        changesLabel = new TextBlock { Text = "Review when done", VerticalAlignment = VerticalAlignment.Center };
+        var changesChip = new Button { Content = Row(changesLabel, Glyph("", 9)), Style = Token("MasonQuietButton") };
+        ((StackPanel)changesChip.Content).Spacing = 6;
+        AutomationProperties.SetName(changesChip, "When Mason changes files");
+        var changesMenu = new StackPanel { Spacing = 2, Width = 340 };
+        var changesFlyout = Fluent.Acrylic(new Flyout { Content = changesMenu, Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft });
+        changesChip.Flyout = changesFlyout;
+        void RenderChangesMenu()
+        {
+            changesMenu.Children.Clear();
+            if (session == null) return;
+            var owner = session;
+            string mode = CodeChangesSettings.ModeOf(owner, store.SettingsRoot);
+            changesMenu.Children.Add(new TextBlock { Text = "WHEN MASON CHANGES FILES", Style = Token("MasonGroupLabel"), Margin = new Thickness(10, 4, 10, 4) });
+            foreach (var choice in CodeChangesSettings.Modes)
+            {
+                var check = new TextBlock { Text = "✓", Width = 14, Style = Token("MasonAccentText"), Opacity = choice == mode ? 1 : 0, VerticalAlignment = VerticalAlignment.Top };
+                var words = new StackPanel { Spacing = 2 };
+                words.Children.Add(new TextBlock { Text = CodeChangesSettings.Name(choice), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                words.Children.Add(new TextBlock { Text = CodeChangesSettings.Detail(choice), Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+                var option = new Button { Content = Row(check, words), Style = Token("SubtleButtonStyle"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 8, 10, 8) };
+                AutomationProperties.SetName(option, CodeChangesSettings.Name(choice) + (choice == mode ? ", selected" : ""));
+                option.IsEnabled = codeOperation == null;
+                option.Click += (_, _) =>
+                {
+                    if (owner != session || codeOperation != null) return;
+                    CodeChangesSettings.Apply(owner, choice);
+                    updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
+                    changesFlyout.Hide(); ShowChangesChip(); ShowShell(); ShowAccess(); Enable(); Save(); RenderTranscript();
+                };
+                changesMenu.Children.Add(option);
+            }
+            changesMenu.Children.Add(Divider());
+            var commit = new ToggleSwitch { IsOn = CodeChangesSettings.CommitOf(owner, store.SettingsRoot), OnContent = "", OffContent = "", MinWidth = 0 };
+            AutomationProperties.SetName(commit, "Also commit after each run");
+            commit.Toggled += (_, _) => { if (owner == session) { owner.CommitAfterRun = commit.IsOn; Save(); } };
+            var commitLine = new Grid { Padding = new Thickness(10, 2, 4, 2) };
+            commitLine.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); commitLine.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            commitLine.Children.Add(new TextBlock { Text = "Also commit after each run", Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(commit, 1); commitLine.Children.Add(commit);
+            changesMenu.Children.Add(commitLine);
         }
-        composerActions = Row(followUpButtons, runBackground, send); composerActions.VerticalAlignment = VerticalAlignment.Center;
-        composerTools.Children.Add(composerActions);
+        changesFlyout.Opening += (_, _) => RenderChangesMenu();
+        void ShowChangesChip()
+        {
+            changesLabel.Text = session == null ? "Review when done" : CodeChangesSettings.Name(CodeChangesSettings.ModeOf(session, store.SettingsRoot));
+            ToolTipService.SetToolTip(changesChip, session == null ? null : CodeChangesSettings.Detail(CodeChangesSettings.ModeOf(session, store.SettingsRoot)));
+        }
+        // Context use, 11 px and muted; it opens the context page.
+        contextText = new TextBlock { Text = "", Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        contextButton = new Button { Content = contextText, Style = Token("MasonQuietButton"), Padding = new Thickness(6, 0, 6, 0) };
+        contextButton.Click += (_, _) => OpenTab("context", "", true);
+        AutomationProperties.SetName(contextButton, "Context use");
+        send.Style = Token("MasonSendButton"); send.Content = Glyph("", 14); send.Height = send.Width = 28;
+        stop.Style = Token("MasonIconSquare"); stop.Content = Glyph("", 14); AutomationProperties.SetName(stop, "Stop"); ToolTipService.SetToolTip(stop, "Stop (Esc)");
+        if (stop.Parent is Panel stopParent) stopParent.Children.Remove(stop);
+        sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
+        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); composerTools.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var composerLead = Row(composerProject, plus); composerLead.Spacing = 6;
+        composerProject.Visibility = Visibility.Collapsed;
+        composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
+        composerTools.Children.Add(composerLead);
+        Grid.SetColumn(agentMode.View, 1); composerTools.Children.Add(agentMode.View);
+        Grid.SetColumn(changesChip, 2); composerTools.Children.Add(changesChip);
+        Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
+        Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
+        Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+        composerActions = followUpButtons;
         void ArrangeComposer()
         {
-            bool folded = center.ActualWidth < 640;
-            int columns = folded ? 2 : 4;
-            composerTools.ColumnDefinitions.Clear(); composerTools.RowDefinitions.Clear();
-            for (int i = 0; i < columns; i++) composerTools.ColumnDefinitions.Add(new() { Width = folded ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
-            // Wide: one row, a flexible gap, then Background and Send. Folded: an even 2 x 2 grid, then those two on a row of their own, right-aligned.
-            if (!folded) composerTools.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            for (int i = 0; i < (folded ? 3 : 1); i++) composerTools.RowDefinitions.Add(new() { Height = GridLength.Auto });
-            for (int i = 0; i < 4; i++)
-            {
-                var tool = (FrameworkElement)composerTools.Children[i];
-                Grid.SetColumn(tool, i % columns); Grid.SetRow(tool, i / columns);
-            }
-            Grid.SetRow(composerActions, folded ? 2 : 0); Grid.SetColumn(composerActions, folded ? 0 : 4); Grid.SetColumnSpan(composerActions, folded ? 2 : 1);
-            composerActions.HorizontalAlignment = HorizontalAlignment.Right;
-            // Folded cells share the width; on one line each control keeps its natural size.
-            profiles.MaxWidth = folded ? double.PositiveInfinity : 210; accessChip.MaxWidth = folded ? double.PositiveInfinity : 260;
+            // Narrow: the changes chip keeps only its chevron.
+            changesLabel.Visibility = composer.ActualWidth > 0 && composer.ActualWidth < 430 ? Visibility.Collapsed : Visibility.Visible;
         }
-        var composerHint = CodeNote("Enter to send · Ctrl+Shift+Enter in the background", 12);
-        composerHint.IsTextSelectionEnabled = false; composerHint.VerticalAlignment = VerticalAlignment.Center;
-        composerHint.MaxLines = 1; composerHint.TextTrimming = TextTrimming.CharacterEllipsis;
-        // C2: the live strip beside the context counter: problems Mason caught, checks passing and speed.
+        // C2: the live strip (problems Mason caught, checks passing, speed) sits on the working line above the box.
         liveStrip = new TextBlock { Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
-        // The quiet footer: the keyboard hint, then "Context", a 70 x 4 px bar and the count. The live strip sits on the status line.
         contextBar = new ProgressBar { Width = 70, Height = 4, MinHeight = 4, Minimum = 0, Maximum = 100, VerticalAlignment = VerticalAlignment.Center };
-        var contextWord = CodeNote("Context", 12); contextWord.VerticalAlignment = VerticalAlignment.Center; contextWord.IsTextSelectionEnabled = false;
-        var contextGroup = Row(contextWord, contextBar, contextLink); contextGroup.Spacing = 8;
-        var composerFooter = Toolbar(composerHint, contextGroup);
-        reviewButton.HorizontalAlignment = HorizontalAlignment.Left;
+        // Unsent review comments ride with the next message: "1 comment attached".
+        reviewButton.Style = Token("MasonQuietFilled"); reviewButton.FontSize = 11; reviewButton.Height = 22; reviewButton.Padding = new Thickness(7, 0, 7, 0);
         reviewButton.Visibility = Visibility.Collapsed;
-        var composerBody = Stack(backgroundAsk, commandNotice, references, reviewButton, draft, composerTools, composerFooter);
-        composerBody.Spacing = 8;
-        // The composer floats above the transcript, with the window's shared soft shadow beneath it.
-        var composerSurface = Fluent.Float(ChatSurface(composerBody, new Thickness(12, 8, 10, 10)), 24);
-        composerSurface.CornerRadius = new CornerRadius(12); composer = composerSurface;
-        transcriptBody = new Grid { RowSpacing = 10, Padding = new Thickness(10, 0, 10, 8), MaxWidth = 960 };
+        references.Children.Insert(0, reviewButton);
+        referencesRow = new ScrollViewer { Content = references, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled, Margin = new Thickness(12, 8, 12, 0) };
+        references.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { });
+        draft.MinHeight = 52; draft.MaxHeight = 200; draft.FontSize = 14; draft.Padding = new Thickness(14, 12, 14, 0);
+        draft.PlaceholderText = "Ask for a change, or @ a file";
+        // The model is still loading: the message waits, and says so (models branch: ModelReady, CancelModelLoad).
+        // updates-models.md board 5: its own box above the request box, the sentence, then a Cancel button.
+        var holdText = new TextBlock { Text = "Your message will send when the model is ready.", Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        var holdCancel = new Button { Content = "Cancel", Style = Token("MasonToolButton"), VerticalAlignment = VerticalAlignment.Center };
+        holdCancel.Click += (_, _) => { heldSend = false; holdLine.Visibility = Visibility.Collapsed; CancelModelLoad(); Enable(); };
+        AutomationProperties.SetName(holdCancel, "Cancel the waiting message");
+        var holdRow = new Grid { ColumnSpacing = 8 };
+        holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); holdRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); holdRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var holdRing = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
+        holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        holdLine.Child = holdRow;
+        ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
+        {
+            if (!heldSend || !ModelReady) return;
+            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send();
+        });
+        composerBody = new StackPanel { Spacing = 0 };
+        // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
+        foreach (var part in new InfoBar[] { backgroundAsk, commandNotice })
+        {
+            part.Margin = new Thickness(8, 8, 8, 0); composerBody.Children.Add(part);
+            part.Visibility = part.IsOpen ? Visibility.Visible : Visibility.Collapsed;
+            part.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty, (bar, _) => ((InfoBar)bar).Visibility = ((InfoBar)bar).IsOpen ? Visibility.Visible : Visibility.Collapsed);
+        }
+        composerBody.Children.Add(referencesRow); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
+        var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
+        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(composerSurface);
+        composer = composerStack;
+        composer.MaxWidth = 720; composer.HorizontalAlignment = HorizontalAlignment.Stretch;
+        composer.SizeChanged += (_, _) => ArrangeComposer();
+        // thread-first.md §3 (Review board): while the review panel is open the request box is one line: the message,
+        // the "N comments attached" pill and Send. Closing the panel puts the full box back.
+        compactRow = new Grid { ColumnSpacing = 8, Padding = new Thickness(0, 0, 10, 0) };
+        compactRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); compactRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); compactRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        void CompactComposer(bool on)
+        {
+            if (on == compactComposer) return;
+            compactComposer = on;
+            foreach (var part in new FrameworkElement[] { draft, reviewButton, sendSlot }) if (part.Parent is Panel host) host.Children.Remove(part);
+            if (on)
+            {
+                Grid.SetColumn(draft, 0); compactRow.Children.Add(draft);
+                Grid.SetColumn(reviewButton, 1); reviewButton.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(reviewButton);
+                Grid.SetColumn(sendSlot, 2); sendSlot.VerticalAlignment = VerticalAlignment.Center; compactRow.Children.Add(sendSlot);
+                draft.MinHeight = 0; draft.Padding = new Thickness(14, 10, 4, 10); draft.PlaceholderText = "Ask for a change…";
+                composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), compactRow);
+                composerTools.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                composerBody.Children.Remove(compactRow);
+                Grid.SetColumn(draft, 0); composerBody.Children.Insert(composerBody.Children.IndexOf(composerTools), draft);
+                Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
+                draft.MinHeight = 52; draft.Padding = new Thickness(14, 12, 14, 0); draft.PlaceholderText = "Ask for a change, or @ a file";
+                composerTools.Visibility = Visibility.Visible;
+            }
+            RenderReferences();
+        }
+        transcriptBody = new Grid { RowSpacing = 8, Padding = new Thickness(24, 0, 24, 18) };
         transcriptBody.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto }); transcriptBody.RowDefinitions.Add(new() { Height = GridLength.Auto });
         transcriptBody.Children.Add(transcriptScroll); Grid.SetRow(approvalHost, 1); transcriptBody.Children.Add(approvalHost);
         // The pose mirrors the session's recorded state. While it runs, the latest tool call says whether it is
         // reading, editing or running checks, and planning between calls. Hidden for states without a pose
         // and while the intro already shows one.
-        stateMood = new Image { Height = 46, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+        stateMood = new Image { Height = 28, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         (string, string) RunningPose()
         {
             if (session!.RepairingFile != null) return (PoseEditing, "repairing " + session.RepairingFile);
@@ -425,7 +562,7 @@ public sealed partial class MainWindow
             if (mood == shownMood) return;
             shownMood = mood;
             if (mood.Length == 0) return;
-            stateMood.Source = PoseSource(mood, 46);
+            stateMood.Source = PoseSource(mood, 28);
             AutomationProperties.SetName(stateMood, "Mason Agent: " + meaning);
             FadeIn(stateMood);
         }
@@ -439,7 +576,7 @@ public sealed partial class MainWindow
         progressRow.Children.Add(Row(stateMood, spinner, endingHost));
         Grid.SetColumn(state, 1);
         progressRow.Children.Add(state);
-        stateRow = Toolbar(progressRow, liveStrip, stop); Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
+        stateRow = Toolbar(progressRow, liveStrip); stateRow.MaxWidth = 720; Grid.SetRow(stateRow, 2); transcriptBody.Children.Add(stateRow);
         notesTray = new NotesTray(
             () => session == null ? null : new NotesPlace(store.SettingsRoot, new CodeWorkspace(session.Workspace), store.ProjectFor(session)?.Notes ?? []),
             () => codeOperation != null,
@@ -461,9 +598,12 @@ public sealed partial class MainWindow
         transcriptBody.Children.Add(notesTray.Tray);
         Grid.SetRow(composer, 3); transcriptBody.Children.Add(composer);
         transcriptBody.Children.Add(notesTray.Tab);
-        notesTray.Changed += () => notesTray.Tab.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
-        void UpdateStatusRow() => stateRow.Visibility = session?.State == "Completed" && state.Text == CodeCheckWords.StatusLine(session.Detail)
-            ? Visibility.Collapsed : Visibility.Visible;
+        // thread-first.md: Notes opens from the + menu and the ... menu (Ctrl+Shift+N); there is no floating tab.
+        notesTray.Tab.Visibility = Visibility.Collapsed;
+        // The working line: the 28 px pose and the live counts while a run works; afterwards only a message the result card
+        // does not already say (an error, a saved export). The result card carries the outcome.
+        void UpdateStatusRow() => stateRow.Visibility = session != null && (session.State is "Running" or "Awaiting review" ||
+            state.Text.Length > 0 && state.Text != CodeCheckWords.StatusLine(session.Detail) && !state.Text.StartsWith("Ready", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
         state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { UpdateStatusRow(); ToolTipService.SetToolTip(state, string.IsNullOrEmpty(state.Text) ? null : state.Text); });
         var sessionTools=ChatIcon("Session settings","\uE713",(_,_)=>{});
         var attach=Button("Attach or detach a window",async (_,_)=>{
@@ -591,67 +731,123 @@ public sealed partial class MainWindow
         var undoButton=MenuItem("\uE7A7","Undo last request",()=>UndoRequest(false));
         var redoButton=MenuItem("\uE7A6","Redo",()=>UndoRequest(true));
         var sessionMenu=new StackPanel{Spacing=2,Width=320};
-        reasoning.Header="Reasoning";reasoning.HorizontalAlignment=HorizontalAlignment.Stretch;
-        sessionMenu.Children.Add(new TextBlock{Text="Session",Style=Token("MasonBodyStrong"),Margin=new Thickness(0,0,0,8)});
+        // The ⋯ menu (thread-first.md §2): rename, Moments history, Notes and the session's pages and settings, the model,
+        // reasoning and agent, the undo, fork and transfer actions, then delete.
+        var sessionFlyout=Fluent.Acrylic(new Flyout{Placement=FlyoutPlacementMode.BottomEdgeAlignedRight});
+        Button OpenItem(string glyph,string label,Action run)=>MenuItem(glyph,label,()=>{sessionFlyout.Hide();run();return Task.CompletedTask;});
+        var deliveryItem=OpenItem("","Commit & pull request",()=>OpenTab("delivery","",true));
+        var experimentItem=OpenItem("","Review experiment patch",()=>OpenTab("experiment","",true));
+        foreach(var item in new FrameworkElement[]{
+            OpenItem("","Rename…",()=>{if(session!=null)_=RenameSession(session);}),
+            OpenItem("","Moments history",()=>OpenTab("activity","",true)),
+            OpenItem("","Notes",()=>notesTray.Open()),
+            OpenItem("","Plan & repository map",()=>OpenTab("plan","",true)),
+            OpenItem("","Background tasks",()=>OpenTab("tasks","",true)),
+            OpenItem("","Context checkpoints",()=>OpenTab("context","",true)),
+            OpenItem("","Repository status",()=>OpenTab("git","",true)),
+            deliveryItem,experimentItem,
+            OpenItem("","Model roles & decisions",()=>OpenTab("roles","",true)),
+            OpenItem("","Session and project settings",()=>OpenTab("harness","",true))})sessionMenu.Children.Add(item);
+        sessionMenu.Children.Add(Divider());
+        profiles.Header="Model";profiles.Height=double.NaN;profiles.HorizontalAlignment=HorizontalAlignment.Stretch;profiles.MaxWidth=double.PositiveInfinity;profiles.Margin=new Thickness(0,6,0,0);
+        reasoning.Header="Reasoning";reasoning.HorizontalAlignment=HorizontalAlignment.Stretch;reasoning.Margin=new Thickness(0,6,0,0);
+        sessionMenu.Children.Add(profiles);
         sessionMenu.Children.Add(reasoning);
-        var agentHolder=new Border{Child=agentPicker,Margin=new Thickness(0,8,0,8)};sessionMenu.Children.Add(agentHolder);
+        var agentHolder=new Border{Child=agentPicker,Margin=new Thickness(0,6,0,8)};sessionMenu.Children.Add(agentHolder);
         sessionMenu.Children.Add(Divider());
-        foreach(var item in new FrameworkElement[]{undoButton,redoButton,rewind,MenuItem("\uE8C8","Fork from a request…",ForkSession),MenuItem("","Fork into a worktree…",ForkIntoWorktree),MenuItem("\uEDE1","Export session…",ExportSession),MenuItem("\uE8B5","Import a session…",ImportSession),attach})sessionMenu.Children.Add(item);
+        foreach(var item in new FrameworkElement[]{undoButton,redoButton,rewind,MenuItem("","Fork from a request…",ForkSession),MenuItem("","Fork into a worktree…",()=>{sessionFlyout.Hide();return ForkIntoWorktree();}),MenuItem("","Export session…",ExportSession),MenuItem("","Import a session…",ImportSession),attach})sessionMenu.Children.Add(item);
         sessionMenu.Children.Add(Divider());
-        deleteSession.Style=Token("SubtleButtonStyle");deleteSession.HorizontalAlignment=HorizontalAlignment.Stretch;deleteSession.HorizontalContentAlignment=HorizontalAlignment.Left;deleteSession.Width=double.NaN;deleteSession.Content=Row(Glyph("\uE74D"),new TextBlock{Text="Delete session"});
+        deleteSession.Style=Token("SubtleButtonStyle");deleteSession.HorizontalAlignment=HorizontalAlignment.Stretch;deleteSession.HorizontalContentAlignment=HorizontalAlignment.Left;deleteSession.Width=double.NaN;deleteSession.Content=Row(Glyph(""),new TextBlock{Text="Delete session"});
         sessionMenu.Children.Add(deleteSession);
-        var sessionFlyout=Fluent.Acrylic(new Flyout{Content=sessionMenu});
-        sessionFlyout.Opening+=(_,_)=>{LoadAgents();undoButton.IsEnabled=session!=null&&CodeRewind.LatestUndoable(session)!=null;redoButton.IsEnabled=session!=null&&CodeRewind.LatestRedoable(session)!=null;};
+        sessionFlyout.Content=new ScrollViewer{Content=sessionMenu,MaxHeight=640,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Padding=new Thickness(0,0,8,0)};
+        sessionFlyout.Opening+=(_,_)=>{LoadAgents();RefreshModels();undoButton.IsEnabled=session!=null&&CodeRewind.LatestUndoable(session)!=null;redoButton.IsEnabled=session!=null&&CodeRewind.LatestRedoable(session)!=null;
+            ((TextBlock)((StackPanel)deliveryItem.Content).Children[1]).Text=session?.Delivery?.Url!=null?"Pull request & CI":"Commit & pull request";
+            experimentItem.Visibility=session?.Experiment!=null?Visibility.Visible:Visibility.Collapsed;};
         sessionTools.Flyout=sessionFlyout;
-        sessionTools.Content=MotifIcon(Fluent.Motif.Settings,16);
-        ToolTipService.SetToolTip(sessionTools,"Reasoning and session actions");
-        var titleBlock = Stack(title, folderPath); titleBlock.Spacing = 1; titleBlock.VerticalAlignment = VerticalAlignment.Center;
-        sessionHeader = Toolbar(titleBlock, activityButton, sessionTools);
-        sessionHeader.Margin = new Thickness(10, 2, 10, 0);
-        center = Vertical(sessionHeader, transcriptBody); center.Children.Insert(0, welcomeArt); layout.Children.Add(center);        preview.Content = Row(new FontIcon { Glyph = "\uE774", FontSize = 14 }, new TextBlock { Text = "Website" });
-        preview.Padding = new Thickness(8);
-        AutomationProperties.SetName(changeButton, "Review session file changes"); ToolTipService.SetToolTip(changeButton, "Review session file changes");
-        AutomationProperties.SetName(preview, "Open local website preview"); ToolTipService.SetToolTip(preview, "Open local website preview");
+        sessionTools.Style=Token("MasonIconSquare");sessionTools.Content=Glyph("",16);
+        ToolTipService.SetToolTip(sessionTools,"More: rename, Moments, Notes, model, settings, delete");AutomationProperties.SetName(sessionTools,"More session actions");
+        // The 48 px session header: title, "<project> · <branch>", a gap, Changes +N, Preview and ⋯.
+        title.FontSize=14;title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;title.VerticalAlignment=VerticalAlignment.Center;
+        folderPath.Style=Token("MasonCaptionTertiary");folderPath.Opacity=1;folderPath.VerticalAlignment=VerticalAlignment.Center;folderPath.IsTextSelectionEnabled=false;
+        changeButton.Style=Token("MasonToolButton");preview.Style=Token("MasonToolButton");
+        var headerGrid=new Grid{ColumnSpacing=10,Padding=new Thickness(20,0,12,0)};
+        headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        headerGrid.Children.Add(title);Grid.SetColumn(folderPath,1);headerGrid.Children.Add(folderPath);
+        Grid.SetColumn(changeButton,2);headerGrid.Children.Add(changeButton);Grid.SetColumn(preview,3);headerGrid.Children.Add(preview);Grid.SetColumn(sessionTools,4);headerGrid.Children.Add(sessionTools);
+        sessionHeader=new Border{Child=headerGrid,Style=Token("MasonHeaderBar")};
+        center = Vertical(sessionHeader, transcriptBody); center.RowSpacing = 0; center.Children.Insert(0, welcomeArt); layout.Children.Add(center);
+        preview.Content = "Preview";
+        AutomationProperties.SetName(changeButton, "Review session file changes"); ToolTipService.SetToolTip(changeButton, "Review the files Mason changed in this session");
+        AutomationProperties.SetName(preview, "Open local website preview"); ToolTipService.SetToolTip(preview, "Open the project's website in the side panel");
 
         outputTitle=CodeNote("Command output",12);var outputText=ChatInline("",12,true);
         outputToggle=ChipToggle(new ToggleButton{Content="Output",IsChecked=true});AutomationProperties.SetName(outputToggle,"Toggle command output");
-        outputScroll=CodeScroll(outputText);outputScroll.MaxHeight=180;
-        outputPanel=Stack(outputTitle,outputScroll);outputPanel.Margin=new Thickness(4,6,4,2);outputPanel.Spacing=6;
-        var workBody=new Grid{RowSpacing=4};workBody.RowDefinitions.Add(new(){Height=GridLength.Auto});workBody.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});workBody.RowDefinitions.Add(new(){Height=GridLength.Auto});
-        // The viewer is one surface: a header (Moments, the shelf of what is open or made, and the viewer's buttons) over the content.
-        // The TabView keeps hosting each view, selection and closing; its own strip is hidden once its template loads.
-        var surfaceHeader=new Grid{ColumnSpacing=8,Padding=new Thickness(8,6,4,6)};
+       outputScroll=CodeScroll(outputText);outputScroll.MaxHeight=180;
+        outputPanel=Stack(outputTitle,outputScroll);outputPanel.Margin=new Thickness(12,6,12,8);outputPanel.Spacing=6;
+        // The review side panel (thread-first.md §3): tabs Changes N / Preview / Files, the panel's actions, then its content.
+        var workBody=new Grid{RowSpacing=0};workBody.RowDefinitions.Add(new(){Height=GridLength.Auto});workBody.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});workBody.RowDefinitions.Add(new(){Height=GridLength.Auto});
+        var surfaceHeader=new Grid{ColumnSpacing=8,Padding=new Thickness(12,0,8,0),Height=48,BorderThickness=new Thickness(0,0,0,1)};
+        surfaceHeader.SetValue(Border.BorderBrushProperty,null);
         surfaceHeader.ColumnDefinitions.Add(new(){Width=GridLength.Auto});surfaceHeader.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});surfaceHeader.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        workBody.Children.Add(surfaceHeader);Grid.SetRow(tabs,1);workBody.Children.Add(tabs);Grid.SetRow(outputPanel,2);workBody.Children.Add(outputPanel);
+        var headerFrame=new Border{Child=surfaceHeader,Style=Token("MasonHeaderBar")};
+        workBody.Children.Add(headerFrame);
+        var panelBody=new Grid();Grid.SetRow(panelBody,1);workBody.Children.Add(panelBody);
+        panelBody.Children.Add(tabs);panelBody.Children.Add(fileArea);
+        changesPanel=BuildChangesPanel(store,()=>session,()=>{RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();},path=>OpenTab("file",path,true),SendReview,message=>state.Text=message);
+        panelBody.Children.Add(changesPanel.View);
+        Grid.SetRow(outputPanel,2);workBody.Children.Add(outputPanel);
         tabs.Loaded+=(_,_)=>HideTabStrip(tabs);tabs.LayoutUpdated+=(_,_)=>HideTabStrip(tabs);
         outputToggle.Click+=(_,_)=>{if(session!=null){session.OutputVisible=outputToggle.IsChecked==true;RefreshOutput();Save();}};
         void RefreshOutput()
         {
             var last=session?.Activities.LastOrDefault(a=>a.Tool is "run_shell" or "run_command");
-            // Moments already shows every command with its output, so the panel is for the other views.
+            // Moments already shows every command with its output, so the output is for the other pages.
             bool onMoments=((tabs.SelectedItem as TabViewItem)?.Tag as CodeTab)?.Kind=="activity";
-            outputToggle.Visibility=last==null||onMoments?Visibility.Collapsed:Visibility.Visible;outputToggle.IsChecked=session?.OutputVisible==true;
-            outputPanel.Visibility=last!=null&&!onMoments&&session?.OutputVisible==true?Visibility.Visible:Visibility.Collapsed;
+            bool inTab=panelMode=="tab";
+            outputToggle.Visibility=last==null||onMoments||!inTab?Visibility.Collapsed:Visibility.Visible;outputToggle.IsChecked=session?.OutputVisible==true;
+            outputPanel.Visibility=inTab&&last!=null&&!onMoments&&session?.OutputVisible==true?Visibility.Visible:Visibility.Collapsed;
             if(last!=null){outputTitle.Text="Command output · "+last.State+"\n"+CodeActivityText.Command(last);var text=CodeActivityText.Result(last);outputScroll.Content=ChatInline(text.Length>12000?text[^12000..]:text,12,true);}
         }
-        var surfaceMore=ChatIcon("More viewer pages","\uE712",(_,_)=>{});
+        // The selected tab has the quiet fill; the others are plain (accent stays for the main button, links and Send).
+        void SetTab(Button tab,bool on){tab.Style=Token(on?"MasonQuietFilled":"MasonQuietButton");}
+        Button PanelTab(string label,string mode)
+        {
+            var tab=new Button{Content=label,Style=Token("MasonQuietButton"),Tag=mode,FontSize=13};
+            AutomationProperties.SetName(tab,label+" in the side panel");
+            return tab;
+        }
+        changesTab=PanelTab("Changes","changes");previewTab=PanelTab("Preview","preview");filesPanelTab=PanelTab("Files","files");
+        changesTab.Click+=(_,_)=>OpenPanel("changes");
+        previewTab.Click+=async(_,_)=>await OpenWebsite();
+        filesPanelTab.Click+=(_,_)=>OpenPanel("files");
+        var panelTabs=Row(changesTab,previewTab,filesPanelTab);panelTabs.Spacing=4;panelTabs.VerticalAlignment=VerticalAlignment.Center;
+        surfaceHeader.Children.Add(panelTabs);
+        surfaceMore=ChatIcon("More viewer pages","",(_,_)=>{});surfaceMore.Style=Token("MasonIconSquare");
         var morePages=Fluent.Acrylic(new MenuFlyout());
-        foreach(var (label,kind) in new[]{("Plan & repository map","plan"),("Model roles & decisions","roles"),("Background tasks","tasks"),("Context checkpoints","context")})
+        foreach(var (label,kind) in new[]{("Moments history","activity"),("Plan & repository map","plan"),("Model roles & decisions","roles"),("Background tasks","tasks"),("Context checkpoints","context")})
         {var item=new MenuFlyoutItem{Text=label};item.Click+=(_,_)=>OpenTab(kind,"",true);morePages.Items.Add(item);}
         surfaceMore.Flyout=morePages;
-        preview.Content=new FontIcon{Glyph="",FontSize=15};preview.Padding=new Thickness(8);
-        var surfaceRight=Row(preview,outputToggle,pinned,surfaceMore,closeViewer);surfaceRight.Spacing=4;surfaceRight.VerticalAlignment=VerticalAlignment.Center;
+        undoAll=new Button{Content="Undo all",Style=Token("MasonToolButton")};AutomationProperties.SetName(undoAll,"Undo every change still to review");
+        keepAll=new Button{Content="Keep all",Style=Token("MasonPrimaryButton")};AutomationProperties.SetName(keepAll,"Keep every change");
+        undoAll.Click+=async(_,_)=>await UndoAllChanges();
+        keepAll.Click+=(_,_)=>KeepAllChanges();
+       closeViewer.Style=Token("MasonIconSquare");closeViewer.Content=Glyph("",12);
+        AutomationProperties.SetName(closeViewer,"Close the side panel");ToolTipService.SetToolTip(closeViewer,"Close the side panel");
+        var surfaceRight=Row(undoAll,keepAll,outputToggle,pinned,surfaceMore,closeViewer);surfaceRight.Spacing=6;surfaceRight.VerticalAlignment=VerticalAlignment.Center;
         Grid.SetColumn(surfaceRight,2);surfaceHeader.Children.Add(surfaceRight);
-        surfaceHome=new ContentControl{VerticalAlignment=VerticalAlignment.Center};surfaceHeader.Children.Add(surfaceHome);
+        surfaceHome=new ContentControl{VerticalAlignment=VerticalAlignment.Center};
         surfaceShelf=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6};
         var shelfScroll=new ScrollViewer{Content=surfaceShelf,HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollMode=ScrollMode.Disabled,VerticalAlignment=VerticalAlignment.Center};
-        AutomationProperties.SetName(shelfScroll,"Open and made in this session");
-        Grid.SetColumn(shelfScroll,1);surfaceHeader.Children.Add(shelfScroll);
+        AutomationProperties.SetName(shelfScroll,"Pages open in this session");
+        shelfRow=new StackPanel{Orientation=Orientation.Horizontal,Spacing=6,VerticalAlignment=VerticalAlignment.Center};shelfRow.Children.Add(surfaceHome);shelfRow.Children.Add(shelfScroll);
+        Grid.SetColumn(shelfRow,1);surfaceHeader.Children.Add(shelfRow);
         void CloseViewerTab(CodeTab tab)
         {
             if(session==null)return;
             if(viewerEntries.Remove(tab.Key,out var entry))entry.Dispose();CodePanels.Close(session,tab.Key);
-            RenderTabs();RefreshResultActions();Arrange();Save();
+            if(session.Tabs.Count==0&&panelMode=="tab")panelMode=null;
+            RenderTabs();Arrange();Save();
         }
         void ShowMoments(string? location)
         {
@@ -662,50 +858,92 @@ public sealed partial class MainWindow
             if(viewerEntries.TryGetValue(moments.Key,out var live))live.Refresh?.Invoke();
             RenderTabs();Save();
         }
-        // The header follows what the surface shows: Moments itself, or the way back to it from anything opened.
+        // In page mode the header shows the open pages as chips; Moments leads back to the run's history.
         void RenderSurfaceHeader()
         {
             surfaceShelf.Children.Clear();
-            if(session==null){surfaceHome.Content=null;return;}
+            int toGo=session==null?0:CodeChangeDecisions.ToGo(session);
+            changesTab.Content=toGo>0?"Changes "+toGo:"Changes";
+            SetTab(changesTab,panelMode=="changes");SetTab(filesPanelTab,panelMode=="files");
+            var selectedTab=session==null?null:(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??session.Tabs.FirstOrDefault(t=>t.Key==session.SelectedTab)??session.Tabs.FirstOrDefault();
+            bool onPreview=panelMode=="tab"&&selectedTab?.Kind is "site" or "web";SetTab(previewTab,onPreview);
+            undoAll.Visibility=keepAll.Visibility=panelMode=="changes"&&toGo>0?Visibility.Visible:Visibility.Collapsed;
+            pinned.Visibility=surfaceMore.Visibility=shelfRow.Visibility=panelMode=="tab"?Visibility.Visible:Visibility.Collapsed;
+            if(session==null||panelMode!="tab"){surfaceHome.Content=null;return;}
             var owner=session;
-            var selectedTab=(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??owner.Tabs.FirstOrDefault(t=>t.Key==owner.SelectedTab)??owner.Tabs.FirstOrDefault();
             bool running=owner.State is "Running" or "Awaiting review";
-            if(selectedTab?.Kind=="activity"&&string.IsNullOrEmpty(selectedTab.Location))
+            if(selectedTab?.Kind=="activity"){surfaceHome.Content=running?Pill("● Live",Tone.Accent):null;}
+            else surfaceHome.Content=null;
+            foreach(var tab in owner.Tabs.ToArray())
             {
-                var title=Text("Moments",15);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;title.VerticalAlignment=VerticalAlignment.Center;
-                var home=Row(title);home.Margin=new Thickness(6,0,4,0);if(running)home.Children.Add(Pill("● Live",Tone.Accent));
-                surfaceHome.Content=home;
-            }
-            else
-            {
-                var back=Button("← Moments",(_,_)=>ShowMoments(null));
-                if(running)back.Content=Row(new TextBlock{Text="← Moments"},Pill("●",Tone.Accent));
-                AutomationProperties.SetName(back,"Back to moments");surfaceHome.Content=back;
-            }
-            var shown=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach(var tab in owner.Tabs.Where(t=>t.Kind!="activity").ToArray())
-            {
-                shown.Add(tab.Title);
+                if(tab.Kind is "site" or "web" && onPreview && owner.Tabs.Count==1)continue;
                 bool selected=tab.Key==selectedTab?.Key;
-                surfaceShelf.Children.Add(ShelfChip(tab.Title,selected,()=>{owner.SelectedTab=tab.Key;RenderTabs();Save();},()=>CloseViewerTab(tab)));
+                surfaceShelf.Children.Add(ShelfChip(tab.Kind=="activity"?"Moments":tab.Title,selected,()=>{owner.SelectedTab=tab.Key;RenderTabs();Save();},()=>CloseViewerTab(tab)));
             }
-            foreach(var (label,act) in MadeSoFar(owner,(call,path)=>ShowMoments("open:"+call.Id+"|"+path),(kind,target)=>OpenTab(kind,target,true)).Take(6))
-                if(shown.Add(label))surfaceShelf.Children.Add(ShelfChip(label,false,act,null));
         }
         liveSurfaceChanged=RenderSurfaceHeader;
         viewer = workBody;
-        SurfaceBehind(viewer, new Thickness(5, 4, 5, 6));
-        Grid.SetColumn(viewer, 2); layout.Children.Add(viewer);
-        splitter = new Thumb { Width = 8, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
-        AutomationProperties.SetName(splitter, "Resize conversation and task viewer"); ToolTipService.SetToolTip(splitter, "Drag to resize the viewer"); Grid.SetColumn(splitter, 1); layout.Children.Add(splitter);
-        splitter.DragDelta += (_, e) =>
+        var panelFrame=new Border{Child=workBody,Style=Token("MasonPanelSurface")};
+        Grid.SetColumn(panelFrame, 2); layout.Children.Add(panelFrame);
+        viewer.RegisterPropertyChangedCallback(UIElement.VisibilityProperty,(_,_)=>panelFrame.Visibility=viewer.Visibility);
+        splitter = new Thumb { Width = 0, Visibility = Visibility.Collapsed };
+        Grid.SetColumn(splitter, 1); layout.Children.Add(splitter);
+        void OpenPanel(string mode)
         {
-            if (session == null || viewer.Visibility != Visibility.Visible) return;
-            double available = layout.ColumnDefinitions[0].ActualWidth + layout.ColumnDefinitions[2].ActualWidth;
-            if (available < 1) return;
-            session.ViewerFraction = Math.Clamp((layout.ColumnDefinitions[2].ActualWidth - e.HorizontalChange) / available, .28, .67); Arrange();
-        };
-        splitter.DragCompleted += (_, _) => Save();
+            if(session==null)return;
+            if(mode=="changes"&&pendingApproval!=null){state.Text="Respond to the pending approval first.";return;}
+            panelMode=mode;forcedPanel="viewer";
+            if(mode=="changes")changesPanel.Refresh();
+            if(mode=="files"&&allFiles.Length==0)_=RefreshWorkspaceFiles(session,false);
+            RenderSurfaceHeader();RefreshOutput();Arrange();
+        }
+        void ClosePanel()
+        {
+            panelMode=null;forcedPanel=null;
+            if(session!=null)CodePanels.Hide(session);
+            RenderSurfaceHeader();RefreshOutput();Arrange();Save();
+        }
+        closeViewer.Click+=(_,_)=>ClosePanel();
+        async Task UndoAllChanges()
+        {
+            if(session==null||codeOperation!=null)return;
+            int toGo=CodeChangeDecisions.ToGo(session);if(toGo==0)return;
+            if(!await Confirm("Undo all "+(toGo==1?"1 change":toGo+" changes")+"?","The files go back to how they were before Mason changed them. Changes you kept stay.","Undo all"))return;
+            var left=new List<string>();
+            foreach(var change in CodeChangeDecisions.Listed(session).Where(c=>c.Decision==null&&!c.Restored).ToArray())
+                try{CodeChangeDecisions.Undo(store,session,change.Path);}catch(Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException){left.Add(error.Message);}
+            if(left.Count>0)state.Text=string.Join(" ",left);
+            AfterDecision();
+        }
+        void KeepAllChanges()
+        {
+            if(session==null||codeOperation!=null)return;
+            try{CodeChangeDecisions.KeepAll(store,session);}catch(Exception error){state.Text=error.Message;}
+            AfterDecision();
+        }
+        void AfterDecision(){changesPanel.Refresh();RenderSurfaceHeader();RenderTranscript();RefreshSidebar();Arrange();Save();}
+        async Task<bool> Confirm(string heading,string body,string yes)
+        {
+            if(dialogOpen)return false;dialogOpen=true;
+            try{return await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=heading,Content=new TextBlock{Text=body,TextWrapping=TextWrapping.Wrap},PrimaryButtonText=yes,CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Close}.ShowAsync()==ContentDialogResult.Primary;}
+            finally{dialogOpen=false;}
+        }
+        async Task RenameSession(CodeSession target)
+        {
+            if(dialogOpen)return;
+            var name=new TextBox{Text=target.Title??"",PlaceholderText="Session name"};AutomationProperties.SetName(name,"Session name");
+            dialogOpen=true;
+            try
+            {
+                if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Rename session",Content=name,PrimaryButtonText="Rename",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
+                var value=name.Text.Trim();if(value.Length==0)return;
+                target.Title=value;store.Save(target);
+                if(target==session)title.Text=value;
+                RefreshSidebar();
+            }
+            catch(Exception error){state.Text=error.Message;}
+            finally{dialogOpen=false;}
+        }
         branch = Button("Repository", (_, _) => { }); branch.MaxWidth = 200;
         ToolTipService.SetToolTip(branch, "Repository information for the selected project; this does not switch folders.");
         // The branch chip holds repository and delivery; the pull request and background task chips appear only when there is something to show.
@@ -755,26 +993,37 @@ public sealed partial class MainWindow
         }
         void CaptureViewer(string? kind)
         {
-            Navigate("Code"); CaptureProject(); notesTray.Close(); if (session == null) return;
+            Navigate("Code"); CaptureProject(); notesTray.Close(); if (!heldSend) holdLine.Visibility = Visibility.Collapsed; if (session == null) return;
             // The empty-state capture adds a session with no moments; the others show the fixture session that has them.
             if (session.Activities.Count == 0 && store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count > 0) is { } worked) Select(worked, project);
             if (kind != null) OpenTab(kind, "", true);
-            else if (viewer.Visibility == Visibility.Visible) { CodePanels.Hide(session); forcedPanel = null; Arrange(); }
+            else if (panelMode != null) ClosePanel();
         }
         // The session as the README and site show it: the conversation with Moments open beside it.
         extraCaptures.Add(("code-session", () => { CaptureViewer("activity"); if (session?.Tabs.FirstOrDefault(t => t.Kind == "activity") is { } moments) { moments.Location = null; moments.Scroll = 0; if (viewerEntries.TryGetValue(moments.Key, out var shown)) shown.Refresh?.Invoke(); } }));
         extraCaptures.Add(("code-changes", () => CaptureViewer("changes")));
         // The latest checks card at the top of the transcript, to compare with docs/design/run-screen.md.
-        extraCaptures.Add(("code-checks", () =>
+        // The latest result card (thread-first.md §2, §4), scrolled to the top of the thread.
+        void ShowLatestCard()
         {
-            CaptureViewer(null);
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
-                if (evidenceViews.Values.LastOrDefault().View?.Layout is not { } card) return;
+                if (session?.Turns.LastOrDefault(t => t.Role == "user") is not { } latest || !resultCards.TryGetValue(latest, out var shown)) return;
                 followTail = false; transcriptScroll.UpdateLayout();
-                var top = card.TransformToVisual(transcript).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
-                transcriptScroll.ChangeView(null, Math.Max(0, top - 12), null, true);
+                var top = shown.View.TransformToVisual(transcript).TransformPoint(new Windows.Foundation.Point(0, 0)).Y;
+                transcriptScroll.ChangeView(null, Math.Max(0, top - 140), null, true);
             });
+        }
+        extraCaptures.Add(("code-checks", () => { CaptureViewer(null); ShowLatestCard(); }));
+        extraCaptures.Add(("code-result", () => { CaptureViewer(null); ShowLatestCard(); }));
+        // The review side panel on the Changes tab, the first file selected.
+        extraCaptures.Add(("code-review-panel", () => { CaptureViewer(null); OpenPanel("changes"); }));
+        // The new session screen: a session with nothing in it yet.
+        extraCaptures.Add(("code-new-session", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            var empty = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count == 0 && s.Turns.Count == 0) ?? store.New(session.Workspace);
+            Select(empty, project);
         }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
         // The Live Viewer: the receipt it follows to when a run has ended, then one scene of each kind.
@@ -789,15 +1038,21 @@ public sealed partial class MainWindow
             Select(empty, project); OpenTab("activity", "", true);
         }));
         extraCaptures.Add(("code-notes", () => { CaptureViewer(null); notesTray.Open(); }));
+        // updates-models.md D: a model still loading, with a message held in the request box.
+        extraCaptures.Add(("code-model-loading", () =>
+        {
+            CaptureViewer(null);
+            chipPreview = (ChipState.Loading, "Loading Qwen3-Coder-30B · 62%"); titleModelShown = ""; UpdateTitleModel();
+            holdLine.Visibility = Visibility.Visible;
+        }));
         openCodeProject = owner => { if (codeOperation != null) { state.Text = "Finish or stop the current run before switching projects."; return; } Navigate("Code"); if (owner != project) SelectProject(owner); };
         addCodeProject = OpenWorkspace;
         compactCodeContext = CompactContext;
-        page.Children.Add(toolbar);
         center.SizeChanged += (_, _) => {title.MaxWidth = folderPath.MaxWidth = Math.Max(100, center.ActualWidth - 190);ArrangeComposer();};
         workspaceShortcut = Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleWorkspace);
         viewerShortcut = Shortcut(VirtualKey.V, VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu, ToggleViewer);
         notesShortcut = Shortcut(VirtualKey.N, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => notesTray.Toggle());
-        root.KeyboardAccelerators.Add(workspaceShortcut); root.KeyboardAccelerators.Add(viewerShortcut); root.KeyboardAccelerators.Add(notesShortcut);
+        root.KeyboardAccelerators.Add(viewerShortcut); root.KeyboardAccelerators.Add(notesShortcut); // Ctrl+B folds the window sidebar (MainWindow.Sidebar.cs)
         void Shortcuts() { workspaceShortcut.IsEnabled = page.Visibility == Visibility.Visible; viewerShortcut.IsEnabled = page.Visibility == Visibility.Visible && session?.Tabs.Count > 0; notesShortcut.IsEnabled = page.Visibility == Visibility.Visible && session != null; }
         deleteSession.Click += async (_, _) => await DeleteSession();
         projectMenu.Opening+=(_,_)=>RefreshProjectMenu();
@@ -865,6 +1120,8 @@ public sealed partial class MainWindow
             CloseViewerTab(tab);
         };
         page.SizeChanged += (_, _) => Arrange();
+        // Leaving the session page gives the window sidebar back; coming back folds it again if the panel is open.
+        page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { if (page.Visibility == Visibility.Visible) Arrange(); else FoldSidebarForPanel(false); });
         refreshCodeProfiles = RefreshModels;
         selectCodingModel = id => { RefreshModels(); profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Id == id); };
         page.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => { Shortcuts(); if (page.Visibility == Visibility.Visible) { RefreshModels(); DispatcherQueue.TryEnqueue(RestoreTranscriptTail); } });
@@ -938,6 +1195,23 @@ public sealed partial class MainWindow
             OpenTab("tasks", "", true);
             if (viewerEntries.TryGetValue("tasks:", out var shown)) shown.Refresh?.Invoke();
         };
+        // The window sidebar lists projects and sessions and acts on them through these.
+        currentCodeSession = () => session;
+        codeBusy = () => codeOperation != null;
+        newCodeSession = owner =>
+        {
+            if (codeOperation != null) { state.Text = "Finish or stop the current run before starting another session."; return; }
+            Navigate("Code");
+            if ((owner ?? project) is { } target) NewProjectSession(target); else _ = OpenWorkspace();
+        };
+        renameCodeSession = RenameSession;
+        deleteCodeSession = async target =>
+        {
+            if (codeOperation != null) return;
+            if (target != session) { Navigate("Code"); Select(target); }
+            if (target == session) await DeleteSession();
+        };
+        removeCodeProject = RemoveProject;
         Select(session);
         Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); };
         return page;
@@ -947,40 +1221,28 @@ public sealed partial class MainWindow
             bool previous=updating;updating=true;
             try{PopulateCodeProjects(sessions,store,session);noProjects.Visibility=store.Projects.Count==0?Visibility.Visible:Visibility.Collapsed;}
             finally{updating=previous;}
+            RefreshSidebar();
         }
         void PersistExpansion(CodeProject owner,bool expanded)
         {
             try{store.SetProjectExpanded(owner.Id,expanded);}catch(Exception error){state.Text="Project list save failed · "+error.Message;}
         }
+        // Review is the side panel now: "Review" opens the Changes tab beside the thread, "Workbench" closes it.
         void SelectView(CodeWorkspaceView view)
         {
-            if (session == null || View() == view) return;
-            if (view == CodeWorkspaceView.Review && pendingApproval != null) { state.Text = "Respond to the pending approval first."; Arrange(); return; }
-            var previous = session.WorkspaceView;
-            session.WorkspaceView = view;
-            if (!TrySaveCurrent()) { session.WorkspaceView = previous; Arrange(); return; }
-            forcedPanel = null;
-            evidenceViews.Clear();
-            RenderTranscript(); Arrange();
-            if (view == CodeWorkspaceView.Review) RefreshReviewDesk();
+            if (session == null) return;
+            if (view == CodeWorkspaceView.Review) OpenPanel("changes");
+            else if (panelMode == "changes") ClosePanel();
         }
         async Task SendReview()
         {
             if (session == null || session.ReviewComments.Count == 0) return;
-            SelectView(CodeWorkspaceView.Workbench);
-            if (View() == CodeWorkspaceView.Workbench) await Send();
+            await Send();
         }
         void RefreshReviewDesk()
         {
-            if (session == null || View() != CodeWorkspaceView.Review) return;
-            if (reviewDesk == null)
-            {
-                reviewDesk = BuildReviewDesk(session, Save, () => { RenderTabs(); RenderTranscript(); RefreshReviewDesk(); Save(); },
-                    (kind, target) => OpenTab(kind, target, true), RenderReferences, SendReview,
-                    () => SelectedChatProfile(profiles)?.DisplayName ?? "Select a model");
-                reviewHost.Content = reviewDesk.View;
-            }
-            else reviewDesk.Refresh();
+            if (session == null) return;
+            changesPanel.Refresh(); RenderSurfaceHeader(); RefreshSidebar();
         }
         // The project menu picks projects. Viewer pages open from the session bar, the Live Viewer or the command search;
         // settings sit under Project settings; forking into a worktree is a session action.
@@ -1310,7 +1572,7 @@ public sealed partial class MainWindow
         {
             var observed = await CodeGit.Inspect(owner.Workspace, CancellationToken.None);
             if (owner != session) return;
-            gitStatus = observed; branch.Content = observed.Branch=="Folder workspace"?"Repository":observed.Branch; ToolTipService.SetToolTip(branch, observed.Detail);
+            gitStatus = observed; branch.Content = observed.Branch=="Folder workspace"?"Repository":observed.Branch; ToolTipService.SetToolTip(branch, observed.Detail); folderPath.Text = project == null ? "" : observed.Branch == "Folder workspace" ? project.Name : project.Name + " · " + observed.Branch;
             RefreshSessionChips(owner);
             footerText.Text = (project?.Name??Path.GetFileName(owner.Workspace))+" · "+observed.Branch + " · Session saved locally"; RenderFiles();
         }
@@ -1396,17 +1658,17 @@ public sealed partial class MainWindow
             foreach (var entry in viewerEntries.Values) entry.Dispose(); viewerEntries.Clear();
             reviewDesk?.Dispose(); reviewDesk = null; reviewHost.Content = null;
             session = selected;project=owner; updating = true; pendingTranscriptTail = true; followTail = true;
-            notesTray.Close(); notesTray.RefreshCount(); notesTray.Tab.Visibility = selected == null ? Visibility.Collapsed : Visibility.Visible;
+            notesTray.Close(); notesTray.RefreshCount();
             try
             {
                 RenderProjects();
                 title.Text = selected?.Title ?? project?.Name??"A project for your code"; draft.Text = selected?.Draft ?? "";
-                folderLabel.Text=project?.Name??"Choose project";folderPath.Text=project?.Workspace??"";ToolTipService.SetToolTip(projectSwitcher,project?.Workspace??"Add or switch a coding project");
+                folderLabel.Text=project?.Name??"Choose project";folderPath.Text=project?.Name??"";ToolTipService.SetToolTip(folderPath,project?.Workspace);ToolTipService.SetToolTip(projectSwitcher,project?.Workspace??"Add or switch a coding project");
                 fileProject.Text=project?.Name??"No project selected";ToolTipService.SetToolTip(fileProject,project?.Workspace??"");fileState.Text="";
                 shells.SelectedIndex = Array.IndexOf(shellKinds, selected?.Shell ?? CodeShellKind.Recommended); ShowShell(); ShowAccess(); commandNotice.IsOpen = false; SidebarTab(selected?.SidebarFiles==true);
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
                 reasoning.SelectedItem = (selected?.Reasoning ?? "default") switch { "off" => "Off", "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Default" };
-                forcedPanel = null;
+                forcedPanel = null; panelMode = null;
                 pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? CodeCheckWords.StatusLine(detail) : "Ready · choose a model and describe the work";
                 footerText.Text=project==null?"Sessions stay on this computer":project.Name+" · Sessions stay on this computer";
                 context.Text = ContextCaption(selected); ContextLabel(); allFiles = []; gitStatus = null; RenderFiles();
@@ -1444,8 +1706,11 @@ public sealed partial class MainWindow
         {
             SetReviewMenu(reviewButton, session, RenderReferences);
             reviewDesk?.Refresh();
-            references.Children.Clear();
-            if (session == null) return;
+            // The "N comments attached" pill stays first; the row hides when it holds nothing.
+            // In the one-line box the pill rides beside the message instead, and the row stays hidden.
+            references.Children.Clear(); if (!compactComposer) references.Children.Add(reviewButton);
+            void ShowRow() => referencesRow.Visibility = !compactComposer && references.Children.Any(c => c.Visibility == Visibility.Visible) ? Visibility.Visible : Visibility.Collapsed;
+            if (session == null) { ShowRow(); return; }
             foreach (var item in session.Evidence.ToArray())
             {
                 var chip = Button(item.Label + " ×", (_, _) => {
@@ -1460,85 +1725,129 @@ public sealed partial class MainWindow
                 var button = Button("@" + Path.GetFileName(path) + " ×", (_, _) => { if (codeOperation == null) { session.References.Remove(path); RenderReferences(); Save(); } });
                 button.FontSize = 12; button.Padding = new Thickness(6, 3, 6, 3); ToolTipService.SetToolTip(button, path + " · Remove reference"); references.Children.Add(button);
             }
+            ShowRow();
+        }
+        // The request box sits in the thread's foot, or in the middle of the new session screen while a session is empty.
+        void PlaceComposer(ContentControl? slot)
+        {
+            if (slot == null)
+            {
+                if (transcriptBody.Children.Contains(composer)) return;
+                if (homeSlot != null) homeSlot.Content = null;
+                homeSlot = null; Grid.SetRow(composer, 3); transcriptBody.Children.Insert(Math.Max(0, transcriptBody.Children.IndexOf(notesTray.Tab)), composer);
+                return;
+            }
+            if (transcriptBody.Children.Contains(composer)) transcriptBody.Children.Remove(composer);
+            else if (homeSlot != null && homeSlot != slot) homeSlot.Content = null;
+            homeSlot = slot; slot.Content = composer;
+        }
+        FrameworkElement ProjectChip(CodeProject owner)
+        {
+            var chevron = MotifIcon(Fluent.Motif.ChevronDown, 10); chevron.VerticalAlignment = VerticalAlignment.Center;
+            var chip = new Button { Content = Row(Glyph("", 13), new TextBlock { Text = owner.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, chevron), Style = Token("MasonQuietButton"), Flyout = projectMenu, Height = 28, Padding = new Thickness(8, 0, 8, 0) };
+            ((StackPanel)chip.Content).Spacing = 6;
+            AutomationProperties.SetName(chip, "Project: " + owner.Name + ". Choose another project");
+            ToolTipService.SetToolTip(chip, owner.Workspace);
+            return chip;
         }
         void RenderTranscript()
         {
             // The composer cannot be used until a session exists. Give the empty
             // project state the space instead of showing a disabled input panel.
-            composer.Visibility = sessionHeader.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
+            composer.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
+            sessionHeader.Visibility = session == null || session.Turns.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             ShowMood(); UpdateStatusRow();
             double offset = transcriptScroll.VerticalOffset; transcript.Children.Clear(); emptyHost = null; resultActions = null;
             if (session == null || session.Turns.Count == 0)
             {
                 if (session != null)
                 {
-                    var current = session;
-                    emptyHost = CodeSessionIntro(
-                        prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; },
-                        () => { current.SidebarVisible = true; SidebarTab(true); forcedPanel = "workspace"; Arrange(); Save(); });
+                    // The new session screen (thread-first.md §2): the pose, the question, the request box and three suggestions.
+                    var slot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+                    var screen = NewSessionScreen(project?.Name ?? "this project", session.Workspace, slot,
+                        prompt => { draft.Text = prompt; draft.Focus(FocusState.Programmatic); draft.SelectionStart = prompt.Length; });
+                    // Board 3: the project picker chip sits at the left of the request box's control row.
+                    composerProject.Content = project != null ? ProjectChip(project) : null;
+                    PlaceComposer(slot);
+                    emptyHost = screen;
+                    welcomeArt.Visibility = Visibility.Collapsed;
                 }
-                else if (project != null) { var owner = project; emptyHost = CodeProjectIntro(owner, () => NewProjectSession(owner), OpenWorkspace); }
-                else emptyHost = CodeOnboarding(OpenWorkspace);
+                else
+                {
+                    PlaceComposer(null); composerProject.Content = null;
+                    emptyHost = project != null ? CodeProjectIntro(project, () => NewProjectSession(project), OpenWorkspace) : CodeOnboarding(OpenWorkspace);
+                    welcomeArt.Visibility = Visibility.Visible;
+                }
                 // Centre the intro in the space the transcript would otherwise fill.
                 FitWelcome(emptyHost, transcriptScroll.ActualHeight - 60);
                 transcript.Children.Add(emptyHost);
-                welcomeArt.Visibility = Visibility.Visible;
                 shownSession = session; shownTurns = 0; shownLive = false; turnViews.Clear(); liveView = null;
                 return;
             }
+            PlaceComposer(null); composerProject.Content = null;
             welcomeArt.Visibility = Visibility.Collapsed;
             // The engine refreshes this transcript many times a second while it works. Message containers are kept
             // between refreshes, so a message only animates in when it is new to this session's view, and streaming
             // only replaces the text inside the live message (its container, and its entrance, stay put).
             bool animateNew = shownSession == session;
-            if (!animateNew) { turnViews.Clear(); evidenceViews.Clear(); liveView = null; }
+            if (!animateNew) { turnViews.Clear(); resultCards.Clear(); liveView = null; }
             var keptViews = new Dictionary<int, (string Key, UIElement View)>();
             string previousRole = ""; bool activityShown = false; int segmentStart = 0, segmentEnd = session.Activities.Count;
             CodeTurn? requestTurn = null;
-            void AddTurnEvidence()
+            var latestRequest = session.Turns.LastOrDefault(t => t.Role == "user");
+            string changesMode = CodeChangesSettings.ModeOf(session, store.SettingsRoot);
+            // One result card per run (thread-first.md §2, §4), after the run's reply. The latest run's card carries actions.
+            void AddResultCard()
             {
-                var proof = requestTurn?.TestProof;
-                if (requestTurn == null || (requestTurn.Acceptance is not { Checks.Count: > 0 } && proof == null)) return;
-                var plan = requestTurn.Acceptance ?? new CodeAcceptancePlan();
-                bool latest = requestTurn == session.Turns.LastOrDefault(t => t.Role == "user");
-                bool checksRunning = latest && session.State is "Running" or "Awaiting review";
-                // The latest request's card follows the run's state; an earlier one stands on its own results.
-                string cardState = latest ? session.State : "Completed", cardDetail = latest ? session.Detail : "";
-                var segment = session.Activities.Skip(segmentStart).Take(Math.Max(0, segmentEnd - segmentStart)).Select(a => a.Id).ToHashSet();
-                int caught = session.Caught.Count(c => c.ActivityId is { } id && segment.Contains(id));
-                string checksRevision = (plan.VerifiedRevision ?? "") + (checksRunning ? "|running" : "") + "|" + cardState + "|" + cardDetail + "|" + caught +
-                    "|" + (proof == null ? "" : System.Text.Json.JsonSerializer.Serialize(proof));
-                if (!evidenceViews.TryGetValue(requestTurn, out var cached) || cached.Revision != checksRevision ||
-                    !plan.Checks.SequenceEqual(cached.Checks) || !plan.Results.SequenceEqual(cached.Results))
-                    evidenceViews[requestTurn] = cached = (plan.Checks.ToArray(), plan.Results.ToArray(), checksRevision,
-                        CheckEvidence(plan, cached.View?.Disclosure?.IsExpanded == true, View(), checksRunning, cardState, cardDetail, caught, proof));
-                transcript.Children.Add(cached.View.Layout);
+                if (requestTurn == null) return;
+                var request = requestTurn; var owner = session;
+                bool latest = request == latestRequest;
+                bool running = latest && owner.State is "Running" or "Awaiting review";
+                if (running) return;
+                var paths = request.Edits.Select(e => e.Path.Replace('\\', '/')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var runChanges = owner.Changes.Where(c => !c.Restored && paths.Contains(c.Path.Replace('\\', '/'))).ToList();
+                var size = CodeChangeDecisions.Size(owner, runChanges);
+                bool keep = changesMode == CodeChangesSettings.Keep || (runChanges.Count > 0 && runChanges.All(c => c.Decision == CodeChangeDecisions.Kept));
+                var plan = request.Acceptance;
+                bool hasChecks = plan is { Checks.Count: > 0 } || request.TestProof != null || request.PageChecks.Count > 0;
+                if (!hasChecks && size.Files == 0) return;
+                var result = CodeCheckWords.ResultFor(plan, request.PageChecks, request.TestProof, latest ? owner.State : "Completed", latest ? owner.Detail : "", false, keep, size, request.TriedOk);
+                string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeCheckWords.Text(result) + "|" + CodeChangeDecisions.ToGo(owner);
+                if (!resultCards.TryGetValue(request, out var cached) || cached.Key != key)
+                {
+                    Func<string, Task>? act = latest ? name => CardAction(owner, request, result, name) : null;
+                    var card = ResultCard(result, act, row => TryBox(row,
+                        preview: () => _ = OpenWebsite(),
+                        looksRight: () =>
+                        {
+                            (request.TriedOk ??= []).Add(row.What);
+                            if (TrySaveCurrent()) RenderTranscript();
+                        },
+                        notQuite: () =>
+                        {
+                            var text = "Not quite: " + row.What.TrimEnd('.') + " — ";
+                            draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
+                        }));
+                    resultCards[request] = cached = (key, card);
+                }
+                transcript.Children.Add(cached.View);
             }
             for (int index = 0; index < session.Turns.Count; index++)
             {
                 var turn = session.Turns[index];
-                if (turn.Role == "user") { AddTurnEvidence(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
-                if (turn.Text.Length == 0 || ((requestTurn?.Acceptance != null || requestTurn?.TestProof != null) && turn.Role == "assistant" &&
-                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
+                if (turn.Role == "user") { AddResultCard(); requestTurn = turn; activityShown = false; segmentStart = turn.FirstActivity; segmentEnd = session.Turns.Skip(index + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? session.Activities.Count; }
+                // The card says what the engine's closing status line used to say, so that line is not repeated as a reply.
+                if (turn.Text.Length == 0 || (turn.Role == "assistant" &&
+                    System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Checking the requested features\.|Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.|(Ready to review|Kept \d+ files?|Couldn't check this one|\d+ checks? failed|Nothing changed)(\s*·.*)?)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
                 if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
-                string viewKey = turn.Role + "|" + (turn.Role != previousRole) + "|" + turn.Text;
+                string viewKey = turn.Role + "|" + turn.Text;
                 if (!turnViews.TryGetValue(index, out var view) || view.Key != viewKey)
                 {
-                    var body = CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
-                    body.Margin = new Thickness(40, 0, 0, 0);
-                    UIElement container = body;
-                    if (turn.Role != previousRole)
-                    {
-                        var you = CodeNote("You", 14); you.VerticalAlignment = VerticalAlignment.Center;
-                        var speaker = Row(new FontIcon { Glyph = "\uE77B", FontSize = 16, Width = 28 }, you); speaker.Spacing = 12;
-                        if (turn.Role == "assistant")
-                        {
-                            var name = Text("Mason Agent", 15); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; name.VerticalAlignment = VerticalAlignment.Center;
-                            speaker = Row(AppIconImage(28), name); speaker.Spacing = 12;
-                        }
-                        var content = Stack(speaker, body); content.Spacing = 10; container = content;
-                    }
+                    // The request is a right-aligned bubble; the reply is plain text in the column.
+                    FrameworkElement container;
+                    if (turn.Role == "user") { var bubble = RequestBubble(turn.Text); bubble.HorizontalAlignment = HorizontalAlignment.Right; container = bubble; }
+                    else container = CodeMarkdown(turn.Text, a => OpenTextArtifact(a));
                     if (turn.Evidence.Length > 0)
                     {
                         var captured = Stack(container);
@@ -1546,7 +1855,7 @@ public sealed partial class MainWindow
                         {
                             var panel = Stack(CodeNote(item.Details));
                             if(item.HasScreenshot) panel.Children.Add(new Image{Source=new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(DeveloperEvidence.ImageFile(Store.Root,session.Id,item.Id))),MaxHeight=200});
-                            captured.Children.Add(new Expander{Header=item.Kind+" · "+item.Label,Content=panel});
+                            captured.Children.Add(new Expander{Header=item.Kind+" · "+item.Label,Content=panel,HorizontalAlignment=turn.Role=="user"?HorizontalAlignment.Right:HorizontalAlignment.Stretch});
                         }
                         container=captured;
                     }
@@ -1557,19 +1866,20 @@ public sealed partial class MainWindow
                 keptViews[index] = view; transcript.Children.Add(view.View);
                 if (turn.PerformanceSummary.Length > 0) transcript.Children.Add(CodeNote(turn.PerformanceSummary, 11));
                 previousRole = turn.Role;
+                // The run's moments fold into one "Worked …" line under the reply.
                 if (turn.Role == "assistant" && !activityShown && segmentEnd > segmentStart)
                 {
                     int start = segmentStart;
-                    transcript.Children.Add(Toolbar(CodeNote(CodeProtocol.ActivitySummary(session.Activities.Skip(segmentStart).Take(segmentEnd - segmentStart))), CodeLink("Moments", (_, _) => OpenActivity(start)))); activityShown = true;
+                    var items = session.Activities.Skip(segmentStart).Take(segmentEnd - segmentStart).ToList();
+                    if (CodeCheckWords.Worked(items) is { Length: > 0 })
+                        transcript.Children.Add(WorkedLine(items, start, at => { if (at < 0) OpenTab("activity", "", true); else OpenActivity(at, detail: true); }));
+                    activityShown = true;
                 }
             }
-            AddTurnEvidence();
+            AddResultCard();
             if (session.State is not ("Running" or "Awaiting review"))
             {
                 if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) transcript.Children.Add(EndingCard(session, ending));
-                resultActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
-                RefreshResultActions();
-                transcript.Children.Add(resultActions);
                 if (session.SuggestedNote is { Length: > 0 } suggested)
                 {
                     var owner = session;
@@ -1585,15 +1895,9 @@ public sealed partial class MainWindow
                 bool continues = previousRole == "assistant";
                 if (liveView is not { } frame || frame.Continues != continues)
                 {
-                    var text = new Border { Margin = new Thickness(40, 0, 0, 0) };
-                    UIElement container = text;
-                    if (!continues)
-                    {
-                        var liveName = Text("Mason Agent", 15); liveName.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; liveName.VerticalAlignment = VerticalAlignment.Center;
-                        var identity = Row(AppIconImage(28), liveName); identity.Spacing = 12; container = Stack(identity, text);
-                    }
-                    if (animateNew && !shownLive) FadeIn(container);
-                    frame = (continues, container, text, "");
+                    var text = new Border();
+                    if (animateNew && !shownLive) FadeIn(text);
+                    frame = (continues, text, text, "");
                     liveView = frame;
                 }
                 if (frame.Text != session.LiveMessage) { frame.Body.Child = CodeMarkdown(session.LiveMessage); liveView = frame with { Text = session.LiveMessage }; }
@@ -1603,20 +1907,30 @@ public sealed partial class MainWindow
             turnViews = keptViews; shownSession = session; shownTurns = session.Turns.Count; shownLive = session.LiveMessage.Length > 0;
             transcriptScroll.UpdateLayout(); transcriptScroll.ChangeView(null, followTail ? TranscriptTail() : offset, null, true);
         }
-        void RefreshResultActions()
+        // The result card's footer actions (thread-first.md §4).
+        async Task CardAction(CodeSession owner, CodeTurn request, CodeCheckWords.Result result, string name)
         {
-            if (resultActions == null || session == null) return;
-            var actions = resultActions.Children;
-            actions.Clear();
-            int changed = session.Changes.Count(c => !c.Restored);
-            if (changed > 0)
-                actions.Add(Button($"Review changes ({changed})", (_, _) => SelectView(CodeWorkspaceView.Review), true));
-            if (session.Tabs.Any(t => t.Kind is "web" or "site" || t.Kind == "file" && CodeWebsite.IsPage(t.Target)) ||
-                session.Changes.Any(c => !c.Restored && CodeWebsite.IsPage(c.Path)))
-                actions.Add(CodeLink("Open preview", async (_, _) => await OpenWebsite()));
-            foreach (var file in session.Tabs.Where(t => t.Kind == "file").TakeLast(2))
-                actions.Add(CodeLink(file.Title, (_, _) => OpenTab("file", file.Target, true)));
-            resultActions.Visibility = actions.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (owner != session) return;
+            switch (name)
+            {
+                case "See changes": case "Review changes": case "Review anyway": OpenPanel("changes"); break;
+                case "Keep all": KeepAllChanges(); break;
+                case "Undo all": await UndoAllChanges(); break;
+                case "Commit…": OpenTab("delivery", "", true); break;
+                case "Open preview": await OpenWebsite(); break;
+                case "Fix it":
+                    var failed = result.Rows.FirstOrDefault(r => r.Mark == CodeCheckWords.Mark.Failed);
+                    var text = failed == null ? "Fix the failed check." : "Fix this: " + failed.What.TrimEnd('.') + "." + (failed.Expected != null ? " Expected " + failed.Expected + "." : "") + (failed.Saw != null ? " Saw " + failed.Saw + "." : "");
+                    draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
+                    break;
+                case "Undo run":
+                    if (codeOperation != null) return;
+                    if (!await Confirm("Undo this run?", "The files this run changed go back to how they were before it. Files you changed since are left alone.", "Undo run")) return;
+                    try { CodeChangeDecisions.UndoRun(store, owner, request.Id); state.Text = "Undid the run."; }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException or ArgumentException) { state.Text = error.Message; }
+                    AfterDecision();
+                    break;
+            }
         }
         void OpenTextArtifact(ChatArtifact artifact)
         {
@@ -1639,16 +1953,15 @@ public sealed partial class MainWindow
         void OpenTab(string kind, string target, bool user)
         {
             if (session == null) return;
-            if (user && kind == "changes") { SelectView(CodeWorkspaceView.Review); return; }
-            if (user && View() != CodeWorkspaceView.Workbench) SelectView(CodeWorkspaceView.Workbench);
+            // Changes is the side panel's own tab; Files too. Everything else is a page in the panel's page mode.
+            if (kind == "changes") { if (user) OpenPanel("changes"); else RefreshReviewDesk(); return; }
             // Clicking a transcript link is pointer input, not a request to stop following
             // the latest result. Preserve the bottom anchor while the viewer changes width.
             if (user && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset < 90) followTail = true;
             var tab = new CodeTab { Kind = kind, Target = target };
             int previousCount = session.Tabs.Count;
             if (!CodePanels.Open(session, tab, user)) { state.Text = "Close a viewer tab before opening more than 12."; return; }
-            if (user) forcedPanel = "viewer"; RenderTabs();
-            if (session.Tabs.Count != previousCount) RefreshResultActions();
+            if (user) { forcedPanel = "viewer"; panelMode = "tab"; } RenderTabs();
             Arrange(); Save();
         }
         void RenderTabs()
@@ -1677,66 +1990,49 @@ public sealed partial class MainWindow
             finally { updating = false; }
             RenderSurfaceHeader(); RefreshOutput();
         }
+        // The thread fills the page; with the side panel open the thread keeps 520 px and the window sidebar folds
+        // to its rail (thread-first.md §3). Below about 900 px the panel takes the page on its own.
         void Arrange()
         {
             double width = page.ActualWidth;
-            bool anyProject = store.Projects.Count > 0;
-            // Before the first project there is nothing to switch, search or view: onboarding gets the page.
-            toolbar.Visibility = anyProject ? Visibility.Visible : Visibility.Collapsed;
-            viewerLabel.Visibility = width < 620 ? Visibility.Collapsed : Visibility.Visible;
-            branch.MaxWidth = 180; branch.Visibility = width < 700 ? Visibility.Collapsed : Visibility.Visible;
-            profiles.MinWidth=130;
             ArrangeComposer();
-            bool hasArtifacts = session?.Tabs.Count > 0;
-            bool review = View() == CodeWorkspaceView.Review;
-            bool sidebar = (!review || forcedPanel == "workspace") && anyProject && (session?.SidebarVisible ?? emptySidebarVisible) && (width >= 760 || forcedPanel == "workspace");
-            bool showViewer = !review && hasArtifacts && session!.ViewerVisible && (width >= 1000 || forcedPanel == "viewer") && !(width <= 1120 && forcedPanel == "workspace");
-            if (showViewer && width - (sidebar ? projectPanelWidth+12 : 0) < 1000) sidebar = false;
-            bool projectsOnly=sidebar&&width<640;if(projectsOnly)showViewer=false;
-            bool viewerOnly = showViewer && width < 1000;
-            websiteShortcut.Visibility=session!=null && !showViewer?Visibility.Visible:Visibility.Collapsed;
-            sideBody.Visibility = projectSurface.Visibility = sidebar ? Visibility.Visible : Visibility.Collapsed;
-            page.ColumnDefinitions[0].Width = projectsOnly?new GridLength(1,GridUnitType.Star):new GridLength(sidebar?projectPanelWidth:0); page.ColumnSpacing = sidebar&&!projectsOnly ? 12 : 0;
-            page.ColumnDefinitions[1].Width=projectsOnly?new GridLength(0):new GridLength(1,GridUnitType.Star);
-            layout.Visibility=projectsOnly || review ? Visibility.Collapsed : Visibility.Visible;
-            reviewHost.Visibility = review && !projectsOnly ? Visibility.Visible : Visibility.Collapsed;
-            viewModes.Visibility = session != null && width >= 845 ? Visibility.Visible : Visibility.Collapsed;
-            viewPicker.Visibility = session != null && width < 845 ? Visibility.Visible : Visibility.Collapsed;
-            if (viewPicker.SelectedItem is not CodeWorkspaceView picked || picked != View()) viewPicker.SelectedItem = View();
-            foreach (ToggleButton choice in viewModes.Children) choice.IsChecked = (CodeWorkspaceView)choice.Tag == View();
-            title.FontSize = 24;
-            center.MaxWidth = double.PositiveInfinity;
-            center.Padding = new Thickness(0);
-            transcriptBody.MaxWidth = 960;
-            transcript.MaxWidth = 820;
-            transcript.HorizontalAlignment = HorizontalAlignment.Center;
-            viewerToggle.Visibility = review ? Visibility.Collapsed : Visibility.Visible;
-            double ratio = Math.Clamp(session?.ViewerFraction ?? .53, .28, .67);
-            center.Visibility = viewerOnly ? Visibility.Collapsed : Visibility.Visible;
-            layout.ColumnDefinitions[0].MinWidth = viewerOnly ? 0 : showViewer ? 450 : 300;
-            layout.ColumnDefinitions[0].Width = new GridLength(viewerOnly ? 0 : showViewer ? 1 - ratio : 1, GridUnitType.Star);
-            layout.ColumnDefinitions[1].Width = new GridLength(showViewer && !viewerOnly ? 8 : 0);
-            layout.ColumnDefinitions[2].Width = new GridLength(showViewer ? viewerOnly ? 1 : ratio : 0, GridUnitType.Star);
-            viewer.Visibility = showViewer ? Visibility.Visible : Visibility.Collapsed;
-            splitter.Visibility = showViewer && !viewerOnly ? Visibility.Visible : Visibility.Collapsed;
-            sideToggle.IsChecked = sidebar; viewerToggle.IsChecked = showViewer; viewerToggle.IsEnabled = hasArtifacts;
-            ToolTipService.SetToolTip(viewerToggle, hasArtifacts ? "Show or hide artifacts · Ctrl+Alt+V" : "Files, changes and previews appear here when available.");
-            changeButton.Content = session?.Changes.Count(c => !c.Restored) is int changed && changed > 0 ? $"Changes ({changed})" : "Changes";
-            pinned.IsEnabled = hasArtifacts;
+            bool showPanel = session != null && panelMode != null && (panelMode != "tab" || session.Tabs.Count > 0);
+            if (!showPanel && panelMode == "tab") panelMode = null;
+            bool panelOnly = showPanel && width > 0 && width < 900;
+            if (page.Visibility == Visibility.Visible) FoldSidebarForPanel(showPanel);
+            CompactComposer(showPanel && !panelOnly && panelMode == "changes");
+            center.MaxWidth = double.PositiveInfinity; center.Padding = new Thickness(0);
+            center.Visibility = panelOnly ? Visibility.Collapsed : Visibility.Visible;
+            layout.ColumnDefinitions[0].MinWidth = panelOnly ? 0 : showPanel ? 420 : 300;
+            layout.ColumnDefinitions[0].Width = panelOnly ? new GridLength(0) : showPanel ? new GridLength(520) : new GridLength(1, GridUnitType.Star);
+            layout.ColumnDefinitions[1].Width = new GridLength(0);
+            layout.ColumnDefinitions[2].Width = showPanel ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            viewer.Visibility = showPanel ? Visibility.Visible : Visibility.Collapsed;
+            splitter.Visibility = Visibility.Collapsed;
+            changesPanel.View.Visibility = panelMode == "changes" ? Visibility.Visible : Visibility.Collapsed;
+            fileArea.Visibility = panelMode == "files" ? Visibility.Visible : Visibility.Collapsed;
+            tabs.Visibility = panelMode == "tab" ? Visibility.Visible : Visibility.Collapsed;
+            int listed = session == null ? 0 : CodeChangeDecisions.Listed(session).Count;
+            if (session != null && listed > 0)
+            {
+                var size = CodeChangeDecisions.Size(session);
+                var label = Row(new TextBlock { Text = "Changes", VerticalAlignment = VerticalAlignment.Center }, ChangeSize(size.Files, size.Added, size.Removed, withFiles: false)); label.Spacing = 6;
+                changeButton.Content = label;
+                AutomationProperties.SetName(changeButton, $"Changes: {size.Files} files, {size.Added} lines added, {size.Removed} removed");
+            }
+            else changeButton.Content = "Changes";
+            changeButton.Visibility = listed > 0 ? Visibility.Visible : Visibility.Collapsed;
+            pinned.IsEnabled = session?.Tabs.Count > 0;
+            RenderSurfaceHeader(); RefreshOutput();
             Shortcuts();
         }
-        void ToggleWorkspace()
-        {
-            bool show = sideBody.Visibility != Visibility.Visible;
-            if (session != null) session.SidebarVisible = show; else emptySidebarVisible = show;
-            forcedPanel = show ? "workspace" : null; Arrange(); Save();
-        }
+        void ToggleWorkspace() => ToggleSidebar();
         void ToggleViewer()
         {
-            if (session == null || session.Tabs.Count == 0) return;
-            if (View() != CodeWorkspaceView.Workbench) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Show(session); }
-            else if (viewer.Visibility == Visibility.Visible) CodePanels.Hide(session); else CodePanels.Show(session);
-            forcedPanel = session.ViewerVisible ? "viewer" : null; Arrange(); Save();
+            if (session == null) return;
+            if (panelMode != null) ClosePanel();
+            else if (session.Tabs.Count > 0) { CodePanels.Show(session); panelMode = "tab"; Arrange(); Save(); }
+            else OpenPanel(CodeChangeDecisions.Listed(session).Count > 0 ? "changes" : "files");
         }
         void Enable()
         {
@@ -1761,15 +2057,17 @@ public sealed partial class MainWindow
             runBackground.IsEnabled = session != null && !canGuide && !watching && session.Mode == "build";
             runBackground.Visibility = backgroundCaption.Visibility = session != null && !canGuide && !watching && session.Mode == "build" ? Visibility.Visible : Visibility.Collapsed;
             followUpButtons.Visibility=canGuide?Visibility.Visible:Visibility.Collapsed;
-            draft.PlaceholderText=watching?"This run is working in the background. Watch it here; continue it once it is done.":canGuide?"Steer this run or queue a follow-up…":session?.PendingInput.Count>0?"Type /queue to resume pending messages…":"Describe a change, ask about the repo, or @ a file…";
+            draft.PlaceholderText=watching?"This run is working in the background. Watch it here; continue it once it is done.":canGuide?"Steer this run or queue a follow-up…":session?.PendingInput.Count>0?"Type /queue to resume pending messages…":"Ask for a change, or @ a file";
             send.Visibility = ready ? Visibility.Visible : Visibility.Collapsed; stop.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
-            stop.Content = liveOwner != null && liveOwner != session ? "Stop " + liveOwner.Title : "Stop";
+            ToolTipService.SetToolTip(stop, liveOwner != null && liveOwner != session ? "Stop " + liveOwner.Title : "Stop (Esc)");
             spinner.Visibility = ready ? Visibility.Collapsed : Visibility.Visible; spinner.IsActive = !ready;
         }
         void ContextLabel()
         {
             if (liveOwner != null && liveOwner == session && session.PromptTokens is int seen) runPeakPrompt = Math.Max(runPeakPrompt, seen);
             contextLink.Content = session?.PromptTokens is int used && session.ContextTokens is int limit ? $"{CompactTokens(used)} / {CompactTokens(limit)}" : "none yet";
+            contextText.Text = session?.PromptTokens is int shownUsed && session.ContextTokens is int shownLimit ? $"{CompactTokens(shownUsed)} / {CompactTokens(shownLimit)}" : "";
+            contextButton.Visibility = contextText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             contextBar.Value = session?.PromptTokens is int u && session.ContextTokens is int l && l > 0 ? Math.Min(100, 100.0 * u / l) : 0;
             try
             {
@@ -1863,7 +2161,7 @@ public sealed partial class MainWindow
             }
             AutomationProperties.SetName(always, "Always allow " + toolName + " in this project");
             AutomationProperties.SetName(allow, "Allow " + toolName + " once"); AutomationProperties.SetName(decline, "Decline " + toolName);
-            var icon = MascotImage(PoseApproval, 70, "waiting for your decision");
+            var icon = MascotImage(PoseApproval, 28, "waiting for your decision");
             var heading = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
             heading.Children.Add(new TextBlock { Text = elsewhere ? "Approval for " + owner!.Title : "Review " + toolName, Style = Token("MasonBodyLargeStrong") });
             heading.Children.Add(new TextBlock { Text = "Mason is waiting for your decision", Style = Token("MasonCaptionSecondary") });
@@ -1954,6 +2252,8 @@ public sealed partial class MainWindow
             if (await BoxCommand(draft.Text.Trim())) return;
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model from Models & endpoints."; return; }
             string input = draft.Text.Trim(); if (input.Length == 0 && session.ReviewComments.Count == 0) return;
+            // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
+            if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }
             if (input is "/note" or "/notes") { updating = true; draft.Text = ""; session.Draft = ""; updating = false; notesTray.Open(); return; }
             if (input.StartsWith("/note ", StringComparison.OrdinalIgnoreCase) || input.StartsWith("/notes add ", StringComparison.OrdinalIgnoreCase))
             {

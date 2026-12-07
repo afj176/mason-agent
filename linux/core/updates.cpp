@@ -3,6 +3,15 @@
 #include <curl/curl.h>
 
 #include <cstdio>
+#include <cstring>
+#include <regex>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "model.hpp"
+
+extern char** environ;
 
 #ifndef MASON_VERSION
 #define MASON_VERSION "0.0.0"
@@ -11,6 +20,9 @@
 namespace mason::updates {
 
 namespace {
+
+constexpr const char* kDownloads = "https://github.com/afj176/mason-agent/releases/download/";
+constexpr const char* kPages = "https://github.com/afj176/mason-agent/releases/";
 
 fs::path cache_path(const fs::path& home) { return home / "update-check.json"; }
 
@@ -38,6 +50,79 @@ size_t collect(char* data, size_t size, size_t count, void* sink) {
     return size * count;
 }
 
+bool hex64(const std::string& text) { return std::regex_match(text, std::regex("[a-f0-9]{64}")); }
+
+/// The first line of release notes that says something, without Markdown marks.
+std::string first_line(const std::string& body) {
+    for (std::string line : split(body, '\n', false)) {
+        line = trim(line);
+        while (!line.empty() && (line[0] == '#' || line[0] == '*' || line[0] == '-' || line[0] == '>')) line = trim(line.substr(1));
+        if (line.empty()) continue;
+        return utf8_prefix(line, 160);
+    }
+    return "";
+}
+
+json asset_json(const Asset& asset) { return {{"name", asset.name}, {"url", asset.url}, {"sha256", asset.sha256}, {"size", asset.size}}; }
+
+/// Runs a program and waits, with extra environment variables. Returns its exit status and what it printed.
+std::pair<int, std::string> run(const std::vector<std::string>& arguments, const std::vector<std::string>& extra_environment = {}) {
+    std::vector<char*> argv;
+    for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+    // The environment is put together before the fork: the child may not allocate.
+    std::vector<std::string> environment;
+    for (char** entry = environ; entry && *entry; entry++) {
+        const std::string item = *entry;
+        const bool replaced = std::any_of(extra_environment.begin(), extra_environment.end(), [&](const std::string& extra) { return starts_with(item, extra.substr(0, extra.find('=') + 1)); });
+        if (!replaced) environment.push_back(item);
+    }
+    environment.insert(environment.end(), extra_environment.begin(), extra_environment.end());
+    std::vector<char*> envp;
+    for (std::string& item : environment) envp.push_back(item.data());
+    envp.push_back(nullptr);
+    int ends[2];
+    if (pipe(ends) != 0) return {-1, ""};
+    const pid_t child = fork();
+    if (child == 0) {
+        const int null = ::open("/dev/null", O_RDONLY);
+        dup2(null, 0);
+        dup2(ends[1], 1);
+        dup2(ends[1], 2);
+        close(ends[0]);
+        close(ends[1]);
+        execve(argv[0], argv.data(), envp.data());
+        _exit(127);
+    }
+    close(ends[1]);
+    std::string output;
+    char buffer[2048];
+    ssize_t count;
+    while ((count = read(ends[0], buffer, sizeof buffer)) > 0) {
+        if (output.size() < 64 * 1024) output.append(buffer, static_cast<size_t>(count));
+    }
+    close(ends[0]);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) < 0) return {-1, output};
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, output};
+}
+
+/// A program on the PATH (or in the usual folders), or empty.
+std::string program_named(const std::string& name) {
+    const char* path = std::getenv("PATH");
+    for (const std::string& folder : split(std::string(path ? path : "") + ":/usr/local/bin:/usr/bin:/bin", ':', false)) {
+        const std::string candidate = folder + "/" + name;
+        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+    }
+    return "";
+}
+
+std::string last_line(const std::string& output) {
+    std::vector<std::string> lines = split(output, '\n', false);
+    while (!lines.empty() && trim(lines.back()).empty()) lines.pop_back();
+    return lines.empty() ? "" : utf8_prefix(trim(lines.back()), 200);
+}
+
 }  // namespace
 
 std::string current() { return MASON_VERSION; }
@@ -46,9 +131,9 @@ std::optional<std::array<int, 3>> parse(const std::string& version) {
     std::string text = trim(version);
     if (!text.empty() && (text[0] == 'v' || text[0] == 'V')) text.erase(0, 1);
     const std::vector<std::string> parts = split(text, '.');
-    if (parts.size() != 3) return std::nullopt;
+    if (parts.empty() || parts.size() > 3) return std::nullopt;
     std::array<int, 3> numbers{};
-    for (size_t i = 0; i < 3; i++) {
+    for (size_t i = 0; i < parts.size(); i++) {
         if (parts[i].empty() || parts[i].size() > 6) return std::nullopt;
         for (const char digit : parts[i]) {
             if (digit < '0' || digit > '9') return std::nullopt;
@@ -71,10 +156,22 @@ State load(const fs::path& home) {
         const json value = json::parse(read_file(cache_path(home)), nullptr, false);
         if (!value.is_object()) return state;
         if (value.contains("enabled") && value["enabled"].is_boolean()) state.enabled = value["enabled"].get<bool>();
+        if (value.contains("automatic") && value["automatic"].is_boolean()) state.automatic = value["automatic"].get<bool>();
         if (value.contains("checkedAt") && value["checkedAt"].is_string()) state.checked_at = from_iso(value["checkedAt"].get<std::string>());
         state.latest = value.value("latest", "");
         state.url = value.value("url", "");
+        state.notes = value.value("notes", "");
         state.dismissed = value.value("dismissed", "");
+        if (value.contains("assets") && value["assets"].is_array()) {
+            for (const json& item : value["assets"]) {
+                if (!item.is_object()) continue;
+                Asset asset{item.value("name", ""), item.value("url", ""), item.value("sha256", ""), item.value("size", int64_t{0})};
+                // The cache is checked again: only this project's pinned files survive it.
+                if (parse(state.latest) && pinned(asset.url, "v" + state.latest, asset.name)) state.assets.push_back(asset);
+                else if (parse(state.latest) && pinned(asset.url, state.latest, asset.name)) state.assets.push_back(asset);
+            }
+        }
+        if (!state.url.empty() && !starts_with(state.url, kPages)) state.url.clear();
     } catch (const std::exception&) {
         // A damaged cache is the same as none.
     }
@@ -82,11 +179,16 @@ State load(const fs::path& home) {
 }
 
 void save(const State& state, const fs::path& home) {
-    json value = {{"enabled", state.enabled}};
+    json value = {{"enabled", state.enabled}, {"automatic", state.automatic}};
     if (state.checked_at != 0) value["checkedAt"] = iso(state.checked_at);
     if (!state.latest.empty()) value["latest"] = state.latest;
     if (!state.url.empty()) value["url"] = state.url;
+    if (!state.notes.empty()) value["notes"] = state.notes;
     if (!state.dismissed.empty()) value["dismissed"] = state.dismissed;
+    if (!state.assets.empty()) {
+        value["assets"] = json::array();
+        for (const Asset& asset : state.assets) value["assets"].push_back(asset_json(asset));
+    }
     fs::create_directories(home);
     write_file_atomic(cache_path(home), value.dump(2));
 }
@@ -94,6 +196,12 @@ void save(const State& state, const fs::path& home) {
 void set_enabled(bool on, const fs::path& home) {
     State state = load(home);
     state.enabled = on;
+    save(state, home);
+}
+
+void set_automatic(bool on, const fs::path& home) {
+    State state = load(home);
+    state.automatic = on;
     save(state, home);
 }
 
@@ -105,16 +213,52 @@ void dismiss(const std::string& version, const fs::path& home) {
 
 bool due(const State& state, std::time_t now) { return state.enabled && (state.checked_at == 0 || now - state.checked_at >= kInterval || now < state.checked_at); }
 
-std::optional<std::pair<std::string, std::string>> read_release(const std::string& body) {
+bool pinned(const std::string& url, const std::string& tag, const std::string& name) {
+    if (name.empty() || tag.empty() || name.find('/') != std::string::npos || name.find("..") != std::string::npos || tag.find('/') != std::string::npos) return false;
+    return url == kDownloads + tag + "/" + name;
+}
+
+std::string sum_for(const std::string& sums, const std::string& name) {
+    for (const std::string& line : split(sums, '\n', false)) {
+        static const std::regex entry(R"(^\s*([A-Fa-f0-9]{64})\s+\*?(\S+)\s*$)");
+        std::smatch match;
+        const std::string text = line;
+        if (std::regex_match(text, match, entry) && match[2].str() == name) return to_lower(match[1].str());
+    }
+    return "";
+}
+
+std::optional<Release> parse_release(const std::string& body) {
     const json value = json::parse(body, nullptr, false);
     if (!value.is_object() || !value.contains("tag_name") || !value["tag_name"].is_string()) return std::nullopt;
-    std::string tag = trim(value["tag_name"].get<std::string>());
+    const std::string tag = trim(value["tag_name"].get<std::string>());
     if (!parse(tag)) return std::nullopt;
-    if (tag[0] == 'v' || tag[0] == 'V') tag.erase(0, 1);
-    std::string url = value.contains("html_url") && value["html_url"].is_string() ? value["html_url"].get<std::string>() : "";
-    // Only a page on GitHub is ever opened from the notice.
-    if (!starts_with(url, "https://github.com/")) url = "https://github.com/afj176/mason-agent/releases/latest";
-    return std::make_pair(tag, url);
+    Release release;
+    release.version = (tag[0] == 'v' || tag[0] == 'V') ? tag.substr(1) : tag;
+    const std::string page = value.contains("html_url") && value["html_url"].is_string() ? value["html_url"].get<std::string>() : "";
+    // Only this project's page on GitHub is opened from the card; anything else is replaced by the release's own page.
+    release.url = starts_with(page, kPages) ? page : std::string(kPages) + "tag/" + tag;
+    if (value.contains("body") && value["body"].is_string()) release.notes = first_line(value["body"].get<std::string>());
+    if (value.contains("assets") && value["assets"].is_array()) {
+        for (const json& item : value["assets"]) {
+            if (!item.is_object()) continue;
+            Asset asset;
+            asset.name = item.contains("name") && item["name"].is_string() ? item["name"].get<std::string>() : "";
+            asset.url = item.contains("browser_download_url") && item["browser_download_url"].is_string() ? item["browser_download_url"].get<std::string>() : "";
+            asset.size = item.contains("size") && item["size"].is_number_integer() ? item["size"].get<int64_t>() : 0;
+            const std::string digest = item.contains("digest") && item["digest"].is_string() ? to_lower(item["digest"].get<std::string>()) : "";
+            if (starts_with(digest, "sha256:") && hex64(digest.substr(7))) asset.sha256 = digest.substr(7);
+            if (!pinned(asset.url, tag, asset.name) || asset.size <= 0 || asset.size > kMaxBytes) continue;
+            release.assets.push_back(asset);
+        }
+    }
+    return release;
+}
+
+std::optional<std::pair<std::string, std::string>> read_release(const std::string& body) {
+    const auto release = parse_release(body);
+    if (!release) return std::nullopt;
+    return std::make_pair(release->version, release->url);
 }
 
 std::string fetch() {
@@ -156,19 +300,23 @@ State check(const fs::path& home, bool force, std::time_t now, const std::functi
     state.checked_at = now;
     try {
         const std::string body = get ? get() : fetch();
-        const auto release = read_release(body);
+        const auto release = parse_release(body);
         if (!release) throw Error("GitHub's answer had no release number.");
-        state.latest = release->first;
-        state.url = release->second;
+        state.latest = release->version;
+        state.url = release->url;
+        state.notes = release->notes;
+        state.assets = release->assets;
     } catch (const std::exception& error) {
         if (problem) *problem = error.what();
     }
     try {
-        // The setting may have changed while GitHub was asked: only what the check learned is written over it.
+        // The settings may have changed while GitHub was asked: only what the check learned is written over them.
         State fresh = load(home);
         fresh.checked_at = state.checked_at;
         fresh.latest = state.latest;
         fresh.url = state.url;
+        fresh.notes = state.notes;
+        fresh.assets = state.assets;
         save(fresh, home);
         state = fresh;
     } catch (const std::exception& error) {
@@ -183,6 +331,177 @@ std::string notice(const State& state, bool respect_dismissed) {
     return state.latest;
 }
 
+// ---- installing ----------------------------------------------------------------------------------------------------
+
+fs::path self() {
+    std::error_code failure;
+    const fs::path program = fs::read_symlink("/proc/self/exe", failure);
+    return failure ? fs::path() : program;
+}
+
+fs::path prefix_of(const fs::path& program) { return program.parent_path().parent_path(); }
+
+Kind install_kind(const fs::path& program) {
+    if (program.empty()) return Kind::None;
+    if (program.parent_path() == "/usr/bin") return Kind::Deb;
+    std::error_code failure;
+    // The tarball's install.sh puts the programs in <prefix>/bin and its files in <prefix>/share/mason-agent.
+    if (program.parent_path().filename() == "bin" && fs::is_directory(prefix_of(program) / "share" / "mason-agent", failure)) return Kind::Tarball;
+    return Kind::None;
+}
+
+std::string asset_name(Kind kind, const std::string& version) {
+#if defined(__aarch64__)
+    const std::string arch = "arm64";
+#else
+    const std::string arch = "amd64";
+#endif
+    if (kind == Kind::Deb) return "mason-agent_" + version + "_" + arch + ".deb";
+    if (kind == Kind::Tarball) return "mason-agent-" + version + "-linux-" + arch + ".tar.gz";
+    return "";
+}
+
+std::optional<Asset> asset_for(const State& state, Kind kind) {
+    const std::string name = asset_name(kind, state.latest);
+    if (name.empty()) return std::nullopt;
+    for (const Asset& asset : state.assets) {
+        if (asset.name == name) return asset;
+    }
+    return std::nullopt;
+}
+
+fs::path download_folder(const fs::path& home) { return home / "updates"; }
+
+fs::path downloaded(const State& state, Kind kind, const fs::path& home) {
+    const auto asset = asset_for(state, kind);
+    if (!asset) return {};
+    const fs::path file = download_folder(home) / state.latest / asset->name;
+    fs::path marker = file;
+    marker += ".verified";
+    std::error_code failure;
+    if (!fs::exists(file, failure) || static_cast<int64_t>(fs::file_size(file, failure)) != asset->size) return {};
+    try {
+        const std::string sha = trim(read_file(marker));
+        if (hex64(sha) && (asset->sha256.empty() || sha == asset->sha256)) return file;
+    } catch (const std::exception&) {
+    }
+    return {};
+}
+
+fs::path download(const State& state, const Asset& asset, const fs::path& home, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
+    const std::string tag_v = "v" + state.latest;
+    if (!pinned(asset.url, tag_v, asset.name) && !pinned(asset.url, state.latest, asset.name)) throw Error("That download is not one of Mason's own release files.");
+    if (asset.size <= 0 || asset.size > kMaxBytes) throw Error("The release file has an unexpected size.");
+    const fs::path folder = download_folder(home) / state.latest;
+    fs::create_directories(folder);
+    // Older downloads are cleared; this folder holds only Mason's own release files.
+    std::error_code failure;
+    for (fs::directory_iterator it(download_folder(home), failure), end; !failure && it != end; it.increment(failure)) {
+        if (it->path().filename() != state.latest) {
+            std::error_code ignored;
+            fs::remove_all(it->path(), ignored);
+        }
+    }
+    // The published sums, when the release has them.
+    std::string listed;
+    for (const Asset& other : state.assets) {
+        if (other.name != "SHA256SUMS.txt" || other.size > 256 * 1024) continue;
+        const fs::path sums = folder / "SHA256SUMS.txt";
+        const std::string sums_hash = http_download(other.url, sums, other.size, {"github.com", "githubusercontent.com"}, nullptr, cancel);
+        if (!other.sha256.empty() && sums_hash != other.sha256) throw Error("The release's list of files didn't match what GitHub published, so nothing was installed.");
+        listed = sum_for(read_file(sums), asset.name);
+    }
+    if (asset.sha256.empty() && listed.empty()) throw Error("This release has nothing to check " + asset.name + " against, so Mason won't install it.");
+    const fs::path file = folder / asset.name;
+    fs::path partial = file;
+    partial += ".partial";
+    try {
+        // Only github.com, and the githubusercontent.com download host it redirects to.
+        const std::string hash = http_download(asset.url, partial, asset.size, {"github.com", "githubusercontent.com"}, progress, cancel);
+        if ((!asset.sha256.empty() && hash != asset.sha256) || (!listed.empty() && hash != listed)) throw Error("The download didn't match the published file, so it was discarded.");
+        fs::rename(partial, file);
+        fs::path marker = file;
+        marker += ".verified";
+        write_file_atomic(marker, hash);
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(partial, ignored);
+        throw;
+    }
+    return file;
+}
+
+std::string install(const fs::path& file, Kind kind, const fs::path& program) {
+    if (kind == Kind::Deb) {
+        if (const std::string pkexec = program_named("pkexec"); !pkexec.empty()) {
+            const auto [status, output] = run({pkexec, "apt-get", "install", "-y", file.string()});
+            if (status == 0) return "Installed.";
+            if (status == 126 || status == 127) throw Error("Installing needs your administrator password, and it was not given.");
+            throw Error("apt-get could not install the update" + (last_line(output).empty() ? std::string(".") : ": " + last_line(output)));
+        }
+        open(file.string());
+        return "Opened the package in your software installer.";
+    }
+    if (kind != Kind::Tarball) throw Error("This copy of Mason was not installed from a release, so it can't update itself.");
+    const fs::path temp = fs::temp_directory_path() / ("mason-update-" + new_id().substr(0, 12));
+    struct Cleanup {
+        fs::path folder;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
+    } cleanup{temp};
+    fs::create_directories(temp);
+    const std::string tar = program_named("tar");
+    if (tar.empty()) throw Error("tar is not installed, so the update can't be unpacked.");
+    if (const auto [status, output] = run({tar, "-xzf", file.string(), "-C", temp.string()}); status != 0) throw Error("The update could not be unpacked: " + last_line(output));
+    fs::path script;
+    std::error_code failure;
+    for (fs::recursive_directory_iterator it(temp, failure), end; !failure && it != end && it.depth() <= 1; it.increment(failure)) {
+        if (it->path().filename() == "install.sh" && it->is_regular_file()) { script = it->path(); break; }
+    }
+    if (script.empty()) throw Error("The update has no install.sh.");
+    const std::string shell = program_named("sh");
+    const auto [status, output] = run({shell.empty() ? "/bin/sh" : shell, script.string()}, {"PREFIX=" + prefix_of(program).string()});
+    if (status != 0) throw Error("install.sh failed" + (last_line(output).empty() ? std::string(".") : ": " + last_line(output)));
+    return "Installed.";
+}
+
+fs::path relaunch_target(Kind kind, const fs::path& program) {
+    if (kind == Kind::Deb) return fs::path("/usr/bin") / program.filename();
+    if (kind == Kind::Tarball) return prefix_of(program) / "bin" / program.filename();
+    return program;
+}
+
+namespace {
+/// Starts `arguments` in a new session, after `delay` seconds, and does not wait for it.
+void detach(const std::vector<std::string>& arguments, unsigned delay) {
+    std::vector<char*> argv;
+    for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
+    const pid_t child = fork();
+    if (child == 0) {
+        setsid();
+        if (fork() == 0) {
+            for (int fd = 3; fd < 1024; fd++) close(fd);
+            const int null = ::open("/dev/null", O_RDWR);
+            dup2(null, 0);
+            dup2(null, 1);
+            dup2(null, 2);
+            if (delay) sleep(delay);
+            execvp(argv[0], argv.data());
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (child > 0) waitpid(child, nullptr, 0);
+}
+}  // namespace
+
+void relaunch_later(const fs::path& program) { detach({program.string()}, 1); }
+
+void open(const std::string& target) {
+    const std::string opener = program_named("xdg-open");
+    if (!opener.empty()) detach({opener, target}, 0);
+}
+
 std::string command(const std::string& rest, const fs::path& home, const std::function<std::string()>& get) {
     const std::string word = to_lower(trim(rest));
     if (word == "on") {
@@ -193,12 +512,12 @@ std::string command(const std::string& rest, const fs::path& home, const std::fu
         set_enabled(false, home);
         return "Update checks are off. Mason will not ask GitHub for new releases.";
     }
-    if (!word.empty()) return "/update        Check for a newer Mason release now\n/update on     Check once a day (the default)\n/update off    Never check";
+    if (!word.empty()) return "/update          Check for a newer Mason release now\n/update install  Download, verify and install it\n/update on       Check once a day (the default)\n/update off      Never check";
     if (!load(home).enabled) return "Update checks are off. /update on switches them back on.";
     std::string problem;
     const State state = check(home, true, std::time(nullptr), get, &problem);
     if (!problem.empty()) return "Mason could not reach GitHub: " + problem;
-    if (const std::string version = notice(state, false); !version.empty()) return "Mason " + version + " is available: " + state.url;
+    if (const std::string version = notice(state, false); !version.empty()) return "Mason " + version + " is available: " + state.url + "\n/update install downloads, verifies and installs it.";
     return "Mason " + current() + " is the latest release.";
 }
 

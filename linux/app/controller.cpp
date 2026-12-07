@@ -15,6 +15,7 @@
 #include "policy.hpp"
 #include "access.hpp"
 #include "updates.hpp"
+#include "model_test.hpp"
 
 #include <gio/gio.h>
 #include <set>
@@ -47,10 +48,15 @@ Controller::Controller() {
     Glib::signal_timeout().connect_seconds_once([this] { run_due_schedules(); }, 8);
     schedule_timer_ = Glib::signal_timeout().connect_seconds([this] { run_due_schedules(); return true; }, 60);
     check_updates();
+    check_runtime();
 }
 
 Controller::~Controller() {
     *alive_ = false;
+    if (update_cancel_ && update.stage == UpdateStage::Downloading) update_cancel_->store(true);
+    if (update_thread_.joinable()) update_thread_.join();
+    update_wait_.disconnect();
+    runtime_timer_.disconnect();
     if (run_cancel_) run_cancel_->store(true);
     if (model_cancel_) model_cancel_->store(true);
     if (chat_cancel_) chat_cancel_->store(true);
@@ -64,6 +70,9 @@ Controller::~Controller() {
     }
     approval_answered_.notify_all();
     if (plan_cancel_) plan_cancel_->store(true);
+    if (test_cancel_) test_cancel_->store(true);
+    if (test_thread_.joinable()) test_thread_.join();
+    if (speed_thread_.joinable()) speed_thread_.join();
     if (run_thread_.joinable()) run_thread_.join();
     if (plan_thread_.joinable()) plan_thread_.join();
     if (model_thread_.joinable()) model_thread_.join();
@@ -71,6 +80,8 @@ Controller::~Controller() {
     if (schedule_thread_.joinable()) schedule_thread_.join();
     if (mcp_thread_.joinable()) mcp_thread_.join();
     server_.reset();
+    // When I quit: the verified update installs as Mason closes, and Mason is not reopened.
+    if (update.on_quit && update.stage == UpdateStage::Ready) install_update(false);
 }
 
 void Controller::post(std::function<void()> work) {
@@ -382,6 +393,9 @@ void Controller::new_session(const std::string& folder) {
             }
         }
         Session created = store_->create(workspace.root(), current ? current->permission : Permission::ReviewEdits);
+        // A new session follows Settings for when Mason changes files (docs/design/thread-first.md §5).
+        mason::keep::set_mode(created, mason::keep::defaults(store_->home()).mode);
+        store_->save(created);
         replace(created);
         selection = created.id;
     } catch (const std::exception& error) {
@@ -411,26 +425,6 @@ void Controller::set_internet(int index) {
     keep(updated);
 }
 
-void Controller::check_updates() {
-    if (!store_) return;
-    const fs::path home = store_->home();
-    const updates::State cached = updates::load(home);
-    update_version = updates::notice(cached, true);
-    update_url = cached.url;
-    if (!updates::due(cached, std::time(nullptr))) return;
-    // In the background, and silent when it fails: startup never waits for GitHub.
-    const std::shared_ptr<bool> alive = alive_;
-    std::thread([this, alive, home] {
-        const updates::State checked = updates::check(home, false, std::time(nullptr));
-        if (!*alive) return;
-        post([this, alive, checked] {
-            if (!*alive) return;
-            update_version = updates::notice(checked, true);
-            update_url = checked.url;
-        });
-    }).detach();
-}
-
 void Controller::discover_new_mcp(const McpServer& server, std::function<void(const std::vector<McpTool>&, const std::string&)> done) {
     const std::shared_ptr<bool> alive = alive_;
     std::thread([this, alive, server, done] {
@@ -446,16 +440,6 @@ void Controller::discover_new_mcp(const McpServer& server, std::function<void(co
             if (*alive) done(offered, problem);
         });
     }).detach();
-}
-
-void Controller::dismiss_update() {
-    if (!store_ || update_version.empty()) return;
-    try {
-        updates::dismiss(update_version, store_->home());
-    } catch (const std::exception&) {
-    }
-    update_version.clear();
-    changed.emit();
 }
 
 void Controller::set_permission(Permission permission) {
@@ -620,6 +604,13 @@ void Controller::send(const std::string& text) {
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
     }
     if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
+    if (!endpoint && !starting_path.empty()) {
+        // The model is loading: the message is held and sent when it is ready.
+        held_message = text;
+        held_in_chat_ = false;
+        changed.emit();
+        return;
+    }
     if (!endpoint) {
         notice.emit("No model is running. Open Models to start one, or start your own local server.");
         return;
@@ -661,9 +652,12 @@ void Controller::send(const std::string& text) {
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
     const std::shared_ptr<bool> alive = alive_;
-    run_thread_ = std::thread([this, working, input, target, cancel, alive]() mutable {
+    // Models › In use › Thinking; a session's own reasoning level, when it has one, is applied after it and wins.
+    const std::string thinking_level = models_view::thinking_level(thinking(), working.permission, working.ask_only);
+    run_thread_ = std::thread([this, working, input, target, cancel, alive, thinking_level]() mutable {
         try {
             OpenAIClient model(target);
+            if (!thinking_level.empty()) Agent::apply_reasoning(thinking_level, model);
             Agent agent(
                 *store_, model,
                 [&](const ApprovalRequest& request) {
@@ -904,6 +898,12 @@ void Controller::send_chat(const std::string& text) {
     const ChatConversation* current = chat();
     if (!current || chat_running || !chat_store_) return;
     if (trim(text).empty() && chat_attachments.empty()) return;
+    if (!endpoint && !starting_path.empty()) {
+        held_message = text;
+        held_in_chat_ = true;
+        changed.emit();
+        return;
+    }
     if (!endpoint) {
         notice.emit("No model is running. Open Models to start one, or start your own local server.");
         return;
@@ -1438,7 +1438,9 @@ void Controller::model_task(const std::string& label, std::function<std::functio
 }
 
 void Controller::refresh_models(bool start_last_if_needed) {
-    model_task("Looking for models on this computer…", [this, start_last_if_needed](const auto&, const CancelToken&) -> std::function<void()> {
+    const std::optional<ModelEndpoint> current = endpoint;
+    const std::string known_library = runtime_library_path_;
+    model_task("Looking for models on this computer…", [this, start_last_if_needed, current, known_library](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::vector<RunningServer> found = detect_servers();
         std::vector<LocalModel> files = scan_models();
         // Models from the Hugging Face cache name their repository; its card is fetched once and kept.
@@ -1463,28 +1465,72 @@ void Controller::refresh_models(bool start_last_if_needed) {
             const auto listed = OpenAIClient::models(remembered.last_endpoint->url);
             if (listed && std::find(listed->begin(), listed->end(), remembered.last_endpoint->model) != listed->end()) found.insert(found.begin(), {"Local server", *remembered.last_endpoint});
         }
-        return [this, found, files, read, runtime, start_last_if_needed] {
+        // What this llama.cpp build can load, read once per build.
+        std::shared_ptr<const llama::Library> library;
+        if (!runtime.empty() && runtime != known_library) library = std::make_shared<const llama::Library>(llama::read_library(runtime));
+        // A server already running is adopted only once it is healthy and has answered a real reply.
+        auto listed_now = [&](const ModelEndpoint& wanted) { return std::any_of(found.begin(), found.end(), [&](const RunningServer& s) { return s.endpoint == wanted; }); };
+        std::optional<RunningServer> adopted;
+        if (!(current && listed_now(*current))) {
+            std::vector<RunningServer> candidates;
+            if (remembered.last_endpoint && listed_now(*remembered.last_endpoint)) candidates.push_back({"", *remembered.last_endpoint});
+            for (const RunningServer& item : found) {
+                if (candidates.size() < 2 && std::none_of(candidates.begin(), candidates.end(), [&](const RunningServer& c) { return c.endpoint == item.endpoint; })) candidates.push_back(item);
+            }
+            for (const RunningServer& candidate : candidates) {
+                try {
+                    progress("Checking that " + candidate.endpoint.model + " answers…");
+                    wait_until_ready(candidate.endpoint, std::chrono::steady_clock::now() + std::chrono::minutes(2), cancel);
+                    adopted = candidate;
+                    break;
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (const std::exception&) {
+                    // Not answering yet: not called ready.
+                }
+            }
+        }
+        return [this, found, files, read, runtime, start_last_if_needed, library, adopted] {
             servers = found;
+            // What changed since the last look, for the Library's line.
+            {
+                std::set<std::string> before, after;
+                for (const LocalModel& model : local_models) before.insert(model.path);
+                for (const LocalModel& model : files) after.insert(model.path);
+                int added = 0, gone = 0;
+                for (const std::string& path : after) added += before.count(path) ? 0 : 1;
+                for (const std::string& path : before) gone += after.count(path) ? 0 : 1;
+                std::vector<std::string> parts;
+                if (models_checked_at != 0 && added > 0) parts.push_back(std::to_string(added) + " new");
+                if (models_checked_at != 0 && gone > 0) parts.push_back(std::to_string(gone) + " gone");
+                models_change = parts.empty() ? "nothing new" : join(parts, ", ");
+                models_checked_at = std::time(nullptr);
+            }
             local_models = files;
             profiles = read;
             runtime_path = runtime;
+            if (library) {
+                runtime_library_ = library;
+                runtime_library_path_ = runtime;
+            } else if (runtime.empty()) {
+                runtime_library_.reset();
+                runtime_library_path_.clear();
+            }
+            runtime_update = llama::update_for(runtime_path, llama::load_check(data_home()));
             auto listed = [&](const ModelEndpoint& wanted) { return std::any_of(found.begin(), found.end(), [&](const RunningServer& s) { return s.endpoint == wanted; }); };
             if (endpoint && listed(*endpoint)) return;
+            // A model started meanwhile is not replaced.
+            if (!starting_path.empty()) return;
             const Preferences preferences = Preferences::load();
-            if (preferences.last_endpoint && listed(*preferences.last_endpoint)) {
-                endpoint = preferences.last_endpoint;
-                endpoint_name = endpoint->model;
-                return;
-            }
-            if (!found.empty()) {
-                endpoint = found.front().endpoint;
-                endpoint_name = found.front().endpoint.model + " (" + found.front().name + ")";
+            if (adopted) {
+                endpoint = adopted->endpoint;
+                endpoint_name = adopted->name.empty() ? adopted->endpoint.model : adopted->endpoint.model + " (" + adopted->name + ")";
                 return;
             }
             endpoint.reset();
             endpoint_name.clear();
             // With nothing answering at launch, restart the model used last.
-            if (start_last_if_needed && !runtime.empty()) {
+            if (start_last_if_needed && !runtime.empty() && found.empty()) {
                 for (const LocalModel& model : files) {
                     if (model.path == preferences.last_model_path) {
                         const LocalModel last = model;
@@ -1506,6 +1552,14 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
         notice.emit("Install llama.cpp first; it runs GGUF models.");
         return;
     }
+    // Every load path checks first that this llama.cpp can run the model's architecture.
+    if (const PickState pick = pick_state(model.path); pick.kind != PickState::Kind::Selectable) {
+        load_failure_model = model.name;
+        load_failure = pick.kind == PickState::Kind::NeedsRuntime ? runtime_too_old_text(profiles.count(model.path) ? profiles.at(model.path).architecture : "") : pick.text;
+        notice.emit(pick.text);
+        changed.emit();
+        return;
+    }
     const std::string runtime = runtime_path;
     // The previous model is stopped first so two models never hold memory at once.
     if (server_) {
@@ -1514,22 +1568,47 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
     }
     starting_path = model.path;
     starting_stage = kStartStages[0];
+    load_failure.clear();
+    load_failure_model.clear();
+    load_percent = -1;
     const std::shared_ptr<bool> alive = alive_;
     model_task("Starting " + model.name + "…", [this, model, context, cpu_only, runtime, alive](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::shared_ptr<ModelServer> started;
+        // When the check began: the time to the ready reply is what In use calls "answered in".
+        auto checking = std::chrono::steady_clock::now();
         try {
             started = ModelServer::start(model, runtime, context, cpu_only, [&](const std::string& line) {
-                if (!line.empty()) progress("Starting " + model.name + "… " + utf8_suffix(line, 90));
-            }, cancel, [this, alive](int stage) {
+                if (line.empty()) return;
+                progress("Starting " + model.name + "… " + utf8_suffix(line, 90));
+                if (const int percent = mason::load_percent(line); percent >= 0 && *alive) post([this, percent] { load_percent = percent; changed.emit(); });
+            }, cancel, [this, alive, &checking](int stage) {
+                if (stage == 2) checking = std::chrono::steady_clock::now();
                 if (*alive) post([this, stage] { starting_stage = kStartStages[std::clamp(stage, 0, 3)]; changed.emit(); });
             });
-        } catch (...) {
-            if (*alive) post([this] { starting_path.clear(); starting_stage.clear(); });
+        } catch (const Cancelled&) {
+            if (*alive) post([this] { starting_path.clear(); starting_stage.clear(); held_message.clear(); test_after_load_.clear(); pages_after_load_.clear(); });
+            throw;
+        } catch (const std::exception& error) {
+            // The server it started has already stopped; the chip turns red with the reason.
+            const std::string reason = error.what(), name = model.name;
+            if (*alive) post([this, reason, name] {
+                starting_path.clear();
+                starting_stage.clear();
+                load_failure = reason;
+                load_failure_model = name;
+                test_after_load_.clear();
+                pages_after_load_.clear();
+                held_message.clear();
+            });
             throw;
         }
-        return [this, started, model] {
+        const double answered = std::chrono::duration<double>(std::chrono::steady_clock::now() - checking).count();
+        return [this, started, model, answered] {
             starting_path.clear();
             starting_stage.clear();
+            load_percent = -1;
+            ready_seconds = answered;
+            last_speed.reset();
             // Replacing the previous server stops it.
             server_ = started;
             endpoint = started->endpoint;
@@ -1540,6 +1619,21 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
             preferences.last_context = started->context;
             preferences.last_cpu = started->cpu_only;
             preferences.save();
+            model_ready_now();
+            // Asked for before the load: the coding test, or naming it the model that looks at pages.
+            if (test_after_load_ == model.path) {
+                test_after_load_.clear();
+                start_test_now(model);
+            }
+            if (pages_after_load_ == model.path) {
+                pages_after_load_.clear();
+                try {
+                    roles::command("visual " + started->endpoint.url + " " + started->endpoint.model, data_home());
+                    notice.emit(model.name + " now looks at pages.");
+                } catch (const std::exception& error) {
+                    notice.emit(error.what());
+                }
+            }
             post([this] { refresh_models(); });
         };
     });
@@ -1591,12 +1685,19 @@ void Controller::cancel_model_work() {
 }
 
 void Controller::install_runtime() {
+    // With a llama.cpp already here this is the update, which keeps the old build and offers to reload.
+    if (!runtime_path.empty()) {
+        update_runtime();
+        return;
+    }
     model_task("Finding the current llama.cpp release…", [this](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         const llama::Release release = llama::latest(cancel);
         const std::string path = llama::install(release, progress, cancel);
         return [this, path] {
             runtime_path = path;
+            runtime_update.reset();
             notice.emit("llama.cpp is installed.");
+            refresh_models();
         };
     });
 }
@@ -1628,25 +1729,181 @@ void Controller::suggest() {
     });
 }
 
-void Controller::fetch(const HubBuild& build, const HubRepository& from) {
+void Controller::fetch(const HubBuild& build, const HubRepository& from, bool use_after, std::optional<HubBuild> companion) {
     if (download || !model_busy.empty()) return;
     const std::shared_ptr<bool> alive = alive_;
-    model_task("Downloading " + build.file + "…", [this, build, from, alive](const auto&, const CancelToken& cancel) -> std::function<void()> {
-        auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-        const fs::path file = hub_download(build, from, [&](int64_t done, int64_t total) {
+    // The name a person reads: the repository's model name and the quantisation ("Qwen3-8B Q4_K_M").
+    std::string shown = from.id.substr(from.id.find('/') + 1);
+    for (const char* suffix : {"-GGUF", "-gguf"}) {
+        if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
+    }
+    if (!build.quant().empty()) shown += " " + build.quant();
+    finished_download.reset();
+    model_task("Downloading " + build.file + "…", [this, build, from, alive, use_after, companion, shown](const auto&, const CancelToken& cancel) -> std::function<void()> {
+        const int64_t all = build.bytes + (companion ? companion->bytes : 0);
+        const auto began = std::chrono::steady_clock::now();
+        auto last = began - std::chrono::seconds(1);
+        auto report = [&](int64_t before, int64_t done) {
             const auto now = std::chrono::steady_clock::now();
             if (now - last < std::chrono::milliseconds(250) || !*alive) return;
             last = now;
-            const DownloadState state{build.file, byte_text(done) + " of " + byte_text(total), total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0};
-            post([this, state] { download = state; });
-        }, cancel);
+            DownloadState state;
+            state.title = shown;
+            state.name = shown;
+            state.done = before + done;
+            state.total = all;
+            state.fraction = all > 0 ? static_cast<double>(state.done) / static_cast<double>(all) : 0;
+            const double seconds = std::chrono::duration<double>(now - began).count();
+            state.bytes_per_second = seconds > 1 ? static_cast<double>(state.done) / seconds : 0;
+            state.seconds_left = state.bytes_per_second > 0 ? static_cast<double>(all - state.done) / state.bytes_per_second : -1;
+            state.detail = byte_text(state.done) + " of " + byte_text(all);
+            post([this, state] { download = state; changed.emit(); });
+        };
+        const fs::path file = hub_download(build, from, [&](int64_t done, int64_t) { report(0, done); }, cancel);
+        // The picture reader goes beside the model, where llama.cpp finds it.
+        if (companion) hub_download(*companion, from, [&](int64_t done, int64_t) { report(build.bytes, done); }, cancel);
         const LocalModel model{file.stem().string(), file.string(), build.bytes, "Mason downloads"};
-        return [this, model] {
+        return [this, model, use_after, shown] {
             notice.emit("Downloaded and verified " + model.name + ".");
-            if (model.startable() && !runtime_path.empty()) post([this, model] { start_model(model); });
+            finished_download = FinishedDownload{shown, model.path, std::chrono::steady_clock::now()};
+            if (use_after && model.startable() && !runtime_path.empty()) post([this, model] { start_model(model); });
             else post([this] { refresh_models(); });
         };
     });
+}
+
+// ---- the Models page ---------------------------------------------------------------------------------------------
+
+void Controller::find_picks(bool again) {
+    model_task("Finding models for this PC…", [this, again](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
+        std::vector<models_view::Candidate> found = models_view::load_candidates(progress, cancel, again);
+        return [this, found] {
+            pick_candidates = found;
+            picks_searched = true;
+            if (found.empty()) notice.emit("Hugging Face listed no GGUF release that declares tool calls just now. Try Discover.");
+        };
+    });
+}
+
+void Controller::add_model_folder(const std::string& path) {
+    if (path.empty()) return;
+    Preferences preferences = Preferences::load();
+    if (std::find(preferences.model_folders.begin(), preferences.model_folders.end(), path) == preferences.model_folders.end()) preferences.model_folders.push_back(path);
+    preferences.save();
+    refresh_models();
+}
+
+std::string Controller::thinking() const { return Preferences::load().thinking; }
+
+void Controller::set_thinking(const std::string& choice) {
+    Preferences preferences = Preferences::load();
+    preferences.thinking = choice;
+    preferences.save();
+    changed.emit();
+}
+
+void Controller::test_speed() {
+    if (!endpoint || speed_testing) return;
+    if (speed_thread_.joinable()) speed_thread_.join();
+    speed_testing = true;
+    const ModelEndpoint target = *endpoint;
+    const std::shared_ptr<bool> alive = alive_;
+    speed_thread_ = std::thread([this, target, alive] {
+        SpeedReading reading;
+        reading.model = target.model;
+        std::string failure;
+        try {
+            OpenAIClient client(target);
+            client.add_extra_body({{"max_tokens", 128}});
+            const auto began = std::chrono::steady_clock::now();
+            std::optional<double> first;
+            ChatMessage ask;
+            ask.role = "user";
+            ask.content = "Write three short sentences about building software.";
+            const ModelReply reply = client.complete({ask}, {}, [&](const std::string& text) {
+                if (!first && !text.empty()) first = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            }, nullptr);
+            reading.first_token = first.value_or(0);
+            reading.tokens_per_second = reply.tokens_per_second;
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        if (!*alive) return;
+        post([this, alive, reading, failure] {
+            if (!*alive) return;
+            speed_testing = false;
+            if (failure.empty()) last_speed = reading;
+            else notice.emit("Test speed: " + failure);
+            changed.emit();
+        });
+    });
+    changed.emit();
+}
+
+void Controller::run_test(const LocalModel& model) {
+    if (!testing_path.empty()) return;
+    // The model in use is tested as it is; another is loaded first, then tested.
+    if (server_ && server_->model.path == model.path && endpoint && *endpoint == server_->endpoint) {
+        start_test_now(model);
+        return;
+    }
+    test_after_load_ = model.path;
+    testing_status = "Loading " + model.name;
+    start_model(model);
+    changed.emit();
+}
+
+void Controller::start_test_now(const LocalModel& model) {
+    if (!endpoint || !testing_path.empty()) return;
+    if (test_thread_.joinable()) test_thread_.join();
+    testing_path = model.path;
+    testing_status = "Starting the test";
+    test_cancel_ = make_cancel();
+    const CancelToken cancel = test_cancel_;
+    const ModelEndpoint target = *endpoint;
+    const std::shared_ptr<bool> alive = alive_;
+    const fs::path home_folder = data_home();
+    test_thread_ = std::thread([this, model, target, cancel, alive, home_folder] {
+        std::string failure;
+        std::optional<models_view::TestRecord> result;
+        try {
+            OpenAIClient client(target);
+            result = model_test::run(client, abilities::key_of_file(model.path), model.name, home_folder, [this, alive](const std::string& status) {
+                if (*alive) post([this, status] { testing_status = status; changed.emit(); });
+            }, cancel);
+        } catch (const Cancelled&) {
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+        if (!*alive) return;
+        post([this, alive, failure, result, name = model.name] {
+            if (!*alive) return;
+            testing_path.clear();
+            testing_status.clear();
+            if (!failure.empty()) notice.emit(failure);
+            else if (result) notice.emit(name + " finished Mason's coding test: " + models_view::test_tests(*result) + ".");
+            changed.emit();
+        });
+    });
+    changed.emit();
+}
+
+void Controller::cancel_test() {
+    if (test_cancel_) test_cancel_->store(true);
+    test_after_load_.clear();
+}
+
+void Controller::use_for_pages(const LocalModel& model) {
+    if (server_ && server_->model.path == model.path) {
+        try {
+            notice.emit(roles::command("visual " + server_->endpoint.url + " " + server_->endpoint.model, data_home()));
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+        }
+        return;
+    }
+    pages_after_load_ = model.path;
+    start_model(model);
 }
 
 }  // namespace mason::app

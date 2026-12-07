@@ -69,7 +69,7 @@ struct ScenePill: View {
 
     var body: some View {
         Text(text)
-            .font(.caption).fontWeight(.medium)
+            .font(.system(size: 11)).fontWeight(.medium)
             .foregroundStyle(color)
             .lineLimit(1)
             .padding(.horizontal, 7).padding(.vertical, 2)
@@ -78,124 +78,6 @@ struct ScenePill: View {
 }
 
 // MARK: The panel's header and shelf
-
-/// The side panel's one header: "Moments" (live while running) on the feed, or the way back to it, then the shelf of
-/// the panel's views, the opened moment and what the latest run made so far. The shown one is outlined.
-struct SurfaceHeader: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-    let calls: [Activity]
-
-    static let views: [(key: String, label: String, icon: String)] = [
-        ("changes", "Changes", "plusminus"), ("plan", "Plan", "list.bullet"), ("files", "Files", "folder"), ("website", "Website", "globe"),
-    ]
-
-    var onFeed: Bool { !["moment", "changes", "plan", "files", "website"].contains(model.panel) }
-
-    var body: some View {
-        let scenes = ActivityScenes.group(calls)
-        let openedTitle = MomentDetail.title(pick: model.activityPick, session: session, calls: calls, scenes: scenes, running: model.runningHere)
-        let made = Moments.madeSoFar(calls, from: ActivityScenes.requestStart(session), changes: ActivityScenes.sessionChanges(session))
-        HStack(spacing: 10) {
-            if onFeed {
-                HStack(spacing: 6) {
-                    Text("Moments").font(.headline).foregroundStyle(Brand.ink)
-                    if model.runningHere {
-                        ScenePill(text: "● Live", color: Brand.accent).accessibilityLabel("Live: the run is going")
-                    }
-                }
-                .fixedSize()
-            } else {
-                Button { model.panel = "moments" } label: { Label("Moments", systemImage: "chevron.left") }
-                    .controlSize(.small)
-                    .help("Back to the Moments feed")
-                    .accessibilityLabel("Back to Moments")
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if let openedTitle {
-                        ShelfChip(label: openedTitle, icon: "sparkles", selected: model.panel == "moment",
-                                  show: { model.panel = "moment" },
-                                  close: {
-                                      model.activityPick = nil
-                                      if model.panel == "moment" { model.panel = "moments" }
-                                  })
-                    }
-                    ForEach(Self.views, id: \.key) { view in
-                        ShelfChip(label: view.label, icon: view.icon, selected: model.panel == view.key, show: { model.panel = view.key })
-                    }
-                    ForEach(made, id: \.call) { thing in
-                        madeChip(thing)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .accessibilityLabel("Shelf: the panel's views and what the run made")
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-    }
-
-    @ViewBuilder
-    func madeChip(_ thing: MadeThing) -> some View {
-        switch thing.kind {
-        case .file:
-            let path = ActivityScenes.normalize(thing.target)
-            let key = Moments.openKey(thing.call, path: path)
-            if thing.created {
-                ShelfChip(label: thing.label, icon: "doc.badge.plus", selected: model.panel == "files" && model.fileShown == thing.target,
-                          show: { model.openFile(thing.target) })
-            } else if key != model.activityPick {
-                ShelfChip(label: thing.label, icon: "pencil", selected: false, show: { model.openMoment(thing.call, path: path) })
-            }
-        case .page:
-            ShelfChip(label: thing.label, icon: "globe", selected: false, show: { model.openPage(thing.target) })
-        }
-    }
-}
-
-/// One item on the shelf: a view, the opened moment, or something the run made. The shown one is outlined; the opened
-/// moment can be closed.
-struct ShelfChip: View {
-    let label: String
-    var icon: String?
-    let selected: Bool
-    let show: () -> Void
-    var close: (() -> Void)?
-
-    var shortLabel: String { label.count > 28 ? String(label.prefix(27)) + "…" : label }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Button(action: show) {
-                HStack(spacing: 4) {
-                    if let icon { Image(systemName: icon).font(.caption).accessibilityHidden(true) }
-                    Text(shortLabel).lineLimit(1)
-                }
-                .font(.callout)
-                .padding(.leading, 9).padding(.trailing, close == nil ? 9 : 3).padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(selected ? Brand.ink : Brand.muted)
-            .help(label)
-            .accessibilityLabel((selected ? "Showing " : "Show ") + label)
-            if let close {
-                Button(action: close) {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 6).padding(.vertical, 7)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Brand.muted)
-                .help("Close " + label)
-                .accessibilityLabel("Close " + label)
-            }
-        }
-        .fixedSize()
-        .background(selected ? Brand.surface : Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? Brand.accent : Brand.seam, lineWidth: selected ? 1.5 : 1))
-    }
-}
 
 // MARK: The feed
 
@@ -245,12 +127,12 @@ struct CaughtMoment: View {
             Image(systemName: "shield.lefthalf.filled").foregroundStyle(Brand.accent).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Mason caught · " + CaughtKinds.label(entry.kind)).fontWeight(.semibold).foregroundStyle(Brand.accent).lineLimit(1)
-                if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(Brand.muted).lineLimit(2) }
+                if !entry.detail.isEmpty { Text(entry.detail).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(2) }
             }
             Spacer(minLength: 0)
-            Text(Moments.ago(entry.at)).font(.caption).foregroundStyle(Brand.muted).fixedSize()
+            Text(Moments.ago(entry.at)).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize()
         }
-        .font(.callout)
+        .font(.system(size: Size.ui))
         .padding(.horizontal, 14).padding(.vertical, 6)
         .background(Brand.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .combine)
@@ -264,7 +146,7 @@ struct AskedLine: View {
 
     var body: some View {
         Text("You asked: " + text)
-            .font(.callout).foregroundStyle(Brand.muted)
+            .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 2)
@@ -323,7 +205,7 @@ extension View {
 
     /// A text button in the accent, for a moment's secondary actions.
     func momentLink() -> some View {
-        buttonStyle(.plain).foregroundStyle(Brand.accent).font(.callout)
+        buttonStyle(.plain).foregroundStyle(Brand.accent).font(.system(size: Size.ui))
     }
 }
 
@@ -375,7 +257,7 @@ struct MomentTitle<Extras: View>: View {
             Text(title).fontWeight(.semibold).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
             extras
             Spacer(minLength: 0)
-            Text(when).font(.caption).foregroundStyle(Brand.muted).fixedSize()
+            Text(when).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize()
         }
     }
 }
@@ -403,7 +285,7 @@ struct EditMoment: View {
                 let lines = Moments.lineCount(change.after)
                 let head = Moments.head(change.after)
                 MomentTitle(glyph: "+", color: Brand.success, title: "Created " + name, when: when) {
-                    Text(lines == 1 ? "1 line" : "\(lines) lines").font(.caption).foregroundStyle(Brand.muted).fixedSize()
+                    Text(lines == 1 ? "1 line" : "\(lines) lines").font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize()
                 }
                 if !head.isEmpty {
                     Text(head.joined(separator: "\n"))
@@ -524,7 +406,7 @@ struct PageMoment: View {
             }
             if !said.isEmpty {
                 Text(said.count > 220 ? String(said.prefix(219)) + "…" : said)
-                    .font(.callout).foregroundStyle(Brand.muted).lineLimit(3)
+                    .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(3)
             }
             // The picture a visual check looked at.
             if let shot = steps.last(where: { $0.screenshot != nil })?.screenshot, let picture = NSImage(contentsOfFile: shot) {
@@ -562,33 +444,33 @@ struct HelperMoment: View {
                         Text(HelperWords.title(trace)).fontWeight(.semibold).foregroundStyle(Brand.ink).lineLimit(1)
                         Spacer(minLength: 0)
                         if trace.running { ProgressView().controlSize(.small) }
-                        Text(when).font(.caption).foregroundStyle(Brand.muted).fixedSize()
-                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(Brand.muted).accessibilityHidden(true)
+                        Text(when).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize()
+                        Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 11)).foregroundStyle(Brand.muted).accessibilityHidden(true)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(open ? "Hide the helper's steps" : "Show the helper's steps")
-                Text(HelperWords.subtitle(trace)).font(.caption).foregroundStyle(Brand.muted).lineLimit(2)
+                Text(HelperWords.subtitle(trace)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(2)
                 if open {
                     ForEach(Array(trace.steps.enumerated()), id: \.offset) { _, step in
                         HStack(spacing: 8) {
                             Circle().fill(step.state == .completed ? Brand.muted.opacity(0.6) : Brand.critical).frame(width: 5, height: 5)
                             Text(HelperWords.row(step)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.middle)
                         }
-                        .font(.callout)
+                        .font(.system(size: Size.ui))
                     }
                     ForEach(Array(trace.caught.enumerated()), id: \.offset) { _, kind in
-                        Label("Mason caught · " + CaughtKinds.label(kind), systemImage: "shield.lefthalf.filled").font(.callout).foregroundStyle(Brand.accent)
+                        Label("Mason caught · " + CaughtKinds.label(kind), systemImage: "shield.lefthalf.filled").font(.system(size: Size.ui)).foregroundStyle(Brand.accent)
                     }
                     ForEach(Array(trace.checks.enumerated()), id: \.offset) { _, check in
                         Label(check.what, systemImage: check.passed ? "checkmark.circle" : "xmark.circle")
-                            .font(.callout).foregroundStyle(check.passed ? Brand.success : Brand.critical).lineLimit(1)
+                            .font(.system(size: Size.ui)).foregroundStyle(check.passed ? Brand.success : Brand.critical).lineLimit(1)
                     }
-                    if trace.running { Text("Running step \(trace.steps.count + 1)").font(.caption).foregroundStyle(Brand.muted) }
+                    if trace.running { Text("Running step \(trace.steps.count + 1)").font(.system(size: 11)).foregroundStyle(Brand.muted) }
                 }
                 if !trace.running {
-                    Text(HelperWords.closing(trace)).font(.callout).foregroundStyle(Brand.ink).lineLimit(open ? 8 : 2).textSelection(.enabled)
+                    Text(HelperWords.closing(trace)).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).lineLimit(open ? 8 : 2).textSelection(.enabled)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
@@ -619,9 +501,9 @@ struct QuietMoment: View {
                     Text("· " + detail).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
-                Text(when).font(.caption).foregroundStyle(Brand.muted).fixedSize()
+                Text(when).font(.system(size: 11)).foregroundStyle(Brand.muted).fixedSize()
             }
-            .font(.callout)
+            .font(.system(size: Size.ui))
             .padding(.horizontal, 14).padding(.vertical, 6)
             .contentShape(Rectangle())
         }
@@ -649,28 +531,28 @@ struct EndMoment: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 if let style = session.ending?.style { ScenePill(text: style.glyph + " " + style.headline, color: Brand.tone(style.tone)).fixedSize() }
-                Text(request).font(.headline).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.tail)
+                Text(request).font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1).truncationMode(.tail)
             }
-            Text(facts.joined(separator: " · ")).font(.callout).foregroundStyle(Brand.muted)
+            Text(facts.joined(separator: " · ")).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
             if !caught.isEmpty {
                 // Problems caught, with what each was when opened.
                 DisclosureGroup {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(CaughtKinds.counts(caught), id: \.kind) { item in
-                            Text(CaughtKinds.phrase(item.kind, item.count)).font(.caption).foregroundStyle(Brand.muted)
+                            Text(CaughtKinds.phrase(item.kind, item.count)).font(.system(size: 11)).foregroundStyle(Brand.muted)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } label: {
-                    Label("Problems caught: \(caught.count)", systemImage: "shield.lefthalf.filled").font(.callout).foregroundStyle(Brand.accent)
+                    Label("Problems caught: \(caught.count)", systemImage: "shield.lefthalf.filled").font(.system(size: Size.ui)).foregroundStyle(Brand.accent)
                 }
             }
             HStack(spacing: 10) {
                 if changed {
                     Button("Review all changes") { model.panel = "changes" }.controlSize(.small)
-                    SettingsLink { Text("Commit & open pull request…") }
+                    Button("Commit…") { model.openCommit() }
                         .buttonStyle(.borderedProminent).tint(Brand.accent).controlSize(.small)
-                        .help("Opens Settings, where the Project tab drafts and publishes the pull request")
+                        .help("Commit the changes you choose and open a draft pull request")
                 }
                 Button("Summary") {
                     model.activityPick = ActivityScenes.endKey
@@ -708,10 +590,10 @@ struct MomentsEmpty: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                PoseImage(pose: running ? .planning : .readingFiles, height: 132,
+                PoseImage(pose: running ? .planning : .readingFiles, height: 88,
                           meaning: running ? "planning the first step" : "waiting to read the project")
                 Text(running ? "Working out the first step" : "Moments show up here")
-                    .font(.title2).fontWeight(.semibold).foregroundStyle(Brand.ink)
+                    .font(.system(size: 16)).fontWeight(.semibold).foregroundStyle(Brand.ink)
                     .multilineTextAlignment(.center)
                 Text(running ? "The first thing Mason reads, changes or runs appears here as a moment."
                              : "Each thing Mason does becomes a moment, newest first. Open one to see the file, change, test report or page it made.")
@@ -728,7 +610,7 @@ struct MomentsEmpty: View {
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(kind.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                                 .accessibilityHidden(true)
-                            Text(kind.meaning).font(.caption).foregroundStyle(Brand.muted)
+                            Text(kind.meaning).font(.system(size: 11)).foregroundStyle(Brand.muted)
                         }
                     }
                 }
@@ -768,7 +650,7 @@ struct MomentDetail: View {
         let found = isEnd ? nil : Moments.opened(model.activityPick, activities: calls, scenes: scenes)
         if !isEnd, found == nil {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Nothing is open").font(.title3).foregroundStyle(Brand.ink)
+                Text("Nothing is open").font(.system(size: 14)).foregroundStyle(Brand.ink)
                 Text("Open a moment from the feed to see its file, change, report or page here.")
                     .foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 Button("Back to Moments") { model.activityPick = nil; model.panel = "moments" }
@@ -848,7 +730,7 @@ struct StepDetails: View {
             }
             .padding(.top, 4)
         } label: {
-            Text(calls.count == 1 ? "Step details" : "Step details (\(calls.count))").font(.callout).fontWeight(.medium)
+            Text(calls.count == 1 ? "Step details" : "Step details (\(calls.count))").font(.system(size: Size.ui)).fontWeight(.medium)
         }
     }
 }
@@ -860,15 +742,15 @@ struct RawCallCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(activity.tool).font(.system(.callout, design: .monospaced)).fontWeight(.semibold)
+                Text(activity.tool).font(.system(size: 12, design: .monospaced)).fontWeight(.semibold)
                 Spacer(minLength: 0)
                 ScenePill(text: callStateWords(activity.state), color: Brand.callState(activity.state))
             }
             Text(activity.subject.isEmpty ? "No subject" : activity.subject)
-                .font(.system(.caption, design: .monospaced)).foregroundStyle(Brand.muted)
+                .font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             Text(activity.result.isEmpty ? "No output." : activity.result)
-                .font(.system(.caption, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -911,16 +793,16 @@ struct EditLens: View {
                             model.fileShown = change?.path ?? path
                             model.panel = "files"
                         }
-                        .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.callout)
+                        .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.system(size: Size.ui))
                         .help("Show \(path) in the Files panel")
                     }
                     if let change {
                         FileDiff(change: change)
                         Text(change.created ? "The whole file, as this session wrote it." : "Everything this session has changed in the file so far, against its original.")
-                            .font(.caption).foregroundStyle(Brand.muted)
+                            .font(.system(size: 11)).foregroundStyle(Brand.muted)
                     } else if let last = mine.last, !last.result.isEmpty {
                         Text(last.result.count > 800 ? String(last.result.prefix(800)) + "…" : last.result)
-                            .font(.callout).foregroundStyle(Brand.muted)
+                            .font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -942,7 +824,7 @@ struct CommandLens: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if calls.count > shown {
-                Text("\(calls.count - shown) earlier commands are under Step details.").font(.caption).foregroundStyle(Brand.muted)
+                Text("\(calls.count - shown) earlier commands are under Step details.").font(.system(size: 11)).foregroundStyle(Brand.muted)
             }
             ForEach(Array(calls.suffix(shown))) { call in
                 CommandCard(call: call).id(call.id)
@@ -969,7 +851,7 @@ struct CommandCard: View {
         let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
         VStack(alignment: .leading, spacing: 8) {
             Text(call.subject.isEmpty ? Activity.label(call.tool) : String(call.subject.prefix(160)))
-                .font(.system(.callout, design: .monospaced))
+                .font(.system(size: 12, design: .monospaced))
                 .textSelection(.enabled).lineLimit(4)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
@@ -985,7 +867,7 @@ struct CommandCard: View {
             }
             ForEach(summary.failures, id: \.self) { failure in
                 Text(failure)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 11)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -995,14 +877,14 @@ struct CommandCard: View {
                 DisclosureGroup(isExpanded: $expanded) {
                     ScrollView(.horizontal) {
                         Text(lines.count > 400 ? "[earlier output omitted · all of it is under Raw]\n" + lines.suffix(400).joined(separator: "\n") : output)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(8)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
                 } label: {
-                    Text(lines.count == 1 ? "Output · 1 line" : "Output · \(lines.count) lines").font(.callout)
+                    Text(lines.count == 1 ? "Output · 1 line" : "Output · \(lines.count) lines").font(.system(size: Size.ui))
                 }
             }
         }
@@ -1029,18 +911,18 @@ struct ReadLens: View {
                 if failed > 0 { ScenePill(text: "\(failed) failed", color: Brand.critical) }
             }
             if folders.count > 1 {
-                Text("Where Mason looked").font(.headline).foregroundStyle(Brand.ink)
+                Text("Where Mason looked").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                     ForEach(folders, id: \.folder) { folder in
                         GridRow {
                             Text(folder.folder)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .lineLimit(1).truncationMode(.middle)
                                 .frame(width: 140, alignment: .leading)
                             Capsule().fill(Brand.accent)
                                 .frame(width: max(8, 180 * CGFloat(folder.count) / CGFloat(most)), height: 8)
                                 .accessibilityLabel("\(folder.folder): \(folder.count)")
-                            Text("\(folder.count)").font(.caption).foregroundStyle(Brand.muted)
+                            Text("\(folder.count)").font(.system(size: 11)).foregroundStyle(Brand.muted)
                         }
                     }
                 }
@@ -1060,9 +942,9 @@ struct ReadLine: View {
         let hits: [String] = ActivityScenes.isSearch(call.tool) && call.state == .completed ? found : []
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(Activity.label(call.tool)).font(.caption).foregroundStyle(Brand.muted).frame(width: 100, alignment: .leading)
+                Text(Activity.label(call.tool)).font(.system(size: 11)).foregroundStyle(Brand.muted).frame(width: 100, alignment: .leading)
                 Text(call.subject.count > 140 ? String(call.subject.prefix(139)) + "…" : call.subject)
-                    .font(.system(.caption, design: .monospaced)).lineLimit(2).textSelection(.enabled)
+                    .font(.system(size: 11, design: .monospaced)).lineLimit(2).textSelection(.enabled)
                 Spacer(minLength: 0)
                 if call.state != .completed { ScenePill(text: callStateWords(call.state), color: Brand.callState(call.state)) }
             }
@@ -1092,19 +974,19 @@ struct PageLens: View {
                         Spacer(minLength: 0)
                         if call.tool == "check_page" || call.tool == "open_preview", !call.subject.isEmpty {
                             Button("Open page") { model.pageShown = call.subject; model.panel = "website" }
-                                .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.callout)
+                                .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.system(size: Size.ui))
                                 .help("Show \(call.subject) in the Website panel")
                         }
                     }
                     if !call.subject.isEmpty {
                         Text(String(call.subject.prefix(160)))
-                            .font(.system(.callout, design: .monospaced)).lineLimit(2)
+                            .font(.system(size: 12, design: .monospaced)).lineLimit(2)
                             .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                     }
                     if !result.isEmpty {
                         Text(result.count > 2400 ? String(result.prefix(2400)) + "…" : result)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1115,7 +997,6 @@ struct PageLens: View {
         }
     }
 }
-
 
 /// When the run ended: how it ended, what the request did, and the way to review and ship it.
 struct ReceiptLens: View {
@@ -1131,7 +1012,7 @@ struct ReceiptLens: View {
                 ScenePill(text: receipt.steps == 1 ? "1 step" : "\(receipt.steps) steps")
             }
             Text(receipt.request)
-                .font(.title3).fontWeight(.semibold).foregroundStyle(Brand.ink)
+                .font(.system(size: 14)).fontWeight(.semibold).foregroundStyle(Brand.ink)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             HStack(spacing: 0) {
                 tile("\(receipt.files.count)", receipt.files.count == 1 ? "file changed" : "files changed")
@@ -1148,20 +1029,20 @@ struct ReceiptLens: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(receipt.files.prefix(40)), id: \.path) { file in
                         HStack(spacing: 6) {
-                            Text(file.path).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                            Text(file.path).font(.system(size: 11, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                             if file.created { ScenePill(text: "new") } else if file.deleted { ScenePill(text: "deleted") }
                             ScenePill(text: "+\(file.added)", color: Brand.success)
                             if file.removed > 0 { ScenePill(text: "−\(file.removed)", color: Brand.critical) }
                             Spacer(minLength: 0)
                             if !file.deleted {
                                 Button("Open") { model.fileLine = 1; model.fileShown = file.path; model.panel = "files" }
-                                    .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.callout)
+                                    .buttonStyle(.plain).foregroundStyle(Brand.accent).font(.system(size: Size.ui))
                                     .help("Show \(file.path) in the Files panel")
                             }
                         }
                     }
                     if receipt.files.count > 40 {
-                        Text("\(receipt.files.count - 40) more in Changes").font(.caption).foregroundStyle(Brand.muted)
+                        Text("\(receipt.files.count - 40) more in Changes").font(.system(size: 11)).foregroundStyle(Brand.muted)
                     }
                 }
             }
@@ -1171,8 +1052,8 @@ struct ReceiptLens: View {
             if !receipt.files.isEmpty {
                 HStack(spacing: 10) {
                     Button("Review all changes") { model.panel = "changes" }
-                    SettingsLink { Text("Commit & open pull request…") }
-                        .help("Opens Settings, where the Project tab drafts and publishes the pull request")
+                    Button("Commit…") { model.openCommit() }
+                        .help("Commit the changes you choose and open a draft pull request")
                 }
             }
         }
@@ -1180,8 +1061,8 @@ struct ReceiptLens: View {
 
     func tile(_ value: String, _ label: String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(value).font(.title2).fontWeight(.semibold).monospacedDigit().foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
-            Text(label).font(.caption).foregroundStyle(Brand.muted).lineLimit(1)
+            Text(value).font(.system(size: 16)).fontWeight(.semibold).monospacedDigit().foregroundStyle(Brand.ink).lineLimit(1).minimumScaleFactor(0.6)
+            Text(label).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)

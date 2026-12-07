@@ -20,12 +20,25 @@
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "background.hpp"
+#include "updates.hpp"
+#include "models_view.hpp"
+#include "keep.hpp"
 
 namespace mason::app {
 
 struct DownloadState {
     std::string title, detail;
     double fraction = 0;
+    /// For the downloads strip: the name, bytes done and in all, the speed, and the seconds left (-1 when not known).
+    std::string name;
+    int64_t done = 0, total = 0;
+    double bytes_per_second = 0, seconds_left = -1;
+};
+
+/// A download that finished: `Ready · Use` for a minute, then it is only in the Library.
+struct FinishedDownload {
+    std::string name, path;
+    std::chrono::steady_clock::time_point at;
 };
 
 class Controller {
@@ -55,13 +68,37 @@ public:
     /// "skills", "connectors", "extensions" or "languages".
     sigc::signal<void(const std::string&)> add_tools_requested;
 
-    // ---- update notices ----
-    /// A newer release to tell the user about, and its page; empty when there is none or it was dismissed.
+    // ---- a new Mason (docs/design/updates-models.md §A; the card is update_card.cpp) ----
+    /// A newer release to tell the user about, and its page; empty when there is none or it was put off with Later.
     std::string update_version, update_url;
-    /// Reads the cache, then checks GitHub in the background when a check is due (never more than once a day).
+    enum class UpdateStage { Hidden, Available, Downloading, Ready, Failed };
+    struct UpdateCard {
+        UpdateStage stage = UpdateStage::Hidden;
+        std::string version, notes, reason;
+        int64_t done = 0, total = 0;
+        /// Restart now was pressed while a run works: it restarts when the run ends.
+        bool restart_waiting = false;
+        /// When I quit was chosen: the update installs as Mason closes.
+        bool on_quit = false;
+    };
+    UpdateCard update;
+    /// Reads the cache, then checks GitHub in the background when a check is due (never more than once a day). With
+    /// "Install updates automatically" on, a new release downloads by itself.
     void check_updates();
-    /// Hides the notice for this version only.
+    /// Later: hides the card for this version only.
     void dismiss_update();
+    /// Update / Try again: downloads and verifies the release file for this kind of install. A copy not installed
+    /// from a release opens the release page instead.
+    void start_update();
+    void cancel_update();
+    /// Restart now: installs and reopens Mason, after the run that is working ends.
+    void restart_to_update();
+    /// When I quit: installs as Mason closes.
+    void update_when_quit();
+    /// What's new / Download page.
+    void open_update_page();
+    /// Asks the window to close Mason so the new version can start.
+    sigc::signal<void()> quit_requested;
 
     // ---- running a request ----
     bool running = false;
@@ -143,6 +180,28 @@ public:
     std::vector<std::pair<BackgroundTask, TaskStatus>> background_waiting;
     /// The mason program beside this app, which runs a background worker.
     std::string mason_program() const;
+
+    // ---- keeping and undoing (controller_keep.cpp, docs/design/thread-first.md §4–5) ----
+    /// When Mason changes files, for the session in view (or the default when none is).
+    mason::keep::Mode changes_mode() const;
+    bool commit_after_run() const;
+    void set_changes_mode(mason::keep::Mode mode);
+    void set_commit_after_run(bool on);
+    mason::keep::Defaults keep_defaults() const;
+    void set_keep_defaults(const mason::keep::Defaults& chosen);
+    /// The session's changed files with the user's decisions; one request's files.
+    std::vector<mason::keep::File> changed_files() const;
+    std::vector<mason::keep::File> changed_files(const std::string& turn_id) const;
+    bool has_review(const Session& session) const;
+    void keep_file(const std::string& path);
+    void keep_all();
+    void undo_file(const std::string& path);
+    void undo_all();
+    void undo_part(const std::string& path, size_t hunk);
+    void undo_run(const std::string& turn_id);
+    /// A for-you-to-try item the user tried and says looks right.
+    void looks_right(const std::string& turn_id, const std::string& item);
+    void rename_session(const std::string& id, const std::string& title);
 
     // ---- comments and milestones ----
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.
@@ -238,9 +297,111 @@ public:
     void search(const std::string& query);
     void inspect(const std::string& id);
     void suggest();
-    void fetch(const HubBuild& build, const HubRepository& from);
+    /// Downloads a build (and its picture reader, when given) and, with `use_after`, starts it once it is verified.
+    void fetch(const HubBuild& build, const HubRepository& from, bool use_after = true, std::optional<HubBuild> companion = std::nullopt);
+
+    // ---- the Models page (docs/design/models-page.md) ----
+    /// Picks for this PC, read from Hugging Face when the tab is first opened (or Look again).
+    std::vector<models_view::Candidate> pick_candidates;
+    bool picks_searched = false;
+    /// Cached for 24 hours; `again` reads Hugging Face anew (Look again).
+    void find_picks(bool again = false);
+    /// The download that finished last, for `Ready · Use`.
+    std::optional<FinishedDownload> finished_download;
+    /// When the library was last scanned, and what changed: "nothing new", "1 new", "2 gone".
+    std::time_t models_checked_at = 0;
+    std::string models_change;
+    /// Adds a folder or drive to the library and scans again.
+    void add_model_folder(const std::string& path);
+    /// How long the loaded model took to answer its warm-up reply, in seconds, or 0 when not measured here.
+    double ready_seconds = 0;
+    /// Test speed: one short reply from the model in use, timed.
+    struct SpeedReading {
+        double tokens_per_second = 0, first_token = 0;
+        std::string model;
+    };
+    std::optional<SpeedReading> last_speed;
+    bool speed_testing = false;
+    void test_speed();
+    /// The Thinking choice ("off", "planning", "on"), saved with the preferences and sent with each request.
+    std::string thinking() const;
+    void set_thinking(const std::string& choice);
+    /// Mason's coding test: the model being tested (its path), and what it is doing.
+    std::string testing_path, testing_status;
+    /// Runs the coding test on a local model: loads it first when it isn't the one running.
+    void run_test(const LocalModel& model);
+    void cancel_test();
+    /// Uses a model for Looks at pages: loads it, then names it the visual model once it answers.
+    void use_for_pages(const LocalModel& model);
+
+    // ---- a newer llama.cpp (§B) ----
+    /// The newer release for the llama.cpp Mason manages, when there is one. The shell draws a dot on its Models row.
+    std::optional<llama::Release> runtime_update;
+    /// Checks at start and once a day, cached in runtime-check.json.
+    void check_runtime();
+    /// Update llama.cpp: installs the newer build beside the old one, then offers to reload a running model on it.
+    void update_runtime();
+    /// The model to reload on the new build, and that build: the window asks `Reload <model> on b<new>?`.
+    sigc::signal<void(const std::string& model, const std::string& build)> reload_asked;
+    void reload_on_new_runtime();
+    /// The user's own llama-server, or empty to go back to the build Mason manages.
+    void choose_runtime(const std::string& path);
+
+    // ---- a model that needs a newer llama.cpp (§C) ----
+    struct PickState {
+        enum class Kind { Selectable, NeedsRuntime, OwnRuntimeTooOld };
+        Kind kind = Kind::Selectable;
+        /// `Needs a newer llama.cpp · you have b<old>` or `Needs a newer llama.cpp than the one at <folder>`.
+        std::string text;
+    };
+    /// Whether the picker may load this model with the runtime in use.
+    PickState pick_state(const std::string& path) const;
+    /// Update and load: installs the latest llama.cpp, then loads the model.
+    void update_runtime_and_load(const std::string& path);
+
+    // ---- loaded means ready (§D) ----
+    struct ModelChip {
+        enum class State { None, Loading, WarmingUp, Ready, Failed };
+        State state = State::None;
+        std::string text, reason;
+    };
+    /// The title-bar chip: `Loading <model> · <n>%`, `Warming up <model>`, `<model> · local`, `Couldn't load <model>`.
+    ModelChip model_chip() const;
+    /// A model is in use and has answered a real reply.
+    bool model_ready() const;
+    /// Stops a load at once (Cancel in the composer, or Esc in the chip).
+    void cancel_load();
+    /// The message sent while a model loads, held until it is ready, and the words the composer shows meanwhile.
+    std::string held_message;
+    static constexpr const char* kHeldNote = "Your message will send when the model is ready.";
+    /// Why the last load failed, and which model; cleared by the next load.
+    std::string load_failure, load_failure_model;
+    /// The loading percentage from the server log, or -1.
+    int load_percent = -1;
 
 private:
+    /// What the library of the runtime in use can load, read with the model scan.
+    std::shared_ptr<const llama::Library> runtime_library_;
+    std::string runtime_library_path_;
+    /// The update being downloaded, and what Restart now installs.
+    CancelToken update_cancel_;
+    std::thread update_thread_;
+    fs::path update_file_;
+    updates::Kind update_kind_ = updates::Kind::None;
+    /// Installs the downloaded update, and reopens Mason when `relaunch`.
+    bool install_update(bool relaunch);
+    sigc::connection update_wait_, runtime_timer_;
+    /// The model the last runtime update left running on the old build.
+    std::string reload_path_;
+    /// After a load: run the coding test on it, or name it the visual model.
+    std::string test_after_load_, pages_after_load_;
+    std::thread test_thread_, speed_thread_;
+    CancelToken test_cancel_;
+    void start_test_now(const LocalModel& model);
+    bool held_in_chat_ = false;
+    /// Runs after a load succeeds: sends a held message and removes older managed builds.
+    void model_ready_now();
+
     /// Runs `work` on the main thread soon. Safe to call from any thread.
     void post(std::function<void()> work);
     void drain();

@@ -222,6 +222,16 @@ struct Turn {
     int steps_saved = 0;
     /// How many times this request compacted the conversation, and the most prompt tokens one step sent.
     int compactions = 0, peak_prompt_tokens = 0;
+    /// When the request started and ended (ISO 8601), for "Worked 1m 12s"; empty in sessions saved before they were kept.
+    std::string started = "", finished = "";
+    /// For-you-to-try items the user tried and said look right (docs/design/thread-first.md §3).
+    std::vector<std::string> looked_right = {};
+};
+
+/// What the user decided about one file the session changed: "kept" or "undone", and the fingerprint of Mason's
+/// version it was decided on, so a later change to the file asks again.
+struct FileDecision {
+    std::string path, state, version;
 };
 
 /// A note on one line of a file. `revision` is the file's SHA-256 when the note was made; a note on a line the
@@ -306,6 +316,12 @@ struct Session {
     std::vector<Caught> caught;
     /// Generation speed of the latest reply, in tokens per second, when the server reported it; 0 when not known.
     double tokens_per_second = 0;
+    /// When Mason changes files (docs/design/thread-first.md §5): "ask", "review" or "keep"; empty follows the setting.
+    std::string changes_mode = "";
+    /// Also commit after each run; empty follows the setting.
+    std::optional<bool> commit_after_run = std::nullopt;
+    /// The files the user kept or undid, one entry per file.
+    std::vector<FileDecision> decisions = {};
 };
 
 json message_json(const ChatMessage& message);

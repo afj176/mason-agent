@@ -31,12 +31,12 @@ struct FilesPanel: View {
                             model.fileLine = 1
                             model.fileShown = path
                         } label: {
-                            Text(path).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.head)
+                            Text(path).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.head)
                                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
-                    if clipped { Text("The first 2,000 files are listed.").font(.caption).foregroundStyle(.secondary).padding(12) }
+                    if clipped { Text("The first 2,000 files are listed.").font(.system(size: 11)).foregroundStyle(.secondary).padding(12) }
                 }
             }
             .task(id: session.workspace) {
@@ -90,7 +90,7 @@ struct FileReader: View {
             HStack(spacing: 8) {
                 Button { model.fileShown = nil } label: { Image(systemName: "chevron.left") }
                     .help("Back to the list of files").accessibilityLabel("Back to the list of files")
-                Text(path).font(.headline).lineLimit(1).truncationMode(.head).textSelection(.enabled)
+                Text(path).font(.system(size: Size.ui, weight: .semibold)).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                 Spacer()
                 if isPage {
                     Picker("Show", selection: $previewing) {
@@ -119,7 +119,7 @@ struct FileReader: View {
                         .help("Next match").accessibilityLabel("Next match").disabled(found.isEmpty)
                     if !needle.isEmpty {
                         Text(found.isEmpty ? "No matches" : "\(min(matchIndex, found.count - 1) + 1) / \(found.count)\(found.count == 2000 ? "+" : "")")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
@@ -146,7 +146,7 @@ struct FileReader: View {
                                     Text("\(index + 1)").foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                                     Text(text.isEmpty ? " " : text)
                                 }
-                                .font(.system(.callout, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(index + 1 == current ? Brand.accent.opacity(0.28)
                                             : pointed > 1 && index + 1 == pointed ? Brand.caution.opacity(0.22) : Color.clear)
@@ -165,7 +165,7 @@ struct FileReader: View {
                 }
                 Divider()
                 Text("\(lines.count) line\(lines.count == 1 ? "" : "s"). This is for reading; ask Mason to change the file.")
-                    .font(.caption).foregroundStyle(.secondary).padding(8)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(8)
             }
         }
         .task(id: path + "|\(pointed)|\(revision)") {
@@ -392,7 +392,7 @@ struct WebsitePanel: View {
                 }
             }
             if !state.note.isEmpty {
-                Text(state.note).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                Text(state.note).font(.system(size: 11)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
             if state.picked != nil {
                 Button("Add to Request") {
@@ -466,6 +466,13 @@ extension AppModel {
                     notice = Access.command(rest, session: &current, home: home)
                     save(current)
                 case "/update":
+                    // In the app, installing goes through the update card at the foot of the sidebar.
+                    if rest.trimmingCharacters(in: .whitespaces).lowercased() == "install" {
+                        _ = await UpdateCheck.refresh(home: home, force: true)
+                        refreshUpdateNotice()
+                        if updateRelease == nil, case .hidden = updateCard { notice = "Mason \(MasonVersion.current) is the latest release." } else { startUpdateDownload() }
+                        return
+                    }
                     notice = await UpdateCheck.command(rest, home: home)
                     refreshUpdateNotice()
                 case "/notes", "/note":

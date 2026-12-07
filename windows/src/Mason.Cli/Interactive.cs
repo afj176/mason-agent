@@ -155,6 +155,7 @@ internal sealed partial class Interactive
         var cached = CodeUpdates.Load(host);
         if (CodeUpdates.Newer(cached, CodeUpdates.CurrentVersion()) is { } latest) Term.Line("  " + Term.Paint(Term.Dim, "Mason " + latest + " is available: " + cached.Url));
         _ = Task.Run(() => CodeUpdates.Check(host));
+        RuntimeNotice();
     }
     static void NoModelHelp()
     {
@@ -435,7 +436,7 @@ internal sealed partial class Interactive
         var checkPlan = added.FirstOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } p ? p : null;
         var proof = added.FirstOrDefault(t => t.Role == "user")?.TestProof;
         // With a checks list below, the run's "N feature checks passed. ..." message would say the same thing twice.
-        bool checksMessage(string text) => (checkPlan != null || proof != null) && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(\d+ feature checks? passed\.|\d+ tests? fails?\.)");
+        bool checksMessage(string text) => (checkPlan != null || proof != null) && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(\d+(/\d+)? feature checks? passed\.|\d+ tests? fails?\.|\d+ checks? (failed|couldn't run)|Completed · \d+ checked|Some checks still need to run)");
         if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text))
         {
             Term.Line();
@@ -456,9 +457,19 @@ internal sealed partial class Interactive
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { counts = Term.Paint(Term.Dim, "removed or unreadable"); }
                 Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : "M")} {edit.Path}  {counts}");
             }
-            Term.Line(Term.Paint(Term.Dim, "  /diff shows the changes · /undo puts everything from this request back"));
         }
-        if (checkPlan != null || proof != null) ShowChecks(CodeCheckWords.Build(checkPlan, proof, session.State, session.Detail, false));
+        // thread-first.md §4: the same headline and count line as the app's result card, then the rows as text.
+        if (request != null && session.Mode == "build" && (request.Edits.Count > 0 || checkPlan != null || proof != null || request.PageChecks.Count > 0))
+        {
+            var touched = request.Edits.Select(e => e.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool keep = CodeChangesSettings.ModeOf(session, host) == CodeChangesSettings.Keep;
+            var result = CodeCheckWords.ResultFor(checkPlan, request.PageChecks, proof, session.State, session.Detail, false, keep,
+                CodeChangeDecisions.Size(session, session.Changes.Where(c => !c.Restored && touched.Contains(c.Path))));
+            ShowResult(result);
+            if (request.Edits.Count > 0)
+                Term.Line(Term.Paint(Term.Dim, keep ? "  /diff shows the changes · /undo puts everything from this request back"
+                    : "  /diff shows the changes · /keep keeps them · /undo FILE puts one back · /undo puts everything from this request back"));
+        }
         Term.Line();
         // One table decides the glyph, colour and words. Red only when something broke; what the model did is amber.
         var ending = session.Ending;
@@ -485,6 +496,28 @@ internal sealed partial class Interactive
         else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
+    }
+
+    /// <summary>The run's result in the same words as the app's result card (docs/design/thread-first.md §4).</summary>
+    static void ShowResult(CodeCheckWords.Result result)
+    {
+        Term.Line();
+        var lines = CodeCheckWords.Text(result).Split('\n');
+        string colour = result.Outcome switch { CodeCheckWords.Outcome.Failed => Term.Red, CodeCheckWords.Outcome.CouldNotCheck => Term.Yellow, _ => Term.Bold };
+        Term.Line("  " + Term.Paint(colour, result.Headline) + Term.Paint(Term.Dim, lines[0].TrimEnd('\r')[result.Headline.Length..]));
+        foreach (var raw in lines.Skip(1))
+        {
+            var line = raw.TrimEnd('\r'); var trimmed = line.TrimStart();
+            if (trimmed.Length == 0) continue;
+            string painted = trimmed[0] switch
+            {
+                '✓' or '◉' => Term.Paint(Term.Green, trimmed[..1]) + trimmed[1..],
+                '✗' => Term.Paint(Term.Red, trimmed[..1]) + trimmed[1..],
+                '·' => Term.Paint(Term.Dim, trimmed),
+                _ => Term.Paint(Term.Dim, trimmed)
+            };
+            Term.Line("  " + line[..(line.Length - trimmed.Length)] + Term.Clip(painted, Term.Width + 20));
+        }
     }
 
     /// <summary>The checks list in the same words as the app's checks card (docs/design/run-screen.md).</summary>
@@ -614,7 +647,11 @@ internal sealed partial class Interactive
                 return true;
             case "/notes": Notes(rest); return true;
             case "/note": Notes(rest.Trim().Length == 0 ? "" : "add " + rest); return true;
+            case "/changes" when rest.Trim().Length == 0 || rest.Trim().Split(' ')[0].ToLowerInvariant() is "ask" or "review" or "keep" or "commit":
+                Lines(CodeChangesSettings.Command(rest, session, host)); store.Save(session); return true;
             case "/diff" or "/changes": Diff(rest); return true;
+            case "/keep": Keep(rest.Trim()); return true;
+            case "/undo" when rest.Trim().Length > 0: UndoFile(rest.Trim()); return true;
             case "/undo" or "/redo": Rewind(name == "/undo"); return true;
             case "/rules": Rules(rest); return true;
             case "/languages" or "/language":
@@ -658,7 +695,7 @@ internal sealed partial class Interactive
                 return true;
             case "/tools": await Tools(rest); return true;
             case "/access": Access(rest); return true;
-            case "/update": Lines(await CodeUpdates.Command(rest, host, CodeUpdates.CurrentVersion())); return true;
+            case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
@@ -721,7 +758,7 @@ internal sealed partial class Interactive
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/model [number|name]", "List running and saved connections, or switch model"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),
             ("/models search TEXT", "Search Hugging Face"),
@@ -731,6 +768,10 @@ internal sealed partial class Interactive
             ("/ask · /build", "Answer questions only, or make changes"),
             ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
+            ("/changes ask|review|keep", "When Mason changes files: ask first, review when done, or keep automatically"),
+            ("/changes commit on|off", "Also commit after each run"),
+            ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
+            ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/compact", "Summarize a long conversation to free context"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
@@ -815,6 +856,42 @@ internal sealed partial class Interactive
             }
             if (budget <= 0) { Term.Line(Term.Paint(Term.Dim, "  … more changes not shown. Use /diff PATH for one file.")); return; }
         }
+    }
+
+    void Keep(string path)
+    {
+        if (path.Length == 0)
+        {
+            int n = CodeChangeDecisions.KeepAll(store, session);
+            Term.Line(Term.Paint(Term.Green, n == 1 ? "  ✓ Kept 1 file." : $"  ✓ Kept {n} files.") + Term.Paint(Term.Dim, "  Nothing is final until you commit."));
+            return;
+        }
+        CodeChangeDecisions.Keep(store, session, path);
+        Term.Line(Term.Paint(Term.Green, "  ✓ Kept " + path + ".") + Term.Paint(Term.Dim, "  " + CodeChangeDecisions.Tally(session)));
+    }
+
+    /// <summary>/undo FILE puts one file back; /undo FILE part N reverts one part (numbered as /undo FILE parts lists them).</summary>
+    void UndoFile(string rest)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(rest, @"^(?<path>.+?)\s+(?<verb>parts?)(?:\s+(?<n>\d+))?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        string path = match.Success ? match.Groups["path"].Value.Trim() : rest;
+        var change = session.Changes.LastOrDefault(c => !c.Restored && c.Path.Equals(path.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
+        if (match.Success && change != null && !match.Groups["n"].Success)
+        {
+            var hunks = CodeChangeDecisions.Hunks(change);
+            Term.Line();
+            foreach (var h in hunks) Term.Line($"  {Term.Paint(Term.Accent, (h.Index + 1).ToString().PadLeft(2))}  {h.Title}  " + Term.Paint(Term.Green, "+" + h.NewCount) + " " + Term.Paint(Term.Red, "−" + h.OldCount));
+            Term.Line(Term.Paint(Term.Dim, "  Undo one with /undo " + change.Path + " part NUMBER."));
+            return;
+        }
+        try
+        {
+            string said = match.Success && match.Groups["n"].Success
+                ? CodeChangeDecisions.UndoPart(store, session, path, int.Parse(match.Groups["n"].Value) - 1)
+                : CodeChangeDecisions.Undo(store, session, path);
+            Term.Line(Term.Paint(Term.Green, "  ✓ " + said) + Term.Paint(Term.Dim, "  " + CodeChangeDecisions.Tally(session)));
+        }
+        catch (IOException conflict) { Term.Line(Term.Paint(Term.Yellow, "  ! " + conflict.Message)); }
     }
 
     void Rewind(bool undo)

@@ -8,6 +8,11 @@ using Mason.Code;
 // Checks for the Windows engine; they run on Windows alone.
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
 
+// The relauncher check starts this program as a stand-in for Mason's Setup.
+if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsChecks.FakeSetup(args);return;}
+if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
+if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
+
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
     var ws=new CodeWorkspace(args[1]);
     var marker="oracle-finished-"+Guid.NewGuid().ToString("N");
@@ -242,6 +247,7 @@ try
 {
     EnvironmentChecks.Run(Check);
     await AccessToolsUpdateChecks.Run(root, Check);
+    await UpdatesModelsChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
@@ -372,7 +378,7 @@ try
         Check(plannedOnly.State == "Failed" && plannedOnly.Changes.Count == 0, "reading and planning cannot complete a Build task");
         var openedOnly = store.New(workspace); openedOnly.Permission = CodePermission.WorkspaceEdits;
         await new CodeEngine(store, new ScriptedModel(Tool("open_file", new { path = "README.md" }), Done("Please review the file."), Tool("create_file", new { path = "completion-proof.txt", content = "implemented" }), Done("Implemented.")), (_, _) => Task.FromResult(true), () => { }).Run(openedOnly, "Implement the change and open the README.", default);
-        Check(openedOnly.State == "Needs verification" && openedOnly.Activities.Any(a => a.Tool == "completion_check" && a.State == "Failed") && File.ReadAllText(Path.Combine(workspace, "completion-proof.txt")) == "implemented", "opening a file cannot prematurely complete a writable Build task and an unverified write still requires a feature check");
+        Check(openedOnly.State == "Completed" && openedOnly.Activities.Any(a => a.Tool == "completion_check" && a.State == "Failed") && File.ReadAllText(Path.Combine(workspace, "completion-proof.txt")) == "implemented" && CodeCheckWords.ResultFor(openedOnly.Turns.Last(t => t.Role == "user").Acceptance, null, null, openedOnly.State, openedOnly.Detail, false, false, (1, 1, 0)) is var openedCard && !openedCard.Headline.Contains("Works") && !openedCard.CountLine.StartsWith("0"), "opening a file cannot prematurely complete a writable Build task; with no check that ran, the card never claims it works");
         var ask = store.New(workspace); ask.Mode = "ask"; ask.Permission = CodePermission.WorkspaceEdits;
         await new CodeEngine(store, new ScriptedModel(Tool("create_file", new { path = "ask-must-not-write.txt", content = "bad" }), Done("Ask is read-only.")), (_, _) => Task.FromResult(true), () => { }).Run(ask, "Explain the code.", default);
         Check(!File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")) && ask.Activities[0].State == "Denied", "Ask cannot write despite a stored workspace-edit permission");
@@ -563,8 +569,10 @@ try
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
     CheckWordsChecks.Run(Check);
+    ThreadFirstChecks.Run(root, Check);
     await TestProofChecks.Run(root, Check);
     ModelAbilityChecks.Run(root, Check);
+    ModelsPageChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
     await HarnessContractChecks.Run(root, Check);
     await SkillsToolsWebChecks.Run(root, Check);

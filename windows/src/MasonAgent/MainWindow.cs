@@ -1,4 +1,4 @@
-using Microsoft.UI.Xaml;
+﻿using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -8,8 +8,7 @@ namespace Mason;
 
 public sealed partial class MainWindow : Window
 {
-    readonly SelectorBar routeSwitcher = new() { VerticalAlignment = VerticalAlignment.Center };
-    bool routeSyncing;
+    Border? stripFrame;
 
     readonly Grid root = new() { RequestedTheme = ElementTheme.Default };
     readonly NavigationView nav = new()
@@ -52,19 +51,23 @@ public sealed partial class MainWindow : Window
         Fluent.ReducedMotion = () => preferences.ReducedMotion;
         RestorePlacement(); TrackPlacement();
 
-        // Title bar above, sidebar and pages below; Mica shows through both except where the page paper sits.
-        root.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        // docs/design/thread-first.md §1: a 40 px title bar, then the sidebar beside the page in the centre.
         root.RowDefinitions.Add(new() { Height = GridLength.Auto });
         root.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
         BrandControl(nav);
         ApplyShellSurface();
         root.Children.Add(BuildTitleBar(BrandHeader()));
+        var titleLine = new Border { Style = Token("MasonTitleBarLine") }; root.Children.Add(titleLine);
         ApplyWindowTheme(); root.ActualThemeChanged += (_, _) => ApplyWindowTheme();
         brandSystemColors.ColorValuesChanged += (_, _) => DispatcherQueue.TryEnqueue(ApplyWindowTheme);
         Fluent.FollowContrast(root, ApplyWindowTheme);
-        Grid.SetRow(nav, 2); root.Children.Add(nav);
-        // A newer release, when there is one, shows under the title bar (row 1).
-        StartUpdateNotice(1);
+        var body = new Grid();
+        body.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        body.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(nav, 1); body.Children.Add(nav);
+        Grid.SetRow(body, 1); root.Children.Add(body);
+        // The update check still runs once a day; the update card at the foot of the sidebar shows what it finds.
+        _ = CheckForUpdates();
         pages["Code"] = BuildCodeWorkspace();
         pages["Chat"] = BuildChatWorkspace();
         var endpoints = BuildAiConnections();
@@ -72,6 +75,11 @@ public sealed partial class MainWindow : Window
         var resources = BuildModelLibrary(endpoints);
         selectResources = index => selectModelView?.Invoke(index == 2 ? 5 : 0);
         pages["Models and connections"] = resources;
+        pages["Settings"] = BuildSettingsPage();
+        // The session page runs edge to edge under its own 48 px header; the other pages keep their margins.
+        foreach (var (name, view) in pages) if (name is "Chat" or "Models and connections") view.Margin = new Thickness(24, 16, 24, 12);
+        body.Children.Add(BuildSidebar());
+        Grid.SetRowSpan(BuildSearchPalette(), 2); root.Children.Add(paletteLayer);
         // "Use for coding" in the model library opens Code with that model selected;
         // "Open in chat" goes through openNativeChat, which the Chat page owns.
         openCodeWithModel = id => { Navigate("Code"); selectCodingModel?.Invoke(id); };
@@ -86,7 +94,7 @@ public sealed partial class MainWindow : Window
             return new CodeSearchModels(embeddings, Key(embeddings), reranker, reranker == null ? "" : Key(reranker));
         });
 
-        var content = new Grid { Padding = new Thickness(24, 16, 24, 12) };
+        var content = new Grid();
         // Lifted cards and the floating composers cast their shadow onto this empty layer behind the pages
         // (a ThemeShadow receiver may not contain the element that casts it).
         var shadowLayer = new Grid(); content.Children.Add(shadowLayer); Fluent.AddShadowReceiver(shadowLayer);
@@ -97,6 +105,8 @@ public sealed partial class MainWindow : Window
 
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.Escape, VirtualKeyModifiers.None, () => { codeOperation?.Cancel(); aiOperation?.Cancel(); }));
         root.KeyboardAccelerators.Add(Shortcut(VirtualKey.K, VirtualKeyModifiers.Control, FocusTitleSearch));
+        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleSidebar));
+        root.KeyboardAccelerators.Add(Shortcut(VirtualKey.N, VirtualKeyModifiers.Control, () => newCodeSession?.Invoke(null)));
         AppWindow.Closing += async (_, e) =>
         {
             if(codeOperation != null || aiOperation != null || modelScanBusy?.Invoke() == true)
@@ -118,42 +128,8 @@ public sealed partial class MainWindow : Window
 
     Action<Guid>? openCodeWithModel;
 
-    static readonly (string Route, string Label, string Glyph)[] Routes = [("Code", "Code", "\uE943"), ("Chat", "Chat", "\uE8BD"), ("Models and connections", "Models", "\uE964")];
-
-    /// <summary>Code, Chat and Models as peer sections in the title bar (SelectorBar, Windows 11 pattern for 2–5 peers).</summary>
-    FrameworkElement BuildRouteSwitcher()
-    {
-        foreach (var (route, label, glyph) in Routes)
-            routeSwitcher.Items.Add(new SelectorBarItem { Text = label, Icon = new FontIcon { Glyph = glyph }, Tag = route });
-        routeSwitcher.SelectionChanged += (_, _) => { if (!routeSyncing && routeSwitcher.SelectedItem?.Tag is string route) Navigate(route); };
-        AutomationProperties.SetName(routeSwitcher, "Workspace");
-        return routeSwitcher;
-    }
-
-    /// <summary>Settings from the gear in the title bar: Appearance and motion, then General.</summary>
-    FrameworkElement BuildAppSettingsButton()
-    {
-        var panel = new StackPanel { Spacing = 8, MinWidth = 280 };
-        panel.Children.Add(new TextBlock { Text = "Appearance", Style = Token("MasonBodyStrong") });
-        panel.Children.Add(Muted("Theme", 12));
-        panel.Children.Add(BuildThemeFamilyPicker(panel));
-        panel.Children.Add(Muted("Mode", 12));
-        panel.Children.Add(BuildThemeSwitch());
-        var motion = new ToggleSwitch { Header = "Reduce motion", IsOn = preferences.ReducedMotion };
-        motion.Toggled += async (_, _) =>
-        {
-            try { preferences = preferences with { ReducedMotion = motion.IsOn }; Store.Write("appearance.json", preferences); }
-            catch (Exception error) { await Notice("Appearance could not be saved", error.Message); }
-        };
-        panel.Children.Add(motion);
-        panel.Children.Add(GeneralSettings());
-        var button = SubtleIconButton("\uE713", "Settings", (_, _) => { });
-        button.Flyout = new Flyout { Content = panel, Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-        appearanceButton = button; appearancePanel = panel;
-        return button;
-    }
-
-    /// <summary>Content area above a slim status strip: window status on the left, page context on the right.</summary>
+    /// <summary>Content area above a slim status strip: window status on the left, page context on the right. The session
+    /// page has no strip (thread-first.md removes it); its header and result cards carry the state.</summary>
     FrameworkElement BuildShell(FrameworkElement content)
     {
         status.MaxLines = pageContext.MaxLines = 1;
@@ -163,7 +139,7 @@ public sealed partial class MainWindow : Window
         AutomationProperties.SetName(status, "Status");
         AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         // Long errors are trimmed in the strip; the tooltip carries the full text.
-        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ToolTipService.SetToolTip(status, status.Text));
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { ToolTipService.SetToolTip(status, status.Text); ShowStrip(); });
         pageContext.MaxWidth = 420;
 
         var strip = new Grid { ColumnSpacing = 16, Padding = new Thickness(20, 6, 20, 6) };
@@ -173,7 +149,7 @@ public sealed partial class MainWindow : Window
         status.TextWrapping = pageContext.TextWrapping = TextWrapping.NoWrap;
         strip.Children.Add(status);
         Grid.SetColumn(pageContext, 1); strip.Children.Add(pageContext);
-        var stripFrame = new Border { Child = strip, Style = Token("MasonStatusStrip") };
+        stripFrame = new Border { Child = strip, Style = Token("MasonStatusStrip") };
 
         var shell = new Grid();
         shell.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
@@ -215,11 +191,21 @@ public sealed partial class MainWindow : Window
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
         if(name == "Models and connections") refreshModelLibrary?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
-        // The right side of the status strip belongs to the Code page (project, branch, save state).
-        pageContext.Visibility = name == "Code" ? Visibility.Visible : Visibility.Collapsed;
+        pageContext.Visibility = Visibility.Collapsed;
+        ShowStrip();
+        if (changed) RefreshSidebar();
         // A model row's Code or Chat button hands off to its page (connected animation); otherwise the page
         // enters the way navigation moved, like the stacked pages of Windows Settings.
         if (changed && !Fluent.Connect("workspace-card", pages[name])) Fluent.PageIn(pages[name], MotionFor(from, name));
+    }
+
+    /// <summary>thread-first.md §1 removes the status strip: it shows on Chat and Models only while it has something to
+    /// say (an error or a step in progress), never the idle "Ready".</summary>
+    void ShowStrip()
+    {
+        if (stripFrame == null) return;
+        bool idle = string.IsNullOrWhiteSpace(status.Text) || status.Text.Trim() is "Ready" or "Ready.";
+        stripFrame.Visibility = currentRoute is "Code" or "Settings" || idle ? Visibility.Collapsed : Visibility.Visible;
     }
 
     void Navigate(string name)
@@ -227,8 +213,5 @@ public sealed partial class MainWindow : Window
         if(name is "Models" or "AI connections") { selectResources?.Invoke(name == "AI connections" ? 2 : 0); name = "Models and connections"; }
         if(!pages.ContainsKey(name)) return;
         ShowPage(name);
-        routeSyncing = true;
-        routeSwitcher.SelectedItem = routeSwitcher.Items.FirstOrDefault(i => (string)i.Tag == name);
-        routeSyncing = false;
     }
 }

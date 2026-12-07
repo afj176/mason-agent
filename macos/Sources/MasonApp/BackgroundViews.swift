@@ -19,7 +19,7 @@ func backgroundTone(_ pill: String) -> Color {
 struct BackgroundPill: View {
     let text: String
     var body: some View {
-        Text(text).font(.caption).fontWeight(.semibold).lineLimit(1).fixedSize()
+        Text(text).font(.system(size: 11)).fontWeight(.semibold).lineLimit(1).fixedSize()
             .padding(.horizontal, 7).padding(.vertical, 2)
             .foregroundStyle(backgroundTone(text))
             .background(backgroundTone(text).opacity(0.16), in: Capsule())
@@ -66,7 +66,7 @@ struct BackgroundRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(task.name).lineLimit(1)
                 Text(BackgroundTasks.stateLine(task, status, outcome: BackgroundTasks.outcome(task.id, home: model.dataHome)))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 4)
             if let approval = status.approval {
@@ -110,11 +110,11 @@ struct BackgroundDoneCard: View {
             if let run {
                 let outcome = BackgroundTasks.outcome(id, home: model.dataHome)
                 HStack(alignment: .firstTextBaseline) {
-                    Text(run.task.title + (BackgroundTasks.pill(run.status) == "Done" ? " is done" : "")).font(.title3).fontWeight(.semibold).lineLimit(2)
+                    Text(run.task.title + (BackgroundTasks.pill(run.status) == "Done" ? " is done" : "")).font(.system(size: 14)).fontWeight(.semibold).lineLimit(2)
                     Spacer()
                     BackgroundPill(text: BackgroundTasks.pill(run.status))
                 }
-                Text(BackgroundTasks.doneHeader(run.task, run.status)).font(.callout).foregroundStyle(Brand.muted)
+                Text(BackgroundTasks.doneHeader(run.task, run.status)).font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 if loading {
                     ProgressView().controlSize(.small)
                 } else if !files.isEmpty {
@@ -130,7 +130,7 @@ struct BackgroundDoneCard: View {
                                         Text("\(file.hunks) hunk\(file.hunks == 1 ? "" : "s")").foregroundStyle(Brand.muted)
                                         if outcome.applied.contains(file.path) { Text("applied").foregroundStyle(Brand.muted) }
                                     }
-                                    .font(.callout.monospacedDigit())
+                                    .font(.system(size: Size.ui).monospacedDigit())
                                 }
                                 .toggleStyle(.checkbox)
                             }
@@ -138,7 +138,7 @@ struct BackgroundDoneCard: View {
                     }
                     .frame(maxHeight: 280)
                 }
-                if let said { Text(said).font(.callout).foregroundStyle(Brand.ink).textSelection(.enabled) }
+                if let said { Text(said).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).textSelection(.enabled) }
                 HStack {
                     Button("Discard", role: .destructive) { confirmDiscard = true }
                         .disabled(run.task.branch == nil || outcome.discarded || run.status.active || busy)
@@ -224,11 +224,11 @@ struct BackgroundApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(BackgroundTasks.needsOK, systemImage: "hand.raised.fill").font(.headline)
-            Text(approval.title).font(.system(.body, design: .monospaced)).textSelection(.enabled).lineLimit(6)
+            Label(BackgroundTasks.needsOK, systemImage: "hand.raised.fill").font(.system(size: Size.ui, weight: .semibold))
+            Text(approval.title).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(6)
             if !approval.detail.isEmpty {
                 ScrollView {
-                    Text(approval.detail).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(approval.detail).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
                 .frame(maxHeight: 160)

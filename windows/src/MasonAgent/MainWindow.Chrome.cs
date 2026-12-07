@@ -1,4 +1,4 @@
-using Mason.Code;
+﻿using Mason.Code;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -48,16 +48,18 @@ public sealed partial class MainWindow
     /// </summary>
     FrameworkElement BuildTitleBar(FrameworkElement brand)
     {
+        // thread-first.md §1: 40 px; the 20 px icon and "Mason Agent", a gap, the model chip, then the caption buttons.
         ExtendsContentIntoTitleBar = true;
-        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
+        AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Standard;
+        titleModel.MinHeight = 0; titleModel.Height = 26; titleModel.Padding = new Thickness(10, 0, 10, 0); titleModel.CornerRadius = new CornerRadius(6);
+        titleModel.FontSize = 12; titleModel.Margin = new Thickness(0, 0, 6, 0);
         titleBar = new TitleBar
         {
             IsBackButtonVisible = false,
             IsPaneToggleButtonVisible = false,
-            LeftHeader = Row(brand, BuildRouteSwitcher()),
-            Content = BrandControl(titleSearch),
-            RightHeader = Row(titleModel, BuildAppSettingsButton()),
-            Height = 48
+            LeftHeader = brand,
+            RightHeader = titleModel,
+            Height = 40
         };
         SetTitleBar(titleBar);
 
@@ -92,6 +94,8 @@ public sealed partial class MainWindow
             new("", "Chat", "Page", () => Navigate("Chat")),
             new("", "Models", "Page", () => Navigate("Models")),
             new("", "Connections", "Page", () => Navigate("AI connections")),
+            new("", "Settings", "Page", () => Navigate("Settings")),
+            new("", "New session", "Command", () => newCodeSession?.Invoke(null)),
             new("", "New chat", "Command", () => { Navigate("Chat"); newNativeChat?.Invoke(); }),
             new("", "Add project", "Command", () => { Navigate("Code"); _ = addCodeProject?.Invoke(); })
         };
@@ -116,14 +120,16 @@ public sealed partial class MainWindow
     bool titleSearchClosing;
 
     /// <summary>
-    /// Clears and closes the title bar search and hands focus back to the workspace switcher, so the
-    /// list cannot linger and a command that opens a dialog does not fight the popup.
+    /// Clears and closes the search palette and hands focus back to the page, so the list cannot linger and a
+    /// command that opens a dialog does not fight the popup.
     /// </summary>
     void CloseTitleSearch()
     {
         titleSearchClosing = true;
         titleSearch.Text = ""; titleSearch.ItemsSource = null; titleSearch.IsSuggestionListOpen = false;
-        routeSwitcher.Focus(FocusState.Programmatic);
+        paletteLayer.Visibility = Visibility.Collapsed;
+        if (pages.TryGetValue(currentRoute, out var page) && page is Control control) control.Focus(FocusState.Programmatic);
+        else sidebar.Focus(FocusState.Programmatic);
         DispatcherQueue.TryEnqueue(() => { titleSearch.IsSuggestionListOpen = false; titleSearchClosing = false; });
     }
 
@@ -136,48 +142,8 @@ public sealed partial class MainWindow
             .Take(40).ToList();
     }
 
-    /// <summary>Ctrl+K lands in the title bar search.</summary>
-    void FocusTitleSearch() => titleSearch.Focus(FocusState.Keyboard);
-
-    /// <summary>
-    /// The model Mason is serving rides in the title bar, so it stays in view on every page. It is a live
-    /// observation of the managed servers, and a way to the Models page where they are started and stopped.
-    /// </summary>
-    void BuildTitleModel()
-    {
-        AutomationProperties.SetName(titleModel, "Running models");
-        titleModel.Click += (_, _) => Navigate("Models");
-        void Theme()
-        {
-            if (BrandHighContrast) { titleModel.ClearValue(Control.BackgroundProperty); titleModel.ClearValue(Control.BorderBrushProperty); titleModelShown = ""; UpdateTitleModel(); return; }
-            bool dark = root.ActualTheme == ElementTheme.Dark;
-            titleModel.Background = new SolidColorBrush(dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(150, 255, 255, 255));
-            titleModel.BorderBrush = new SolidColorBrush(BrandLine(dark));
-            titleModelShown = ""; UpdateTitleModel();
-        }
-        root.ActualThemeChanged += (_, _) => Theme();
-        Theme();
-        titleModelTimer.Tick += (_, _) => UpdateTitleModel();
-        titleModelTimer.Start();
-        Closed += (_, _) => titleModelTimer.Stop();
-    }
-
-    void UpdateTitleModel()
-    {
-        var live = modelServing.Running.Where(s => s.Owner.IsRunning).ToArray();
-        string text = live.Length switch { 0 => "No model running", 1 => live[0].Profile.DisplayName, _ => $"{live.Length} models running" };
-        string key = text + "|" + root.ActualTheme;
-        if (key == titleModelShown) return;
-        titleModelShown = key;
-        var dot = new Ellipse { Style = Token(live.Length > 0 ? "MasonDotSuccess" : "MasonDotNeutral"), VerticalAlignment = VerticalAlignment.Center };
-        var label = new TextBlock { Text = text, Style = Token(live.Length > 0 ? "MasonCaption" : "MasonCaptionSecondary"), TextWrapping = TextWrapping.NoWrap, MaxWidth = 220, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        content.Children.Add(dot); content.Children.Add(label);
-        titleModel.Content = content;
-        ToolTipService.SetToolTip(titleModel, live.Length == 0 ? "No managed model is running. Select to open Models." : string.Join("\n", live.Select(s => s.Profile.DisplayName + " · " + s.Profile.Endpoint)) + "\nSelect to open Models.");
-        AutomationProperties.SetName(titleModel, live.Length == 0 ? "No model running. Open Models" : text + " running. Open Models");
-        Fluent.Appear(content, 4);
-    }
+    /// <summary>Ctrl+K opens the search palette.</summary>
+    void FocusTitleSearch() => OpenSearchPalette();
 
     readonly BrandBackdrop backdrop = new();
 
@@ -215,14 +181,15 @@ public sealed partial class MainWindow
         // Mica shows through the pane and title bar. The content area keeps NavigationView's own layer
         // (LayerFillColorDefaultBrush over Mica, CardStroke edge, 8 px corner where it meets the pane).
         nav.Resources["NavigationViewDefaultPaneBackground"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        nav.Resources["NavigationViewContentGridBorderThickness"] = new Thickness(1, 1, 0, 0);
-        nav.Resources["NavigationViewContentGridCornerRadius"] = new CornerRadius(8, 0, 0, 0);
+        // The sidebar draws its own edge beside the page, so the content layer is flat (thread-first.md §1).
+        nav.Resources["NavigationViewContentGridBorderThickness"] = new Thickness(0);
+        nav.Resources["NavigationViewContentGridCornerRadius"] = new CornerRadius(0);
     }
 
     /// <summary>Which way a page enters: moving down the navigation it rises from below, moving up it settles from above.</summary>
     Fluent.PageMotion MotionFor(string from, string to)
     {
-        var order = new List<string> { "Code", "Chat", "Models and connections" };
+        var order = new List<string> { "Code", "Chat", "Models and connections", "Settings" };
         int a = order.IndexOf(from), b = order.IndexOf(to);
         return a >= 0 && b >= 0 && b < a ? Fluent.PageMotion.EntranceFromAbove : Fluent.PageMotion.Entrance;
     }

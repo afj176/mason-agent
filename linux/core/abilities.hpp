@@ -85,7 +85,7 @@ std::string card_specialty(const DeclaredAbilities& declared);
 /// What a model is for in a list row: its card's specialty when it has one ("OCR · reads images"), else the file's own role label.
 std::string role_label(const LocalModel& model, const DeclaredAbilities& declared);
 
-/// "262K", "1M": a context size in thousands of tokens.
+/// "256K", "1M": a context size in binary thousands of tokens (262,144 is 256K), as every context size is shown.
 std::string context_words(int64_t tokens);
 /// "27.3B", "494M".
 std::string parameter_words(int64_t parameters);
@@ -133,6 +133,9 @@ struct ModelRecord {
     std::map<std::string, ToolTally> tools;  ///< by family: read, search, edit, command, page, desktop, web, other
     std::map<std::string, int> caught;        ///< by ledger kind
     std::map<int, ContextRecord> contexts;    ///< by context size in tokens
+    /// Mason's coding test (docs/design/models-page.md), kept as jobs.test: {"runs", "finished", "seconds", "toolsRight",
+    /// "toolsWrong", "toolsFixed", "passing", "of", "tokensPerSecond", "at"}. Null when the model was never tested.
+    json test = nullptr;
     std::string updated;
     int caught_total() const;
 };

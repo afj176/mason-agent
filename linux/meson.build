@@ -22,16 +22,21 @@ endif
 
 core_sources = files(
   'core/util.cpp', 'core/workspace.cpp', 'core/session.cpp', 'core/model.cpp',
-  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/acceptance.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/project_tests.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/derived.cpp', 'core/check_words.cpp', 'core/test_reports.cpp', 'core/test_proof.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp',
+  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/acceptance.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/project_tests.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/derived.cpp', 'core/check_words.cpp', 'core/test_reports.cpp', 'core/test_proof.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp', 'core/models_view.cpp', 'core/model_test.cpp', 'core/keep.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
-core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11], cpp_args: core_args + [version_define])
+shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() / '..' / 'shared') + '"'
+core = static_library('masoncore', core_sources, dependencies: [curl, json, threads, atspi, gobject, x11], cpp_args: core_args + [version_define, shared_source_define])
 core_dep = declare_dependency(link_with: core, include_directories: include_directories('core'), dependencies: [curl, json, threads, atspi, gobject, x11])
 
 executable('mason', files('cli/main.cpp'), dependencies: core_dep, cpp_args: version_define, install: true)
 
 # The Python program that serves Transformers weights, and the list of architectures it accepts.
 install_data('../windows/scripts/Serve-Transformers.py', '../windows/scripts/ModelAdapters.json', install_dir: get_option('datadir') / 'mason-agent' / 'transformers')
+
+# Mason's model coding test: the same fixture on every platform (shared/model-test), found beside the program.
+install_data('../shared/model-test/app.js', '../shared/model-test/index.html', '../shared/model-test/mason.acceptance.json', '../shared/model-test/request.txt', '../shared/model-test/style.css',
+  install_dir: get_option('datadir') / 'mason-agent' / 'model-test')
 
 # Jedi and the TypeScript compiler for inspect_symbol. packaging/prepare-language-tools.sh fetches the pinned
 # versions into linux/language-tools; without that folder the tool is simply not offered.
@@ -55,7 +60,7 @@ if get_option('app')
   app_args = webkit.found() ? ['-DMASON_HAVE_WEBKIT'] : []
   gnome = import('gnome')
   app_resources = gnome.compile_resources('mason-resources', 'app/mason.gresource.xml', source_dir: ['packaging', '../windows/src/MasonAgent/Assets'])
-  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/model_detail.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/activity_panel.cpp', 'app/access_tools.cpp', 'app/checks_card.cpp')
+  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_library.cpp', 'app/models_discover.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/activity_panel.cpp', 'app/access_tools.cpp', 'app/checks_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp')
   executable('mason-agent', app_sources, app_resources, dependencies: [core_dep, gtkmm, adwaita, webkit], cpp_args: app_args, install: true)
   install_data('packaging/site.masonagent.MasonAgent.desktop', install_dir: get_option('datadir') / 'applications')
   install_data('packaging/site.masonagent.MasonAgent.metainfo.xml', install_dir: get_option('datadir') / 'metainfo')

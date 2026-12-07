@@ -50,7 +50,7 @@ public sealed partial class MainWindow
                 body.Children.Add(Text((checkpoint == active ? "Current checkpoint" : "Retained checkpoint") + " · " + checkpoint.At.LocalDateTime.ToString("g"), 17));
                 body.Children.Add(CodeNote($"{checkpoint.BeforeTokens?.ToString("N0") ?? "Unmeasured"} → {checkpoint.AfterTokens:N0} / {checkpoint.ContextTokens:N0} tokens · {checkpoint.ThroughMessages} source messages · {checkpoint.Batches} digest " + (checkpoint.Batches == 1 ? "batch" : "batches")));
                 if (checkpoint == active) body.Children.Add(CodeNote($"These notes cover the older prefix. {session.Messages.Count - checkpoint.ThroughMessages} newer messages remain verbatim after it and may resolve open work listed below."));
-                body.Children.Add(CodeNote("Model: " + checkpoint.Model + "\nSource SHA-256: " + checkpoint.SourceHash));
+                body.Children.Add(CodeNote("Model: " + checkpoint.Model));
                 body.Children.Add(CodeMarkdown(checkpoint.Summary));
                 if (checkpoint == active)
                 {

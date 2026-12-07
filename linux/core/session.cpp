@@ -286,6 +286,9 @@ json to_json(const Session& session) {
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
         if (turn.compactions > 0) saved["compactions"] = turn.compactions;
         if (turn.peak_prompt_tokens > 0) saved["peakPromptTokens"] = turn.peak_prompt_tokens;
+        if (!turn.started.empty()) saved["started"] = turn.started;
+        if (!turn.finished.empty()) saved["finished"] = turn.finished;
+        if (!turn.looked_right.empty()) saved["lookedRight"] = turn.looked_right;
         turns.push_back(std::move(saved));
     }
     json result = {{"version", 1}, {"id", session.id}, {"title", session.title}, {"workspace", session.workspace},
@@ -326,6 +329,12 @@ json to_json(const Session& session) {
         for (const ChatMessage& message : session.archived) result["archived"].push_back(message_json(message));
     }
     if (!session.project.empty()) result["project"] = session.project;
+    if (!session.changes_mode.empty()) result["changesMode"] = session.changes_mode;
+    if (session.commit_after_run) result["commitAfterRun"] = *session.commit_after_run;
+    if (!session.decisions.empty()) {
+        result["decisions"] = json::array();
+        for (const FileDecision& item : session.decisions) result["decisions"].push_back({{"path", item.path}, {"state", item.state}, {"version", item.version}});
+    }
     return result;
 }
 
@@ -348,6 +357,11 @@ Session session_from_json(const json& value) {
     session.reasoning = value.value("reasoning", "");
     session.compactions = value.value("compactions", 0);
     session.automatic_compaction = value.value("automaticCompaction", true);
+    session.changes_mode = value.value("changesMode", "");
+    if (value.contains("commitAfterRun") && value["commitAfterRun"].is_boolean()) session.commit_after_run = value["commitAfterRun"].get<bool>();
+    for (const json& item : value.value("decisions", json::array())) {
+        if (item.is_object()) session.decisions.push_back({item.value("path", ""), item.value("state", ""), item.value("version", "")});
+    }
     session.caught = caught_from_json(value.value("caught", json::array()));
     if (value.contains("tokensPerSecond") && value["tokensPerSecond"].is_number()) session.tokens_per_second = value["tokensPerSecond"].get<double>();
     for (const json& item : value.value("pendingInput", json::array())) {
@@ -401,6 +415,9 @@ Session session_from_json(const json& value) {
         turn.steps_saved = item.value("stepsSaved", 0);
         turn.compactions = item.value("compactions", 0);
         turn.peak_prompt_tokens = item.value("peakPromptTokens", 0);
+        turn.started = item.value("started", "");
+        turn.finished = item.value("finished", "");
+        turn.looked_right = item.value("lookedRight", std::vector<std::string>{});
         if (item.contains("verification") && item["verification"].is_object()) {
             const json& saved = item["verification"];
             Verification receipt;

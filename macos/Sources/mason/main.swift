@@ -139,7 +139,12 @@ final class CLI {
                 guard let latest = mine.first(where: { !$0.turns.isEmpty }) else { throw MasonError("No saved session to resume in this folder.") }
                 session = latest
             } else {
-                session = try mine.first(where: { $0.turns.isEmpty && $0.background == nil }) ?? store.create(workspace: workspace.root.path)
+                if let empty = mine.first(where: { $0.turns.isEmpty && $0.background == nil }) { session = empty }
+                else {
+                    session = try store.create(workspace: workspace.root.path)
+                    ChangesDefaults.load().apply(to: &session)
+                    try store.save(session)
+                }
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let chosen = ["auto": Permission.auto, "edits": .workspaceEdits, "review": .reviewEdits, "read-only": .readOnly].first(where: { flags.contains($0.key) })?.value { cli.setPermission(chosen) }
@@ -172,8 +177,15 @@ final class CLI {
         banner(resumed: resumed)
         // A newer release the last check found; the cache is refreshed in the background, at most once a day.
         if let release = UpdateCheck.available(UpdateCheck.load(home: home)) { Term.line(Term.paint(Term.dim, "  " + UpdateCheck.cliLine(release))) }
+        // A newer llama.cpp for the build Mason manages, from the last daily check.
+        if let runtime = LlamaRuntime.find(), let release = RuntimeCheck.notice(RuntimeCheck.load(home: home), runtime: runtime), let current = LlamaRuntime.build(at: runtime) {
+            Term.line(Term.paint(Term.dim, "  " + RuntimeCheck.cliLine(release, current: current)))
+        }
         let updateHome = home
-        Task.detached { await UpdateCheck.refresh(home: updateHome) }
+        Task.detached {
+            await UpdateCheck.refresh(home: updateHome)
+            await RuntimeCheck.refresh(home: updateHome)
+        }
         if endpoint == nil { await firstRun() }
         while true {
             guard let input = readRequest() else { Term.line(); return }
@@ -238,6 +250,41 @@ final class CLI {
                 Term.line(line.isEmpty ? "" : "  " + line)
             }
         }
+    }
+
+    /// The result card as text: the headline in its state's colour with the files at the right, the count line, then
+    /// one line per row with ✓ / ✗ / ◌, and Expected / Saw under a failure.
+    static func resultCard(_ card: RunCard) {
+        let color: String
+        switch card.state {
+        case .failed: color = Term.red
+        case .couldntCheck: color = Term.yellow
+        case .nothingChanged: color = Term.dim
+        default: color = Term.green
+        }
+        Term.line("  " + Term.paint(Term.bold + color, card.headline) + (card.filesText.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + card.filesText)))
+        if !card.countLine.isEmpty { Term.line("  " + Term.paint(Term.dim, card.countLine)) }
+        for row in card.rows {
+            let mark = row.mark == .checked ? Term.paint(Term.green, "✓") : row.mark == .failed ? Term.paint(Term.red, "✗") : Term.paint(Term.dim, "◌")
+            let how = row.how.isEmpty ? (row.mark == .toTry ? "for you to try" : "") : row.how
+            Term.line("    \(mark) " + Term.clip(row.what, max(20, Term.width - 30)) + (how.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + how)))
+            if let expected = row.expected { Term.line(Term.paint(Term.dim, "        Expected  ") + expected) }
+            if let saw = row.saw { Term.line(Term.paint(Term.dim, "        Saw       ") + saw) }
+        }
+        let actions = card.actions.filter { $0 != .openPreview }.map { action -> String in
+            switch action {
+            case .seeChanges, .reviewChanges, .reviewAnyway: return "/diff"
+            case .undoRun: return "/undo"
+            case .keepAll: return "/keep all"
+            case .undoAll: return "/undo all"
+            case .commit: return "/deliver"
+            case .fixIt: return "say what to fix"
+            case .openPreview: return ""
+            }
+        }
+        var seen = Set<String>()
+        let unique = actions.filter { seen.insert($0).inserted }
+        if !unique.isEmpty { Term.line(Term.paint(Term.dim, "  " + unique.joined(separator: " · "))) }
     }
 
     static func checksColor(_ tone: CheckWords.Tone) -> String {
@@ -538,6 +585,13 @@ final class CLI {
             Term.line()
             for line in Term.markdown(answer) { Term.line("  " + line) }
         }
+        if let turn, !turn.changes.isEmpty || !RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes).rows.isEmpty {
+            // The run's result card in words (docs/design/thread-first.md §4): headline, count line, then the rows.
+            let card = RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes)
+            Term.line()
+            Term.line(Term.paint(Term.dim, "  " + WorkLine.text(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)))))
+            CLI.resultCard(card)
+        }
         if let changes = turn?.changes, !changes.isEmpty {
             Term.line()
             for change in changes.prefix(30) {
@@ -547,25 +601,7 @@ final class CLI {
                 let counts = Diff.counts(before: change.before, after: change.deleted ? "" : change.after)
                 Term.line("  \(mark) \(change.path)  \(Term.paint(Term.green, "+\(counts.added)")) \(Term.paint(Term.red, "−\(counts.removed)"))\(source)")
             }
-            Term.line(Term.paint(Term.dim, "  /diff shows the changes · /undo puts the files back"))
-        }
-        if turn?.checks != nil || turn?.testProof != nil {
-            // What Mason found when it ran the checks it worked out from the request and the project's tests, in the
-            // checks card's words.
-            let card = CheckWords.build(turn?.checks, proof: turn?.testProof, state: CheckWords.state(of: session), detail: session.detail, running: false)
-            Term.line()
-            CLI.checksCard(card, caught: turn?.caught?.count ?? 0)
-        }
-        if let receipt = turn?.verification {
-            // What Mason found when it ran the project's verify workflow itself.
-            let good = receipt.verdict == .passed || receipt.verdict == .fixed
-            let quiet = receipt.verdict == .notRun || receipt.verdict == .failingBefore
-            Term.line()
-            Term.line("  " + Term.paint(good ? Term.green : quiet ? Term.yellow : Term.red, (good ? "✓ " : quiet ? "· " : "✗ ") + "Verified by Mason: " + receipt.summary)
-                      + (receipt.repairs > 0 ? Term.paint(Term.dim, "  ·  after \(receipt.repairs) repair\(receipt.repairs == 1 ? "" : "s")") : ""))
-            if !good {
-                for line in receipt.output.split(separator: "\n").suffix(receipt.verdict == .notRun ? 2 : 6) { Term.line(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
-            }
+            Term.line(Term.paint(Term.dim, session.changes == .review ? "  /diff shows the changes · /keep FILE|all · /undo FILE|all · /undo puts the whole run back" : "  /diff shows the changes · /undo puts the whole run back"))
         }
         Term.line()
         // How the request ended, from the one table of endings. A session saved before endings existed shows its state.
@@ -771,7 +807,39 @@ final class CLI {
                 if !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  The macOS sandbox is not available here, so commands will be refused in Auto.")) }
             }
         case "/status": status()
+        case "/changes" where ["ask", "review", "keep"].contains(rest.lowercased()):
+            // When Mason changes files (docs/design/thread-first.md §5).
+            ChangesMode.apply(ChangesMode(rawValue: rest.lowercased()) ?? .review, to: &session)
+            try store.save(session)
+            Term.line(Term.paint(Term.dim, "  " + session.changes.title + ": " + session.changes.detail))
+        case "/changes" where rest.lowercased().hasPrefix("commit"):
+            let word = rest.lowercased().split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            guard ["on", "off"].contains(word) else { throw MasonError("Use /changes commit on or /changes commit off.") }
+            session.commitAfterRun = word == "on" ? true : nil
+            try store.save(session)
+            Term.line(Term.paint(Term.dim, word == "on" ? "  Also commit after each run: on. Each run's changes are committed when it ends." : "  Also commit after each run: off."))
+        case "/changes" where rest.isEmpty:
+            Term.line("  " + ChangesMode.menuTitle + ": " + Term.paint(Term.bold, session.changes.title) + Term.paint(Term.dim, "  ·  commit after each run " + (session.commitAfterRun == true ? "on" : "off")))
+            Term.line(Term.paint(Term.dim, "  /changes ask | review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
+            showKeeping()
         case "/diff", "/changes": diff(rest)
+        case "/keep":
+            // Keep(file) / KeepAll(): the change is decided; nothing on disk changes.
+            let outcome = rest.isEmpty || rest.lowercased() == "all" ? try Keeping.keepAll(&session, store: store) : try Keeping.keep(&session, path: try changedPath(rest), store: store)
+            Term.line(Term.paint(Term.green, "  ✓ ") + outcome.message)
+        case "/undo" where !rest.isEmpty && rest.lowercased() != "run":
+            // Undo(file), Undo all, or UndoPart(file, part) with a part number from /diff.
+            let words = rest.split(separator: " ").map(String.init)
+            let outcome: Keeping.Outcome
+            if rest.lowercased() == "all" { outcome = try Keeping.undoAll(&session, store: store) }
+            else if words.count >= 2, let number = Int(words[words.count - 1]) {
+                let path = try changedPath(words.dropLast().joined(separator: " "))
+                guard let file = Keeping.files(session, workspace: workspace).first(where: { $0.path == path }), !file.opaque else { throw MasonError("\(path) has no parts to undo. Use /undo \(path).") }
+                let parts = Keeping.hunks(before: file.before, current: file.current ?? "")
+                guard number >= 1, number <= parts.count else { throw MasonError("\(path) has \(parts.count) part\(parts.count == 1 ? "" : "s"). /diff \(path) numbers them.") }
+                outcome = try Keeping.undoPart(&session, path: path, hunk: parts[number - 1], store: store)
+            } else { outcome = try Keeping.undo(&session, path: try changedPath(rest), store: store) }
+            Term.line((outcome.conflicts.isEmpty ? Term.paint(Term.green, "  ✓ ") : Term.paint(Term.yellow, "  · ")) + outcome.message)
         case "/undo", "/redo":
             guard let result = try Agent.undoLatest(&session, store: store, redo: name == "/redo") else { Term.line(Term.paint(Term.dim, name == "/undo" ? "  Nothing to undo in this session." : "  Nothing to redo.")); break }
             Term.line(Term.paint(Term.green, "  ✓ \(result.restored.count) file\(result.restored.count == 1 ? "" : "s") \(name == "/undo" ? "put back" : "reapplied")") + (result.skipped.isEmpty ? "" : Term.paint(Term.yellow, "  ·  changed since, left alone: " + result.skipped.joined(separator: ", "))))
@@ -879,7 +947,12 @@ final class CLI {
             // Computer use and page checks by looking need a model that reads images.
             if case .set(let name, true) = ToolRows.parse(rest), ["browser", "desktop", "browser preview", "desktop windows"].contains(name.lowercased()) { try await adviseImages() }
         case "/update":
-            for line in await UpdateCheck.command(rest, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+            // /update install shows its download as one line that keeps changing.
+            let said = await UpdateCheck.command(rest, home: home, executable: Bundle.main.executableURL) { step in
+                if Term.tty { Term.redrawLine("  " + Term.paint(Term.dim, step)) } else { Term.line("  " + step) }
+            }
+            if Term.tty, rest.trimmingCharacters(in: .whitespaces).lowercased() == "install" { Term.finishLine("") }
+            for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/languages", "/language":
             if rest.hasPrefix("install") { Term.line("  Installing. This can take a few minutes.") }
             for line in try await LanguageServers.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -1008,6 +1081,10 @@ final class CLI {
             ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
+            ("/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"),
+            ("/changes commit on|off", "Also commit after each run"),
+            ("/keep FILE|all", "Keep a changed file, or every file still to decide. Nothing is final until you commit"),
+            ("/undo FILE [PART] · /undo all", "Put one file back as it was before this session, one part of it (numbered by /diff), or every file"),
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
@@ -1052,7 +1129,12 @@ final class CLI {
             ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
             ("/rules [revoke NUMBER]", "Saved always-allow rules for this project"),
             ("/model [number]", "List running model servers, or switch to one"),
-            ("/models", "List the models on this computer and what each is for"),
+            ("/models", "The model in use: its state, memory, what it can do, and the jobs"),
+            ("/models library [JOB]", "Every model here with its job, fit, your runs and size; JOB is code, pages, search or other"),
+            ("/models picks", "Three models sized to this Mac, and how yours do on Mason's coding test"),
+            ("/models test [NAME]", "Run Mason's coding test on the model in use, or load NAME first"),
+            ("/models connections", "Model servers running on this computer; /models connections add URL adds one"),
+            ("/models list", "List the models on this computer and choose one to start"),
             ("/models info NUMBER · all", "What a model declares, its jobs and track record here; list companion files too"),
             ("/models start NUMBER|NAME [SIZE] [cpu]", "Start a coding model here; without a size such as 16k, choose one in the picker"),
             ("/models stop", "Stop the model this session started"),
@@ -1061,9 +1143,9 @@ final class CLI {
             ("/models search TEXT", "Search Hugging Face"),
             ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
-            ("/models runtime", "Install or update llama.cpp"),
+            ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
             ("/status", "Session, model, permission and storage"),
-            ("/update [on|off]", "Check for a newer Mason release now, or switch the daily check on or off"),
+            ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
@@ -1158,6 +1240,29 @@ final class CLI {
         row("Stored in", store.folder.path)
     }
 
+    /// The changed file a /keep or /undo names: its path, or the one changed file whose path ends with the name.
+    func changedPath(_ name: String) throws -> String {
+        let files = Keeping.files(session, workspace: workspace).map(\.path)
+        let wanted = name.trimmingCharacters(in: .whitespaces)
+        if files.contains(wanted) { return wanted }
+        let matching = files.filter { $0.hasSuffix("/" + wanted) || ($0 as NSString).lastPathComponent == wanted }
+        guard matching.count == 1 else { throw MasonError(matching.isEmpty ? "This session did not change \(wanted). /changes lists what it changed." : "\(wanted) matches more than one changed file: " + matching.joined(separator: ", ")) }
+        return matching[0]
+    }
+
+    /// The session's changed files with what you decided: kept, undone or still to decide.
+    func showKeeping() {
+        let files = Keeping.files(session, workspace: workspace)
+        guard !files.isEmpty else { Term.line(Term.paint(Term.dim, "  This session has not changed any files.")); return }
+        Term.line()
+        for file in files {
+            let mark = file.state == .kept ? Term.paint(Term.green, "✓") : file.state == .undone ? Term.paint(Term.red, "↺") : Term.paint(Term.dim, "•")
+            let counts = file.state == .undone ? Term.paint(Term.dim, "undone") : file.state == .kept ? Term.paint(Term.dim, "kept") : Term.paint(Term.green, "+\(file.added)") + " " + Term.paint(Term.red, "−\(file.removed)")
+            Term.line("  \(mark) \(file.path)  " + counts)
+        }
+        Term.line(Term.paint(Term.dim, "  " + Keeping.tally(files)))
+    }
+
     func diff(_ filter: String) {
         var merged: [String: FileChange] = [:]; var order: [String] = []
         for turn in session.turns where !turn.undone {
@@ -1191,6 +1296,11 @@ final class CLI {
                 case .same: Term.line(number + "  " + text)
                 }
             }
+            // The parts of the file as it is now, numbered for /undo FILE PART.
+            if let file = Keeping.files(session, workspace: workspace).first(where: { $0.path == path }), file.state != .undone, let current = file.current {
+                let parts = Keeping.hunks(before: file.before, current: current)
+                if parts.count > 1 { Term.line(Term.paint(Term.dim, "  parts: " + parts.map { "\($0.index + 1) \($0.label)" }.joined(separator: "  ·  ") + "  ·  /undo \(path) PART")) }
+            }
             if budget <= 0 { Term.line(Term.paint(Term.dim, "  … more changes not shown. Use /diff PATH for one file.")); return }
         }
     }
@@ -1202,10 +1312,43 @@ final class CLI {
         var preferences = Preferences.load(); preferences.lastEndpoint = endpoint; preferences.save()
     }
 
-    /// A model that is already answering: the one used last, else the first local server found.
+    /// A model that is already answering: the one used last, else the first local server found. It counts only once its
+    /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
     func findRunningModel() async {
-        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model) { endpoint = last; endpointName = last.model; return }
-        if let first = await LocalServers.detect().first { use(first.endpoint, name: first.endpoint.model + " (\(first.name))") }
+        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
+        if let first = await LocalServers.detect().first, await ready(first.endpoint) { use(first.endpoint, name: first.endpoint.model + " (\(first.name))") }
+    }
+
+    /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
+    func ready(_ endpoint: ModelEndpoint) async -> Bool {
+        if await ModelReadiness.health(endpoint) == .loading { Term.line(Term.paint(Term.dim, "  Waiting for \(endpoint.model) to finish loading…")) }
+        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true); return true } catch { return false }
+    }
+
+    /// /models runtime: install the newest llama.cpp (and offer to reload a running model on it); /models runtime PATH
+    /// uses your own llama-server; /models runtime mason goes back to Mason's.
+    func runtimeCommand(_ argument: String) async throws {
+        if ["mason", "default"].contains(argument.lowercased()) {
+            try LlamaRuntime.choose(nil)
+            Term.line(Term.paint(Term.green, "  ✓ ") + "Using Mason's llama.cpp" + Term.paint(Term.dim, "  " + (LlamaRuntime.find() ?? "not installed yet · /models runtime installs it")))
+            return
+        }
+        if !argument.isEmpty {
+            try LlamaRuntime.choose(argument)
+            Term.line(Term.paint(Term.green, "  ✓ ") + "Using your llama-server" + Term.paint(Term.dim, "  \(LlamaRuntime.find() ?? argument) · /models runtime mason goes back to Mason's"))
+            return
+        }
+        let before = server
+        let oldRuntime = LlamaRuntime.find()
+        guard let path = try await installRuntime(force: true) else { return }
+        Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path))
+        if Preferences.load().llamaServer != nil { Term.line(Term.paint(Term.dim, "  Your chosen llama-server stays in use. /models runtime mason switches to this build.")); return }
+        // A model running on the old build is reloaded only when asked; the old build stays installed.
+        guard let running = before, running.isRunning, !running.model.transformers, let tag = LlamaRuntime.build(at: path) else { return }
+        guard confirm(RuntimeCheck.reloadQuestion(running.model.name, tag: tag)) else { Term.line(Term.paint(Term.dim, "  \(running.model.name) keeps running on the old build until you start it again.")); return }
+        if try await start(running.model, context: running.context, cpuOnly: serverCpu) == false, let oldRuntime {
+            Term.line(Term.paint(Term.dim, "  The old build is still installed. /models runtime \(oldRuntime) uses it."))
+        }
     }
 
     func chooseModel(_ rest: String) async throws {
@@ -1230,8 +1373,13 @@ final class CLI {
         let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
         let verb = parts.first?.lowercased() ?? "", argument = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         switch verb {
-        case "", "list": try await listModels()
+        case "": try await modelsSummary()
+        case "list": try await listModels()
         case "all": try await listModels(companions: true)
+        case "library": try await modelsLibrary(argument)
+        case "picks": try await modelsPicks()
+        case "test": try await modelsTest(argument)
+        case "connections": try await modelsConnections(argument)
         case "record", "info":
             if listed.isEmpty { listed = ModelLibrary.scan().filter { $0.role != .projector } }
             guard let number = Int(argument), number >= 1, number <= listed.count else { throw MasonError("Use /models \(verb) NUMBER. /models lists them.") }
@@ -1260,8 +1408,8 @@ final class CLI {
         case "search": try await search(argument)
         case "download": try await download(argument)
         case "setup": try await setup()
-        case "runtime": if let path = try await installRuntime(force: true) { Term.line(Term.paint(Term.green, "  ✓ llama.cpp is ready") + Term.paint(Term.dim, "  " + path)) }
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models all, info, start, stop, search, download, setup or runtime."))
+        case "runtime": try await runtimeCommand(argument)
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, setup or runtime."))
         }
     }
 
@@ -1638,6 +1786,25 @@ final class CLI {
             Term.line(Term.paint(Term.yellow, "  llama.cpp is not installed yet; it runs GGUF models."))
             runtime = try await installRuntime(force: false)
         }
+        // A build too old for the model's architecture: Mason's own can be updated first; the user's own cannot.
+        if let found = runtime, !model.transformers {
+            switch RuntimeGate.check(model, runtime: found) {
+            case .selectable: break
+            case .needsRuntime(let text):
+                Term.line(Term.paint(Term.yellow, "  \(model.name): \(text)"))
+                Term.line(Term.paint(Term.dim, "  \(RuntimeGate.updateAndLoad): install the newest llama.cpp, then start it."))
+                guard let installed = try await installRuntime(force: true) else { return false }
+                runtime = installed
+                if case .selectable = RuntimeGate.check(model, runtime: installed) {} else {
+                    Term.line(Term.paint(Term.red, "  ✗ ") + RuntimeGate.cannotRun(GgufArchitecture.architecture(at: model.path) ?? model.name))
+                    return false
+                }
+            case .ownRuntimeTooOld(let text):
+                Term.line(Term.paint(Term.yellow, "  \(model.name): \(text)"))
+                Term.line(Term.paint(Term.dim, "  \(RuntimeGate.releasePage): \(LlamaRuntime.releasesPage.absoluteString) · /models runtime mason uses Mason's own"))
+                return false
+            }
+        }
         guard let runtime else { return false }
         server?.stop(); server = nil; serverEstimate = nil
         let profile = known ?? ModelMemory.read(model), memory = MemoryReading.unified()
@@ -1673,6 +1840,9 @@ final class CLI {
             Term.raw(false)
             if error is CancellationError { throw error }
             Term.line(Term.paint(Term.red, "  ✗ \(model.name) did not start. ") + ((error as? MasonError)?.description ?? error.localizedDescription))
+            if let tooOld = error as? RuntimeTooOld {
+                Term.line(Term.paint(Term.dim, tooOld.managed ? "  /models runtime installs the newest llama.cpp." : "  \(RuntimeGate.releasePage): \(LlamaRuntime.releasesPage.absoluteString)"))
+            }
             return false
         }
     }
@@ -1681,7 +1851,7 @@ final class CLI {
         if !force, let existing = LlamaRuntime.find() { return existing }
         let release = try await busy("Finding the current llama.cpp release") { _ in try await LlamaRuntime.latest() }
         Term.line("  llama.cpp \(release.tag) · \(release.asset) · \(ByteText.size(release.size))")
-        Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", SHA-256 verified"), installed under \(LlamaRuntime.managedFolder.path)"))
+        Term.line(Term.paint(Term.dim, "  From the official ggml-org release on GitHub\(release.sha256 == nil ? "" : ", checked against the release"), installed under \(LlamaRuntime.managedFolder.path)"))
         guard confirm("Download and install it?") else { return nil }
         return try await busy("Installing llama.cpp") { progress in try await LlamaRuntime.install(release, progress: progress) }
     }
@@ -1736,7 +1906,7 @@ final class CLI {
     /// Downloads one build after confirmation, then offers to start it.
     func fetch(_ build: HubBuild, from repository: HubRepository) async throws -> Bool {
         Term.line("  \(Term.paint(Term.bold, repository.id)) · \(build.file) · \(ByteText.size(build.bytes)) · license \(repository.license.isEmpty ? "not stated" : repository.license)")
-        Term.line(Term.paint(Term.dim, "  From huggingface.co, verified against its published SHA-256, saved under \(ModelLibrary.downloadFolder.path)"))
+        Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
         guard confirm("Download it?") else { return false }
         let file = try await busy("Downloading \(build.file)") { progress in

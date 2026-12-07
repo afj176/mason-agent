@@ -205,8 +205,8 @@ public sealed partial class MainWindow
     Grid ChatWelcome(Action<string> fill)
     {
         return WelcomeHost(520,
-            Centered(MascotImage(PoseListening, 132, "listening")),
-            WelcomeTitle("Make the next move clear."),
+            Centered(MascotImage(PoseListening, 88, "listening")),
+            WelcomeTitle("Make the next move clear.", 26),
             WelcomeBody("Think a problem through, or attach a document and ask about it. Chat uses the model you choose; conversations are saved on this computer."),
             PromptList(fill,
                 ("Think through a design decision", "", "Help me think through a design decision. Here is the situation: "),

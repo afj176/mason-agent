@@ -9,8 +9,12 @@ using System.Text.RegularExpressions;
 namespace Mason;
 
 public sealed record LlamaBuildInfo(string Path, int? Build, string Version, IReadOnlySet<string> Architectures, string Backend);
+/// <summary>runtime-check.json: the newest llama.cpp release for a backend, as last checked.</summary>
+public sealed record LlamaRuntimeCheck(DateTimeOffset? Checked = null, int? Build = null, string? Tag = null, string? Page = null, string? Backend = null, string? Server = null, int? Have = null, string? Label = null);
+/// <summary>"llama.cpp b&lt;New&gt; is out · You have b&lt;Old&gt; · &lt;Label&gt;", for a build Mason manages.</summary>
+public sealed record LlamaNotice(int New, int Old, string Label, string Tag, Uri Page, string Backend);
 public sealed record LlamaAsset(string Name, long Size, string Sha256, Uri Url);
-public sealed record LlamaRelease(int Build, string Tag, DateTimeOffset Published, Uri Page, LlamaAsset[] Assets)
+public sealed record LlamaRelease(int Build, string Tag, DateTimeOffset Published, Uri Page, LlamaAsset[] Assets, bool Prerelease = false)
 {
     /// <summary>Main archive plus, for CUDA, the matching CUDA runtime libraries.</summary>
     public LlamaAsset[]? For(string backend)
@@ -95,15 +99,39 @@ public static partial class LlamaRuntime
         public bool SetEquals(IEnumerable<string> other) => throw new NotSupportedException();
     }
 
-    public static async Task<LlamaRelease?> Latest(HttpClient http, CancellationToken ct)
+    /// <summary>The newest release that is not a prerelease and has a Windows build for <paramref name="backend"/>.</summary>
+    public static LlamaRelease? Pick(IEnumerable<LlamaRelease> releases, string backend) =>
+        releases.Where(r => !r.Prerelease && r.For(backend) != null).OrderByDescending(r => r.Build).FirstOrDefault();
+
+    /// <summary>True only when both builds are known and the release is newer. An unknown build is never "outdated".</summary>
+    public static bool Outdated(int? current, LlamaRelease? latest) => current is { } build && latest != null && latest.Build > build;
+
+    /// <summary>A build in Mason's own runtimes folder; only these get update notices and "Update and load".</summary>
+    public static bool IsManaged(string? server)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10");
+        if (string.IsNullOrWhiteSpace(server) || !System.IO.Path.IsPathFullyQualified(server)) return false;
+        var root = System.IO.Path.GetFullPath(ManagedRoot).TrimEnd(System.IO.Path.DirectorySeparatorChar) + System.IO.Path.DirectorySeparatorChar;
+        return System.IO.Path.GetFullPath(server).StartsWith(root, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The release backend a build was made for, read from the libraries beside it: CUDA 12 or 13, Vulkan or CPU.</summary>
+    public static string BackendKey(string? server)
+    {
+        if (string.IsNullOrWhiteSpace(server) || System.IO.Path.GetDirectoryName(server) is not { } folder || !Directory.Exists(folder)) return "cpu";
+        if (File.Exists(System.IO.Path.Combine(folder, "ggml-cuda.dll")))
+            return Directory.EnumerateFiles(folder, "cudart64_12*.dll").Any() || Directory.EnumerateFiles(folder, "cublas64_12*.dll").Any() ? "cuda-12.4" : "cuda-13.5";
+        return File.Exists(System.IO.Path.Combine(folder, "ggml-vulkan.dll")) ? "vulkan" : "cpu";
+    }
+
+    public static async Task<LlamaRelease?> Latest(HttpClient http, string backend, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20");
         request.Headers.UserAgent.ParseAdd("MasonAgent/1.1"); request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode) throw new IOException("GitHub release check failed (HTTP " + (int)response.StatusCode + ").");
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        return ParseReleases(doc.RootElement).FirstOrDefault();
+        return Pick(ParseReleases(doc.RootElement).ToArray(), backend);
     }
 
     public static IEnumerable<LlamaRelease> ParseReleases(JsonElement releases)
@@ -117,7 +145,7 @@ public static partial class LlamaRuntime
                 var digest = a.TryGetProperty("digest", out var dg) && dg.ValueKind == JsonValueKind.String ? dg.GetString() ?? "" : "";
                 return new LlamaAsset(a.GetProperty("name").GetString() ?? "", a.GetProperty("size").GetInt64(), digest.StartsWith("sha256:", StringComparison.Ordinal) ? digest[7..].ToLowerInvariant() : "", new Uri(a.GetProperty("browser_download_url").GetString()!));
             }).Where(a => a.Sha256.Length == 64 && a.Url.Scheme == "https" && a.Url.Host == "github.com" && a.Url.AbsolutePath.StartsWith("/ggml-org/llama.cpp/releases/download/" + tag + "/", StringComparison.Ordinal)).ToArray();
-            yield return new(int.Parse(m.Groups[1].Value), tag, r.TryGetProperty("published_at", out var p) && p.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.MinValue, new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + tag), assets);
+            yield return new(int.Parse(m.Groups[1].Value), tag, r.TryGetProperty("published_at", out var p) && p.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.MinValue, new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + tag), assets, r.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True);
         }
     }
 
@@ -145,7 +173,8 @@ public static partial class LlamaRuntime
             var serverFolder = System.IO.Path.GetDirectoryName(server)!;
             foreach (var dll in Directory.EnumerateFiles(staging, "cu*.dll", SearchOption.AllDirectories).Where(f => System.IO.Path.GetDirectoryName(f) != serverFolder).ToArray())
                 File.Move(dll, System.IO.Path.Combine(serverFolder, System.IO.Path.GetFileName(dll)), true);
-            if (Directory.Exists(target)) Directory.Delete(target, true);
+            // A build already in that folder may be loaded (inside Mason or by a running server): never delete it, use a fresh name.
+            for (int n = 2; Directory.Exists(target); n++) target = System.IO.Path.Combine(ManagedRoot, release.Tag + "-" + backend + "-" + n);
             Directory.Move(staging, target);
             return System.IO.Path.Combine(target, relative);
         }
@@ -174,8 +203,8 @@ public static partial class LlamaRuntime
                 if (DateTime.UtcNow - shown > TimeSpan.FromMilliseconds(400)) { shown = DateTime.UtcNow; progress($"Downloading {asset.Name} · {HubFormat.Size(total)} of {HubFormat.Size(asset.Size)}"); }
             }
             if (total != asset.Size) throw new IOException("Download ended early.");
-            if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("SHA-256 check failed for " + asset.Name + ". The file was discarded.");
-            progress("Verified " + asset.Name + " · SHA-256 matches the release.");
+            if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException(asset.Name + " didn't match the published file, so it was discarded.");
+            progress("Verified " + asset.Name + " · matches the release.");
             return;
         }
     }
@@ -195,6 +224,78 @@ public static partial class LlamaRuntime
             entry.ExtractToFile(path, true);
         }
     }
+
+    // ---- the daily llama.cpp notice (runtime-check.json beside update-check.json) --------------------------------
+
+    static string CheckFile(string root) => System.IO.Path.Combine(root, "runtime-check.json");
+    static readonly object checkGate = new();
+
+    public static LlamaRuntimeCheck LoadCheck(string root)
+    {
+        try
+        {
+            var path = CheckFile(root);
+            if (!File.Exists(path) || new FileInfo(path).Length > 16384) return new();
+            return JsonSerializer.Deserialize<LlamaRuntimeCheck>(File.ReadAllText(path)) ?? new();
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+    }
+
+    static void SaveCheck(string root, LlamaRuntimeCheck check)
+    {
+        lock (checkGate)
+        {
+            Directory.CreateDirectory(root);
+            var path = CheckFile(root); var temp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            try { File.WriteAllText(temp, JsonSerializer.Serialize(check)); File.Move(temp, path, true); }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+    }
+
+    /// <summary>
+    /// Looks for a newer llama.cpp for a build Mason manages, at most once a day (or always with <paramref name="force"/>),
+    /// and caches the answer. Nothing is asked for a build the user chose themselves, or when update checks are off.
+    /// Never throws for network trouble: the last answer is kept.
+    /// </summary>
+    public static async Task<LlamaRuntimeCheck> CheckDaily(string root, string? server, bool force, CancellationToken ct, HttpMessageHandler? handler = null, DateTimeOffset? now = null)
+    {
+        var saved = LoadCheck(root); var at = now ?? DateTimeOffset.UtcNow;
+        if (!IsManaged(server) || !Mason.Code.CodeUpdates.Load(root).Enabled) return saved;
+        var backend = BackendKey(server);
+        bool due = force || saved.Checked is not { } last || at - last >= TimeSpan.FromHours(24) || last - at > TimeSpan.FromHours(1) || saved.Backend != backend || !string.Equals(saved.Server, server, StringComparison.OrdinalIgnoreCase);
+        if (!due) return saved;
+        try
+        {
+            using var http = handler == null ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) : new HttpClient(handler, false);
+            http.Timeout = TimeSpan.FromSeconds(20);
+            var release = await Latest(http, backend, ct).ConfigureAwait(false);
+            var have = await Inspect(server!, ct).ConfigureAwait(false);
+            saved = new(at, release?.Build, release?.Tag, release?.Page.ToString(), backend, server, have?.Build, have?.Backend);
+        }
+        catch (Exception e) when (e is IOException or HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            if (ct.IsCancellationRequested) throw;
+            saved = saved with { Checked = at };
+        }
+        try { SaveCheck(root, saved); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return saved;
+    }
+
+    /// <summary>"llama.cpp b&lt;new&gt; is out": only for a managed build whose number is known and older than the cached release
+    /// for its backend.</summary>
+    public static LlamaNotice? Notice(LlamaBuildInfo? current, LlamaRuntimeCheck check)
+    {
+        if (current is not { Build: { } have } || !IsManaged(current.Path) || check.Build is not { } latest || latest <= have || check.Tag == null) return null;
+        if (check.Backend != null && check.Backend != BackendKey(current.Path)) return null;
+        var page = Uri.TryCreate(check.Page, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.Host == "github.com" ? link : new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/" + check.Tag);
+        return new(latest, have, current.Backend, check.Tag, page, check.Backend ?? BackendKey(current.Path));
+    }
+
+    /// <summary>The same notice from the cache alone (no process is started), for the CLI's startup line.</summary>
+    public static LlamaNotice? CachedNotice(LlamaRuntimeCheck check, string? server) =>
+        check.Have is { } have && server != null && string.Equals(check.Server, server, StringComparison.OrdinalIgnoreCase) && File.Exists(server)
+            ? Notice(new LlamaBuildInfo(server, have, "", EmptyNames, check.Label ?? ""), check) : null;
+    static readonly IReadOnlySet<string> EmptyNames = new HashSet<string>();
 
     [GeneratedRegex(@"build[:\s]+(\d+)")] private static partial Regex BuildPattern();
     [GeneratedRegex(@"^b(\d+)$")] private static partial Regex TagPattern();

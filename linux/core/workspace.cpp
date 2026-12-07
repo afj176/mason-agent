@@ -247,4 +247,42 @@ DiffCounts diff_counts(const std::optional<std::string>& before, const std::stri
     return counts;
 }
 
+std::vector<std::string> starter_suggestions(const std::string& project) {
+    std::error_code failure;
+    const fs::path root(project);
+    auto has = [&](const std::string& relative) { return fs::is_regular_file(root / relative, failure); };
+    if (has("index.html")) return {"Explain this project", "Find bugs in index.html", "Add a dark mode"};
+    // The file a project usually starts from, by common name; else the first source file at the top or in src.
+    static const char* const entries[] = {"main.py", "app.py", "src/main.py", "src/main.rs", "src/lib.rs", "main.go", "cmd/main.go", "src/index.ts", "src/index.js", "index.js", "index.ts",
+                                          "src/main.ts", "src/main.js", "src/App.tsx", "src/App.jsx", "src/main.cpp", "main.cpp", "src/main.c", "main.c", "Program.cs", "src/Program.cs", "main.swift",
+                                          "Sources/main.swift", "src/main/java/Main.java", "main.rb", "index.php", "src/index.html", "public/index.html"};
+    std::string chosen;
+    for (const char* entry : entries) {
+        if (has(entry)) {
+            chosen = entry;
+            break;
+        }
+    }
+    if (chosen.empty()) {
+        static const std::set<std::string> code = {".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".cpp", ".cc", ".c", ".h", ".hpp", ".cs", ".swift", ".java", ".kt", ".rb", ".php", ".html"};
+        for (const char* folder : {".", "src"}) {
+            std::vector<std::string> found;
+            for (fs::directory_iterator it(root / folder, failure), end; !failure && it != end; it.increment(failure)) {
+                if (!it->is_regular_file(failure)) continue;
+                const fs::path name = it->path().filename();
+                if (code.count(to_lower(name.extension().string()))) found.push_back(std::string(folder) == "." ? name.string() : std::string(folder) + "/" + name.string());
+            }
+            failure.clear();
+            if (!found.empty()) {
+                std::sort(found.begin(), found.end());
+                chosen = found.front();
+                break;
+            }
+        }
+    }
+    if (chosen.empty()) return {"Explain this project", "Find likely bugs", "Add tests for the main code"};
+    if (ends_with(to_lower(chosen), ".html")) return {"Explain this project", "Find bugs in " + chosen, "Add a dark mode"};
+    return {"Explain this project", "Find bugs in " + chosen, "Add tests for " + chosen};
+}
+
 }  // namespace mason

@@ -19,9 +19,10 @@ struct MasonAgentApp: App {
                 .onChange(of: appearance) { _, choice in NSApp.appearance = (AppearanceChoice(rawValue: choice) ?? .system).appearance }
         }
         .defaultSize(width: 1180, height: 760)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Session") { model.pane = .code; model.newSession() }.keyboardShortcut("n")
+                Button("New Session") { model.newSession() }.keyboardShortcut("n")
                 Button("New Chat") { model.newChat() }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("Open Project…") { model.openFolder() }.keyboardShortcut("o")
             }
@@ -37,9 +38,22 @@ struct MasonAgentApp: App {
                 Button("Code") { model.pane = .code }.keyboardShortcut("1")
                 Button("Chat") { model.pane = .chat }.keyboardShortcut("2")
                 Button("Models") { model.pane = .models }.keyboardShortcut("3")
-                // The side panel opens on Moments; ⌥⌘V matches the viewer's Ctrl+Alt+V on Windows.
-                Button(model.showChanges && model.pane == .code ? "Hide Moments" : "Show Moments") { model.pane = .code; model.showChanges.toggle() }
-                    .keyboardShortcut("v", modifiers: [.command, .option])
+                Button(model.railFolded ? "Show Sidebar" : "Fold Sidebar") { model.railFolded.toggle() }
+                    .keyboardShortcut("s", modifiers: [.command, .control])
+                Divider()
+                // The side panel: Changes, Preview and Files; Moments stays on ⌥⌘V, the viewer's Ctrl+Alt+V on Windows.
+                Button(model.showChanges && model.pane == .code && model.panel == "changes" ? "Hide Changes" : "Show Changes") {
+                    model.pane = .code
+                    if model.showChanges && model.panel == "changes" { model.showChanges = false } else { model.openChanges() }
+                }
+                .keyboardShortcut("d", modifiers: [.command, .option])
+                .disabled(model.session == nil)
+                Button("Show Preview") { model.pane = .code; model.openPreview() }.disabled(model.session == nil)
+                Button(model.showChanges && model.pane == .code && ["moments", "moment"].contains(model.panel) ? "Hide Moments" : "Show Moments") {
+                    model.pane = .code
+                    if model.showChanges && ["moments", "moment"].contains(model.panel) { model.showChanges = false } else { model.panel = "moments"; model.showChanges = true }
+                }
+                .keyboardShortcut("v", modifiers: [.command, .option])
                 Divider()
                 // New Chat keeps ⌘⇧N, so Notes is ⌥⌘N.
                 Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }
@@ -77,50 +91,33 @@ enum Pane: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// The window (docs/design/thread-first.md §1): the sidebar (or its 52 point rail), a seam, and the centre. The title
+/// bar carries the brand and the model chip; there is no view switcher, ⌘1/2/3 and the sidebar move between panes.
 struct RootView: View {
     @EnvironmentObject var model: AppModel
+
+    /// The sidebar folds to a rail by hand, and on its own while the side panel is open beside a session.
+    var rail: Bool { model.railFolded || (model.showChanges && model.pane == .code && model.session != nil) }
+
     var body: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
+            ShellSidebar(rail: rail)
+            Rectangle().fill(Brand.seam).frame(width: 1)
             Group {
-                if model.pane == .chat { ChatSidebar() } else { Sidebar() }
-            }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 250, max: 340)
-        } detail: {
-            VStack(spacing: 0) {
-                if let release = model.updateRelease { UpdateBanner(release: release) }
-                Group {
-                    switch model.pane {
-                    case .code: SessionView(showChanges: $model.showChanges)
-                    case .chat: ChatView()
-                    case .models: ModelsView()
-                    }
+                switch model.pane {
+                case .code: SessionView(showChanges: $model.showChanges)
+                case .chat: ChatView()
+                case .models: ModelsView()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                StatusBar()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Brand.background)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Picker("View", selection: $model.pane) {
-                        ForEach(Pane.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .help("Switch between coding sessions, chat and the models on this Mac")
-                }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if model.pane == .code {
-                        Toggle(isOn: $model.showChanges) { Label("Moments", systemImage: "sidebar.right") }
-                            .help("Show what Mason did, as moments you can open (⌥⌘V)")
-                    }
-                    Button { model.pane = .models } label: {
-                        Label(model.endpoint == nil ? "No model" : model.endpointName, systemImage: model.endpoint == nil ? "exclamationmark.triangle" : "cpu")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .help(model.endpoint == nil ? "No model is running. Open Models to start one." : "Running at \(model.endpoint?.url ?? "")")
-                }
-            }
         }
+        .toolbar {
+            ToolbarItem(placement: .navigation) { TitleBrand() }
+            ToolbarItem(placement: .primaryAction) { TitleModelChip() }
+        }
+        .navigationTitle("")
         .sheet(isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             NoticeSheet(text: model.notice ?? "").environmentObject(model)
         }
@@ -139,77 +136,6 @@ struct RootView: View {
         }
         // Closing Add tools refreshes the Tools popovers and chips.
         .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
-    }
-}
-
-struct Sidebar: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        List(selection: $model.selection) {
-            Section {
-                BrandHeader(iconSize: 26, textSize: 15)
-                .padding(.vertical, 4)
-                .listRowSeparator(.hidden)
-                .selectionDisabled()
-            }
-            ForEach(model.projects, id: \.self) { project in
-                Section {
-                    ForEach(model.sessions(in: project)) { session in
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(session.title).lineLimit(1)
-                                // How the latest request ended: a danger ending in the failure colour, a warning one in the
-                                // attention colour, the rest quiet. A session from before endings shows its state.
-                                let style = session.state == "Running" ? nil : session.ending?.style
-                                Text(style?.headline ?? session.state).font(.caption)
-                                    .foregroundStyle(style?.tone == .danger ? Brand.critical : style?.tone == .warning ? Brand.caution : Color.secondary)
-                            }
-                        } icon: {
-                            // A background run's session shows the fork of its worktree.
-                            Image(systemName: session.background != nil ? "arrow.triangle.branch" : session.state == "Running" || session.state == "Awaiting review" ? "ellipsis.bubble" : "bubble.left")
-                        }
-                        .tag(session.id)
-                        .contextMenu {
-                            Button("Export Session…") { model.exportSession(session, sanitize: false) }
-                            Button("Export a Sanitized Copy…") { model.exportSession(session, sanitize: true) }
-                            Button("Import a Session Into This Project…") { model.importSession(into: project) }
-                            Divider()
-                            Button("Delete Session", role: .destructive) { model.delete(session) }
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Label(URL(fileURLWithPath: project).lastPathComponent, systemImage: "folder")
-                            .help(project)
-                        Spacer()
-                        Button { model.newSession(in: project) } label: { Image(systemName: "plus") }
-                            .buttonStyle(.borderless)
-                            .help("New session in \(URL(fileURLWithPath: project).lastPathComponent)")
-                            .accessibilityLabel("New session in \(URL(fileURLWithPath: project).lastPathComponent)")
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .background(Brand.sidebar)
-        .overlay {
-            if model.sessions.isEmpty {
-                ContentUnavailableView {
-                    Label("No projects yet", systemImage: "folder.badge.plus")
-                } description: {
-                    Text("Open a project folder to start a session.")
-                } actions: {
-                    Button("Open Project…") { model.openFolder() }
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            Button { model.openFolder() } label: { Label("Open Project…", systemImage: "folder.badge.plus").frame(maxWidth: .infinity, alignment: .leading) }
-                .buttonStyle(.borderless)
-                .padding(10)
-        }
     }
 }
 
@@ -253,6 +179,18 @@ struct GeneralPane: View {
                         .font(.callout).foregroundStyle(theme.problem == nil ? Brand.muted : Brand.critical)
                 }
             }
+            Section(ChangesMode.menuTitle) {
+                Picker("New sessions", selection: Binding(get: { model.changesDefaults.mode }, set: { mode in
+                    var defaults = model.changesDefaults; defaults.mode = mode; model.setChangesDefaults(defaults)
+                })) {
+                    ForEach(ChangesMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                Toggle(ChangesMode.commitTitle, isOn: Binding(get: { model.changesDefaults.commit }, set: { on in
+                    var defaults = model.changesDefaults; defaults.commit = on; model.setChangesDefaults(defaults)
+                }))
+                Text(model.changesDefaults.mode.detail + " Each session can change this from the composer.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             CodeSearchSection()
             Section("Command line") {
                 LabeledContent("mason") {
@@ -264,6 +202,9 @@ struct GeneralPane: View {
             Section("Updates") {
                 Toggle(UpdateCheck.settingTitle, isOn: Binding(get: { model.updateChecks }, set: { model.setUpdateChecks($0) }))
                 Text(UpdateCheck.settingNote).font(.callout).foregroundStyle(.secondary)
+                Toggle(UpdateCheck.autoInstallTitle, isOn: Binding(get: { model.autoInstallUpdates }, set: { model.setAutoInstallUpdates($0) }))
+                    .disabled(!model.updateChecks)
+                Text(UpdateCheck.autoInstallNote).font(.callout).foregroundStyle(.secondary)
             }
             Section("Storage") {
                 LabeledContent("Sessions and settings", value: DataHome.url.path)
@@ -271,7 +212,7 @@ struct GeneralPane: View {
                 Button("Show in Finder") { NSWorkspace.shared.open(DataHome.url) }
             }
             Section("Privacy") {
-                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, and once a day for the latest release number while Check for updates is on.")
+                Text("Everything stays on this Mac. Mason talks to models on localhost only, and reaches the internet only when you search or download a model or install llama.cpp, once a day for the latest Mason and llama.cpp releases while Check for updates is on, and to download an update when you choose Update or turn on Install updates automatically.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using System.Text;
 using System.Text.Json;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -85,20 +85,20 @@ public sealed partial class MainWindow
         }
         history.Loaded += (_, _) => UpdateHistorySelection(); history.ActualThemeChanged += (_, _) => UpdateHistorySelection();
         history.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Spacing='4' Padding='8,7'><TextBlock Text='{Binding Section}' Visibility='{Binding SectionVisibility}' FontSize='12' Opacity='.65'/><TextBlock Text='{Binding Title}' FontSize='14' FontWeight='SemiBold' MaxLines='1' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding Preview}' FontSize='12' Opacity='.7' MaxLines='1' TextTrimming='CharacterEllipsis'/></StackPanel></DataTemplate>");
-        var title = Text(conversation.Title, 25); title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; title.MaxLines = 1; title.TextTrimming = TextTrimming.CharacterEllipsis;
+        var title = new TextBlock { Text = conversation.Title, FontSize = 14, VerticalAlignment = VerticalAlignment.Center }; title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; title.MaxLines = 1; title.TextTrimming = TextTrimming.CharacterEllipsis;
         var profiles = new ComboBox { PlaceholderText = "Choose model", MinWidth = 170, MaxWidth = 290, HorizontalAlignment = HorizontalAlignment.Stretch };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(profiles, "Chat model");
         var modelState = Text("", 12); modelState.Opacity = .75;
-        var message = new TextBox { PlaceholderText = "Ask a question or attach a document…", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 70, MaxHeight = 160, MaxLength = LocalAiClient.ChatTextLimit, BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+        var message = new TextBox { PlaceholderText = "Ask a question or attach a document…", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 52, MaxHeight = 200, FontSize = 14, Padding = new Thickness(14, 12, 14, 0), MaxLength = LocalAiClient.ChatTextLimit, BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(message, "Chat message"); ComposerBox(message);
         var attachmentRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var attachmentHint = Text("", 12); attachmentHint.Opacity = .7;
         var state = Text("Messages and conversation history stay on this computer.", 12); state.IsTextSelectionEnabled = true;
-        var transcript = new StackPanel { Spacing = 26, MaxWidth = 940, HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(8, 8, 8, 18) };
+        var transcript = new StackPanel { Spacing = 18, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(24, 20, 24, 18) };
         var transcriptScroll = new ScrollViewer { Content = transcript, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
         Grid? welcomeHost = null; // centred vertically while the conversation is empty
         var welcomeArt = MasonryBackdrop(transcriptScroll); // behind the welcome only
-        transcriptScroll.SizeChanged += (_, _) => { transcript.Width = Math.Max(200, Math.Min(940, transcriptScroll.ActualWidth - 16)); if (welcomeHost != null) FitWelcome(welcomeHost, transcriptScroll.ActualHeight - 40); };
+        transcriptScroll.SizeChanged += (_, _) => { transcript.Width = Math.Max(200, Math.Min(720, transcriptScroll.ActualWidth - 48)); if (welcomeHost != null) FitWelcome(welcomeHost, transcriptScroll.ActualHeight - 40); };
         var previewHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
         var artifacts = new ComboBox { PlaceholderText = "Choose a message or attachment", HorizontalAlignment = HorizontalAlignment.Stretch };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(artifacts, "Chat reference artifact");
@@ -112,7 +112,7 @@ public sealed partial class MainWindow
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
         void Save()
         {
-            try { library.Save(); }
+            try { library.Save(); RefreshSidebar(); }
             catch (Exception error) { state.Text = "History was not saved: " + error.Message + " · Export this conversation before closing."; }
         }
         void SaveSoon() { saveTimer.Stop(); saveTimer.Start(); }
@@ -388,43 +388,41 @@ public sealed partial class MainWindow
             {
                 var welcome = ChatWelcome(prompt => { message.Text = prompt; message.Focus(FocusState.Programmatic); message.SelectionStart = prompt.Length; });
                 FitWelcome(welcome, transcriptScroll.ActualHeight - 40); welcomeHost = welcome;
-                transcript.Children.Add(welcome); welcomeArt.Visibility = Visibility.Visible; return;
+                transcript.Children.Add(welcome); welcomeArt.Visibility = Visibility.Collapsed; return;
             }
             welcomeArt.Visibility = Visibility.Collapsed;
+            // thread-first.md §1: a chat reads like a session thread. Your message is a right-aligned bubble; the reply is
+            // plain text in the 720 px column. Message actions sit under each, small and quiet.
             void RenderTurn(ChatTurn turn, StackPanel host)
             {
-                var name = Text(turn.Role == "user" ? "You" : turn.Model.Length == 0 ? "Assistant" : turn.Model, 13); name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-                var time = Text(turn.At.ToLocalTime().ToString("t"), 12); time.Opacity = .6;
-                var content = new StackPanel { Spacing = 12 };
-                // The app icon speaks for the model; your own messages keep a plain person glyph.
-                UIElement speaker = turn.Role == "user" ? new FontIcon { Glyph = "\uE77B", FontSize = 16, Width = 26 } : AppIconImage(26);
-                content.Children.Add(Row(speaker, name, time));
+                bool mine = turn.Role == "user";
+                var content = new StackPanel { Spacing = 10 };
                 if (turn.Reasoning.Length > 0) content.Children.Add(new Expander { Header = "Reasoning", Content = ChatInline(turn.Reasoning, 14), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
                 foreach (var step in turn.Steps) content.Children.Add(ChatStepRow(step));
                 content.Children.Add(ChatMarkdown(turn.Text, ShowArtifact));
-                foreach (var file in turn.Attachments) content.Children.Add(Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))));
+                foreach (var file in turn.Attachments) { var chip = Button(file.Label, (_, _) => ShowArtifact(new(file.Name, file.Kind, file.Text, file))); chip.Style = Token("MasonToolButton"); chip.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left; content.Children.Add(chip); }
                 var actions = Row(ChatIcon("Copy message", "\uE8C8", (_, _) => ChatCopy(turn.Text)), ChatIcon("Open message in reference sidebar", "\uE8A5", (_, _) => ShowArtifact(new("Message", "markdown", turn.Text))));
                 if (turn.Role == "assistant" && turn == conversation.Turns.LastOrDefault()) actions.Children.Add(Button("Retry", async (_, _) => await Retry()));
-                if (turn.Role == "user" && turn == conversation.Turns.LastOrDefault(t => t.Role == "user")) actions.Children.Add(Button("Edit", (_, _) =>
+                if (mine && turn == conversation.Turns.LastOrDefault(t => t.Role == "user")) actions.Children.Add(Button("Edit", (_, _) =>
                 {
                     if (busy) return; editing = turn.Id; conversation.DraftAttachments = turn.Attachments.ToList(); message.Text = turn.Text; RenderDraft(); message.Focus(FocusState.Programmatic);
                 }));
                 foreach (var action in actions.Children.OfType<Control>()) action.IsEnabled = !busy;
-                // Message actions are secondary to the message: compact and quiet until needed.
-                foreach (var action in actions.Children.OfType<Button>()) { action.MinWidth = 0; action.MinHeight = 30; action.Padding = new Thickness(8, 4, 8, 4); action.FontSize = 12; }
-                actions.Spacing = 4; actions.Opacity = .85;
-                content.Children.Add(actions);
+                // Message actions are secondary to the message: 24 px, quiet, the time beside them.
+                foreach (var action in actions.Children.OfType<Button>()) { action.Style = Token("MasonQuietButton"); action.MinWidth = 0; action.Height = 24; action.MinHeight = 0; action.Padding = new Thickness(6, 0, 6, 0); action.FontSize = 12; if (action.Content is FontIcon icon) icon.FontSize = 12; }
+                var time = new TextBlock { Text = turn.At.ToLocalTime().ToString("t") + (mine || turn.Model.Length == 0 ? "" : " · " + turn.Model), Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+                actions.Children.Insert(0, time);
+                actions.Spacing = 2; actions.HorizontalAlignment = mine ? HorizontalAlignment.Right : HorizontalAlignment.Left;
                 if (turn.State != "Complete")
-                {
-                    var incomplete = Text(turn.State + " · incomplete answers are excluded from later context", 12); incomplete.VerticalAlignment = VerticalAlignment.Center;
-                    // Failures get the "check failed" pose; a stop you asked for is not a failure.
-                    if (turn.State is "Failed" or "No final answer") content.Children.Add(Row(MascotImage(PoseFailed, 40, turn.State.ToLowerInvariant()), incomplete));
-                    else content.Children.Add(incomplete);
-                }
-                if (turn.StatusDetail.Length > 0) content.Children.Add(Text(turn.StatusDetail, 12));
-                if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary)) { var performance = Text(turn.PerformanceSummary, 11); performance.Opacity = .7; content.Children.Add(performance); }
-                if (turn.BudgetSummary.Length > 0) { var summary = Text(turn.BudgetSummary, 11); summary.Opacity = .65; content.Children.Add(summary); }
-                host.Children.Add(turn.Role == "user" ? ChatSurface(content) : new Border { Child = content, Padding = new Thickness(16, 0, 16, 0) });
+                    content.Children.Add(new TextBlock { Text = turn.State + " · incomplete answers are left out of later messages", Style = Token(turn.State is "Failed" or "No final answer" ? "MasonCaptionSecondary" : "MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap });
+                if (turn.StatusDetail.Length > 0) content.Children.Add(new TextBlock { Text = turn.StatusDetail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+                if (!string.IsNullOrWhiteSpace(turn.PerformanceSummary)) content.Children.Add(new TextBlock { Text = turn.PerformanceSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
+                if (turn.BudgetSummary.Length > 0) content.Children.Add(new TextBlock { Text = turn.BudgetSummary, Style = Token("MasonCaptionTertiary"), FontSize = 11, TextWrapping = TextWrapping.Wrap });
+                var block = new StackPanel { Spacing = 4 };
+                if (mine) { var bubble = new Border { Child = content, Style = Token("MasonBubble") }; AutomationProperties.SetName(bubble, "You: " + turn.Text); block.Children.Add(bubble); }
+                else block.Children.Add(content);
+                block.Children.Add(actions);
+                host.Children.Add(block);
             }
             int firstRecent = 0;
             if (ChatCompactionHistory.Active(conversation) is {} compacted)
@@ -484,6 +482,8 @@ public sealed partial class MainWindow
         // The title bar search opens conversations and starts new ones through these.
         openChatConversation = chosen => { if (busy) { status.Text = "Stop the current answer before opening another conversation."; return; } Navigate("Chat"); if (chosen != conversation) Select(chosen); };
         newNativeChat = () => New();
+        currentChat = () => conversation;
+        libraryToggle.Visibility = Visibility.Collapsed;
         profiles.SelectionChanged += async (_, _) => { if (!loading) { conversation.ProfileId = SelectedChatProfile(profiles)?.Id; SaveSoon(); ProfileState(); await RefreshServer(); } };
         history.SelectionChanged += (_, _) => { if (!refreshingHistory && !busy && history.SelectedItem is ChatHistoryItem item) Select(item.Conversation); };
         historySearch.TextChanged += (_, _) => History();
@@ -503,7 +503,8 @@ public sealed partial class MainWindow
             double width = layout.ActualWidth > 0 ? layout.ActualWidth : 1300;
             // The library is the way back to earlier conversations, so it stays at ordinary window sizes.
             // The reference panel needs a wide window unless it was opened on purpose.
-            bool showLibrary = saved.LibraryOpen && (width >= 700 || forcedPanel == "library");
+            // Conversations are listed in the window sidebar (thread-first.md §1), so the page keeps no library column.
+            bool showLibrary = false;
             bool showPreview = saved.PreviewOpen && (width >= 1100 || forcedPanel == "preview");
             if (width < 1100 && showLibrary && showPreview) { if (forcedPanel == "preview") showLibrary = false; else showPreview = false; }
             libraryPanel.Visibility = showLibrary ? Visibility.Visible : Visibility.Collapsed; previewPanel.Visibility = showPreview ? Visibility.Visible : Visibility.Collapsed;
@@ -583,7 +584,8 @@ public sealed partial class MainWindow
                 if (generation == previewGeneration) previewHost.Content = Scroller(TroubleNotice("Preview unavailable", error.Message, "Choose Source to inspect the original content."));
             }
         }
-        attach = ChatIcon("Attach file", "\uE723", async (_, _) =>
+        attach = ChatIcon("Attach file", "\uE723", async (_, _) => await AttachFile());
+        async Task AttachFile()
         {
             if (busy) return;
             try
@@ -595,7 +597,7 @@ public sealed partial class MainWindow
                 RenderDraft(); RefreshArtifacts(); ShowArtifact(new(attachment.Name, attachment.Kind, attachment.Text, attachment)); Save();
             }
             catch (Exception error) { state.Text = "Attachment: " + error.Message; }
-        });
+        }
         send = ChatIcon("Send message", "\uE724", async (_, _) => await Send()); send.Style = (Style)Application.Current.Resources["AccentButtonStyle"]; BrandAccent(send);
         stop = ChatIcon("Stop generating", "\uE71A", (_, _) => aiOperation?.Cancel()); stop.Visibility = Visibility.Collapsed;
         void Enabled(bool enabled)
@@ -654,15 +656,15 @@ public sealed partial class MainWindow
             if (conversation.Title == "New conversation") conversation.Title = input.Length > 54 ? input[..54] + "…" : input;
             title.Text = conversation.Title; conversation.Draft = ""; message.Text = ""; conversation.DraftAttachments.Clear(); editing = null;
             RenderTranscript(); RenderDraft(); History(); Save();
-            var liveAnswer = new TextBlock { FontSize = 15, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, LineHeight = 24 };
+            var liveAnswer = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, LineHeight = 22 };
             var liveReasoning = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-            var liveName = Text(profile.Name, 13); liveName.VerticalAlignment = VerticalAlignment.Center;
-            var live = Stack(Row(MascotImage(PosePlanning, 34, "working on the answer"), liveName), new Expander { Header = "Reasoning", Content = liveReasoning, HorizontalAlignment = HorizontalAlignment.Stretch }, liveAnswer);
+            var liveName = new TextBlock { Text = profile.Name + " is answering…", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center };
+            var live = Stack(Row(new ProgressRing { Width = 12, Height = 12, IsActive = true }, liveName), new Expander { Header = "Reasoning", Content = liveReasoning, HorizontalAlignment = HorizontalAlignment.Stretch }, liveAnswer);
             // Your message and the answer's live view are the new containers: they animate in. Tokens then only
             // change the text inside the live view, which never re-triggers the panel's transitions.
             var sent = transcript.Children[^2];
             transcript.Children.RemoveAt(transcript.Children.Count - 1); transcript.Children.RemoveAt(transcript.Children.Count - 1);
-            AppendMessages(transcript, sent, new Border { Child = live, Padding = new Thickness(16) }); followTail = true;
+            AppendMessages(transcript, sent, live); followTail = true;
             var text = new StringBuilder(); var reasoning = new StringBuilder();
             var clock = System.Diagnostics.Stopwatch.StartNew(); long lastRender = 0;
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
@@ -726,26 +728,60 @@ public sealed partial class MainWindow
         // The welcome reads from the top: in a short window its title stays in view and the prompts scroll beneath it.
         void KeepTail() { if (followTail) transcriptScroll.ChangeView(null, welcomeHost != null ? 0 : transcriptScroll.ScrollableHeight, null, true); }
         transcript.SizeChanged += (_, _) => KeepTail(); transcriptScroll.SizeChanged += (_, _) => KeepTail();
-        var composerFooter = Toolbar(ScrollTools(Row(attach, attachmentRow)), Row(toolsButton, reasoningChoice, send, stop));
-        // The composer floats above the transcript, with the window's shared soft shadow beneath it.
-        var composer = Fluent.Float(ChatSurface(Stack(message, composerFooter), new Thickness(10)), 24);
-        composer.CornerRadius = new CornerRadius(12);
-        var footerHint = Text("Enter to send · Shift+Enter for a new line", 11); footerHint.Opacity = .6;
-        var contextStrip = Stack(Toolbar(contextUsage, reviewSummary), contextMeter, compactionNote); contextStrip.Spacing = 4;
-        var centerBody = new Grid { RowSpacing = 10 };
+        // The request box matches the session's (thread-first.md §2): 720 px, 14 px radius, the message, then one row with
+        // +, the model, the reasoning level, a gap, the context count (11 px muted) and a 28 px Send square. Attach, Tools,
+        // conversation settings and the reference panel live in the + menu; rename, export, summary and delete in ⋯.
+        var plus = new Button { Content = Glyph("\uE710", 14), Style = Token("MasonIconSquare") };
+        AutomationProperties.SetName(plus, "Add to the message"); ToolTipService.SetToolTip(plus, "Attach a file, Tools, conversation settings, reference");
+        var plusMenu = Fluent.Acrylic(new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedLeft });
+        MenuFlyoutItem PlusItem(string text, string glyph, Action run) { var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } }; item.Click += (_, _) => run(); plusMenu.Items.Add(item); return item; }
+        var attachItem = PlusItem("Attach a file…", "\uE723", () => _ = AttachFile());
+        var toolsItem = PlusItem("Tools…", "\uE90F", () => toolsFlyout.ShowAt(plus));
+        var settingsItem = PlusItem("Conversation settings…", "\uE713", () => settingsButton.Flyout.ShowAt(plus));
+        plusMenu.Items.Add(new MenuFlyoutSeparator());
+        var referenceItem = PlusItem("Reference panel", "\uE8A5", () => { saved.PreviewOpen = layout.ColumnDefinitions[2].Width.Value == 0; forcedPanel = saved.PreviewOpen ? "preview" : null; Arrange(); Save(); });
+        plusMenu.Opening += (_, _) => { toolsItem.Text = toolsLabel.Text + "…"; attachItem.IsEnabled = toolsItem.IsEnabled = settingsItem.IsEnabled = !busy; referenceItem.Text = layout.ColumnDefinitions[2].Width.Value == 0 ? "Show the reference panel" : "Hide the reference panel"; };
+        plus.Flyout = plusMenu;
+        // The model picker and the reasoning level are quiet 28 px chips in the row.
+        foreach (var box in new[] { profiles, reasoningChoice }) { box.Height = 28; box.MinHeight = 0; box.FontSize = 12; box.Padding = new Thickness(8, 0, 4, 0); box.VerticalAlignment = VerticalAlignment.Center; box.BorderThickness = new Thickness(0); box.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent); }
+        profiles.MinWidth = 120; profiles.MaxWidth = 220; reasoningChoice.MinWidth = 90; reasoningChoice.MaxWidth = 200;
+        // Context as "16k / 32k"; the full reading, the budget and the compaction note are in its tooltip.
+        var contextShort = new TextBlock { Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+        static string Kilo(string digits) { var n = long.Parse(new string(digits.Where(char.IsDigit).ToArray())); return n >= 1000 ? (n / 1000d).ToString(n >= 10000 ? "0" : "0.#") + "k" : n.ToString(); }
+        void ShowContext()
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(contextUsage.Text, @"(\d[\d.,\u00A0\u202F]*) / (\d[\d.,\u00A0\u202F]*) tokens");
+            contextShort.Text = match.Success ? Kilo(match.Groups[1].Value) + " / " + Kilo(match.Groups[2].Value) : "";
+            ToolTipService.SetToolTip(contextShort, string.Join("\n", new[] { contextUsage.Text, compactionNote.Text, budgetStatus.Text }.Where(t => t.Length > 0)));
+            AutomationProperties.SetName(contextShort, contextUsage.Text);
+        }
+        foreach (var source in new[] { contextUsage, compactionNote, budgetStatus }) source.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ShowContext());
+        send.Style = Token("MasonSendButton"); send.Content = Glyph("\uE724", 14); send.Width = send.Height = 28; send.MinWidth = send.MinHeight = 0; send.Padding = new Thickness(0);
+        ToolTipService.SetToolTip(send, "Send (Enter) · Shift+Enter for a new line");
+        stop.Style = Token("MasonIconSquare"); stop.Content = Glyph("\uE71A", 14);
+        var sendSlot = new Grid(); sendSlot.Children.Add(send); sendSlot.Children.Add(stop);
+        var controls = new Grid { ColumnSpacing = 6, Padding = new Thickness(8, 6, 8, 8) };
+        foreach (var width in new[] { GridLength.Auto, GridLength.Auto, GridLength.Auto, GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto, GridLength.Auto }) controls.ColumnDefinitions.Add(new() { Width = width });
+        void Place(FrameworkElement item, int column) { Grid.SetColumn(item, column); controls.Children.Add(item); }
+        Place(plus, 0); Place(profiles, 1); Place(reasoningChoice, 2); Place(contextShort, 5); Place(sendSlot, 6);
+        // Tools stay one click away as a quiet chip.
+        toolsButton.Style = Token("MasonQuietButton"); toolsButton.Height = 28; toolsButton.Padding = new Thickness(8, 0, 8, 0); toolsButton.FontSize = 12; Place(toolsButton, 3);
+        attachmentRow.Margin = new Thickness(12, 8, 12, 0);
+        var composerBody = new StackPanel { Spacing = 0 };
+        composerBody.Children.Add(attachmentRow); composerBody.Children.Add(message); composerBody.Children.Add(controls);
+        var composer = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
+        var centerBody = new Grid { RowSpacing = 6 };
         centerBody.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); centerBody.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        // One line under the composer: what is happening on the left, the keyboard hint on the right.
-        // Token budget detail belongs with the context meter above it.
-        state.MaxLines = 2; state.TextTrimming = TextTrimming.CharacterEllipsis; state.Opacity = .8;
-        state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ToolTipService.SetToolTip(state, state.Text));
-        footerHint.TextWrapping = TextWrapping.NoWrap; footerHint.VerticalAlignment = VerticalAlignment.Top;
-        contextStrip.Children.Add(budgetStatus);
-        var composeFooter = new Grid { ColumnSpacing = 16 };
-        composeFooter.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        composeFooter.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        composeFooter.Children.Add(state); Grid.SetColumn(footerHint, 1); composeFooter.Children.Add(footerHint);
-        centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll); var compose = Stack(contextStrip, attachmentHint, composer, composeFooter); compose.Spacing = 6; compose.MaxWidth = 940; Grid.SetRow(compose, 1); centerBody.Children.Add(compose);
-        var more = new DropDownButton { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 } }; var menu = Fluent.Acrylic(new MenuFlyout()); more.Flyout = menu;
+        // One quiet line under the box, only while something is happening or went wrong; the idle "Ready" stays hidden.
+        state.MaxLines = 2; state.TextTrimming = TextTrimming.CharacterEllipsis; state.Style = Token("MasonCaptionTertiary"); state.FontSize = 11;
+        void ShowState() { ToolTipService.SetToolTip(state, state.Text); state.Visibility = state.Text.StartsWith("Ready ·", StringComparison.Ordinal) || state.Text.StartsWith("Messages and conversation history", StringComparison.Ordinal) || state.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible; }
+        state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ShowState()); ShowState();
+        attachmentHint.Style = Token("MasonCaptionTertiary"); attachmentHint.FontSize = 11;
+        attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => attachmentHint.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
+        centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
+        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(composer); compose.Children.Add(state);
+        Grid.SetRow(compose, 1); centerBody.Children.Add(compose);
+        var more = new Button { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 }, Style = Token("MasonIconSquare") }; var menu = Fluent.Acrylic(new MenuFlyout()); more.Flyout = menu;
         void Menu(string text, RoutedEventHandler action) { var item = new MenuFlyoutItem { Text = text }; item.Click += action; menu.Items.Add(item); }
         Menu("Rename conversation", async (_, _) =>
         {
@@ -772,14 +808,22 @@ public sealed partial class MainWindow
             }
             finally { dialogOpen = false; }
         });
+        // The compaction summary, when one is in use, is reached from here (it used to sit beside the context meter).
+        var summaryItem = new MenuFlyoutItem { Text = "View the summary of older messages" }; summaryItem.Click += (_, _) => { if (ChatCompactionHistory.Active(conversation) is {} summary) ShowArtifact(new("Conversation summary", "markdown", summary.Markdown)); };
+        menu.Items.Insert(0, summaryItem);
+        menu.Opening += (_, _) => summaryItem.Visibility = ChatCompactionHistory.Active(conversation) == null ? Visibility.Collapsed : Visibility.Visible;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "Conversation actions"); ToolTipService.SetToolTip(more, "Rename, export or delete this conversation");
-        // Model first, its observed state beside it: the same reading order as the Code composer.
-        modelState.VerticalAlignment = VerticalAlignment.Center;
-        // The connection state wraps beside the model picker instead of being clipped in narrow windows.
-        var modelRow = new Grid { ColumnSpacing = 12 }; modelRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); modelRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        modelState.TextWrapping = TextWrapping.Wrap; Grid.SetColumn(modelState, 1); modelRow.Children.Add(profiles); modelRow.Children.Add(modelState);
-        var header = Stack(Toolbar(Row(libraryToggle, title), Row(previewToggle, settingsButton, more)), modelRow); header.Spacing = 8;
-        var center = Vertical(header, centerBody); center.SizeChanged += (_, _) => title.MaxWidth = Math.Max(120, center.ActualWidth - 210); Grid.SetColumn(center, 1); layout.Children.Add(center); layout.Children.Add(previewPanel);
+        // The 48 px header, as on a session: the title (14 px semibold), the model's state muted, then the actions.
+        modelState.Style = Token("MasonCaptionTertiary"); modelState.FontSize = 12; modelState.VerticalAlignment = VerticalAlignment.Center; modelState.MaxLines = 1; modelState.TextTrimming = TextTrimming.CharacterEllipsis; modelState.Opacity = 1;
+        foreach (var button in new[] { previewToggle, settingsButton }) { button.Style = Token("MasonIconSquare"); button.MinWidth = 0; button.MinHeight = 0; button.Padding = new Thickness(0); }
+        var headerGrid = new Grid { ColumnSpacing = 10, Height = 48, Padding = new Thickness(20, 0, 12, 0) };
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        headerGrid.Children.Add(title); Grid.SetColumn(modelState, 1); headerGrid.Children.Add(modelState);
+        var headerActions = Row(previewToggle, settingsButton, more); headerActions.Spacing = 4; headerActions.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(headerActions, 2); headerGrid.Children.Add(headerActions);
+        var header = ThemedBorder("BorderThickness='0,0,0,1' BorderBrush='{ThemeResource DividerStrokeColorDefaultBrush}'"); header.Child = headerGrid;
+        var center = new Grid(); center.RowDefinitions.Add(new() { Height = GridLength.Auto }); center.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        center.Children.Add(header); Grid.SetRow(centerBody, 1); center.Children.Add(centerBody);
+        center.SizeChanged += (_, _) => title.MaxWidth = Math.Max(120, center.ActualWidth * .5); Grid.SetColumn(center, 1); layout.Children.Add(center); layout.Children.Add(previewPanel);
         layout.Loaded += async (_, _) => { if (layout.Visibility == Visibility.Visible) { await Preview(); await RefreshServer(); } };
         layout.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, async (_, _) => { if (layout.IsLoaded && layout.Visibility == Visibility.Visible) { await Preview(); await RefreshServer(); } });
         Select(conversation); Arrange();

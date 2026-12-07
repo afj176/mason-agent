@@ -12,14 +12,14 @@
 
 </div>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent coding session on Windows: the agent's explanation of a CSV parsing fix, 3 of 3 checks passed, a suggested note to remember, and Moments beside it showing the run's test, new file and change"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, 3 checked and 3 for you to try, with Review changes, Keep all and Undo all"></picture>
 
 Add a project folder, ask for a change, and review every edit before you keep it. Your code and your conversations stay on your computer: models are reached only on localhost, and there is no account and no telemetry.
 
 ## Quick start
 
 1. [Install](#install) the app for your system.
-2. Open **Models** and run **Quick setup**. It installs llama.cpp and downloads a coding model that fits your computer, after you confirm.
+2. Open **Models**. **Picks for this PC** suggests three coding models sized to your computer; choose **Download and use**. If Mason has no llama.cpp yet, set it up under **Engines**.
 3. Add a project folder and describe a change.
 
 Or in a terminal, with no options:
@@ -33,21 +33,24 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 
 ## What it does
 
-- **Reviewed edits.** Every edit shows as a diff. Sessions start read-only; you choose whether Mason asks before each edit and command or works on its own.
+- **One window.** Projects, their sessions and your chats in the sidebar; one conversation in the centre.
+- **An honest result.** Each run ends with one card that says what was checked and what is for you to try. A run reads as passed only when a check proved it.
+- **Review your way.** When Mason changes files, it can ask before each edit, let you review when it's done, or keep the changes automatically, and it can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
 - **A sandbox for Auto.** In Auto, commands run in your system's sandbox, limited to the project and with no network unless you allow a destination.
-- **Undo a whole request.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
+- **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
 - **Your own models.** GGUF models run through llama.cpp, with no separate server to start. Transformers weights and any OpenAI-compatible server on localhost work too.
-- **A model library.** See which models on your computer suit the agent and fit your memory, and search and download from Hugging Face.
+- **Models sized to your computer.** Picks for this PC are read live from Hugging Face and sized to your memory, and Mason's coding test shows how your own models really do. A model shows Ready only once it answers; a message you send while it loads waits and sends when it's ready.
+- **Updates in the app.** Mason offers new versions and downloads and installs them for you. It tells you when a newer llama.cpp is out, and a model that needs one offers **Update and load**.
 - **Checks before it says done.** Language servers check each edit, and your project's tests run before a request finishes, so the model fixes what they catch.
 - **Your agents, commands and MCP servers.** Markdown agents and slash commands in `.mason/`, and the ones you keep in `.claude/` and `.opencode/`. MCP tools are called only when you switch them on.
-- **Chat.** Talk a problem through with a model, apart from your coding sessions, with documents and pictures attached.
-- **Notes.** Keep short facts about the project in the Notes tray under the request box. Mason reads every one with each request, and can suggest one for you to keep.
+- **Chat.** Talk a problem through with a model, apart from your coding sessions, with documents and pictures attached. Chats are listed in the sidebar.
+- **Notes.** Keep short facts about the project in Notes. Mason reads every one with each request, and can suggest one for you to keep.
 - **Schedules and notifications.** Run a request hourly, daily or weekly, unattended. Your system tells you when a session finishes or needs you.
 - **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
 
-There is much more: comments on diff lines, experiments in worktrees, pull request drafts, background tasks, pages checked in a real browser. See [everything Mason Agent does](docs/features.md).
+There is much more: experiments in worktrees, pull request drafts, background tasks, pages checked in a real browser. See [everything Mason Agent does](docs/features.md).
 
 ## Install
 
@@ -103,10 +106,12 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | In a session | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
+| `/changes ask\|review\|keep` · `/changes commit on\|off` | When Mason changes files: ask before each edit, review when done, or keep automatically; commit after each run |
 | `/permission read\|review\|edits\|auto` | What Mason may do without asking |
 | `/ask` · `/build` | Answer questions only, or make changes |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The models on this computer; `start`, `search`, `download` and `setup` manage them |
+| `/models` | The model in use and its jobs; `picks`, `library`, `test`, `connections` and `list` show the rest, and `start`, `search`, `download` and `setup` manage them |
+| `/update` | Check for a newer Mason; `/update install` installs it |
 | `/notes` · `/note TEXT` | The notes Mason reads with every request; add one, `/notes remove N`, `/notes clear` |
 | `/theme` | Choose the theme the app and `mason` share |
 | `/help` | Everything else |
@@ -124,7 +129,7 @@ Each platform is its own native project: WinUI 3 and C# in [`windows/`](windows)
 
 ## Privacy
 
-Everything stays on your computer: projects, sessions, chats and settings live in your local profile, and models are reached only on localhost. Mason Agent connects to the internet only when you ask it to: searching or downloading models from Hugging Face, setting up the optional quantized runtime, or allowing a specific destination for a sandboxed command. There is no telemetry.
+Everything stays on your computer: projects, sessions, chats and settings live in your local profile, and models are reached only on localhost. Mason Agent connects to the internet only for these: a daily check on GitHub for a newer Mason (which you can switch off) and llama.cpp, reading model picks from Hugging Face on the Models page, and what you ask for: searching or downloading models, installing an update, setting up the optional quantized runtime, or allowing a specific destination for a sandboxed command. There is no telemetry.
 
 ## License
 

@@ -261,6 +261,144 @@ button.composer-control.suggested-action:disabled { opacity: 0.5; }
 .mark-muted { color: @mason_muted; }
 button.check-link { font-size: 12px; font-weight: normal; color: @mason_muted; padding: 0 4px; min-height: 0; }
 .check-more > title { font-size: 12px; color: @mason_muted; }
+/* ---- The thread-first window (docs/design/thread-first.md): 13 px UI, 14 px chat at 1.6, 28 px controls with a 6 px
+   radius, 30 px rows, cards on the card colour with a 1 px hairline and a 12 px radius. The accent is kept for the
+   primary button, Send, links and the review dot. ---- */
+window.background { font-size: 13px; }
+headerbar.title-bar { min-height: 40px; box-shadow: none; border-bottom: 1px solid @mason_seam; }
+headerbar.title-bar .brand-title { font-weight: 600; font-size: 13px; }
+button.header-icon { min-width: 28px; min-height: 28px; padding: 0; border-radius: 6px; }
+button.model-chip-button { min-height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: normal; box-shadow: none;
+  background: alpha(@view_fg_color, 0.05); color: @mason_muted; }
+.model-dot, .nav-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @mason_muted; }
+.model-dot.dot-ready { background: @success_color; }
+.model-dot.dot-loading { background: transparent; border: 1.5px solid @accent_bg_color; min-width: 3px; min-height: 3px; }
+.model-dot.dot-warming { background: @warning_color; }
+button.model-chip-button.chip-failed { background: alpha(@error_color, 0.12); color: @error_color; }
+menubutton.why-button > button { min-height: 26px; padding: 0 6px; font-size: 12px; font-weight: normal; color: @error_color; }
+.held-row { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 10px 12px; }
+.held-note { font-size: 13px; color: @mason_muted; }
+.composer-card.composer-compact { border-radius: 12px; padding: 4px 6px 4px 0; }
+.composer-card.composer-compact .composer-row { padding: 0 4px; }
+.model-dot.dot-failed { background: @error_color; }
+.nav-dot { background: @accent_bg_color; }
+.sidebar-pane { padding: 10px 8px; }
+.sidebar-pane list.navigation-sidebar { padding: 0; margin: 0; }
+.sidebar-pane list.navigation-sidebar > row { min-height: 30px; padding: 0 10px; margin: 1px 0; border-radius: 6px; }
+.sidebar-pane list.navigation-sidebar > row:hover { background: alpha(@view_fg_color, 0.05); }
+.sidebar-pane list.navigation-sidebar > row:selected { background: alpha(@view_fg_color, 0.09); color: @window_fg_color; font-weight: 500; }
+.sidebar-pane .session-list > row:not(:selected) .item-row label { color: @mason_muted; }
+.sidebar-pane row.new-session-row { min-height: 32px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; font-weight: 500; margin-bottom: 4px; }
+.nav-accel { font-size: 11px; color: @mason_muted; }
+.sidebar-pane row.group-row { min-height: 0; padding: 14px 10px 4px 10px; background: none; }
+.caps-label { font-size: 11px; font-weight: 600; color: @mason_muted; letter-spacing: 0.04em; }
+button.group-add { min-width: 20px; min-height: 20px; padding: 0; opacity: 0; -gtk-icon-size: 12px; }
+row.group-row:hover button.group-add, button.group-add:focus { opacity: 1; }
+.review-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: @accent_bg_color; }
+.sidebar-pane.rail { padding: 10px 6px; }
+.session-header { min-height: 48px; padding: 0 20px; border-bottom: 1px solid @mason_seam; }
+.session-title { font-weight: 600; font-size: 14px; }
+.session-where { font-size: 12px; color: @mason_muted; }
+button.header-button { min-height: 28px; padding: 0 10px; border-radius: 6px; font-weight: normal; box-shadow: none;
+  border: 1px solid @mason_seam; background: @card_bg_color; }
+button.header-button:hover { background: mix(@card_bg_color, @view_fg_color, 0.04); }
+button.header-button.suggested-action { background: @accent_bg_color; color: @accent_fg_color; border-color: transparent; font-weight: 500; }
+button.header-button.flat { border-color: transparent; background: transparent; }
+.figure-added { color: @success_color; font-family: monospace; font-size: 11px; }
+.figure-removed { color: @error_color; font-family: monospace; font-size: 11px; }
+/* The thread. */
+.turn { margin-bottom: 0; }
+label.request-bubble { background: alpha(@view_fg_color, 0.055); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
+.answer label { font-size: 14px; line-height: 1.6; }
+.live-text { font-size: 13px; }
+button.worked-line { min-height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: normal; box-shadow: none;
+  border: 1px solid @mason_seam; background: @card_bg_color; color: @mason_muted; }
+.worked-rows { padding: 6px 0 0 12px; }
+button.link-button-small { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; }
+.result-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; }
+.result-header { padding: 12px 14px; border-bottom: 1px solid alpha(@view_fg_color, 0.05); }
+.result-headline { font-weight: 600; font-size: 14px; }
+.result-count { color: @mason_muted; }
+.result-titles > flowboxchild { padding: 0; min-height: 0; background: none; }
+.result-files { font-family: monospace; font-size: 12px; color: @mason_muted; }
+.result-files .figure-added, .result-files .figure-removed { font-size: 12px; }
+.result-rows { padding: 6px 14px; }
+.result-row { min-height: 30px; }
+.result-how { font-size: 12px; color: @mason_muted; }
+button.result-link { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; }
+.result-footer { padding: 10px 14px; border-top: 1px solid alpha(@view_fg_color, 0.05); background: @window_bg_color; border-radius: 0 0 12px 12px; }
+button.result-action { min-height: 30px; padding: 0 12px; border-radius: 6px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; }
+button.result-action.suggested-action { background: @accent_bg_color; color: @accent_fg_color; border-color: transparent; font-weight: 500; }
+button.result-action.flat { border-color: transparent; background: transparent; color: @mason_muted; padding: 0 4px; }
+.result-dot { min-width: 16px; min-height: 16px; border-radius: 8px; font-size: 10px; }
+.result-dot.dot-good { background: alpha(@success_color, 0.14); color: @success_color; }
+.result-dot.dot-bad { background: alpha(@error_color, 0.14); color: @error_color; }
+.result-dot.dot-try { border: 1.5px solid alpha(@view_fg_color, 0.25); }
+.try-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 12px 14px; }
+.try-title { font-weight: 600; }
+.try-item { font-size: 14px; }
+/* The request box. */
+.composer-card { border-radius: 14px; padding: 0; border-color: @mason_seam; box-shadow: 0 1px 2px alpha(black, 0.04); }
+.composer-card:focus-within { border-color: alpha(@view_fg_color, 0.25); }
+.composer-card textview { font-size: 14px; }
+.composer-row { padding: 6px 8px 8px 8px; }
+.composer-hint { font-size: 14px; color: @mason_muted; }
+menubutton.composer-icon > button, button.composer-icon { min-width: 28px; min-height: 28px; padding: 0; border-radius: 6px; background: transparent; box-shadow: none; }
+.segmented { min-height: 28px; border-radius: 6px; background: alpha(@view_fg_color, 0.05); padding: 2px; }
+.segmented > button.segment { min-height: 24px; padding: 0 10px; border-radius: 5px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
+.segmented > button.segment:checked { background: @card_bg_color; color: @window_fg_color; font-weight: 500; box-shadow: 0 1px 1px alpha(black, 0.06); }
+menubutton.composer-chip > button, button.composer-chip { min-height: 28px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
+menubutton.composer-chip > button:hover, button.composer-chip:hover { background: alpha(@view_fg_color, 0.05); }
+.context-count { font-size: 11px; color: @mason_muted; }
+button.send-square { min-width: 28px; min-height: 28px; padding: 0; border-radius: 7px; }
+button.send-square:not(.suggested-action) { background: alpha(@view_fg_color, 0.08); }
+.plus-menu button.plus-row, .plus-menu menubutton.plus-row > button { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; background: transparent; box-shadow: none; }
+.plus-menu button.plus-row:hover, .plus-menu menubutton.plus-row > button:hover { background: alpha(@view_fg_color, 0.06); }
+menubutton.comments-pill > button { min-height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; box-shadow: none; background: alpha(@view_fg_color, 0.06); }
+.changes-menu { min-width: 300px; }
+.changes-choice { padding: 6px 4px; }
+.choice-name { font-weight: 500; }
+.choice-explain { font-size: 12px; color: @mason_muted; }
+.changes-commit { padding: 8px 4px 2px 4px; border-top: 1px solid @mason_seam; margin-top: 4px; }
+/* The new-session screen and the first launch. */
+.new-title { font-size: 26px; font-weight: 600; }
+button.suggestion-chip { min-height: 30px; padding: 0 12px; border-radius: 15px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; color: alpha(@window_fg_color, 0.85); }
+.composer-hero { margin-top: 8px; }
+/* The side panel: tabs, then the review panel. */
+.side-panel { border-left: 1px solid @mason_seam; }
+.surface-header { min-height: 48px; padding: 0 10px 0 14px; }
+button.panel-tab { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; background: transparent; box-shadow: none; color: @mason_muted; }
+button.panel-tab.panel-tab-selected { background: alpha(@view_fg_color, 0.07); color: @window_fg_color; font-weight: 500; }
+.live-pill { font-size: 11px; font-weight: 600; color: @accent_color; }
+.review-files { border-right: 1px solid @mason_seam; background: @mason_pane; }
+button.review-file-row { min-height: 30px; padding: 0 8px; border-radius: 6px; font-weight: normal; }
+button.review-file-row.review-file-chosen { background: alpha(@view_fg_color, 0.07); }
+.file-dot { min-width: 6px; min-height: 6px; border-radius: 3px; background: alpha(@view_fg_color, 0.25); }
+.file-dot.file-dot-chosen { background: @accent_bg_color; }
+.review-kept-mark { color: @success_color; font-size: 11px; }
+.review-undone-mark { color: @mason_muted; font-size: 11px; }
+.review-state { font-size: 11px; color: @mason_muted; }
+.file-figures .figure-added { font-size: 11px; }
+.review-tally { font-size: 12px; color: @mason_muted; padding: 10px 12px; border-top: 1px solid @mason_seam; }
+.surface-header button.header-button { min-height: 30px; }
+.review-file-header { min-height: 40px; padding: 0 14px; border-bottom: 1px solid @mason_seam; }
+.review-file-name { font-weight: 500; font-size: 13px; }
+button.header-button.file-button { min-height: 26px; padding: 0 9px; font-size: 12px; }
+.review-file-kind { font-size: 12px; color: @mason_muted; }
+.review-empty-title { font-weight: 600; font-size: 14px; }
+.hunk { border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
+.hunk-header { padding: 4px 6px 4px 10px; border-bottom: 1px solid @mason_seam; background: alpha(@view_fg_color, 0.03); border-radius: 8px 8px 0 0; }
+.hunk-title { font-size: 12px; color: @mason_muted; }
+.diff-row { font-family: monospace; font-size: 12px; min-height: 22px; }
+.diff-row.diff-added, .diff-row.diff-removed { color: @window_fg_color; }
+.diff-row.diff-added { background: alpha(@success_color, 0.06); }
+.diff-row.diff-removed { background: alpha(@error_color, 0.06); }
+button.line-number { min-width: 40px; min-height: 0; padding: 0 8px 0 0; border-radius: 0; font-family: monospace; font-size: 11px; font-weight: normal; color: @mason_muted; }
+button.line-number:hover { color: @accent_color; background: alpha(@accent_bg_color, 0.08); }
+.diff-mark { min-width: 14px; color: @mason_muted; }
+.line-comment { font-size: 12px; margin: 2px 8px 4px 54px; padding: 6px 10px; border-left: 2px solid @accent_bg_color; background: alpha(@view_fg_color, 0.03); }
+.comment-box { margin: 4px 8px 8px 54px; padding: 8px; border: 1px solid @mason_seam; border-radius: 8px; background: @card_bg_color; }
+.review-hint { font-size: 11px; color: @mason_muted; padding: 8px 12px; border-top: 1px solid @mason_seam; }
 )css";
 
 Glib::RefPtr<Gtk::CssProvider> palette() {
@@ -474,7 +612,7 @@ Gtk::Widget* problem_notice(const std::string& name, const std::string& title, c
     const bool attention = name == pose::attention;
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 20);
     box->add_css_class("problem-notice");
-    box->append(*pose_picture(name, attention ? 80 : 66, attention ? "needs your attention" : "something went wrong"));
+    box->append(*pose_picture(name, 88, attention ? "needs your attention" : "something went wrong"));
     auto* text = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
     text->set_valign(Gtk::Align::CENTER);
     text->set_hexpand(true);

@@ -4,11 +4,21 @@ The [README](../README.md#install) has the steps. This page answers the question
 
 ## Getting a model
 
-Mason Agent doesn't include a model. The quickest way is **Models → Quick setup**, which installs llama.cpp for your hardware and downloads a coding model that fits after you confirm. You can also use:
+Mason Agent doesn't include a model. The quickest way is **Models → Picks for this PC**: it suggests three coding models sized to your computer, and **Download and use** gets one and loads it. Set up llama.cpp under **Engines** if Mason has none yet. In a terminal, `mason` offers to download one that fits, and `/models setup` installs llama.cpp and downloads a model that fits after you confirm. You can also use:
 
 - **GGUF files you already have.** Mason finds them and runs them with llama.cpp.
 - **A server you already run**, such as llama.cpp, LM Studio or Ollama, as long as it is on this computer and speaks the OpenAI API.
 - **Transformers (safetensors) weights**, through your own Python with PyTorch and Transformers installed.
+
+## Updates
+
+Mason checks GitHub once a day and offers a new version at the foot of the sidebar. **Update** downloads it, checks it against the published files and installs it, then restarts Mason:
+
+- **Windows:** runs the new installer quietly. The portable ZIP opens the release page instead.
+- **macOS:** replaces the app where it is, or opens the installer package if it can't.
+- **Linux:** the archive install runs the new `install.sh`; the `.deb` install asks for your password to install the new package.
+
+Turn the check off, or have updates install on their own, in **Settings**. In a terminal, `/update` checks and `/update install` installs.
 
 ## Where your data is kept
 

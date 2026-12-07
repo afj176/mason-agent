@@ -1,0 +1,42 @@
+{
+  "Version": 1,
+  "Scenarios": [
+    {
+      "Id": "count",
+      "Requirement": "The count shows only chores that are not done",
+      "Page": "index.html",
+      "Steps": [
+        { "Op": "text", "Target": "#left", "Value": "1 left" }
+      ]
+    },
+    {
+      "Id": "clear",
+      "Requirement": "Clear done removes every finished chore",
+      "Page": "index.html",
+      "Steps": [
+        { "Op": "click", "Target": "#clear", "Value": "" },
+        { "Op": "count_distinct", "Target": "#list li", "Value": "1" }
+      ]
+    },
+    {
+      "Id": "add",
+      "Requirement": "Adding a chore raises the count",
+      "Page": "index.html",
+      "Steps": [
+        { "Op": "fill", "Target": "#new", "Value": "Water the plants" },
+        { "Op": "click", "Target": "#add", "Value": "" },
+        { "Op": "text", "Target": "#left", "Value": "2 left" }
+      ]
+    },
+    {
+      "Id": "empty",
+      "Requirement": "With every chore cleared the page says Nothing to do",
+      "Page": "index.html",
+      "Steps": [
+        { "Op": "click", "Target": "#list li input", "Value": "" },
+        { "Op": "click", "Target": "#clear", "Value": "" },
+        { "Op": "text", "Target": "#empty", "Value": "Nothing to do" }
+      ]
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 import SwiftUI
 import MasonCore
 
-// The request box's Access and Tools chips, their popovers, the Add tools dialog and the update banner. The words come
-// from MasonCore (Access, ToolRows, AddTools, UpdateCheck), so the app says what /access, /tools and /update say.
+// The request box's Access and Tools chips, their popovers and the Add tools dialog. The words come from MasonCore
+// (Access, ToolRows, AddTools), so the app says what /access and /tools say.
 
 extension AppModel {
     var dataHome: URL { store?.folder.deletingLastPathComponent() ?? DataHome.url }
@@ -20,38 +20,7 @@ extension AppModel {
         addToolsShown = true
     }
 
-    /// At start: the notice the last check left, then a check in the background when one is due. Failures are silent.
-    func startUpdateCheck() {
-        let home = dataHome
-        let cache = UpdateCheck.load(home: home)
-        updateChecks = cache.enabled
-        updateRelease = UpdateCheck.notice(cache)
-        guard cache.enabled else { return }
-        // refresh is not tied to the main actor, so the request and the file work happen off it.
-        Task { [weak self] in
-            let fresh = await UpdateCheck.refresh(home: home)
-            self?.updateRelease = UpdateCheck.notice(fresh)
-        }
-    }
-
-    /// Reads the cache again, after /update or the setting changed it.
-    func refreshUpdateNotice() {
-        let cache = UpdateCheck.load(home: dataHome)
-        updateChecks = cache.enabled
-        updateRelease = UpdateCheck.notice(cache)
-    }
-
-    func dismissUpdate() {
-        if let release = updateRelease { UpdateCheck.dismiss(release.version, home: dataHome) }
-        updateRelease = nil
-    }
-
-    /// Settings, General: Check for updates. Off makes no request; on checks when one is due.
-    func setUpdateChecks(_ on: Bool) {
-        UpdateCheck.setEnabled(on, home: dataHome)
-        refreshUpdateNotice()
-        if on { startUpdateCheck() }
-    }
+    // The update check, its settings and the update card's actions are in AppModel+Models.swift.
 }
 
 /// A switch-like count pill, as the Tools chips show.
@@ -59,7 +28,7 @@ struct CountPill: View {
     let count: Int
     var body: some View {
         Text("\(count)")
-            .font(.caption2.weight(.semibold)).monospacedDigit()
+            .font(.system(size: 11, weight: .semibold)).monospacedDigit()
             .padding(.horizontal, 6).padding(.vertical, 1)
             .background(Brand.accent.opacity(0.18), in: Capsule())
     }
@@ -113,16 +82,16 @@ struct AccessPopover: View {
         let internet = Access.internet(current, home: model.dataHome)
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(Access.title).font(.title3.weight(.semibold))
-                Text("This session · " + URL(fileURLWithPath: current.workspace).lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                Text(Access.title).font(.system(size: 14, weight: .semibold))
+                Text("This session · " + URL(fileURLWithPath: current.workspace).lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Changes").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Changes").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Picker("Changes", selection: Binding(get: { Access.change(current).permission }, set: { model.setPermission($0) })) {
                     ForEach(Access.changes, id: \.word) { change in
                         VStack(alignment: .leading, spacing: 1) {
                             Text(change.name)
-                            Text(change.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(change.detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.vertical, 2)
                         .tag(change.permission)
@@ -133,19 +102,19 @@ struct AccessPopover: View {
                 .accessibilityLabel("Changes")
             }
             VStack(alignment: .leading, spacing: 6) {
-                Text("Internet").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text("Internet").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                 Picker("Internet", selection: Binding(get: { internet.mode }, set: { model.setInternet($0) })) {
                     ForEach(Access.internets, id: \.word) { choice in Text(choice.name).tag(choice.mode) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .accessibilityLabel("Internet")
-                Text(internet.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(internet.detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             DisclosureGroup(isExpanded: $advanced) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(Shell.path).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                    Text(Access.shellNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(Shell.path).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled)
+                    Text(Access.shellNote).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,8 +188,8 @@ struct ToolsPopover: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ToolRows.title).font(.title3.weight(.semibold))
-                    Text("In this project · \(ToolRows.count(rows)) on").font(.caption).foregroundStyle(.secondary)
+                    Text(ToolRows.title).font(.system(size: 14, weight: .semibold))
+                    Text("In this project · \(ToolRows.count(rows)) on").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 TextField("Find a tool", text: $filter)
@@ -232,10 +201,10 @@ struct ToolsPopover: View {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(ToolRows.sections.enumerated()), id: \.offset) { _, section in
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(section.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            Text(section.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                             let members = shown.filter { $0.kind == section.kind }
                             if members.isEmpty {
-                                Text(ToolRows.empty).font(.callout).foregroundStyle(.secondary)
+                                Text(ToolRows.empty).font(.system(size: Size.ui)).foregroundStyle(.secondary)
                             }
                             ForEach(members) { row in rowView(row) }
                         }
@@ -267,11 +236,11 @@ struct ToolsPopover: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name)
-                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text(row.detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer()
             if row.alwaysOn {
-                Text("Always on").font(.caption2.weight(.semibold))
+                Text("Always on").font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(Color.primary.opacity(0.08), in: Capsule())
             } else {
@@ -318,15 +287,15 @@ struct ImageAdviceView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let problem {
-                Text(problem).font(.callout).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
+                Text(problem).font(.system(size: Size.ui)).foregroundStyle(Brand.caution).fixedSize(horizontal: false, vertical: true)
                 if choices.isEmpty {
-                    Text("None of your models declares image input.").font(.caption).foregroundStyle(.secondary)
+                    Text("None of your models declares image input.").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 ForEach(choices) { choice in
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(choice.model.name).lineLimit(1).truncationMode(.middle)
-                            Text(choice.record).font(.caption).foregroundStyle(.secondary)
+                            Text(choice.record).font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button("Use") { model.start(choice.model) }.disabled(model.modelBusy != nil)
@@ -363,7 +332,7 @@ struct AddToolsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(AddTools.title).font(.title2.weight(.semibold))
+                Text(AddTools.title).font(.system(size: 16, weight: .semibold))
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
@@ -373,7 +342,7 @@ struct AddToolsSheet: View {
                     ForEach(AddTools.sections) { section in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(section.name).fontWeight(.medium)
-                            Text(section.blurb).font(.caption).foregroundStyle(.secondary)
+                            Text(section.blurb).font(.system(size: 11)).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 3)
                         .tag(section.id)
@@ -409,7 +378,7 @@ struct AddToolsIntro: View {
     var body: some View {
         if let section = AddTools.sections.first(where: { $0.id == id }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(section.name).font(.title3.weight(.semibold))
+                Text(section.name).font(.system(size: 14, weight: .semibold))
                 if !section.body.isEmpty { Text(section.body).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
         }
@@ -460,10 +429,10 @@ struct NewSkillSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("New skill").font(.headline)
+            Text("New skill").font(.system(size: Size.ui, weight: .semibold))
             TextField("Name, such as release", text: $newName).textFieldStyle(.roundedBorder)
             TextField("What it is for", text: $newDescription).textFieldStyle(.roundedBorder)
-            Text("Mason makes .mason/skills/NAME/SKILL.md in this project and opens it.").font(.caption).foregroundStyle(.secondary)
+            Text("Mason makes .mason/skills/NAME/SKILL.md in this project and opens it.").font(.system(size: 11)).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { done() }.keyboardShortcut(.cancelAction)
@@ -530,7 +499,7 @@ struct AddConnectorSection: View {
                             HStack(spacing: 6) {
                                 Text(tool.name)
                                 if let tag = tool.tag {
-                                    Text(tag).font(.caption2.weight(.semibold))
+                                    Text(tag).font(.system(size: 11, weight: .semibold))
                                         .padding(.horizontal, 6).padding(.vertical, 1)
                                         .background((tool.readOnly == true ? Brand.success : Brand.caution).opacity(0.18), in: Capsule())
                                 }
@@ -606,7 +575,7 @@ struct AddExtensionSection: View {
                     HStack {
                         VStack(alignment: .leading) {
                             Text("\(bundle.name) \(bundle.version)")
-                            if !bundle.description.isEmpty { Text(bundle.description).font(.caption).foregroundStyle(.secondary) }
+                            if !bundle.description.isEmpty { Text(bundle.description).font(.system(size: 11)).foregroundStyle(.secondary) }
                         }
                         Spacer()
                         Button("Add Its Servers") { run("servers \(bundle.name) add", show: true) }
@@ -670,8 +639,8 @@ struct AddLanguageSection: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.name)
-                if !row.state.isEmpty { Text(row.state).font(.caption).foregroundStyle(.secondary) }
-                if !row.hint.isEmpty { Text(row.hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if !row.state.isEmpty { Text(row.state).font(.system(size: 11)).foregroundStyle(.secondary) }
+                if !row.hint.isEmpty { Text(row.hint).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer()
             if installing == row.id { ProgressView().controlSize(.small) }
@@ -695,29 +664,5 @@ struct AddLanguageSection: View {
             installing = nil
             load()
         }
-    }
-}
-
-// MARK: update notice
-
-/// The banner strip at the top of the window when a newer release is out. Closing it hides it for that version.
-struct UpdateBanner: View {
-    @EnvironmentObject var model: AppModel
-    let release: UpdateCheck.Release
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle").foregroundStyle(Brand.accent)
-            Text(UpdateCheck.noticeText(release)).foregroundStyle(Brand.ink)
-            Spacer()
-            Button("What's new") { if let url = URL(string: release.url) { NSWorkspace.shared.open(url) } }
-            Button { model.dismissUpdate() } label: { Image(systemName: "xmark") }
-                .buttonStyle(.borderless)
-                .help("Close")
-                .accessibilityLabel("Close")
-        }
-        .padding(.horizontal, 14).padding(.vertical, 7)
-        .background(Brand.accent.opacity(0.12))
-        .overlay(alignment: .bottom) { Divider() }
     }
 }

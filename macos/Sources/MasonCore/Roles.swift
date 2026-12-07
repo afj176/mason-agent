@@ -63,7 +63,7 @@ public enum Roles {
         return (try? JSONDecoder().decode(ModelRoles.self, from: data)) ?? ModelRoles()
     }
 
-    static func save(_ roles: ModelRoles, home: URL) throws {
+    public static func save(_ roles: ModelRoles, home: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try encoder.encode(roles).write(to: home.appendingPathComponent("roles.json"), options: .atomic)

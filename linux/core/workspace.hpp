@@ -65,4 +65,10 @@ std::vector<DiffLine> diff_lines(const std::optional<std::string>& before, const
 struct DiffCounts { int added = 0, removed = 0; };
 DiffCounts diff_counts(const std::optional<std::string>& before, const std::string& after);
 
+/// The three suggestions under the new-session composer (docs/design/thread-first.md §6), naming a real file of the
+/// project: "Explain this project", "Find bugs in index.html", "Add a dark mode" for a site; for other code
+/// "Find bugs in <main file>" and "Add tests for <main file>"; "Find likely bugs" and "Add tests for the main code"
+/// when no file stands out.
+std::vector<std::string> starter_suggestions(const std::string& project);
+
 }  // namespace mason

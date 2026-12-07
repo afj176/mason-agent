@@ -1,0 +1,309 @@
+using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Mason;
+using Mason.Code;
+
+/// <summary>
+/// docs/design/updates-models.md on Windows: pinned Mason release files and their checksums, the relauncher, the
+/// llama.cpp release pick and notice, architecture gating, and "loaded means ready" against a fake server. Nothing
+/// here reaches the network or installs anything; every file is written inside the check's own folder.
+/// </summary>
+internal static class UpdatesModelsChecks
+{
+    /// <summary>Answers each request with the first matching route; records every request as "METHOD path".</summary>
+    sealed class Fake(Func<HttpRequestMessage, int, HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        public readonly List<string> Seen = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            int n; lock (Seen) { Seen.Add(request.Method.Method + " " + request.RequestUri!.AbsolutePath); n = Seen.Count; }
+            return Task.FromResult(answer(request, n));
+        }
+    }
+
+    static HttpResponseMessage Status(int code, string body = "") => new((HttpStatusCode)code) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    static HttpResponseMessage Bytes(byte[] body) => new(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
+    static HttpResponseMessage Redirect(string to) { var r = new HttpResponseMessage(HttpStatusCode.Found); r.Headers.Location = new Uri(to); return r; }
+    static string Sha(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    static async Task<bool> Throws<T>(Func<Task> action, Func<T, bool>? also = null) where T : Exception
+    {
+        try { await action(); return false; }
+        catch (T e) { return also?.Invoke(e) ?? true; }
+    }
+
+    internal static async Task Run(string root, Action<bool, string> check)
+    {
+        var area = Path.Combine(root, "updates-models");
+        if (Directory.Exists(area)) Directory.Delete(area, true);
+        Directory.CreateDirectory(area);
+        Releases(check);
+        await Downloads(Path.Combine(area, "download"), check);
+        await Relauncher(Path.Combine(area, "relaunch"), check);
+        await Llama(check);
+        Gating(check);
+        await Readiness(check);
+        await LoadingRetry(check);
+    }
+
+    // ── Mason releases: pinning, digests, page fallback, first note ─────────────────────────────────────────────────
+    static void Releases(Action<bool, string> check)
+    {
+        const string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        string Asset(string name, string url, long size = 1000, string digest = "sha256:" + sha) =>
+            JsonSerializer.Serialize(new { name, size, digest, browser_download_url = url });
+        var good = CodeUpdates.DownloadPrefix + "v2.14.0/MasonAgent-2.14.0-Setup-x64.exe";
+        var json = "{\"tag_name\":\"v2.14.0\",\"html_url\":\"https://evil.example.com/x\",\"body\":\"## What's Changed\\n* In-app updates by @someone in https://github.com/afj176/mason-agent/pull/81\\n* More\",\"assets\":[" + string.Join(",",
+            Asset("MasonAgent-2.14.0-Setup-x64.exe", good),
+            Asset("Foreign.exe", "https://evil.example.com/afj176/mason-agent/releases/download/v2.14.0/Foreign.exe"),
+            Asset("OtherRepo.exe", "https://github.com/someone/else/releases/download/v2.14.0/OtherRepo.exe"),
+            Asset("WrongTag.exe", CodeUpdates.DownloadPrefix + "v2.13.0/WrongTag.exe"),
+            Asset("NoDigest.exe", CodeUpdates.DownloadPrefix + "v2.14.0/NoDigest.exe", digest: ""),
+            Asset("Huge.exe", CodeUpdates.DownloadPrefix + "v2.14.0/Huge.exe", size: CodeUpdates.MaxAssetBytes + 1),
+            Asset("Plain.exe", "http://github.com/afj176/mason-agent/releases/download/v2.14.0/Plain.exe")) + "]}";
+        using var doc = JsonDocument.Parse(json);
+        var release = CodeUpdates.ParseRelease(doc.RootElement)!;
+        check(release.Version == "2.14.0" && release.Tag == "v2.14.0" && release.Assets.Length == 1 && release.Assets[0].Url == good && release.Assets[0].Sha256 == sha,
+            "Update: only this repository's https release downloads with this tag, a sha256 digest and a sane size are kept");
+        check(release.Url == CodeUpdates.ReleasePages + "tag/v2.14.0", "Update: a foreign html_url falls back to the canonical release page");
+        check(release.Notes == "In-app updates", "Update: the first note skips headings and drops the bullet and the \"by @x in url\" tail");
+        using var odd = JsonDocument.Parse("{\"tag_name\":\"v2.14.0/../x\"}");
+        check(CodeUpdates.ParseRelease(odd.RootElement) == null && CodeUpdates.Parse("2.14") == (2, 14, 0) && CodeUpdates.Parse("v3") == (3, 0, 0) && CodeUpdates.Parse("2.x") == null,
+            "Update: versions read as x, x.y or x.y.z; a tag with a path in it is refused");
+        check(CodeUpdates.Pinned(good, "v2.14.0", "MasonAgent-2.14.0-Setup-x64.exe") && !CodeUpdates.Pinned(good + "?x=1", "v2.14.0", "MasonAgent-2.14.0-Setup-x64.exe") &&
+              !CodeUpdates.Pinned("https://github.com:8443/afj176/mason-agent/releases/download/v2.14.0/a.exe", null, "a.exe"), "Update: pinning refuses queries and other ports");
+        var state = new CodeUpdateState(Latest: "2.14.0", Assets: release.Assets);
+        check(CodeUpdates.SetupAsset(state)?.Name == "MasonAgent-2.14.0-Setup-x64.exe" && CodeUpdates.SetupAsset(state with { Latest = "2.15.0" }) == null,
+            "Update: the installer is MasonAgent-<version>-Setup-x64.exe of the latest release");
+        check(CodeUpdates.AllowedHost(new Uri("https://objects.githubusercontent.com/a")) && CodeUpdates.AllowedHost(new Uri("https://github.com/a")) &&
+              !CodeUpdates.AllowedHost(new Uri("http://objects.githubusercontent.com/a")) && !CodeUpdates.AllowedHost(new Uri("https://githubusercontent.com.evil.example/a")),
+            "Update: redirects may only go to github.com or *.githubusercontent.com over https");
+    }
+
+    // ── Downloads: redirect, size and checksum, SHA256SUMS.txt, foreign hosts ───────────────────────────────────────
+    static async Task Downloads(string folder, Action<bool, string> check)
+    {
+        var payload = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("Mason installer bytes. ", 4000)));
+        var name = "MasonAgent-2.14.0-Setup-x64.exe";
+        var asset = new CodeReleaseAsset(name, payload.Length, Sha(payload), CodeUpdates.DownloadPrefix + "v2.14.0/" + name);
+        var sumsText = Encoding.ASCII.GetBytes(Sha(payload) + "  " + name + "\n" + new string('a', 64) + " *Other.zip\n");
+        var sums = new CodeReleaseAsset("SHA256SUMS.txt", sumsText.Length, Sha(sumsText), CodeUpdates.DownloadPrefix + "v2.14.0/SHA256SUMS.txt");
+        HttpResponseMessage Serve(HttpRequestMessage r, byte[] body, byte[] sumsBody)
+        {
+            var path = r.RequestUri!.AbsolutePath;
+            if (r.RequestUri.Host == "github.com") return Redirect("https://objects.githubusercontent.com" + path);
+            return Bytes(path.EndsWith("SHA256SUMS.txt") ? sumsBody : body);
+        }
+        long seen = 0;
+        var fake = new Fake((r, _) => Serve(r, payload, sumsText));
+        var saved = await CodeUpdates.Download(asset, folder, (got, _) => seen = got, CancellationToken.None, fake, sums);
+        check(File.ReadAllBytes(saved).SequenceEqual(payload) && seen == payload.Length && fake.Seen.Count == 4 && !File.Exists(saved + ".partial") && CodeUpdates.Verify(saved, asset),
+            "Update download: follows GitHub's redirect to objects.githubusercontent.com, checks SHA256SUMS.txt and the digest, and keeps the verified file");
+
+        var tampered = payload.ToArray(); tampered[10] ^= 1;
+        var bad = Path.Combine(folder, "tampered");
+        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, bad, null, CancellationToken.None, new Fake((r, _) => Serve(r, tampered, sumsText))), e => e.Message == "The download didn't match the published file, so it was discarded.") &&
+              !File.Exists(Path.Combine(bad, name)) && !File.Exists(Path.Combine(bad, name + ".partial")), "Update download: a checksum mismatch is discarded, with nothing left behind");
+        var otherSums = Encoding.ASCII.GetBytes(new string('b', 64) + "  " + name + "\n");
+        var sumsWrong = sums with { Size = otherSums.Length, Sha256 = Sha(otherSums) };
+        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset, Path.Combine(folder, "sums"), null, CancellationToken.None, new Fake((r, _) => Serve(r, payload, otherSums)), sumsWrong), e => e.Message.Contains("published file")),
+            "Update download: a different checksum in SHA256SUMS.txt stops the download");
+        check(await Throws<IOException>(() => CodeUpdates.Download(asset, Path.Combine(folder, "foreign"), null, CancellationToken.None, new Fake((_, _) => Redirect("https://evil.example.com/setup.exe")))),
+            "Update download: a redirect away from GitHub is refused");
+        check(await Throws<InvalidDataException>(() => CodeUpdates.Download(asset with { Url = "https://evil.example.com/" + name }, Path.Combine(folder, "pinned"), null, CancellationToken.None, new Fake((r, _) => Serve(r, payload, sumsText)))),
+            "Update download: an asset that isn't a pinned release file is never fetched");
+
+        // DownloadInstaller records the verified file for the latest version; a newer release clears it.
+        var data = Path.Combine(folder, "data");
+        CodeUpdates.Save(data, new CodeUpdateState(Latest: "2.14.0", Assets: [asset, sums]));
+        var installer = await CodeUpdates.DownloadInstaller(data, null, CancellationToken.None, new Fake((r, _) => Serve(r, payload, sumsText)));
+        var after = CodeUpdates.Load(data);
+        check(after.Downloaded == installer && after.DownloadedVersion == "2.14.0" && CodeUpdates.ReadyInstaller(after) == installer && installer.StartsWith(CodeUpdates.UpdatesFolder(data)),
+            "Update download: the verified installer is saved under updates and recorded as ready to install");
+        check(CodeUpdates.ReadyInstaller(after with { Latest = "2.15.0" }) == null, "Update download: an installer for an older release is not offered");
+        var portable = Directory.CreateDirectory(Path.Combine(folder, "portable")).FullName;
+        bool installed = !CodeUpdates.Portable(portable);
+        File.WriteAllText(Path.Combine(portable, "portable.flag"), "");
+        check(installed && CodeUpdates.Portable(portable), "Update: a copy with portable.flag is portable (Update opens the release page)");
+    }
+
+    // ── The relauncher, run for real with this program standing in for Setup ────────────────────────────────────────
+    static async Task Relauncher(string folder, Action<bool, string> check)
+    {
+        Directory.CreateDirectory(Path.Combine(folder, "50% off"));
+        var setup = Environment.ProcessPath!;
+        var log = Path.Combine(folder, "50% off", "setup.log");
+        var script = CodeUpdates.RelaunchScript(setup, log, 4242, @"C:\Users\x\AppData\Local\Programs\MasonAgent\MasonAgent.exe");
+        check(script.Contains("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=") && script.Contains("PID eq 4242") && script.Contains("50%% off") &&
+              script.Contains("\"%SystemRoot%\\explorer.exe\" \"C:\\Users\\x\\AppData\\Local\\Programs\\MasonAgent\\MasonAgent.exe\"") && !CodeUpdates.RelaunchScript(setup, log, 1, null).Contains("explorer"),
+            "Relauncher: waits for the PID, runs Setup silently with a log, escapes % and reopens Mason through Explorer");
+
+        // A short-lived process stands in for Mason; the script must wait for it before running "Setup".
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        using var mason = Process.Start(new ProcessStartInfo(Path.Combine(system, "PING.EXE"), "-n 4 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        var path = Path.Combine(folder, "50% off", "install-and-relaunch.cmd");
+        File.WriteAllText(path, CodeUpdates.RelaunchScript(setup, log, mason.Id, null), Encoding.ASCII);
+        using var run = Process.Start(new ProcessStartInfo(Path.Combine(system, "cmd.exe"), "/d /c \"" + path + "\"") { UseShellExecute = false, CreateNoWindow = true })!;
+        await run.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(60)).Token);
+        await mason.WaitForExitAsync();
+        var args = File.Exists(log + ".args") ? File.ReadAllText(log + ".args") : "";
+        var exit = File.Exists(log + ".exit") ? File.ReadAllText(log + ".exit").Trim() : "";
+        check(args.StartsWith("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=" + log) && File.GetLastWriteTimeUtc(log + ".args") >= mason.ExitTime.ToUniversalTime().AddMilliseconds(-50),
+            "Relauncher: Setup runs only after Mason has exited, with the silent switches and the log path (a folder with % in it)");
+        check(exit == "7", "Relauncher: Setup's exit code is written beside its log");
+    }
+
+    /// <summary>Program.cs runs this when the relauncher starts this program as a stand-in for Setup.</summary>
+    internal static int FakeSetup(string[] args)
+    {
+        var log = args.FirstOrDefault(a => a.StartsWith("/LOG=", StringComparison.Ordinal))?[5..];
+        if (log != null) File.WriteAllText(log + ".args", string.Join(" ", args));
+        return 7;
+    }
+
+    // ── llama.cpp: release pick, outdated, notice ──────────────────────────────────────────────────────────────────
+    static async Task Llama(Action<bool, string> check)
+    {
+        const string sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        object Asset(string tag, string name) => new { name, size = 100, digest = "sha256:" + sha, browser_download_url = $"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{name}" };
+        var json = JsonSerializer.Serialize(new object[]
+        {
+            new { tag_name = "b9000", prerelease = true, draft = false, assets = new[] { Asset("b9000", "llama-b9000-bin-win-cpu-x64.zip") } },
+            new { tag_name = "b8990", prerelease = false, draft = false, assets = new[] { Asset("b8990", "llama-b8990-bin-win-vulkan-x64.zip") } },
+            new { tag_name = "b8980", prerelease = false, draft = false, assets = new[] { Asset("b8980", "llama-b8980-bin-win-cpu-x64.zip"), Asset("b8980", "llama-b8980-bin-win-vulkan-x64.zip"), Asset("b8980", "llama-b8980-bin-win-cuda-12.4-x64.zip") } },
+        });
+        var fake = new Fake((_, _) => Status(200, json));
+        using var http = new HttpClient(fake);
+        var cpu = await LlamaRuntime.Latest(http, "cpu", CancellationToken.None);
+        var vulkan = await LlamaRuntime.Latest(http, "vulkan", CancellationToken.None);
+        var cuda = await LlamaRuntime.Latest(http, "cuda-12.4", CancellationToken.None);
+        check(cpu?.Tag == "b8980" && vulkan?.Tag == "b8990" && cuda == null && fake.Seen.All(s => s == "GET /repos/ggml-org/llama.cpp/releases"),
+            "llama.cpp: Latest skips prereleases and releases without the backend's asset (CUDA also needs its cudart archive)");
+        check(!LlamaRuntime.Outdated(null, cpu) && LlamaRuntime.Outdated(8000, cpu) && !LlamaRuntime.Outdated(8980, cpu) && !LlamaRuntime.Outdated(8000, null),
+            "llama.cpp: an unknown build never counts as outdated");
+
+        var managed = Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", "llama-server.exe");
+        var own = @"C:\tools\llama\llama-server.exe";
+        var cache = new LlamaRuntimeCheck(DateTimeOffset.UtcNow, 8980, "b8980", "https://github.com/ggml-org/llama.cpp/releases/tag/b8980", "cpu");
+        var names = new HashSet<string>();
+        var notice = LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8000, "", names, "CPU"), cache);
+        check(LlamaRuntime.IsManaged(managed) && !LlamaRuntime.IsManaged(own) && !LlamaRuntime.IsManaged(LlamaRuntime.ManagedRoot + "-evil\\llama-server.exe") && !LlamaRuntime.IsManaged(""),
+            "llama.cpp: only builds in Mason's runtimes folder are managed");
+        check(notice is { New: 8980, Old: 8000, Tag: "b8980", Backend: "cpu" } && notice.Page.Host == "github.com" &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(own, 8000, "", names, "CPU"), cache) == null &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(managed, null, "", names, "CPU"), cache) == null &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8980, "", names, "CPU"), cache) == null &&
+              LlamaRuntime.Notice(new LlamaBuildInfo(managed, 8000, "", names, "CPU"), cache with { Backend = "vulkan" }) == null,
+            "llama.cpp notice: only for a managed build whose number is known, older than the release for its own backend");
+        check(LlamaRuntime.BackendKey(managed) == "cpu" && LlamaRuntime.BackendKey(null) == "cpu", "llama.cpp: a build with no GPU libraries beside it is the CPU build");
+    }
+
+    // ── Architecture gating and load failures in plain words ───────────────────────────────────────────────────────
+    static void Gating(Action<bool, string> check)
+    {
+        var runtime = new RuntimeFacts(true, 8000, new HashSet<string> { "llama", "qwen3" }, false, false, []);
+        var newer = new LocalModel("Inkling-2", @"D:\models\inkling.gguf", "Local", "GGUF", "Chat", 1L << 30, "") { Architecture = "inkling2_loop" };
+        var known = newer with { Architecture = "qwen3" };
+        var managed = Path.Combine(LlamaRuntime.ManagedRoot, "b8000-cpu", "llama-server.exe");
+        check(ModelCompatibility.Pick(known, runtime, managed, true).CanPick && ModelCompatibility.Pick(newer with { Architecture = "" }, runtime, managed, true).CanPick &&
+              ModelCompatibility.Pick(newer, RuntimeFacts.None, managed, true).CanPick, "Gating: a known or unreadable architecture stays selectable (llama.cpp decides at load)");
+        check(ModelCompatibility.Pick(newer, runtime, managed, true) == new ModelPick(ModelPickKind.NeedsRuntime, "Needs a newer llama.cpp · you have b8000"),
+            "Gating: a managed build that can't run it reads \"Needs a newer llama.cpp · you have b8000\"");
+        check(ModelCompatibility.Pick(newer, runtime, @"C:\tools\llama\llama-server.exe", false) == new ModelPick(ModelPickKind.OwnRuntimeTooOld, @"Needs a newer llama.cpp than the one at C:\tools\llama"),
+            "Gating: the user's own build names its folder");
+        check(ModelCompatibility.CantRun("inkling2_loop") == "This llama.cpp can't run inkling2_loop models yet. Update llama.cpp and try again.",
+            "Gating: the message before a load is the spec's sentence");
+        var refused = "llama_model_loader: loaded meta data\nllama_model_load: error loading model: error loading model architecture: unknown model architecture: 'inkling2_loop'\nmain: exiting due to model loading error";
+        check(ModelLoadLog.Plain(refused) == ModelCompatibility.CantRun("inkling2_loop") && ModelCompatibility.UnknownArchitecture(refused) == "inkling2_loop",
+            "Gating: llama.cpp's \"unknown model architecture\" becomes the same sentence");
+        var memory = "load_tensors: loading model tensors\nggml_backend_cuda_buffer_type_alloc_buffer: allocating 20480.00 MiB on device 0: cudaMalloc failed: out of memory\nllama_model_load: error loading model";
+        check(ModelLoadLog.Plain(memory, 11.6) == "Not enough GPU memory: needs 20 GB, 11 GB free" && ModelLoadLog.Plain(memory) == "Not enough GPU memory: needs 20 GB",
+            "Load failure: out of GPU memory reads with the sizes");
+        check(ModelLoadLog.Plain("srv  load_model: failed to open GGUF file 'x.gguf'\n") == "llama.cpp stopped while loading: srv  load_model: failed to open GGUF file 'x.gguf'" &&
+              ModelLoadLog.Plain("") == "llama.cpp stopped while loading before it wrote anything", "Load failure: otherwise the line llama.cpp stopped on");
+        check(ModelLoadLog.Percent("llama_model_load: loading tensors 12%\nllama_model_load: loading tensors 62%\n") == 62 && ModelLoadLog.Percent("main: server is listening") == null,
+            "Loading %: the newest percent from the log, none when the build prints none");
+    }
+
+    // ── Loaded means ready: listed while loading → 503 health → 200 → warm-up 503 then 200 ────────────────────────────
+    static async Task Readiness(Action<bool, string> check)
+    {
+        var profile = new AiEndpointProfile { Name = "Qwen", Endpoint = "http://127.0.0.1:18777/", Model = "qwen" };
+        const string models = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen\",\"object\":\"model\"}]}";
+        const string reply = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"OK\"}}]}";
+        int health = 0, warm = 0;
+        var fake = new Fake((r, _) => r.RequestUri!.AbsolutePath switch
+        {
+            "/v1/models" => Status(200, models),
+            "/health" => ++health <= 2 ? Status(503, "{\"error\":{\"code\":503,\"message\":\"Loading model\"}}") : Status(200, "{\"status\":\"ok\"}"),
+            "/v1/chat/completions" => ++warm == 1 ? Status(503, "{\"error\":{\"message\":\"Loading model\"}}") : Status(200, reply),
+            _ => Status(404)
+        });
+        var phases = new List<ModelStartupPhase>();
+        using (var client = new LocalAiClient(fake))
+        {
+            var (listing, answer) = await client.WaitUntilReady(profile, AiCapability.Chat, () => null, phases.Add, CancellationToken.None, TimeSpan.FromMilliseconds(5));
+            check(fake.Seen.SequenceEqual(["GET /v1/models", "GET /health", "GET /health", "GET /health", "POST /v1/chat/completions", "POST /v1/chat/completions"]) &&
+                  listing.State == "Passed" && answer.State == "Passed" && phases.SequenceEqual([ModelStartupPhase.Checking]),
+                "Readiness: a model listed while loading waits through /health 503 to 200, then retries the warm-up 503 until a real reply");
+        }
+
+        // An older server without /health goes straight to the warm-up.
+        var old = new Fake((r, _) => r.RequestUri!.AbsolutePath switch { "/v1/models" => Status(200, models), "/v1/chat/completions" => Status(200, reply), _ => Status(404) });
+        using (var client = new LocalAiClient(old))
+        {
+            var (_, answer) = await client.WaitUntilReady(profile, AiCapability.Chat, () => null, null, CancellationToken.None, TimeSpan.FromMilliseconds(5));
+            check(answer.State == "Passed" && old.Seen.Count == 3, "Readiness: a server without /health (404) goes on to the warm-up");
+        }
+
+        // Not listed yet, then the server dies: the plain reason comes back, nothing hangs.
+        int polls = 0;
+        var empty = new Fake((_, _) => Status(200, "{\"object\":\"list\",\"data\":[]}"));
+        using (var client = new LocalAiClient(empty))
+            check(await Throws<ModelLoadException>(() => client.WaitUntilReady(profile, AiCapability.Chat, () => ++polls > 3 ? "Not enough GPU memory: needs 20 GB" : null, null, CancellationToken.None, TimeSpan.FromMilliseconds(5)),
+                e => e.Message == "Not enough GPU memory: needs 20 GB") && empty.Seen.Count == 3, "Readiness: a server that stops while loading reports its plain reason");
+
+        // A warm-up that fails for good is not retried; one that can't answer at all is a load failure.
+        var broken = new Fake((r, _) => r.RequestUri!.AbsolutePath switch { "/v1/models" => Status(200, models), "/health" => Status(200), _ => Status(500, "{}") });
+        using (var client = new LocalAiClient(broken))
+            check(await Throws<ModelLoadException>(() => client.WaitUntilReady(profile, AiCapability.Chat, () => null, null, CancellationToken.None, TimeSpan.FromMilliseconds(5)), e => e.Message.Contains("HTTP 500")) &&
+                  broken.Seen.Count(s => s.StartsWith("POST")) == 1, "Readiness: a warm-up that fails with anything but 503 stops the load");
+
+        // Cancel is prompt even while the server keeps answering 503.
+        var busy = new Fake((r, _) => r.RequestUri!.AbsolutePath == "/v1/models" ? Status(200, models) : Status(503));
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        var watch = Stopwatch.StartNew();
+        using (var client = new LocalAiClient(busy))
+            check(await Throws<OperationCanceledException>(() => client.WaitUntilReady(profile, AiCapability.Chat, () => null, null, cancel.Token, TimeSpan.FromMilliseconds(50))) && watch.Elapsed < TimeSpan.FromSeconds(3),
+                "Readiness: cancelling stops the wait at once");
+    }
+
+    // ── Chat waits through 503 "Loading model" ─────────────────────────────────────────────────────────────────────
+    static async Task LoadingRetry(Action<bool, string> check)
+    {
+        var profile = new AiEndpointProfile { Name = "Qwen", Endpoint = "http://127.0.0.1:18777/", Model = "qwen" };
+        int calls = 0;
+        var fake = new Fake((r, _) => r.RequestUri!.AbsolutePath switch
+        {
+            "/v1/models" => ++calls <= 2 ? Status(503, "{\"error\":{\"message\":\"Loading model\"}}") : Status(200, "{\"data\":[{\"id\":\"qwen\"}]}"),
+            _ => Status(404)
+        });
+        var before = LocalAiClient.LoadingWait;
+        try
+        {
+            using (var client = new LocalAiClient(fake))
+            {
+                var info = await client.ChatServer(profile, "", CancellationToken.None);
+                check(info.IdentityVerified && fake.Seen.Count(s => s == "GET /v1/models") == 3, "Chat: a request answered 503 while the model loads is sent again until the server answers");
+            }
+            LocalAiClient.LoadingWait = TimeSpan.Zero;
+            var still = new Fake((_, _) => Status(503));
+            using (var client = new LocalAiClient(still))
+                check(await Throws<HttpRequestException>(() => client.ChatServer(profile, "", CancellationToken.None)) && still.Seen.Count == 1, "Chat: past the loading wait, the 503 is reported");
+        }
+        finally { LocalAiClient.LoadingWait = before; }
+    }
+}

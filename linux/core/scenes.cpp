@@ -179,6 +179,8 @@ std::string label(const Scene& scene, const std::vector<Activity>& activities) {
         case Kind::Command: {
             if (items.size() > 1) return "Ran " + std::to_string(items.size()) + " commands";
             const Activity& call = *items[0];
+            // The request's acceptance scenarios: what Mason checked, not a program it ran.
+            if (call.tool == "verify_acceptance") return "Checked the request";
             if (!kRuns.count(call.tool)) return clip(replace_all(call.tool, "_", " ") + (call.subject.empty() ? "" : " " + call.subject), 48);
             // Name the program, not the folder it was found in: /usr/bin/python3 -m unittest → python3 -m unittest.
             std::string line = trim(replace_all(command_text(call), "\n", " "));

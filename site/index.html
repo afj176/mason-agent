@@ -17,7 +17,7 @@
 <meta property="og:image" content="https://masonagent.site/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The Mason Agent bear opening a workshop door beside a coding session that passed its checks">
+<meta property="og:image:alt" content="The Mason Agent bear opening a workshop door beside a coding session and its result card: Ready to review, 3 checked and 3 for you to try">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Mason Agent: make the next move clear">
 <meta name="twitter:description" content="A coding workspace and command line that run on your own local models. For Windows, macOS and Linux.">
@@ -81,7 +81,7 @@
       <figure class="hero-shot">
         <picture>
           <source srcset="assets/code-dark.webp" media="(prefers-color-scheme: dark)">
-          <img src="assets/code-light.webp" width="1600" height="1029" alt="A Mason Agent coding session on Windows: the agent's explanation of a CSV parsing fix, 3 of 3 checks passed, a suggested note to remember, and Moments beside it showing the run's test, new file and change" fetchpriority="high">
+          <img src="assets/code-light.webp" width="1600" height="1029" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, 3 checked and 3 for you to try, with Review changes, Keep all and Undo all" fetchpriority="high">
         </picture>
       </figure>
     </div>
@@ -90,13 +90,13 @@
   <section class="story" aria-labelledby="story-title">
     <div class="wrap">
       <h2 id="story-title">One request, start to finish</h2>
-      <p class="section-lede">You ask in plain words. Mason does the work in steps you can follow, and nothing is kept until you have seen it.</p>
+      <p class="section-lede">You ask in plain words. Mason does the work in steps you can follow, and you decide what to keep.</p>
       <ol class="steps">
         <li class="step"><img src="assets/poses/listening.png" alt="" loading="lazy" decoding="async"><h3>You ask</h3><p>Describe a change, or ask about the project.</p></li>
         <li class="step"><img src="assets/poses/reading-files.png" alt="" loading="lazy" decoding="async"><h3>It reads</h3><p>Mason opens and searches the files it needs.</p></li>
-        <li class="step"><img src="assets/poses/editing.png" alt="" loading="lazy" decoding="async"><h3>It edits</h3><p>Each edit waits for your approval unless you allowed it.</p></li>
-        <li class="step"><img src="assets/poses/running-checks.png" alt="" loading="lazy" decoding="async"><h3>It checks</h3><p>It runs your tests and fixes what they catch.</p></li>
-        <li class="step"><img src="assets/poses/ready-to-review.png" alt="" loading="lazy" decoding="async"><h3>You review</h3><p>Keep the diffs, or undo the whole request.</p></li>
+        <li class="step"><img src="assets/poses/editing.png" alt="" loading="lazy" decoding="async"><h3>It edits</h3><p>It asks before each edit, or lets you review when it's done.</p></li>
+        <li class="step"><img src="assets/poses/running-checks.png" alt="" loading="lazy" decoding="async"><h3>It checks</h3><p>It runs your tests and says what is for you to try.</p></li>
+        <li class="step"><img src="assets/poses/ready-to-review.png" alt="" loading="lazy" decoding="async"><h3>You review</h3><p>Keep or undo each file, or each part of one.</p></li>
       </ol>
     </div>
   </section>
@@ -107,37 +107,37 @@
       <p class="section-lede">Mason Agent works with models running on your own machine. There is no account, no cloud and no telemetry.</p>
       <div class="feature-row">
         <div class="feature-copy">
-          <h3>Review every change, undo any request</h3>
-          <p>Every edit shows as a diff against the original file. Undo puts back everything a request changed, including files its commands created or deleted, and leaves alone anything you edited since.</p>
+          <h3>An honest result, reviewed your way</h3>
+          <p>Each run ends with one card: what was checked, and what is for you to try. The review panel has Changes, Preview and Files. Keep or undo each file or each part, and comment on a line to ask Mason to fix it. Mason can ask before each edit, let you review when it's done, or keep changes automatically, and commit after each run.</p>
         </div>
         <figure class="shot">
           <picture>
             <source srcset="assets/changes-dark.webp" media="(prefers-color-scheme: dark)">
-            <img src="assets/changes-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="Review changes: a diff of the importer switching to csv.reader, beside the finished turn with 3 of 3 checks passed">
+            <img src="assets/changes-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="The review panel beside the conversation: Changes, Preview and Files, three changed files with Undo file and Keep file, and the diff of catalog.py">
           </picture>
         </figure>
       </div>
       <div class="feature-row flip">
         <div class="feature-copy">
           <h3>Runs on your own models</h3>
-          <p><strong>Quick setup</strong> checks your memory, installs llama.cpp and downloads a coding model that fits. The library shows what each model on your computer can do for the agent and whether it fits before you start it. A local OpenAI-compatible server works too.</p>
+          <p><strong>Picks for this PC</strong> are read live from Hugging Face and sized to your memory, and Mason's coding test shows how your own models really do. A model shows Ready only once it answers. Mason tells you when a newer llama.cpp is out, and offers new versions of itself and installs them from inside the app. A local OpenAI-compatible server works too.</p>
         </div>
         <figure class="shot">
           <picture>
             <source srcset="assets/models-dark.webp" media="(prefers-color-scheme: dark)">
-            <img src="assets/models-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="The Models library: GPU memory, a Quick setup button, and local models with what each can do for the coding agent">
+            <img src="assets/models-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="Models, Picks for this PC: the graphics card and memory, three picks (quick, balanced and most careful) with how each fits, and how the models on this PC do on Mason's coding test">
           </picture>
         </figure>
       </div>
       <div class="feature-row">
         <div class="feature-copy">
           <h3>Chat beside your code</h3>
-          <p>Talk a problem through with the running model, apart from your coding sessions. Attach documents and pictures, and keep the conversations on your computer.</p>
+          <p>Talk a problem through with the running model, apart from your coding sessions. Chats sit in the sidebar; attach documents and pictures, and keep the conversations on your computer.</p>
         </div>
         <figure class="shot">
           <picture>
             <source srcset="assets/chat-dark.webp" media="(prefers-color-scheme: dark)">
-            <img src="assets/chat-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="Chat: a new conversation with suggested prompts and the Reference panel">
+            <img src="assets/chat-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="Chat: a new conversation, listed under Chats in the sidebar, with suggested prompts and the Reference panel">
           </picture>
         </figure>
       </div>
@@ -160,7 +160,7 @@
         <li class="card">
           <span class="icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h10l4 4v12H5z"/><path d="M15 4v4h4M8.5 12h7M8.5 15.5h5"/></svg></span>
           <h3>Notes it remembers</h3>
-          <p>Keep short facts about the project in the Notes tray under the request box. Mason reads every one with each request, and can suggest one for you to keep.</p>
+          <p>Keep short facts about the project in Notes. Mason reads every one with each request, and can suggest one for you to keep.</p>
         </li>
       </ul>
       <p class="section-lede more"><a href="https://github.com/afj176/mason-agent/blob/main/docs/features.md">Everything Mason Agent can do</a></p>
@@ -185,7 +185,7 @@
   <span class="t-warn">▌</span> <span class="t-ok">+     return subtotal - discount(subtotal)</span>
   Allow?  y once   a always for this project…   n decline</code></pre>
       </div>
-      <p class="section-lede">Approvals take one key. <code>/diff</code> and <code>/undo</code> review and reverse changes, <code>/models</code> finds and downloads models, and <code>/permission</code> sets what Mason may do without asking.</p>
+      <p class="section-lede">Approvals take one key. <code>/diff</code> and <code>/undo</code> review and reverse changes, <code>/changes</code> sets when Mason asks, <code>/models</code> shows picks and runs the coding test, and <code>/permission</code> sets what Mason may do without asking.</p>
     </div>
   </section>
 
@@ -201,7 +201,7 @@
         <figure class="shot">
           <picture>
             <source srcset="assets/linux-dark.webp" media="(prefers-color-scheme: dark)">
-            <img src="assets/linux-light.webp" width="1280" height="800" loading="lazy" decoding="async" alt="Mason Agent on Linux: a finished request beside Moments, which shows the end-of-run card, a passing test run, a changed file, a failed first test run and a new test file">
+            <img src="assets/linux-light.webp" width="1280" height="800" loading="lazy" decoding="async" alt="Mason Agent on Linux: a session that built a five-page website, its result card (Ready to review, 3 checked in a browser and 1 for you to try) and the one thing for you to try">
           </picture>
           <figcaption>Linux</figcaption>
         </figure>
@@ -244,7 +244,7 @@
         </div>
         <ol class="quick">
           <li><strong>Install</strong> the app for your system.</li>
-          <li><strong>Run Quick setup</strong> under Models. It downloads a coding model that fits your computer.</li>
+          <li><strong>Pick a model</strong> under Models. Picks for this PC fit your computer.</li>
           <li><strong>Add a project folder</strong> and ask for a change.</li>
         </ol>
         <div class="platform-tabs" role="tablist" aria-label="Your system">
@@ -270,7 +270,7 @@
               <h4>Requirements</h4>
               <ul>
                 <li>Windows 11, x64. The portable ZIP also runs on Windows 10 version 2004 or later.</li>
-                <li>A local model. <strong>Quick setup</strong> under Models installs llama.cpp and downloads a coding model that fits your GPU.</li>
+                <li>A local model. <strong>Models → Picks for this PC</strong> suggests coding models that fit your GPU and downloads one.</li>
                 <li>A GPU is recommended. Mason Agent shows whether each model fits before you start it.</li>
                 <li>Optional: Git for Windows, to use Git Bash as a shell for commands.</li>
               </ul>
@@ -297,7 +297,7 @@
               <h4>Requirements</h4>
               <ul>
                 <li>macOS 14 or later, on Apple silicon or Intel.</li>
-                <li>A local model. <strong>Models → Suggest for this Mac</strong> installs llama.cpp and downloads a coding model that fits your memory, or use GGUF weights or a local server you already have.</li>
+                <li>A local model. <strong>Models → Picks for this PC</strong> suggests coding models that fit your memory and downloads one, or use GGUF weights or a local server you already have.</li>
               </ul>
             </div>
           </div>
