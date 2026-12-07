@@ -828,7 +828,9 @@ public sealed partial class MainWindow
         void RefreshOutput()
         {
             var last=session?.Activities.LastOrDefault(a=>a.Tool is "run_shell" or "run_command");
-            bool inTab=panelMode=="tab";
+            // Command output belongs beside a page or a file, not under a chart or table in Preview.
+            var shownTab=session==null?null:(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??session.Tabs.FirstOrDefault(t=>t.Key==session.SelectedTab);
+            bool inTab=panelMode=="tab"&&shownTab?.Kind!="visual";
             outputToggle.Visibility=last==null||!inTab?Visibility.Collapsed:Visibility.Visible;outputToggle.IsChecked=session?.OutputVisible==true;
             outputPanel.Visibility=inTab&&last!=null&&session?.OutputVisible==true?Visibility.Visible:Visibility.Collapsed;
             if(last!=null){outputTitle.Text="Command output · "+last.State+"\n"+CodeActivityText.Command(last);var text=CodeActivityText.Result(last);outputScroll.Content=ChatInline(text.Length>12000?text[^12000..]:text,12,true);}
