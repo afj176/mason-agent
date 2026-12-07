@@ -851,7 +851,7 @@ final class AppModel: ObservableObject {
     /// Loading or Warming up and a message sent meanwhile is held. Every load checks the model's architecture against
     /// the llama.cpp build first, before the model in use is stopped. `runtime` overrides the llama.cpp in use;
     /// `fallback` is the build to go back to when the load fails (a reload on a new build).
-    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: Bool = true, runtime chosen: String? = nil, fallback: String? = nil) {
+    func start(_ model: LocalModel, context: Int? = nil, cpuOnly: Bool = false, thinking: ModelThinking? = nil, runtime chosen: String? = nil, fallback: String? = nil) {
         guard modelBusy == nil else { return }
         // Transformers weights run through Python, not llama.cpp.
         guard let runtime = model.transformers ? "" : (chosen ?? runtimePath) else { notice = "Install llama.cpp first; it runs GGUF models."; return }

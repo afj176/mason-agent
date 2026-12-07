@@ -30,7 +30,7 @@ struct ModelsInUse: View {
             guard let path = model.runtimePath else { page.runtimeBuild = nil; return }
             page.runtimeBuild = await Task.detached { LlamaRuntime.build(at: path) }.value
         }
-        .onChange(of: model.server?.model.path) { _, _ in changed = false; page.context = nil; page.speed = nil }
+        .onChange(of: model.server?.model.path) { _, _ in changed = false; page.context = nil; page.speed = nil; page.thinking = nil }
     }
 
     // MARK: the loaded model
@@ -181,13 +181,17 @@ struct ModelsInUse: View {
                 .labelsHidden().frame(width: 150)
                 hint((changed ? page.allLayers : !runsOnCpu) ? ModelsWords.bestForThisPC : "", good: true)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Thinking").font(.system(size: 12)).foregroundStyle(Brand.muted)
-                Picker("Thinking", selection: Binding(get: { page.thinking }, set: { page.thinking = $0; changed = true })) {
-                    ForEach(ModelsWords.thinkingChoices, id: \.self) { Text($0).tag($0) }
+            // Thinking is offered only when the model declares it (its chat template or the server).
+            if declared?.reasoning == true, let file {
+                let chosenThinking = page.thinking ?? ModelThinking.saved(file: file.path, home: model.dataHome)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Thinking").font(.system(size: 12)).foregroundStyle(Brand.muted)
+                    Picker("Thinking", selection: Binding(get: { chosenThinking }, set: { page.thinking = $0; changed = true })) {
+                        ForEach(ModelThinking.allCases, id: \.self) { Text($0.words).tag($0) }
+                    }
+                    .labelsHidden().frame(width: 190)
+                    hint(chosenThinking.hint, good: false)
                 }
-                .labelsHidden().frame(width: 190)
-                hint(page.thinking == "On for planning only" ? "Faster edits, careful plans" : "", good: false)
             }
         }
     }

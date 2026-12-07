@@ -105,6 +105,8 @@ public struct StreamAssembler {
 public final class OpenAIClient: ChatModel {
     /// Extra fields for the request body, set by a caller that wants an output limit or a reasoning level.
     public var extraBody: [String: Any] = [:]
+    /// Thinking for a model Mason started (Off, On for planning only, On); nil for a server Mason did not start.
+    public var thinking: ModelThinking?
     public let endpoint: ModelEndpoint
     public var name: String { endpoint.model }
     let base: URL
@@ -114,6 +116,8 @@ public final class OpenAIClient: ChatModel {
         base = try ModelEndpoint.validated(endpoint.url)
         // The generation settings the user keeps for this connection go with every request, unless a caller sets its own.
         extraBody = Generation.body(for: endpoint)
+        // On for planning only is switched per request, so it is read with the model the address runs.
+        thinking = ModelThinking.saved(endpoint: endpoint)
     }
 
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
@@ -144,16 +148,24 @@ public final class OpenAIClient: ChatModel {
         return object
     }
 
-    public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
+    /// The chat completions request body for these messages and tools.
+    func requestBody(messages: [ChatMessage], tools: [ToolSpec]) -> [String: Any] {
         var body: [String: Any] = [
             "model": endpoint.model, "stream": true, "stream_options": ["include_usage": true],
             "messages": messages.map(OpenAIClient.wire),
         ]
         // What a caller asked for beyond the usual: an output limit, a reasoning level.
         for (name, value) in extraBody { body[name] = value }
+        // On for planning only: planning calls think, tool-call steps do not.
+        ModelThinking.apply(thinking, messages: messages, to: &body)
         if !tools.isEmpty {
             body["tools"] = tools.map { ["type": "function", "function": ["name": $0.name, "description": $0.description, "parameters": $0.parameters] as [String: Any]] as [String: Any] }
         }
+        return body
+    }
+
+    public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
+        let body = requestBody(messages: messages, tools: tools)
         var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
         request.httpMethod = "POST"
         request.timeoutInterval = 600

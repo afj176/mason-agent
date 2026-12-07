@@ -251,9 +251,12 @@ public final class ModelServer {
     /// Progress carries the last log line while it loads. `stage` reports inspect (the file, its architecture against
     /// the runtime, a port), load (the runtime is reading the weights), check (listed and /health ok), warm up (the
     /// first reply) and ready. Any failure stops the server it started; cancelling stops it at once.
-    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking: Bool = true, stage: @escaping (ModelStartStage) -> Void = { _ in },
+    /// `thinking` nil starts the model the way it was last set (model-thinking.json); a mode given is saved for it.
+    public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
         let key = ModelRecords.key(file: model.path), size = context ?? (model.transformers ? 8192 : MemoryFit.context(weights: model.bytes))
+        if let chosen { try? ModelThinking.save(chosen, file: model.path) }
+        let thinking = chosen ?? ModelThinking.saved(file: model.path)
         do {
             let server = try await startServer(model, runtime: runtime, context: context, cpuOnly: cpuOnly, thinking: thinking, stage: stage, progress: progress)
             // Every start goes on the model's record, and what the server declares about the model is read once now.
@@ -270,7 +273,7 @@ public final class ModelServer {
         }
     }
 
-    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: Bool = true, stage: @escaping (ModelStartStage) -> Void,
+    static func startServer(_ model: LocalModel, runtime: String, context: Int?, cpuOnly: Bool, thinking: ModelThinking = .on, stage: @escaping (ModelStartStage) -> Void,
                             progress: @escaping (String) -> Void) async throws -> ModelServer {
         guard model.startable else { throw MasonError("\(model.name) is not a chat model: \(model.verdict).") }
         stage(.inspect)
@@ -298,8 +301,7 @@ public final class ModelServer {
         let watcher = ModelServer.watcher
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
-        // Thinking Off on the Models page: llama.cpp gives the model no thinking budget.
-        if !thinking { arguments += ["--reasoning-budget", "0"] }
+        arguments += serverThinkingArguments(thinking)
         if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
             arguments += ["--mmproj", URL(fileURLWithPath: model.path).deletingLastPathComponent().appendingPathComponent(projector).path]
         }
@@ -330,6 +332,12 @@ public final class ModelServer {
         }
         stage(.ready)
         return server
+    }
+
+    /// The llama-server arguments for a thinking mode. Off gives the model no thinking budget. On and On for planning
+    /// only leave thinking available; planning only turns it off per request on tool-call steps (ModelThinking.apply).
+    static func serverThinkingArguments(_ thinking: ModelThinking) -> [String] {
+        thinking == .off ? ["--reasoning-budget", "0"] : []
     }
 
     /// Serves a folder of Transformers weights with the Python program that ships with Mason. Loading large weights can
