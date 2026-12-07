@@ -31,7 +31,7 @@ struct ModelsDiscover: View {
                 resultList.frame(width: 440)
                 VStack(spacing: 0) {
                     repositoryPanel
-                    if model.download != nil || page.finished != nil { downloadsStrip }
+                    if model.download != nil || page.finished != nil || !page.paused.isEmpty { downloadsStrip }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .modelsCard(radius: 12)
@@ -169,7 +169,19 @@ struct ModelsDiscover: View {
                     Text(download.title).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(width: 180, alignment: .leading)
                     SegmentBar(parts: [(download.fraction, Brand.accent)], height: 6)
                     Text(download.detail).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
-                    QuietButton(title: "Cancel") { model.cancelDownload() }
+                    QuietButton(title: ModelsWords.pause) { model.pauseDownload() }.disabled(page.downloadTask == nil)
+                    QuietButton(title: ModelsWords.cancel) { model.cancelDownload() }
+                }
+                .padding(.horizontal, 18)
+            }
+            // Paused ones, also those left when Mason quit: Resume continues from the bytes already here.
+            ForEach(page.paused) { paused in
+                HStack(spacing: 12) {
+                    Text(paused.download.name).font(.system(size: 12, weight: .medium)).lineLimit(1).frame(width: 180, alignment: .leading)
+                    SegmentBar(parts: [(paused.fraction, Brand.muted)], height: 6)
+                    Text(PartialDownloads.pausedLine(received: paused.received, total: paused.download.bytes)).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
+                    QuietButton(title: ModelsWords.resume) { model.resumeDownload(paused) }.disabled(model.download != nil)
+                    QuietButton(title: ModelsWords.cancel) { model.cancelPausedDownload(paused) }
                 }
                 .padding(.horizontal, 18)
             }

@@ -33,10 +33,14 @@ public enum ModelsWords {
     public static let notRunning = "○ Not running"
     public static let useForCode = "Use for code", showModels = "Show models"
     public static let seeCodeSearchModels = "See code-search models"
-    public static let thinkingChoices = ["Off", "On for planning only", "On"]
+    public static var thinkingChoices: [String] { ModelThinking.allCases.map { $0.words } }
 
     /// "Downloading <name> · <n>%", the header chip while a download runs.
     public static func downloadingChip(_ name: String, fraction: Double) -> String { "Downloading \(name) · \(Int((fraction * 100).rounded()))%" }
+
+    /// "Paused <name> · <n>%", the header chip while a download waits to resume and none runs.
+    public static func pausedChip(_ name: String, fraction: Double) -> String { "Paused \(name) · \(Int((fraction * 100).rounded()))%" }
+    public static let pause = "Pause", resume = "Resume", cancel = "Cancel"
 
     /// "19.8 GB", "908 MB": sizes as the boards write them (binary units).
     public static func gb(_ bytes: Int64) -> String {

@@ -714,7 +714,7 @@ final class CLI {
     }
 
     /// Runs async work behind a status line. Esc or Ctrl+C cancels it.
-    func busy<T>(_ label: String, _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
+    func busy<T>(_ label: String, stop: String = "Esc to cancel", _ work: @escaping (@escaping (String) -> Void) async throws -> T) async throws -> T {
         let detail = Box(label), result = Box<Result<T, Error>?>(nil), started = Date()
         let task = Task { do { result.value = .success(try await work { detail.value = $0.isEmpty ? label : $0 }) } catch { result.value = .failure(error) } }
         current.value = task
@@ -723,7 +723,7 @@ final class CLI {
         while result.value == nil {
             if let key = Term.key(), key == 3 || (key == 27 && Term.wasEscapeAlone()) { task.cancel() }
             frame += 1
-            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  Esc to cancel")
+            Term.setStatus("  \(Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")[frame % 10]) \(Term.clip(detail.value, max(20, Term.width - 34)))  ·  \(Int(Date().timeIntervalSince(started)))s  ·  \(stop)")
         }
         current.value = nil
         Term.setStatus(""); Term.raw(false)
@@ -866,6 +866,7 @@ final class CLI {
             guard try await Compaction.compact(&working, model: model, keep: 0) else { Term.line(Term.paint(Term.dim, "  There is nothing to compact yet.")); break }
             session = working; try store.save(session)
             Term.line(Term.paint(Term.green, "  ✓ \(before - 1) messages replaced by a summary") + Term.paint(Term.dim, "  ·  it travels with your next request"))
+        case "/thinking": try await thinkingCommand(rest.lowercased())
         case "/reasoning":
             let level = rest.lowercased()
             guard !level.isEmpty else { Term.line("  Reasoning: " + (session.reasoning ?? "the server's default") + Term.paint(Term.dim, "  ·  /reasoning off|low|medium|high|default")); break }
@@ -1141,7 +1142,11 @@ final class CLI {
             ("/models start FOLDER", "Serve a folder of Transformers weights through Python (PyTorch)"),
             ("/models check NUMBER|FOLDER · python [PATH]", "Check a Transformers folder; choose the Python that serves them"),
             ("/models search TEXT", "Search Hugging Face"),
-            ("/models download REPO [BUILD]", "List a repository's builds, or download one"),
+            ("/models download REPO [BUILD]", "List a repository's builds, or download one; Esc pauses it"),
+            ("/models pause [NAME]", "List paused downloads; Esc pauses the one running"),
+            ("/models resume [NAME]", "Continue a paused download from where it stopped"),
+            ("/models cancel [NAME]", "Delete a paused download"),
+            ("/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
             ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
             ("/status", "Session, model, permission and storage"),
@@ -1407,9 +1412,12 @@ final class CLI {
             Term.line(Term.paint(Term.green, "  ✓ ") + said)
         case "search": try await search(argument)
         case "download": try await download(argument)
+        case "pause": modelsPaused(argument)
+        case "resume": try await modelsResume(argument)
+        case "cancel": try modelsCancelDownload(argument)
         case "setup": try await setup()
         case "runtime": try await runtimeCommand(argument)
-        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, setup or runtime."))
+        default: Term.line(Term.paint(Term.yellow, "  Use /models, /models library, picks, test, connections, list, all, info, start, stop, search, download, pause, resume, cancel, setup or runtime."))
         }
     }
 
@@ -1909,9 +1917,8 @@ final class CLI {
         Term.line(Term.paint(Term.dim, "  From huggingface.co, checked against the published file, saved under \(ModelLibrary.downloadFolder.path)"))
         if repository.gated { Term.line(Term.paint(Term.yellow, "  This repository has access terms. Accept them on its model page if the download is refused.")) }
         guard confirm("Download it?") else { return false }
-        let file = try await busy("Downloading \(build.file)") { progress in
-            try await Hub.download(build, from: repository) { done, total in progress("Downloading \(build.file) · \(total > 0 ? Int(Double(done) / Double(total) * 100) : 0)% · \(ByteText.size(done)) of \(ByteText.size(total))") }
-        }
+        // Esc pauses: the bytes stay for /models resume, also after mason restarts.
+        guard let file = try await runDownload(build, from: repository) else { return false }
         Term.line(Term.paint(Term.green, "  ✓ Downloaded and verified") + Term.paint(Term.dim, "  " + file.path))
         listed = []
         let model = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: build.bytes, source: "Mason downloads")

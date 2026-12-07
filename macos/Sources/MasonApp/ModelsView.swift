@@ -30,7 +30,7 @@ struct ModelsFrame: View {
         }
         .background(Brand.background)
         .navigationTitle(ModelsWords.title)
-        .task { await model.refreshModels() }
+        .task { await model.refreshModels(); model.refreshPausedDownloads() }
         // After a llama.cpp install with a model running: Reload <model> on b<new>?
         .alert(model.reloadAsk?.question ?? "", isPresented: Binding(get: { model.reloadAsk != nil }, set: { if !$0 { model.reloadAsk = nil } })) {
             Button(RuntimeCheck.reload) { model.reloadOnNewRuntime() }
@@ -45,7 +45,11 @@ struct ModelsFrame: View {
             HStack(alignment: .center) {
                 Text(ModelsWords.title).font(.system(size: 20, weight: .semibold)).foregroundStyle(Brand.ink)
                 Spacer()
-                if let download = model.download { downloadChip(download) }
+                if let download = model.download {
+                    downloadChip(ModelsWords.downloadingChip(download.title, fraction: download.fraction), fraction: download.fraction, paused: false)
+                } else if let paused = page.paused.first {
+                    downloadChip(ModelsWords.pausedChip(paused.download.name, fraction: paused.fraction), fraction: paused.fraction, paused: true)
+                }
             }
             HStack(spacing: 22) {
                 ForEach(ModelsTab.allCases) { tab in tabButton(tab) }
@@ -81,23 +85,34 @@ struct ModelsFrame: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// While a download runs: a 28 px chip with a 44×4 bar; it opens Discover's downloads strip.
-    func downloadChip(_ download: DownloadState) -> some View {
-        Button { page.tab = .discover } label: {
-            HStack(spacing: 8) {
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Brand.track)
-                    Capsule().fill(Brand.accent).frame(width: 44 * min(1, max(0, download.fraction)))
+    /// While a download runs (or waits paused): a 28 px chip with a 44×4 bar; it opens Discover's downloads strip.
+    /// The small button beside the words pauses the running download or resumes the paused one.
+    func downloadChip(_ words: String, fraction: Double, paused: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button { page.tab = .discover } label: {
+                HStack(spacing: 8) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Brand.track)
+                        Capsule().fill(paused ? Brand.muted : Brand.accent).frame(width: 44 * min(1, max(0, fraction)))
+                    }
+                    .frame(width: 44, height: 4)
+                    Text(words).font(.system(size: 12)).foregroundStyle(Brand.ink).lineLimit(1)
                 }
-                .frame(width: 44, height: 4)
-                Text(ModelsWords.downloadingChip(download.title, fraction: download.fraction)).font(.system(size: 12)).foregroundStyle(Brand.ink).lineLimit(1)
             }
-            .padding(.horizontal, 10).frame(height: 28)
-            .background(Brand.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(Brand.seam))
+            .buttonStyle(.plain)
+            .help("Show the downloads")
+            Button {
+                if paused, let first = page.paused.first { model.resumeDownload(first) } else { model.pauseDownload() }
+            } label: {
+                Image(systemName: paused ? "play.fill" : "pause.fill").font(.system(size: 9)).foregroundStyle(Brand.muted).frame(width: 16, height: 16)
+            }
+            .buttonStyle(.plain)
+            .help(paused ? ModelsWords.resume : ModelsWords.pause)
+            .accessibilityLabel(paused ? ModelsWords.resume : ModelsWords.pause)
         }
-        .buttonStyle(.plain)
-        .help("Show the downloads")
+        .padding(.horizontal, 10).frame(height: 28)
+        .background(Brand.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(Brand.seam))
     }
 
     /// Work in progress and the last load that failed, above every tab.
