@@ -27,7 +27,8 @@ struct DownloadState: Equatable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var sessions: [Session] = []
-    @Published var selection: UUID?
+    /// Another session shows nothing of the last one's in Preview, so no reply block reads "Showing in Preview".
+    @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil } } }
     @Published var draft = ""
     /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
     /// the Moments panel existed opens on Changes (docs/design/steps-and-rewind.md §1).
@@ -80,7 +81,10 @@ final class AppModel: ObservableObject {
     /// Which part of the window is showing.
     @Published var pane: Pane = .code {
         // Chats mason chat saved since are picked up when the Chat page is shown.
-        didSet { if pane == .chat, oldValue != .chat { reloadChats() } }
+        didSet {
+            if pane == .chat, oldValue != .chat { reloadChats() }
+            if pane != oldValue { previewItem = nil; previewSheet = false }
+        }
     }
     /// The observer that reloads chats when Mason becomes the active app.
     private var activeObserver: NSObjectProtocol?
@@ -93,7 +97,7 @@ final class AppModel: ObservableObject {
     /// Bumped when files are kept or undone, so the Changes panel reads the files again.
     @Published var reviewRevision = 0
     @Published var chats: [ChatConversation] = []
-    @Published var chatSelection: UUID?
+    @Published var chatSelection: UUID? { didSet { if chatSelection != oldValue { previewItem = nil; previewSheet = false } } }
     @Published var chatDraft = ""
     @Published var chatRunning = false
     /// The reply being written, as a live turn of its own.
@@ -854,6 +858,7 @@ final class AppModel: ObservableObject {
             Dictionary(files.filter(\.startable).map { ($0.path, ModelMemory.read($0)) }, uniquingKeysWith: { first, _ in first })
         }.value
         servers = found; localModels = files; memoryProfiles = profiles; runtimePath = LlamaRuntime.find()
+        forgetGoneDownloads()
         noteScan()
         // Cards of models in the Hugging Face cache are fetched once, so they show what they are for.
         let home = dataHome

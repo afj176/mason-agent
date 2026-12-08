@@ -143,23 +143,79 @@ public enum ReplySVG {
 
 /// How the command line prints a reply's rich blocks (rich-replies.md §8).
 public enum ReplyPrint {
-    /// A table as aligned columns; box rules only on a terminal. Numbers right-aligned.
-    public static func table(_ table: TableData, tty: Bool) -> [String] {
+    /// A table as aligned columns; box rules only on a terminal. Numbers right-aligned and never wrapped. Cells lose
+    /// their inline Markdown markers; `bold` styles the header and `**bold**` text (identity when piped). With a
+    /// `width`, text columns wrap so the table fits it.
+    public static func table(_ table: TableData, tty: Bool, width: Int? = nil, bold: (String) -> String = { $0 }) -> [String] {
         let numeric = table.numericColumns
-        let all = [table.headers] + table.rows
         let columns = table.headers.count
-        let widths = (0..<columns).map { column in all.map { column < $0.count ? $0[column].count : 0 }.max() ?? 0 }
-        func pad(_ cell: String, _ column: Int) -> String {
-            let space = String(repeating: " ", count: max(0, widths[column] - cell.count))
-            return numeric.contains(column) ? space + cell : cell + space
+        typealias Cell = [(char: Character, bold: Bool)]
+        func cell(_ text: String, header: Bool) -> Cell { Tables.runs(text).flatMap { run in run.text.map { ($0, header || run.bold) } } }
+        let head = table.headers.map { cell($0, header: true) }
+        let body = table.rows.map { row in (0..<columns).map { cell($0 < row.count ? row[$0] : "", header: false) } }
+        let natural = (0..<columns).map { column in ([head] + body).map { column < $0.count ? $0[column].count : 0 }.max() ?? 0 }
+        let widths = fitted(natural, numeric: numeric, width: width.map { $0 - (tty ? 3 * columns + 1 : 2 * max(0, columns - 1)) })
+
+        func render(_ piece: ArraySlice<(char: Character, bold: Bool)>) -> String {
+            var text = "", run = "", runBold = false
+            for item in piece {
+                if item.bold != runBold, !run.isEmpty { text += runBold ? bold(run) : run; run = "" }
+                runBold = item.bold; run.append(item.char)
+            }
+            return text + (runBold && !run.isEmpty ? bold(run) : run)
         }
-        func row(_ cells: [String]) -> String {
-            let padded = (0..<columns).map { pad($0 < cells.count ? cells[$0] : "", $0) }
-            return tty ? "│ " + padded.joined(separator: " │ ") + " │" : padded.joined(separator: "  ")
+        func row(_ cells: [Cell]) -> [String] {
+            let wrapped = (0..<columns).map { wrap(cells[$0], numeric.contains($0) ? Int.max : widths[$0]) }
+            let height = wrapped.map(\.count).max() ?? 1
+            return (0..<height).map { line in
+                let padded = (0..<columns).map { column -> String in
+                    let piece = line < wrapped[column].count ? wrapped[column][line] : []
+                    let space = String(repeating: " ", count: max(0, widths[column] - piece.count))
+                    return numeric.contains(column) ? space + render(piece[...]) : render(piece[...]) + space
+                }
+                return tty ? "│ " + padded.joined(separator: " │ ") + " │" : padded.joined(separator: "  ")
+            }
         }
-        guard tty else { return [row(table.headers)] + table.rows.map(row) }
+        guard tty else { return row(head) + body.flatMap(row) }
         func rule(_ left: String, _ mid: String, _ right: String) -> String { left + widths.map { String(repeating: "─", count: $0 + 2) }.joined(separator: mid) + right }
-        return [rule("┌", "┬", "┐"), row(table.headers), rule("├", "┼", "┤")] + table.rows.map(row) + [rule("└", "┴", "┘")]
+        return [rule("┌", "┬", "┐")] + row(head) + [rule("├", "┼", "┤")] + body.flatMap(row) + [rule("└", "┴", "┘")]
+    }
+
+    /// Column widths within `room`: numbers keep their width; text columns share what is left, a narrow one keeping
+    /// its own width and the rest splitting the remainder evenly (never below 8).
+    static func fitted(_ natural: [Int], numeric: Set<Int>, width room: Int?) -> [Int] {
+        guard let room, natural.reduce(0, +) > room else { return natural }
+        var widths = natural
+        var left = room - natural.indices.filter { numeric.contains($0) }.reduce(0) { $0 + natural[$1] }
+        var text = natural.indices.filter { !numeric.contains($0) }.sorted { natural[$0] < natural[$1] }
+        while let first = text.first {
+            let share = max(8, left / text.count)
+            if natural[first] <= share { widths[first] = natural[first]; left -= natural[first]; text.removeFirst(); continue }
+            for column in text { widths[column] = min(natural[column], share) }
+            break
+        }
+        return widths
+    }
+
+    /// Words of a cell wrapped to `width` columns; a word longer than the width is cut.
+    static func wrap(_ cell: [(char: Character, bold: Bool)], _ width: Int) -> [[(char: Character, bold: Bool)]] {
+        guard cell.count > width, width > 0 else { return [cell] }
+        var lines: [[(char: Character, bold: Bool)]] = [], line: [(char: Character, bold: Bool)] = [], word: [(char: Character, bold: Bool)] = []
+        func place() {
+            while word.count > width {
+                if !line.isEmpty { lines.append(line); line = [] }
+                lines.append(Array(word.prefix(width))); word.removeFirst(width)
+            }
+            guard !word.isEmpty else { return }
+            if line.isEmpty { line = word }
+            else if line.count + 1 + word.count <= width { line.append((" ", false)); line += word }
+            else { lines.append(line); line = word }
+            word = []
+        }
+        for item in cell { if item.char == " " { place() } else { word.append(item) } }
+        place()
+        if !line.isEmpty { lines.append(line) }
+        return lines.isEmpty ? [[]] : lines
     }
 
     /// Saves a chart or diagram block to `.mason/out/<slug>.svg` in the project and returns the line to print:

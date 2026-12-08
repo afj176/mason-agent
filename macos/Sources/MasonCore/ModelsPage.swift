@@ -756,3 +756,53 @@ public enum ModelSpeed {
         return SpeedReading(answered: ended.timeIntervalSince(started), firstToken: firstToken, tokensPerSecond: rate)
     }
 }
+
+/// Where a model download stands, for the Models header's Downloads button, its list and Discover's file table.
+public enum DownloadJobState: Equatable, Sendable {
+    case running(fraction: Double)
+    case queued
+    case paused
+    /// It stopped on an error (the network, a file that did not match): Retry or Cancel.
+    case attention
+    /// Finished within the last minute: Ready · Use.
+    case finished
+}
+
+/// The words of the Downloads button and list (docs/design/models-page.md), the same on every platform.
+public enum DownloadsWords {
+    public static let title = "Downloads"
+    public static let retry = "Retry", use = "Use", ready = "Ready"
+
+    /// The header button: the running download's chip ("Downloading <name> · <n>%", "· +<k> more" with others
+    /// running or waiting), else "Downloads · 1 needs attention" (or "<n> need attention"), "Downloads · <n> paused" or "Ready · <name>";
+    /// nil when there is no download, and the button is hidden.
+    public static func button(running: (name: String, fraction: Double)?, more: Int = 0, paused: Int, attention: Int, ready: String?) -> String? {
+        if let running { return ModelsWords.downloadingChip(running.name, fraction: running.fraction) + (more > 0 ? " · +\(more) more" : "") }
+        if attention > 0 { return "Downloads · \(attention) \(attention == 1 ? "needs" : "need") attention" }
+        if paused > 0 { return "Downloads · \(paused) paused" }
+        if let ready { return "Ready · \(ready)" }
+        return nil
+    }
+
+    /// Discover's "On this PC" cell for a file in the downloads: "Downloading · 42%", "Queued", "Paused", "Needs attention".
+    public static func cell(_ state: DownloadJobState) -> String {
+        switch state {
+        case .running(let fraction): return "Downloading · \(Int((fraction * 100).rounded()))%"
+        case .queued: return "Queued"
+        case .paused: return "Paused"
+        case .attention: return "Needs attention"
+        case .finished: return ready
+        }
+    }
+
+    /// A row's line in the Downloads list: "<a> of <b> GB · <speed> · <time> left" while it runs, else its state.
+    public static func line(_ state: DownloadJobState, received: Int64, total: Int64, bytesPerSecond: Double? = nil) -> String {
+        switch state {
+        case .running: return ModelsWords.downloadLine(done: received, total: total, bytesPerSecond: bytesPerSecond)
+        case .queued: return "Queued · starts when the one before it finishes"
+        case .paused: return PartialDownloads.pausedLine(received: received, total: total)
+        case .attention: return "Needs attention · stopped at " + ModelsWords.number(received) + " of " + ModelsWords.gb(total)
+        case .finished: return "Ready · " + ModelsWords.gb(total)
+        }
+    }
+}

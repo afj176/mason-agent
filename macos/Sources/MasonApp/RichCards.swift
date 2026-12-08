@@ -22,10 +22,12 @@ extension AppModel {
         if pane == .code, session != nil { panel = "website"; showChanges = true } else { previewSheet = true }
     }
 
-    /// Whether an item is the one Preview shows now.
+    /// Whether an item is the one Preview shows now: the sheet is open with it, or the side panel beside this session
+    /// is open on Preview with it. Closing Preview, showing something else in it, or going to another session or
+    /// chat (which clears the item) ends "Showing in Preview".
     func isShowing(_ source: String) -> Bool {
         guard let item = previewItem, item.source == source else { return false }
-        return previewSheet || (showChanges && panel == "website")
+        return previewSheet || (pane == .code && session != nil && showChanges && panel == "website")
     }
 
     /// A file in the project the reply belongs to, when there is one and the file is there.
@@ -194,39 +196,92 @@ struct TableGrid: View {
     let rows: [[String]]
     var sort: ((Int) -> Void)?
 
+    /// The width the table has to fill, read from the card.
+    @State private var available: CGFloat = 600
+
+    /// The side padding of a cell, and the narrowest a wrapped text column gets before the table scrolls sideways.
+    static let padding: CGFloat = 24, textMinimum: CGFloat = 140
+
     var body: some View {
         let numeric = table.numericColumns
+        let widths = TableGrid.widths(natural: natural(), numeric: numeric, available: available)
         ScrollView(.horizontal) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(Array(table.headers.enumerated()), id: \.offset) { column, header in
                         Group {
                             if let sort {
-                                Button { sort(column) } label: { Text(MarkdownBlockView.inline(header)) }.buttonStyle(.plain)
-                            } else { Text(MarkdownBlockView.inline(header)) }
+                                Button { sort(column) } label: { Text(MarkdownBlockView.inline(header)).fixedSize(horizontal: false, vertical: true) }.buttonStyle(.plain)
+                            } else { Text(MarkdownBlockView.inline(header)).fixedSize(horizontal: false, vertical: true) }
                         }
                         .font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.muted)
-                        .frame(maxWidth: .infinity, alignment: numeric.contains(column) ? .trailing : .leading)
-                        .padding(.horizontal, 12).frame(height: 30)
+                        .multilineTextAlignment(numeric.contains(column) ? .trailing : .leading)
+                        .frame(width: max(0, widths[column] - TableGrid.padding), alignment: numeric.contains(column) ? .trailing : .leading)
+                        .padding(.horizontal, TableGrid.padding / 2).padding(.vertical, 7).frame(minHeight: 30)
                     }
                 }
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     Divider().gridCellUnsizedAxes(.horizontal)
                     GridRow {
                         ForEach(Array(row.enumerated()), id: \.offset) { column, cell in
+                            // Text wraps within its column; numbers stay on one line, right-aligned.
                             Text(MarkdownBlockView.inline(cell))
                                 .font(.system(size: 13)).monospacedDigit()
                                 .foregroundStyle(Brand.ink)
+                                .lineLimit(numeric.contains(column) ? 1 : nil)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: numeric.contains(column) ? .trailing : .leading)
-                                .padding(.horizontal, 12).frame(minHeight: 30)
+                                .frame(width: max(0, (column < widths.count ? widths[column] : TableGrid.textMinimum) - TableGrid.padding),
+                                       alignment: numeric.contains(column) ? .trailing : .leading)
+                                .padding(.horizontal, TableGrid.padding / 2).padding(.vertical, 6).frame(minHeight: 30)
                         }
                     }
                 }
             }
             .padding(.bottom, 2)
         }
+        .background(GeometryReader { proxy in Color.clear.preference(key: TableWidthKey.self, value: proxy.size.width) })
+        .onPreferenceChange(TableWidthKey.self) { width in if width > 0, abs(width - available) > 0.5 { available = width } }
     }
+
+    /// Each column's width on one line: its widest cell (bold cells measured bold) plus padding.
+    func natural() -> [CGFloat] {
+        let head = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let plain = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular), bold = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        func measure(_ text: String, _ font: NSFont) -> CGFloat { (Tables.plain(text) as NSString).size(withAttributes: [.font: font]).width }
+        return table.headers.indices.map { column in
+            var widest = measure(table.headers[column], head)
+            for row in rows where column < row.count {
+                widest = max(widest, measure(row[column], row[column].contains("**") || row[column].contains("__") ? bold : plain))
+            }
+            return ceil(widest) + TableGrid.padding + 4
+        }
+    }
+
+    /// Numbers keep their width. Text columns share the rest: a short one keeps its width, longer ones split what is
+    /// left evenly (never below `textMinimum`, past which the table scrolls sideways) and wrap; room to spare goes to
+    /// the widest text column, so the table fills the card.
+    static func widths(natural: [CGFloat], numeric: Set<Int>, available: CGFloat) -> [CGFloat] {
+        var widths = natural
+        let text = natural.indices.filter { !numeric.contains($0) }
+        guard !text.isEmpty else { return widths }
+        var left = available - natural.indices.filter { numeric.contains($0) }.reduce(0) { $0 + natural[$1] }
+        var open = text.sorted { natural[$0] < natural[$1] }
+        while let first = open.first {
+            let share = max(textMinimum, left / CGFloat(open.count))
+            if natural[first] <= share { widths[first] = natural[first]; left -= natural[first]; open.removeFirst(); continue }
+            for column in open { widths[column] = share }
+            open = []
+        }
+        let total = widths.reduce(0, +)
+        if total < available, let widest = text.max(by: { natural[$0] < natural[$1] }) { widths[widest] += available - total }
+        return widths
+    }
+}
+
+private struct TableWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 // MARK: - Charts
