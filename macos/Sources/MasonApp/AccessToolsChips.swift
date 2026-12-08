@@ -52,66 +52,152 @@ struct ProjectSettingsLink: View {
 
 // MARK: Access
 
-/// The shield chip: `Auto · Internet asks`. It opens What Mason can touch.
+/// The access chip in the request box (docs/design/access.md): pencil, the level's name, chevron, tinted with the
+/// theme accent. It opens What Mason may do.
 struct AccessChip: View {
     @EnvironmentObject var model: AppModel
     let session: Session
     @State private var open = false
 
+    /// Accent-dark text: the accent toward the text colour on light windows, the accent itself on dark ones.
+    static let ink = Brand.themed { t, dark in dark ? t.accent : ThemeFamilies.mix(t.accent, t.text, 0.3) }
+
     var body: some View {
-        let label = Access.label(session, home: model.dataHome)
-        Button { open.toggle() } label: { Label(label, systemImage: "shield").lineLimit(1) }
-            .buttonStyle(.plain).controlChip()
-            .disabled(model.running)
-            .help("What Mason can touch in this session: changes, internet and the command shell")
-            .accessibilityLabel("Access: " + label)
-            .popover(isPresented: $open, arrowEdge: .bottom) {
-                AccessPopover(fallback: session, close: { open = false }).environmentObject(model)
+        let level = AccessLevel.of(session)
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
+                Text(level.name).font(.system(size: 12, weight: .medium))
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
             }
+            .lineLimit(1)
+            .foregroundStyle(AccessChip.ink)
+            .padding(.horizontal, 9)
+            .frame(height: Size.control)
+            .background(Brand.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: Size.radius))
+            .overlay(RoundedRectangle(cornerRadius: Size.radius).stroke(Brand.accent.opacity(0.6), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: Size.radius))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .disabled(model.running)
+        .help(AccessLevel.menuTitle + ": " + level.detail + " " + AccessLevel.switchHint + ".")
+        .accessibilityLabel("Access: " + level.name)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            AccessMenu(fallback: session, close: { open = false }).environmentObject(model)
+        }
     }
 }
 
-struct AccessPopover: View {
+/// What Mason may do: the four levels, then Internet, the review and commit switches, and More access settings….
+struct AccessMenu: View {
     @EnvironmentObject var model: AppModel
     let fallback: Session
     let close: () -> Void
-    @State private var advanced = false
+    @State private var more = false
 
     var body: some View {
         let current = model.session ?? fallback
+        Group {
+            if more { AccessMoreSettings(session: current, back: { more = false }, close: close) } else { levels(current) }
+        }
+        .padding(8)
+        .frame(width: 400)
+        .disabled(model.running)
+    }
+
+    func levels(_ current: Session) -> some View {
+        let level = AccessLevel.of(current)
         let internet = Access.internet(current, home: model.dataHome)
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Access.title).font(.system(size: 14, weight: .semibold))
-                Text("This session · " + URL(fileURLWithPath: current.workspace).lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Changes").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                Picker("Changes", selection: Binding(get: { Access.change(current).permission }, set: { model.setPermission($0) })) {
-                    ForEach(Access.changes, id: \.word) { change in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(change.name)
-                            Text(change.detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(AccessLevel.menuTitle.uppercased())
+                .font(.system(size: 11, weight: .semibold)).tracking(0.4).foregroundStyle(Brand.muted)
+                .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 6)
+            ForEach(AccessLevel.allCases, id: \.self) { item in
+                Button { model.setLevel(item); close() } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Brand.accent).opacity(item == level ? 1 : 0).frame(width: 14).padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Brand.ink)
+                            Text(item.detail).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 2)
-                        .tag(change.permission)
+                        Spacer(minLength: 0)
                     }
+                    .padding(.horizontal, 8).padding(.vertical, 6)
+                    .background(item == level ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
+                    .contentShape(Rectangle())
                 }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-                .accessibilityLabel("Changes")
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.name + ". " + item.detail)
+                .accessibilityAddTraits(item == level ? .isSelected : [])
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Internet").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Divider().padding(.vertical, 4)
+            HStack(spacing: 8) {
+                Text("Internet").font(.system(size: Size.ui)).foregroundStyle(Brand.ink)
+                Spacer(minLength: 8)
                 Picker("Internet", selection: Binding(get: { internet.mode }, set: { model.setInternet($0) })) {
                     ForEach(Access.internets, id: \.word) { choice in Text(choice.name).tag(choice.mode) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .fixedSize()
                 .accessibilityLabel("Internet")
-                Text(internet.detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            DisclosureGroup(isExpanded: $advanced) {
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .help(internet.detail)
+            switchRow(ChangesMode.switchTitle, on: current.reviewsWhenDone, help: current.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail) {
+                model.setReviewsWhenDone($0)
+            }
+            switchRow(ChangesMode.commitTitle, on: current.commitAfterRun == true, help: "Commits the files each run changed, with the request as the message") {
+                model.setCommitAfterRun($0)
+            }
+            Button(AccessLevel.moreSettings) { more = true }
+                .buttonStyle(.link)
+                .font(.system(size: 12))
+                .foregroundStyle(Brand.muted)
+                .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 4)
+                .help("The command shell and the project's access settings")
+        }
+    }
+
+    /// A line with its words at the left and a switch at the right.
+    func switchRow(_ title: String, on: Bool, help: String, set: @escaping (Bool) -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: Size.ui)).foregroundStyle(Brand.ink)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: Binding(get: { on }, set: set))
+                .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .help(help)
+    }
+}
+
+/// More access settings…: the command shell and the project's settings, where the Access popover kept them.
+struct AccessMoreSettings: View {
+    @EnvironmentObject var model: AppModel
+    let session: Session
+    let back: () -> Void
+    let close: () -> Void
+    @State private var shell = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { back() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                    Text(AccessLevel.menuTitle)
+                }
+                .font(.system(size: 12)).foregroundStyle(Brand.muted)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(String(AccessLevel.moreSettings.dropLast())).font(.system(size: 14, weight: .semibold))
+                Text("This session · " + URL(fileURLWithPath: session.workspace).lastPathComponent).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            DisclosureGroup(isExpanded: $shell) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(Shell.path).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled)
                     Text(Access.shellNote).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -123,9 +209,7 @@ struct AccessPopover: View {
             }
             ProjectSettingsLink(before: close)
         }
-        .padding(16)
-        .frame(width: 360)
-        .disabled(model.running)
+        .padding(8)
     }
 }
 

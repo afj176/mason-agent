@@ -110,7 +110,7 @@ static class ThreadFirstChecks
         check(all == 1 && reread.Changes.Count(c => c.Decision == CodeChangeDecisions.Kept) == 2 && reread.Changes.Count(c => c.Decision == CodeChangeDecisions.Undone) == 2,
             "decisions are saved with the session");
 
-        // When Mason changes files: ask maps onto the review-edits permission; review and keep let edits land.
+        // access.md: /changes ask is the Ask before changes level; review and keep are the switch and never change the level.
         session.Permission = CodePermission.Auto;
         CodeChangesSettings.Apply(session, CodeChangesSettings.Keep);
         check(session.Permission == CodePermission.Auto && CodeChangesSettings.ModeOf(session, store.SettingsRoot) == CodeChangesSettings.Keep, "keep automatically leaves Access as it was");
@@ -118,8 +118,8 @@ static class ThreadFirstChecks
         check(session.Permission == CodePermission.ReviewEdits && CodeChangesSettings.ModeOf(session, store.SettingsRoot) == CodeChangesSettings.Ask, "/changes ask is the review-edits permission");
         CodeChangesSettings.Command("review", session, store.SettingsRoot);
         CodeChangesSettings.Command("commit on", session, store.SettingsRoot);
-        check(session.Permission == CodePermission.WorkspaceEdits && session.CommitAfterRun == true && CodeChangesSettings.ModeOf(session, store.SettingsRoot) == CodeChangesSettings.Review,
-            "/changes review lets edits land again and /changes commit on turns the switch on");
+        check(session.Permission == CodePermission.ReviewEdits && session.ChangesMode == CodeChangesSettings.Review && session.CommitAfterRun == true && CodeChangesSettings.ReviewOf(session, store.SettingsRoot),
+            "/changes review only sets the review switch and keeps the access level; /changes commit on turns the commit switch on");
         CodeChangesSettings.Write(store.SettingsRoot, new(CodeChangesSettings.Keep, true));
         var fresh = store.New(project);
         check(fresh.ChangesMode == CodeChangesSettings.Keep && fresh.CommitAfterRun == true, "a new session takes the default from Settings");

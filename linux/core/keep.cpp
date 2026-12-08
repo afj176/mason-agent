@@ -216,9 +216,10 @@ bool commits(const Session& session, const fs::path& home) { return session.comm
 
 void set_mode(Session& session, Mode mode) {
     session.changes_mode = key(mode);
-    if (session.ask_only || session.permission == Permission::ReadOnly) return;
-    if (mode == Mode::Ask) session.permission = Permission::ReviewEdits;
-    else if (session.permission == Permission::ReviewEdits) session.permission = Permission::WorkspaceEdits;
+    // Review and Keep are the "Review changes when done" switch and leave the access level alone (docs/design/access.md).
+    // Ask, the older word, is the Ask before changes level.
+    if (mode != Mode::Ask || session.ask_only || session.permission == Permission::ReadOnly) return;
+    session.permission = Permission::ReviewEdits;
 }
 
 std::vector<File> files(const Session& session, const fs::path& home) { return merge(session, home, ""); }
@@ -823,7 +824,7 @@ std::vector<std::pair<std::string, std::string>> rewind_choices(const Session& s
 
 const char* const kHelp =
     "/changes                     list the files this session changed, kept, undone or to go\n"
-    "/changes ask|review|keep     when Mason changes files: ask before each edit, review when done, keep automatically\n"
+    "/changes review|keep         review changes when done, or keep them automatically (every run can still be undone)\n"
     "/changes commit on|off       also commit after each run\n"
     "/changes keep <file>|all     keep a file's change, or every file not yet decided\n"
     "/changes undo <file>         put a file back as it was before this session\n"
@@ -839,7 +840,7 @@ std::string command(const std::string& rest, Session& session, const fs::path& h
     }
     if (args.empty()) {
         const std::vector<File> list = files(session, home);
-        std::string text = "When Mason changes files: " + label(mode_of(session, home)) + (commits(session, home) ? " · " + std::string(kCommitLabel) : "");
+        std::string text = std::string(kReviewLabel) + ": " + (mode_of(session, home) != Mode::Keep ? "on" : "off") + " · " + kCommitLabel + ": " + (commits(session, home) ? "on" : "off");
         if (list.empty()) return text + "\nNo files changed in this session.";
         for (const File& file : list) {
             const std::string mark = file.state == "kept" ? "✓" : file.state == "undone" ? "↺" : "·";
@@ -857,7 +858,8 @@ std::string command(const std::string& rest, Session& session, const fs::path& h
     const std::string verb = to_lower(args[0]);
     if (const std::optional<Mode> mode = mode_from(verb); mode && args.size() == 1) {
         set_mode(session, *mode);
-        return "When Mason changes files: " + label(*mode) + ". " + explain(*mode);
+        if (*mode == Mode::Ask) return "Ask before changes: you OK each edit and each command.";
+        return std::string(kReviewLabel) + ": " + (*mode == Mode::Review ? "on. " : "off. ") + explain(*mode);
     }
     if (verb == "commit" && args.size() == 2 && (to_lower(args[1]) == "on" || to_lower(args[1]) == "off")) {
         session.commit_after_run = to_lower(args[1]) == "on";

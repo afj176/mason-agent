@@ -527,7 +527,8 @@ private:
     /// The high estimate for the running model, for the line above the prompt; 0 when not estimated.
     double run_gib_ = 0;
 
-    std::string mode_name() const { return session_.ask_only ? "ask · read-only" : "build · " + permission_label(session_.permission); }
+    /// The session's access level: "Ask before changes" (docs/design/access.md).
+    std::string mode_name() const { return access_tools::choice(access_tools::level_of(session_)).name; }
     /// What Mason can touch and use: "Auto · Internet asks · Tools 12".
     std::string access_status() const {
         try {
@@ -1129,7 +1130,7 @@ private:
         if (name == "/ask") {
             session_.ask_only = true;
             store_.save(session_);
-            term::line(paint(term::dim, "  Ask mode: Mason reads and answers; it does not edit or run commands."));
+            term::line(paint(term::dim, "  Plan: Mason reads and answers. It changes nothing and runs nothing."));
             return true;
         }
         if (name == "/build") {
@@ -1156,7 +1157,7 @@ private:
         if (name == "/theme") { theme_command(rest); return true; }
         if (name == "/diff") { diff(rest); return true; }
         if (name == "/changes") {
-            // When Mason changes files, and keeping or undoing what it changed (docs/design/thread-first.md §4–5).
+            // Review changes when done, the commit switch, and keeping or undoing what it changed (docs/design/access.md).
             const std::string said = keep::command(rest, session_, store_.home());
             store_.save(session_);
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
@@ -1439,11 +1440,11 @@ private:
             {"/new [request]", "Start a separate session, optionally with its first request"},
             {"/resume [number]", "List this folder's sessions, or continue one"},
             {"/sessions delete NUMBER", "Delete a session from this folder, after you confirm"},
-            {"/ask · /build", "Answer questions only, or make changes"},
+            {"/ask · /build", "Plan (answer questions only), or back to making changes"},
             {"/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"},
             {"/diff [path]", "Show what this session changed"},
             {"/undo · /redo", "Put back, or reapply, everything the latest request changed"},
-            {"/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"},
+            {"/changes review|keep", "Review changes when done, or keep them automatically (every run can still be undone)"},
             {"/changes commit on|off", "Also commit after each run"},
             {"/changes keep|undo FILE", "Keep or undo one file (also keep all, undo all, undo FILE PART, undo run)"},
             {"/compact", "Replace the conversation so far with a summary to free context"},
@@ -1469,8 +1470,8 @@ private:
             {"/skills new NAME [description]", "Make a skill in .mason/skills"},
             {"/skills on|off NAME", "Switch a skill on or off for this project"},
             {"/skill NAME [request]", "Run a request that follows a skill"},
-            {"/access", "What Mason can touch in this session: Changes, Internet and the shell"},
-            {"/access look|ask|edits|auto", "Set Changes: look only, ask first, edit files, or Auto"},
+            {"/access", "What Mason may do in this session: the level, Internet, the switches and the shell"},
+            {"/access plan|ask|edits|auto", "Set the level: Plan, Ask before changes, Edit files, or Auto"},
             {"/access internet off|web|all", "Set Internet: off, web asks, or all ask"},
             {"/tools", "What Mason can use in this project: built-in tools, skills and connectors"},
             {"/tools on|off NAME", "Switch a row on or off for this project, by its short id or name"},
@@ -1708,7 +1709,7 @@ private:
         row("Project", workspace_.root());
         row("Session", session_.title + paint(term::dim, "  " + session_.id.substr(0, 8) + " · " + session_.state));
         row("Model", endpoint ? endpoint_name + paint(term::dim, "  " + endpoint->url) : paint(term::yellow, "none running"));
-        row("Mode", mode_name());
+        row("Access", mode_name());
         row("Shell", shell::path() + (shell::sandbox_available() ? paint(term::dim, "  ·  sandbox available for Auto") : paint(term::yellow, "  ·  no sandbox: Auto refuses commands")));
         if (!session_.agent.empty()) row("Agent", session_.agent);
         if (!session_.reasoning.empty()) row("Reasoning", session_.reasoning);
@@ -3510,8 +3511,8 @@ int main(int argc, char** argv) {
         if (resume && !session) throw Error("No saved session to resume in this folder.");
         if (!session) {
             session = store.create(workspace.root());
-            // A new session follows Settings for when Mason changes files.
-            keep::set_mode(*session, keep::defaults(store.home()).mode);
+            // A new session starts at Ask before changes, with "Review changes when done" from Settings.
+            access_tools::start(*session, store.home());
             store.save(*session);
         }
 

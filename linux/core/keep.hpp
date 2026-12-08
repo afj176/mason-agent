@@ -19,6 +19,7 @@ std::optional<Mode> mode_from(const std::string& key);
 std::string label(Mode mode);                   ///< "Ask before each edit", "Review when done", "Keep automatically"
 std::string explain(Mode mode);                 ///< The line under each choice in the menu.
 inline constexpr const char* kCommitLabel = "Also commit after each run";
+inline constexpr const char* kReviewLabel = "Review changes when done";
 
 /// The defaults new sessions follow, kept in Mason's data folder (changes.json).
 struct Defaults {
@@ -31,8 +32,8 @@ void save_defaults(const fs::path& home, const Defaults& chosen);
 /// The session's choice, or the default when it has none.
 Mode mode_of(const Session& session, const fs::path& home);
 bool commits(const Session& session, const fs::path& home);
-/// Sets the session's choice. Ask sets the review-edits permission; Review and Keep let edits land: a session that
-/// asked before each edit moves to workspace edits, and any other access stays as it is.
+/// Sets the session's choice. Review and Keep are the "Review changes when done" switch and leave the access level as it
+/// is; Ask (the older word) also sets the review-edits permission, the Ask before changes level.
 void set_mode(Session& session, Mode mode);
 
 /// One file the session changed, across its requests that were not undone: as it was before the session first

@@ -1,4 +1,4 @@
-// The request box's Access and Tools chips, their popovers and the Add tools dialog.
+// The request box's access chip (docs/design/access.md), the Tools chip, their popovers and the Add tools dialog.
 // The words come from access_tools in the engine, shared with /access and /tools.
 #include "window.hpp"
 
@@ -100,7 +100,6 @@ Gtk::Box* chip_child(const char* icon, Gtk::Label& label, Gtk::Label* pill) {
     return box;
 }
 
-std::string project_name(const Session* session) { return session ? fs::path(session->workspace).filename().string() : ""; }
 
 AdwPreferencesGroup* pref_group(Gtk::Box& parent, const std::string& title) {
     GtkWidget* widget = adw_preferences_group_new();
@@ -136,47 +135,91 @@ void MainWindow::open_settings() {
 // ---- Access ----------------------------------------------------------------------------------------------------
 
 void MainWindow::build_access() {
-    access_button_.set_child(*chip_child("security-high-symbolic", access_label_, nullptr));
-    access_button_.add_css_class("chip-menu");
-    access_button_.set_tooltip_text("What Mason can touch: changes, internet and the command shell");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(access_button_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Access", -1);
+    // The chip (docs/design/access.md): pencil, the level's name, chevron; tinted with the accent.
+    {
+        auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        auto* pencil = Gtk::make_managed<Gtk::Image>();
+        pencil->set_from_icon_name("document-edit-symbolic");
+        pencil->set_pixel_size(14);
+        auto* chevron = Gtk::make_managed<Gtk::Image>();
+        chevron->set_from_icon_name("pan-down-symbolic");
+        chevron->set_pixel_size(12);
+        box->append(*pencil);
+        box->append(access_label_);
+        box->append(*chevron);
+        access_button_.set_child(*box);
+    }
+    access_button_.add_css_class("access-chip");
+    access_button_.set_valign(Gtk::Align::CENTER);
+    access_button_.set_tooltip_text("What Mason may do in this session (Shift+Tab to switch)");
 
-    auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
-    body->set_margin(14);
-    body->set_size_request(380, -1);
-    body->append(*line_label("What Mason can touch", {"title-4"}));
-    access_subtitle_.set_xalign(0);
-    access_subtitle_.add_css_class("dim-label");
-    body->append(access_subtitle_);
+    auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+    body->set_margin(8);
+    body->set_size_request(400, -1);
+    body->add_css_class("access-menu");
+    auto* title = line_label("WHAT MASON MAY DO", {"caps-label"});
+    title->set_margin_start(8);
+    title->set_margin_top(4);
+    title->set_margin_bottom(4);
+    body->append(*title);
 
-    // Changes: the session's permission, as a radio list.
-    body->append(*section_label("Changes"));
+    // The four levels: a ✓ on the current one, the name over a muted line.
     for (int i = 0; i < 4; i++) {
-        const access_tools::Choice& choice = access_tools::changes()[i];
-        auto* radio = Gtk::make_managed<Gtk::CheckButton>();
+        const access_tools::Choice& choice = access_tools::levels()[i];
+        auto* row = Gtk::make_managed<Gtk::Button>();
+        row->add_css_class("flat");
+        row->add_css_class("level-row");
+        auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+        auto* check = Gtk::make_managed<Gtk::Image>();
+        check->set_from_icon_name("object-select-symbolic");
+        check->set_pixel_size(14);
+        check->set_valign(Gtk::Align::START);
+        check->set_margin_top(2);
+        check->add_css_class("level-check");
         auto* words = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 1);
-        words->append(*line_label(choice.name, {}));
-        words->append(*line_label(choice.detail, {"dim-label", "caption"}, 42));
-        radio->set_child(*words);
-        if (i > 0) radio->set_group(*change_radios_[0]);
-        gtk_accessible_update_property(GTK_ACCESSIBLE(radio->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, choice.name, -1);
-        radio->signal_toggled().connect([this, radio, i] {
-            if (access_updating_ || !radio->get_active()) return;
-            controller_.set_permission(access_tools::permission_at(i));
-            tools_dirty_ = true;
+        words->set_hexpand(true);
+        words->append(*line_label(choice.name, {"level-name"}));
+        words->append(*line_label(choice.detail, {"level-detail"}, 44));
+        content->append(*check);
+        content->append(*words);
+        row->set_child(*content);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(row->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, choice.name, -1);
+        row->signal_clicked().connect([this, i] {
+            access_popover_.popdown();
+            Glib::signal_idle().connect_once([this, i] {
+                controller_.set_level(static_cast<access_tools::Level>(i));
+                tools_dirty_ = true;
+            });
         });
-        change_radios_[i] = radio;
-        body->append(*radio);
+        level_rows_[i] = row;
+        level_checks_[i] = check;
+        body->append(*row);
     }
 
-    // Internet: the session's network choice, as a three-way segmented control.
-    body->append(*section_label("Internet"));
+    auto* divider = Gtk::make_managed<Gtk::Separator>(Gtk::Orientation::HORIZONTAL);
+    divider->set_margin_top(4);
+    divider->set_margin_bottom(4);
+    body->append(*divider);
+
+    // Internet, with today's choices at the right.
+    const auto setting_line = [](const std::string& name, Gtk::Widget& control) {
+        auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+        line->add_css_class("access-line");
+        auto* words = Gtk::make_managed<Gtk::Label>(name);
+        words->set_xalign(0);
+        words->set_hexpand(true);
+        control.set_valign(Gtk::Align::CENTER);
+        line->append(*words);
+        line->append(control);
+        return line;
+    };
     auto* segments = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
-    segments->add_css_class("linked");
-    segments->set_homogeneous(true);
+    segments->add_css_class("segmented");
     gtk_accessible_update_property(GTK_ACCESSIBLE(segments->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Internet", -1);
     for (int i = 0; i < 3; i++) {
         auto* toggle = Gtk::make_managed<Gtk::ToggleButton>(access_tools::internet()[i].name);
+        toggle->add_css_class("segment");
+        toggle->set_tooltip_text(access_tools::internet()[i].detail);
         if (i > 0) toggle->set_group(*internet_toggles_[0]);
         toggle->signal_toggled().connect([this, toggle, i] {
             if (access_updating_ || !toggle->get_active()) return;
@@ -186,53 +229,89 @@ void MainWindow::build_access() {
         internet_toggles_[i] = toggle;
         segments->append(*toggle);
     }
-    body->append(*segments);
-    internet_detail_.set_xalign(0);
-    internet_detail_.set_wrap(true);
-    internet_detail_.set_max_width_chars(46);
-    internet_detail_.add_css_class("dim-label");
-    internet_detail_.add_css_class("caption");
-    body->append(internet_detail_);
+    body->append(*setting_line("Internet", *segments));
 
-    // Advanced, collapsed: the shell commands run in, read-only here.
-    auto* advanced = Gtk::make_managed<Gtk::Expander>("Command shell: " + access_tools::shell_name());
-    advanced->set_margin_top(8);
+    // Review changes when done (on: the result card offers Review; off: kept automatically, still undoable).
+    review_switch_.set_tooltip_text("On: the result card offers Review. Off: changes are kept automatically, and every run can still be undone.");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(review_switch_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, keep::kReviewLabel, -1);
+    review_switch_.property_active().signal_changed().connect([this] {
+        if (access_updating_) return;
+        const bool on = review_switch_.get_active();
+        Glib::signal_idle().connect_once([this, on] { controller_.set_review_when_done(on); });
+    });
+    body->append(*setting_line(keep::kReviewLabel, review_switch_));
+    commit_switch_.set_tooltip_text("Each finished run that changed files becomes a commit on the current branch.");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(commit_switch_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, keep::kCommitLabel, -1);
+    commit_switch_.property_active().signal_changed().connect([this] {
+        if (access_updating_) return;
+        const bool on = commit_switch_.get_active();
+        Glib::signal_idle().connect_once([this, on] { controller_.set_commit_after_run(on); });
+    });
+    body->append(*setting_line(keep::kCommitLabel, commit_switch_));
+
+    // More access settings…: the shell commands run in and the project's settings, as before.
+    auto* more = link_button("More access settings…");
+    more->add_css_class("access-more");
+    more->set_margin_top(2);
+    more->signal_clicked().connect([this] { access_more_.set_reveal_child(!access_more_.get_reveal_child()); });
+    body->append(*more);
     auto* inside = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
-    inside->set_margin_top(6);
-    inside->set_margin_start(18);
-    auto* path = line_label(access_tools::shell_path(), {"monospace"});
+    inside->set_margin_start(10);
+    inside->set_margin_end(10);
+    inside->set_margin_bottom(4);
+    inside->append(*line_label("Command shell: " + access_tools::shell_name(), {"level-name"}));
+    auto* path = line_label(access_tools::shell_path(), {"monospace", "level-detail"});
     path->set_selectable(true);
     inside->append(*path);
-    inside->append(*line_label(access_tools::sandbox_note(), {"dim-label", "caption"}));
-    advanced->set_child(*inside);
-    body->append(*advanced);
-
+    inside->append(*line_label(access_tools::sandbox_note(), {"level-detail"}));
     auto* settings = link_button("Project settings");
-    settings->set_margin_top(6);
     settings->signal_clicked().connect([this] { open_settings(); });
-    body->append(*settings);
+    inside->append(*settings);
+    access_more_.set_child(*inside);
+    access_more_.set_reveal_child(false);
+    body->append(access_more_);
 
     access_popover_.set_child(*body);
+    access_popover_.set_has_arrow(false);
     access_button_.set_popover(access_popover_);
     access_popover_.signal_show().connect([this] { refresh_access(); });
+    access_popover_.signal_closed().connect([this] { access_more_.set_reveal_child(false); });
 }
 
 void MainWindow::refresh_access() {
     const Session* session = controller_.session();
     const fs::path home = controller_.home();
     access_button_.set_sensitive(session != nullptr && !controller_.running);
-    if (!session) {
-        access_label_.set_text("Access");
-        return;
-    }
-    access_label_.set_text(access_tools::label(*session, home));
-    access_subtitle_.set_text("This session · " + project_name(session));
+    const access_tools::Level level = session ? access_tools::level_of(*session) : access_tools::Level::Ask;
+    const std::string name = access_tools::choice(level).name;
+    access_label_.set_text(name);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(access_button_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Access: " + name).c_str(), -1);
+    if (!session) return;
     access_updating_ = true;
-    const int change = access_tools::changes_index(*session), net = access_tools::internet_index(*session, home);
-    for (int i = 0; i < 4; i++) change_radios_[i]->set_active(i == change);
+    const int net = access_tools::internet_index(*session, home);
+    for (int i = 0; i < 4; i++) {
+        level_checks_[i]->set_opacity(i == static_cast<int>(level) ? 1.0 : 0.0);
+        if (i == static_cast<int>(level)) level_rows_[i]->add_css_class("level-current");
+        else level_rows_[i]->remove_css_class("level-current");
+    }
     for (int i = 0; i < 3; i++) internet_toggles_[i]->set_active(i == net);
-    internet_detail_.set_text(access_tools::internet()[net].detail);
+    review_switch_.set_active(controller_.review_when_done());
+    commit_switch_.set_active(controller_.commit_after_run());
     access_updating_ = false;
+}
+
+void MainWindow::next_level() {
+    const Session* session = controller_.session();
+    if (!session || controller_.running) return;
+    controller_.set_level(access_tools::next(access_tools::level_of(*session)));
+    tools_dirty_ = true;
+}
+
+void MainWindow::update_access_hint() {
+    // Hidden when the row has no room for it next to the controls (a narrow window).
+    const int width = composer_row_ ? composer_row_->get_width() : 0;
+    const bool show = access_hint_wanted_ && (width == 0 || width >= 560);
+    if (access_hint_.get_visible() != show) access_hint_.set_visible(show);
 }
 
 // ---- Tools -----------------------------------------------------------------------------------------------------

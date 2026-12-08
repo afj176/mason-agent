@@ -53,7 +53,10 @@ extension AppModel {
         } catch { notice = describe(error) }
     }
 
-    /// When Mason changes files, for the session in view.
+    /// The access menu's "Review changes when done" switch, for the session in view.
+    func setReviewsWhenDone(_ on: Bool) { setChangesMode(on ? .review : .keep) }
+
+    /// Review or keep when a run is done, for the session in view.
     func setChangesMode(_ mode: ChangesMode) {
         guard var current = session, !running else { return }
         ChangesMode.apply(mode, to: &current)

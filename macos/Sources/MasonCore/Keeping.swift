@@ -5,9 +5,11 @@ import Foundation
 // file is kept; undoing puts the file back as it was before this session. A file edited by someone else after Mason
 // changed it is a conflict: it is left alone, and the result says so in plain words.
 
-/// When Mason changes files: the composer's chip and menu, per session, with a default in Settings.
+/// What happens to changed files when a run is done: the access menu's "Review changes when done" switch (on is review,
+/// off is keep), per session, with a default in Settings (docs/design/access.md). Asking before each edit is the
+/// Ask before changes access level (AccessLevel), not a mode of its own.
 public enum ChangesMode: String, Codable, CaseIterable, Sendable {
-    /// You approve every file before it is written (the review-edits permission).
+    /// Stored by earlier versions for "Ask before each edit". Read as the Ask before changes level, never shown.
     case ask
     /// Edits land, then you keep or undo each file.
     case review
@@ -28,31 +30,47 @@ public enum ChangesMode: String, Codable, CaseIterable, Sendable {
         case .keep: return "No review step. Every run can still be undone from its summary."
         }
     }
-    public static let menuTitle = "When Mason changes files"
+    /// The two modes the switch chooses between.
+    public static let switchable: [ChangesMode] = [.review, .keep]
+    public static let switchTitle = "Review changes when done"
+    public static let switchOnDetail = "The result card offers Review."
+    public static let switchOffDetail = "Changes are kept automatically, and each run can still be undone."
     public static let commitTitle = "Also commit after each run"
 
-    /// Puts the mode on a session. Ask before each edit is the review-edits permission; the other two let edits land
-    /// under the session's Access mode, so a session that asked before each edit now edits the workspace.
+    /// Puts the mode on a session. Review and keep set the switch and leave the access level as it is; the old word
+    /// `ask` sets the Ask before changes level.
     public static func apply(_ mode: ChangesMode, to session: inout Session) {
+        if mode == .ask { AccessLevel.apply(.ask, to: &session); return }
         session.changesMode = mode
-        if mode == .ask { session.permission = .reviewEdits; session.askOnly = false }
-        else if session.permission == .reviewEdits { session.permission = .workspaceEdits }
     }
 }
 
 extension Session {
-    /// The session's mode: review edits always reads as Ask before each edit; otherwise the chosen one, review by default.
+    /// What happens when a run is done: review or keep. A session that never chose (or chose `ask` in an earlier
+    /// version) keeps automatically while it asks before each edit, as it did before, and otherwise reviews.
     public var changes: ChangesMode {
-        if permission == .reviewEdits { return .ask }
-        return changesMode == .keep ? .keep : .review
+        switch changesMode {
+        case .review?: return .review
+        case .keep?: return .keep
+        default: return permission == .reviewEdits ? .keep : .review
+        }
     }
+
+    /// The "Review changes when done" switch.
+    public var reviewsWhenDone: Bool { changes == .review }
 }
 
 /// The default for new sessions, kept in changes-mode.json in Mason's data folder for the app and the command line.
+/// `mode` is the "Review changes when done" switch (review or keep; `ask` from an earlier version reads as review).
 public struct ChangesDefaults: Codable, Equatable, Sendable {
     public var mode: ChangesMode = .review
     public var commit: Bool = false
     public init(mode: ChangesMode = .review, commit: Bool = false) { self.mode = mode; self.commit = commit }
+    /// The switch new sessions start with (default on).
+    public var reviewsWhenDone: Bool {
+        get { mode != .keep }
+        set { mode = newValue ? .review : .keep }
+    }
 
     static func file(_ home: URL) -> URL { home.appendingPathComponent("changes-mode.json") }
     public static func load(home: URL = DataHome.url) -> ChangesDefaults {
@@ -62,9 +80,9 @@ public struct ChangesDefaults: Codable, Equatable, Sendable {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: ChangesDefaults.file(home), options: .atomic)
     }
-    /// A new session takes the default mode and the commit switch.
+    /// A new session takes the review switch and the commit switch; its access level is left as it is.
     public func apply(to session: inout Session) {
-        ChangesMode.apply(mode, to: &session)
+        session.changesMode = reviewsWhenDone ? .review : .keep
         session.commitAfterRun = commit ? true : nil
     }
 }

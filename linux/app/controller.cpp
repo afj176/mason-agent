@@ -472,9 +472,9 @@ void Controller::new_session(const std::string& folder) {
                 return;
             }
         }
-        Session created = store_->create(workspace.root(), current ? current->permission : Permission::ReviewEdits);
-        // A new session follows Settings for when Mason changes files (docs/design/thread-first.md §5).
-        mason::keep::set_mode(created, mason::keep::defaults(store_->home()).mode);
+        Session created = store_->create(workspace.root(), Permission::ReviewEdits);
+        // A new session starts at Ask before changes, with "Review changes when done" from Settings (docs/design/access.md).
+        access_tools::start(created, store_->home());
         store_->save(created);
         replace(created);
         selection = created.id;
@@ -535,6 +535,15 @@ void Controller::set_permission(Permission permission) {
     }
     replace(updated);
     changed.emit();
+}
+
+void Controller::set_level(access_tools::Level level) {
+    const Session* current = session();
+    if (!current || running || !store_) return;
+    Session updated = *current;
+    access_tools::apply(updated, level);
+    if (updated.ask_only == current->ask_only && updated.permission == current->permission) return;
+    keep(updated);
 }
 
 // ---- running a request -----------------------------------------------------------------------------------------

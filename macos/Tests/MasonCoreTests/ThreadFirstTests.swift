@@ -246,24 +246,50 @@ final class ThreadFirstTests: XCTestCase {
 
     // MARK: when Mason changes files
 
-    func testChangesModesMapToPermissions() throws {
+    func testReviewSwitchLeavesTheAccessLevelAlone() throws {
         var (_, session) = try session(.reviewEdits)
-        XCTAssertEqual(session.changes, .ask, "review edits is Ask before each edit")
+        XCTAssertEqual(session.changes, .keep, "a session that never chose keeps automatically while it asks before each edit, as before")
+        ChangesMode.apply(.review, to: &session)
+        XCTAssertEqual(session.permission, .reviewEdits, "the switch leaves Ask before changes as it is")
+        XCTAssertEqual(session.changes, .review)
+        XCTAssertTrue(session.reviewsWhenDone)
         ChangesMode.apply(.keep, to: &session)
-        XCTAssertEqual(session.permission, .workspaceEdits)
+        XCTAssertEqual(session.permission, .reviewEdits)
         XCTAssertEqual(session.changes, .keep)
+        XCTAssertFalse(session.reviewsWhenDone)
         session.permission = .auto
         ChangesMode.apply(.review, to: &session)
-        XCTAssertEqual(session.permission, .auto, "review and keep leave the Access mode as it is")
+        XCTAssertEqual(session.permission, .auto, "review and keep leave the access level as it is")
+        XCTAssertEqual(AccessLevel.of(session), .auto)
         XCTAssertEqual(session.changes, .review)
+        // The old word ask sets the Ask before changes level.
+        session.askOnly = true
         ChangesMode.apply(.ask, to: &session)
-        XCTAssertEqual(session.permission, .reviewEdits)
-        XCTAssertEqual(ChangesMode.allCases.map(\.title), ["Ask before each edit", "Review when done", "Keep automatically"])
+        XCTAssertEqual(AccessLevel.of(session), .ask)
+        XCTAssertEqual(session.changes, .review, "the switch is kept")
+        // A session saved by an earlier version with mode ask.
+        session.changesMode = .ask
+        XCTAssertEqual(session.changes, .keep)
+        session.permission = .workspaceEdits
+        XCTAssertEqual(session.changes, .review)
+        XCTAssertEqual(ChangesMode.switchTitle, "Review changes when done")
+        XCTAssertEqual(ChangesMode.commitTitle, "Also commit after each run")
 
-        try ChangesDefaults(mode: .keep, commit: true).save(home: home)
+        // New sessions: Ask before changes, with the switches from Settings (review on by default).
         var fresh = Session(workspace: folder.path)
         ChangesDefaults.load(home: home).apply(to: &fresh)
+        XCTAssertEqual(AccessLevel.of(fresh), .ask)
+        XCTAssertTrue(fresh.reviewsWhenDone)
+        XCTAssertNil(fresh.commitAfterRun)
+        try ChangesDefaults(mode: .keep, commit: true).save(home: home)
+        fresh = Session(workspace: folder.path)
+        ChangesDefaults.load(home: home).apply(to: &fresh)
+        XCTAssertEqual(AccessLevel.of(fresh), .ask, "the defaults do not change the level")
         XCTAssertEqual(fresh.changes, .keep)
         XCTAssertEqual(fresh.commitAfterRun, true)
+        var defaults = ChangesDefaults(mode: .ask)
+        XCTAssertTrue(defaults.reviewsWhenDone, "ask from an earlier version reads as review")
+        defaults.reviewsWhenDone = false
+        XCTAssertEqual(defaults.mode, .keep)
     }
 }

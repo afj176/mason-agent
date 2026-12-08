@@ -62,7 +62,7 @@ public static class CodeToolRows
             if (row.Id == "commands")
             {
                 locked = access == CodePermission.ReadOnly;
-                detail = access switch { CodePermission.ReadOnly => "Off in Look only", CodePermission.Auto => "Runs in the sandbox", _ => "Asks before each run" };
+                detail = access switch { CodePermission.ReadOnly => "Off in Plan", CodePermission.Auto => "Runs in the sandbox", _ => "Asks before each run" };
             }
             else if (row.Id == "web")
             {

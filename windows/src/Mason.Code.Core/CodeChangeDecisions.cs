@@ -50,14 +50,20 @@ public sealed record CodeChangesSettings(string Mode, bool CommitAfterRun)
 
     public static bool CommitOf(CodeSession session, string settingsRoot) => session.CommitAfterRun ?? Read(settingsRoot).CommitAfterRun;
 
-    /// <summary>Applies a mode to a session. Ask maps onto the review-edits permission; Review and Keep let edits land under
-    /// the session's access (a session that was asking moves to workspace edits).</summary>
+    /// <summary>The access chip's "Review changes when done" switch (docs/design/access.md): on unless the session, or else
+    /// the computer default, keeps changes automatically. It never changes the access level.</summary>
+    public static bool ReviewOf(CodeSession session, string settingsRoot) =>
+        (session.ChangesMode is Review or Keep ? session.ChangesMode : Read(settingsRoot).Mode) != Keep;
+
+    public static void SetReview(CodeSession session, bool on) => session.ChangesMode = on ? Review : Keep;
+
+    /// <summary>Applies /changes to a session. Ask sets the Ask before changes level; Review and Keep only set the
+    /// "Review changes when done" switch and never change the access level (docs/design/access.md).</summary>
     public static void Apply(CodeSession session, string mode)
     {
         if (!Modes.Contains(mode)) throw new ArgumentException("Use /changes ask, /changes review or /changes keep.");
+        if (mode == Ask) { CodeAccess.Apply(session, CodePermission.ReviewEdits); return; }
         session.ChangesMode = mode;
-        if (mode == Ask) { session.Permission = CodePermission.ReviewEdits; session.Mode = "build"; }
-        else if (session.Permission == CodePermission.ReviewEdits) session.Permission = CodePermission.WorkspaceEdits;
     }
 
     /// <summary>/changes in the CLI and the request box: no word shows the setting; ask|review|keep set it;

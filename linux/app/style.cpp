@@ -320,11 +320,21 @@ button.send-square:not(.suggested-action) { background: alpha(@view_fg_color, 0.
 .plus-menu button.plus-row, .plus-menu menubutton.plus-row > button { min-height: 30px; padding: 0 10px; border-radius: 6px; font-weight: normal; background: transparent; box-shadow: none; }
 .plus-menu button.plus-row:hover, .plus-menu menubutton.plus-row > button:hover { background: alpha(@view_fg_color, 0.06); }
 menubutton.comments-pill > button { min-height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; box-shadow: none; background: alpha(@view_fg_color, 0.06); }
-.changes-menu { min-width: 300px; }
-.changes-choice { padding: 6px 4px; }
-.choice-name { font-weight: 500; }
-.choice-explain { font-size: 12px; color: @mason_muted; }
-.changes-commit { padding: 8px 4px 2px 4px; border-top: 1px solid @mason_seam; margin-top: 4px; }
+/* The access chip and its menu (docs/design/access.md): accent-tinted, 28 px like the other controls. */
+menubutton.access-chip > button { min-height: 26px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 500; box-shadow: none;
+  background: alpha(@accent_bg_color, 0.12); color: @accent_color; border: 1px solid alpha(@accent_bg_color, 0.7); }
+menubutton.access-chip > button:hover { background: alpha(@accent_bg_color, 0.2); }
+.access-hint { font-size: 11px; color: @mason_muted; }
+.access-menu button.level-row { padding: 6px 8px; border-radius: 6px; font-weight: normal; }
+.access-menu button.level-row.level-current { background: alpha(@accent_bg_color, 0.08); }
+.access-menu .level-check { color: @accent_color; }
+.level-name { font-size: 13px; font-weight: 600; }
+.level-detail { font-size: 12px; color: @mason_muted; }
+.access-line { padding: 4px 8px; min-height: 32px; font-size: 13px; }
+.access-line .segmented { min-height: 24px; }
+.access-line .segmented > button.segment { min-height: 20px; padding: 0 8px; }
+button.access-more { font-size: 12px; color: @mason_muted; padding: 2px 8px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }
+button.access-more:hover { color: @accent_color; }
 /* The new-session screen and the first launch. */
 .new-title { font-size: 26px; font-weight: 600; }
 button.suggestion-chip { min-height: 30px; padding: 0 12px; border-radius: 15px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; color: alpha(@window_fg_color, 0.85); }

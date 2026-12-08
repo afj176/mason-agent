@@ -43,9 +43,9 @@ differences before calling it done.
   (14 px semibold), the count line, and `N files +A −D` at the right. Check rows: 16 px status dot, the sentence, and how
   it was checked muted at the right (`browser`, `12 clicks tried`) or a `Try it` link. Footer: the actions for the state
   (section 4).
-- **Composer:** 720 px, 14 px radius. Message field, then one row: `+` (attach, Notes), Build/Ask segmented, the
-  `When Mason changes files` chip, flexible gap, context as `16k / 32k` (11 px muted), Send (28 px accent square).
-  The model is picked from the title bar chip. Access and Tools chips move into the `+` menu.
+- **Composer:** 720 px, 14 px radius. Message field, then one row: `+` (attach, Notes, Tools), the access chip
+  ([access.md](access.md)), flexible gap, `Shift+Tab to switch`, context as `16k / 32k` (11 px muted), Send (28 px
+  accent square). The model is picked from the title bar chip. The Tools chip moves into the `+` menu.
 
 ## 3. Review (board 2)
 
@@ -97,18 +97,10 @@ after Mason is a conflict and is left alone, with a plain message):
 - `UndoRun(turn)` — the existing request-level undo, named for the card.
 Decisions are saved with the session. `Nothing is final until you commit` — Commit uses the existing delivery flow.
 
-## 5. When Mason changes files (board 3)
+## 5. When Mason changes files
 
-Composer chip and menu, per session, default from Settings:
-
-- **Ask before each edit** — you approve every file before it is written.
-- **Review when done** — edits land, then you keep or undo each file.
-- **Keep automatically** — no review step; every run can be undone from its card (`Undo run`).
-- Switch: **Also commit after each run** (off by default).
-
-Mapping: `Ask before each edit` = today's review-edits permission. `Review when done` and `Keep automatically` both let
-edits land under the session's Access mode; they differ only in what the result card offers and whether the session
-gets the "something to review" dot. CLI: `/changes ask|review|keep` and `/changes commit on|off`.
+Now part of the access chip: the "Review changes when done" and "Also commit after each run" switches in its
+menu. See [access.md](access.md).
 
 ## 6. New session (board 3)
 

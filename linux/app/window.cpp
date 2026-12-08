@@ -324,6 +324,11 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             last_escape_ = now;
             return false;
         }
+        // Shift+Tab moves the access chip to the next level (docs/design/access.md).
+        if (key == GDK_KEY_ISO_Left_Tab || (key == GDK_KEY_Tab && shift && !control)) {
+            next_level();
+            return true;
+        }
         // Enter sends (or queues while a request runs), as Ctrl+Enter does; Shift+Enter starts a new line.
         if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && !shift) {
             if (controller_.running) queue_.activate();
@@ -422,24 +427,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     run_queued_.signal_clicked().connect([this] { controller_.run_queued(); });
     waiting_.add_css_class("dim-label");
     waiting_.add_css_class("caption");
-    // Build or Ask: Ask is the read-only access; Build goes back to what the session had before.
-    auto* mode_switch = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
-    mode_switch->add_css_class("segmented");
-    mode_switch->set_valign(Gtk::Align::CENTER);
-    ask_mode_.set_group(build_mode_);
-    build_mode_.set_tooltip_text("Mason can change the project, with the access you chose");
-    ask_mode_.set_tooltip_text("Mason only reads the project and answers");
-    mode_switch->append(build_mode_);
-    mode_switch->append(ask_mode_);
-    build_mode_.signal_toggled().connect([this] {
-        if (updating_ || !build_mode_.get_active()) return;
-        controller_.set_permission(build_permission_);
-    });
-    ask_mode_.signal_toggled().connect([this] {
-        if (updating_ || !ask_mode_.get_active()) return;
-        controller_.set_permission(Permission::ReadOnly);
-    });
-    // Access, Tools and an attached window live in the "+" menu (access_tools.cpp builds the first two).
+    // The access chip sits in the row; Tools and an attached window live in the "+" menu (access_tools.cpp builds the
+    // chip and Tools; docs/design/access.md).
     build_access();
     build_tools_chip();
     window_button_.set_label("Window");
@@ -478,7 +467,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             Glib::signal_idle().connect_once([this] { open_notes(true); });
         });
         menu->append(*notes);
-        for (Gtk::MenuButton* chip : {&access_button_, &tools_button_, &window_button_}) {
+        for (Gtk::MenuButton* chip : {&tools_button_, &window_button_}) {
             chip->add_css_class("plus-row");
             chip->set_direction(Gtk::ArrowType::RIGHT);
             menu->append(*chip);
@@ -489,10 +478,9 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         plus_.set_popover(plus_popover_);
         plus_.set_icon_name("list-add-symbolic");
         plus_.add_css_class("composer-icon");
-        plus_.set_tooltip_text("Notes, access, tools, a window, or run in the background");
+        plus_.set_tooltip_text("Notes, tools, a window, or run in the background");
         gtk_accessible_update_property(GTK_ACCESSIBLE(plus_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "More for this request", -1);
     }
-    build_changes_chip();
     // The new-session screen's project chip, at the left of the row.
     project_chip_.add_css_class("composer-chip");
     project_chip_.set_tooltip_text("The project for this session");
@@ -509,20 +497,18 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     comments_popover_.set_child(comments_list_);
     comments_pill_.set_popover(comments_popover_);
     comments_pill_.set_visible(false);
-    for (Gtk::Widget* control : std::initializer_list<Gtk::Widget*>{&build_mode_, &ask_mode_}) control->add_css_class("segment");
     for (Gtk::Widget* control : std::initializer_list<Gtk::Widget*>{&steer_, &queue_, &run_queued_}) {
         control->add_css_class("composer-chip");
         control->set_valign(Gtk::Align::CENTER);
     }
     send_.set_valign(Gtk::Align::CENTER);
     stop_.set_valign(Gtk::Align::CENTER);
-    // + · project · Build/Ask · When Mason changes files · gap · follow-ups · context · Send.
+    // + · project · access chip · gap · follow-ups · Shift+Tab to switch · context · Send (docs/design/access.md).
     auto* row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
     row->add_css_class("composer-row");
     row->append(plus_);
     row->append(project_chip_);
-    row->append(*mode_switch);
-    row->append(changes_chip_);
+    row->append(access_button_);
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     row->append(*spacer);
@@ -530,6 +516,16 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     row->append(steer_);
     row->append(queue_);
     row->append(run_queued_);
+    access_hint_.set_text("Shift+Tab to switch");
+    access_hint_.add_css_class("access-hint");
+    access_hint_.set_valign(Gtk::Align::CENTER);
+    row->append(access_hint_);
+    // The hint needs room: it is checked again when the window's size changes.
+    for (const char* property : {"notify::default-width", "notify::maximized", "notify::fullscreened"}) {
+        g_signal_connect(window_, property, G_CALLBACK(+[](GObject*, GParamSpec*, gpointer self) {
+            Glib::signal_idle().connect_once([window = static_cast<MainWindow*>(self)] { window->update_access_hint(); });
+        }), this);
+    }
     context_count_.add_css_class("context-count");
     context_count_.set_valign(Gtk::Align::CENTER);
     row->append(context_count_);
@@ -584,7 +580,6 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_pills_ = pill_row;
     composer_draft_ = draft_overlay;
     composer_row_ = row;
-    composer_mode_ = mode_switch;
     composer_placeholder_ = placeholder;
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
@@ -1199,7 +1194,7 @@ void MainWindow::set_compact_composer(bool compact) {
     composer_pills_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
     composer_pills_->set_margin_top(compact ? 0 : 8);
     composer_row_->set_valign(compact ? Gtk::Align::CENTER : Gtk::Align::FILL);
-    for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, composer_mode_, &changes_chip_, &context_count_, &rewind_hint_}) part->set_visible(!compact);
+    for (Gtk::Widget* part : std::initializer_list<Gtk::Widget*>{&plus_, &access_button_, &access_hint_, &context_count_, &rewind_hint_}) part->set_visible(!compact);
     if (!compact) project_chip_.set_visible(new_screen_ == 1);
     else project_chip_.set_visible(false);
     composer_placeholder_->set_text(compact ? "Ask for a change…" : "Ask for a change, or ask about the project");
@@ -1355,84 +1350,6 @@ void MainWindow::open_panel(const std::string& panel) {
     surface_shown_.clear();
     if (!changes_toggle_.get_active()) changes_toggle_.set_active(true);
     else refresh_changes();
-}
-
-void MainWindow::build_changes_chip() {
-    // "When Mason changes files": three choices and the commit switch (docs/design/thread-first.md §5).
-    auto* menu = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
-    menu->set_margin(10);
-    menu->add_css_class("changes-menu");
-    auto* title = Gtk::make_managed<Gtk::Label>("WHEN MASON CHANGES FILES");
-    title->add_css_class("caps-label");
-    title->set_xalign(0);
-    menu->append(*title);
-    Gtk::CheckButton* group = nullptr;
-    const keep::Mode modes[] = {keep::Mode::Ask, keep::Mode::Review, keep::Mode::Keep};
-    for (size_t i = 0; i < 3; i++) {
-        const keep::Mode mode = modes[i];
-        auto* check = Gtk::make_managed<Gtk::CheckButton>();
-        if (group) check->set_group(*group);
-        else group = check;
-        auto* words = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 1);
-        auto* name = Gtk::make_managed<Gtk::Label>(keep::label(mode));
-        name->set_xalign(0);
-        name->add_css_class("choice-name");
-        auto* explain = Gtk::make_managed<Gtk::Label>(keep::explain(mode));
-        explain->set_xalign(0);
-        explain->set_wrap(true);
-        explain->set_max_width_chars(36);
-        explain->add_css_class("choice-explain");
-        words->append(*name);
-        words->append(*explain);
-        check->set_child(*words);
-        check->add_css_class("changes-choice");
-        check->signal_toggled().connect([this, check, mode] {
-            if (updating_ || !check->get_active()) return;
-            changes_popover_.popdown();
-            Glib::signal_idle().connect_once([this, mode] { controller_.set_changes_mode(mode); });
-        });
-        mode_checks_[i] = check;
-        menu->append(*check);
-    }
-    auto* commit = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-    commit->add_css_class("changes-commit");
-    auto* commit_words = Gtk::make_managed<Gtk::Label>(keep::kCommitLabel);
-    commit_words->set_xalign(0);
-    commit_words->set_hexpand(true);
-    commit_switch_.set_valign(Gtk::Align::CENTER);
-    gtk_accessible_update_property(GTK_ACCESSIBLE(commit_switch_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, keep::kCommitLabel, -1);
-    commit_switch_.property_active().signal_changed().connect([this] {
-        if (updating_) return;
-        const bool on = commit_switch_.get_active();
-        Glib::signal_idle().connect_once([this, on] { controller_.set_commit_after_run(on); });
-    });
-    commit->append(*commit_words);
-    commit->append(commit_switch_);
-    menu->append(*commit);
-    changes_popover_.set_child(*menu);
-    changes_popover_.set_has_arrow(false);
-    changes_chip_.set_popover(changes_popover_);
-    changes_chip_.add_css_class("composer-chip");
-    changes_chip_.set_valign(Gtk::Align::CENTER);
-    changes_chip_.set_tooltip_text("When Mason changes files");
-}
-
-void MainWindow::refresh_changes_chip() {
-    const Session* session = controller_.session();
-    const keep::Mode mode = controller_.changes_mode();
-    const bool was = updating_;
-    updating_ = true;
-    changes_chip_.set_label(keep::label(mode));
-    const keep::Mode modes[] = {keep::Mode::Ask, keep::Mode::Review, keep::Mode::Keep};
-    for (size_t i = 0; i < 3; i++) {
-        if (mode_checks_[i]) mode_checks_[i]->set_active(modes[i] == mode);
-    }
-    commit_switch_.set_active(controller_.commit_after_run());
-    updating_ = was;
-    // Ask reads only, so how edits land does not apply.
-    const bool asking = session && (session->ask_only || session->permission == Permission::ReadOnly);
-    changes_chip_.set_visible(!asking && !changes_toggle_.get_active());
-    changes_chip_.set_sensitive(session && !controller_.running);
 }
 
 void MainWindow::refresh_sidebar() {
@@ -2030,22 +1947,17 @@ void MainWindow::refresh_composer() {
     const bool was_updating = updating_;
     updating_ = true;
     window_button_.set_visible(!controller_.running);
-    // Build or Ask follows the session's access; Build remembers what to go back to.
-    if (session && !session->ask_only && session->permission != Permission::ReadOnly) build_permission_ = session->permission;
-    const bool asking = session && (session->ask_only || session->permission == Permission::ReadOnly);
-    build_mode_.set_active(!asking);
-    ask_mode_.set_active(asking);
-    build_mode_.set_sensitive(session && !controller_.running);
-    ask_mode_.set_sensitive(session && !controller_.running);
     // The context the latest request used, against the model's window when a run reported it: "16k / 32k".
     if (controller_.running && controller_.live_progress.window > 0) context_window_ = controller_.live_progress.window;
     const int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
     context_count_.set_text(used <= 0 ? "" : context_window_ > 0 ? compact_tokens(used) + " / " + compact_tokens(context_window_) : compact_tokens(used));
     context_count_.set_visible(used > 0 && !changes_toggle_.get_active());
     rewind_hint_.set_visible(session && !session->turns.empty() && !controller_.running && !changes_toggle_.get_active() && draft_.get_buffer()->get_char_count() == 0);
+    // "Shift+Tab to switch" gives way to "Esc Esc to rewind", and hides beside the review panel or in a narrow box.
+    access_hint_wanted_ = session && !controller_.running && !rewind_hint_.get_visible() && !changes_toggle_.get_active();
+    update_access_hint();
     context_count_.set_tooltip_text(used > 0 ? "Context: " + std::to_string(used) + " tokens" + (context_window_ > 0 ? " of " + std::to_string(context_window_) : std::string()) : "");
     updating_ = was_updating;
-    refresh_changes_chip();
     refresh_access();
     refresh_tools(false);
     const bool has_text = !trim(draft_.get_buffer()->get_text()).empty();

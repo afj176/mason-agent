@@ -516,8 +516,8 @@ struct StatusDot: View {
 
 // MARK: composer
 
-/// The request box: the message field, then one row: + (Notes, Access, Tools…), Build/Ask, When Mason changes files,
-/// a gap, the context as `16k / 32k`, and Send. On the new-session screen the project picker leads the row.
+/// The request box: the message field, then one row: + (Notes, Tools…), the access chip (docs/design/access.md), a gap,
+/// `Shift+Tab to switch`, the context as `16k / 32k`, and Send. On the new-session screen the project picker leads the row.
 struct ThreadComposer: View {
     @EnvironmentObject var model: AppModel
     let session: Session
@@ -534,6 +534,14 @@ struct ThreadComposer: View {
         if now.timeIntervalSince(lastEscape) < 0.6 { lastEscape = .distantPast; pickingRewind = true; return .handled }
         lastEscape = now
         return .ignored
+    }
+
+    /// Shift+Tab in the message box moves to the next access level; a plain Tab is left to the box.
+    func shiftTab(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.contains(.shift) || press.key == KeyEquivalent("\u{19}") else { return .ignored }
+        guard !model.running else { return .handled }
+        model.nextLevel()
+        return .handled
     }
 
     /// The new-session screen's composer is 680 points wide with a taller field; a session's is 720.
@@ -587,6 +595,7 @@ struct ThreadComposer: View {
                     if let pending = model.approval { model.answer(pending, allow: false); return .handled }
                     return escapeTwice()
                 }
+                .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
             if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend) }
@@ -594,7 +603,12 @@ struct ThreadComposer: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
-    /// The full composer: the message field, then +, Build/Ask, When Mason changes files, the context and Send.
+    /// `Esc Esc to rewind` shows in an empty box of a session that has requests, while nothing runs.
+    var rewindHint: Bool { !newSession && model.draft.isEmpty && !session.turns.isEmpty && !model.running }
+    /// `Shift+Tab to switch` is hidden when Esc Esc to rewind shows and when the row is already crowded.
+    var switchHintShown: Bool { !rewindHint && (session.comments ?? []).isEmpty && model.waitingFollowUps == 0 && !model.running }
+
+    /// The full composer: the message field, then +, the access chip, `Shift+Tab to switch`, the context and Send.
     var full: some View {
         VStack(alignment: .leading, spacing: 0) {
             TextEditor(text: $model.draft)
@@ -622,16 +636,18 @@ struct ThreadComposer: View {
                     if model.notesOpen { model.closeNotes(); return .handled }
                     return escapeTwice()
                 }
+                .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             HStack(spacing: 6) {
                 if newSession { ProjectChip(session: session) } else { PlusButton(session: session) }
-                BuildAsk(session: session)
-                ChangesModeChip(session: session)
+                AccessChip(session: session)
                 Spacer(minLength: 6)
                 if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
                 if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.system(size: 11)).foregroundStyle(Brand.muted) }
-                if !newSession, model.draft.isEmpty, !session.turns.isEmpty, !model.running {
+                if rewindHint {
                     Text("Esc Esc to rewind").font(.system(size: 11)).foregroundStyle(Brand.muted)
+                } else if switchHintShown {
+                    Text(AccessLevel.switchHint).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1)
                 }
                 Text(LiveStrip.contextCount(session) == "none yet" ? "" : LiveStrip.contextCount(session))
                     .font(.system(size: 11)).foregroundStyle(Brand.muted).monospacedDigit()
@@ -703,107 +719,8 @@ struct RunningButtons: View {
     }
 }
 
-/// Build or Ask, 28 points high.
-struct BuildAsk: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-
-    var body: some View {
-        HStack(spacing: 0) {
-            segment("Build", !session.askOnly) { model.setAskOnly(false) }
-            segment("Ask", session.askOnly) { model.setAskOnly(true) }
-        }
-        .padding(2)
-        .frame(height: Size.control)
-        .background(Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
-        .disabled(model.running)
-        .help("Build changes the project; Ask only reads it and answers")
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Mode")
-    }
-
-    func segment(_ title: String, _ on: Bool, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: on ? .medium : .regular))
-                .foregroundStyle(on ? Brand.ink : Brand.muted)
-                .padding(.horizontal, 10)
-                .frame(maxHeight: .infinity)
-                .background(on ? Brand.surface : Color.clear, in: RoundedRectangle(cornerRadius: 5))
-                .shadow(color: .black.opacity(on ? 0.06 : 0), radius: 0.5, y: 0.5)
-                .contentShape(RoundedRectangle(cornerRadius: 5))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-}
-
-/// `Review when done ▾`: the three ways Mason treats changed files, and the commit switch.
-struct ChangesModeChip: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-    @State private var open = false
-
-    var body: some View {
-        Button { open = true } label: {
-            HStack(spacing: 4) {
-                Text(session.changes.title)
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-            }
-            .font(.system(size: 12))
-            .foregroundStyle(Brand.muted)
-            .padding(.horizontal, 8)
-            .frame(height: Size.control)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(model.running || session.askOnly)
-        .help(ChangesMode.menuTitle)
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            ChangesModeMenu(session: session) { open = false }.environmentObject(model)
-        }
-    }
-}
-
-struct ChangesModeMenu: View {
-    @EnvironmentObject var model: AppModel
-    let session: Session
-    let done: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(ChangesMode.menuTitle.uppercased())
-                .font(.system(size: 11, weight: .semibold)).tracking(0.4).foregroundStyle(Brand.muted)
-                .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 6)
-            ForEach(ChangesMode.allCases, id: \.self) { mode in
-                Button { model.setChangesMode(mode); done() } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Brand.accent).opacity(session.changes == mode ? 1 : 0).frame(width: 14).padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(mode.title).font(.system(size: Size.ui, weight: .medium)).foregroundStyle(Brand.ink)
-                            Text(mode.detail).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .background(session.changes == mode ? Brand.selected : Color.clear, in: RoundedRectangle(cornerRadius: Size.radius))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            Divider().padding(.vertical, 4)
-            Toggle(ChangesMode.commitTitle, isOn: Binding(get: { session.commitAfterRun == true }, set: { model.setCommitAfterRun($0) }))
-                .toggleStyle(.switch).controlSize(.mini)
-                .font(.system(size: Size.ui))
-                .padding(.horizontal, 10).padding(.bottom, 4)
-        }
-        .padding(8)
-        .frame(width: 300)
-    }
-}
-
-/// `+`: Notes, the window Mason may operate, what Mason can touch and use, and running in the background.
+/// `+`: Notes, the window Mason may operate, the tools Mason can use, and running in the background. Access is the
+/// chip beside it.
 struct PlusButton: View {
     @EnvironmentObject var model: AppModel
     let session: Session
@@ -817,7 +734,7 @@ struct PlusButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Notes, access, tools and more")
+        .help("Notes, tools and more")
         .accessibilityLabel("More for this request")
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
@@ -827,10 +744,7 @@ struct PlusButton: View {
                 .buttonStyle(ShellButtonStyle(size: 13))
                 .help("Notes Mason reads with every request (⌥⌘N)")
                 HStack(spacing: 8) {
-                    AccessChip(session: session)
                     ToolsChip(session: session)
-                }
-                HStack(spacing: 8) {
                     WindowMenu(session: session)
                     SessionStatusChips(session: session)
                 }

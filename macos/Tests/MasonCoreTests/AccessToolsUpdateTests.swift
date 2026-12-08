@@ -26,12 +26,15 @@ final class AccessToolsUpdateTests: XCTestCase {
 
     // MARK: /access
 
-    func testAccessParsesChangesAndInternetWords() {
+    func testAccessParsesLevelAndInternetWords() {
         XCTAssertEqual(Access.parse(""), .show)
-        XCTAssertEqual(Access.parse("look"), .change(.readOnly))
-        XCTAssertEqual(Access.parse("ASK"), .change(.reviewEdits))
-        XCTAssertEqual(Access.parse("edits"), .change(.workspaceEdits))
-        XCTAssertEqual(Access.parse("auto"), .change(.auto))
+        XCTAssertEqual(Access.parse("plan"), .level(.plan))
+        XCTAssertEqual(Access.parse("look"), .level(.plan), "the old word still means plan")
+        XCTAssertEqual(Access.parse("ASK"), .level(.ask))
+        XCTAssertEqual(Access.parse("edits"), .level(.edits))
+        XCTAssertEqual(Access.parse("auto"), .level(.auto))
+        XCTAssertEqual(Access.parse("ask before changes"), .level(.ask))
+        XCTAssertEqual(Access.parse("Edit files"), .level(.edits))
         XCTAssertEqual(Access.parse("internet off"), .internet("off"))
         XCTAssertEqual(Access.parse("internet web"), .internet("default"))
         XCTAssertEqual(Access.parse("internet all"), .internet("ask"))
@@ -45,21 +48,32 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertEqual(Access.label(current, home: home), "Auto · Internet asks")
         let shown = Access.command("", session: &current, home: home)
         XCTAssertEqual(shown.split(separator: "\n").map(String.init), [
-            "What Mason can touch · this session",
-            "  Changes   ○ look   ○ ask   ○ edits   ● auto",
+            "Auto · Internet asks",
+            "  Level     ○ plan   ○ ask   ○ edits   ● auto",
             "  Internet  ○ off    ● web asks   ○ all ask",
             "  Shell     " + Shell.path,
-            "/access auto · /access internet off",
+            "  Review changes when done: on · Also commit after each run: off",
+            "/access plan|ask|edits|auto · /access internet off|web|all",
         ])
-        _ = Access.command("look", session: &current, home: home)
-        XCTAssertEqual(current.permission, .readOnly)
+        // Plan turns ask-only on and leaves the permission as it was.
+        _ = Access.command("plan", session: &current, home: home)
+        XCTAssertEqual(current.permission, .auto)
         XCTAssertTrue(current.askOnly)
+        XCTAssertEqual(Access.label(current, home: home), "Plan · Internet asks")
+        _ = Access.command("ask", session: &current, home: home)
+        XCTAssertEqual(current.permission, .reviewEdits)
+        XCTAssertFalse(current.askOnly)
+        XCTAssertEqual(Access.command("", session: &current, home: home).split(separator: "\n").first, "Ask before changes · Internet asks")
+        _ = Access.command("look", session: &current, home: home)
+        XCTAssertTrue(current.askOnly)
+        XCTAssertEqual(current.permission, .reviewEdits)
         _ = Access.command("edits", session: &current, home: home)
         XCTAssertEqual(current.permission, .workspaceEdits)
         XCTAssertFalse(current.askOnly)
+        XCTAssertEqual(Access.command("sometimes", session: &current, home: home), Access.usage)
         _ = Access.command("internet off", session: &current, home: home)
         XCTAssertEqual(current.network, "off")
-        XCTAssertEqual(Access.label(current, home: home), "Edits · Offline")
+        XCTAssertEqual(Access.label(current, home: home), "Edit files · Offline")
         _ = Access.command("internet all", session: &current, home: home)
         XCTAssertEqual(current.network, "ask")
         _ = Access.command("internet web", session: &current, home: home)
@@ -74,9 +88,69 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertTrue(NetworkSettings.webAllowed(current, home: home))
         XCTAssertFalse(NetworkSettings.asks(current, home: home))
 
-        // Ask mode from /ask counts as Look only.
+        // Ask mode from /ask counts as Plan.
         current.permission = .auto; current.askOnly = true
-        XCTAssertEqual(Access.change(current).word, "look")
+        XCTAssertEqual(Access.level(current).word, "plan")
+    }
+
+    // MARK: access levels (docs/design/access.md)
+
+    func testAccessLevelsMapOntoAskOnlyAndThePermission() throws {
+        XCTAssertEqual(AccessLevel.allCases.map(\.name), ["Plan", "Ask before changes", "Edit files", "Auto"])
+        XCTAssertEqual(AccessLevel.allCases.map(\.detail), [
+            "Reads and answers. Changes nothing, runs nothing.",
+            "You OK each edit and each command.",
+            "Edits land; asks before running commands.",
+            "Edits and runs commands in a sandbox limited to this project.",
+        ])
+        XCTAssertEqual(AccessLevel.allCases.map(\.word), ["plan", "ask", "edits", "auto"])
+        XCTAssertEqual(AccessLevel.menuTitle.uppercased(), "WHAT MASON MAY DO")
+        XCTAssertEqual(AccessLevel.switchHint, "Shift+Tab to switch")
+        XCTAssertEqual(AccessLevel.moreSettings, "More access settings…")
+
+        // Reading a session.
+        var (_, current) = try session(.reviewEdits)
+        XCTAssertEqual(AccessLevel.of(current), .ask, "a new session is at Ask before changes")
+        XCTAssertEqual(AccessLevel.of(Session(workspace: folder.path)), .ask)
+        current.permission = .workspaceEdits
+        XCTAssertEqual(AccessLevel.of(current), .edits)
+        current.permission = .auto
+        XCTAssertEqual(AccessLevel.of(current), .auto)
+        current.askOnly = true
+        XCTAssertEqual(AccessLevel.of(current), .plan)
+        current.askOnly = false; current.permission = .readOnly
+        XCTAssertEqual(AccessLevel.of(current), .plan, "build with the read-only permission shows as Plan")
+
+        // Setting a level.
+        current.permission = .workspaceEdits
+        AccessLevel.apply(.plan, to: &current)
+        XCTAssertTrue(current.askOnly)
+        XCTAssertEqual(current.permission, .workspaceEdits, "Plan leaves the permission unchanged")
+        AccessLevel.apply(.auto, to: &current)
+        XCTAssertFalse(current.askOnly)
+        XCTAssertEqual(current.permission, .auto)
+        AccessLevel.apply(.ask, to: &current)
+        XCTAssertEqual(current.permission, .reviewEdits)
+        current.permission = .readOnly
+        AccessLevel.apply(.edits, to: &current)
+        XCTAssertEqual(current.permission, .workspaceEdits)
+        XCTAssertFalse(current.askOnly)
+
+        // Shift+Tab goes round the four.
+        XCTAssertEqual(AccessLevel.plan.next, .ask)
+        XCTAssertEqual(AccessLevel.ask.next, .edits)
+        XCTAssertEqual(AccessLevel.edits.next, .auto)
+        XCTAssertEqual(AccessLevel.auto.next, .plan)
+        var cycled = Session(workspace: folder.path)
+        for expected in [AccessLevel.edits, .auto, .plan, .ask] {
+            AccessLevel.apply(AccessLevel.of(cycled).next, to: &cycled)
+            XCTAssertEqual(AccessLevel.of(cycled), expected)
+        }
+
+        // The words a level can be named by.
+        XCTAssertEqual(AccessLevel.named("look"), .plan)
+        XCTAssertEqual(AccessLevel.named(" Auto "), .auto)
+        XCTAssertNil(AccessLevel.named("build"))
     }
 
     // MARK: /tools
@@ -130,13 +204,13 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertEqual(try ToolRows.command("off run_shell", session: current, workspace: workspace, home: home), "run_shell is off for this project.")
         XCTAssertThrowsError(try ToolRows.command("off nothing_here", session: current, workspace: workspace, home: home))
 
-        // Look only and Internet off lock rows without touching the stored policy.
+        // Plan and Internet off lock rows without touching the stored policy.
         _ = try ToolRows.command("on run_shell", session: current, workspace: workspace, home: home)
-        _ = Access.command("look", session: &current, home: home)
+        _ = Access.command("plan", session: &current, home: home)
         _ = Access.command("internet off", session: &current, home: home)
         rows = ToolRows.rows(current, workspace: workspace, home: home)
         let commands = try XCTUnwrap(ToolRows.find("commands", in: rows))
-        XCTAssertEqual(commands.detail, "Off in Look only")
+        XCTAssertEqual(commands.detail, "Off in Plan")
         XCTAssertTrue(commands.locked && commands.on && !commands.effectivelyOn)
         XCTAssertEqual(ToolRows.find("web", in: rows)?.detail, "Off while Internet is off")
         XCTAssertEqual(Policies.load(home: home, workspace: folder.path)?.disabledTools, [])

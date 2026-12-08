@@ -6,10 +6,11 @@
 #include "session.hpp"
 
 #include <array>
+#include <optional>
 
 namespace mason::access_tools {
 
-/// One choice in the Access popover: its name, the line under it, the chip's short label and the command word.
+/// One choice in the access menu: its name, the line under it, the chip's short label and the command word.
 struct Choice {
     const char* name;
     const char* detail;
@@ -17,28 +18,47 @@ struct Choice {
     const char* word;
 };
 
-/// Look only, Ask before each change, Edit files…, Auto: in the order of `Permission`.
-const std::array<Choice, 4>& changes();
+/// What Mason may do (docs/design/access.md): one level, shown as the access chip in the request box. Nothing new is
+/// stored: Plan is the session's ask-only switch (its permission is left as it was); the others turn ask-only off and
+/// set the permission. A session that is not ask-only but has the read-only permission shows as Plan.
+enum class Level { Plan, Ask, Edits, Auto };
+
+/// Plan, Ask before changes, Edit files, Auto: in the order of `Level`.
+const std::array<Choice, 4>& levels();
 /// Off, Web asks, All ask.
 const std::array<Choice, 3>& internet();
 
-/// The session's Changes choice, an index into `changes()`.
+/// The session's level.
+Level level_of(const Session& session);
+/// Sets the session's level as the table in docs/design/access.md says. The caller saves the session.
+void apply(Session& session, Level level);
+/// The level after `level`, wrapping round after Auto: what Shift+Tab moves to.
+Level next(Level level);
+/// The level a word names: plan, ask, edits or auto, and look (the old word) for plan. Case-insensitive.
+std::optional<Level> level_from(const std::string& word);
+const Choice& choice(Level level);
+/// "Review changes when done" (keep::kReviewLabel): on is the changes mode review, off is keep.
+bool review_when_done(const Session& session, const fs::path& home);
+void set_review_when_done(Session& session, bool on);
+/// A new session: Ask before changes, with "Review changes when done" as Settings says (on unless Settings says keep).
+void start(Session& session, const fs::path& home);
+
+/// The session's level as an index into `levels()`.
 int changes_index(const Session& session);
-Permission permission_at(int index);
 /// The session's effective Internet choice, an index into `internet()`: its own choice, or else the computer's setting.
 int internet_index(const Session& session, const fs::path& home);
 /// What `Session::network` holds for an Internet choice: "off", "" (the default) or "ask".
 std::string network_value(int index);
-/// The Access chip's label: "Auto · Internet asks".
+/// The level and the Internet choice: "Ask before changes · Internet asks", as /access starts.
 std::string label(const Session& session, const fs::path& home);
 /// The shell commands run in, and the line after it in Advanced.
 std::string shell_path();
 std::string shell_name();
 std::string sandbox_note();
 
-/// /access as text: the choices with ● and ○.
+/// /access as text: the level and Internet first, then the choices with ● and ○.
 std::string text(const Session& session, const fs::path& home);
-/// /access, /access look|ask|edits|auto and /access internet off|web|all. Changes `session`; the caller saves it.
+/// /access, /access plan|ask|edits|auto (look means plan) and /access internet off|web|all. Changes `session`; the caller saves it.
 std::string command(const std::string& rest, Session& session, const fs::path& home);
 
 /// One row of the Tools popover.

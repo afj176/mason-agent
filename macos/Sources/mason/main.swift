@@ -139,7 +139,7 @@ final class CLI {
                 }
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
-            if let chosen = ["auto": Permission.auto, "edits": .workspaceEdits, "review": .reviewEdits, "read-only": .readOnly].first(where: { flags.contains($0.key) })?.value { cli.setPermission(chosen) }
+            if let chosen = ["auto": AccessLevel.auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
             if let url = values["endpoint"], let model = values["model"] {
                 _ = try ModelEndpoint.validated(url)
                 // Remembered, so the next plain "mason" and the app use the same server while it is running.
@@ -156,12 +156,13 @@ final class CLI {
 
     // MARK: session loop
 
-    var modeName: String { session.askOnly ? "ask · read-only" : "build · " + session.permission.label }
-    /// The status line's access words: `Auto · Internet asks · Tools 9`.
+    /// The access level's name: `Ask before changes`.
+    var modeName: String { Access.level(session).name }
+    /// The status line's access words: `Ask before changes · Internet asks · Tools 9`.
     var accessLine: String {
         Access.label(session, home: home) + " · Tools \(ToolRows.count(ToolRows.rows(session, workspace: workspace, home: home)))"
     }
-    func setPermission(_ permission: Permission) { session.permission = permission; session.askOnly = permission == .readOnly; try? store.save(session) }
+    func setLevel(_ level: AccessLevel) { AccessLevel.apply(level, to: &session); try? store.save(session) }
 
     func loop(resumed: Bool) async {
         watchInterrupts()
@@ -791,30 +792,30 @@ final class CLI {
                 }
                 Term.line(Term.paint(Term.dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."))
             }
-        case "/ask": session.askOnly = true; try store.save(session); Term.line(Term.paint(Term.dim, "  Ask mode: Mason reads and answers; it does not edit or run commands."))
+        case "/ask":
+            // Plan: the old /ask.
+            setLevel(.plan)
+            Term.line(Term.paint(Term.dim, "  " + AccessLevel.plan.name + ": " + AccessLevel.plan.detail))
         case "/build":
+            // Leaves Plan for the level the session had, or Ask before changes.
             session.askOnly = false
             if session.permission == .readOnly { session.permission = .reviewEdits }
-            try store.save(session); Term.line(Term.paint(Term.dim, "  " + modeName))
+            try store.save(session); Term.line(Term.paint(Term.dim, "  " + modeName + ": " + Access.level(session).detail))
         case "/permission", "/permissions":
-            let choices: [String: Permission] = ["read": .readOnly, "read-only": .readOnly, "review": .reviewEdits, "edits": .workspaceEdits, "auto": .auto]
-            guard !rest.isEmpty else { Term.line("  " + modeName + Term.paint(Term.dim, "  ·  /permission read | review | edits | auto")); break }
-            guard let permission = choices[rest.lowercased()] else { throw MasonError("Use /permission read, review, edits or auto.") }
-            setPermission(permission)
-            switch permission {
-            case .readOnly: Term.line(Term.paint(Term.dim, "  Read-only: Mason reads and answers."))
-            case .reviewEdits: Term.line(Term.paint(Term.dim, "  Review edits: you approve each edit and command."))
-            case .workspaceEdits: Term.line(Term.paint(Term.dim, "  Workspace edits: edits apply without asking; commands still ask."))
-            case .auto:
-                Term.line(Term.paint(Term.dim, "  Auto: commands run in the macOS sandbox, limited to this project, with network access off."))
-                if !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  The macOS sandbox is not available here, so commands will be refused in Auto.")) }
-            }
+            // The older words for the access levels; /access plan|ask|edits|auto is the same.
+            let choices: [String: AccessLevel] = ["read": .plan, "read-only": .plan, "review": .ask, "edits": .edits, "auto": .auto]
+            guard !rest.isEmpty else { Term.line("  " + modeName + Term.paint(Term.dim, "  ·  /access plan | ask | edits | auto")); break }
+            guard let level = choices[rest.lowercased()] ?? AccessLevel.named(rest) else { throw MasonError("Use /access plan, ask, edits or auto.") }
+            setLevel(level)
+            Term.line(Term.paint(Term.dim, "  " + level.name + ": " + level.detail))
+            if level == .auto, !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
         case "/status": status()
         case "/changes" where ["ask", "review", "keep"].contains(rest.lowercased()):
-            // When Mason changes files (docs/design/thread-first.md §5).
+            // The "Review changes when done" switch (docs/design/access.md); the old word ask sets Ask before changes.
             ChangesMode.apply(ChangesMode(rawValue: rest.lowercased()) ?? .review, to: &session)
             try store.save(session)
-            Term.line(Term.paint(Term.dim, "  " + session.changes.title + ": " + session.changes.detail))
+            if rest.lowercased() == "ask" { Term.line(Term.paint(Term.dim, "  " + modeName + ": " + Access.level(session).detail)) }
+            else { Term.line(Term.paint(Term.dim, "  " + ChangesMode.switchTitle + ": " + (session.reviewsWhenDone ? "on. " + ChangesMode.switchOnDetail : "off. " + ChangesMode.switchOffDetail))) }
         case "/changes" where rest.lowercased().hasPrefix("commit"):
             let word = rest.lowercased().split(separator: " ").dropFirst().first.map(String.init) ?? ""
             guard ["on", "off"].contains(word) else { throw MasonError("Use /changes commit on or /changes commit off.") }
@@ -822,8 +823,8 @@ final class CLI {
             try store.save(session)
             Term.line(Term.paint(Term.dim, word == "on" ? "  Also commit after each run: on. Each run's changes are committed when it ends." : "  Also commit after each run: off."))
         case "/changes" where rest.isEmpty:
-            Term.line("  " + ChangesMode.menuTitle + ": " + Term.paint(Term.bold, session.changes.title) + Term.paint(Term.dim, "  ·  commit after each run " + (session.commitAfterRun == true ? "on" : "off")))
-            Term.line(Term.paint(Term.dim, "  /changes ask | review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
+            Term.line("  " + ChangesMode.switchTitle + ": " + Term.paint(Term.bold, session.reviewsWhenDone ? "on" : "off") + Term.paint(Term.dim, "  ·  " + ChangesMode.commitTitle.lowercased() + " " + (session.commitAfterRun == true ? "on" : "off")))
+            Term.line(Term.paint(Term.dim, "  /changes review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
             showKeeping()
         case "/diff", "/changes": diff(rest)
         case "/keep":
@@ -943,7 +944,7 @@ final class CLI {
             let said = Access.command(rest, session: &session, home: home)
             try store.save(session)
             for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
-            if case .change(.auto) = Access.parse(rest), !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
+            if case .level(.auto) = Access.parse(rest), !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
         case "/tools":
             // "/tools add KIND" runs the existing command for that kind.
             if case .add(let command, let more) = ToolRows.parse(rest) { return try await self.command(command + " " + more) }
@@ -1132,15 +1133,13 @@ final class CLI {
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/sessions delete NUMBER", "Delete a session from this folder, after you confirm"),
-            ("/ask · /build", "Answer questions only, or make changes"),
-            ("/access", "What Mason can touch in this session: changes, internet and the command shell"),
-            ("/access look|ask|edits|auto", "Changes: look only, ask before each change, edit files, or Auto in the sandbox"),
+            ("/access", "What Mason may do in this session: the level, internet and the command shell"),
+            ("/access plan|ask|edits|auto", "Plan, Ask before changes, Edit files, or Auto in the sandbox (look still means plan)"),
             ("/access internet off|web|all", "Internet: off, web tools ask, or web tools and commands both ask"),
-            ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/rewind [N] [files|conversation|both]", "Go back to before one of your messages (Esc Esc then Enter on an empty prompt)"),
-            ("/changes ask|review|keep", "When Mason changes files: ask before each edit, review when done, or keep automatically"),
+            ("/changes review|keep", "Review changes when done (on), or keep them automatically (off)"),
             ("/changes commit on|off", "Also commit after each run"),
             ("/keep FILE|all", "Keep a changed file, or every file still to decide. Nothing is final until you commit"),
             ("/undo FILE [PART] · /undo all", "Put one file back as it was before this session, one part of it (numbered by /diff), or every file"),
