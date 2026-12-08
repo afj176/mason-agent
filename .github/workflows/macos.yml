@@ -2,9 +2,12 @@
 # so this is where the SwiftUI app is compiled and the macOS sandbox is exercised.
 name: macOS
 
+# Not on pushes to main: the pull request already ran this on the same code, and every release merge builds and
+# tests macOS again in packages.yml. A second macOS job at merge time often waits for a Mac that never comes
+# ("not acquired by Runner ... after multiple attempts") and leaves a red mark on main that says nothing about the code.
 on:
   push:
-    branches: [main, cross-platform]
+    branches: [cross-platform]
     paths: ['macos/**', '.github/workflows/macos.yml']
   pull_request:
     paths: ['macos/**', '.github/workflows/macos.yml']
