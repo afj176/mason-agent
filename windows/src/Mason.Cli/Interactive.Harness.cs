@@ -10,8 +10,8 @@ internal sealed partial class Interactive
         ("/skills new NAME [description]", "Make a skill in .mason/skills"),
         ("/skills on|off NAME", "Switch a skill on or off for this project"),
         ("/skill NAME [request]", "Run a request that follows a skill"),
-        ("/access", "What Mason can touch in this session: changes, internet and shell"),
-        ("/access look|ask|edits|auto", "Set Changes: look only, ask first, edit files, or Auto"),
+        ("/access", "What Mason may do in this session: level, internet and shell"),
+        ("/access plan|ask|edits|auto", "Set the level: Plan, Ask before changes, Edit files, or Auto"),
         ("/access internet off|web|all", "Set Internet: off, web asks, or all ask"),
         ("/tools", "What Mason can use in this project: built-in tools, skills and connectors"),
         ("/tools on|off NAME", "Switch a row on or off for this project, by short id or name"),
@@ -212,7 +212,7 @@ internal sealed partial class Interactive
     /// <summary>/access: "What Mason can touch" as text, or set Changes or Internet for this session.</summary>
     void Access(string rest)
     {
-        var text = CodeAccess.Command(rest, session, SetPermission);
+        var text = CodeAccess.Command(rest, session);
         store.Save(session);
         Term.Line();
         var lines = text.Split('\n');

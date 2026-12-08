@@ -563,8 +563,9 @@ final class AppModel: ObservableObject {
             let workspace = try Workspace(path: path)
             // Reuse an untouched session rather than collecting empty ones.
             if let empty = sessions.first(where: { $0.workspace == workspace.root.path && $0.turns.isEmpty && $0.background == nil }) { selection = empty.id; pane = .code; return }
-            var created = try store.create(workspace: workspace.root.path, permission: session?.permission ?? .reviewEdits)
-            // When Mason changes files: the default from Settings.
+            // A new session starts at Ask before changes (docs/design/access.md).
+            var created = try store.create(workspace: workspace.root.path, permission: .reviewEdits)
+            // Review changes when done and Also commit after each run: the defaults from Settings.
             ChangesDefaults.load(home: store.folder.deletingLastPathComponent()).apply(to: &created)
             try store.save(created)
             replace(created); selection = created.id
@@ -579,18 +580,17 @@ final class AppModel: ObservableObject {
         if selection == session.id { selection = sessions.first?.id }
     }
 
-    func setPermission(_ permission: Permission) {
-        guard var current = session, !running else { return }
-        current.permission = permission; current.askOnly = permission == .readOnly
+    /// The access chip's level: Plan, Ask before changes, Edit files or Auto (docs/design/access.md).
+    func setLevel(_ level: AccessLevel) {
+        guard var current = session, !running, AccessLevel.of(current) != level else { return }
+        AccessLevel.apply(level, to: &current)
         save(current)
     }
 
-    /// The request box's Build / Ask choice: Ask answers without changing the project.
-    func setAskOnly(_ ask: Bool) {
-        guard var current = session, !running, current.askOnly != ask else { return }
-        current.askOnly = ask
-        if !ask, current.permission == .readOnly { current.permission = .reviewEdits }
-        save(current)
+    /// Shift+Tab in the message box: the next level.
+    func nextLevel() {
+        guard let current = session, !running else { return }
+        setLevel(AccessLevel.of(current).next)
     }
 
     // MARK: running a request

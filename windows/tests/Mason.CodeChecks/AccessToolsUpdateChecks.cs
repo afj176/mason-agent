@@ -61,23 +61,39 @@ internal static class AccessToolsUpdateChecks
 
         // ── /access ──────────────────────────────────────────────────────────────────────────────────────────────
         check(CodeAccess.Parse("") == new CodeAccessRequest(null, null), "/access with no words only prints");
-        check(CodeAccess.Parse("look").Permission == CodePermission.ReadOnly && CodeAccess.Parse("ASK").Permission == CodePermission.ReviewEdits &&
-              CodeAccess.Parse("edits").Permission == CodePermission.WorkspaceEdits && CodeAccess.Parse("auto").Permission == CodePermission.Auto, "/access look|ask|edits|auto set Changes");
+        check(CodeAccess.Parse("plan").Permission == CodePermission.ReadOnly && CodeAccess.Parse("look").Permission == CodePermission.ReadOnly && CodeAccess.Parse("ASK").Permission == CodePermission.ReviewEdits &&
+              CodeAccess.Parse("edits").Permission == CodePermission.WorkspaceEdits && CodeAccess.Parse("auto").Permission == CodePermission.Auto, "/access plan|ask|edits|auto set the level; look still means plan");
         check(CodeAccess.Parse("internet off").Internet == CodeNetworkMode.Off && CodeAccess.Parse("internet web").Internet == CodeNetworkMode.Default &&
               CodeAccess.Parse("internet all").Internet == CodeNetworkMode.Ask, "/access internet off|web|all set Internet");
         check(Throws<ArgumentException>(() => CodeAccess.Parse("everything")) && Throws<ArgumentException>(() => CodeAccess.Parse("internet")) && Throws<ArgumentException>(() => CodeAccess.Parse("internet maybe")),
             "/access refuses unknown words with its usage");
         var session = new CodeSession { Workspace = project, Permission = CodePermission.Auto, Network = CodeNetworkMode.Default, Shell = CodeShellKind.CommandPrompt };
-        check(CodeAccess.Label(session) == "Auto · Internet asks", "The Access chip reads Auto · Internet asks");
+        check(CodeAccess.Label(session) == "Auto · Internet asks" && CodeAccess.Level(session).Name == "Auto", "The access chip reads Auto; /access reads Auto · Internet asks");
         var printed = CodeAccess.Render(session).Split('\n');
-        check(printed.Length == 5 && printed[0] == "What Mason can touch · this session" && printed[1] == "  Changes   ○ look   ○ ask   ○ edits   ● auto" &&
-              printed[2] == "  Internet  ○ off    ● web asks   ○ all ask" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access auto · /access internet off", "/access prints the spec's block");
-        CodeAccess.Command("internet off", session, p => session.Permission = p);
-        CodeAccess.Command("look", session, p => session.Permission = p);
-        check(session.Network == CodeNetworkMode.Off && session.Permission == CodePermission.ReadOnly && CodeAccess.Label(session) == "Look only · Offline", "/access stores Changes and Internet in the session's permission and network");
+        check(printed.Length == 5 && printed[0] == "Auto · Internet asks" && printed[1] == "  Level     ○ plan   ○ ask   ○ edits   ● auto" &&
+              printed[2] == "  Internet  ○ off    ● web asks   ○ all ask" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access plan|ask|edits|auto · /access internet off", "/access prints the spec's block");
+        CodeAccess.Command("internet off", session);
+        CodeAccess.Command("look", session);
+        check(session.Network == CodeNetworkMode.Off && session.Mode == "ask" && session.Permission == CodePermission.Auto && CodeAccess.Label(session) == "Plan · Offline",
+            "/access plan is the ask mode and keeps the stored permission; internet is the session's network");
+        CodeAccess.Command("edits", session);
+        check(session.Mode == "build" && session.Permission == CodePermission.WorkspaceEdits && CodeAccess.Level(session).Name == "Edit files", "/access edits is build with workspace edits");
         session.Mode = "ask"; session.Permission = CodePermission.Auto;
-        check(CodeAccess.EffectivePermission(session) == CodePermission.ReadOnly, "Ask mode is Look only whatever the stored permission");
-        session.Mode = "build";
+        check(CodeAccess.EffectivePermission(session) == CodePermission.ReadOnly && CodeAccess.Level(session).Name == "Plan", "Ask mode is Plan whatever the stored permission");
+        session.Mode = "build"; session.Permission = CodePermission.ReadOnly;
+        check(CodeAccess.Level(session).Name == "Plan", "A build session left on Look only shows as Plan, never as Build");
+        CodeAccess.Apply(session, CodeAccess.Next(session));
+        check(session.Mode == "build" && session.Permission == CodePermission.ReviewEdits, "Shift+Tab from Plan goes to Ask before changes");
+        CodeAccess.Apply(session, CodePermission.Auto); CodeAccess.Apply(session, CodeAccess.Next(session));
+        check(session.Mode == "ask" && CodeAccess.Level(session).Name == "Plan", "Shift+Tab wraps from Auto to Plan");
+        CodeAccess.Apply(session, CodeAccess.Next(session));
+        check(session.Mode == "build" && session.Permission == CodePermission.ReviewEdits, "Leaving Plan never lands on Look only");
+        var switchSession = new CodeSession { Workspace = project, ChangesMode = "" };
+        CodeChangesSettings.SetReview(switchSession, false);
+        check(!CodeChangesSettings.ReviewOf(switchSession, profile) && switchSession.ChangesMode == CodeChangesSettings.Keep, "Review changes when done off keeps changes");
+        CodeChangesSettings.SetReview(switchSession, true);
+        check(CodeChangesSettings.ReviewOf(switchSession, profile) && switchSession.Permission == CodePermission.ReadOnly, "The review switch never changes the access level");
+        session.Mode = "build"; session.Permission = CodePermission.Auto;
 
         // ── /tools ───────────────────────────────────────────────────────────────────────────────────────────────
         check(CodeToolRows.Parse("") == new CodeToolsRequest("list", null, "") && CodeToolRows.Parse("on Web") == new CodeToolsRequest("on", "Web", "") &&
@@ -103,8 +119,8 @@ internal static class AccessToolsUpdateChecks
         int before = CodeToolRows.CountOn(groups);
         session.Permission = CodePermission.ReadOnly; session.Network = CodeNetworkMode.Off;
         var locked = CodeToolRows.Groups(profile, session);
-        check(CodeToolRows.Find(locked, "commands") is { Locked: true, Detail: "Off in Look only", EffectivelyOn: false } && CodeToolRows.Find(locked, "web") is { Locked: true, Detail: "Off while Internet is off" } &&
-              CodeToolRows.CountOn(locked) == before - 2 && CodeProjectPolicy.Load(profile, project) == null, "Look only and Internet off lock rows off for display only; nothing stored changes");
+        check(CodeToolRows.Find(locked, "commands") is { Locked: true, Detail: "Off in Plan", EffectivelyOn: false } && CodeToolRows.Find(locked, "web") is { Locked: true, Detail: "Off while Internet is off" } &&
+              CodeToolRows.CountOn(locked) == before - 2 && CodeProjectPolicy.Load(profile, project) == null, "Plan and Internet off lock rows off for display only; nothing stored changes");
         session.Permission = CodePermission.ReviewEdits; session.Network = CodeNetworkMode.Default;
         check(CodeToolRows.Find(CodeToolRows.Groups(profile, session), "commands")!.Detail == "Asks before each run" && CodeToolRows.Find(CodeToolRows.Groups(profile, session), "web")!.Detail == "Asks before each new site",
             "Ask first asks before each run; web tools ask before each new site");

@@ -244,7 +244,9 @@ public struct Session: Codable, Identifiable {
     public var id = UUID()
     public var title = "New session"
     public var workspace: String
+    /// A new session starts at Ask before changes (AccessLevel.ask).
     public var permission: Permission = .reviewEdits
+    /// On at the Plan access level: Mason reads and answers whatever the permission says.
     public var askOnly = false
     /// What Auto does about the network in this session: "ask", "off", or nil to follow the computer's setting.
     public var network: String?
@@ -296,8 +298,8 @@ public struct Session: Codable, Identifiable {
     public var project: String?
     /// The project the session belongs to in the session list.
     public var listedProject: String { project ?? workspace }
-    /// When Mason changes files (thread-first.md §5): review when done or keep automatically; nil follows the permission
-    /// (review edits is "Ask before each edit") and otherwise reads as review when done.
+    /// The "Review changes when done" switch (docs/design/access.md): review (on) or keep (off). Nil, or `ask` from an
+    /// earlier version, keeps automatically under review edits and otherwise reviews (see `changes`).
     public var changesMode: ChangesMode?
     /// Also commit after each run (off by default).
     public var commitAfterRun: Bool?

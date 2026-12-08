@@ -1,16 +1,96 @@
 import Foundation
 
-/// What Mason can touch in a session: the Changes choice (the session permission) and the Internet choice (the session
-/// network setting). The words are the same in the app's Access popover, the request box chip and /access.
-public enum Access {
-    public struct Change: Equatable {
-        public let permission: Permission
-        public let name: String
-        public let detail: String
-        public let short: String
-        public let word: String
+/// What Mason may do in a session (docs/design/access.md): one of four levels, shown by the request box's access chip
+/// and by /access. A level is the session's ask-only switch and permission; nothing new is stored.
+///
+/// | Level | ask-only | Permission |
+/// |---|---|---|
+/// | Plan | on | unchanged |
+/// | Ask before changes | off | review edits |
+/// | Edit files | off | workspace edits |
+/// | Auto | off | auto |
+///
+/// A session with ask-only off but the read-only permission shows as Plan.
+public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
+    case plan, ask, edits, auto
+
+    public var name: String {
+        switch self {
+        case .plan: return "Plan"
+        case .ask: return "Ask before changes"
+        case .edits: return "Edit files"
+        case .auto: return "Auto"
+        }
     }
 
+    public var detail: String {
+        switch self {
+        case .plan: return "Reads and answers. Changes nothing, runs nothing."
+        case .ask: return "You OK each edit and each command."
+        case .edits: return "Edits land; asks before running commands."
+        case .auto: return "Edits and runs commands in a sandbox limited to this project."
+        }
+    }
+
+    /// The word /access takes: plan, ask, edits or auto.
+    public var word: String { rawValue }
+
+    /// The permission the level stores; Plan leaves the stored permission as it is.
+    public var permission: Permission? {
+        switch self {
+        case .plan: return nil
+        case .ask: return .reviewEdits
+        case .edits: return .workspaceEdits
+        case .auto: return .auto
+        }
+    }
+
+    /// The permission in effect: Plan reads and answers only, whatever the stored permission says.
+    public var effectivePermission: Permission { permission ?? .readOnly }
+
+    /// The level a session is at.
+    public static func of(_ session: Session) -> AccessLevel {
+        if session.askOnly { return .plan }
+        switch session.permission {
+        case .readOnly: return .plan
+        case .reviewEdits: return .ask
+        case .workspaceEdits: return .edits
+        case .auto: return .auto
+        }
+    }
+
+    /// Puts the level on a session: Plan turns ask-only on and keeps the permission; the others turn it off and set
+    /// their permission.
+    public static func apply(_ level: AccessLevel, to session: inout Session) {
+        guard let permission = level.permission else { session.askOnly = true; return }
+        session.askOnly = false
+        session.permission = permission
+    }
+
+    /// The level Shift+Tab moves to: Plan, Ask before changes, Edit files, Auto, then Plan again.
+    public var next: AccessLevel {
+        let all = AccessLevel.allCases
+        return all[(all.firstIndex(of: self)! + 1) % all.count]
+    }
+
+    /// The level a word means: its /access word or its name, ignoring case. `look` (the old word) means Plan.
+    public static func named(_ word: String) -> AccessLevel? {
+        let wanted = word.trimmingCharacters(in: .whitespaces).lowercased()
+        if wanted == "look" { return .plan }
+        return allCases.first { $0.word == wanted || $0.name.lowercased() == wanted }
+    }
+
+    /// The menu's group label, shown in capitals.
+    public static let menuTitle = "What Mason may do"
+    /// The hint at the right of the request box's control row.
+    public static let switchHint = "Shift+Tab to switch"
+    /// The quiet link at the foot of the menu to the shell and other access settings.
+    public static let moreSettings = "More access settings…"
+}
+
+/// What Mason can touch in a session: the level (the session's ask-only switch and permission) and the Internet choice
+/// (the session network setting). The words are the same in the app's access chip and menu and in /access.
+public enum Access {
     public struct Internet: Equatable {
         /// The value NetworkSettings uses: "off", "default" or "ask".
         public let mode: String
@@ -22,31 +102,20 @@ public enum Access {
         public let printed: String
     }
 
-    public static let changes: [Change] = [
-        Change(permission: .readOnly, name: "Look only", detail: "Reads and answers. No edits, no commands.", short: "Look only", word: "look"),
-        Change(permission: .reviewEdits, name: "Ask before each change", detail: "Shows every edit and command for your OK.", short: "Ask first", word: "ask"),
-        Change(permission: .workspaceEdits, name: "Edit files, ask for commands", detail: "Changes files in this project; asks before running anything.", short: "Edits", word: "edits"),
-        Change(permission: .auto, name: "Auto", detail: "Edits and runs commands in a sandbox limited to this project.", short: "Auto", word: "auto"),
-    ]
-
     public static let internets: [Internet] = [
         Internet(mode: "off", name: "Off", detail: "No internet. Web tools are off and commands stay offline.", short: "Offline", word: "off", printed: "off"),
         Internet(mode: "default", name: "Web asks", detail: "Web search and page reading ask before each new site. Commands stay offline.", short: "Internet asks", word: "web", printed: "web asks"),
         Internet(mode: "ask", name: "All ask", detail: "Web tools and commands both ask before each new site, HTTPS only.", short: "All ask", word: "all", printed: "all ask"),
     ]
 
-    public static let title = "What Mason can touch"
     public static let advancedNoteSandbox = "Auto runs commands in a sandbox limited to this project."
     public static let advancedNoteNoSandbox = "The sandbox is unavailable here, so Auto refuses commands."
     public static var shellNote: String { Shell.sandboxAvailable ? advancedNoteSandbox : advancedNoteNoSandbox }
     /// The shell's name for the collapsed Advanced row: `Command shell: zsh`.
     public static var shellName: String { (Shell.path as NSString).lastPathComponent }
 
-    /// The session's Changes choice. Ask mode (askOnly) counts as Look only.
-    public static func change(_ session: Session) -> Change {
-        let permission: Permission = session.askOnly ? .readOnly : session.permission
-        return changes.first { $0.permission == permission } ?? changes[1]
-    }
+    /// The session's level. Ask mode (askOnly) and the read-only permission count as Plan.
+    public static func level(_ session: Session) -> AccessLevel { AccessLevel.of(session) }
 
     /// The session's effective Internet choice: its own, or else the computer's.
     public static func internet(_ session: Session, home: URL = DataHome.url) -> Internet {
@@ -54,15 +123,14 @@ public enum Access {
         return internets.first { $0.mode == mode } ?? internets[1]
     }
 
-    /// The chip label: `Auto · Internet asks`.
+    /// The level and the Internet choice, as /access and the status line name them: `Ask before changes · Internet asks`.
     public static func label(_ session: Session, home: URL = DataHome.url) -> String {
-        change(session).short + " · " + internet(session, home: home).short
+        level(session).name + " · " + internet(session, home: home).short
     }
 
-    /// Sets the Changes choice, stored as the session permission (Look only also sets ask mode, as before).
-    public static func setChange(_ permission: Permission, session: inout Session) {
-        session.permission = permission
-        session.askOnly = permission == .readOnly
+    /// Sets the level (see AccessLevel.apply).
+    public static func setLevel(_ level: AccessLevel, session: inout Session) {
+        AccessLevel.apply(level, to: &session)
     }
 
     /// Sets the Internet choice, stored as the session network setting. "default" goes back to the computer's
@@ -83,26 +151,28 @@ public enum Access {
         }.joined()
     }
 
-    /// What /access prints.
+    /// What /access prints: the level first, then each choice.
     public static func render(_ session: Session, home: URL = DataHome.url) -> String {
-        let current = change(session), net = internet(session, home: home)
+        let current = level(session), net = internet(session, home: home)
         return [
-            "What Mason can touch · this session",
-            "  Changes   " + row(changes.map { ($0.word, $0 == current) }),
+            label(session, home: home),
+            "  Level     " + row(AccessLevel.allCases.map { ($0.word, $0 == current) }),
             "  Internet  " + row(internets.map { ($0.printed, $0 == net) }),
             "  Shell     " + Shell.path,
-            "/access auto · /access internet off",
+            "  " + ChangesMode.switchTitle + ": " + (session.changes == .review ? "on" : "off")
+                + " · " + ChangesMode.commitTitle + ": " + (session.commitAfterRun == true ? "on" : "off"),
+            "/access plan|ask|edits|auto · /access internet off|web|all",
         ].joined(separator: "\n")
     }
 
     public enum Request: Equatable {
         case show
-        case change(Permission)
+        case level(AccessLevel)
         case internet(String)
         case usage
     }
 
-    /// Reads /access arguments: nothing, a Changes word, or `internet` and an Internet word.
+    /// Reads /access arguments: nothing, a level word (`look` means plan), or `internet` and an Internet word.
     public static func parse(_ rest: String) -> Request {
         let words = rest.lowercased().split(separator: " ").map(String.init)
         guard let first = words.first else { return .show }
@@ -110,13 +180,13 @@ public enum Access {
             guard words.count == 2, let found = internets.first(where: { $0.word == words[1] }) else { return words.count == 1 ? .show : .usage }
             return .internet(found.mode)
         }
-        guard words.count == 1, let found = changes.first(where: { $0.word == first }) else { return .usage }
-        return .change(found.permission)
+        guard let found = AccessLevel.named(words.joined(separator: " ")) else { return .usage }
+        return .level(found)
     }
 
     public static let usage = """
-        /access                         What Mason can touch in this session
-        /access look|ask|edits|auto     Changes: look only, ask first, edit files, or Auto in the sandbox
+        /access                         What Mason may do in this session
+        /access plan|ask|edits|auto     Plan, ask before changes, edit files, or Auto in the sandbox
         /access internet off|web|all    Internet: off, web tools ask, or web tools and commands ask
         """
 
@@ -124,7 +194,7 @@ public enum Access {
     public static func command(_ rest: String, session: inout Session, home: URL = DataHome.url) -> String {
         switch parse(rest) {
         case .show: break
-        case .change(let permission): setChange(permission, session: &session)
+        case .level(let level): setLevel(level, session: &session)
         case .internet(let mode): setInternet(mode, session: &session, home: home)
         case .usage: return usage
         }
@@ -145,7 +215,7 @@ public enum ToolRows {
         public let detail: String
         /// The stored switch (for a built-in group: any of its switchable tools is on).
         public let on: Bool
-        /// Shown off and disabled while the session's Access choice rules it out. The stored switch is not changed.
+        /// Shown off and disabled while the session's access level or Internet choice rules it out. The stored switch is not changed.
         public let locked: Bool
         /// Every tool in the group is always on: an `Always on` pill instead of a switch.
         public let alwaysOn: Bool
@@ -189,7 +259,7 @@ public enum ToolRows {
     /// Every row for a session's project, in the popover's order: built in, skills, connectors.
     public static func rows(_ session: Session, workspace: Workspace, home: URL = DataHome.url) -> [Row] {
         let off = ToolCatalogue.disabled(workspace, home: home)
-        let change = Access.change(session).permission
+        let change = Access.level(session).effectivePermission
         let internet = Access.internet(session, home: home).mode
         var made: [Row] = []
         for group in groups {
@@ -199,7 +269,7 @@ public enum ToolRows {
             switch group.id {
             case "commands":
                 switch change {
-                case .readOnly: detail = "Off in Look only"; locked = true
+                case .readOnly: detail = "Off in Plan"; locked = true
                 case .auto: detail = "Runs in the sandbox"
                 default: detail = "Asks before each run"
                 }

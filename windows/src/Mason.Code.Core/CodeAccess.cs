@@ -16,9 +16,10 @@ public static class CodeAccess
 {
     public static readonly CodeAccessChange[] Changes =
     [
-        new(CodePermission.ReadOnly, "Look only", "Reads and answers. No edits, no commands.", "Look only", "look"),
-        new(CodePermission.ReviewEdits, "Ask before each change", "Shows every edit and command for your OK.", "Ask first", "ask"),
-        new(CodePermission.WorkspaceEdits, "Edit files, ask for commands", "Changes files in this project; asks before running anything.", "Edits", "edits"),
+        // docs/design/access.md: the four levels of the access chip, in order. Plan is the ask mode; the others are build.
+        new(CodePermission.ReadOnly, "Plan", "Reads and answers. Changes nothing, runs nothing.", "Plan", "plan"),
+        new(CodePermission.ReviewEdits, "Ask before changes", "You OK each edit and each command.", "Ask before changes", "ask"),
+        new(CodePermission.WorkspaceEdits, "Edit files", "Edits land; asks before running commands.", "Edit files", "edits"),
         new(CodePermission.Auto, "Auto", "Edits and runs commands in a sandbox limited to this project.", "Auto", "auto"),
     ];
 
@@ -31,6 +32,24 @@ public static class CodeAccess
 
     /// <summary>The permission in effect: Ask mode reads and answers only, whatever the stored permission says.</summary>
     public static CodePermission EffectivePermission(CodeSession session) => session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission;
+
+    /// <summary>The session's access level, the chip's words: Plan when it reads only (ask mode, or build with Look only).</summary>
+    public static CodeAccessChange Level(CodeSession session) => Change(EffectivePermission(session));
+
+    /// <summary>Sets a level. Plan is the ask mode and keeps the stored permission, so leaving Plan returns to it; any other
+    /// level is build with that permission. A build session never keeps Look only.</summary>
+    public static void Apply(CodeSession session, CodePermission level)
+    {
+        if (level == CodePermission.ReadOnly) { session.Mode = "ask"; return; }
+        session.Mode = "build"; session.Permission = level;
+    }
+
+    /// <summary>Shift+Tab: the level after the session's, wrapping from Auto back to Plan.</summary>
+    public static CodePermission Next(CodeSession session)
+    {
+        int at = Array.FindIndex(Changes, c => c.Permission == EffectivePermission(session));
+        return Changes[(at + 1) % Changes.Length].Permission;
+    }
     /// <summary>The internet setting in effect. A new session copies the computer's setting, so the session's own value is it.</summary>
     public static CodeNetworkMode EffectiveInternet(CodeSession session) => session.Network;
 
@@ -51,14 +70,14 @@ public static class CodeAccess
         var changes = string.Join("   ", Changes.Select(c => Mark(c.Permission == permission) + " " + c.Word));
         var choices = Internet.Select(c => Mark(c.Mode == internet) + " " + c.Name.ToLowerInvariant()).ToArray();
         var line = choices[0].PadRight(6) + "   " + string.Join("   ", choices.Skip(1));
-        return "What Mason can touch · this session\n" +
-               "  Changes   " + changes + "\n" +
+        return Label(session) + "\n" +
+               "  Level     " + changes + "\n" +
                "  Internet  " + line + "\n" +
                "  Shell     " + Shell(session) + "\n" +
-               "/access auto · /access internet off";
+               "/access plan|ask|edits|auto · /access internet off";
     }
 
-    public const string Usage = "Use /access look|ask|edits|auto, or /access internet off|web|all.";
+    public const string Usage = "Use /access plan|ask|edits|auto, or /access internet off|web|all.";
 
     /// <summary>Reads the words after /access. Unknown words throw ArgumentException with the usage.</summary>
     public static CodeAccessRequest Parse(string rest)
@@ -74,17 +93,19 @@ public static class CodeAccess
             return new(null, choice.Mode);
         }
         var all = string.Join(' ', words);
+        // "look" and "look only" were the old words for Plan.
+        if (all is "look" or "look only" or "read only" or "readonly") all = "plan";
         var change = Changes.FirstOrDefault(c => c.Word == all || c.Short.Equals(all, StringComparison.OrdinalIgnoreCase) || c.Name.Equals(all, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException(Usage);
         return new(change.Permission, null);
     }
 
-    /// <summary>/access, shared by the CLI and the app's request box. <paramref name="setPermission"/> stores a Changes
-    /// choice the way the caller stores it (the CLI also switches between ask and build mode); the caller saves the session.</summary>
-    public static string Command(string rest, CodeSession session, Action<CodePermission> setPermission)
+    /// <summary>/access, shared by the CLI and the app's request box: sets the level (<see cref="Apply"/>) and internet;
+    /// the caller saves the session.</summary>
+    public static string Command(string rest, CodeSession session)
     {
         var request = Parse(rest);
-        if (request.Permission is { } permission) setPermission(permission);
+        if (request.Permission is { } permission) Apply(session, permission);
         if (request.Internet is { } mode) session.Network = mode;
         var text = Render(session);
         if (request.Permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) text += "\n" + reason;

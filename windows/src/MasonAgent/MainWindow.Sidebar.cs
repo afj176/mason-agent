@@ -311,24 +311,18 @@ public sealed partial class MainWindow
 
         string settingsRoot = codeStore?.SettingsRoot ?? Store.Root;
         var coding = new StackPanel { Spacing = 6, MaxWidth = 520, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 16, 0, 0) };
+        // access.md: new sessions start at Ask before changes; these are the two switches they start with.
         coding.Children.Add(new TextBlock { Text = "When Mason changes files", Style = Token("MasonBodyStrong") });
-        coding.Children.Add(Muted("New sessions start with this. Each session can change it from the request box.", 12));
+        coding.Children.Add(Muted("New sessions start with these. Each session can change them from its access chip in the request box.", 12));
         CodeChangesSettings saved;
         try { saved = CodeChangesSettings.Read(settingsRoot); } catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { saved = new(CodeChangesSettings.Review, false); }
-        foreach (var mode in CodeChangesSettings.Modes)
+        var review = new ToggleSwitch { Header = "Review changes when done", IsOn = saved.Mode != CodeChangesSettings.Keep };
+        review.Toggled += async (_, _) =>
         {
-            var words = new StackPanel { Spacing = 0 };
-            words.Children.Add(new TextBlock { Text = CodeChangesSettings.Name(mode), Style = Token("MasonBody") });
-            words.Children.Add(new TextBlock { Text = CodeChangesSettings.Detail(mode), Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-            var radio = new RadioButton { GroupName = "default-changes", Content = words, IsChecked = saved.Mode == mode };
-            AutomationProperties.SetName(radio, CodeChangesSettings.Name(mode));
-            radio.Checked += async (_, _) =>
-            {
-                try { saved = saved with { Mode = mode }; CodeChangesSettings.Write(settingsRoot, saved); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
-            };
-            coding.Children.Add(radio);
-        }
+            try { saved = saved with { Mode = review.IsOn ? CodeChangesSettings.Review : CodeChangesSettings.Keep }; CodeChangesSettings.Write(settingsRoot, saved); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
+        };
+        coding.Children.Add(review);
         var commit = new ToggleSwitch { Header = "Also commit after each run", IsOn = saved.CommitAfterRun };
         commit.Toggled += async (_, _) =>
         {

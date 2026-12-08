@@ -64,11 +64,8 @@ struct MasonAgentApp: App {
                 // Stopping a request in another session names it, so nobody stops a run they cannot see.
                 Button(model.pane != .chat && model.running && !model.runningHere ? "Stop " + (model.runningTitle ?? "the running request") : "Stop") { model.stopCurrent() }.keyboardShortcut(".", modifiers: .command).disabled(model.pane == .chat ? !model.chatRunning : !model.running)
                 Divider()
-                Picker("Permission", selection: Binding(get: { model.session?.permission ?? .reviewEdits }, set: { model.setPermission($0) })) {
-                    Text("Read-Only").tag(Permission.readOnly)
-                    Text("Review Edits").tag(Permission.reviewEdits)
-                    Text("Workspace Edits").tag(Permission.workspaceEdits)
-                    Text("Auto (Sandboxed)").tag(Permission.auto)
+                Picker("Access", selection: Binding(get: { model.session.map(AccessLevel.of) ?? .ask }, set: { model.setLevel($0) })) {
+                    ForEach(AccessLevel.allCases, id: \.self) { Text($0.name).tag($0) }
                 }
                 Divider()
                 Button("Install Command Line Tool…") { model.installCommandLineTool() }
@@ -174,16 +171,16 @@ struct GeneralPane: View {
                         .font(.callout).foregroundStyle(theme.problem == nil ? Brand.muted : Brand.critical)
                 }
             }
-            Section(ChangesMode.menuTitle) {
-                Picker("New sessions", selection: Binding(get: { model.changesDefaults.mode }, set: { mode in
-                    var defaults = model.changesDefaults; defaults.mode = mode; model.setChangesDefaults(defaults)
-                })) {
-                    ForEach(ChangesMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
+            Section("New sessions") {
+                Toggle(ChangesMode.switchTitle, isOn: Binding(get: { model.changesDefaults.reviewsWhenDone }, set: { on in
+                    var defaults = model.changesDefaults; defaults.reviewsWhenDone = on; model.setChangesDefaults(defaults)
+                }))
                 Toggle(ChangesMode.commitTitle, isOn: Binding(get: { model.changesDefaults.commit }, set: { on in
                     var defaults = model.changesDefaults; defaults.commit = on; model.setChangesDefaults(defaults)
                 }))
-                Text(model.changesDefaults.mode.detail + " Each session can change this from the composer.")
+                Text("New sessions start at " + AccessLevel.ask.name + ". "
+                     + (model.changesDefaults.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail)
+                     + " Each session can change these from the access chip in the request box.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             CodeSearchSection()

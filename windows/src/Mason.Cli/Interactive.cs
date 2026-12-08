@@ -164,14 +164,11 @@ internal sealed partial class Interactive
         Term.Line("  /models lists the models on this computer and starts one · /models setup finds and downloads one that fits.");
         Term.Line("  Or start a model in Mason Agent or your own OpenAI-compatible server on localhost, then type /model.");
     }
-    string ModeName() => session.Mode == "ask" ? "ask · read-only" : session.Permission switch
-    {
-        CodePermission.Auto => "build · auto (sandboxed)", CodePermission.WorkspaceEdits => "build · workspace edits",
-        CodePermission.ReviewEdits => "build · review edits", _ => "build · read-only"
-    };
+    // docs/design/access.md: the CLI shows the same level name as the app's access chip.
+    string ModeName() => CodeAccess.Level(session).Name;
     void SetPermission(CodePermission permission)
     {
-        session.Permission = permission; session.Mode = permission == CodePermission.ReadOnly ? "ask" : "build"; store.Save(session);
+        CodeAccess.Apply(session, permission); store.Save(session);
     }
 
     // ---- input -------------------------------------------------------------------------------------------------
@@ -647,7 +644,7 @@ internal sealed partial class Interactive
                 else if (await SelectModel(rest)) Term.Line("  Model: " + Term.Paint(Term.Bold, profile!.DisplayName));
                 return true;
             case "/models": await ModelsCommand(rest); return true;
-            case "/ask": session.Mode = "ask"; store.Save(session); Term.Line(Term.Paint(Term.Dim, "  Ask mode: Mason reads and answers; it does not edit or run commands.")); return true;
+            case "/ask": session.Mode = "ask"; store.Save(session); Term.Line(Term.Paint(Term.Dim, "  " + ModeName() + ": " + CodeAccess.Level(session).Detail)); return true;
             case "/build":
                 if (session.Permission == CodePermission.ReadOnly) session.Permission = CodePermission.ReviewEdits;
                 session.Mode = "build"; store.Save(session); Term.Line(Term.Paint(Term.Dim, "  " + ModeName())); return true;
@@ -855,7 +852,7 @@ internal sealed partial class Interactive
         Row("Project", scope.Root);
         Row("Session", session.Title + Term.Paint(Term.Dim, "  " + session.Id.ToString("N")[..8] + " · " + session.State));
         Row("Model", profile == null ? Term.Paint(Term.Yellow, "none connected") : profile.DisplayName + Term.Paint(Term.Dim, "  " + profile.Endpoint));
-        Row("Mode", ModeName());
+        Row("Access", ModeName());
         Row("Shell", CodeShells.Name(CodeShells.Effective(session)) + (CodeShells.Unavailable(session) is { } reason ? Term.Paint(Term.Yellow, "  " + reason) : ""));
         Row("Network", session.Network.ToString());
         if (session.Agent is { Length: > 0 } agent) Row("Agent", agent);

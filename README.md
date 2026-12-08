@@ -35,7 +35,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 
 - **One window.** Projects, their sessions and your chats in the sidebar; one conversation in the centre.
 - **An honest result.** Each run ends with one card that says what was checked and what is for you to try. A run reads as passed only when a check proved it.
-- **Review your way.** When Mason changes files, it can ask before each edit, let you review when it's done, or keep the changes automatically, and it can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
+- **One access level.** A chip under the message box sets what Mason may do in the session: Plan, Ask before changes, Edit files or Auto. Shift+Tab switches it. Changes can wait for your review when a run is done, and Mason can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
 - **A sandbox for Auto.** In Auto, commands run in your system's sandbox, limited to the project and with no network unless you allow a destination.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
 - **Your own models.** GGUF models run through llama.cpp, with no separate server to start. Transformers weights and any OpenAI-compatible server on localhost work too.
@@ -106,9 +106,8 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | In a session | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
-| `/changes ask\|review\|keep` · `/changes commit on\|off` | When Mason changes files: ask before each edit, review when done, or keep automatically; commit after each run |
-| `/permission read\|review\|edits\|auto` | What Mason may do without asking |
-| `/ask` · `/build` | Answer questions only, or make changes |
+| `/access` · `/access plan\|ask\|edits\|auto` | What Mason may do: Plan, Ask before changes, Edit files or Auto, plus internet and shell |
+| `/changes review\|keep` · `/changes commit on\|off` | Review changes when a run is done, or keep them; commit after each run |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
 | `/models` | The model in use and its jobs; `picks`, `library`, `test`, `connections` and `list` show the rest, and `start`, `search`, `download` and `setup` manage them |
 | `/update` | Check for a newer Mason; `/update install` installs it |

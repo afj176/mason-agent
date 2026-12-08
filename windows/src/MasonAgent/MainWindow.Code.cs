@@ -68,7 +68,7 @@ public sealed partial class MainWindow
         string? panelMode = null;
         ChangesPanel changesPanel = null!;
         // Declared early: the page's local functions use them before their builders run.
-        TextBlock changesLabel = null!, contextText = null!; Button contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
+        TextBlock changesLabel = null!, levelHint = null!, contextText = null!; Button levelChip = null!, contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
         Button changesTab = null!, previewTab = null!, filesPanelTab = null!; StackPanel shelfRow = null!; ContentControl? homeSlot = null;
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
@@ -367,74 +367,105 @@ public sealed partial class MainWindow
             control.Height = 32; control.MinHeight = 0; control.FontSize = 13; control.VerticalAlignment = VerticalAlignment.Center;
             if (control is Button) control.Padding = new Thickness(12, 0, 12, 0);
         }
-        // + : attach a file, Notes, Access, Tools and the background runs.
+        // + : attach a file, Notes, Tools and the background runs.
         var plus = new Button { Content = Glyph("", 14), Style = Token("MasonIconSquare") };
-        AutomationProperties.SetName(plus, "Add to the request"); ToolTipService.SetToolTip(plus, "Attach a file, Notes, Access, Tools");
+        AutomationProperties.SetName(plus, "Add to the request"); ToolTipService.SetToolTip(plus, "Attach a file, Notes, Tools");
         var plusMenu = Fluent.Acrylic(new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         MenuFlyoutItem PlusItem(string text, string glyph, Action run) { var item = new MenuFlyoutItem { Text = text, Icon = new FontIcon { Glyph = glyph } }; item.Click += (_, _) => run(); plusMenu.Items.Add(item); return item; }
         PlusItem("Attach a file…", "", () => OpenPanel("files"));
         PlusItem("Notes", "", () => notesTray.Open());
-        var accessItem = PlusItem("Access…", "", () => accessFlyout.ShowAt(plus));
         var toolsItem = PlusItem("Tools…", "", () => toolsFlyout.ShowAt(plus));
         plusMenu.Items.Add(new MenuFlyoutSeparator());
         var backgroundItem = PlusItem("Run in the background", "", () => _ = SendBackground());
         var backgroundFolderItem = PlusItem("Run in the background in the project folder", "", () => _ = SendBackground(sameFolder: true));
         plusMenu.Opening += (_, _) =>
         {
-            accessItem.Text = "Access · " + accessLabel.Text; toolsItem.Text = "Tools · " + toolsCount.Text + " on";
+            toolsItem.Text = "Tools · " + toolsCount.Text + " on";
             backgroundItem.IsEnabled = backgroundFolderItem.IsEnabled = runBackground.IsEnabled && draft.Text.Trim().Length > 0;
             ToolTipService.SetToolTip(backgroundItem, CodeBackground.Caption);
         };
         plus.Flyout = plusMenu;
-        // "When Mason changes files": Ask before each edit, Review when done or Keep automatically, and the commit switch.
-        changesLabel = new TextBlock { Text = "Review when done", VerticalAlignment = VerticalAlignment.Center };
-        var changesChip = new Button { Content = Row(changesLabel, Glyph("", 9)), Style = Token("MasonQuietButton") };
-        ((StackPanel)changesChip.Content).Spacing = 6;
-        AutomationProperties.SetName(changesChip, "When Mason changes files");
-        var changesMenu = new StackPanel { Spacing = 2, Width = 340 };
-        var changesFlyout = Fluent.Acrylic(new Flyout { Content = changesMenu, Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft });
-        changesChip.Flyout = changesFlyout;
-        void RenderChangesMenu()
+        // docs/design/access.md: one access chip, "What Mason may do", replaces Build / Ask, "When Mason changes files" and
+        // Access in the + menu. Four levels, then Internet, "Review changes when done" and "Also commit after each run".
+        changesLabel = new TextBlock { Text = "Ask before changes", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        levelChip = new Button { Content = Row(Glyph("", 12), changesLabel, Glyph("", 9)), Height = 28, MinHeight = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center };
+        ((StackPanel)levelChip.Content).Spacing = 6;
+        AutomationProperties.SetName(levelChip, "What Mason may do");
+        // Tinted with the theme accent; high contrast keeps the system button colours.
+        void TintLevelChip()
         {
-            changesMenu.Children.Clear();
+            if (BrandHighContrast) { levelChip.ClearValue(Control.BackgroundProperty); levelChip.ClearValue(Control.BorderBrushProperty); levelChip.ClearValue(Control.ForegroundProperty); return; }
+            bool dark = levelChip.ActualTheme == ElementTheme.Dark;
+            levelChip.Background = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)40 : (byte)24));
+            levelChip.BorderBrush = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)110 : (byte)80));
+            levelChip.Foreground = new SolidColorBrush(ThemePalette.Accent(dark));
+        }
+        // The chip moves between the new-session screen and the thread, so it is tinted again whenever it is placed.
+        TintLevelChip(); levelChip.ActualThemeChanged += (_, _) => TintLevelChip(); levelChip.Loaded += (_, _) => TintLevelChip();
+        var levelMenu = new StackPanel { Spacing = 2, Width = 400 };
+        var levelFlyout = Fluent.Acrylic(new Flyout { Content = levelMenu, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
+        levelChip.Flyout = levelFlyout;
+        // Sets a level on the session and shows it everywhere it appears.
+        void ChooseLevel(CodeSession owner, CodePermission level)
+        {
+            if (owner != session || codeOperation != null) return;
+            CodeAccess.Apply(owner, level);
+            updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
+            if (level == CodePermission.Auto && CodeShells.Unavailable(owner) is { } reason) state.Text = reason;
+            ShowShell(); ShowAccess(); Enable(); Save(); RenderTranscript();
+        }
+        Grid SwitchLine(string text, bool on, Action<bool> changed)
+        {
+            var toggle = new ToggleSwitch { IsOn = on, OnContent = "", OffContent = "", MinWidth = 0, IsEnabled = codeOperation == null };
+            AutomationProperties.SetName(toggle, text);
+            toggle.Toggled += (_, _) => changed(toggle.IsOn);
+            var line = new Grid { Padding = new Thickness(10, 0, 4, 0), MinHeight = 36 };
+            line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            line.Children.Add(new TextBlock { Text = text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(toggle, 1); line.Children.Add(toggle);
+            return line;
+        }
+        void RenderLevelMenu()
+        {
+            levelMenu.Children.Clear();
             if (session == null) return;
             var owner = session;
-            string mode = CodeChangesSettings.ModeOf(owner, store.SettingsRoot);
-            changesMenu.Children.Add(new TextBlock { Text = "WHEN MASON CHANGES FILES", Style = Token("MasonGroupLabel"), Margin = new Thickness(10, 4, 10, 4) });
-            foreach (var choice in CodeChangesSettings.Modes)
+            var current = CodeAccess.EffectivePermission(owner);
+            levelMenu.Children.Add(new TextBlock { Text = "WHAT MASON MAY DO", Style = Token("MasonGroupLabel"), Margin = new Thickness(10, 4, 10, 4) });
+            foreach (var choice in CodeAccess.Changes)
             {
-                var check = new TextBlock { Text = "✓", Width = 14, Style = Token("MasonAccentText"), Opacity = choice == mode ? 1 : 0, VerticalAlignment = VerticalAlignment.Top };
+                bool chosen = choice.Permission == current;
+                var check = new TextBlock { Text = "✓", Width = 14, Style = Token("MasonAccentText"), Opacity = chosen ? 1 : 0, VerticalAlignment = VerticalAlignment.Top };
                 var words = new StackPanel { Spacing = 2 };
-                words.Children.Add(new TextBlock { Text = CodeChangesSettings.Name(choice), FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-                words.Children.Add(new TextBlock { Text = CodeChangesSettings.Detail(choice), Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
+                words.Children.Add(new TextBlock { Text = choice.Name, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                words.Children.Add(new TextBlock { Text = choice.Detail, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
                 var option = new Button { Content = Row(check, words), Style = Token("SubtleButtonStyle"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 8, 10, 8) };
-                AutomationProperties.SetName(option, CodeChangesSettings.Name(choice) + (choice == mode ? ", selected" : ""));
+                ((StackPanel)option.Content).Spacing = 10;
+                AutomationProperties.SetName(option, choice.Name + (chosen ? ", selected" : ""));
+                if (chosen) option.Background = (Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"];
                 option.IsEnabled = codeOperation == null;
-                option.Click += (_, _) =>
-                {
-                    if (owner != session || codeOperation != null) return;
-                    CodeChangesSettings.Apply(owner, choice);
-                    updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
-                    changesFlyout.Hide(); ShowChangesChip(); ShowShell(); ShowAccess(); Enable(); Save(); RenderTranscript();
-                };
-                changesMenu.Children.Add(option);
+                option.Click += (_, _) => { levelFlyout.Hide(); ChooseLevel(owner, choice.Permission); };
+                levelMenu.Children.Add(option);
             }
-            changesMenu.Children.Add(Divider());
-            var commit = new ToggleSwitch { IsOn = CodeChangesSettings.CommitOf(owner, store.SettingsRoot), OnContent = "", OffContent = "", MinWidth = 0 };
-            AutomationProperties.SetName(commit, "Also commit after each run");
-            commit.Toggled += (_, _) => { if (owner == session) { owner.CommitAfterRun = commit.IsOn; Save(); } };
-            var commitLine = new Grid { Padding = new Thickness(10, 2, 4, 2) };
-            commitLine.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); commitLine.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            commitLine.Children.Add(new TextBlock { Text = "Also commit after each run", Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
-            Grid.SetColumn(commit, 1); commitLine.Children.Add(commit);
-            changesMenu.Children.Add(commitLine);
+            levelMenu.Children.Add(Divider());
+            // Internet: today's Access choices, at the right of the line.
+            var internet = new ComboBox { ItemsSource = CodeAccess.Internet.Select(c => c.Name).ToList(), SelectedIndex = Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == CodeAccess.EffectiveInternet(owner))), MinWidth = 120, IsEnabled = codeOperation == null, VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(internet, "Internet");
+            internet.SelectionChanged += (_, _) => { if (owner == session && internet.SelectedIndex >= 0) { owner.Network = CodeAccess.Internet[internet.SelectedIndex].Mode; ShowAccess(); Enable(); Save(); } };
+            var internetLine = new Grid { Padding = new Thickness(10, 2, 4, 2), MinHeight = 36 };
+            internetLine.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); internetLine.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            internetLine.Children.Add(new TextBlock { Text = "Internet", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            Grid.SetColumn(internet, 1); internetLine.Children.Add(internet);
+            levelMenu.Children.Add(internetLine);
+            levelMenu.Children.Add(SwitchLine("Review changes when done", CodeChangesSettings.ReviewOf(owner, store.SettingsRoot), on => { if (owner == session) { CodeChangesSettings.SetReview(owner, on); Save(); RenderTranscript(); } }));
+            levelMenu.Children.Add(SwitchLine("Also commit after each run", CodeChangesSettings.CommitOf(owner, store.SettingsRoot), on => { if (owner == session) { owner.CommitAfterRun = on; Save(); } }));
+            var more = CodeLink("More access settings…", (_, _) => { levelFlyout.Hide(); accessFlyout.ShowAt(levelChip); });
+            more.Margin = new Thickness(10, 2, 10, 4);
+            levelMenu.Children.Add(more);
         }
-        changesFlyout.Opening += (_, _) => RenderChangesMenu();
-        void ShowChangesChip()
-        {
-            changesLabel.Text = session == null ? "Review when done" : CodeChangesSettings.Name(CodeChangesSettings.ModeOf(session, store.SettingsRoot));
-            ToolTipService.SetToolTip(changesChip, session == null ? null : CodeChangesSettings.Detail(CodeChangesSettings.ModeOf(session, store.SettingsRoot)));
-        }
+        levelFlyout.Opening += (_, _) => RenderLevelMenu();
+        // Shift+Tab in the message box: the next level, wrapping from Auto back to Plan.
+        void NextLevel() { if (session != null && codeOperation == null) ChooseLevel(session, CodeAccess.Next(session)); }
         // Context use, 11 px and muted; it opens the context page.
         contextText = new TextBlock { Text = "", Style = Token("MasonCaptionTertiary"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         contextButton = new Button { Content = contextText, Style = Token("MasonQuietButton"), Padding = new Thickness(6, 0, 6, 0) };
@@ -451,21 +482,24 @@ public sealed partial class MainWindow
         composerProject.Visibility = Visibility.Collapsed;
         composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
         composerTools.Children.Add(composerLead);
-        Grid.SetColumn(agentMode.View, 1); composerTools.Children.Add(agentMode.View);
-        Grid.SetColumn(changesChip, 2); composerTools.Children.Add(changesChip);
+        Grid.SetColumn(levelChip, 1); composerTools.Children.Add(levelChip);
         Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
         Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
         Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
         // The composer's hint (steps-and-rewind.md §4): Esc Esc in an empty box opens Rewind to here.
         rewindHint = new TextBlock { Text = "Esc Esc to rewind", FontSize = 11, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
         Grid.SetColumn(rewindHint, 3); composerTools.Children.Add(rewindHint);
-        void ShowRewindHint() => rewindHint.Visibility = draft.Text.Length == 0 && codeOperation == null && session?.Turns.Any(t => t.Role == "user") == true ? Visibility.Visible : Visibility.Collapsed;
+        levelHint = new TextBlock { Text = "Shift+Tab to switch", FontSize = 11, TextWrapping = TextWrapping.NoWrap, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 6, 0), Visibility = Visibility.Collapsed };
+        Grid.SetColumn(levelHint, 3); composerTools.Children.Add(levelHint);
+        void ShowRewindHint() { rewindHint.Visibility = draft.Text.Length == 0 && codeOperation == null && session?.Turns.Any(t => t.Role == "user") == true ? Visibility.Visible : Visibility.Collapsed; ShowLevelHint(); }
+        // access.md: "Shift+Tab to switch" sits in the same place, hidden when the box is narrow or Esc Esc to rewind shows.
+        void ShowLevelHint() => levelHint.Visibility = session != null && codeOperation == null && rewindHint.Visibility != Visibility.Visible && composer.ActualWidth >= 560 ? Visibility.Visible : Visibility.Collapsed;
         draft.TextChanged += (_, _) => ShowRewindHint();
         composerActions = followUpButtons;
         void ArrangeComposer()
         {
-            // Narrow: the changes chip keeps only its chevron.
-            changesLabel.Visibility = composer.ActualWidth > 0 && composer.ActualWidth < 430 ? Visibility.Collapsed : Visibility.Visible;
+            // Narrow: the access chip keeps its words; the Shift+Tab hint goes first.
+            ShowLevelHint();
         }
         // C2: the live strip (problems Mason caught, checks passing, speed) sits on the working line above the box.
         liveStrip = new TextBlock { Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -1130,6 +1164,12 @@ public sealed partial class MainWindow
             var empty = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count == 0 && s.Turns.Count == 0) ?? NewSession(session.Workspace);
             Select(empty, project);
         }));
+        // access.md: the access chip's menu, drawn alone (a popup is not part of the window's render).
+        extraCaptures.Add(("code-access-menu", () =>
+        {
+            if (session == null) return;
+            levelChip.Flyout.ShowAt(levelChip); captureFlyout = (levelMenu, levelFlyout);
+        }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
         // Steps open in place (steps-and-rewind.md §2): the latest run's Worked card open, scrolled into view.
         extraCaptures.Add(("code-steps", () =>
@@ -1261,6 +1301,12 @@ public sealed partial class MainWindow
         agentMode.Changed += _ => { if (!updating && session != null) { session.Mode = agentMode.SelectedIndex == 1 ? "ask" : "build"; ShowAccess(); Enable(); Save(); } };
         draft.TextChanged += (_, _) => { if (session != null && !updating) { session.Draft = draft.Text; draftSave.Stop(); draftSave.Start(); } };
         draftSave.Tick += (_, _) => { draftSave.Stop(); Save(); };
+        // access.md: Shift+Tab in the message box moves to the next access level (Tab alone still moves focus).
+        draft.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != VirtualKey.Tab || !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)) return;
+            e.Handled = true; NextLevel();
+        };
         draft.KeyDown += async (_, e) =>
         {
             bool Down(VirtualKey key) => Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
@@ -1533,6 +1579,8 @@ public sealed partial class MainWindow
                 internetModes.Select(Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == internet)), false);
                 internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
                 accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
+                changesLabel.Text = session == null ? "Ask before changes" : CodeAccess.Level(session).Name;
+                ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
                 accessSubtitle.Text = "This session · " + (project?.Name ?? (session == null ? "no project" : Path.GetFileName(session.Workspace)));
                 ToolTipService.SetToolTip(accessChip, session == null ? "What Mason can touch" : CodeAccess.Change(permission).Detail + " " + CodeAccess.InternetChoice(internet).Detail);
             }
@@ -1628,7 +1676,7 @@ public sealed partial class MainWindow
                 {
                     case "/access":
                         if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change access after the current run.");
-                        Show(CodeAccess.Command(rest, owner, permission => { owner.Permission = permission; owner.Mode = permission == CodePermission.ReadOnly ? owner.Mode : "build"; }));
+                        Show(CodeAccess.Command(rest, owner));
                         updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
                         ShowShell(); ShowAccess(); Enable(); Save();
                         break;
@@ -2262,7 +2310,7 @@ public sealed partial class MainWindow
             newSession.IsEnabled = ready && project != null;
             sessions.IsEnabled = openFolder.IsEnabled = projectSwitcher.IsEnabled=ready;
             shells.IsEnabled = internetModes.IsEnabled = ready && workspaceReady;
-            accessChip.IsEnabled = toolsChip.IsEnabled = workspaceReady;
+            accessChip.IsEnabled = toolsChip.IsEnabled = levelChip.IsEnabled = workspaceReady; ShowRewindHint();
             deleteSession.IsEnabled = ready && workspaceReady;
             profiles.IsEnabled = reasoning.IsEnabled = ready && workspaceReady;
             reference.IsEnabled = ready && CodeExplorerSelection(files) is { Directory: false };

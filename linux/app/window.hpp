@@ -284,19 +284,12 @@ private:
     void card_action(const std::string& action, const Turn& turn, const check_words::Result& result);
     /// Opens the side panel on a tab: "changes", "website" (Preview), "files" or "plan". A saved "moments" opens Changes.
     void open_panel(const std::string& panel);
-    /// The composer's "+" menu (Notes, Access, Tools, a window, Run in the background) and the "When Mason changes
-    /// files" chip with its menu.
+    /// The composer's "+" menu (Notes, Tools, a window, Run in the background).
     Gtk::MenuButton plus_;
     Gtk::Popover plus_popover_;
-    Gtk::MenuButton changes_chip_;
-    Gtk::Popover changes_popover_;
-    std::array<Gtk::CheckButton*, 3> mode_checks_{};
-    Gtk::Switch commit_switch_;
     Gtk::MenuButton comments_pill_;
     Gtk::Popover comments_popover_;
     Gtk::Box comments_list_{Gtk::Orientation::VERTICAL, 4};
-    void build_changes_chip();
-    void refresh_changes_chip();
     // ---- the review panel (review_panel.cpp, docs/design/thread-first.md §3) ----
     Gtk::Stack side_stack_;
     Gtk::Box review_{Gtk::Orientation::VERTICAL, 0};
@@ -326,15 +319,27 @@ private:
     Gtk::Box approval_slot_{Gtk::Orientation::VERTICAL, 0};
     Gtk::TextView draft_;
     // ---- Access and Tools (access_tools.cpp): the request box's two chips, and the Add tools dialog ----
-    /// What Mason can touch: Changes (the session's permission), Internet (its network choice) and Advanced.
+    /// The access chip (docs/design/access.md): pencil, the level's name, chevron. Its menu: WHAT MASON MAY DO with the
+    /// four levels, then Internet, "Review changes when done", "Also commit after each run" and More access settings….
     Gtk::MenuButton access_button_;
     Gtk::Popover access_popover_;
-    Gtk::Label access_label_, access_subtitle_, internet_detail_;
-    std::array<Gtk::CheckButton*, 4> change_radios_{};
+    Gtk::Label access_label_;
+    std::array<Gtk::Button*, 4> level_rows_{};
+    std::array<Gtk::Image*, 4> level_checks_{};
     std::array<Gtk::ToggleButton*, 3> internet_toggles_{};
+    Gtk::Switch review_switch_, commit_switch_;
+    Gtk::Revealer access_more_;
+    /// "Shift+Tab to switch", at the right of the request box's row: shown when wanted and the row is wide enough.
+    Gtk::Label access_hint_;
+    bool access_hint_wanted_ = false;
+public:
+    void update_access_hint();
+private:
     bool access_updating_ = false;
     void build_access();
     void refresh_access();
+    /// Shift+Tab in the request box: the next level.
+    void next_level();
     /// What Mason can use: built-in tools, skills and connectors, switched per project.
     Gtk::MenuButton tools_button_;
     Gtk::Popover tools_popover_;
@@ -378,9 +383,6 @@ private:
     Gtk::Button send_{"Send"}, stop_{"Stop"}, queue_{"Queue"}, steer_{"Steer"}, run_queued_;
     /// "Run in the background" beside Run here, and the line under it that says what that means.
     Gtk::Button background_{"Run in the background"};
-    /// Build or Ask, a segmented control in the request box's row.
-    Gtk::ToggleButton build_mode_{"Build"}, ask_mode_{"Ask"};
-    Permission build_permission_ = Permission::ReviewEdits;  ///< What Build goes back to after Ask.
     Gtk::Label context_count_;  ///< "16k / 32k" in the request box's row.
     int context_window_ = 0;  ///< The model's context window, when the latest run reported it.
     /// Asks, once per project without Git, whether to initialise one or run in the project folder.
@@ -477,7 +479,7 @@ private:
     std::string suggestions_shown_;
     Gtk::Box* composer_card_ = nullptr;
     /// Parts of the request box that move or hide when it becomes the one-line box beside the review panel.
-    Gtk::Widget *composer_pills_ = nullptr, *composer_draft_ = nullptr, *composer_row_ = nullptr, *composer_mode_ = nullptr;
+    Gtk::Widget *composer_pills_ = nullptr, *composer_draft_ = nullptr, *composer_row_ = nullptr;
     Gtk::Label* composer_placeholder_ = nullptr;
     void set_compact_composer(bool compact);
     Gtk::Button notes_tab_;

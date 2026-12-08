@@ -23,6 +23,7 @@
 #include "updates.hpp"
 #include "models_view.hpp"
 #include "keep.hpp"
+#include "access.hpp"
 #include "downloads.hpp"
 #include "live.hpp"
 
@@ -72,6 +73,11 @@ public:
     void new_session(const std::string& folder = "");
     void remove_session(const std::string& id);
     void set_permission(Permission permission);
+    /// Sets the session's access level (docs/design/access.md): Plan is ask-only; the others set the permission.
+    void set_level(access_tools::Level level);
+    /// The access chip's "Review changes when done" switch: the changes mode review (on) or keep (off).
+    bool review_when_done() const;
+    void set_review_when_done(bool on);
     /// Sets this session's Internet choice: an index into access_tools::internet() (Off, Web asks, All ask).
     void set_internet(int index);
     /// Emitted when /tools add, /skills new or a Tools popover asks for the Add tools dialog, with the section to open:

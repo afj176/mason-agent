@@ -4483,24 +4483,60 @@ static void test_access_and_tools() {
     SessionStore store(box.home);
     const Workspace workspace(box.project.string());
     Session session = store.create(workspace.root(), Permission::Auto);
-    // Changes and Internet: the chip's label, and /access as text.
+    // The level and Internet: the chip's label, and /access as text with the level first (docs/design/access.md).
     CHECK(access_tools::label(session, box.home) == "Auto · Internet asks");
     const std::string shown = access_tools::command("", session, box.home);
-    CHECK(shown.rfind("What Mason can touch · this session\n", 0) == 0);
-    CHECK(shown.find("\n  Changes   ○ look   ○ ask   ○ edits   ● auto\n") != std::string::npos);
+    CHECK(shown.rfind("Auto · Internet asks\nEdits and runs commands in a sandbox limited to this project.\n", 0) == 0);
+    CHECK(shown.find("\n  Level     ○ plan   ○ ask   ○ edits   ● auto\n") != std::string::npos);
     CHECK(shown.find("\n  Internet  ○ off    ● web asks   ○ all ask\n") != std::string::npos);
+    CHECK(shown.find("\n  Review changes when done: on · Also commit after each run: off\n") != std::string::npos);
     CHECK(shown.find("\n  Shell     " + shell::path() + "\n") != std::string::npos);
-    CHECK(ends_with(shown, "\n/access auto · /access internet off"));
-    CHECK(access_tools::command("look", session, box.home).rfind("Changes: Look only.", 0) == 0);
-    CHECK(session.ask_only && session.permission == Permission::ReadOnly && access_tools::label(session, box.home) == "Look only · Internet asks");
+    CHECK(ends_with(shown, "\n/access plan|ask|edits|auto · /access internet off|web|all · /changes review|keep"));
+    // Plan is ask-only and leaves the permission as it was; look is the old word for it.
+    CHECK(access_tools::command("plan", session, box.home) == "Plan · Internet asks\nReads and answers. Changes nothing, runs nothing.");
+    CHECK(session.ask_only && session.permission == Permission::Auto && access_tools::level_of(session) == access_tools::Level::Plan);
     access_tools::command("EDITS", session, box.home);
-    CHECK(!session.ask_only && session.permission == Permission::WorkspaceEdits);
-    access_tools::command("ask", session, box.home);
-    CHECK(session.permission == Permission::ReviewEdits && access_tools::label(session, box.home) == "Ask first · Internet asks");
+    CHECK(!session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Edit files · Internet asks");
+    access_tools::command("look", session, box.home);
+    CHECK(session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Plan · Internet asks");
+    CHECK(access_tools::command("ask", session, box.home) == "Ask before changes · Internet asks\nYou OK each edit and each command.");
+    CHECK(!session.ask_only && session.permission == Permission::ReviewEdits);
+    CHECK_THROWS(access_tools::command("ask now", session, box.home));
+    {
+        // The level mapping: Plan is ask-only; the rest are build with a permission; read-only build shows as Plan.
+        using access_tools::Level;
+        Session mapped = session;
+        mapped.ask_only = false;
+        mapped.permission = Permission::ReadOnly;
+        CHECK(access_tools::level_of(mapped) == Level::Plan && access_tools::changes_index(mapped) == 0);
+        access_tools::apply(mapped, Level::Edits);
+        CHECK(!mapped.ask_only && mapped.permission == Permission::WorkspaceEdits && access_tools::level_of(mapped) == Level::Edits);
+        access_tools::apply(mapped, Level::Auto);
+        CHECK(mapped.permission == Permission::Auto && access_tools::level_of(mapped) == Level::Auto);
+        access_tools::apply(mapped, Level::Plan);
+        CHECK(mapped.ask_only && mapped.permission == Permission::Auto);
+        access_tools::apply(mapped, Level::Ask);
+        CHECK(!mapped.ask_only && mapped.permission == Permission::ReviewEdits && access_tools::level_of(mapped) == Level::Ask);
+        // Shift+Tab: Plan → Ask before changes → Edit files → Auto → Plan.
+        CHECK(access_tools::next(Level::Plan) == Level::Ask && access_tools::next(Level::Ask) == Level::Edits && access_tools::next(Level::Edits) == Level::Auto &&
+              access_tools::next(Level::Auto) == Level::Plan);
+        CHECK(access_tools::level_from("look") == Level::Plan && access_tools::level_from(" Plan ") == Level::Plan && access_tools::level_from("edits") == Level::Edits &&
+              !access_tools::level_from("everything"));
+        CHECK(std::string(access_tools::choice(Level::Ask).name) == "Ask before changes" && std::string(access_tools::choice(Level::Edits).detail) == "Edits land; asks before running commands.");
+        // A new session: Ask before changes, with the switch from Settings (on unless Settings says keep).
+        Session started = store.create(workspace.root(), Permission::Auto);
+        access_tools::start(started, box.home);
+        CHECK(access_tools::level_of(started) == Level::Ask && started.changes_mode == "review" && access_tools::review_when_done(started, box.home));
+        keep::save_defaults(box.home, {keep::Mode::Keep, false});
+        Session kept = store.create(workspace.root());
+        access_tools::start(kept, box.home);
+        CHECK(access_tools::level_of(kept) == Level::Ask && kept.changes_mode == "keep" && !access_tools::review_when_done(kept, box.home));
+        keep::save_defaults(box.home, {keep::Mode::Review, false});
+    }
     access_tools::command("internet off", session, box.home);
-    CHECK(session.network == "off" && access_tools::label(session, box.home) == "Ask first · Offline");
+    CHECK(session.network == "off" && access_tools::label(session, box.home) == "Ask before changes · Offline");
     access_tools::command("internet all", session, box.home);
-    CHECK(session.network == "ask" && access_tools::label(session, box.home) == "Ask first · All ask");
+    CHECK(session.network == "ask" && access_tools::label(session, box.home) == "Ask before changes · All ask");
     access_tools::command("internet web", session, box.home);
     CHECK(session.network == "default" && access_tools::internet_index(session, box.home) == 1);
     CHECK(network_settings::web(session, box.home) && !network_settings::asks(session, box.home));
@@ -4538,7 +4574,7 @@ static void test_access_and_tools() {
     session.ask_only = true;
     session.network = "off";
     rows = access_tools::tool_rows(session, box.home);
-    CHECK(access_tools::find_row(rows, "commands")->locked && access_tools::find_row(rows, "commands")->detail == "Off in Look only" && access_tools::find_row(rows, "commands")->on);
+    CHECK(access_tools::find_row(rows, "commands")->locked && access_tools::find_row(rows, "commands")->detail == "Off in Plan" && access_tools::find_row(rows, "commands")->on);
     CHECK(access_tools::find_row(rows, "web")->locked && access_tools::find_row(rows, "web")->detail == "Off while Internet is off");
     CHECK(access_tools::tools_on(rows) == all_on - 2);
     CHECK(policies::disabled_tools(box.home, workspace.root()).empty());
@@ -6664,22 +6700,28 @@ static void test_keep_and_undo() {
     done = keep::undo_run(session, box.home, session.turns[1].id);
     CHECK(done.ok() && box.read("notes.md") == "one\n" && session.turns[1].undone && done.message == "Undid the run: put back 1 file.");
 
-    // When Mason changes files: Ask is the review-edits permission; Review and Keep let edits land.
+    // Review changes when done: Review and Keep are the switch and leave the level alone; Ask (the older word) is the
+    // Ask before changes level.
     Session other = store.create(box.project.string(), Permission::ReviewEdits);
-    CHECK(keep::mode_of(other, box.home) == keep::Mode::Ask);
+    CHECK(keep::mode_of(other, box.home) == keep::Mode::Ask && access_tools::review_when_done(other, box.home));
     keep::set_mode(other, keep::Mode::Keep);
-    CHECK(other.permission == Permission::WorkspaceEdits && keep::mode_of(other, box.home) == keep::Mode::Keep);
+    CHECK(other.permission == Permission::ReviewEdits && keep::mode_of(other, box.home) == keep::Mode::Keep && !access_tools::review_when_done(other, box.home));
     other.permission = Permission::Auto;
     keep::set_mode(other, keep::Mode::Review);
-    CHECK(other.permission == Permission::Auto);
+    CHECK(other.permission == Permission::Auto && access_tools::review_when_done(other, box.home));
     keep::set_mode(other, keep::Mode::Ask);
     CHECK(other.permission == Permission::ReviewEdits);
+    access_tools::set_review_when_done(other, false);
+    CHECK(other.changes_mode == "keep" && other.permission == Permission::ReviewEdits);
     // The default comes from Settings.
     keep::save_defaults(box.home, {keep::Mode::Keep, true});
     Session fresh = store.create(box.project.string(), Permission::WorkspaceEdits);
     CHECK(keep::mode_of(fresh, box.home) == keep::Mode::Keep && keep::commits(fresh, box.home));
     // The CLI's /changes.
-    CHECK(keep::command("review", fresh, box.home) == "When Mason changes files: Review when done. Edits land, then you keep or undo each file." && fresh.changes_mode == "review");
+    CHECK(keep::command("review", fresh, box.home) == "Review changes when done: on. Edits land, then you keep or undo each file." && fresh.changes_mode == "review");
+    CHECK(fresh.permission == Permission::WorkspaceEdits);
+    CHECK(keep::command("keep", fresh, box.home).rfind("Review changes when done: off.", 0) == 0 && fresh.changes_mode == "keep");
+    CHECK(keep::command("", fresh, box.home).rfind("Review changes when done: off · Also commit after each run: on\n", 0) == 0);
     CHECK(keep::command("commit off", fresh, box.home) == "Also commit after each run: off." && !keep::commits(fresh, box.home));
     CHECK(keep::command("nonsense words here", fresh, box.home) == keep::kHelp);
     CHECK(keep::command("", session, box.home).find("Nothing is final until you commit.") != std::string::npos);

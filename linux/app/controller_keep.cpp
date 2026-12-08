@@ -16,6 +16,19 @@ mason::keep::Mode Controller::changes_mode() const {
     return current ? mason::keep::mode_of(*current, home_or_default(home())) : keep_defaults().mode;
 }
 
+bool Controller::review_when_done() const {
+    const Session* current = session();
+    return current ? access_tools::review_when_done(*current, home_or_default(home())) : keep_defaults().mode != mason::keep::Mode::Keep;
+}
+
+void Controller::set_review_when_done(bool on) {
+    const Session* current = session();
+    if (!current || running) return;
+    Session updated = *current;
+    access_tools::set_review_when_done(updated, on);
+    keep(updated);
+}
+
 bool Controller::commit_after_run() const {
     const Session* current = session();
     return current ? mason::keep::commits(*current, home_or_default(home())) : keep_defaults().commit;
