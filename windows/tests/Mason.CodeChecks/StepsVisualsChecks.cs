@@ -231,6 +231,24 @@ internal static class StepsVisualsChecks
         var columns = table.Columns(false, 80).ToArray();
         check(columns.Length == 5 && columns.All(l => !l.Contains('│')) && columns[2].Contains("$4,200"), "piped, a table prints as aligned columns without box rules");
         check(table.Columns(true, 80).Any(l => l.Contains('┌')), "on a terminal the columns get box rules");
+
+        // Table cells: inline Markdown is drawn (bold, italic, code, links), never shown as raw ** markers.
+        var spans = RichInline.Spans("**Temporary structures** hold *wet* concrete; see `forms.md` or [the guide](https://example.com/g).");
+        check(spans.Any(s => s is { Kind: RichInlineKind.Bold, Text: "Temporary structures" }) && spans.Any(s => s is { Kind: RichInlineKind.Italic, Text: "wet" })
+            && spans.Any(s => s is { Kind: RichInlineKind.Code, Text: "forms.md" }) && spans.Any(s => s is { Kind: RichInlineKind.Link, Text: "the guide", Url: "https://example.com/g" })
+            && !string.Concat(spans.Select(s => s.Text)).Contains('*'), "a table cell's bold, italic, code and link are read, without their markers");
+        check(RichInline.Spans("2 * 3 * 4 and snake_case_name").All(s => s.Kind == RichInlineKind.Plain), "a lone star or an underscore inside a word stays text");
+        check(RichInline.Spans("__Strong__")[0] is { Kind: RichInlineKind.Bold, Text: "Strong" } && RichInline.Spans("").Count == 1, "__bold__ is bold; an empty cell is one empty run");
+        var bolded = RichTables.Parse("| **Stage** | Cost |\n|---|---:|\n| **Temporary structures** | **$1,200** |\n| Forms, *reused* | $300 |");
+        check(bolded.Numeric(1) && bolded.Csv() == "Stage,Cost\r\nTemporary structures,\"$1,200\"\r\n\"Forms, reused\",$300\r\n"
+            && bolded.Markdown().Contains("**Temporary structures**"), "CSV drops the ** and * markers; Markdown keeps them; a bold number is still a number");
+        // Column widths: numbers keep their width, a short text column keeps its, the long one takes the rest and wraps.
+        var widths = RichTableLayout.Widths([180, 1400], [false, false], 700);
+        check(widths[0] == 180 && widths[1] == 520, $"a two-column text table fills the card: the short column keeps its width, the long one wraps in the rest ({widths[0]}, {widths[1]})");
+        var mixed = RichTableLayout.Widths([900, 90, 900], [false, true, false], 700);
+        check(mixed[1] == 90 && mixed[0] == 305 && mixed[2] == 305, $"numbers keep their width and two long text columns share the rest ({string.Join(", ", mixed)})");
+        check(RichTableLayout.Widths([100, 200], [false, true], 700).SequenceEqual([100.0, 200.0]), "a table that fits keeps its natural widths");
+        check(RichTableLayout.Widths([900, 900, 900, 900, 900, 900], new bool[6], 400).All(w => w == 140), "too many long columns stay readable and the table scrolls sideways");
     }
 
     static bool Write(string folder, string name, string text) { File.WriteAllText(Path.Combine(folder, name), text); return true; }

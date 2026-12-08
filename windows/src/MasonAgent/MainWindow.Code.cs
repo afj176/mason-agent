@@ -889,6 +889,9 @@ public sealed partial class MainWindow
             SetTab(changesTab,panelMode=="changes");SetTab(filesPanelTab,panelMode=="files");
             var selectedTab=session==null?null:(tabs.SelectedItem as TabViewItem)?.Tag as CodeTab??session.Tabs.FirstOrDefault(t=>t.Key==session.SelectedTab)??session.Tabs.FirstOrDefault();
             bool onPreview=panelMode=="tab"&&selectedTab?.Kind is "site" or "web" or "visual";SetTab(previewTab,onPreview);
+            // "Showing in Preview" follows the panel: none once it closes, switches tab or another session shows.
+            codePreviewShowing=()=>panelMode=="tab"&&viewer.Visibility==Visibility.Visible&&selectedTab?.Kind=="visual"&&viewerEntries.TryGetValue("visual:preview",out var shown)?shown.ShowingKey:null;
+            SyncPreviewMark();
             bool these=changesPanel.Scope==CodeChangeScope.ThisRun;undoAll.Content=these?"Undo these":"Undo all";keepAll.Content=these?"Keep these":"Keep all";
             int listedToGo=changesPanel.Listed.Count(c=>c.Decision==null&&!c.Restored);
             undoAll.Visibility=keepAll.Visibility=panelMode=="changes"&&toGo>0&&changesPanel.Scope!=CodeChangeScope.NotCommitted&&listedToGo>0?Visibility.Visible:Visibility.Collapsed;

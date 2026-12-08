@@ -35,6 +35,12 @@ public sealed partial class MainWindow
         foreach (var (markKey, weak) in previewMarks) if (weak.TryGetTarget(out var mark)) mark.Visibility = markKey == key ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    /// <summary>What Chat's and Code's Preview panels show right now (null when closed or showing something else).</summary>
+    Func<string?>? chatPreviewShowing, codePreviewShowing;
+
+    /// <summary>Marks only the block the visible page's Preview panel is actually showing; none when it is closed.</summary>
+    void SyncPreviewMark() => ShowingInPreview(currentRoute switch { "Chat" => chatPreviewShowing?.Invoke(), "Code" => codePreviewShowing?.Invoke(), _ => null });
+
     FrameworkElement PreviewMark(string key)
     {
         var mark = new TextBlock { Text = "Showing in Preview", FontSize = 12, Style = Token("MasonAccentText"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0), Visibility = key == previewShowing ? Visibility.Visible : Visibility.Collapsed };
@@ -150,38 +156,83 @@ public sealed partial class MainWindow
     /// <summary>A real table: header row, row lines, numbers right-aligned in tabular figures, up to <paramref name="max"/> rows.</summary>
     static FrameworkElement TableView(RichTable table, int max, Action<int>? sort = null, int sortedBy = -1, bool descending = false)
     {
-        var grid = new Grid { Padding = new Thickness(0, 0, 0, 2) };
+        // Cells wrap (never "…") and show their bold, italic, code and links; TablePanel shares the card's width.
         int columns = table.Header.Length;
-        for (int c = 0; c < columns; c++) grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto, MinWidth = 72 });
         var numeric = Enumerable.Range(0, columns).Select(table.Numeric).ToArray();
+        var panel = new TablePanel(numeric);
         var rows = table.Rows.Take(max).ToArray();
         for (int r = 0; r <= rows.Length; r++)
         {
-            grid.RowDefinitions.Add(new() { Height = GridLength.Auto });
             var line = new Border { BorderThickness = new Thickness(0, r == 0 ? 0 : 1, 0, 0), BorderBrush = Hex("8A837A", 64) };
             if (r == 0) line.Background = Hex("8A837A", 20);
-            Grid.SetRow(line, r); Grid.SetColumnSpan(line, columns); grid.Children.Add(line);
+            var cells = new FrameworkElement[columns];
             for (int c = 0; c < columns; c++)
             {
                 string value = r == 0 ? table.Header[c] : c < rows[r - 1].Length ? rows[r - 1][c] : "";
-                var text = new TextBlock { Text = value, FontSize = 13, Padding = new Thickness(12, 7, 12, 7), TextAlignment = numeric[c] ? TextAlignment.Right : TextAlignment.Left, IsTextSelectionEnabled = r > 0, MaxWidth = 360, TextTrimming = TextTrimming.CharacterEllipsis };
-                
+                var text = ChatInline(value, r == 0 ? 12.5 : 13);
+                text.LineHeight = (r == 0 ? 12.5 : 13) * 1.45; text.Padding = new Thickness(12, 7, 12, 7); text.IsTextSelectionEnabled = r > 0;
+                text.TextAlignment = numeric[c] ? TextAlignment.Right : TextAlignment.Left;
+                if (numeric[c]) text.TextWrapping = TextWrapping.NoWrap;
                 FrameworkElement cell = text;
                 if (r == 0)
                 {
-                    text.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold; text.FontSize = 12.5;
+                    text.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
                     if (sort != null)
                     {
-                        if (c == sortedBy) text.Text += descending ? " ↓" : " ↑";
-                        var column = c; var button = new Button { Content = text, Style = Token("MasonQuietButton"), Padding = new Thickness(0), CornerRadius = new CornerRadius(0), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = numeric[c] ? HorizontalAlignment.Right : HorizontalAlignment.Left };
-                        button.Click += (_, _) => sort(column); AutomationProperties.SetName(button, "Sort by " + value);
+                        if (c == sortedBy && text.Blocks.FirstOrDefault() is Paragraph paragraph) paragraph.Inlines.Add(new Run { Text = descending ? " ↓" : " ↑" });
+                        var column = c; var button = new Button { Content = text, Style = Token("MasonQuietButton"), Padding = new Thickness(0), CornerRadius = new CornerRadius(0), HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch, HorizontalContentAlignment = numeric[c] ? HorizontalAlignment.Right : HorizontalAlignment.Left, VerticalContentAlignment = VerticalAlignment.Top };
+                        button.Click += (_, _) => sort(column); AutomationProperties.SetName(button, "Sort by " + RichInline.Plain(value));
                         cell = button;
                     }
                 }
-                Grid.SetRow(cell, r); Grid.SetColumn(cell, c); grid.Children.Add(cell);
+                cells[c] = cell;
             }
+            panel.AddRow(line, cells);
         }
-        return new ScrollViewer { Content = grid, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled };
+        var scroller = new ScrollViewer { Content = panel, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled };
+        // The scroller offers endless width, so the panel is told the width the card really has.
+        scroller.SizeChanged += (_, e) => { if (Math.Abs(panel.Viewport - e.NewSize.Width) > .5) { panel.Viewport = e.NewSize.Width; panel.InvalidateMeasure(); } };
+        return scroller;
+    }
+
+    /// <summary>
+    /// Lays a reply table out (RichTableLayout): numbers keep their natural width, right-aligned and unwrapped; text
+    /// columns that fit keep theirs and the long ones share the rest of the card and wrap, so a two-column text table
+    /// fills the card. When even the narrowest text columns do not fit, the table scrolls sideways.
+    /// </summary>
+    sealed class TablePanel(bool[] numeric) : Panel
+    {
+        readonly List<(Border Line, FrameworkElement[] Cells)> rows = [];
+        double[] widths = [], heights = [];
+        public double Viewport = double.PositiveInfinity;
+        public void AddRow(Border line, FrameworkElement[] cells) { rows.Add((line, cells)); Children.Add(line); foreach (var cell in cells) Children.Add(cell); }
+
+        protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size available)
+        {
+            var natural = new double[numeric.Length];
+            var endless = new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity);
+            foreach (var (_, cells) in rows)
+                for (int c = 0; c < cells.Length; c++) { cells[c].Measure(endless); natural[c] = Math.Max(natural[c], cells[c].DesiredSize.Width); }
+            widths = RichTableLayout.Widths(natural, numeric, double.IsFinite(available.Width) ? available.Width : Viewport);
+            heights = new double[rows.Count];
+            for (int r = 0; r < rows.Count; r++)
+                for (int c = 0; c < rows[r].Cells.Length; c++) { rows[r].Cells[c].Measure(new(widths[c], double.PositiveInfinity)); heights[r] = Math.Max(heights[r], rows[r].Cells[c].DesiredSize.Height); }
+            for (int r = 0; r < rows.Count; r++) rows[r].Line.Measure(new(widths.Sum(), heights[r]));
+            return new(widths.Sum(), heights.Sum() + 2);
+        }
+
+        protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size final)
+        {
+            double y = 0, total = widths.Sum();
+            for (int r = 0; r < rows.Count && r < heights.Length; r++)
+            {
+                rows[r].Line.Arrange(new(0, y, total, heights[r]));
+                double x = 0;
+                for (int c = 0; c < rows[r].Cells.Length && c < widths.Length; c++) { rows[r].Cells[c].Arrange(new(x, y, widths[c], heights[r])); x += widths[c]; }
+                y += heights[r];
+            }
+            return final;
+        }
     }
 
     FrameworkElement TableBlock(string markdown, Action<ChatArtifact>? preview)

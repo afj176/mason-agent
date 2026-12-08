@@ -48,20 +48,22 @@ public sealed partial class MainWindow
             }
             paragraph.Inlines.Add(new Run { Text = value[start..] }); return view;
         }
-        int offset = 0;
-        foreach (Match match in Regex.Matches(value, @"(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?://[^\s)]+\))", RegexOptions.None, TimeSpan.FromSeconds(1)))
+        // Bold, italic, inline code and links (RichInline), the same in paragraphs, lists and table cells.
+        foreach (var span in Mason.Code.RichInline.Spans(value))
         {
-            if (match.Index > offset) paragraph.Inlines.Add(new Run { Text = value[offset..match.Index] });
-            string token = match.Value;
-            if (token.StartsWith("**")) { var bold = new Bold(); bold.Inlines.Add(new Run { Text = token[2..^2] }); paragraph.Inlines.Add(bold); }
-            else if (token.StartsWith('`')) paragraph.Inlines.Add(new Run { Text = token[1..^1], FontFamily = new FontFamily("Cascadia Code, Consolas") });
-            else
+            switch (span.Kind)
             {
-                int end = token.IndexOf("](", StringComparison.Ordinal); var link = new Hyperlink { NavigateUri = new Uri(token[(end + 2)..^1]) }; link.Inlines.Add(new Run { Text = token[1..end] }); paragraph.Inlines.Add(link);
+                case Mason.Code.RichInlineKind.Bold: { var bold = new Bold(); bold.Inlines.Add(new Run { Text = span.Text }); paragraph.Inlines.Add(bold); break; }
+                case Mason.Code.RichInlineKind.Italic: { var italic = new Italic(); italic.Inlines.Add(new Run { Text = span.Text }); paragraph.Inlines.Add(italic); break; }
+                case Mason.Code.RichInlineKind.Code: paragraph.Inlines.Add(new Run { Text = span.Text, FontFamily = new FontFamily("Cascadia Code, Consolas") }); break;
+                case Mason.Code.RichInlineKind.Link when Uri.TryCreate(span.Url, UriKind.Absolute, out var uri):
+                {
+                    var link = new Hyperlink { NavigateUri = uri }; link.Inlines.Add(new Run { Text = span.Text }); paragraph.Inlines.Add(link); break;
+                }
+                default: paragraph.Inlines.Add(new Run { Text = span.Text }); break;
             }
-            offset = match.Index + match.Length;
         }
-        paragraph.Inlines.Add(new Run { Text = value[offset..] }); return view;
+        return view;
     }
     FrameworkElement ChatMarkdown(string markdown, Action<ChatArtifact>? preview = null, string? workspace = null, Action<string, int?>? openFile = null)
     {

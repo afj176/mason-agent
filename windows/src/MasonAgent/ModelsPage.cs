@@ -122,6 +122,65 @@ public static class ModelsPage
         "Needs attention" => ["Retry", "Cancel"],
         _ => ["Pause", "Cancel"]
     };
+    /// <summary>The downloads the header's Downloads button lists: everything not cancelled, with a finished one only for
+    /// the minute after it finished (then it lives in the Library).</summary>
+    public static ModelDownload[] DownloadsShown(IEnumerable<ModelDownload> jobs, DateTimeOffset now) =>
+        jobs.Where(j => j.State != "Cancelled" && (j.State != "Ready in library" || j.Completed is { } done && now - done <= TimeSpan.FromMinutes(1))).ToArray();
+    /// <summary>The Downloads button's words when no download is running, the first that applies:
+    /// "Downloads · 1 needs attention" / "2 need attention", "Downloads · 1 paused", "Ready · Qwen3-8B-GGUF". Null while one runs (the button shows the progress chip)
+    /// or when there is nothing to show.</summary>
+    public static string? DownloadsLabel(IReadOnlyCollection<ModelDownload> shown)
+    {
+        if (shown.Count == 0 || shown.Any(j => j.Active || j.State == "Queued")) return null;
+        int paused = shown.Count(j => j.State == "Paused"), failed = shown.Count(j => j.State == "Needs attention");
+        // Running first (the chip), then needs attention, then paused, then Ready — the same order on every platform.
+        if (failed > 0) return "Downloads · " + failed.ToString(CultureInfo.InvariantCulture) + (failed == 1 ? " needs attention" : " need attention");
+        if (paused > 0) return "Downloads · " + paused.ToString(CultureInfo.InvariantCulture) + " paused";
+        return shown.LastOrDefault(j => j.State == "Ready in library") is { } ready ? "Ready · " + ready.Name : null;
+    }
+    /// <summary>Discover's "On this PC" cell for a file in the download queue: "Downloading · 42%", "Paused",
+    /// "Needs attention", "Waiting to download". Null when it is not in the queue (or already finished).</summary>
+    public static string? QueueCell(ModelDownload? job) => job?.State switch
+    {
+        "Downloading" or "Verifying files" => "Downloading · " + job.Percent.ToString("0", CultureInfo.InvariantCulture) + "%",
+        "Pausing" or "Paused" => "Paused",
+        "Needs attention" => "Needs attention",
+        "Queued" => "Waiting to download",
+        _ => null
+    };
+
+    // ---- Discover's file table (M4) -------------------------------------------------------------------------------
+
+    static readonly Regex Precision = new(@"(?<![A-Z0-9])(BF16|F16|F32)(?![A-Z0-9])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    /// <summary>Files that are not models of their own: projectors (mmproj-, added by the picture-reader box), multi-token
+    /// prediction heads (mtp-) and importance matrices (imatrix).</summary>
+    public static bool Companion(string fileName) => fileName.Contains("mmproj", StringComparison.OrdinalIgnoreCase)
+        || fileName.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase) || fileName.Contains("imatrix", StringComparison.OrdinalIgnoreCase);
+    /// <summary>
+    /// Discover's file table: one row per quant of the repository, at the top level or in a folder, a split file as one
+    /// row. Projectors, prediction heads and importance matrices are never rows. With <paramref name="reader"/> each row
+    /// that has a projector carries it ("+ vision"); without, the same row is offered without it. Labels are the quant
+    /// ("Q4_K_M", "BF16"), keeping the file's "UD-" when two rows would otherwise read the same.
+    /// </summary>
+    public static (string Label, HubVariant Variant)[] DiscoverRows(IEnumerable<HubVariant> variants, bool reader)
+    {
+        var rows = new List<HubVariant>();
+        foreach (var v in variants.Where(v => v.Format == "GGUF" && v.Files.Length > 0))
+        {
+            if (Companion(Path.GetFileName(v.Files[0].Path))) continue;
+            bool vision = v.Name.EndsWith(" + vision", StringComparison.Ordinal);
+            rows.Add(vision && !reader ? v with { Name = v.Name[..^9], Files = v.Files.Where(f => !Companion(Path.GetFileName(f.Path))).ToArray(), Role = AgentRole.Implementer } : v);
+        }
+        static string Base(HubVariant v) => Regex.Replace(Path.GetFileNameWithoutExtension(v.Files[0].Path), @"-\d{5}-of-\d{5}$", "", RegexOptions.IgnoreCase);
+        static string Short(HubVariant v) { var name = Base(v); return QuickSetup.Quant(name) is { Length: > 0 } q ? q : Precision.Match(name) is { Success: true } p ? p.Value.ToUpperInvariant() : name; }
+        static string Long(HubVariant v) { var name = Base(v); var ud = Regex.Match(name, @"(?<![A-Z0-9])UD-", RegexOptions.IgnoreCase).Success; return ud ? "UD-" + Short(v) : Short(v); }
+        var labels = rows.Select(Short).ToArray();
+        return rows.Select((v, i) => (labels.Count(l => l == labels[i]) > 1 ? Long(v) : labels[i], v)).OrderBy(r => r.v.Bytes).ToArray();
+    }
+    /// <summary>The picture reader's size (the projector a "+ vision" row adds), or 0 when the repository has none.</summary>
+    public static long ReaderSize(IEnumerable<HubVariant> variants) =>
+        variants.FirstOrDefault(v => v.Name.EndsWith(" + vision", StringComparison.Ordinal))?.Files.Where(f => Path.GetFileName(f.Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)).Sum(f => f.Size) ?? 0;
+
     /// <summary>A download can be paused or resumed by name: its repository, its name, or any part of either.</summary>
     public static bool DownloadNamed(string repository, string variant, string query) =>
         query.Length == 0 || repository.Contains(query, StringComparison.OrdinalIgnoreCase) || variant.Contains(query, StringComparison.OrdinalIgnoreCase);

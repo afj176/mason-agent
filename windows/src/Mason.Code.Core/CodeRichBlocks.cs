@@ -26,10 +26,10 @@ public sealed record RichTable(string[] Header, string[][] Rows)
         return text.ToString();
     }
 
-    /// <summary>The table as CSV (Shift+Copy).</summary>
+    /// <summary>The table as CSV (Shift+Copy), cells as plain text: no ** or ` markers.</summary>
     public string Csv()
     {
-        static string Cell(string value) => value.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + value.Replace("\"", "\"\"") + "\"" : value;
+        static string Cell(string value) { value = RichInline.Plain(value); return value.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + value.Replace("\"", "\"\"") + "\"" : value; }
         var text = new StringBuilder();
         text.Append(string.Join(",", Header.Select(Cell))).Append("\r\n");
         foreach (var row in Rows) text.Append(string.Join(",", Header.Select((_, i) => Cell(i < row.Length ? row[i] : "")))).Append("\r\n");
@@ -53,6 +53,63 @@ public sealed record RichTable(string[] Header, string[][] Rows)
         yield return rules ? Rule('├', '┼', '┤') : string.Join("  ", widths.Select(w => new string('─', w)));
         foreach (var row in Rows) yield return Line(row);
         if (rules) yield return Rule('└', '┴', '┘');
+    }
+}
+
+public enum RichInlineKind { Plain, Bold, Italic, Code, Link }
+
+/// <summary>One run of a line of Markdown text: plain, **bold**, *italic*, `code` or a [link](https://…).</summary>
+public sealed record RichInlineSpan(RichInlineKind Kind, string Text, string? Url = null);
+
+/// <summary>Inline Markdown as replies use it in paragraphs, lists and table cells.</summary>
+public static class RichInline
+{
+    static readonly Regex Token = new(@"(\*\*(?!\s)[^*]+?\*\*|__(?!\s)[^_]+?__|`[^`]+`|\[[^\]]+\]\(https?://[^\s)]+\)|(?<![\w*])\*(?![\s*])[^*\n]+?(?<!\s)\*(?![\w*])|(?<![\w_])_(?![\s_])[^_\n]+?(?<!\s)_(?![\w_]))", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    public static IReadOnlyList<RichInlineSpan> Spans(string value)
+    {
+        var spans = new List<RichInlineSpan>();
+        int offset = 0;
+        foreach (Match match in Token.Matches(value))
+        {
+            if (match.Index > offset) spans.Add(new(RichInlineKind.Plain, value[offset..match.Index]));
+            string token = match.Value;
+            if (token.StartsWith("**", StringComparison.Ordinal) || token.StartsWith("__", StringComparison.Ordinal)) spans.Add(new(RichInlineKind.Bold, token[2..^2]));
+            else if (token[0] == '`') spans.Add(new(RichInlineKind.Code, token[1..^1]));
+            else if (token[0] == '[') { int end = token.IndexOf("](", StringComparison.Ordinal); spans.Add(new(RichInlineKind.Link, token[1..end], token[(end + 2)..^1])); }
+            else spans.Add(new(RichInlineKind.Italic, token[1..^1]));
+            offset = match.Index + match.Length;
+        }
+        if (offset < value.Length || spans.Count == 0) spans.Add(new(RichInlineKind.Plain, value[offset..]));
+        return spans;
+    }
+
+    /// <summary>The text without its Markdown markers (links keep their words).</summary>
+    public static string Plain(string value) => string.Concat(Spans(value).Select(s => s.Text));
+}
+
+/// <summary>How a reply table shares the card's width between its columns.</summary>
+public static class RichTableLayout
+{
+    /// <summary>
+    /// Column widths for <paramref name="room"/>: everything keeps its natural width when the table fits. Otherwise
+    /// numbers keep theirs and text columns share the rest: one that needs less than an even share keeps its width,
+    /// the long ones split what is left and wrap (never narrower than <paramref name="minText"/>).
+    /// </summary>
+    public static double[] Widths(double[] natural, bool[] numeric, double room, double minWidth = 72, double minText = 140)
+    {
+        var widths = natural.Select(w => Math.Max(minWidth, Math.Ceiling(w))).ToArray();
+        if (!double.IsFinite(room) || room <= 0 || widths.Sum() <= room) return widths;
+        var text = Enumerable.Range(0, widths.Length).Where(c => !numeric[c]).OrderBy(c => widths[c]).ToList();
+        double left = room - Enumerable.Range(0, widths.Length).Where(c => numeric[c]).Sum(c => widths[c]);
+        while (text.Count > 0)
+        {
+            double share = left / text.Count;
+            if (widths[text[0]] <= share) { left -= widths[text[0]]; text.RemoveAt(0); continue; }
+            foreach (var c in text) widths[c] = Math.Max(Math.Min(widths[c], minText), Math.Floor(share));
+            break;
+        }
+        return widths;
     }
 }
 

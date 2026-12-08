@@ -103,6 +103,28 @@ internal static class ModelDownloadChecks
         HubClient Hub() => new(() => "", new ToStub(stub.Port));
         int scenario = 0;
 
+        // ---- a finished download whose model was deleted is forgotten, not "Needs attention" ------------------------
+        {
+            var data = Path.Combine(area, "data-deleted"); var storage = Path.Combine(data, "Models"); Directory.CreateDirectory(storage);
+            ModelDownload Saved(string state, string detail, string name) => new() { Repository = "owner/" + name, Revision = new string('a', 40), Variant = name + ".gguf", StorageRoot = storage, State = state, Detail = detail, Files = [file], Completed = DateTimeOffset.UtcNow.AddDays(-2) };
+            var deleted = Saved("Ready in library", "All selected files verified. Model has not been started.", "deleted");
+            var earlier = Saved("Needs attention", "Published files are missing or changed. Check the destination drive; retry verifies retained files without overwriting published models.", "earlier");
+            var failed = Saved("Needs attention", "Hugging Face stopped answering. Partial files retained.", "failed");
+            var kept = Saved("Ready in library", "All selected files verified. Model has not been started.", "kept");
+            Directory.CreateDirectory(kept.Folder); File.WriteAllBytes(Path.Combine(kept.Folder, file.Path), content);
+            File.WriteAllText(Path.Combine(data, "model-downloads.json"), JsonSerializer.Serialize(new[] { deleted, earlier, failed, kept }));
+            using var hub = Hub();
+            await using (var queue = new ModelDownloads(data, hub))
+            {
+                var left = queue.Snapshot();
+                check(left.All(j => j.Id != deleted.Id && j.Id != earlier.Id), "a finished download whose files were deleted leaves the queue (also one an earlier release marked Needs attention)");
+                check(left.Any(j => j.Id == failed.Id && j.State == "Needs attention") && left.Any(j => j.Id == kept.Id && j.State == "Ready in library"), "a failed transfer still needs attention and a model still on disk stays ready");
+                check(!File.ReadAllText(Path.Combine(data, "model-downloads.json")).Contains(deleted.Id.ToString()), "the forgotten download is saved as gone");
+                File.Delete(Path.Combine(kept.Folder, file.Path)); Directory.Delete(kept.Folder);
+                check(queue.ForgetDeleted() == 1 && queue.Snapshot().All(j => j.Id != kept.Id) && queue.Snapshot().Any(j => j.Id == failed.Id), "deleting a model from the library forgets its download; failed ones stay");
+            }
+        }
+
         // Starts a download in its own data folder, stops the stub after 1 MB, pauses, and quits (disposes the queue):
         // what is left is a paused download with a 1 MB partial and its saved state.
         async Task<(string Data, string Storage, Guid Id)> PausedHalfway()

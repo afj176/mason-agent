@@ -256,6 +256,8 @@ public sealed class HubClient : IDisposable
         {
             string folder = weights.Path.Contains('/') ? weights.Path[..weights.Path.LastIndexOf('/')] : "";
             var near = projectors.Where(p => (p.Path.Contains('/') ? p.Path[..p.Path.LastIndexOf('/')] : "") == folder).ToArray();
+            // Weights in a folder (unsloth's BF16/) use the projector at the top of the repository when their folder has none.
+            if (near.Length == 0) near = projectors.Where(p => !p.Path.Contains('/')).ToArray();
             return near.FirstOrDefault(p => System.IO.Path.GetFileName(p.Path).Equals("mmproj-" + System.IO.Path.GetFileName(weights.Path), StringComparison.OrdinalIgnoreCase))
                 ?? new[] { "F16", "BF16", "F32" }.Select(precision => near.FirstOrDefault(p => System.IO.Path.GetFileNameWithoutExtension(p.Path).EndsWith("-" + precision, StringComparison.OrdinalIgnoreCase))).OfType<HubFile>().FirstOrDefault()
                 ?? near.OrderBy(p => p.Size).FirstOrDefault();
@@ -265,7 +267,8 @@ public sealed class HubClient : IDisposable
             var ordered=group.OrderBy(f=>f.Path,StringComparer.Ordinal).ToArray(); var split=Regex.Match(ordered[0].Path,@"-(\d{5})-of-(\d{5})\.gguf$",RegexOptions.IgnoreCase);
             if(split.Success && (int.Parse(split.Groups[2].Value)!=ordered.Length || ordered.Where((f,i)=>!f.Path.EndsWith($"-{i+1:00000}-of-{ordered.Length:00000}.gguf",StringComparison.OrdinalIgnoreCase)).Any())) continue;
             var role = ModelCompatibility.ClassifyGguf(null, System.IO.Path.GetFileName(ordered[0].Path));
-            var projector = role is AgentRole.Implementer ? Projector(ordered[0]) : null;
+            // Prediction heads (mtp-) and importance matrices ride beside a model; they never carry a projector.
+            var projector = role is AgentRole.Implementer && !ModelsPage.Companion(System.IO.Path.GetFileName(ordered[0].Path)) ? Projector(ordered[0]) : null;
             string note = role switch
             {
                 AgentRole.Projector => "Vision companion file. It is bundled with each chat variant; download it alone only to add vision to weights you already have.",

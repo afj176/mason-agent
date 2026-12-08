@@ -122,8 +122,11 @@ public sealed partial class MainWindow
         var previewNote = Text("", 12); previewNote.Opacity = .7;
         IDisposable? previewResource = null; int previewGeneration = 0; bool loading = false, refreshingHistory = false, busy = false, followTail = true, configuringPreview = false;
         Guid? editing = null; string? forcedPanel = null; bool referenceOpen = false; CancellationTokenSource? previewCancel = null;
+        // The reply block Preview draws now; a block says "Showing in Preview" only while the panel is open on it.
+        string? previewDrawn = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
         Grid libraryPanel = null!, previewPanel = null!;
+        chatPreviewShowing = () => previewPanel?.Visibility == Visibility.Visible ? previewDrawn : null;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
         void Save()
         {
@@ -378,7 +381,7 @@ public sealed partial class MainWindow
             var list = ChatContent.Artifacts(conversation); artifacts.ItemsSource = list;
             artifacts.SelectedItem = list.FirstOrDefault(a => a.Attachment?.Id == previous?.Attachment?.Id && a.Name == previous?.Name && a.Content == previous?.Content) ?? list.LastOrDefault();
             artifacts.Visibility = previewMode.Visibility = list.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-            if (list.Count == 0) { previewNote.Text = ""; previewHost.Content = Scroller(Stack(Text("Preview", 18), Muted("Open an attachment, a table, a chart, or a message to view it alongside your conversation.", 14))); previewMode.ItemsSource = null; }
+            if (list.Count == 0) { previewDrawn = null; SyncPreviewMark(); previewNote.Text = ""; previewHost.Content = Scroller(Stack(Text("Preview", 18), Muted("Open an attachment, a table, a chart, or a message to view it alongside your conversation.", 14))); previewMode.ItemsSource = null; }
         }
         void RenderDraft()
         {
@@ -559,6 +562,7 @@ public sealed partial class MainWindow
             layout.ColumnDefinitions[2].Width = new GridLength(showPreview ? Math.Clamp(width * .27, 300, 420) : 0);
             ToolTipService.SetToolTip(libraryToggle, showLibrary ? "Collapse conversation library" : "Show conversation library");
             ToolTipService.SetToolTip(previewToggle, showPreview ? "Close Preview" : "Show Preview");
+            SyncPreviewMark();
         }
         layout.SizeChanged += (_, _) => Arrange();
         artifacts.SelectionChanged += async (_, _) =>
@@ -577,14 +581,16 @@ public sealed partial class MainWindow
         {
             if (!layout.IsLoaded || layout.Visibility != Visibility.Visible) return;
             int generation = ++previewGeneration; previewResource?.Dispose(); previewResource = null;
-            if (artifacts.SelectedItem is not ChatArtifact artifact) return;
+            previewDrawn = null;
+            if (artifacts.SelectedItem is not ChatArtifact artifact) { SyncPreviewMark(); return; }
             string mode = previewMode.SelectedItem as string ?? "Preview";
             previewNote.Text = artifact.Attachment is { Sendable: false } ? "Preview only · not sent to this text model" : "";
             try
             {
                 // HTML is only ever shown as source, with the option to open it in the browser.
                 // Charts, diagrams, tables and pages from replies draw the same way as in Code's Preview (rich-replies.md §6).
-                if (artifact.Kind == "html" || artifact.Attachment == null && artifact.Kind is "chart" or "diagram" or "table") { previewNote.Text = ""; previewCancel?.Cancel(); previewCancel = new(); previewHost.Content = VisualPreview(artifact.Kind, PreviewTitle(artifact), artifact.Content, previewCancel.Token); ShowingInPreview(BlockKey(artifact.Kind, artifact.Content)); return; }
+                if (artifact.Kind == "html" || artifact.Attachment == null && artifact.Kind is "chart" or "diagram" or "table") { previewNote.Text = ""; previewCancel?.Cancel(); previewCancel = new(); previewHost.Content = VisualPreview(artifact.Kind, PreviewTitle(artifact), artifact.Content, previewCancel.Token); previewDrawn = BlockKey(artifact.Kind, artifact.Content); SyncPreviewMark(); return; }
+                SyncPreviewMark();
                 if (mode == "Source" && artifact.Attachment?.Kind is not ("image" or "pdf")) { previewHost.Content = Scroller(ChatInline(artifact.Content, 14, true)); return; }
                 if (artifact.Kind == "image" && artifact.Attachment != null)
                 {
@@ -859,6 +865,20 @@ public sealed partial class MainWindow
         state.MaxLines = 2; state.TextTrimming = TextTrimming.CharacterEllipsis; state.Style = Token("MasonCaptionTertiary"); state.FontSize = 11;
         void ShowState() { ToolTipService.SetToolTip(state, state.Text); state.Visibility = state.Text.StartsWith("Ready ·", StringComparison.Ordinal) || state.Text.StartsWith("Messages and conversation history", StringComparison.Ordinal) || state.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible; }
         state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => ShowState()); ShowState();
+        // Design review only (MASON_UI_CAPTURE, a throwaway MASON_DATA_HOME): a reply with a table of bold cells and long
+        // sentences, so wrapping cells and inline Markdown in tables are captured. Not saved.
+        if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
+            extraCaptures.Add(("chat-table", () =>
+            {
+                Navigate("Chat");
+                const string sample = "Here is how the site costs break down:\n\n| Item | What it covers | Cost |\n| --- | --- | ---: |\n| **Temporary structures** | Scaffolding, *shoring* and safety barriers that stay up while the frame is poured, then come down before finishing work starts. | **$12,400** |\n| Formwork | Reusable plywood forms for the slab edges and the two stair cores; `forms.md` lists the sizes. | $8,950 |\n| Site services | Water, power and the site office for the 14 weeks the crew is on site, including the weekly cleaning. | $3,200 |\n\nThe **temporary structures** line is the one to watch: it grows with every week the frame runs late.";
+                if (!conversation.Turns.Any(t => t.Text == sample))
+                {
+                    conversation.Turns.Add(new ChatTurn { Text = "Break down the site costs for me" });
+                    conversation.Turns.Add(new ChatTurn { Role = "assistant", Text = sample, Model = "capture" });
+                }
+                RenderTranscript();
+            }));
         attachmentHint.Style = Token("MasonCaptionTertiary"); attachmentHint.FontSize = 11;
         attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => attachmentHint.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);

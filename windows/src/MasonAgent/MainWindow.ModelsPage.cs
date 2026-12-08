@@ -72,6 +72,9 @@ public sealed partial class MainWindow
         var bodyScroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(32, 24, 32, 24) };
         var tabRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 22 };
         var chipHost = new ContentControl { VerticalAlignment = VerticalAlignment.Center };
+        var downloadsList = new StackPanel { Spacing = 14, Width = 400 };
+        var downloadsFlyout = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight, Content = downloadsList };
+        var downloadsButton = new Button { Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(14), Flyout = downloadsFlyout };
         var overlay = new Grid { Visibility = Visibility.Collapsed };
         var title = Txt("Models", 20, strong: true);
         var headerGrid = Columns("auto auto *  auto", 28, title, tabRow, new Border(), chipHost);
@@ -113,18 +116,51 @@ public sealed partial class MainWindow
                 button.Click += (_, _) => { tab = at; Show(); };
                 tabRow.Children.Add(button);
             }
-            // The chip follows the running download, else a paused one, so a paused download can be resumed from any tab.
-            var all = modelDownloads?.Snapshot() ?? [];
-            var job = all.FirstOrDefault(j => j.Active || j.State == "Queued") ?? all.LastOrDefault(j => j.State == "Paused");
-            if (job == null) { chipHost.Content = null; return; }
-            var bar = Meter(job.Percent / 100, job.State == "Paused" ? Ink.Faint : Ink.Accent, 4); bar.Width = 44;
-            var chip = new Button { Content = Across(8, bar, Txt(ModelsPage.DownloadChip(job.Name, job.State, job.Percent), 12, Ink.Muted)), Height = 28, MinHeight = 28, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(14) };
-            chip.Click += (_, _) => { tab = 3; Show(); };
-            var id = job.Id; var word = ModelsPage.DownloadActions(job.State).FirstOrDefault() ?? "";
-            var toggle = Link(word, () => { try { if (word == "Pause") modelDownloads!.Pause(id); else modelDownloads!.Resume(id); } catch (InvalidOperationException) { } Show(); });
-            toggle.IsEnabled = job.State != "Pausing"; toggle.VerticalAlignment = VerticalAlignment.Center;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, word + " the download of " + job.Name);
-            chipHost.Content = Across(4, chip, toggle);
+            DownloadsButton();
+        }
+        // models-page.md frame: the header's Downloads button, on every tab, while any download exists. While one runs it
+        // is the progress chip; otherwise it says what waits ("Downloads · 2 paused", "Ready · <name>"). It opens the
+        // Downloads flyout, which lists every download with its own actions.
+        ModelDownload[] Queue() => downloadsPreview ?? modelDownloads?.Snapshot() ?? [];
+        void DownloadsButton()
+        {
+            var shown = ModelsPage.DownloadsShown(Queue(), DateTimeOffset.UtcNow);
+            if (shown.Length == 0) { chipHost.Content = null; downloadsFlyout.Hide(); return; }
+            if (ModelsPage.DownloadsLabel(shown) is { } words) downloadsButton.Content = Txt(words, 12, Ink.Muted);
+            else
+            {
+                var job = shown.First(j => j.Active || j.State == "Queued");
+                var bar = Meter(job.Percent / 100, Ink.Accent, 4); bar.Width = 44;
+                downloadsButton.Content = Across(8, bar, Txt(ModelsPage.DownloadChip(job.Name, job.State, job.Percent) + (shown.Length > 1 ? " · +" + (shown.Length - 1).ToString(CultureInfo.InvariantCulture) + " more" : ""), 12, Ink.Muted));
+            }
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(downloadsButton, "Downloads");
+            chipHost.Content = downloadsButton;
+            if (downloadsFlyout.IsOpen) DownloadsList();
+        }
+        void DownloadsList()
+        {
+            downloadsList.Children.Clear();
+            downloadsList.Children.Add(Txt("Downloads", 14, strong: true));
+            var shown = ModelsPage.DownloadsShown(Queue(), DateTimeOffset.UtcNow);
+            if (shown.Length == 0) downloadsList.Children.Add(Txt("Nothing is downloading.", 12, Ink.Muted));
+            foreach (var j in shown)
+            {
+                var id = j.Id;
+                // Pause or Resume (Retry after a failure) and Cancel as links; a finished one offers Ready · Use for a minute.
+                var actions = Across(12);
+                if (j.State == "Ready in library") actions.Children.Add(Act("Ready · Use", () => { downloadsFlyout.Hide(); var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase) && x.Task == "Chat") ?? h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true, 26));
+                foreach (var word in ModelsPage.DownloadActions(j.State))
+                {
+                    var w = word;
+                    var link = Link(w, () => { try { if (w == "Pause") modelDownloads!.Pause(id); else if (w == "Cancel") modelDownloads!.Pause(id, true); else modelDownloads!.Resume(id); } catch (InvalidOperationException) { } DownloadsButton(); Show(); });
+                    link.IsEnabled = j.State != "Pausing"; link.Padding = new Thickness(0);
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link, w + " the download of " + j.Name);
+                    actions.Children.Add(link);
+                }
+                var name = Txt(j.Name + " " + QuickSetup.Quant(j.Variant), 12, strong: true); name.TextTrimming = TextTrimming.CharacterEllipsis;
+                downloadsList.Children.Add(Down(6, Columns("* auto", 12, name, actions), Meter(j.Percent / 100, j.State == "Downloading" ? Ink.Accent : j.State == "Ready in library" ? Ink.Good : Ink.Faint),
+                    Txt(j.State == "Ready in library" ? "In the library · " + ModelsPage.Size(j.Total) : ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond), 12, Ink.Muted)));
+            }
         }
         void Show()
         {
@@ -152,13 +188,26 @@ public sealed partial class MainWindow
                     new PreviewHost(), "", new ModelLaunchOptions(16384).With(ThinkingMode.Planning));
                 Navigate("Models and connections"); selectModelsTab(0);
             }));
-        // Design review only: Discover scrolled down to its downloads strip, below the file table.
+        // Design review only: Discover on a repository with many quants (read from Hugging Face while the earlier screens
+        // are captured), with stand-in downloads in the queue, and the header's Downloads flyout open. Nothing downloads.
         if (Environment.GetEnvironmentVariable("MASON_UI_CAPTURE") is { Length: > 0 })
-            extraCaptures.Add(("models-discover-downloads", () =>
+        {
+            const string Sample = "unsloth/Qwen3.8-27B-GGUF";
+            if (modelHub != null) _ = PrefetchSample();
+            async Task PrefetchSample() { discoverQuery = "Qwen3.8-27B"; discoverJob = 3; await Search(); discoverSelected = Sample; discoverRepo = null; await Inspect(Sample); }
+            ModelDownload Stand(string quant, long size, string state, double share, double rate = 0) => new()
             {
-                Navigate("Models and connections"); selectModelsTab(3);
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { bodyScroll.UpdateLayout(); bodyScroll.ChangeView(null, bodyScroll.ScrollableHeight, null, true); });
+                Repository = Sample, Variant = "Qwen3.8-27B-UD-" + quant + ".gguf", State = state, Received = (long)(size * share), BytesPerSecond = rate,
+                Completed = state == "Ready in library" ? DateTimeOffset.UtcNow.AddHours(1) : null, Files = [new("Qwen3.8-27B-UD-" + quant + ".gguf", size, new string('0', 64), true)]
+            };
+            ModelDownload[] Stands() => [Stand("Q4_K_XL", 17659407264, "Downloading", .42, 48L << 20), Stand("Q6_K", 21980441504, "Paused", .18), Stand("Q5_K_M", 19870878624, "Needs attention", .73), Stand("Q4_K_M", 16564259744, "Ready in library", 1)];
+            extraCaptures.Add(("models-discover-quants", () => { downloadsPreview = Stands(); Navigate("Models and connections"); selectModelsTab(3); }));
+            extraCaptures.Add(("models-downloads", () =>
+            {
+                downloadsPreview = Stands(); Navigate("Models and connections"); selectModelsTab(3);
+                DownloadsList(); downloadsFlyout.ShowAt(downloadsButton); captureFlyout = (downloadsList, downloadsFlyout);
             }));
+        }
 
         // ---- shared rows ------------------------------------------------------------------------------------------
         FrameworkElement Section(string heading, string? caption, UIElement content, UIElement? right = null)
@@ -603,6 +652,8 @@ public sealed partial class MainWindow
             var ask = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = $"Delete {ModelsPage.Name(m)}?", Content = new TextBlock { Text = $"This deletes {folder} and its files ({ModelsPage.Size(m.Bytes)}). It can't be undone.", TextWrapping = TextWrapping.Wrap }, PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close };
             if (await ask.ShowAsync() != ContentDialogResult.Primary) return;
             try { Directory.Delete(folder, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Say("Delete", e.Message); return; }
+            // The model is gone, so its finished download is too: it never comes back as a download to retry.
+            try { modelDownloads?.ForgetDeleted(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             await h.Scan(); Show();
         }
 
@@ -656,68 +707,40 @@ public sealed partial class MainWindow
                 if (discoverRepo == null || discoverRepo.Id != chosen.Id) panel.Children.Add(Txt("Reading the files…", 13, Ink.Muted));
                 else
                 {
-                    var variants = discoverRepo.Variants.Where(v => v.Format == "GGUF" && !Path.GetFileName(v.Files[0].Path).Contains("mmproj", StringComparison.OrdinalIgnoreCase)).ToArray();
-                    bool hasReader = variants.Any(v => v.Name.EndsWith(" + vision", StringComparison.Ordinal));
-                    if (hasReader)
+                    // Every quant of the repository, top level and folders; projectors come with the picture-reader box,
+                    // prediction heads (mtp-) and importance matrices are never rows (ModelsPage.DiscoverRows).
+                    var readerSize = ModelsPage.ReaderSize(discoverRepo.Variants);
+                    if (readerSize > 0)
                     {
-                        var withReader = variants.FirstOrDefault(v => v.Name.EndsWith(" + vision", StringComparison.Ordinal)); var plain = variants.FirstOrDefault(v => v.Name == withReader?.Name[..^9]);
-                        var extra = withReader != null && plain != null ? withReader.Bytes - plain.Bytes : 0;
-                        var check = new CheckBox { IsChecked = discoverReader, Content = $"Include the picture reader{(extra > 0 ? " (+" + ModelsPage.Size(extra) + ")" : "")} so it can also look at pages", FontSize = 12 };
+                        var check = new CheckBox { IsChecked = discoverReader, Content = $"Include the picture reader (+{ModelsPage.Size(readerSize)}) so it can also look at pages", FontSize = 12 };
                         check.Checked += (_, _) => { discoverReader = true; Show(); }; check.Unchecked += (_, _) => { discoverReader = false; Show(); };
                         panel.Children.Add(check);
-                        variants = variants.Where(v => v.Name.EndsWith(" + vision", StringComparison.Ordinal) == discoverReader).ToArray();
                     }
-                    var pc = Pc(); var best = ModelsPage.BestFit(variants, pc);
+                    var rows = ModelsPage.DiscoverRows(discoverRepo.Variants, discoverReader && readerSize > 0);
+                    var pc = Pc(); var best = ModelsPage.BestFit(rows.Select(r => r.Variant), pc);
                     var measured = h.Models().Select(x => (x.Bytes, measuredSpeed.GetValueOrDefault(x.Path).Tps ?? 0)).ToArray();
+                    var queue = Queue().Where(j => j.Repository.Equals(discoverRepo.Id, StringComparison.OrdinalIgnoreCase) && j.Files.Length > 0).ToArray();
                     var files = Down(0, Rule(TableHead("1.2* 80 2.6* 150", "FILE", "SIZE", "ON THIS PC", ""), new Thickness(0, 0, 0, 6)));
-                    foreach (var v in variants.OrderBy(v => v.Bytes))
+                    foreach (var (name, v) in rows)
                     {
                         var fitKind = ModelsPage.Fit(v.Bytes, pc); var room = ModelsPage.Room(t => ModelsPage.NeededGiB(v.Bytes, t), pc.UsableGiB);
-                        bool onPc = h.Models().Any(x => v.Files.Any(f => Path.GetFileName(f.Path).Equals(Path.GetFileName(x.Path), StringComparison.OrdinalIgnoreCase)));
-                        var label = Across(6, Txt(QuickSetup.Quant(v.Name) is { Length: > 0 } q ? q : v.Name, 12, mono: true));
+                        // The weights decide "On this PC"; a projector shared by every quant would match them all.
+                        var weights = Path.GetFileName(v.Files[0].Path);
+                        bool onPc = h.Models().Any(x => Path.GetFileName(x.Path).Equals(weights, StringComparison.OrdinalIgnoreCase));
+                        var inQueue = ModelsPage.QueueCell(queue.LastOrDefault(j => j.Files[0].Path == v.Files[0].Path && j.State != "Cancelled"));
+                        var label = Across(6, Txt(name, 12, mono: true));
                         if (v == best) label.Children.Add(Pill2("BEST FIT", Ink.Accent));
                         var variant = v;
-                        UIElement act = onPc ? Txt("✓ On this PC", 12, Ink.Good) : fitKind == PcFitKind.TooLarge ? Txt("—", 12, Ink.Faint)
-                            : Act("Download · " + ModelsPage.Size(v.Bytes), () => { if (modelDownloads != null && discoverRepo != null) { modelDownloads.Enqueue(discoverRepo, variant, downloadSettings.Folder); Show(); } }, v == best);
-                        files.Children.Add(Rule(Columns("1.2* 80 2.6* 150", 8, label, Txt(ModelsPage.Size(v.Bytes), 12, Ink.Muted), Txt(ModelsPage.FileFit(fitKind, room, ModelsPage.SimilarSpeed(v.Bytes, measured)), 12, FitInk(fitKind)), act), new Thickness(0, 6, 0, 6)));
+                        UIElement act = onPc ? Txt("✓ On this PC", 12, Ink.Good) : inQueue != null || fitKind == PcFitKind.TooLarge ? Txt("—", 12, Ink.Faint)
+                            : Act("Download · " + ModelsPage.Size(v.Bytes), () => { if (modelDownloads != null && discoverRepo != null) { try { modelDownloads.Enqueue(discoverRepo, variant, downloadSettings.Folder); } catch (Exception e) when (e is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException) { _ = Say("Download", e.Message); } Show(); } }, v == best);
+                        var fit = inQueue != null && !onPc ? Txt(inQueue, 12, inQueue == "Needs attention" ? Ink.Warn : Ink.Accent) : Txt(ModelsPage.FileFit(fitKind, room, ModelsPage.SimilarSpeed(v.Bytes, measured)), 12, FitInk(fitKind));
+                        files.Children.Add(Rule(Columns("1.2* 80 2.6* 150", 8, label, Txt(ModelsPage.Size(v.Bytes), 12, Ink.Muted), fit, act), new Thickness(0, 6, 0, 6)));
                     }
-                    if (variants.Length == 0) files.Children.Add(Txt("No GGUF files in this repository.", 12, Ink.Muted));
+                    if (rows.Length == 0) files.Children.Add(Txt("No GGUF files in this repository.", 12, Ink.Muted));
                     panel.Children.Add(files);
                 }
             }
-            discoverStrip = new ContentControl { Content = DownloadsStrip(), HorizontalContentAlignment = HorizontalAlignment.Stretch }; panel.Children.Add(discoverStrip);
             return Down(16, top, Top(Columns("440 *", 20, Panel(new ScrollViewer { Content = list, MaxHeight = 820, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, new Thickness(8)), Panel(panel, new Thickness(18)))));
-        }
-
-        UIElement DownloadsStrip()
-        {
-            var jobs = (modelDownloads?.Snapshot() ?? []).Where(j => j.State != "Cancelled" && !(j.State == "Ready in library" && j.Completed is { } done && DateTimeOffset.UtcNow - done > TimeSpan.FromMinutes(1))).ToArray();
-            if (jobs.Length == 0) return new Border();
-            var strip = Down(8, Caps("DOWNLOADS"));
-            foreach (var j in jobs)
-            {
-                var id = j.Id;
-                // models-page.md M4: Pause and Cancel as links beside the progress; a paused download offers Resume, a
-                // failed one Retry. Cancel deletes the partial file.
-                UIElement actions;
-                if (j.State == "Ready in library") actions = Act("Ready · Use", () => { var m = h.Models().FirstOrDefault(x => x.Path.StartsWith(j.Folder, StringComparison.OrdinalIgnoreCase)); if (m != null) _ = Load(m); }, true);
-                else
-                {
-                    var links = Across(12);
-                    foreach (var word in ModelsPage.DownloadActions(j.State))
-                    {
-                        var w = word;
-                        var link = Link(w, () => { try { if (w == "Pause") modelDownloads!.Pause(id); else if (w == "Cancel") modelDownloads!.Pause(id, true); else modelDownloads!.Resume(id); } catch (InvalidOperationException) { } Show(); });
-                        link.IsEnabled = j.State != "Pausing"; link.Padding = new Thickness(0);
-                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(link, w + " the download of " + j.Name);
-                        links.Children.Add(link);
-                    }
-                    actions = links;
-                }
-                strip.Children.Add(Columns("1.4* 1* 2* auto", 12, Txt(j.Name + " " + QuickSetup.Quant(j.Variant), 12, strong: true), Meter(j.Percent / 100, j.State == "Downloading" ? Ink.Accent : Ink.Faint),
-                    Txt(ModelsPage.DownloadLine(j.Received, j.Total, j.State, j.BytesPerSecond), 12, Ink.Muted), actions));
-            }
-            return Painted(new Border { Child = strip, Padding = new Thickness(0, 12, 0, 0), BorderThickness = new Thickness(0, 1, 0, 0) }, (b, dark) => b.BorderBrush = InkBrush(Ink.Hair, dark));
         }
 
         async Task Search()
@@ -841,7 +864,7 @@ public sealed partial class MainWindow
         tick.Tick += (_, _) =>
         {
             if (currentRoute != "Models and connections") return;
-            var jobs = modelDownloads?.Snapshot() ?? [];
+            var jobs = Queue();
             foreach (var id in useWhenReady.ToArray())
             {
                 var job = jobs.FirstOrDefault(j => j.Id == id);
@@ -853,10 +876,15 @@ public sealed partial class MainWindow
             }
             bool moving = jobs.Any(j => !j.Terminal && j.State != "Paused" && j.State != "Needs attention");
             // A state change (Pausing → Paused, Paused → Downloading) redraws too, not only moving bytes.
-            var states = string.Join(",", jobs.Select(j => j.State));
-            if (moving || jobs.Length != lastJobCount || states != lastJobStates) { lastJobCount = jobs.Length; lastJobStates = states; Tabs(); if (tab == 3 && discoverStrip != null && overlay.Visibility != Visibility.Visible) discoverStrip.Content = DownloadsStrip(); }
+            // Discover's table shows each queued file's state, so it redraws on a state change; the Downloads button and
+            // its flyout follow every second while bytes move. A finished one leaves the button after its minute.
+            var states = string.Join(",", jobs.Select(j => j.State)) + "|" + ModelsPage.DownloadsShown(jobs, DateTimeOffset.UtcNow).Length;
+            bool changed = jobs.Length != lastJobCount || states != lastJobStates;
+            if (moving || changed) { lastJobCount = jobs.Length; lastJobStates = states; DownloadsButton(); }
+            if (changed && tab == 3 && overlay.Visibility != Visibility.Visible && !downloadsFlyout.IsOpen) Show();
         };
         tick.Start(); Closed += (_, _) => tick.Stop();
+        downloadsFlyout.Opening += (_, _) => DownloadsList();
         root.ActualThemeChanged += (_, _) => { if (overlay.Visibility != Visibility.Visible) Show(); };
         Show();
         return page;
@@ -870,7 +898,9 @@ public sealed partial class MainWindow
     string discoverQuery = ""; int discoverJob; HubModel[]? discoverFound; bool discoverBusy; string? discoverError; string? discoverSelected; HubRepository? discoverRepo; bool discoverReader;
     (LocalAiClient.FoundServer Server, double Seconds)[]? connectionsFound; bool connectionsBusy;
     readonly HashSet<Guid> useWhenReady = [];
-    int lastJobCount = -1; string lastJobStates = ""; ContentControl? discoverStrip;
+    int lastJobCount = -1; string lastJobStates = "";
+    /// <summary>Design review only: stand-in downloads shown instead of the real queue.</summary>
+    ModelDownload[]? downloadsPreview;
     ServedModel? inUsePreview;
     /// <summary>The stand-in host of the design-review In use preview: reports running, owns nothing.</summary>
     sealed class PreviewHost : IModelHost

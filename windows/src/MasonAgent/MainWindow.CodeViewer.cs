@@ -19,6 +19,8 @@ public sealed partial class MainWindow
     {
         public required TabViewItem Tab;
         public Action? Refresh;
+        /// <summary>The reply block a Preview tab draws now (null for a project page or nothing).</summary>
+        public string? ShowingKey;
         public Action? ReleaseTheme;
         public Action? ReleaseBrowser;
         public CancellationTokenSource Cancellation { get; } = new();
