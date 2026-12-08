@@ -46,7 +46,7 @@ static class CodingShellChecks
             check(session.Activities.Last(a => a.Tool == "run_shell").State == "Denied" && session.Activities.Last(a => a.Tool == "run_shell").Authorization == "Declined" && !File.Exists(Path.Combine(workspace, "declined-must-not-exist")), "declined shell command has no side effects and records the decision");
             session.Permission = CodePermission.Auto; session.Shell = CodeShellKind.GitBash; session.ShellExecutable = bash; store.Save(session);
             var next = store.New(workspace);
-            check(next.Shell == CodeShellKind.GitBash && next.ShellExecutable == bash && next.Permission == CodePermission.ReviewEdits, "new workspace sessions inherit shell preference and ask before each change, never Auto");
+            check(next.Shell == CodeShellKind.GitBash && next.ShellExecutable == bash && next.Permission == CodePermission.ReadOnly, "new workspace sessions inherit shell preference without inheriting Auto permission");
             var invalid = new CodeSession { Workspace = workspace, Permission = (CodePermission)999 };
             bool rejected = false;
             try { await new CodeEngine(store, new Actions(), (_, _) => Task.FromResult(true), () => { }).Run(invalid, "Reject invalid permission.", default); } catch (ArgumentException) { rejected = true; }
