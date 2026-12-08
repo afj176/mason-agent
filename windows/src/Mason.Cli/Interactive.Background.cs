@@ -127,7 +127,7 @@ internal sealed partial class Interactive
         int n = Array.IndexOf(CodeBackground.List(tasks, projectScope.Root), id) + 1;
         BackgroundNews();
         Lines(CodeBackground.Title(request) + (place.Branch != null ? "\nIn worktree " + place.Branch + " · " + CodeBackground.Caption : "\n" + (place.Warning ?? "Runs in the project folder.")) +
-            "\n" + (permission == CodePermission.Auto ? "Auto: it edits and runs sandboxed commands without asking." : permission == CodePermission.ReadOnly ? "Read-only." : "Each edit and command waits for /bg allow " + n + ".") +
+            "\n" + (permission == CodePermission.Auto ? "Auto: it edits and runs sandboxed commands without asking." : permission == CodePermission.ReadOnly ? "Plan: it reads and answers, and changes nothing." : "Each edit and command waits for /bg allow " + n + ".") +
             " /bg open " + n + " watches it.");
     }
 

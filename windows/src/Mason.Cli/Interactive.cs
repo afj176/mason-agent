@@ -37,7 +37,7 @@ internal sealed partial class Interactive
 
     public const string Usage = """
         mason [--workspace PATH] [--resume [SESSION]] [--endpoint LOOPBACK --model ID]
-              [--read-only | --review | --edits | --auto]
+              [--plan | --review | --edits | --auto]
           Opens the coding agent in the current folder (or --workspace). Without --endpoint and --model it
           uses the connections saved by Mason Agent. New sessions ask before each edit and command (--review).
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
@@ -59,12 +59,12 @@ internal sealed partial class Interactive
         {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Unexpected argument: " + args[i]);
             var name = args[i][2..];
-            if (name is "auto" or "edits" or "review" or "read-only") { flags.Add(name); continue; }
+            if (name is "auto" or "edits" or "review" or "read-only" or "plan") { flags.Add(name == "plan" ? "read-only" : name); continue; }
             if (name == "resume" && (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))) { values["resume"] = ""; continue; }
             if (name is not ("workspace" or "endpoint" or "model" or "resume") || i + 1 >= args.Length || !values.TryAdd(name, args[++i]))
                 throw new ArgumentException("Unknown or repeated option --" + name + ". Run mason --help.");
         }
-        if (flags.Count > 1) throw new ArgumentException("Choose one of --read-only, --review, --edits or --auto.");
+        if (flags.Count > 1) throw new ArgumentException("Choose one of --plan, --review, --edits or --auto.");
         if (values.ContainsKey("endpoint") != values.ContainsKey("model")) throw new ArgumentException("Use --endpoint and --model together.");
 
         var scope = new CodeWorkspace(values.GetValueOrDefault("workspace") ?? Environment.CurrentDirectory);
@@ -649,20 +649,15 @@ internal sealed partial class Interactive
                 if (session.Permission == CodePermission.ReadOnly) session.Permission = CodePermission.ReviewEdits;
                 session.Mode = "build"; store.Save(session); Term.Line(Term.Paint(Term.Dim, "  " + ModeName())); return true;
             case "/permission" or "/permissions":
-                if (rest.Length == 0) { Term.Line("  " + ModeName() + Term.Paint(Term.Dim, "  ·  /permission read | review | edits | auto")); return true; }
+                if (rest.Length == 0) { Term.Line("  " + ModeName() + Term.Paint(Term.Dim, "  ·  /access plan | ask | edits | auto")); return true; }
                 var permission = rest.ToLowerInvariant() switch
                 {
                     "read" or "read-only" or "readonly" => CodePermission.ReadOnly, "review" => CodePermission.ReviewEdits, "edits" or "workspace" => CodePermission.WorkspaceEdits, "auto" => CodePermission.Auto,
-                    _ => throw new ArgumentException("Use /permission read, review, edits or auto.")
+                    _ => throw new ArgumentException("Use /access plan, ask, edits or auto.")
                 };
                 SetPermission(permission);
-                Term.Line(Term.Paint(Term.Dim, "  " + permission switch
-                {
-                    CodePermission.ReadOnly => "Read-only: Mason reads and answers.",
-                    CodePermission.ReviewEdits => "Review edits: you approve each edit and command.",
-                    CodePermission.WorkspaceEdits => "Workspace edits: edits apply without asking; commands still ask.",
-                    _ => "Auto: commands run in the Windows sandbox, limited to this project, with network access off."
-                }));
+                // The old /permission words set the same levels as /access and answer with the level's own words.
+                Term.Line(Term.Paint(Term.Dim, "  " + ModeName() + ": " + CodeAccess.Level(session).Detail));
                 if (permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) Term.Line(Term.Paint(Term.Yellow, "  " + reason));
                 return true;
             case "/status": Status(); return true;
@@ -793,10 +788,8 @@ internal sealed partial class Interactive
             ("/thinking off|on|planning", "How the model thinks: Off, On for planning only, or On"),
             ("/models setup", "Suggest coding models that fit this computer and download one"),
             ("/models runtime", "Install or update llama.cpp for this computer's GPU"),
-            ("/ask · /build", "Answer questions only, or make changes"),
-            ("/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"),
             ("/diff [path]", "Show what this session changed"),
-            ("/changes ask|review|keep", "When Mason changes files: ask first, review when done, or keep automatically"),
+            ("/changes review|keep", "Review changes when done, or keep them automatically"),
             ("/changes commit on|off", "Also commit after each run"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
             ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),

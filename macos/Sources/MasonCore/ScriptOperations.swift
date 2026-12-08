@@ -81,7 +81,7 @@ public enum ScriptOperations {
         mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID
         mason task-cancel --id TASK_ID
           For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.
-          exec only reads unless you pass --auto, which lets it edit files and run commands in the sandbox. Nothing is ever asked:
+          exec runs at Plan unless you pass --auto, which runs it at Auto: it edits files and runs commands in the sandbox. Nothing is ever asked:
           an approval it would need is reported and declined. --prompt-file PATH reads the request from a file.
           Each exec keeps its own journal, or the one in --profile.
           review has the model read one file against what it was meant to do; it exits 2 when it finds something.

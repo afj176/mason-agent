@@ -151,7 +151,7 @@ public sealed partial class MainWindow
                 var run = SubtleIconButton("\uE768", "Run now", (_, _) => { RunSchedule(schedule); RenderSchedules(); });
                 var remove = SubtleIconButton("\uE74D", "Remove " + schedule.Name, (_, _) => { try { CodeSchedules.Save(Store.Root, CodeSchedules.Load(Store.Root).Where(s => s.Id != schedule.Id).ToList()); RenderSchedules(); } catch (Exception e) { Fail(e); } });
                 var last = schedule.LastRun is { } at ? " · last " + at.ToLocalTime().ToString("g") + (schedule.LastOutcome.Length > 0 ? " (" + schedule.LastOutcome + ")" : "") : "";
-                schedulesHost.Children.Add(SettingsCard("\uE823", schedule.Name, schedule.Describe() + (schedule.Auto ? " · Auto (sandboxed)" : " · Read-only") + last, Row(run, remove, toggle)));
+                schedulesHost.Children.Add(SettingsCard("\uE823", schedule.Name, schedule.Describe() + (schedule.Auto ? " · Auto (sandboxed)" : " · Plan") + last, Row(run, remove, toggle)));
             }
         }
         void UpdateSchedule(Guid id, Func<CodeSchedule, CodeSchedule> change)

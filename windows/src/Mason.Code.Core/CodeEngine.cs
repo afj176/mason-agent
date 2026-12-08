@@ -1164,8 +1164,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         string recovery = conflictedFiles is { Count: > 0 } ? "\nRead these files before submitting another snippet edit. Use the fresh SHA256 and preserve intervening work: " +
             JsonSerializer.Serialize(conflictedFiles) : "";
         return new("system", CodeProtocol.Instructions +
-            "\nAgent mode: " + session.Mode +
-            "\nPermissions: " + (session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission) +
+            CodeAccess.PromptLine(session) +
             (session.Mode == "ask" ? "\n" + RichReplies.Guide : "") +
             "\n" + CodeShells.Describe(session) +
             "\nWorkspace root '.' is an existing folder. Use a relative filename to create a file here." +
@@ -1183,7 +1182,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         {
             case "start_terminal": case "terminal_status": case "terminal_input": case "terminal_stop":
             {
-                if(session.Mode!="build" || session.Permission!=CodePermission.Auto || !services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Enable jobs in Auto to use terminals.");
+                if(session.Mode!="build" || session.Permission!=CodePermission.Auto || !services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Terminals need the Auto access level and the jobs tools. If they are needed, ask the user to pick Auto from the access chip.");
                 var tasks=new LocalTasks(store.SettingsRoot);
                 if(tool=="start_terminal"){
                     CodeProtocol.Exact(a,"executable","arguments","directory");
@@ -1226,7 +1225,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "desktop_act":
                 CodeProtocol.Exact(a,"operation","id","value");
                 if(session.Mode!="build" || session.Permission==CodePermission.ReadOnly || session.Desktop is not {} desktop)
-                    throw new UnauthorizedAccessException("Attach a window in a writable Build session.");
+                    throw new UnauthorizedAccessException("Attaching a window needs an access level that can change files: Ask before changes, Edit files or Auto.");
                 string opName=S(a,"operation"),controlId=S(a,"id"),value=S(a,"value");
                 var target=desktop.Resolve(controlId,opName);
                 await Review(new(tool,"Operate "+desktop.Target.Title+"?",opName+" "+target.Type+" "+target.Name+(opName=="set"?"\n"+value:"")));
@@ -1274,7 +1273,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!CodeLanguageServers.BuiltIn(CodeLanguageServers.Kind(S(a,"path"))) && CodeLanguageServers.Server(CodeLanguageServers.Kind(S(a,"path")),store.SettingsRoot,scope.Root) is {} asked)
                 {
                     // A language server reads the project and may run its build, so it is started the way a command is.
-                    if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)throw new UnauthorizedAccessException("Ask/read-only mode does not start language servers. Use navigate_code for text matches.");
+                    if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)throw new UnauthorizedAccessException("Plan doesn't start language servers. Use navigate_code for text matches.");
                     if(!services.Languages.Answers.GetValueOrDefault(asked.Name))
                     {
                         services.Languages.Answers[asked.Name]=false;
@@ -1285,7 +1284,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 return new(await CodeSemantic.Query(scope,S(a,"path"),a.GetProperty("line").GetInt32(),a.GetProperty("column").GetInt32(),S(a,"mode"),ct));
             case "computer_use": case "start_job": case "poll_job": case "stop_job": case "run_workflow": case "mcp_tools": case "mcp_call": case "mcp_resources": case "mcp_read":
-                if(session.Mode!="build"||session.Permission!=CodePermission.Auto||!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("Enable the tool in an Auto build session.");
+                if(session.Mode!="build"||session.Permission!=CodePermission.Auto||!services.Enabled.Contains(tool))throw new UnauthorizedAccessException("This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.");
                 if(tool=="computer_use"){
                     CodeProtocol.Exact(a,"path","task");
                     if(model is not ICodeBrowserOperator op)throw new InvalidOperationException("The connected model does not support computer use.");
@@ -1362,7 +1361,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 return new(JsonSerializer.Serialize(await CodeSemanticIndex.Search(scope,semantic,S(a,"query"),S(a,"path"),10,ct),JsonSerializerOptions.Web));
             case "delegate_task":
                 if (session.EditScope != null || session.HelperParent != null) throw new UnauthorizedAccessException("Helpers cannot start helpers.");
-                if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need a Build run that can edit files.");
+                if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need an access level that can change files: Ask before changes, Edit files or Auto.");
                 return await Delegate(scope, session, a, activity, ct);
             case "delegate_readonly":
                 CodeProtocol.Exact(a,"question","paths");
@@ -1375,12 +1374,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // Only AGENTS.md files below the root travel with a file: the root one is already in the system prompt.
                 return new(JsonSerializer.Serialize(new { file.Path, file.Content, file.Sha256, instructions = scope.NestedInstructions(file.Path) }), tool == "open_file" ? "file" : null, file.Path);
             case "open_preview":
-                if (session.Mode == "ask") throw new UnauthorizedAccessException("Ask mode does not open browser previews. Use the Website button to open a local page manually.");
+                if (session.Mode == "ask") throw new UnauthorizedAccessException("Plan doesn't open browser previews. Use the Website button to open a local page manually.");
                 if (session.Permission == CodePermission.Auto) throw new UnauthorizedAccessException("Auto blocks agent-initiated website navigation. Use the Website button manually to inspect an approved local page; no preview was loaded.");
                 CodeProtocol.Exact(a, "url"); var uri = CodeProtocol.PreviewUri(S(a, "url")); return new("Preview tab opened. Browser contents have not been inspected by the agent.", "web", uri.AbsoluteUri);
             case "create_directory":
                 CodeProtocol.Exact(a, "path");
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Ask/read-only mode does not allow directory creation.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
                 var folder = scope.Relative(scope.ResolveAgentCreate(S(a, "path"), directory: true));
                 if (session.EditScope is { } helperScope && folder != "." && !helperScope.Any(f => f.StartsWith(folder.Replace('\\', '/').TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
                     throw new UnauthorizedAccessException(CodeHelpers.Refusal(helperScope));
@@ -1394,7 +1393,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 return new(JsonSerializer.Serialize(new { path = pathCreated, state = directoryCreated ? "Directory created" : "Directory already exists" }))
                 { CreatedDirectory = directoryCreated };
             case "edit_file": case "apply_edits": case "replace_file": case "create_file":
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Ask/read-only mode does not allow file writes. Ask the user to change the mode.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
                 bool editing = tool != "create_file";
                 if (tool == "edit_file") CodeProtocol.Exact(a, "path", "expected_sha256", "old_text", "new_text");
                 else if (tool == "apply_edits") CodeProtocol.Exact(a, "path", "expected_sha256", "edits");
@@ -1449,7 +1448,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "run_command":
                 if (tool == "run_shell") CodeProtocol.Exact(a, "command", "directory");
                 else CodeProtocol.Exact(a, "executable", "arguments", "directory");
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Ask/read-only mode does not allow commands.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
                 var directory = scope.Resolve(S(a, "directory"), true);
                 if (tool == "run_shell" && session.Permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } unavailable)
                     throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run.");

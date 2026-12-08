@@ -38,6 +38,9 @@ static class CodingShellChecks
             session.Mode = "ask";
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'must-not-run'", directory = "." }), Action("create_file", new { path = "ask-must-not-write.txt", content = "bad" })), (_, _) => throw new Exception(), () => { }).Run(session, "Ask stays read-only with Auto retained.", default);
             check(session.Activities.Where(a => a.Tool is "run_shell" or "create_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")), "Ask blocks commands and writes even when Auto was previously selected");
+            check(session.Activities.Last(a => a.Tool == "create_file").Result.Contains("Plan doesn't change files", StringComparison.Ordinal) && session.Activities.Last(a => a.Tool == "create_file").Result.Contains("access chip", StringComparison.Ordinal)
+                  && session.Activities.Last(a => a.Tool == "run_shell").Result.Contains("Plan doesn't run commands", StringComparison.Ordinal),
+                "A Plan refusal names the level and the access chip, not a mode or a permission");
             session.Mode = "build"; session.Permission = CodePermission.ReadOnly;
             await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'must-not-run'", directory = "." })), (_, _) => throw new Exception(), () => { }).Run(session, "Read-only blocks shell commands.", default);
             check(session.Activities.Last(a => a.Tool == "run_shell").State == "Denied", "Read-only blocks selected shell execution before review");

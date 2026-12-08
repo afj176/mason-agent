@@ -131,7 +131,7 @@ public static class CodeSchedules
             {
                 var next = s.Enabled ? "next " + s.Next(s.LastRun is { } last && last > now ? last : now).ToLocalTime().ToString("g") : "off";
                 var ran = s.LastOutcome.Length > 0 && s.LastRun is { } at ? "last " + at.ToLocalTime().ToString("g") + " · " + s.LastOutcome : "not run yet";
-                return s.Name + "  ·  " + s.Describe() + "  ·  " + (s.Auto ? "Auto" : "read-only") + "  ·  " + next + "\n    " +
+                return s.Name + "  ·  " + s.Describe() + "  ·  " + (s.Auto ? "Auto" : "Plan") + "  ·  " + next + "\n    " +
                     Path.GetFileName(s.Workspace.TrimEnd('\\', '/')) + ": " + (s.Prompt.Length > 80 ? s.Prompt[..80] : s.Prompt).ReplaceLineEndings(" ") + "\n    " + ran;
             }));
         }
@@ -158,7 +158,7 @@ public static class CodeSchedules
             // Counting from now, as the app does, so a new schedule never fires at once for a time already past.
             var schedule = new CodeSchedule(Guid.NewGuid(), words[1], workspace, prompt, used.Id, auto, cadence, new TimeOnly(hour, minute), day) { LastRun = now };
             Save(root, [.. all, schedule]);
-            return "Scheduled " + schedule.Name + ": " + schedule.Describe().ToLowerInvariant() + ", " + (auto ? "in Auto (edits and sandboxed commands)" : "read-only") + ", with " + used.Model +
+            return "Scheduled " + schedule.Name + ": " + schedule.Describe().ToLowerInvariant() + ", " + (auto ? "in Auto (edits and sandboxed commands)" : "at Plan (reads and answers, changes nothing)") + ", with " + used.Model +
                 ". It runs while the Mason app is open, or when mason --run-due is run.";
         }
         if (verb is "on" or "off")

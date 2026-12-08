@@ -256,7 +256,8 @@ public final class Agent {
         You are Mason Agent, a coding agent working in a project folder on macOS. Workspace root is '.': name every file by its path relative to it.
         Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.
         Make the smallest change that does what was asked, then check your work when a quick check exists.
-        \(session.askOnly || session.permission == .readOnly ? "This session is read-only: answer from what you read; do not edit files or run commands.\n" + RichBlocks.promptLine : "")
+        \(AccessLevel.promptLine(session))
+        \(AccessLevel.of(session) == .plan ? "At Plan, answer from what you read; do not edit files or run commands. Never change the access level yourself.\n" + RichBlocks.promptLine : "Never change the access level yourself.")
         \(servers.isEmpty ? "" : "The user registered these MCP servers: " + servers.map(\.name).joined(separator: ", ") + ". Use mcp_tools to see what one offers before calling it.")
         When you learn a short, lasting fact about this project worth remembering every time, you may suggest it once per request with suggest_note; the user decides whether to keep it.
         When you are done, reply in plain text with a short summary of what you did and anything the user should verify. Do not claim a check passed unless you ran it.
@@ -1050,7 +1051,7 @@ public final class Agent {
                 let more = matches.count == 100 ? "\n[There may be more matches. Continue with search_next and cursor \"\(skip + 100)\".]" : ""
                 return finish(.completed, matches.isEmpty ? (skip > 0 ? "No more matches." : "No matches.") : matches.map { "\($0.path):\($0.line): \($0.text)" }.joined(separator: "\n") + more)
             case "edit_file", "write_file":
-                if readOnly { throw MasonError("This session is read-only. Tell the user what you would change instead.") }
+                if readOnly { throw MasonError(AccessLevel.planWrite) }
                 guard let path = text("path") else { throw MasonError("\(call.name) needs a path.") }
                 if let written = text(call.name == "edit_file" ? "new_text" : "content"), Agent.escapedTwice(path, written) { throw MasonError(Agent.escapedTwiceMessage) }
                 let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
@@ -1076,7 +1077,7 @@ public final class Agent {
                 let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
                 return finish(.completed, "\(before == nil ? "Created" : "Edited") \(path) (+\(counts.added) −\(counts.removed))." + said)
             case "run_shell":
-                if readOnly { throw MasonError("This session is read-only. Commands are not available.") }
+                if readOnly { throw MasonError(AccessLevel.planCommand) }
                 guard let command = text("command") else { throw MasonError("run_shell needs a command.") }
                 let sandboxed = session.permission == .auto
                 if !sandboxed {

@@ -39,16 +39,16 @@ const char* const kUsage =
     "mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID\n"
     "mason task-cancel --id TASK_ID\n"
     "  For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.\n"
-    "  exec only reads unless you pass --auto, which lets it edit files and run commands in the sandbox. Nothing is ever asked:\n"
-    "  an approval it would need is reported and declined. --prompt-file PATH reads the request from a file.\n"
+    "  exec runs at Plan (it only reads) unless you pass --auto, which runs it at Auto: it edits files and runs commands in\n"
+    "  the sandbox. Nothing is ever asked: an approval it would need is reported and declined. --prompt-file PATH reads the request from a file.\n"
     "  Each exec keeps its own journal, or the one in --profile.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
     "  compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.\n"
     "  serve starts the workflow with your account, waits for the port, fetches the page, and stops the server.\n"
     "  A task runs in the background and keeps going after this command returns, in its own worktree on a mason/ branch\n"
-    "  (--here runs it in the project folder, as does a project without Git). Without --auto it waits for\n"
-    "  task-allow before each edit and command; task-show prints the approval it is waiting on.\n";
+    "  (--here runs it in the project folder, as does a project without Git). Without --auto it runs at\n"
+    "  Ask before changes and waits for task-allow before each edit and command; task-show prints the approval it is waiting on.\n";
 
 int run(const std::vector<std::string>& arguments, const std::function<void(const std::string&)>& write, ChatModel* model, const CancelToken& cancel) {
     auto event = [&](const std::string& type, const json& data) {

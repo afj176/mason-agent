@@ -99,7 +99,7 @@ std::string title(const Card& card) { return "Helper · " + first_line(card.task
 
 std::string subtitle(const Card& card) {
     return (card.model.empty() ? std::string("The same model") : card.model) + " · fresh context " + std::to_string(std::max(1, card.context_k)) + "K · may edit " + file_words(card.files) +
-           " · same permissions as this run";
+           " · same access level as this run";
 }
 
 std::string live_line(const Card& card) {

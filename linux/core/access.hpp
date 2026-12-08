@@ -43,6 +43,21 @@ void set_review_when_done(Session& session, bool on);
 /// A new session: Ask before changes, with "Review changes when done" as Settings says (on unless Settings says keep).
 void start(Session& session, const fs::path& home);
 
+/// The line every request's system prompt carries in place of any mode or permission words ("What the model is told"
+/// in docs/design/access.md): "Access level: Ask before changes. You OK each edit and each command. The user sets it…".
+std::string prompt_line(const Session& session);
+
+/// The tool refusals the model sees, in the level's words (docs/design/access.md).
+inline constexpr const char* kPlanWrites =
+    "Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.";
+inline constexpr const char* kPlanCommands =
+    "Plan doesn't run commands. If the request needs them, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.";
+inline constexpr const char* kPlanLanguageServers = "Plan doesn't start language servers. Use navigate_code for text matches.";
+inline constexpr const char* kPlanPreviews = "Plan doesn't open browser previews. Use the Website button to open a local page manually.";
+inline constexpr const char* kNeedsAuto = "This tool needs the Auto access level. If it is needed, ask the user to pick Auto from the access chip.";
+/// Follows what needs it, as "Handing work to a helper needs an access level…".
+inline constexpr const char* kNeedsChanges = " needs an access level that can change files: Ask before changes, Edit files or Auto.";
+
 /// The session's level as an index into `levels()`.
 int changes_index(const Session& session);
 /// The session's effective Internet choice, an index into `internet()`: its own choice, or else the computer's setting.

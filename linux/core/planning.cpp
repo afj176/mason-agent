@@ -274,7 +274,7 @@ MilestoneReceipt check(const Workspace& workspace, const Milestone& item, const 
     const std::string before = revision(workspace, item, plan);
     std::string detail = trim(observation);
     if (!item.workflow.empty()) {
-        if (!allowed) throw Error("Mason runs a milestone's workflow in Auto, or when you have chosen Always Allow for the workflow " + item.workflow + ".");
+        if (!allowed) throw Error("Mason runs a milestone's workflow by itself at the Auto level, or when you have chosen Always Allow for the workflow " + item.workflow + ". Pick Auto from the access chip to let it run by itself.");
         const CommandResult result = shell::run(workflows::command_line(workflow_named(workspace, item.workflow)), workspace, sandboxed, 120, cancel);
         if (result.exit_code != 0 || result.timed_out) throw Error("The workflow " + item.workflow + " exited " + std::to_string(result.exit_code) + ". " + utf8_suffix(result.output, 1800));
         detail = item.workflow + " · exit 0\n" + utf8_suffix(result.output, 2000);

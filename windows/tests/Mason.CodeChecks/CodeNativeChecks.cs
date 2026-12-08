@@ -43,7 +43,7 @@ static class CodeNativeChecks
             Event(new {tool_calls=new[]{new{index=0,function=new{arguments=arguments[19..]}}}})+End();
         var handler=new Handler(chunks);
         var progress=new List<string>();var adapter=new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(handler),progress.Add);
-        var messages=new CodeMessage[]{new("system",CodeProtocol.Instructions+"\nAgent mode: build"),new("user","Build the requested change.")};
+        var messages=new CodeMessage[]{new("system",CodeProtocol.Instructions+"\nAccess level: Ask before changes."),new("user","Build the requested change.")};
         check(CodeLocalModel.RequiresCompletionRecoveryAction(messages.Concat([new CodeMessage("user","Build completion rejected: implement the requested change.")]).ToArray()) && !CodeLocalModel.RequiresCompletionRecoveryAction(messages), "completion recovery requires a real tool or question only immediately after a rejected completion");
         var action=await adapter.Next(messages,_=>{},default);
         check(action.Tool=="create_file"&&action.Arguments.GetProperty("content").GetString()==source,"native streamed arguments preserve quotes, backslashes, Unicode and source newlines exactly");

@@ -79,6 +79,13 @@ void start(Session& session, const fs::path& home) {
     set_review_when_done(session, keep::defaults(home).mode != keep::Mode::Keep);
 }
 
+std::string prompt_line(const Session& session) {
+    const Choice& level = choice(level_of(session));
+    return std::string("Access level: ") + level.name + ". " + level.detail +
+           " The user sets it with the access chip under the message box (Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal."
+           " You cannot change it. If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
+}
+
 int changes_index(const Session& session) { return static_cast<int>(level_of(session)); }
 
 int internet_index(const Session& session, const fs::path& home) {

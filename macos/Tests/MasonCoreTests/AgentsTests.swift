@@ -139,7 +139,7 @@ final class HelperTests: XCTestCase {
         XCTAssertFalse(Agent.extraTools(session: reading, workspace: try Workspace(path: folder.path)).contains { $0.name == "delegate_task" })
         let asked = ScriptedModel([tool("delegate_task", #"{"task":"x","files":["calc.py"]}"#), ModelReply(text: "ok")])
         await Agent(store: store, model: asked, approve: { _ in true }, emit: { _ in }).run(&reading, request: "Go")
-        XCTAssertTrue(reading.activities[0].result.contains("read-only"), reading.activities[0].result)
+        XCTAssertTrue(reading.activities[0].result.contains("needs an access level that can change files"), reading.activities[0].result)
     }
 
     func testTheHelperWords() {

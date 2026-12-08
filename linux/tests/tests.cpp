@@ -1186,7 +1186,7 @@ static void test_schedules() {
     std::vector<Schedule> saved = schedules::load(box.home);
     CHECK(saved.size() == 2 && saved[0].name == "tidy" && saved[0].prompt == "Run the linter -- and fix what it finds" && saved[0].automatic && !saved[1].automatic);
     CHECK(saved[1].cadence == Schedule::Cadence::Hourly && saved[1].created == friday);
-    CHECK(schedules::command("list", box.home, project, endpoint, friday).find("report  ·  Every hour at :45  ·  read-only") != std::string::npos);
+    CHECK(schedules::command("list", box.home, project, endpoint, friday).find("report  ·  Every hour at :45  ·  Plan") != std::string::npos);
     for (const char* bad : {"add tidy daily 09:00 -- again", "add x daily 25:00 -- p", "add x weekly 09:00 -- p", "add x daily 09:00", "add two words daily 09:00 -- p", "remove nothing", "nonsense"}) {
         CHECK_THROWS(schedules::command(bad, box.home, project, endpoint, friday));
     }
@@ -3753,7 +3753,7 @@ static void test_language_servers() {
             ScriptedModel again;
             again.replies = {ask, say("No.")};
             Agent(store, again, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {}).run(session, "Again");
-            CHECK(session.activities.back().state == "failed" && session.activities.back().result.find("read-only") != std::string::npos);
+            CHECK(session.activities.back().state == "failed" && session.activities.back().result.find("Plan doesn't start language servers.") != std::string::npos);
 
             // The errors a server finds in an edit go back with the edit's result; a warning does not. Outside Auto
             // the server is not sandboxed, so starting it is asked about once for the request.
@@ -4532,6 +4532,36 @@ static void test_access_and_tools() {
         access_tools::start(kept, box.home);
         CHECK(access_tools::level_of(kept) == Level::Ask && kept.changes_mode == "keep" && !access_tools::review_when_done(kept, box.home));
         keep::save_defaults(box.home, {keep::Mode::Review, false});
+    }
+    {
+        // What the model is told (docs/design/access.md): the level in the words the user sees, never the old modes.
+        const auto old_words = [](const std::string& text) {
+            return text.find("Build mode") != std::string::npos || text.find("Ask mode") != std::string::npos || text.find("read-only mode") != std::string::npos || text.find("session is read-only") != std::string::npos ||
+                   text.find("write permission") != std::string::npos || text.find("Agent mode") != std::string::npos;
+        };
+        Session asking = store.create(workspace.root(), Permission::Auto);
+        access_tools::apply(asking, access_tools::Level::Ask);
+        ScriptedModel told;
+        told.replies = {say("Hello.")};
+        Agent(store, told, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(asking, "Hello");
+        const std::string prompt = told.seen.at(0).at(0).content;
+        CHECK(prompt.find("Access level: Ask before changes. You OK each edit and each command. The user sets it with the access chip under the message box "
+                          "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it.") != std::string::npos);
+        CHECK(!old_words(prompt));
+        CHECK(access_tools::prompt_line(asking).rfind("Access level: Ask before changes. ", 0) == 0);
+
+        Session planning = store.create(workspace.root(), Permission::Auto);
+        access_tools::apply(planning, access_tools::Level::Plan);
+        ScriptedModel planned;
+        planned.replies = {call("write_file", {{"path", "plan.txt"}, {"content", "x"}}), call("run_shell", {{"command", "true"}}), say("Pick Ask before changes.")};
+        Agent(store, planned, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(planning, "Write plan.txt");
+        const std::string plan_prompt = planned.seen.at(0).at(0).content;
+        CHECK(plan_prompt.find("Access level: Plan. Reads and answers. Changes nothing, runs nothing.") != std::string::npos && !old_words(plan_prompt));
+        CHECK(!fs::exists(box.project / "plan.txt") && planning.activities.size() == 2);
+        // A refusal names the level and the access chip.
+        CHECK(planning.activities[0].state == "failed" && planning.activities[0].result.find(access_tools::kPlanWrites) != std::string::npos &&
+              planning.activities[0].result.find("access chip") != std::string::npos && !old_words(planning.activities[0].result));
+        CHECK(planning.activities[1].state == "failed" && planning.activities[1].result.find("Plan doesn't run commands.") != std::string::npos);
     }
     access_tools::command("internet off", session, box.home);
     CHECK(session.network == "off" && access_tools::label(session, box.home) == "Ask before changes · Offline");
@@ -5556,7 +5586,7 @@ static void test_helpers() {
         CHECK(last && !last->running && last->rows.size() == 3 && last->files == std::vector<std::string>{"calc.py"} && last->caught.size() == 1 && last->caught[0].kind == "format");
         if (last) {
             CHECK(helpers::title(*last) == "Helper · Make add return a + b.");
-            CHECK(helpers::subtitle(*last) == "scripted · fresh context " + std::to_string(last->context_k) + "K · may edit calc.py · same permissions as this run");
+            CHECK(helpers::subtitle(*last) == "scripted · fresh context " + std::to_string(last->context_k) + "K · may edit calc.py · same access level as this run");
             CHECK(helpers::closing(*last) == "Report sent back to the main run: Changed add to return a + b.");
             CHECK(last->rows[1].state == "failed" && last->rows[2].added == 1 && last->rows[2].removed == 1);
         }

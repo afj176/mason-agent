@@ -147,7 +147,7 @@ public sealed partial class MainWindow
         var items = new[]
         {
             Fact("", "Stays on this computer", "Sessions and their history are saved in your local profile."),
-            Fact("", "Read-only to start", "New sessions cannot edit files until you change the permission mode."),
+            Fact("", "Asks before changes", "New sessions ask before each edit and command. Change it from the access chip under the message box."),
             Fact("", "Changes on record", "Review a session's file changes as diffs and restore originals.")
         };
         for (int i = 0; i < items.Length; i++)

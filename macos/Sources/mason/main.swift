@@ -73,10 +73,10 @@ final class CLI {
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
 
     static let usage = """
-        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--read-only | --review | --edits | --auto]
+        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto]
           Opens an interactive session in the current folder. No options are needed: mason uses a model that is
           already running, restarts the one you used last, or helps you choose or download one.
-          New sessions ask before each edit and command (--review).
+          New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works), --edits at Edit files, --auto at Auto.
         mason --run-due
           Starts the scheduled requests that are due as background runs, and exits. For launchd or cron; the app does this itself while open.
         mason chat [--resume]
@@ -102,6 +102,7 @@ final class CLI {
             let name = arguments[index]; index += 1
             switch name {
             case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due": flags.insert(String(name.dropFirst(2)))
+            case "--plan": flags.insert("read-only")
             case "--workspace", "--endpoint", "--model":
                 guard index < arguments.count else { FileHandle.standardError.write(Data("\(name) needs a value.\n".utf8)); return 1 }
                 values[String(name.dropFirst(2))] = arguments[index]; index += 1
@@ -374,7 +375,7 @@ final class CLI {
 
     // MARK: background runs
 
-    /// A background run has the permission this session has; a read-only session's run only reads.
+    /// A background run has the access level this session has; a run started at Plan only reads.
     var backgroundPermission: Permission { session.askOnly ? .readOnly : session.permission }
     /// What the background runs said since the last prompt: "Background: Fix the form is done".
     let backgroundNotices = Box<[String]>([])
@@ -740,7 +741,7 @@ final class CLI {
     func command(_ input: String) async throws -> Bool {
         let parts = input.split(separator: " ", maxSplits: 1).map(String.init)
         var name = parts[0].lowercased(), rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-        // "/review changes" asks the model to review; a bare "/review" is the permission shortcut.
+        // "/review changes" asks the model to review; a bare "/review" is the old word for Ask before changes.
         let reviewChanges = name == "/review" && rest.lowercased().hasPrefix("changes")
         if reviewChanges { rest = String(rest.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
         if !reviewChanges, ["/read", "/review", "/edits", "/auto"].contains(name) { rest = String(name.dropFirst()); name = "/permission" }
@@ -1206,7 +1207,7 @@ final class CLI {
             ("/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"),
             ("/models setup", "Suggest coding models that fit this Mac and download one"),
             ("/models runtime", "Install or update llama.cpp; /models runtime PATH uses your own"),
-            ("/status", "Session, model, permission and storage"),
+            ("/status", "Session, model, access level and storage"),
             ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"),

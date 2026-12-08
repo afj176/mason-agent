@@ -98,7 +98,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
             // Reading the web changes nothing here, so it is offered in every mode; every new host still asks.
             "web" when CodeNetworkSettings.WebOffered(session.Network)=>["web_fetch","web_search"],
             "web"=>throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask."),
-            _=>throw new UnauthorizedAccessException("Capability is unavailable in this session mode.")
+            _=>throw new UnauthorizedAccessException("This capability isn't available at this access level.")
         };
         Enabled.UnionWith(tools);
     }

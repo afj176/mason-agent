@@ -121,6 +121,21 @@ final class AccessToolsUpdateTests: XCTestCase {
         current.askOnly = false; current.permission = .readOnly
         XCTAssertEqual(AccessLevel.of(current), .plan, "build with the read-only permission shows as Plan")
 
+        // The model is told the level by the same name the user sees.
+        var asking = Session(workspace: folder.path)
+        asking.permission = .reviewEdits
+        let askPrompt = Agent.systemPrompt(asking)
+        XCTAssertTrue(askPrompt.contains("Access level: Ask before changes. " + AccessLevel.ask.detail), askPrompt)
+        XCTAssertTrue(askPrompt.contains("ask the user to pick it from the access chip"), askPrompt)
+        var planning = Session(workspace: folder.path)
+        planning.askOnly = true
+        let planPrompt = Agent.systemPrompt(planning)
+        XCTAssertTrue(planPrompt.contains("Access level: Plan. "), planPrompt)
+        for old in ["Build mode", "Ask mode", "read-only", "Agent mode", "Permission", "write permission"] {
+            XCTAssertFalse(planPrompt.contains(old), old)
+            XCTAssertFalse(askPrompt.contains(old), old)
+        }
+
         // Setting a level.
         current.permission = .workspaceEdits
         AccessLevel.apply(.plan, to: &current)

@@ -783,7 +783,7 @@ std::string command(const std::string& rest, const Workspace& workspace, const s
         options.here = !has_repository(workspace);
         const std::string id = start(program, workspace, argument, *endpoint, automatic ? Permission::Auto : Permission::ReviewEdits, home, options);
         const auto made = task(id, home);
-        return "Started task " + id + " in the background" + (automatic ? ", in Auto." : "; it will wait for /task allow before each edit and command.") +
+        return "Started task " + id + " in the background" + (automatic ? ", at Auto." : " at Ask before changes; it will wait for /task allow before each edit and command.") +
                (made && made->isolated() ? " It works in worktree " + made->run_in + " (branch " + made->branch + ")." : " " + std::string(kNoGitWarning) + ".") + " /task show " + id + " follows it.";
     }
     if (verb == "show") {
