@@ -1094,7 +1094,7 @@ public sealed partial class MainWindow
         void CaptureProject()
         {
             if (session != null || Environment.GetEnvironmentVariable("MASON_UI_CAPTURE_PROJECT") is not { Length: > 0 } folder || !Directory.Exists(folder)) return;
-            var owner = store.AddProject(folder); Select(store.LastSession(owner.Id) ?? store.New(owner.Workspace), owner);
+            var owner = store.AddProject(folder); Select(store.LastSession(owner.Id) ?? NewSession(owner.Workspace), owner);
         }
         void CaptureViewer(string? kind)
         {
@@ -1127,7 +1127,7 @@ public sealed partial class MainWindow
         extraCaptures.Add(("code-new-session", () =>
         {
             CaptureViewer(null); if (session == null) return;
-            var empty = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count == 0 && s.Turns.Count == 0) ?? store.New(session.Workspace);
+            var empty = store.Sessions.FirstOrDefault(s => s.Workspace == session.Workspace && s.Activities.Count == 0 && s.Turns.Count == 0) ?? NewSession(session.Workspace);
             Select(empty, project);
         }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
@@ -1288,7 +1288,7 @@ public sealed partial class MainWindow
         var args = Environment.GetCommandLineArgs(); int workspaceArg = Array.IndexOf(args, "--code-workspace");
         if (workspaceArg >= 0 && workspaceArg + 1 < args.Length)
         {
-            try { project=store.AddProject(args[workspaceArg+1]);session=store.LastSession(project.Id)??store.New(project.Workspace); }
+            try { project=store.AddProject(args[workspaceArg+1]);session=store.LastSession(project.Id)??NewSession(project.Workspace); }
             catch (Exception error) { state.Text = error.Message; }
         }
         viewerChanged = () => { Arrange(); RenderTranscript(); };
@@ -1479,7 +1479,7 @@ public sealed partial class MainWindow
         void NewProjectSession(CodeProject owner)
         {
             if(codeOperation!=null||!TrySaveCurrent())return;
-            try{Select(store.New(owner.Workspace),owner);}catch(Exception error){state.Text="Could not start a session · "+error.Message;}
+            try{Select(NewSession(owner.Workspace),owner);}catch(Exception error){state.Text="Could not start a session · "+error.Message;}
         }
         async Task OpenWorkspace()
         {
@@ -1489,7 +1489,7 @@ public sealed partial class MainWindow
                 var folder=await new FolderPicker(AppWindow.Id).PickSingleFolderAsync();
                 if(folder==null||!TrySaveCurrent())return;
                 var owner=store.AddProject(folder.Path);
-                Select(store.LastSession(owner.Id)??store.New(owner.Workspace),owner);
+                Select(store.LastSession(owner.Id)??NewSession(owner.Workspace),owner);
             }
             catch (Exception error) { state.Text = error.Message; }
         }
@@ -1796,6 +1796,8 @@ public sealed partial class MainWindow
             try { store.Save(session);return true; } catch (Exception error) { state.Text = "Session save failed · " + error.Message;return false; }
         }
         void Save()=>TrySaveCurrent();
+        // A session the app starts can change files after asking, as on macOS and Linux; "Look only" is a choice under Access, never the default.
+        CodeSession NewSession(string workspace) { var created = store.New(workspace); created.Permission = CodePermission.ReviewEdits; store.Save(created); return created; }
         void RefreshModels()
         {
             try
