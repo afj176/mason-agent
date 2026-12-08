@@ -87,13 +87,13 @@ struct AccessChip: View {
             Text(level.name).font(.system(size: 12, weight: .medium))
             Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
         }
-            .lineLimit(1)
-            .foregroundStyle(AccessChip.ink)
-            .padding(.horizontal, 9)
-            .frame(height: Size.control)
-            .background(Brand.accent.opacity(0.12), in: shape)
-            .overlay(shape.stroke(Brand.accent.opacity(0.6), lineWidth: 1))
-            .contentShape(shape)
+        .lineLimit(1)
+        .foregroundStyle(AccessChip.ink)
+        .padding(.horizontal, 9)
+        .frame(height: Size.control)
+        .background(Brand.accent.opacity(0.12), in: shape)
+        .overlay(shape.stroke(Brand.accent.opacity(0.6), lineWidth: 1))
+        .contentShape(shape)
     }
 }
 
