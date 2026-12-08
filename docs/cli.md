@@ -54,13 +54,13 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 
 ## Options
 
-`mason --workspace PATH` opens another folder, `--resume` continues the last session, and `--read-only`, `--review`, `--edits` or `--auto` sets the permission. To use a server Mason didn't start, pass `--endpoint URL --model ID` for any OpenAI-compatible server on localhost.
+`mason --workspace PATH` opens another folder, `--resume` continues the last session, and `--plan`, `--review`, `--edits` or `--auto` starts at Plan, Ask before changes, Edit files or Auto. To use a server Mason didn't start, pass `--endpoint URL --model ID` for any OpenAI-compatible server on localhost.
 
 Approval rules, models, agents and commands are shared with the app. Sessions started in the terminal are kept separately from the app's.
 
 ## In scripts
 
-`mason exec` runs one request and prints its progress as JSON Lines. It is read-only unless you pass `--auto`.
+`mason exec` runs one request and prints its progress as JSON Lines. It runs at Plan unless you pass `--auto`, which runs it at Auto.
 
 ```sh
 mason exec --workspace . --endpoint http://127.0.0.1:8080 --model MODEL_ID --auto --prompt-file request.txt

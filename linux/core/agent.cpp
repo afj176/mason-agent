@@ -4,6 +4,7 @@
 #include "derived.hpp"
 #include "keep.hpp"
 #include "abilities.hpp"
+#include "access.hpp"
 #include "model_memory.hpp"
 #include "navigation.hpp"
 #include "planning.hpp"
@@ -109,11 +110,12 @@ const std::vector<ToolSpec>& Agent::tools() {
 namespace {
 
 std::string system_prompt(const Session& session) {
-    const bool read_only = session.ask_only || session.permission == Permission::ReadOnly;
+    const bool plan = access_tools::level_of(session) == access_tools::Level::Plan;
     return std::string("You are Mason Agent, a coding agent working in a project folder on Linux. Workspace root is '.': write every path relative to it, such as index.html or src/app.py.\n") +
+           access_tools::prompt_line(session) + "\n"
            "Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.\n"
-           "Make the smallest change that does what was asked, then check your work when a quick check exists.\n" +
-           (read_only ? "This session is read-only: answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
+           "When the level allows changes, make the smallest change that does what was asked, then check your work when a quick check exists. Never change the access level yourself.\n" +
+           (plan ? "At Plan, answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
            "When you are done, reply in plain text with a short summary of what you did and anything the user should verify. "
            "Do not claim a check passed unless you ran it.";
@@ -251,7 +253,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_desktop(const 
         emit_({AgentEvent::Kind::Status, "Looking at " + window.app, {}});
         const PixelDecision decision = seer->see(task, *frame, cancel);
         if (decision.action == "none") return Outcome{"completed", "Seen in " + desktop::label(window) + ": " + decision.observation};
-        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error("This session is read-only. It can look at the window but not click in it. The model saw: " + decision.observation);
+        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Clicking in the attached window") + access_tools::kNeedsChanges + " The model saw: " + decision.observation);
         const std::string at = "(" + std::to_string(decision.x) + ", " + std::to_string(decision.y) + ")";
         const std::string what = decision.action == "click" ? "Click at " + at : "Drag from " + at + " to (" + std::to_string(decision.end_x) + ", " + std::to_string(decision.end_y) + ")";
         if (!approve_({call.name, what + " in " + desktop::label(window), "The vision model saw: " + decision.observation + "\nThis acts on another app's window, outside the project and outside the sandbox.", "window " + window.app})) {
@@ -270,7 +272,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_desktop(const 
         return Outcome{"completed", what + " was made. Before it, the model saw: " + decision.observation + "\n" + desktop::report(window, last_observation_)};
     }
     if (call.name == "desktop_act") {
-        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error("This session is read-only. It can observe the window but not act on it.");
+        if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Acting on the attached window") + access_tools::kNeedsChanges);
         const auto field = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
         const std::string operation = field("operation"), id = field("id"), value = field("value");
         if ((operation != "invoke" && operation != "set") || id.empty()) throw Error("desktop_act needs an operation (invoke or set) and the id of a control from the latest observation.");
@@ -333,7 +335,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     if (!read_only) {
         list.push_back({"apply_edits", "Make several exact replacements in one existing file at once. Each old_text must match exactly once. Nothing is written unless every edit applies.",
                         schema({{"path", text}, {"edits", {{"type", "array"}, {"minItems", 1}, {"maxItems", 32}, {"items", schema({{"old_text", text}, {"new_text", text}}, {"old_text", "new_text"})}}}}, {"path", "edits"})});
-        list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands with this run's permission, and has 16 steps. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
+        list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands at this run's access level, and has 16 steps. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
                         schema({{"task", {{"type", "string"}, {"minLength", 1}, {"maxLength", 2000}, {"description", "What to do and what done looks like."}}},
                                 {"files", {{"type", "array"}, {"items", text}, {"minItems", 1}, {"maxItems", 12}, {"description", "Project paths the helper may edit (it may create them)."}}},
                                 {"check", {{"type", "string"}, {"maxLength", 500}, {"description", "Optional: how to verify the work, such as a page to check or a command to run."}}}},
@@ -485,7 +487,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             const std::optional<LanguageServer> server = language_servers::server_for(kind);
             if (!server) throw Error("No language server for " + (kind.empty() ? std::string("such") : "." + kind) + " files was found on this computer. Use navigate_code for text matches.");
             // A language server reads the project and may run its build, so it is started the way a command is.
-            if (read_only) throw Error("This session is read-only, and starting " + server->name + " is like running a command. Use navigate_code for text matches.");
+            if (read_only) throw Error(access_tools::kPlanLanguageServers);
             if (!sandboxed && !(language_answers_.count(server->name) && language_answers_[server->name])) {
                 const std::string detail = "Starts " + join(server->command, " ") + " on this project with your account and environment, until this request ends. It is not sandboxed, and some language servers run the project's build.";
                 language_answers_[server->name] = allowed({call.name, "Start " + server->name + " to look up " + *path + ":" + std::to_string(whole("line")), detail, "language server " + server->name}, session);
@@ -545,7 +547,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         return Outcome{"completed", answer};
     }
     if (call.name == "apply_edits") {
-        if (read_only) throw Error("This session is read-only. Tell the user what you would change instead.");
+        if (read_only) throw Error(access_tools::kPlanWrites);
         const auto path = text("path");
         if (!path || !arguments.contains("edits") || !arguments["edits"].is_array() || arguments["edits"].empty() || arguments["edits"].size() > 32) throw Error("apply_edits needs a path and 1 to 32 edits.");
         if (!workspace.exists(*path)) throw Error(*path + " does not exist. Use write_file to create it.");
@@ -596,7 +598,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         return Outcome{"completed", "Edited " + *path + " with " + std::to_string(edits) + (edits == 1 ? " change" : " changes") + " (+" + std::to_string(counts.added) + " −" + std::to_string(counts.removed) + ")."};
     }
     if (call.name == "start_job" || call.name == "run_workflow" || call.name == "run_command" || call.name == "start_terminal") {
-        if (read_only) throw Error("This session is read-only. Commands are not available.");
+        if (read_only) throw Error(access_tools::kPlanCommands);
         std::string command, title, subject;
         const bool background = call.name == "start_job" || call.name == "start_terminal";
         if (call.name == "run_workflow") {
@@ -724,7 +726,7 @@ std::optional<Verification> Agent::verify(const Workspace& workspace, const Sess
     receipt.repairs = repairs;
     if (!may_verify(session)) {
         receipt.verdict = "notRun";
-        receipt.output = "Mason runs it by itself in Auto, or when you have chosen Always Allow for the verify workflow.";
+        receipt.output = "Mason runs it by itself at the Auto level, or when you have chosen Always Allow for the verify workflow.";
         return receipt;
     }
     check_cancel(cancel);
@@ -1849,7 +1851,7 @@ std::string Agent::ask_readonly(const json& arguments, const Workspace& workspac
 
 std::string Agent::run_helper(const json& arguments, const Workspace& workspace, Session& session, Activity& activity, size_t slot, const CancelToken& cancel) {
     if (depth_ > 0) throw Error("A helper cannot start another helper.");
-    if (session.ask_only || session.permission == Permission::ReadOnly) throw Error("This session is read-only, so it cannot hand out work that edits files.");
+    if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Handing work to a helper") + access_tools::kNeedsChanges);
     const std::string task = arguments.contains("task") && arguments["task"].is_string() ? trim(arguments["task"].get<std::string>()) : "";
     if (task.empty() || utf8_length(task) > helpers::kTaskLimit) throw Error("delegate_task needs a task of 1 to 2,000 characters: what to do and what done looks like.");
     const std::string check = arguments.contains("check") && arguments["check"].is_string() ? trim(arguments["check"].get<std::string>()) : "";
@@ -2086,7 +2088,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             return finish("completed", found.empty() ? (skip > 0 ? "No more matches." : "No matches.") : found);
         }
         if (call.name == "edit_file" || call.name == "write_file") {
-            if (read_only) throw Error("This session is read-only. Tell the user what you would change instead.");
+            if (read_only) throw Error(access_tools::kPlanWrites);
             const auto path = text("path");
             if (!path) throw Error(call.name + " needs a path.");
             std::optional<std::string> before;
@@ -2133,7 +2135,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             return finish("completed", std::string(before ? "Edited " : "Created ") + *path + " (+" + std::to_string(counts.added) + " −" + std::to_string(counts.removed) + ").");
         }
         if (call.name == "run_shell") {
-            if (read_only) throw Error("This session is read-only. Commands are not available.");
+            if (read_only) throw Error(access_tools::kPlanCommands);
             const auto command = text("command");
             if (!command) throw Error("run_shell needs a command.");
             const bool sandboxed = session.permission == Permission::Auto;

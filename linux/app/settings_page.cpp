@@ -612,11 +612,11 @@ void SettingsPage::refresh() {
     entry_row(search_group, embeddings ? "Change the server" : "Choose a server", "http://127.0.0.1:8081/  MODEL", "Use", [typed](const std::string& text) { typed(text); });
 
     // ---- schedules ----
-    AdwPreferencesGroup* schedule_group = group(content_, "Schedules", "Requests Mason runs by itself while this app is open (or when mason --run-due is run). A scheduled run is unattended: nothing is approved for it, so it is read-only unless it is marked Auto.");
+    AdwPreferencesGroup* schedule_group = group(content_, "Schedules", "Requests Mason runs by itself while this app is open (or when mason --run-due is run). A scheduled run is unattended: nothing is approved for it, so it runs at Plan unless it is marked Auto.");
     if (all_schedules.empty()) row(schedule_group, "No schedules", "Add one below. It will work in the current project with the model that is running now.");
     for (const Schedule& schedule : all_schedules) {
         const std::string name = schedule.name;
-        std::string detail = schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "read-only") + "  ·  " + fs::path(schedule.workspace).filename().string() + "\n" + utf8_prefix(schedule.prompt, 120);
+        std::string detail = schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "Plan") + "  ·  " + fs::path(schedule.workspace).filename().string() + "\n" + utf8_prefix(schedule.prompt, 120);
         if (!schedule.last_outcome.empty()) detail += "\nLast run: " + schedule.last_outcome;
         AdwActionRow* line = row(schedule_group, schedule.name, detail);
         button(line, "Run Now", [&c, name] { c.schedule_command("run " + name); });

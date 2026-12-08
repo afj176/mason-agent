@@ -1140,17 +1140,18 @@ private:
             term::line(paint(term::dim, "  " + mode_name()));
             return true;
         }
+        // The older words for /access: read (Plan), review (Ask before changes), edits (Edit files) and auto (Auto).
         if (name == "/permission" || name == "/permissions") {
-            if (rest.empty()) { term::line("  " + mode_name() + paint(term::dim, "  ·  /permission read | review | edits | auto")); return true; }
+            if (rest.empty()) { term::line("  " + mode_name() + paint(term::dim, "  ·  /access plan | ask | edits | auto")); return true; }
             const std::string choice = to_lower(rest);
-            if (choice == "read" || choice == "read-only") { set_permission(Permission::ReadOnly); term::line(paint(term::dim, "  Read-only: Mason reads and answers.")); }
-            else if (choice == "review") { set_permission(Permission::ReviewEdits); term::line(paint(term::dim, "  Review edits: you approve each edit and command.")); }
-            else if (choice == "edits") { set_permission(Permission::WorkspaceEdits); term::line(paint(term::dim, "  Workspace edits: edits apply without asking; commands still ask.")); }
-            else if (choice == "auto") {
-                set_permission(Permission::Auto);
-                term::line(paint(term::dim, "  Auto: commands run in a sandbox (bubblewrap), limited to this project, with network access off."));
-                if (!shell::sandbox_available()) term::line(paint(term::yellow, "  bubblewrap cannot create a sandbox here, so commands will be refused in Auto. Install bubblewrap, or use /edits."));
-            } else throw Error("Use /permission read, review, edits or auto.");
+            if (choice == "read" || choice == "read-only") set_permission(Permission::ReadOnly);
+            else if (choice == "review") set_permission(Permission::ReviewEdits);
+            else if (choice == "edits") set_permission(Permission::WorkspaceEdits);
+            else if (choice == "auto") set_permission(Permission::Auto);
+            else throw Error("Use /access plan, ask, edits or auto.");
+            const access_tools::Choice& now = access_tools::choice(access_tools::level_of(session_));
+            term::line(paint(term::dim, std::string("  ") + now.name + ": " + now.detail));
+            if (choice == "auto" && !shell::sandbox_available()) term::line(paint(term::yellow, "  bubblewrap cannot create a sandbox here, so Auto refuses commands. Install bubblewrap, or pick Edit files (/access edits)."));
             return true;
         }
         if (name == "/status") { status(); return true; }
@@ -1440,8 +1441,8 @@ private:
             {"/new [request]", "Start a separate session, optionally with its first request"},
             {"/resume [number]", "List this folder's sessions, or continue one"},
             {"/sessions delete NUMBER", "Delete a session from this folder, after you confirm"},
-            {"/ask · /build", "Plan (answer questions only), or back to making changes"},
-            {"/permission read|review|edits|auto", "What Mason may do without asking (also /review, /edits, /auto)"},
+            {"/ask · /build", "Older words: /ask picks Plan; /build leaves Plan for the level it had (Ask before changes if none)"},
+            {"/permission read|review|edits|auto", "Older words for /access plan|ask|edits|auto (also /read, /review, /edits, /auto)"},
             {"/diff [path]", "Show what this session changed"},
             {"/undo · /redo", "Put back, or reapply, everything the latest request changed"},
             {"/changes review|keep", "Review changes when done, or keep them automatically (every run can still be undone)"},
@@ -1517,7 +1518,7 @@ private:
             {"/models cancel [NAME]", "Delete a paused download"},
             {"/models setup", "Suggest coding models that fit this computer and download one"},
             {"/models runtime [PATH|managed]", "Install or update llama.cpp, or use your own llama-server"},
-            {"/status", "Session, model, permission and storage"},
+            {"/status", "Session, model, access level and storage"},
             {"/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"},
             {"/theme light|dark|system", "Choose the light or dark mode, or follow the system (shared with Mason Agent)"},
             {"/exit", "Leave (Ctrl+C twice also works)"},
@@ -3396,10 +3397,11 @@ private:
 };
 
 const char* const kUsage =
-    "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--read-only | --review | --edits | --auto]\n"
+    "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto]\n"
     "  Opens an interactive session in the current folder. No options are needed: mason uses a model that is\n"
     "  already running, restarts the one you used last, or helps you choose or download one.\n"
-    "  New sessions ask before each edit and command (--review).\n"
+    "  New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works),\n"
+    "  --edits at Edit files and --auto at Auto. /access changes the level in a session.\n"
     "mason chat [--resume] [--endpoint URL --model ID]\n"
     "  Chat with the model, not tied to a project: the same saved chats as Mason Agent's Chat. It can read the web,\n"
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
@@ -3480,7 +3482,7 @@ int main(int argc, char** argv) {
         if (name == "--auto") permission = Permission::Auto;
         else if (name == "--edits") permission = Permission::WorkspaceEdits;
         else if (name == "--review") permission = Permission::ReviewEdits;
-        else if (name == "--read-only") permission = Permission::ReadOnly;
+        else if (name == "--plan" || name == "--read-only") permission = Permission::ReadOnly;
         else if (name == "--resume") resume = true;
         else if (name == "--run-due") run_due = true;
         else if ((name == "--workspace" || name == "--endpoint" || name == "--model") && i + 1 < arguments.size()) {

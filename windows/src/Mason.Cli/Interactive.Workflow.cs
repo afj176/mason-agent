@@ -284,7 +284,7 @@ internal sealed partial class Interactive
                 session.Reasoning, session.RoleCallLimit, session.RecordModelDecisions);
             var permission = session.Mode == "ask" ? CodePermission.ReadOnly : session.Permission;
             var id = tasks.Start(OwnProgram, scope.Root, argument, main.Endpoint, main.Model, permission, main.Lifetime, models: models);
-            Lines("Started task " + Short(id) + " in the background" + (permission == CodePermission.Auto ? ", in Auto." : permission == CodePermission.ReadOnly ? ", read-only." : "; it will wait for /task allow before each edit and command.") + " /task show " + Short(id) + " follows it.");
+            Lines("Started task " + Short(id) + " in the background" + (permission == CodePermission.Auto ? ", in Auto." : permission == CodePermission.ReadOnly ? ", at Plan (reads and answers, changes nothing)." : "; it will wait for /task allow before each edit and command.") + " /task show " + Short(id) + " follows it.");
             return;
         }
         if (verb == "show")

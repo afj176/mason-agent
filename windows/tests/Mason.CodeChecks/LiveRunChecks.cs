@@ -162,7 +162,7 @@ internal static class LiveRunChecks
 
     static CodeLocalModel Model(SlowStub stub) =>
         new(new AiEndpointProfile { Model = "live-test", Endpoint = "http://127.0.0.1:18141", ManagedCapability = AiCapability.Chat }, "", "default", _ => { }, () => new LocalAiClient(stub));
-    static CodeMessage[] Messages => [new("system", CodeProtocol.Instructions + "\nAgent mode: build"), new("user", "Make the page.")];
+    static CodeMessage[] Messages => [new("system", CodeProtocol.Instructions + "\nAccess level: Ask before changes."), new("user", "Make the page.")];
 
     static async Task Native(string area, Action<bool, string> check)
     {

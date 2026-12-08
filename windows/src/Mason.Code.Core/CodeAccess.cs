@@ -36,6 +36,22 @@ public static class CodeAccess
     /// <summary>The session's access level, the chip's words: Plan when it reads only (ask mode, or build with Look only).</summary>
     public static CodeAccessChange Level(CodeSession session) => Change(EffectivePermission(session));
 
+    /// <summary>What every request's system prompt says about access (docs/design/access.md, "What the model is told"):
+    /// the level by the name the user sees, and how the user changes it.</summary>
+    public static string PromptLine(CodeSession session)
+    {
+        var level = Level(session);
+        return PromptMarker + level.Name + ". " + level.Detail + " The user sets it with the access chip under the message box " +
+            "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it. " +
+            "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
+    }
+
+    public const string PromptMarker = "\nAccess level: ";
+
+    /// <summary>Whether a system prompt's access level lets the run change files (any level but Plan).</summary>
+    public static bool PromptAllowsChanges(string system) =>
+        system.Contains(PromptMarker, StringComparison.Ordinal) && !system.Contains(PromptMarker + "Plan.", StringComparison.Ordinal);
+
     /// <summary>Sets a level. Plan is the ask mode and keeps the stored permission, so leaving Plan returns to it; any other
     /// level is build with that permission. A build session never keeps Look only.</summary>
     public static void Apply(CodeSession session, CodePermission level)

@@ -88,6 +88,16 @@ internal static class AccessToolsUpdateChecks
         check(session.Mode == "ask" && CodeAccess.Level(session).Name == "Plan", "Shift+Tab wraps from Auto to Plan");
         CodeAccess.Apply(session, CodeAccess.Next(session));
         check(session.Mode == "build" && session.Permission == CodePermission.ReviewEdits, "Leaving Plan never lands on Look only");
+        // What the model is told (access.md): the level by the name the user sees, and how the user changes it.
+        var askLine = CodeAccess.PromptLine(session);
+        check(askLine.StartsWith("\nAccess level: Ask before changes. You OK each edit and each command.", StringComparison.Ordinal) && askLine.Contains("access chip", StringComparison.Ordinal)
+              && CodeAccess.PromptAllowsChanges(askLine), "The model hears Ask before changes and that the access chip changes it");
+        var planPrompt = new CodeSession { Workspace = project, Mode = "ask" };
+        var planLine = CodeAccess.PromptLine(planPrompt);
+        check(planLine.StartsWith("\nAccess level: Plan.", StringComparison.Ordinal) && !CodeAccess.PromptAllowsChanges(planLine), "The model hears Plan, which allows no changes");
+        var told = CodeProtocol.Instructions + askLine + planLine;
+        check(new[] { "Build mode", "Ask mode", "Read-only mode", "read-only mode", "Ask/read-only", "permission mode", "write permission", "Agent mode" }.All(old => !told.Contains(old, StringComparison.Ordinal)),
+            "Nothing the model is told about access uses the old Build/Ask/read-only words");
         var switchSession = new CodeSession { Workspace = project, ChangesMode = "" };
         CodeChangesSettings.SetReview(switchSession, false);
         check(!CodeChangesSettings.ReviewOf(switchSession, profile) && switchSession.ChangesMode == CodeChangesSettings.Keep, "Review changes when done off keeps changes");

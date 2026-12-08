@@ -110,7 +110,7 @@ std::vector<AcceptanceResult> run(const Workspace& workspace, const AcceptanceCo
             }
         }
     } else if (require_sandbox && !shell::sandbox_available()) {
-        throw Error("The sandbox is unavailable here, so Auto will not run the project's application. Choose another permission mode to be asked first.");
+        throw Error("The sandbox is unavailable here, so Auto will not run the project's application. At Ask before changes or Edit files it asks first: the user picks the level from the access chip under the message box.");
     }
     std::vector<AcceptanceResult> results;
     for (const AcceptanceScenario& scenario : contract.scenarios) {

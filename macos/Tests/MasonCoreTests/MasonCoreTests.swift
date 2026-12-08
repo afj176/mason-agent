@@ -198,6 +198,11 @@ final class MasonCoreTests: XCTestCase {
         var (store2, readOnly) = try self.session(.readOnly)
         await Agent(store: store2, model: ScriptedModel([edit, call("run_shell", ["command": "touch made"]), ModelReply(text: "I can only read.")]), approve: { _ in XCTFail("read-only must not ask"); return true }, emit: { _ in }).run(&readOnly, request: "Fix add")
         XCTAssertEqual(readOnly.activities.map(\.state), [.failed, .failed])
+        // The refusals name the level and the access chip, never read-only or Build.
+        XCTAssertTrue(readOnly.activities[0].result.contains("Plan doesn't change files"), readOnly.activities[0].result)
+        XCTAssertTrue(readOnly.activities[0].result.contains("from the access chip under the message box"), readOnly.activities[0].result)
+        XCTAssertTrue(readOnly.activities[1].result.contains("Plan doesn't run commands"), readOnly.activities[1].result)
+        XCTAssertFalse(readOnly.activities.contains { $0.result.contains("read-only") || $0.result.contains("Build") })
         XCTAssertEqual(try Workspace(path: folder.path).read("calc.py"), "def add(a, b):\n    return a - b\n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("made").path))
     }
@@ -1842,7 +1847,7 @@ final class ScheduleTests: XCTestCase {
         XCTAssertEqual(saved[0].prompt, "Run the linter -- and fix what it finds")
         XCTAssertTrue(saved[0].auto && !saved[1].auto)
         XCTAssertEqual(saved[1].cadence, .hourly)
-        XCTAssertTrue(try Schedules.command("list", home: home, workspace: project.path, endpoint: endpoint, now: now).contains("report  ·  Every hour at :15  ·  read-only"))
+        XCTAssertTrue(try Schedules.command("list", home: home, workspace: project.path, endpoint: endpoint, now: now).contains("report  ·  Every hour at :15  ·  Plan"))
 
         for bad in ["add tidy daily 09:00 -- again", "add x daily 25:00 -- p", "add x weekly 09:00 -- p", "add x daily 09:00", "add two words daily 09:00 -- p", "remove nothing", "nonsense"] {
             XCTAssertThrowsError(try Schedules.command(bad, home: home, workspace: project.path, endpoint: endpoint, now: now), bad)
@@ -2742,7 +2747,7 @@ final class LanguageServerTests: XCTestCase {
         session.permission = .readOnly; session.askOnly = true
         await Agent(store: store, model: ScriptedModel([ask, ModelReply(text: "No.")]), approve: { _ in XCTFail("a read-only session must not ask"); return false }, emit: { _ in }).run(&session, request: "Again")
         XCTAssertEqual(session.activities.last?.state, .failed)
-        XCTAssertTrue(session.activities.last?.result.contains("read-only") ?? false)
+        XCTAssertTrue(session.activities.last?.result.contains("Plan doesn't start language servers") ?? false)
     }
 }
 

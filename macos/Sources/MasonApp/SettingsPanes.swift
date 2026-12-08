@@ -402,7 +402,7 @@ struct SchedulesPane: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(schedule.name).fontWeight(.medium)
-                            Text("\(schedule.summary)  ·  \(schedule.auto ? "Auto" : "read-only")  ·  \(URL(fileURLWithPath: schedule.workspace).lastPathComponent)").font(.caption).foregroundStyle(.secondary)
+                            Text("\(schedule.summary)  ·  \(schedule.auto ? "Auto" : "Plan")  ·  \(URL(fileURLWithPath: schedule.workspace).lastPathComponent)").font(.caption).foregroundStyle(.secondary)
                             Text(schedule.prompt).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             if !schedule.lastOutcome.isEmpty { Text("Last run: \(schedule.lastOutcome)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         }
@@ -420,7 +420,7 @@ struct SchedulesPane: View {
             } header: {
                 Text("Schedules")
             } footer: {
-                Text("Mason runs these while the app is open, or when mason --run-due is run. A scheduled run is unattended: nothing is approved for it, so it is read-only unless it is marked Auto.")
+                Text("Mason runs these while the app is open, or when mason --run-due is run. A scheduled run is unattended: nothing is approved for it, so it runs at Plan unless it is marked Auto.")
             }
         }
         .formStyle(.grouped)

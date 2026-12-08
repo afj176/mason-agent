@@ -159,7 +159,7 @@ public sealed partial class CodeEngine
         var keys = a.EnumerateObject().Select(p => p.Name).ToArray();
         if (keys.Contains("check")) CodeProtocol.Exact(a, "task", "files", "check"); else CodeProtocol.Exact(a, "task", "files");
         if (session.EditScope != null || session.HelperParent != null) throw new UnauthorizedAccessException("Helpers cannot start helpers.");
-        if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need a Build run that can edit files.");
+        if (session.Mode != "build" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Helpers need an access level that can change files: Ask before changes, Edit files or Auto.");
         string task = S(a, "task"), check = keys.Contains("check") ? S(a, "check") : "";
         if (string.IsNullOrWhiteSpace(task) || task.Length > CodeHelpers.MaxTask) throw new ArgumentException("Describe the helper's task in 1–2,000 characters: what to do and what done looks like.");
         if (check.Length > CodeHelpers.MaxCheck) throw new ArgumentException("Keep the check to 500 characters.");

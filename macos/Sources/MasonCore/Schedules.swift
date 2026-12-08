@@ -12,7 +12,7 @@ public struct Schedule: Codable, Identifiable, Equatable {
     public var prompt: String
     /// The model server to use. When it is not answering at run time, the run is recorded as skipped.
     public var endpoint: ModelEndpoint
-    /// Auto: edits apply and commands run sandboxed. Otherwise the run is read-only. Nothing is ever approved for it.
+    /// Auto: edits apply and commands run sandboxed. Otherwise the run is at Plan. Nothing is ever approved for it.
     public var auto: Bool
     public var cadence: Cadence
     public var hour: Int
@@ -96,7 +96,7 @@ public enum Schedules {
 
     /// Starts one schedule now as a background run, through the same path as /bg: in its own worktree when the
     /// project is a Git repository, otherwise in the project folder. It has the schedule's permission: Auto runs edits
-    /// and sandboxed commands; otherwise the run is read-only. Returns the run's id, or nil when it could not start.
+    /// and sandboxed commands; otherwise the run is at Plan. Returns the run's id, or nil when it could not start.
     /// The schedule's last run and outcome are saved. `launch` replaces starting a worker process in tests.
     @discardableResult
     public static func run(_ schedule: Schedule, home: URL, program: String, launch: ((BackgroundTask) throws -> Void)? = nil) async -> String? {
@@ -148,7 +148,7 @@ public enum Schedules {
             return schedules.map { schedule in
                 let next = schedule.enabled ? "next " + formatter.string(from: schedule.next(after: max(schedule.lastRun ?? schedule.created, now))) : "off"
                 let last = schedule.lastRun.map { "last " + formatter.string(from: $0) + (schedule.lastOutcome.isEmpty ? "" : " · " + schedule.lastOutcome) } ?? "not run yet"
-                return "\(schedule.name)  ·  \(schedule.summary)  ·  \(schedule.auto ? "Auto" : "read-only")  ·  \(next)\n    \(URL(fileURLWithPath: schedule.workspace).lastPathComponent): \(schedule.prompt.prefix(80))\n    \(last)"
+                return "\(schedule.name)  ·  \(schedule.summary)  ·  \(schedule.auto ? "Auto" : "Plan")  ·  \(next)\n    \(URL(fileURLWithPath: schedule.workspace).lastPathComponent): \(schedule.prompt.prefix(80))\n    \(last)"
             }.joined(separator: "\n")
         case "add":
             guard parts.count >= 2, words.count >= 4, let cadence = Schedule.Cadence(rawValue: words[2].lowercased()) else { throw MasonError("Use:\n" + usage) }
@@ -169,7 +169,7 @@ public enum Schedules {
             schedule.created = now
             schedules.append(schedule)
             try save(schedules, home: home)
-            return "Scheduled \(schedule.name): \(schedule.summary.lowercased()), \(auto ? "in Auto (edits and sandboxed commands)" : "read-only"), with \(endpoint.model). It starts as a background run while the Mason app is open, or when mason --run-due is run."
+            return "Scheduled \(schedule.name): \(schedule.summary.lowercased()), \(auto ? "at Auto (edits and sandboxed commands)" : "at Plan (reads and answers, changes nothing)"), with \(endpoint.model). It starts as a background run while the Mason app is open, or when mason --run-due is run."
         case "on", "off":
             let at = try index(words.dropFirst().first)
             schedules[at].enabled = words[0].lowercased() == "on"

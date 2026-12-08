@@ -2135,7 +2135,7 @@ void MainWindow::refresh_plan() {
             const bool manual = row.item.workflow.empty();
             auto* check = Gtk::make_managed<Gtk::Button>(controller_.milestone_busy == id ? "Checking…" : manual ? "Record What You Saw…" : "Run Check");
             check->set_sensitive(row.state != "Blocked" && controller_.milestone_busy.empty() && !controller_.running);
-            check->set_tooltip_text(manual ? "Record what you observed as this milestone's evidence" : "Run the workflow " + row.item.workflow + ". Mason runs it in Auto, or when you chose Always Allow for it.");
+            check->set_tooltip_text(manual ? "Record what you observed as this milestone's evidence" : "Run the workflow " + row.item.workflow + ". Mason runs it at the Auto level, or when you chose Always Allow for it.");
             check->signal_clicked().connect([this, id, manual] {
                 if (manual) { observing_ = id; Glib::signal_idle().connect_once([this] { refresh_changes(); }); }
                 else controller_.check_milestone(id, "");

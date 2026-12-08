@@ -417,10 +417,10 @@ try
     try { _ = await new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(exhaustedHandler)).Summarize(CodeContext.DigestRequest("", "Source"), default); } catch (InvalidDataException) { digestRefused = true; }
     Check(digestRefused && exhaustedHandler.Calls == 2, "coding digest retry is bounded and never accepts a second incomplete response");
     var firstAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(new ModelHandler(actionText, true)));
-    _ = await firstAdapter.Next([new("system", CodeProtocol.Instructions + "\nAgent mode: build"), new("user", "{\"request\":\"Build\",\"references\":[]}")], _ => { }, default);
+    _ = await firstAdapter.Next([new("system", CodeProtocol.Instructions + "\nAccess level: Ask before changes."), new("user", "{\"request\":\"Build\",\"references\":[]}")], _ => { }, default);
     Check(true, "new Build request requires a tool in the wire schema");
     var checkpointAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(new ModelHandler(actionText, false)));
-    _ = await checkpointAdapter.Next([new("system", CodeProtocol.Instructions + "\nAgent mode: build"), new("user", "{\"coding_checkpoint\":\"retained\",\"ledger\":{}}")], _ => { }, default);
+    _ = await checkpointAdapter.Next([new("system", CodeProtocol.Instructions + "\nAccess level: Ask before changes."), new("user", "{\"coding_checkpoint\":\"retained\",\"ledger\":{}}")], _ => { }, default);
     Check(true, "checkpoint-only projection permits a final answer while engine completion evidence remains authoritative");
     var schemaBody = new ChatGenerationOptions { ResponseSchema = CodeSchema.Action(true) }.Body(profile, [new("user", "Build.")], 500, true);
     using (var schemaJson = JsonDocument.Parse(JsonSerializer.Serialize(schemaBody)))

@@ -166,10 +166,10 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
         for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && messages[i].Content.StartsWith("{\"request\":", StringComparison.Ordinal)) lastRequest = i;
-        bool firstBuildAction = lastRequest >= 0 && messages.Any(m => m.Role == "system" && m.Content.Contains("\nAgent mode: build", StringComparison.Ordinal)) && !messages.Skip(lastRequest + 1).Any(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal));
+        bool firstBuildAction = lastRequest >= 0 && messages.Any(m => m.Role == "system" && CodeAccess.PromptAllowsChanges(m.Content)) && !messages.Skip(lastRequest + 1).Any(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal));
         if (server.Llama)
         {
-            bool build = messages.Any(m => m.Role == "system" && m.Content.Contains("\nAgent mode: build", StringComparison.Ordinal));
+            bool build = messages.Any(m => m.Role == "system" && CodeAccess.PromptAllowsChanges(m.Content));
             bool repairing = messages.Count > 0 && messages[^1].Role == "user" && messages[^1].Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
             options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, build ? 1600 : 8000,
                 CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing, observedHashes: messages.FirstOrDefault()?.ObservedHashes);

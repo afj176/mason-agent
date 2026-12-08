@@ -167,7 +167,6 @@ struct ChatView: View {
                 .accessibilityLabel("Message")
             HStack(spacing: 6) {
                 if let chat = model.chat { ChatPlusButton(chat: chat) }
-                ChatModeSegment()
                 Spacer(minLength: 6)
                 if model.chatRunning {
                     SquareButton(icon: "stop.fill", help: "Stop (⌘.)") { model.stopChat() }
@@ -180,28 +179,6 @@ struct ChatView: View {
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Brand.seam, lineWidth: 1))
         .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
-    }
-}
-
-/// Build/Ask in a chat: Ask is on, and Build is off because a chat has no project.
-struct ChatModeSegment: View {
-    var body: some View {
-        HStack(spacing: 0) {
-            Text("Build")
-                .font(.system(size: 12)).foregroundStyle(Brand.muted.opacity(0.6))
-                .padding(.horizontal, 10).frame(maxHeight: .infinity)
-            Text("Ask")
-                .font(.system(size: 12, weight: .medium)).foregroundStyle(Brand.ink)
-                .padding(.horizontal, 10).frame(maxHeight: .infinity)
-                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 5))
-                .shadow(color: .black.opacity(0.06), radius: 0.5, y: 0.5)
-        }
-        .padding(2)
-        .frame(height: Size.control)
-        .background(Brand.selected, in: RoundedRectangle(cornerRadius: Size.radius))
-        .help("A chat only asks. Start a session in a project to build.")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Mode: Ask")
     }
 }
 

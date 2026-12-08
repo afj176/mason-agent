@@ -248,7 +248,7 @@ std::string command(const std::string& arguments, const fs::path& home, const st
         for (const Schedule& schedule : all) {
             const std::string next = schedule.enabled ? "next " + local_text(schedule.next(std::max({schedule.last_run, schedule.created, now}))) : "off";
             const std::string last = schedule.last_run > 0 ? "last " + local_text(schedule.last_run) + (schedule.last_outcome.empty() ? "" : " · " + schedule.last_outcome) : "not run yet";
-            text += (text.empty() ? "" : "\n") + schedule.name + "  ·  " + schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "read-only") + "  ·  " + next + "\n    " +
+            text += (text.empty() ? "" : "\n") + schedule.name + "  ·  " + schedule.summary() + "  ·  " + (schedule.automatic ? "Auto" : "Plan") + "  ·  " + next + "\n    " +
                     fs::path(schedule.workspace).filename().string() + ": " + utf8_prefix(schedule.prompt, 80) + "\n    " + last;
         }
         return text;
@@ -289,7 +289,7 @@ std::string command(const std::string& arguments, const fs::path& home, const st
         schedule.created = now;
         all.push_back(schedule);
         save(all, home);
-        return "Scheduled " + schedule.name + ": " + to_lower(schedule.summary()) + ", " + (schedule.automatic ? "in Auto (edits and sandboxed commands)" : "read-only") + ", with " + endpoint->model +
+        return "Scheduled " + schedule.name + ": " + to_lower(schedule.summary()) + ", " + (schedule.automatic ? "at Auto (edits and sandboxed commands)" : "at Plan (reads and answers)") + ", with " + endpoint->model +
                ". It runs while the Mason app is open, or when mason --run-due is run.";
     }
     if (verb == "on" || verb == "off") {

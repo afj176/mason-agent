@@ -524,7 +524,7 @@ extension Agent {
                     throw MasonError("No language server for .\(kind) files was found on this computer. Use navigate_code for text matches.")
                 }
                 // A language server reads the project and may run its build, so it is started the way a command is.
-                if readOnly { throw MasonError("This session is read-only, and starting \(server.name) is like running a command. Use navigate_code for text matches.") }
+                if readOnly { throw MasonError(AccessLevel.planLanguageServer) }
                 if !sandboxed, languageAnswers[server.name] != true {
                     let detail = "Starts \(server.command.joined(separator: " ")) on this project with your account and environment, until this request ends. It is not sandboxed, and some language servers run the project's build."
                     languageAnswers[server.name] = await allowed(ApprovalRequest(tool: call.name, title: "Start \(server.name) to look up \(path):\(line)", detail: detail, subject: "language server " + server.name), session: &session)
@@ -597,7 +597,7 @@ extension Agent {
             return (.completed, ReadonlyHelper.report(findings))
 
         case "apply_edits":
-            if readOnly { throw MasonError("This session is read-only. Tell the user what you would change instead.") }
+            if readOnly { throw MasonError(AccessLevel.planWrite) }
             guard let path = text("path"), let edits = arguments["edits"] as? [[String: Any]], (1...32).contains(edits.count) else { throw MasonError("apply_edits needs a path and 1 to 32 edits.") }
             guard workspace.exists(path) else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
             let before = try workspace.read(path)
@@ -624,7 +624,7 @@ extension Agent {
             return (.completed, "Edited \(path) with \(edits.count) change\(edits.count == 1 ? "" : "s") (+\(counts.added) −\(counts.removed))." + said)
 
         case "start_job", "run_workflow", "run_command", "start_terminal":
-            if readOnly { throw MasonError("This session is read-only. Commands are not available.") }
+            if readOnly { throw MasonError(AccessLevel.planCommand) }
             let command: String, title: String, subject: String
             let background = call.name == "start_job" || call.name == "start_terminal"
             if call.name == "run_workflow" {

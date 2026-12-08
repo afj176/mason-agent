@@ -317,7 +317,7 @@ internal static class ModelDownloadChecks
         {
             var stub = new ChatStub();
             var model = new CodeLocalModel(p, "", "default", _ => { }, () => new LocalAiClient(stub));
-            var messages = new CodeMessage[] { new("system", CodeProtocol.Instructions + "\nAgent mode: build"), new("user", "Build the requested change.") };
+            var messages = new CodeMessage[] { new("system", CodeProtocol.Instructions + "\nAccess level: Ask before changes."), new("user", "Build the requested change.") };
             await model.Next(messages, _ => { }, default);
             // A step that follows a tool result.
             await model.Next([.. messages, new("assistant", "{\"version\":1,\"message\":\"Reading.\",\"tool\":{\"name\":\"list_files\",\"arguments\":{\"path\":\".\",\"limit\":20}}}"),

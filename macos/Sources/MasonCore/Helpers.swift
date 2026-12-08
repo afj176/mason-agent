@@ -178,7 +178,7 @@ extension Agent {
     /// delegate_task: runs the helper and returns its report as the call's result, with the trace for the card.
     func delegate(_ arguments: [String: Any], workspace: Workspace, session: inout Session, activity: Activity) async throws -> (Activity.State, String, HelperTrace) {
         if helperScope != nil { throw MasonError(HelperWords.nested) }
-        if session.askOnly || session.permission == .readOnly { throw MasonError("This session is read-only, and a helper changes files. Do the reading yourself.") }
+        if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("A helper") + " Do the reading yourself.") }
         let task = ((arguments["task"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...2000).contains(task.count) else { throw MasonError("delegate_task needs a task of 1 to 2,000 characters: what to do and what done looks like.") }
         guard let given = arguments["files"] as? [String], (1...HelperWords.fileLimit).contains(given.count) else {

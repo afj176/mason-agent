@@ -184,7 +184,7 @@ extension Agent {
         ]
     }()
 
-    /// The window tools a session is offered: none without an attached window, and no acting in a read-only session.
+    /// The window tools a session is offered: none without an attached window, and no acting at Plan.
     static func desktopTools(for session: Session, available: Bool) -> [ToolSpec] {
         guard available, session.desktop != nil else { return [] }
         return session.askOnly || session.permission == .readOnly ? Array(desktopTools.prefix(2)) : desktopTools
@@ -202,7 +202,7 @@ extension Agent {
             emit(.status("Looking at \(window.app)"))
             let decision = try await seer.see(task: task, frame: frame)
             guard decision.action != "none" else { return (.completed, "Seen in \(window.label): \(decision.observation)") }
-            if session.askOnly || session.permission == .readOnly { throw MasonError("This session is read-only. It can look at the window but not click in it. The model saw: \(decision.observation)") }
+            if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("Clicking in the attached window") + " The model saw: \(decision.observation)") }
             let what = decision.action == "click" ? "Click at (\(decision.x), \(decision.y))" : "Drag from (\(decision.x), \(decision.y)) to (\(decision.endX), \(decision.endY))"
             let asked = ApprovalRequest(tool: call.name, title: "\(what) in \(window.label)", detail: "The vision model saw: \(decision.observation)\nThis acts on another app's window, outside the project and outside the sandbox.", subject: "window " + window.app)
             guard await approve(asked) else { return (.denied, "The user declined. Do not retry it; ask what they want instead.") }
@@ -214,7 +214,7 @@ extension Agent {
             return (.completed, "\(what) was made. Before it, the model saw: \(decision.observation)\n" + Desktop.report(window, controls: lastObservation))
         }
         if call.name == "desktop_act" {
-            if session.askOnly || session.permission == .readOnly { throw MasonError("This session is read-only. It can observe the window but not act on it.") }
+            if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("Acting on the attached window") + " It can still be observed.") }
             guard let operation = arguments["operation"] as? String, operation == "invoke" || operation == "set", let id = arguments["id"] as? String else {
                 throw MasonError("desktop_act needs an operation (invoke or set) and the id of a control from the latest observation.")
             }
