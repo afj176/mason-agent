@@ -154,7 +154,8 @@ struct AccessMenu: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 4)
             .help(internet.detail)
-            switchRow(ChangesMode.switchTitle, on: current.reviewsWhenDone, help: current.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail) {
+            let reviews: Bool = current.reviewsWhenDone(model.changesDefaults)
+            switchRow(ChangesMode.switchTitle, on: reviews, help: reviews ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail) {
                 model.setReviewsWhenDone($0)
             }
             switchRow(ChangesMode.commitTitle, on: current.commitAfterRun == true, help: "Commits the files each run changed, with the request as the message") {

@@ -815,7 +815,7 @@ final class CLI {
             ChangesMode.apply(ChangesMode(rawValue: rest.lowercased()) ?? .review, to: &session)
             try store.save(session)
             if rest.lowercased() == "ask" { Term.line(Term.paint(Term.dim, "  " + modeName + ": " + Access.level(session).detail)) }
-            else { Term.line(Term.paint(Term.dim, "  " + ChangesMode.switchTitle + ": " + (session.reviewsWhenDone ? "on. " + ChangesMode.switchOnDetail : "off. " + ChangesMode.switchOffDetail))) }
+            else { Term.line(Term.paint(Term.dim, "  " + ChangesMode.switchTitle + ": " + (session.reviewsWhenDone(ChangesDefaults.load(home: home)) ? "on. " + ChangesMode.switchOnDetail : "off. " + ChangesMode.switchOffDetail))) }
         case "/changes" where rest.lowercased().hasPrefix("commit"):
             let word = rest.lowercased().split(separator: " ").dropFirst().first.map(String.init) ?? ""
             guard ["on", "off"].contains(word) else { throw MasonError("Use /changes commit on or /changes commit off.") }
@@ -823,7 +823,7 @@ final class CLI {
             try store.save(session)
             Term.line(Term.paint(Term.dim, word == "on" ? "  Also commit after each run: on. Each run's changes are committed when it ends." : "  Also commit after each run: off."))
         case "/changes" where rest.isEmpty:
-            Term.line("  " + ChangesMode.switchTitle + ": " + Term.paint(Term.bold, session.reviewsWhenDone ? "on" : "off") + Term.paint(Term.dim, "  ·  " + ChangesMode.commitTitle.lowercased() + " " + (session.commitAfterRun == true ? "on" : "off")))
+            Term.line("  " + ChangesMode.switchTitle + ": " + Term.paint(Term.bold, session.reviewsWhenDone(ChangesDefaults.load(home: home)) ? "on" : "off") + Term.paint(Term.dim, "  ·  " + ChangesMode.commitTitle.lowercased() + " " + (session.commitAfterRun == true ? "on" : "off")))
             Term.line(Term.paint(Term.dim, "  /changes review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
             showKeeping()
         case "/diff", "/changes": diff(rest)

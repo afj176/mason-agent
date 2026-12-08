@@ -56,8 +56,15 @@ extension Session {
         }
     }
 
-    /// The "Review changes when done" switch.
-    public var reviewsWhenDone: Bool { changes == .review }
+    /// The "Review changes when done" switch (docs/design/access.md): the session's own choice, else the default from
+    /// Settings. Like Windows and Linux, it does not depend on the access level.
+    public func reviewsWhenDone(_ defaults: ChangesDefaults) -> Bool {
+        switch changesMode {
+        case .review?: return true
+        case .keep?: return false
+        default: return defaults.reviewsWhenDone
+        }
+    }
 }
 
 /// The default for new sessions, kept in changes-mode.json in Mason's data folder for the app and the command line.

@@ -22,7 +22,7 @@ Opens above or below the chip, 400 px wide:
   - **Edit files** — Edits land; asks before running commands.
   - **Auto** — Edits and runs commands in a sandbox limited to this project.
 - Divider, then three lines:
-  - **Internet** with today's choices (Off / Asks / On words from Access) at the right.
+  - **Internet** with today's choices (Off / Web asks / All ask, the same words on every platform) at the right.
   - **Review changes when done** switch (on = the result card offers Review; off = kept automatically, still undoable).
   - **Also commit after each run** switch.
 - The shell and other advanced access settings stay where they are today, reached from a quiet `More access settings…`
