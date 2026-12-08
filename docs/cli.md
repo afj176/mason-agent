@@ -16,10 +16,10 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
-| `/changes ask\|review\|keep` | When Mason changes files: ask before each edit, review when done, or keep automatically |
+| `/access` | What Mason may do in this session: the level, internet and shell |
+| `/access plan\|ask\|edits\|auto` | Set the level: Plan, Ask before changes, Edit files or Auto. `auto` runs commands in your system's sandbox |
+| `/changes review\|keep` | Review changes when a run is done, or keep them |
 | `/changes commit on\|off` | Also commit after each run |
-| `/permission read\|review\|edits\|auto` | What Mason may do without asking. `auto` runs commands in your system's sandbox |
-| `/ask` · `/build` | Answer questions only, or make changes |
 | `/new` · `/resume` · `/compact` · `/status` | Start, continue, shrink or inspect a session |
 | `/sessions delete N` · `/fork N` · `/export` · `/import FILE` | Delete a session (asks first), start over from before request N, or move a session between computers |
 | `/reasoning off\|low\|medium\|high` | How long the model thinks before answering |
