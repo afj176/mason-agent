@@ -1802,7 +1802,18 @@ public sealed partial class MainWindow
                 updating = true; PresentChatModels(profiles, choices);
                 profiles.ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><TextBlock Text='{Binding DisplayName}' FontSize='13' MaxWidth='210' TextTrimming='CharacterEllipsis'/></DataTemplate>");
                 profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Unwrap().Id == current);
-                if (profiles.SelectedIndex < 0 && choices.Length == 1) { profiles.SelectedIndex = 0; if (session != null) session.Model = choices[0].Id; }
+                // A new session has no model yet: take the one running in the title bar, else the one the latest session used,
+                // else the first saved one. Without this, Send stops on "Select a coding model" while a model is plainly running.
+                if (profiles.SelectedIndex < 0 && choices.Length > 0)
+                {
+                    var running = modelServing.Running.Where(s => s.Owner.IsRunning).Select(s => s.Profile.Id).ToHashSet();
+                    var recent = store.Sessions.Where(s => s.Model != null).OrderByDescending(s => s.Updated).Select(s => s.Model!.Value);
+                    var pick = choices.FirstOrDefault(c => running.Contains(c.Id))
+                        ?? recent.Select(id => choices.FirstOrDefault(c => c.Id == id)).FirstOrDefault(c => c != null)
+                        ?? choices[0];
+                    profiles.SelectedItem = profiles.Items.OfType<ChatModelChoice>().FirstOrDefault(c => c.Unwrap().Id == pick.Id);
+                    if (session != null && profiles.SelectedItem != null) session.Model = pick.Id;
+                }
             }
             catch (Exception error) { state.Text = "Models unavailable · " + error.Message; }
             finally { updating = false; }
@@ -2467,6 +2478,7 @@ public sealed partial class MainWindow
         {
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (BackgroundLive(session) || dialogOpen) return;
+            if (SelectedChatProfile(profiles) == null) RefreshModels();
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model from Models & endpoints."; return; }
             string input = draft.Text.Trim(); if (input.Length == 0) return;
             var owner = session; var home = CodeStore.Home(owner);
@@ -2506,6 +2518,7 @@ public sealed partial class MainWindow
             if (codeOperation != null || aiOperation != null) { state.Text = "Finish or stop the active AI operation first."; return; }
             if (session == null) { state.Text = "Open a workspace folder first."; return; }
             if (await BoxCommand(draft.Text.Trim())) return;
+            if (SelectedChatProfile(profiles) == null) RefreshModels();
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Select a coding model from Models & endpoints."; return; }
             string input = draft.Text.Trim(); if (input.Length == 0 && session.ReviewComments.Count == 0) return;
             // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
