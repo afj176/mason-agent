@@ -322,7 +322,8 @@ public sealed partial class CodeStore : IDisposable
         var selectedProject = ProjectForWorkspace(scope.Root);
         var shell=selectedProject?.PreferredShell ?? preferred?.Shell ?? CodeShellKind.Recommended;
         var changes = CodeChangesSettings.Read(SettingsRoot);
-        var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = CodeNetworkSettings.Computer(SettingsRoot),
+        // A new session can change files after asking, as on macOS and Linux; "Look only" is a choice, never the default.
+        var session = new CodeSession { Workspace = scope.Root, Shell = shell, Permission = CodePermission.ReviewEdits, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = CodeNetworkSettings.Computer(SettingsRoot),
             ChangesMode = changes.Mode, CommitAfterRun = changes.CommitAfterRun };
         Save(session); Sessions.Insert(0, session);
         var project=AddProject(scope.Root); ActivateProject(project.Id,session.Id); return session;
