@@ -299,6 +299,7 @@ public static class CodeLiveLabels
             "browser_load" => "Opening the page in a browser",
             "delegate_task" => "Handing part of the work to a helper",
             "ask_user" => "Asking you",
+            "request_access" => "Asking for access",
             _ when tool == CodeVisualCheck.Tool => "Looking at the page",
             _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
             _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target

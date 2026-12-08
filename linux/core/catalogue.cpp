@@ -31,6 +31,7 @@ const std::vector<CatalogueTool>& all() {
         {"navigate_code", "core", "Find where a name is defined, used or tested.", false, false, false},
         {"semantic_search", "core", "Find code by meaning, with an embeddings server.", false, false, false},
         {"ask_user", "core", "Ask you a question when it cannot go on without your answer.", false, false, false},
+        {"request_access", "core", "At Plan, ask you for an access level that can change files.", false, false, false},
         {"suggest_note", "core", "Suggest a note about the project for you to keep.", false, false, false},
         {"open_file", "core", "Show you a file of the project at a line.", false, false, false},
         {"open_preview", "core", "Show you one of the project's pages in the Website tab.", false, false, false},

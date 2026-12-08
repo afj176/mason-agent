@@ -149,11 +149,11 @@ std::string without_pictures(const std::string& text);
 std::string file_badge(const std::string& path);
 /// Project files of those kinds that the reply names (in backticks or as a plain path), in reply order, each once.
 std::vector<std::string> named_files(const std::string& text);
-/// The result card's file list (rich-replies.md §7): at most this many rows, then a line for the rest.
-constexpr size_t kResultFileRows = 12;
+/// The result card's file list (docs/design/asks.md §3): the first 3 changed files, then a line for the rest.
+constexpr size_t kResultFileRows = 3;
 /// Whether Open on a changed file shows it in Preview (an HTML page) rather than in the file viewer.
 bool opens_in_preview(const std::string& path);
-/// "3 more in Changes" for the files past the card's rows, or nothing when all are listed.
+/// "2 more files" for the files past the card's rows, or nothing when all are listed.
 std::string more_in_changes(size_t files);
 
 // ---- inline Markdown ----

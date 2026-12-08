@@ -583,6 +583,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_placeholder_ = placeholder;
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
+    build_asks();
+    composer_stack->append(asks_panel_);
     composer_stack->append(*composer_card);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 720);
@@ -1355,7 +1357,7 @@ void MainWindow::open_panel(const std::string& panel) {
 void MainWindow::refresh_sidebar() {
     std::string fingerprint = controller_.selection + "|" + controller_.chat_selection + "|" + center_ + "|";
     for (const std::string& project : controller_.projects()) fingerprint += project + "|";
-    for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + (has_review_cached(item) ? "r" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
+    for (const Session& item : controller_.sessions()) fingerprint += item.id + item.title + item.state + (has_review_cached(item) ? "r" : "-") + (item.ask ? "q" : "-") + (item.automatic_compaction ? "a" : "-") + "|";
     for (const ChatConversation& chat : controller_.chats()) fingerprint += chat.id + chat.title + "|";
     if (fingerprint == sidebar_shown_) return;
     sidebar_shown_ = fingerprint;
@@ -1389,7 +1391,8 @@ void MainWindow::refresh_sidebar() {
         sidebar_.append(*row);
     };
     // One 30 px row: the title, and at the right a spinner while it runs or the accent dot when it waits for review.
-    const auto item_row = [this](const std::string& title, const std::string& key, bool running, bool review) {
+    // A session waiting on an ask shows an `Asks` pill instead of the review dot (docs/design/asks.md §4).
+    const auto item_row = [this](const std::string& title, const std::string& key, bool running, bool review, bool asks) {
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
         box->add_css_class("item-row");
         auto* name = Gtk::make_managed<Gtk::Label>(title);
@@ -1404,6 +1407,12 @@ void MainWindow::refresh_sidebar() {
             dot->set_valign(Gtk::Align::CENTER);
             dot->set_tooltip_text("Working");
             box->append(*dot);
+        } else if (asks) {
+            auto* pill = Gtk::make_managed<Gtk::Label>("Asks");
+            pill->add_css_class("asks-pill");
+            pill->set_valign(Gtk::Align::CENTER);
+            pill->set_tooltip_text("Waiting on your answer");
+            box->append(*pill);
         } else if (review) {
             auto* dot = Gtk::make_managed<Gtk::Box>();
             dot->add_css_class("review-dot");
@@ -1429,7 +1438,7 @@ void MainWindow::refresh_sidebar() {
         for (const Session& item : controller_.sessions()) {
             if (item.listed_under() != project || !listed_in_sidebar(item, open_id)) continue;
             const bool running = controller_.running && item.id == controller_.running_session;
-            auto* row = item_row(item.title, item.id, running, !running && has_review_cached(item));
+            auto* row = item_row(item.title, item.id, running, !running && has_review_cached(item), !running && item.ask.has_value());
             // Right-click: the session's own menu.
             auto menu = Gio::Menu::create();
             auto compact_item = Gio::MenuItem::create("Compact Conversation", "row.compact");
@@ -1474,7 +1483,7 @@ void MainWindow::refresh_sidebar() {
         show_center("chat");
     });
     for (const ChatConversation& chat : controller_.chats()) {
-        auto* row = item_row(chat.title, "chat:" + chat.id, controller_.chat_running && chat.id == controller_.chat_selection, false);
+        auto* row = item_row(chat.title, "chat:" + chat.id, controller_.chat_running && chat.id == controller_.chat_selection, false, false);
         // Right-click: delete the chat.
         auto menu = Gio::Menu::create();
         menu->append("Delete Chat", "chatrow.delete");
@@ -1606,15 +1615,11 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         box->append(*answer);
     }
     if (Gtk::Widget* files = reply_files(turn)) box->append(*files);
-    // One result card, then what only a person can try.
+    // One result card, only when Mason has something for you to look at (docs/design/asks.md §3).
     if (Gtk::Widget* card = result_card(turn, activities)) {
         box->append(*card);
         const Session* session = controller_.session();
         if (has_card && session && !session->turns.empty() && session->turns.back().id == turn.id) *has_card = true;
-    }
-    const Session* session = controller_.session();
-    if (session && !session->turns.empty() && session->turns.back().id == turn.id) {
-        if (Gtk::Widget* items = try_items(turn)) box->append(*items);
     }
     if (turn.verification) {
         // What Mason found when it ran the project's verify workflow itself, in one quiet line.
@@ -1960,6 +1965,7 @@ void MainWindow::refresh_composer() {
     updating_ = was_updating;
     refresh_access();
     refresh_tools(false);
+    refresh_asks();
     const bool has_text = !trim(draft_.get_buffer()->get_text()).empty();
     const bool can_follow_up = has_text && !controller_.approval;
     // Line comments waiting to go with the next message: a pill, and the list with a way to drop each.

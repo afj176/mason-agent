@@ -43,7 +43,9 @@ public static class CodeAccess
         var level = Level(session);
         return PromptMarker + level.Name + ". " + level.Detail + " The user sets it with the access chip under the message box " +
             "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it. " +
-            "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
+            (level.Permission == CodePermission.ReadOnly
+                ? "If the request needs changes or commands, call request_access with the reason; the user picks a level and the request continues."
+                : "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.");
     }
 
     public const string PromptMarker = "\nAccess level: ";

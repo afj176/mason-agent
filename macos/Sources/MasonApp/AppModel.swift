@@ -30,6 +30,8 @@ final class AppModel: ObservableObject {
     /// Another session shows nothing of the last one's in Preview, so no reply block reads "Showing in Preview".
     @Published var selection: UUID? { didSet { if selection != oldValue { previewItem = nil } } }
     @Published var draft = ""
+    /// The ask whose answers panel the user closed with ✕ (see askKey), so the message box shows instead.
+    @Published var closedAsk: String?
     /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
     /// the Moments panel existed opens on Changes (docs/design/steps-and-rewind.md §1).
     @Published var panel = SidePanelChoice.migrate(UserDefaults.standard.string(forKey: "panel")) {
@@ -664,7 +666,7 @@ final class AppModel: ObservableObject {
         var asked = Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count)
         asked.started = started
         shown.turns.append(asked)
-        shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil
+        shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
         replace(shown)
         runTask = Task {
             let agent = Agent(store: store, model: model, approve: { [weak self] request in
@@ -729,7 +731,7 @@ final class AppModel: ObservableObject {
             var next = Turn(request: text, firstActivity: state.activities.count)
             next.started = Date()
             shown.turns.append(next)
-            shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil
+            shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
             replace(shown)
             live.end(); live.begin(started: next.started ?? Date())
             liveActivities = []; liveCaught = []

@@ -299,9 +299,28 @@ button.result-action.flat { border-color: transparent; background: transparent; 
 .result-dot.dot-good { background: alpha(@success_color, 0.14); color: @success_color; }
 .result-dot.dot-bad { background: alpha(@error_color, 0.14); color: @error_color; }
 .result-dot.dot-try { border: 1.5px solid alpha(@view_fg_color, 0.25); }
-.try-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 12px 14px; }
-.try-title { font-weight: 600; }
-.try-item { font-size: 14px; }
+/* The result card's footer: "Mason ran" and one chip per passed check (docs/design/asks.md §3). */
+.result-ran { font-size: 12px; color: @mason_muted; }
+.ran-chip { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: alpha(@success_color, 0.12); color: @success_color; }
+button.result-file-more { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; margin: 2px 0 4px 0; }
+/* The answers panel on top of the message box (docs/design/asks.md §1 and §2). */
+.asks-panel { background: @card_bg_color; border: 1px solid alpha(@accent_bg_color, 0.45); border-radius: 14px; padding: 6px 0; }
+.asks-header { padding: 6px 12px 6px 14px; min-height: 30px; }
+.asks-title { font-size: 14px; font-weight: 600; }
+.asks-now { font-size: 12px; color: @mason_muted; }
+button.asks-close { min-width: 24px; min-height: 24px; padding: 0; }
+button.asks-row { min-height: 40px; padding: 0 14px; border-radius: 0; font-weight: normal; box-shadow: none; background: none; }
+button.asks-row.highlighted { background: alpha(@accent_bg_color, 0.08); }
+.asks-number { font-family: monospace; font-size: 11px; color: @mason_muted; min-width: 14px; }
+button.asks-row.highlighted .asks-number { color: @accent_color; }
+.asks-answer { font-size: 14px; font-weight: 500; }
+.asks-recommended { font-size: 12px; color: @mason_muted; }
+.asks-arrow { color: @accent_color; }
+.asks-own { border-top: 1px solid @mason_seam; padding: 6px 12px 2px 14px; }
+.asks-own entry { background: none; border: none; box-shadow: none; outline: none; min-height: 32px; padding-left: 0; }
+.asks-hint { font-size: 12px; color: @mason_muted; }
+/* The sidebar's pill for a session waiting on an ask. */
+.asks-pill { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 8px; background: alpha(@accent_bg_color, 0.16); color: @accent_color; }
 /* The request box. */
 .composer-card { border-radius: 14px; padding: 0; border-color: @mason_seam; box-shadow: 0 1px 2px alpha(black, 0.04); }
 .composer-card:focus-within { border-color: alpha(@view_fg_color, 0.25); }
@@ -617,6 +636,9 @@ void install_style() {
 std::string pose_for_tool(const std::string& tool) {
     if (tool.empty()) return pose::planning;
     const std::string name = mason::to_lower(tool);
+    // Asking the user: listening for a question, awaiting approval for an access level (docs/design/asks.md).
+    if (name == "ask_user") return pose::listening;
+    if (name == "request_access") return pose::approval;
     auto has = [&name](std::initializer_list<const char*> words) {
         for (const char* word : words) {
             if (name.find(word) != std::string::npos) return true;

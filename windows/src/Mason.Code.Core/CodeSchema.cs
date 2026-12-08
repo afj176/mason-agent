@@ -17,7 +17,12 @@ public static class CodeSchema
         // Meaning-based code search is offered whenever the host has a code search model connected.
         if(CodeSemanticIndex.Available)names.Add("semantic_search");
         if(session.Desktop!=null){names.Add("desktop_observe");if(session.Mode=="build"&&session.Permission!=CodePermission.ReadOnly)names.Add("desktop_act");}
-        if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)return names;
+        if(session.Mode=="ask"||session.Permission==CodePermission.ReadOnly)
+        {
+            // docs/design/asks.md §2: at Plan the run can ask the user for more access; a helper cannot.
+            if(session.EditScope==null)names.Add("request_access");
+            return names;
+        }
         names.UnionWith(["edit_file","apply_edits","replace_file","create_file","create_directory","run_command"]);
         // Helpers are offered directly whenever the run can edit: a tool hidden behind enable_tools is one a local model
         // never finds (in a live run Gemma 4 wrote a note claiming it had delegated instead). A helper cannot start one.
@@ -83,7 +88,8 @@ public static class CodeSchema
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
         "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
         "suggest_note"=>"Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
-        "ask_user"=>"Pause with a specific question only when a missing decision or permission blocks progress. Do not use as a completion signal.",
+        "ask_user"=>CodeAsks.AskDescription,
+        "request_access"=>CodeAsks.AccessDescription,
         _=>throw new InvalidOperationException("Missing native tool description: "+name)
     };
     public static string ToolGuide(IReadOnlySet<string> available)
@@ -126,7 +132,14 @@ public static class CodeSchema
         tools.Add(Tool("open_preview", Fields(("url", Text()))));
         tools.Add(Tool("verify_acceptance", Fields()));
         tools.Add(Tool("check_page", Fields(("path", Text()), ("steps_json", Text()))));
-        tools.Add(Tool("ask_user", Fields(("question", Text()))));
+        // options and recommended may be left out: a question can be asked in words only.
+        tools.Add(Tool("ask_user", new { type = "object", properties = new Dictionary<string, object>
+        {
+            ["question"] = Text(),
+            ["options"] = new { type = "array", minItems = 2, maxItems = 4, items = new { type = "string", minLength = 1, maxLength = CodeAsks.OptionLimit } },
+            ["recommended"] = new { type = "integer", minimum = 1, maximum = 4 }
+        }, required = new[] { "question" }, additionalProperties = false }));
+        tools.Add(Tool("request_access", Fields(("reason", new { type = "string", minLength = 1, maxLength = CodeAsks.ReasonLimit }))));
         tools.Add(Tool("suggest_note", Fields(("text", new { type = "string", minLength = 1, maxLength = CodeNotes.TextLimit }))));
         object integer=new{type="integer",minimum=1,maximum=1000000};
         tools.Add(Tool("search_next",Fields(("cursor",Text()))));

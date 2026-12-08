@@ -102,10 +102,10 @@ struct ThreadTurn: View {
     let live: Bool
     let last: Bool
 
+    /// No card while the run goes, and none when there is nothing to look at (docs/design/asks.md §3).
     var card: RunCard? {
         guard !live, let session = model.session else { return nil }
-        let built = RunCard.build(turn: turn, activities: activities, mode: session.changes)
-        return turn.changes.isEmpty && built.rows.isEmpty ? nil : built
+        return RunCard.build(turn: turn, activities: activities, mode: session.changes)
     }
 
     var body: some View {
@@ -128,7 +128,7 @@ struct ThreadTurn: View {
                         ReplyFileRows(files: files)
                     }
                     if !live, let suggestion = model.session?.suggestedNote, suggestion.turn == turn.id { NoteSuggestionCard(suggestion: suggestion) }
-                    if let card { ResultCard(turn: turn, card: card) }
+                    if let card { ResultCard(turn: turn, card: card) } else if !live, turn.undone, !turn.changes.isEmpty { UndoneLine() }
                     if !live, last, let session = model.session, let ending = session.ending, RunEnding.carded.contains(ending.code), let style = ending.style {
                         EndingCard(session: session, ending: ending, style: style)
                     }
@@ -302,89 +302,43 @@ struct RewindPicker: View {
 
 // MARK: result card
 
-/// The result card: the pose for the state (28 points), the headline, the count line and the files at the right; one
-/// row per check; then the actions for the state.
+/// The result card (docs/design/asks.md §3, board Q3), only when there is something to look at: the pose (28 points),
+/// the headline and `N files changed +A −D`; the first three changed files, then `N more files`; each failed check with
+/// what was expected and what was seen; then the footer: `Mason ran` with a chip per passed check, and the actions.
 struct ResultCard: View {
     @EnvironmentObject var model: AppModel
     let turn: Turn
     let card: RunCard
-    @State private var trying: String?
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            if !card.rows.isEmpty {
-                Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(card.rows.enumerated()), id: \.offset) { _, row in rowView(row) }
-                }
-                .padding(.horizontal, 14).padding(.vertical, 6)
-            }
+            ResultCardHeader(card: card)
             if !card.changed.isEmpty {
-                Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1)
-                fileList
+                seam
+                ResultCardFiles(card: card, open: open, more: { model.openChanges(turn.changes.first?.path) })
             }
-            if !card.actions.isEmpty || turn.undone {
-                Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1)
-                footer
+            if !card.failedRows.isEmpty {
+                seam
+                failures
             }
+            seam
+            footer
         }
         .background(Brand.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         // A card with a failed check has a faint red edge, as on the boards.
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(card.rows.contains { $0.mark == .failed } ? Brand.critical.opacity(0.3) : Brand.seam, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(card.failed > 0 ? Brand.critical.opacity(0.3) : Brand.seam, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(card.headline)
     }
 
-    var header: some View {
-        HStack(spacing: 10) {
-            PoseImage(pose: card.pose, height: 28)
-            Text(card.headline).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1)
-            if !card.countLine.isEmpty { Text(card.countLine).font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1) }
-            Spacer(minLength: 8)
-            if card.files > 0 {
-                HStack(spacing: 4) {
-                    Text("\(card.files) \(card.files == 1 ? "file" : "files")").foregroundStyle(Brand.muted)
-                    Text("+\(card.added)").foregroundStyle(Brand.success)
-                    Text("−\(card.removed)").foregroundStyle(Brand.critical)
-                }
-                .font(.system(size: 12, design: .monospaced))
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 12)
-    }
+    var seam: some View { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
 
-    /// rich-replies.md §7: each file the run changed, its size, and Open — Preview for a page, the file viewer otherwise.
-    var fileList: some View {
+    var failures: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(card.changed.prefix(RunCard.listedFiles).enumerated()), id: \.offset) { _, file in
-                HStack(spacing: 10) {
-                    Text(file.path).font(.system(size: 12.5, design: .monospaced)).foregroundStyle(Brand.ink)
-                        .lineLimit(1).truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if !file.opaque {
-                        HStack(spacing: 4) {
-                            Text("+\(file.added)").foregroundStyle(Brand.success)
-                            Text("−\(file.removed)").foregroundStyle(Brand.critical)
-                        }
-                        .font(.system(size: 12, design: .monospaced))
-                    }
-                    if !file.deleted {
-                        Button("Open") { open(file) }
-                            .buttonStyle(LinkButtonStyle())
-                            .accessibilityLabel("Open " + file.path)
-                    }
-                }
-                .frame(minHeight: 28)
-            }
-            if card.changed.count > RunCard.listedFiles {
-                Text("\(card.changed.count - RunCard.listedFiles) more in Changes")
-                    .font(.system(size: 12)).foregroundStyle(Brand.muted)
-                    .padding(.top, 2).padding(.bottom, 4)
-            }
+            ForEach(Array(card.failedRows.enumerated()), id: \.offset) { _, row in FailedCheckRow(row: row) }
         }
-        .padding(.horizontal, 14).padding(.vertical, 4)
+        .padding(.horizontal, 14).padding(.vertical, 6)
     }
 
     func open(_ file: RunCard.ChangedFile) {
@@ -392,75 +346,45 @@ struct ResultCard: View {
     }
 
     @ViewBuilder
-    func rowView(_ row: RunCard.Row) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 10) {
-                StatusDot(mark: row.mark)
-                Text(row.what).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).lineLimit(2)
-                Spacer(minLength: 8)
-                if row.mark == .toTry {
-                    Button("Try it") { trying = trying == row.what ? nil : row.what }
-                        .buttonStyle(LinkButtonStyle())
-                        .help("Open preview, then say whether it looks right")
-                } else {
-                    Text(row.how).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1)
-                }
-            }
-            .frame(minHeight: Size.row)
-            if let expected = row.expected {
-                Text("Expected " + expected).font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.leading, 26)
-            }
-            if let saw = row.saw {
-                Text("Saw " + saw).font(.system(size: 12)).foregroundStyle(Brand.ink.opacity(0.8)).padding(.leading, 26).padding(.bottom, 4)
-            }
-            if trying == row.what {
-                // For you to try: open it, then say how it went. "Not quite…" puts it in the request box.
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("One thing for you to try").font(.system(size: Size.ui, weight: .semibold)).foregroundStyle(Brand.ink)
-                    Text(row.what.trimmingCharacters(in: CharacterSet(charactersIn: ".")) + "?").font(.system(size: Size.ui)).foregroundStyle(Brand.ink.opacity(0.85))
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        Button("Open preview") { model.openPreview(row.page ?? model.previewPage(of: turn, rows: card.rows)) }
-                            .buttonStyle(ShellButtonStyle())
-                        Button("Looks right") { model.confirmTried(turn.id, row.what); trying = nil }
-                            .buttonStyle(GoodButtonStyle())
-                        Button("Not quite…") { model.notQuite(row.what); trying = nil }
-                            .buttonStyle(ShellButtonStyle())
-                    }
-                    Text("“Not quite” opens the request box with your note, so Mason fixes it next.")
-                        .font(.system(size: 12)).foregroundStyle(Brand.muted)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Brand.surface, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Brand.seam, lineWidth: 1))
-                .padding(.leading, 26).padding(.bottom, 8)
-            }
-        }
-    }
-
     var footer: some View {
-        HStack(spacing: 8) {
-            if turn.undone {
+        if turn.undone {
+            HStack(spacing: 8) {
                 Text("Undone").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
                 Spacer()
                 Button("Redo run") { model.undo(redo: true) }.buttonStyle(ShellButtonStyle(height: 30, size: 13)).disabled(model.running)
-            } else {
-                ForEach(card.actions.filter { $0 != .commit }, id: \.self) { action in
-                    Button(action.title) { perform(action) }
-                        .buttonStyle(ShellButtonStyle(primary: action == card.primary, height: 30, size: 13, padding: 12))
-                        .disabled(model.running)
-                }
-                Spacer(minLength: 0)
-                if card.actions.contains(.commit) {
-                    Button(RunCard.Action.commit.title) { perform(.commit) }
-                        .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Brand.muted)
-                        .help("Commit the changes you choose and open a draft pull request")
-                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Brand.background)
+        } else {
+            // One row when it fits; else the checks above the actions.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { ranChips; Spacer(minLength: 8); actions }
+                VStack(alignment: .leading, spacing: 8) { ranChips; HStack(spacing: 8) { Spacer(minLength: 0); actions } }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(Brand.background)
+        }
+    }
+
+    @ViewBuilder
+    var ranChips: some View {
+        if !card.passedRows.isEmpty { RanChips(rows: card.passedRows) }
+    }
+
+    var actions: some View {
+        HStack(spacing: 8) {
+            ForEach(card.actions.filter { $0 != .commit }, id: \.self) { action in
+                Button(action.title) { perform(action) }
+                    .buttonStyle(ShellButtonStyle(primary: action == card.primary, height: 30, size: 13, padding: 12))
+                    .disabled(model.running)
+            }
+            if card.actions.contains(.commit) {
+                Button(RunCard.Action.commit.title) { perform(.commit) }
+                    .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Brand.muted)
+                    .help("Commit the changes you choose and open a draft pull request")
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(Brand.background)
+        .fixedSize()
     }
 
     func perform(_ action: RunCard.Action) {
@@ -471,46 +395,142 @@ struct ResultCard: View {
         case .undoAll: model.undoAllFiles()
         case .commit: model.openCommit()
         case .fixIt: model.fixFailures(card)
-        case .openPreview: model.openPreview(model.previewPage(of: turn, rows: card.rows))
+        case .openPreview: model.openPreview(card.page ?? model.previewPage(of: turn, rows: card.rows))
         }
     }
 }
 
-/// "Looks right": a 28 point button in the success tint.
-struct GoodButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Size.radius)
-        return configuration.label
-            .font(.system(size: 12))
-            .lineLimit(1)
-            .foregroundStyle(Brand.success)
-            .padding(.horizontal, 10)
-            .frame(height: Size.control)
-            .background(Brand.success.opacity(0.10), in: shape)
-            .overlay(shape.stroke(Brand.success.opacity(0.35), lineWidth: 1))
-            .contentShape(shape)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .fixedSize()
+/// An undone run has no card: `Undone` and Redo run, in a quiet line.
+struct UndoneLine: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Undone").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
+            Button("Redo run") { model.undo(redo: true) }
+                .buttonStyle(LinkButtonStyle())
+                .disabled(model.running)
+        }
     }
 }
 
-/// A row's 16 point status dot: checked, failed, or an open ring for something to try.
-struct StatusDot: View {
-    let mark: RunCard.Mark
+/// The card's header: the pose, the headline, and `N files changed +A −D` at the right.
+struct ResultCardHeader: View {
+    let card: RunCard
+
     var body: some View {
-        Group {
-            switch mark {
-            case .checked:
-                Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Brand.success)
-                    .frame(width: 16, height: 16).background(Brand.success.opacity(0.15), in: Circle())
-            case .failed:
-                Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Brand.critical)
-                    .frame(width: 16, height: 16).background(Brand.critical.opacity(0.15), in: Circle())
-            case .toTry:
-                Circle().strokeBorder(Brand.muted.opacity(0.6), lineWidth: 1.5).frame(width: 16, height: 16)
+        HStack(spacing: 10) {
+            PoseImage(pose: card.pose, height: 28)
+            Text(card.headline).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1)
+            Spacer(minLength: 8)
+            if card.files > 0 { counts }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+    }
+
+    var counts: some View {
+        HStack(spacing: 4) {
+            Text("\(card.files) \(card.files == 1 ? "file" : "files") changed").foregroundStyle(Brand.muted)
+            Text("+\(card.added)").foregroundStyle(Brand.success)
+            Text("−\(card.removed)").foregroundStyle(Brand.critical)
+        }
+        .font(.system(size: 12, design: .monospaced))
+    }
+}
+
+/// The first three changed files (12 point mono path, `+A` in green, Open), then `N more files`, which opens Changes.
+struct ResultCardFiles: View {
+    let card: RunCard
+    let open: (RunCard.ChangedFile) -> Void
+    let more: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(card.changed.prefix(RunCard.listedFiles).enumerated()), id: \.offset) { _, file in
+                ResultCardFileRow(file: file) { open(file) }
+            }
+            if card.moreFiles > 0 {
+                Button(card.moreText, action: more)
+                    .buttonStyle(LinkButtonStyle())
+                    .help("Open the Changes panel")
+                    .padding(.top, 2).padding(.bottom, 4)
             }
         }
-        .accessibilityLabel(mark == .checked ? "Checked" : mark == .failed ? "Failed" : "For you to try")
+        .padding(.horizontal, 14).padding(.vertical, 4)
+    }
+}
+
+/// One changed file: its path, `+A`, and Open (Preview for a page, the file viewer otherwise).
+struct ResultCardFileRow: View {
+    let file: RunCard.ChangedFile
+    let open: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(file.path).font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.ink)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !file.opaque {
+                Text("+\(file.added)").font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.success)
+            }
+            if !file.deleted {
+                Button("Open", action: open)
+                    .buttonStyle(LinkButtonStyle())
+                    .accessibilityLabel("Open " + file.path)
+            }
+        }
+        .frame(minHeight: 28)
+    }
+}
+
+/// A failed check: the red mark, what was checked and how, then what was expected and what was seen.
+struct FailedCheckRow: View {
+    let row: RunCard.Row
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 10) {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Brand.critical)
+                    .frame(width: 16, height: 16).background(Brand.critical.opacity(0.15), in: Circle())
+                    .accessibilityLabel("Failed")
+                Text(row.what).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).lineLimit(2)
+                Spacer(minLength: 8)
+                Text(row.how).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1)
+            }
+            .frame(minHeight: Size.row)
+            if let expected = row.expected {
+                Text("Expected " + expected).font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.leading, 26)
+            }
+            if let saw = row.saw {
+                Text("Saw " + saw).font(.system(size: 12)).foregroundStyle(Brand.ink.opacity(0.8)).padding(.leading, 26).padding(.bottom, 4)
+            }
+        }
+    }
+}
+
+/// `Mason ran` and one chip per passed check: ✓ and the check's short sentence, in the green tint.
+struct RanChips: View {
+    let rows: [RunCard.Row]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(RunCard.ranLabel).font(.system(size: 12)).foregroundStyle(Brand.muted)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in RanChip(text: row.what) }
+        }
+    }
+}
+
+struct RanChip: View {
+    let text: String
+
+    var body: some View {
+        Text("✓ " + text)
+            .font(.system(size: 12))
+            .foregroundStyle(Brand.success)
+            .lineLimit(1)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Brand.success.opacity(0.10), in: Capsule())
+            .accessibilityLabel("Passed: " + text)
     }
 }
 
@@ -552,12 +572,18 @@ struct ThreadComposer: View {
     /// Beside the side panel the composer is the one-line box from the Review board.
     var compact: Bool { model.showChanges && !newSession }
 
+    /// The answers panel sits on top of the box while the session waits on an ask with answers (docs/design/asks.md).
+    var asking: Bool { !newSession && model.showsAskPanel(session) }
+
     /// While the model loads, a message sent waits and goes when it is ready.
     var holding: Bool { model.modelChip.isLoading || (model.heldMessage.map { !$0.chat } ?? false) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if holding { HoldLine() }
+            if asking, let ask = session.ask {
+                AskPanel(session: session, ask: ask).id(model.askKey(session))
+            }
             Group {
                 if compact { oneLine } else { full }
             }
@@ -567,7 +593,7 @@ struct ThreadComposer: View {
         }
         // The Notes tab and tray sit behind the request box, reaching up from its top edge.
         .background(alignment: .top) {
-            if !newSession, !compact {
+            if !newSession, !compact, !asking {
                 NotesDrawer(session: session).alignmentGuide(.top) { dimensions in dimensions[.bottom] - NotesDrawer.tuck }
             }
         }

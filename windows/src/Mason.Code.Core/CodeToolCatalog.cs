@@ -26,6 +26,7 @@ public static class CodeToolCatalog
         new("navigate_code", "core", "Finds definitions, references and tests for a name"),
         new("semantic_search", "core", "Finds code by meaning, when a search model is connected"),
         new("ask_user", "core", "Stops to ask you a question"),
+        new("request_access", "core", "At Plan, asks you for the access a change needs"),
         new("suggest_note", "core", "Suggests a note about the project for you to keep"),
         new("create_directory", "core", "Creates a folder", Changes: true),
         new("create_file", "core", "Creates a new file", Changes: true),

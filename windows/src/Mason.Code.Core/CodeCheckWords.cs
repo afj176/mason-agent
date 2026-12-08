@@ -314,14 +314,9 @@ public static class CodeCheckWords
         return lead + (why.Length > 0 ? " · " + why : "");
     }
 
-    /// <summary>The result card's count line: "3 checked · 1 for you to try". Zero parts are left out.</summary>
-    public static string CountLine(int checkedCount, int toTry)
-    {
-        var parts = new List<string>();
-        if (checkedCount > 0) parts.Add(checkedCount + " checked");
-        if (toTry > 0) parts.Add(toTry + " for you to try");
-        return parts.Count == 0 ? "No automatic checks" : string.Join(" · ", parts);
-    }
+    /// <summary>The result card's count line (docs/design/asks.md §3): "3 checked", or nothing when no check ran.
+    /// Things for you to try are no longer counted.</summary>
+    public static string CountLine(int checkedCount, int toTry = 0) => checkedCount > 0 ? checkedCount + " checked" : "";
 
     // ── The result card (docs/design/thread-first.md §2 and §4) ─────────────────────────────────────────────────
 
@@ -331,16 +326,23 @@ public static class CodeCheckWords
     /// size of the change. The app's card and the CLI's text both read from it.</summary>
     public sealed record Result(Outcome Outcome, string Pose, string Headline, string CountLine, List<Row> Rows, int Files, int Added, int Removed)
     {
+        /// <summary>A project page the run made or checked, for Open preview; null when there is none.</summary>
+        public string? Page { get; init; }
+        /// <summary>Whether the thread shows a card at all: a run that changed no files ends with its reply alone.</summary>
+        public bool Shown => Outcome != Outcome.NothingChanged;
+        /// <summary>The header's change line: "14 files changed +1,284 −0".</summary>
+        public string ChangeLine => Files == 0 ? "" : (Files == 1 ? "1 file changed" : Files + " files changed") + $" +{Added:N0} −{Removed:N0}";
+        /// <summary>The checks that passed, as the footer's chips.</summary>
+        public IEnumerable<Row> Ran => Rows.Where(r => r.Mark is Mark.Passed or Mark.Looked);
         public int Checked => Rows.Count(r => r.Mark is Mark.Passed or Mark.Looked);
         public int Failed => Rows.Count(r => r.Mark == Mark.Failed);
         public int ToTry => Rows.Count(r => r.ToTry);
         /// <summary>The actions for the state, in order; the first is the primary one where the state has one.</summary>
         public string[] Actions => Outcome switch
         {
-            Outcome.Kept => ["See changes", "Undo run"],
-            Outcome.Review => ["Review changes", "Keep all", "Undo all", "Commit…"],
+            Outcome.Kept => Page != null ? ["See changes", "Undo run", "Open preview"] : ["See changes", "Undo run"],
+            Outcome.Review => Page != null ? ["Review changes", "Keep all", "Undo all", "Commit…", "Open preview"] : ["Review changes", "Keep all", "Undo all", "Commit…"],
             Outcome.Failed => ["Fix it", "Review anyway"],
-            Outcome.CouldNotCheck => ["Open preview"],
             _ => []
         };
         public bool PrimaryFirst => Outcome is Outcome.Review or Outcome.Failed;
@@ -373,24 +375,20 @@ public static class CodeCheckWords
     public static Result ResultFor(CodeAcceptancePlan? plan, IReadOnlyList<CodePageResult>? pages, TestProofResult? proof, string state, string detail, bool running,
         bool keep, (int Files, int Added, int Removed) changes, IReadOnlyCollection<string>? triedOk = null)
     {
-        var rows = Rows(plan, pages, proof, running, triedOk);
-        int passed = rows.Count(r => r.Mark is Mark.Passed or Mark.Looked), failed = rows.Count(r => r.Mark == Mark.Failed), toTry = rows.Count(r => r.ToTry);
-        var notRun = rows.Where(r => r.Mark == Mark.NotChecked && !r.ToTry).ToList();
+        // docs/design/asks.md §3: only checks that ran are shown; nothing "for you to try" or "not run yet".
+        var rows = Rows(plan, pages, proof, running, triedOk).Where(r => r.Mark is Mark.Passed or Mark.Looked or Mark.Failed || (running && r.Mark == Mark.Pending)).ToList();
+        int passed = rows.Count(r => r.Mark is Mark.Passed or Mark.Looked), failed = rows.Count(r => r.Mark == Mark.Failed);
         string Files(int n) => n == 1 ? "1 file" : n + " files";
-        if (running) return new(Outcome.Running, PoseChecking, "Working…", passed + failed > 0 ? CountLine(passed, toTry) : "", rows, changes.Files, changes.Added, changes.Removed);
+        string? page = pages?.Select(p => p.Page).FirstOrDefault(p => !string.IsNullOrEmpty(p))
+            ?? plan?.Checks.Where(c => c.Kind.StartsWith("browser_", StringComparison.Ordinal)).Select(c => c.Path).FirstOrDefault(p => !string.IsNullOrEmpty(p));
+        if (running) return new(Outcome.Running, PoseChecking, "Working…", CountLine(passed), rows, changes.Files, changes.Added, changes.Removed);
         if (failed > 0)
             return new(Outcome.Failed, PoseAttention, failed == 1 ? "1 check failed" : $"{failed} checks failed", passed > 0 ? passed + " passed" : "", rows, changes.Files, changes.Added, changes.Removed);
         if (changes.Files == 0)
             return new(Outcome.NothingChanged, PoseConnected, "Nothing changed", "", rows, 0, 0, 0);
-        if (passed == 0 && (notRun.Count > 0 || toTry > 0))
-        {
-            string reason = notRun.Count > 0 ? notRun[0].How : "Nothing here has an automatic check";
-            if (reason == "Not checked automatically") reason = "No browser check could run";
-            return new(Outcome.CouldNotCheck, PoseChecking, "Couldn't check this one", toTry > 0 ? reason + " · " + toTry + " for you to try" : reason, rows, changes.Files, changes.Added, changes.Removed);
-        }
         return keep
-            ? new(Outcome.Kept, PoseReady, "Kept " + Files(changes.Files), CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed)
-            : new(Outcome.Review, PoseReady, "Ready to review", CountLine(passed, toTry), rows, changes.Files, changes.Added, changes.Removed);
+            ? new(Outcome.Kept, PoseReady, "Kept " + Files(changes.Files), CountLine(passed), rows, changes.Files, changes.Added, changes.Removed) { Page = page }
+            : new(Outcome.Review, PoseReady, "Ready to review", CountLine(passed), rows, changes.Files, changes.Added, changes.Removed) { Page = page };
     }
 
     /// <summary>The folded activity line under a reply: "Worked 1m 12s · created 6 files · ran 1 command · checked in a browser".
@@ -438,7 +436,7 @@ public static class CodeCheckWords
         foreach (var row in result.Rows)
         {
             string mark = row.Mark switch { Mark.Passed => "✓", Mark.Looked => "◉", Mark.Failed => "✗", Mark.Pending => "…", _ => "·" };
-            sb.AppendLine($"  {mark} {row.What}" + (row.ToTry ? "  (for you to try)" : $"  · {row.How}"));
+            sb.AppendLine($"  {mark} {row.What}  · {row.How}");
             if (row.Expected != null) sb.AppendLine($"      Expected  {row.Expected}");
             if (row.Saw != null) sb.AppendLine($"      Saw       {row.Saw}");
         }

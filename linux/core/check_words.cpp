@@ -478,14 +478,6 @@ std::string how_short(const DerivedCheck& check) {
     return "checked";
 }
 
-/// A check that could not run, as the card's reason: "No browser available".
-std::string not_run_short(const std::string& detail) {
-    if (detail.find("No Chrome, Chromium") != std::string::npos) return "No browser available";
-    if (detail.find("sandbox is unavailable") != std::string::npos) return "The sandbox isn't available here";
-    if (detail.find("requires Auto or approval") != std::string::npos) return "Opening the page needs Auto or your OK";
-    if (detail.find("changed during") != std::string::npos) return "Files changed while checking";
-    return "The checks couldn't run";
-}
 
 std::string plural(int n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
 
@@ -493,7 +485,7 @@ std::string plural(int n, const char* one, const char* many) { return std::to_st
 
 std::string files_figure(int files, int added, int removed) {
     if (files <= 0) return "";
-    return plural(files, "file", "files") + " +" + std::to_string(added) + " −" + std::to_string(removed);
+    return plural(files, "file changed", "files changed") + " +" + std::to_string(added) + " −" + std::to_string(removed);
 }
 
 std::vector<ResultRow> page_rows(const std::vector<Activity>& activities) {
@@ -542,10 +534,8 @@ std::vector<ResultRow> page_rows(const std::vector<Activity>& activities) {
 }
 
 std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& activities) {
-    std::vector<ResultRow> rows, not_run, to_try;
-    const auto tried = [&](const std::string& unit) {
-        return std::any_of(turn.looked_right.begin(), turn.looked_right.end(), [&](const std::string& item) { return same(item, unit); });
-    };
+    // Only checks that ran (docs/design/asks.md §3): what couldn't run and what is for you to try are not rows.
+    std::vector<ResultRow> rows;
     if (turn.checks) {
         std::set<std::string> seen;
         for (const DerivedResult& result : turn.checks->results) {
@@ -554,7 +544,6 @@ std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& a
             ResultRow made{Mark::Passed, row.what, how_short(result.check), row.expected, row.saw, row.details};
             if (result.state == "passed") rows.push_back(made);
             else if (result.state == "failed") { made.mark = Mark::Failed; rows.push_back(made); }
-            else { made.mark = Mark::NotChecked; made.how = not_run_short(result.detail); not_run.push_back(made); }
         }
         for (const std::string& unit : turn.checks->looked) rows.push_back({Mark::Passed, sentence(unit), "looked at the page", std::nullopt, std::nullopt, "A model that reads images looked at the page"});
     }
@@ -563,7 +552,6 @@ std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& a
         for (const Row& row : tests(*turn.test_proof).rows) {
             if (row.mark == Mark::Passed) rows.push_back({Mark::Passed, row.what, "tests", std::nullopt, std::nullopt, row.how});
             else if (row.mark == Mark::Failed) rows.push_back({Mark::Failed, row.what, "tests", row.expected, row.saw, row.how});
-            else not_run.push_back({Mark::NotChecked, row.what, row.how, std::nullopt, std::nullopt, row.details});
         }
     }
     if (turn.verification && turn.verification->verdict != "notRun" && turn.verification->verdict != "failingBefore") {
@@ -576,38 +564,29 @@ std::vector<ResultRow> rows_for(const Turn& turn, const std::vector<Activity>& a
         }
         rows.push_back(row);
     }
-    if (turn.checks) {
-        for (const std::string& unit : turn.checks->unverified) {
-            if (tried(unit)) rows.push_back({Mark::Passed, sentence(unit), "you tried it", std::nullopt, std::nullopt, ""});
-            else to_try.push_back({Mark::ToTry, sentence(unit), "Try it", std::nullopt, std::nullopt, ""});
-        }
-    }
-    // Failures first, then what passed, what couldn't run, and what is for you to try.
+    // Failures first, then what passed.
     std::stable_partition(rows.begin(), rows.end(), [](const ResultRow& row) { return row.mark == Mark::Failed; });
-    rows.insert(rows.end(), not_run.begin(), not_run.end());
-    rows.insert(rows.end(), to_try.begin(), to_try.end());
     return rows;
+}
+
+std::string preview_page(const std::vector<Activity>& activities, const std::string& changed_page) {
+    if (!changed_page.empty()) return changed_page;
+    for (const Activity& activity : activities) {
+        if (activity.tool != "check_page" && activity.tool != "open_preview") continue;
+        const std::string page = trim(replace_all(activity.subject, "\n", " "));
+        if (!page.empty()) return page;
+    }
+    return "";
 }
 
 std::optional<Result> result(const Turn& turn, const std::vector<Activity>& activities, const RunFacts& facts) {
     Result card;
     card.rows = rows_for(turn, activities);
-    std::string why;
     for (const ResultRow& row : card.rows) {
         if (row.mark == Mark::Passed || row.mark == Mark::Looked) card.checked++;
         else if (row.mark == Mark::Failed) card.failed++;
-        else if (row.mark == Mark::ToTry) card.to_try++;
-        else if (row.mark == Mark::NotChecked && why.empty()) why = row.how;
     }
-    const int passed = card.checked;
     card.files = files_figure(facts.files, facts.added, facts.removed);
-    const std::string to_try = card.to_try > 0 ? plural(card.to_try, "for you to try", "for you to try") : "";
-    const auto count_line = [&] {
-        std::vector<std::string> parts;
-        if (card.checked > 0) parts.push_back(plural(card.checked, "checked", "checked"));
-        if (!to_try.empty()) parts.push_back(to_try);
-        return join(parts, " · ");
-    };
     if (turn.undone) {
         card.outcome = Outcome::Undone;
         card.pose = "restored";
@@ -616,33 +595,18 @@ std::optional<Result> result(const Turn& turn, const std::vector<Activity>& acti
         card.files.clear();
         return card;
     }
+    // Only when Mason has something for you to look at (docs/design/asks.md §3): a run that changed no files gets no
+    // card and its reply ends the turn, unless a check failed, which still needs Fix it (as on Windows and macOS).
+    if (facts.ask_only || (facts.files == 0 && card.failed == 0)) return std::nullopt;
     if (card.failed > 0) {
         card.outcome = Outcome::Failed;
         card.pose = "needs-attention";
         card.headline = plural(card.failed, "check failed", "checks failed");
-        card.count = passed > 0 ? std::to_string(passed) + " passed" : "";
         card.actions = {"Fix it", "Review anyway"};
         card.primary = true;
         return card;
     }
-    if (facts.files == 0) {
-        // An answer that changed nothing and checked nothing gets no card; a run that set out to change things says so.
-        if (facts.ask_only || (card.checked == 0 && card.to_try == 0 && activities.empty())) return std::nullopt;
-        card.outcome = Outcome::Nothing;
-        card.pose = "connected";
-        card.headline = "Nothing changed";
-        return card;
-    }
-    if (card.checked == 0) {
-        card.outcome = Outcome::Couldnt;
-        card.pose = "running-checks";
-        card.headline = "Couldn't check this one";
-        if (why.empty()) why = card.to_try > 0 ? "Nothing here had an automatic check" : "No automatic check for this";
-        card.count = why + (to_try.empty() ? "" : " · " + to_try);
-        card.actions = {"Open preview"};
-        return card;
-    }
-    card.count = count_line();
+    card.page = preview_page(activities, facts.page);
     card.pose = "ready-to-review";
     const bool decided = facts.undecided == 0 && facts.kept + facts.undone > 0;
     if (facts.mode == "review" && !decided) {
@@ -650,13 +614,23 @@ std::optional<Result> result(const Turn& turn, const std::vector<Activity>& acti
         card.headline = "Ready to review";
         card.actions = {"Review changes", "Keep all", "Undo all", "Commit…"};
         card.primary = true;
-        return card;
+    } else {
+        card.outcome = Outcome::Kept;
+        const int kept = facts.mode == "review" ? facts.kept : facts.files - facts.undone;
+        card.headline = "Kept " + plural(std::max(kept, 0), "file", "files");
+        card.actions = {"See changes", "Undo run"};
     }
-    card.outcome = Outcome::Kept;
-    const int kept = facts.mode == "review" ? facts.kept : facts.files - facts.undone;
-    card.headline = "Kept " + plural(std::max(kept, 0), "file", "files");
-    card.actions = {"See changes", "Undo run"};
+    // Nothing failed, so a run with a page can be opened.
+    if (!card.page.empty()) card.actions.insert(card.actions.end() - (card.outcome == Outcome::Ready ? 1 : 0), "Open preview");
     return card;
+}
+
+std::vector<std::string> ran(const Result& card) {
+    std::vector<std::string> passed;
+    for (const ResultRow& row : card.rows) {
+        if (row.mark == Mark::Passed || row.mark == Mark::Looked) passed.push_back(row.what);
+    }
+    return passed;
 }
 
 std::string result_text(const Result& card) {
@@ -664,12 +638,14 @@ std::string result_text(const Result& card) {
     if (!card.files.empty()) out += "  ·  " + card.files;
     out += "\n";
     if (!card.count.empty()) out += "  " + card.count + "\n";
+    // Failed checks keep what was expected and what was seen; what passed is the "Mason ran" line's.
     for (const ResultRow& row : card.rows) {
-        const char* mark = row.mark == Mark::Passed || row.mark == Mark::Looked ? "✓" : row.mark == Mark::Failed ? "✗" : row.mark == Mark::ToTry ? "○" : "·";
-        out += std::string("  ") + mark + " " + row.what + (row.how.empty() ? "" : "  · " + (row.mark == Mark::ToTry ? std::string("for you to try") : row.how)) + "\n";
+        if (row.mark != Mark::Failed) continue;
+        out += "  ✗ " + row.what + (row.how.empty() ? "" : "  · " + row.how) + "\n";
         if (row.expected) out += "      Expected  " + *row.expected + "\n";
         if (row.saw) out += "      Saw       " + *row.saw + "\n";
     }
+    for (const std::string& what : ran(card)) out += "  ✓ " + what + "\n";
     return trim_end(out, "\n \t");
 }
 

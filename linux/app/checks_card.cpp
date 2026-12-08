@@ -257,29 +257,30 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
 Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activity>& activities) {
     const Session* session = controller_.session();
     if (!session) return nullptr;
+    const std::vector<keep::File> changed = controller_.changed_files(turn.id);
     words::RunFacts facts;
-    for (const keep::File& file : controller_.changed_files(turn.id)) {
+    for (const keep::File& file : changed) {
         facts.files++;
         facts.added += file.added;
         facts.removed += file.removed;
         if (file.state == "kept") facts.kept++;
         else if (file.state == "undone") facts.undone++;
         else facts.undecided++;
+        if (facts.page.empty() && !file.deleted && visuals::opens_in_preview(file.path)) facts.page = file.path;
     }
     facts.mode = keep::key(controller_.changes_mode());
     facts.ask_only = session->ask_only || session->permission == Permission::ReadOnly;
+    // Only when Mason has something for you to look at (docs/design/asks.md §3): no files changed, no card.
     const std::optional<words::Result> made = words::result(turn, activities, facts);
     if (!made) return nullptr;
     const words::Result& result = *made;
 
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     card->add_css_class("result-card");
-    // Header: the pose for the state, the headline, the count line, and the files at the right.
+    // Header: the 28 px pose, the headline, and "N files changed +A −D".
     auto* header = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
     header->add_css_class("result-header");
     header->append(*pose_picture(pose_name(result.pose), 28, result.headline));
-    // The headline and the count line share a line; when the thread is narrow (the side panel is open) the count line
-    // moves under the headline rather than being cut.
     auto* titles = Gtk::make_managed<Gtk::FlowBox>();
     titles->set_selection_mode(Gtk::SelectionMode::NONE);
     titles->set_homogeneous(false);
@@ -293,64 +294,19 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
     titles->add_css_class("result-titles");
     titles->append(*label(result.headline, "result-headline", false));
     if (!result.count.empty()) titles->append(*label(result.count, "result-count", false));
-    header->append(*titles);
-    auto* gap = Gtk::make_managed<Gtk::Box>();
-    gap->set_hexpand(true);
-    header->append(*gap);
     if (!result.files.empty()) {
-        // "6 files +620 −0", the counts in the diff colours of the theme.
+        // The counts in the diff colours of the theme.
         auto* files = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 4);
         files->add_css_class("result-files");
-        files->append(*label(plural(facts.files, "file", "files"), "", false));
+        files->append(*label(plural(facts.files, "file changed", "files changed"), "", false));
         files->append(*label("+" + std::to_string(facts.added), "figure-added", false));
         files->append(*label("−" + std::to_string(facts.removed), "figure-removed", false));
-        header->append(*files);
+        titles->append(*files);
     }
+    header->append(*titles);
     card->append(*header);
-    // The rows: a 16 px dot, the sentence, and how it was checked (or Try it) at the right.
-    if (!result.rows.empty()) {
-        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-        rows->add_css_class("result-rows");
-        for (const words::ResultRow& row : result.rows) {
-            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-            line->add_css_class("result-row");
-            line->append(*status_dot(row.mark));
-            auto* what = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-            what->set_hexpand(true);
-            what->set_valign(Gtk::Align::CENTER);
-            auto* sentence = label(row.what, "result-what", false);
-            set_inline_code(*sentence, row.what);
-            sentence->set_ellipsize(Pango::EllipsizeMode::END);
-            sentence->set_tooltip_text(row.details.empty() ? row.what : row.what + "\n" + row.details);
-            what->append(*sentence);
-            if (row.mark == words::Mark::Failed && (row.expected || row.saw)) {
-                std::vector<std::string> pair;
-                if (row.expected) pair.push_back("Expected " + *row.expected);
-                if (row.saw) pair.push_back("saw " + *row.saw);
-                auto* seen = label(join(pair, " · "), "result-how");
-                what->append(*seen);
-            }
-            line->append(*what);
-            if (row.mark == words::Mark::ToTry) {
-                auto* try_it = Gtk::make_managed<Gtk::Button>("Try it");
-                try_it->add_css_class("flat");
-                try_it->add_css_class("result-link");
-                try_it->set_valign(Gtk::Align::CENTER);
-                try_it->set_tooltip_text("Open the preview and try it yourself");
-                try_it->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { open_panel("website"); }); });
-                line->append(*try_it);
-            } else if (!row.how.empty()) {
-                auto* how = label(row.how, "result-how", false);
-                how->set_valign(Gtk::Align::CENTER);
-                line->append(*how);
-            }
-            rows->append(*line);
-        }
-        card->append(*rows);
-    }
-    // rich-replies.md §7: each file the run changed, its size, and Open (Preview for pages, the file viewer otherwise).
-    const std::vector<keep::File> changed = controller_.changed_files(turn.id);
-    if (!changed.empty()) {
+    // The first 3 changed files: the path and what it added; the rest as one line that opens Changes.
+    if (!changed.empty() && !turn.undone) {
         auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
         list->add_css_class("result-file-list");
         for (size_t i = 0; i < changed.size() && i < visuals::kResultFileRows; i++) {
@@ -363,48 +319,99 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
             name->set_tooltip_text(file.path);
             name->set_valign(Gtk::Align::CENTER);
             line->append(*name);
-            auto* size = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 4);
-            size->add_css_class("result-file-size");
-            size->set_valign(Gtk::Align::CENTER);
-            size->append(*label("+" + std::to_string(file.added), "figure-added", false));
-            size->append(*label("−" + std::to_string(file.removed), "figure-removed", false));
-            line->append(*size);
-            auto* open = Gtk::make_managed<Gtk::Button>("Open");
-            open->add_css_class("flat");
-            open->add_css_class("result-link");
-            open->set_valign(Gtk::Align::CENTER);
-            gtk_accessible_update_property(GTK_ACCESSIBLE(open->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Open " + file.path).c_str(), -1);
-            const bool page = visuals::opens_in_preview(file.path);
-            open->set_tooltip_text(page ? "Show it in Preview" : "Show it in Files");
-            const std::string path = file.path;
-            open->signal_clicked().connect([this, path, page] {
-                Glib::signal_idle().connect_once([this, path, page] {
-                    if (page) show_in_preview(PreviewItem{"page", path, path});
-                    else show_file(path, 1);
-                });
-            });
-            // A deleted file has nothing left to open.
-            open->set_sensitive(!file.deleted);
-            line->append(*open);
+            auto* added = label("+" + std::to_string(file.added), "figure-added", false);
+            added->set_valign(Gtk::Align::CENTER);
+            line->append(*added);
             list->append(*line);
         }
         const std::string more = visuals::more_in_changes(changed.size());
-        if (!more.empty()) list->append(*label(more, "result-file-more", false));
+        if (!more.empty()) {
+            auto* rest = Gtk::make_managed<Gtk::Button>(more);
+            rest->add_css_class("flat");
+            rest->add_css_class("result-file-more");
+            rest->set_halign(Gtk::Align::START);
+            rest->set_tooltip_text("Show every file in Changes");
+            const std::string first = changed.front().path;
+            rest->signal_clicked().connect([this, first] {
+                Glib::signal_idle().connect_once([this, first] {
+                    review_path_ = first;
+                    open_panel("changes");
+                });
+            });
+            list->append(*rest);
+        }
         card->append(*list);
     }
-    // Footer: the actions for the state; the primary one is the window's one accent button.
-    if (!result.actions.empty()) {
+    // Failed checks keep their rows, with what was expected and what was seen, above the footer.
+    if (result.failed > 0) {
+        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+        rows->add_css_class("result-rows");
+        for (const words::ResultRow& row : result.rows) {
+            if (row.mark != words::Mark::Failed) continue;
+            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
+            line->add_css_class("result-row");
+            line->append(*status_dot(row.mark));
+            auto* what = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
+            what->set_hexpand(true);
+            what->set_valign(Gtk::Align::CENTER);
+            auto* sentence = label(row.what, "result-what", false);
+            set_inline_code(*sentence, row.what);
+            sentence->set_ellipsize(Pango::EllipsizeMode::END);
+            sentence->set_tooltip_text(row.details.empty() ? row.what : row.what + "\n" + row.details);
+            what->append(*sentence);
+            if (row.expected || row.saw) {
+                std::vector<std::string> pair;
+                if (row.expected) pair.push_back("Expected " + *row.expected);
+                if (row.saw) pair.push_back("saw " + *row.saw);
+                what->append(*label(join(pair, " · "), "result-how"));
+            }
+            line->append(*what);
+            if (!row.how.empty()) {
+                auto* how = label(row.how, "result-how", false);
+                how->set_valign(Gtk::Align::CENTER);
+                line->append(*how);
+            }
+            rows->append(*line);
+        }
+        card->append(*rows);
+    }
+    // Footer: "Mason ran" and a chip per passed check, then the actions at the right.
+    const std::vector<std::string> passed = words::ran(result);
+    if (!passed.empty() || !result.actions.empty()) {
         auto* footer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
         footer->add_css_class("result-footer");
+        if (!passed.empty()) {
+            auto* chips = Gtk::make_managed<Gtk::FlowBox>();
+            chips->set_selection_mode(Gtk::SelectionMode::NONE);
+            chips->set_homogeneous(false);
+            chips->set_column_spacing(6);
+            chips->set_row_spacing(4);
+            chips->set_max_children_per_line(8);
+            chips->set_valign(Gtk::Align::CENTER);
+            chips->set_can_focus(false);
+            chips->add_css_class("result-titles");
+            chips->append(*label("Mason ran", "result-ran", false));
+            for (const std::string& what : passed) {
+                auto* chip = label("✓ " + what, "ran-chip", false);
+                chip->set_ellipsize(Pango::EllipsizeMode::END);
+                chip->set_max_width_chars(36);
+                chip->set_tooltip_text(what);
+                chips->append(*chip);
+            }
+            chips->set_hexpand(true);
+            footer->append(*chips);
+        } else {
+            auto* push = Gtk::make_managed<Gtk::Box>();
+            push->set_hexpand(true);
+            footer->append(*push);
+        }
         bool first = true;
         const std::string turn_id = turn.id;
         for (const std::string& action : result.actions) {
             auto* button = Gtk::make_managed<Gtk::Button>(action);
             button->add_css_class("result-action");
+            button->set_valign(Gtk::Align::CENTER);
             if (action == "Commit…") {
-                auto* push = Gtk::make_managed<Gtk::Box>();
-                push->set_hexpand(true);
-                footer->append(*push);
                 button->add_css_class("flat");
                 button->set_tooltip_text("Commit and open a pull request, in Settings");
             } else if (first && result.primary) {
@@ -422,46 +429,8 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
         }
         card->append(*footer);
     }
-    gtk_accessible_update_property(GTK_ACCESSIBLE(card->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (result.headline + (result.count.empty() ? "" : ". " + result.count)).c_str(), -1);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(card->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (result.headline + (result.files.empty() ? "" : ". " + result.files)).c_str(), -1);
     return card;
-}
-
-Gtk::Widget* MainWindow::try_items(const Turn& turn) {
-    if (!turn.checks || turn.undone) return nullptr;
-    std::vector<std::string> items;
-    for (const std::string& unit : turn.checks->unverified) {
-        if (std::find(turn.looked_right.begin(), turn.looked_right.end(), unit) == turn.looked_right.end()) items.push_back(unit);
-    }
-    if (items.empty()) return nullptr;
-    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
-    box->add_css_class("try-card");
-    box->append(*label(items.size() == 1 ? "One thing for you to try" : std::to_string(items.size()) + " things for you to try", "try-title", false));
-    const std::string turn_id = turn.id;
-    for (const std::string& item : items) {
-        std::string shown = trim(item);
-        if (!shown.empty() && shown[0] >= 'a' && shown[0] <= 'z') shown[0] = static_cast<char>(shown[0] - 'a' + 'A');
-        box->append(*label(shown, "try-item"));
-        auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
-        auto* preview = Gtk::make_managed<Gtk::Button>("Open preview");
-        preview->add_css_class("result-action");
-        preview->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { open_panel("website"); }); });
-        auto* right = Gtk::make_managed<Gtk::Button>("Looks right");
-        right->add_css_class("result-action");
-        right->signal_clicked().connect([this, turn_id, item] { Glib::signal_idle().connect_once([this, turn_id, item] { controller_.looks_right(turn_id, item); }); });
-        auto* not_quite = Gtk::make_managed<Gtk::Button>("Not quite…");
-        not_quite->add_css_class("result-action");
-        not_quite->signal_clicked().connect([this, shown] {
-            draft_.get_buffer()->set_text("Not quite: " + shown + ". ");
-            draft_.grab_focus();
-        });
-        buttons->append(*preview);
-        buttons->append(*right);
-        buttons->append(*not_quite);
-        box->append(*buttons);
-    }
-    auto* hint = label("“Not quite” opens the request box with your note, so Mason fixes it next.", "result-how");
-    box->append(*hint);
-    return box;
 }
 
 void MainWindow::card_action(const std::string& action, const Turn& turn, const words::Result& result) {
@@ -481,7 +450,8 @@ void MainWindow::card_action(const std::string& action, const Turn& turn, const 
         show_center("settings");
         settings_.show_section("pull-request");
     } else if (action == "Open preview") {
-        open_panel("website");
+        if (!result.page.empty() && visuals::opens_in_preview(result.page)) show_in_preview(PreviewItem{"page", result.page, result.page});
+        else open_panel("website");
     } else if (action == "Fix it") {
         // What failed goes back to Mason as the next request, with what was expected and what was seen.
         std::string ask = "These checks failed. Fix them, then check again:";

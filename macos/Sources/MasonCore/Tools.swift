@@ -400,8 +400,17 @@ extension Agent {
         ]
         tools.append(ToolSpec(name: "repository_map", description: "An outline of the project: its source files with their sizes and the functions, classes and types each defines. Use it to find where things live before reading files. Or give query, an identifier or a qualified name such as Cart.total, to get where that name is defined, imported, called and tested, ranked, as labelled text matches. Use an empty query for the outline.",
                               parameters: schema(["path": ["type": "string", "description": "Folder to map, relative to the project. Use . for the whole project."], "query": text], required: ["path", "query"])))
-        tools.append(ToolSpec(name: "ask_user", description: "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). The request stops and their reply continues it. Do not use it for things you can find out yourself.",
-                              parameters: schema(["question": text], required: ["question"])))
+        tools.append(ToolSpec(name: "ask_user", description: Asks.askDescription,
+                              parameters: schema(["question": text,
+                                                  "options": ["type": "array", "minItems": 2, "maxItems": 4, "items": ["type": "string", "minLength": 1, "maxLength": Asks.optionLimit] as [String: Any],
+                                                              "description": "Optional: 2–4 short answers the user can pick."] as [String: Any],
+                                                  "recommended": ["type": "integer", "minimum": 1, "maximum": 4, "description": "Optional, only with options: the 1-based number of the answer you suggest."] as [String: Any]],
+                                                 required: ["question"])))
+        // At Plan the model asks for more access instead of telling the user to change it (docs/design/asks.md §2).
+        if session.askOnly || session.permission == .readOnly {
+            tools.append(ToolSpec(name: "request_access", description: Asks.accessDescription,
+                                  parameters: schema(["reason": ["type": "string", "minLength": 1, "maxLength": Asks.reasonLimit, "description": "What the request needs to change and why."] as [String: Any]], required: ["reason"])))
+        }
         tools.append(ToolSpec(name: "suggest_note", description: "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                               parameters: schema(["text": ["type": "string", "minLength": 1, "maxLength": ProjectNotes.textLimit] as [String: Any]], required: ["text"])))
         tools.append(ToolSpec(name: "navigate_code", description: "Find where a name is defined, used or tested in a project folder. Returns labelled text candidates with file and line; they are whole-word matches, not a compiler's answer.",
@@ -501,8 +510,14 @@ extension Agent {
 
         case "ask_user":
             guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty, question.count <= 2000 else { throw MasonError("ask_user needs a question of up to 2,000 characters.") }
-            pendingQuestion = question
-            return (.completed, "Asked the user. The request stops here; their reply will come as the next message.")
+            let answers = try Asks.options(arguments["options"], recommended: arguments["recommended"])
+            pendingAsk = OpenAsk(kind: .question, question: question, options: answers.options, recommended: answers.recommended)
+            return (.completed, Asks.askedResult)
+
+        case "request_access":
+            guard readOnly else { throw MasonError("request_access is only for Plan; this session can already change files.") }
+            pendingAsk = OpenAsk(kind: .access, question: try Asks.reason(arguments["reason"]))
+            return (.completed, Asks.accessResult)
 
         case "suggest_note":
             guard !noteSuggested else { throw MasonError("Only one note can be suggested per request.") }

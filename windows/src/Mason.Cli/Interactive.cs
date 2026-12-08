@@ -322,6 +322,17 @@ internal sealed partial class Interactive
     async Task Send(string input)
     {
         if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
+        // asks.md §5: a bare number answers the open question or access request with that answer.
+        if (CodeAsks.Pick(session.Ask, input) is { } picked)
+        {
+            if (picked.Level is { } level)
+            {
+                CodeAccess.Apply(session, level); store.Save(session);
+                Term.Line(Term.Paint(Term.Dim, "  Access: " + CodeAccess.Level(session).Name));
+            }
+            input = picked.Message;
+            Term.Line(Term.Paint(Term.Dim, "  › " + input));
+        }
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
@@ -489,7 +500,7 @@ internal sealed partial class Interactive
             bool keep = CodeChangesSettings.ModeOf(session, host) == CodeChangesSettings.Keep;
             var result = CodeCheckWords.ResultFor(checkPlan, request.PageChecks, proof, session.State, session.Detail, false, keep,
                 CodeChangeDecisions.Size(session, session.Changes.Where(c => !c.Restored && touched.Contains(c.Path))));
-            ShowResult(result);
+            if (result.Shown) ShowResult(result);
             if (request.Edits.Count > 0)
                 Term.Line(Term.Paint(Term.Dim, keep ? "  /diff shows the changes · /undo puts everything from this request back"
                     : "  /diff shows the changes · /keep keeps them · /undo FILE puts one back · /undo puts everything from this request back"));
@@ -520,6 +531,18 @@ internal sealed partial class Interactive
         else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
+        ShowAsk(session.Ask);
+    }
+
+    /// <summary>asks.md §5: the open ask's answers, numbered, the recommended one marked; a number picks it.</summary>
+    static void ShowAsk(CodeAsk? ask)
+    {
+        if (!CodeAsks.HasPanel(ask)) return;
+        Term.Line();
+        Term.Line("  " + Term.Paint(Term.Bold, CodeAsks.Title(ask!)) + (ask!.Kind == CodeAsk.AccessKind ? Term.Paint(Term.Dim, "  Now: Plan") : ""));
+        foreach (var (number, label, note) in CodeAsks.Lines(ask))
+            Term.Line("  " + Term.Paint(Term.Accent, number) + "  " + label + (note.Length > 0 ? Term.Paint(Term.Dim, " · " + note) : ""));
+        Term.Line(Term.Paint(Term.Dim, "  Type a number, or answer in your own words."));
     }
 
     /// <summary>The run's result in the same words as the app's result card (docs/design/thread-first.md §4).</summary>

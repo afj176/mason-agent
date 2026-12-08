@@ -404,7 +404,8 @@ struct ShellSidebar: View {
     }
 }
 
-/// A session in the sidebar: its title, a spinner while it runs, and a dot when it has something to review.
+/// A session in the sidebar: its title, a spinner while it runs, an `Asks` pill while it waits on an ask, and a dot
+/// when it has something to review.
 struct SessionRow: View {
     @EnvironmentObject var model: AppModel
     let session: Session
@@ -419,6 +420,9 @@ struct SessionRow: View {
             if model.running && model.runningSession == session.id || session.state == "Running" && model.backgroundRun(of: session)?.status.active == true {
                 // One dot for a running session; the run's one spinner is under its live turn (docs/design/live-runs.md).
                 Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running")
+            } else if session.ask != nil {
+                // Waiting on a question or an access ask: an `Asks` pill instead of the review dot (docs/design/asks.md §4).
+                AsksPill()
             } else if Keeping.needsReview(session) {
                 Circle().fill(Brand.accent).frame(width: 6, height: 6).accessibilityLabel("Something to review")
             } else if let style = session.ending?.style, style.tone == .danger {

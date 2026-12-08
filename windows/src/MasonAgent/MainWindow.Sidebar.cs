@@ -225,6 +225,12 @@ public sealed partial class MainWindow
         bool review = !running && CodeChangeDecisions.ToGo(session) > 0 && CodeChangesSettings.ModeOf(session, codeStore?.SettingsRoot ?? Store.Root) != CodeChangesSettings.Keep;
         string? meaning = null;
         if (running) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
+        // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot.
+        else if (session.Ask != null)
+        {
+            var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Asks", Style = Token("MasonAsksPillText") } };
+            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = session.Ask.Kind == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
+        }
         else if (review)
         {
             var dot = new Ellipse { Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center, Style = Token(selected ? "MasonDotAccent" : "MasonDotNeutral") };

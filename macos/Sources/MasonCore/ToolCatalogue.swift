@@ -33,6 +33,7 @@ public enum ToolCatalogue {
         tool("run_shell", "core", "Runs a shell command in the project", changes: true),
         tool("run_command", "core", "Runs one program with exact arguments", changes: true),
         tool("ask_user", "core", "Asks you a question and waits for the answer"),
+        tool("request_access", "core", "At Plan, asks you for more access and waits for your choice"),
         tool("suggest_note", "core", "Suggests a note about the project for you to keep"),
         tool("open_file", "core", "Shows you a file in the app at a line"),
         tool("repository_map", "code", "Outlines the project's files and what each defines"),

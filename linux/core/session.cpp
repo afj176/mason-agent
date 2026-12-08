@@ -320,6 +320,12 @@ json to_json(const Session& session) {
     if (session.desktop) result["desktop"] = {{"pid", session.desktop->pid}, {"app", session.desktop->app}, {"title", session.desktop->title}};
     if (session.repeat_stop) result["repeatStop"] = {{"tool", session.repeat_stop->tool}, {"subject", session.repeat_stop->subject}, {"times", session.repeat_stop->times}, {"model", session.repeat_stop->model}, {"kept", session.repeat_stop->kept}};
     if (session.ending) result["ending"] = {{"code", session.ending->code}, {"kept", session.ending->kept}};
+    if (session.ask) {
+        json ask = {{"kind", session.ask->kind}, {"text", session.ask->text}};
+        if (!session.ask->options.empty()) ask["options"] = session.ask->options;
+        if (session.ask->recommended > 0) ask["recommended"] = session.ask->recommended;
+        result["openAsk"] = std::move(ask);
+    }
     if (!session.comments.empty()) {
         result["comments"] = json::array();
         for (const ReviewComment& item : session.comments) {
@@ -384,6 +390,19 @@ Session session_from_json(const json& value) {
     }
     if (value.contains("ending") && value["ending"].is_object() && value["ending"].value("code", "") != "") {
         session.ending = RunEnding{value["ending"].value("code", ""), value["ending"].value("kept", 0)};
+    }
+    if (value.contains("openAsk") && value["openAsk"].is_object()) {
+        const json& saved = value["openAsk"];
+        OpenAsk ask;
+        ask.kind = saved.value("kind", "question") == "access" ? "access" : "question";
+        ask.text = saved.value("text", "");
+        for (const json& option : saved.value("options", json::array())) {
+            if (option.is_string()) ask.options.push_back(option.get<std::string>());
+        }
+        if (ask.options.size() < 2 || ask.options.size() > 4) ask.options.clear();
+        const int recommended = saved.contains("recommended") && saved["recommended"].is_number_integer() ? saved["recommended"].get<int>() : 0;
+        ask.recommended = recommended >= 1 && recommended <= static_cast<int>(ask.options.size()) ? recommended : 0;
+        if (!ask.text.empty() || ask.access()) session.ask = std::move(ask);
     }
     for (const json& item : value.value("comments", json::array())) {
         if (item.is_object()) session.comments.push_back({item.value("id", new_id()), item.value("path", ""), item.value("revision", ""), item.value("original", false), item.value("line", 0), item.value("quote", ""), item.value("note", "")});

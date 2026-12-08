@@ -1185,7 +1185,7 @@ std::string file_badge(const std::string& path) {
 bool opens_in_preview(const std::string& path) { return file_badge(path) == "html"; }
 
 std::string more_in_changes(size_t files) {
-    return files > kResultFileRows ? std::to_string(files - kResultFileRows) + " more in Changes" : "";
+    return files > kResultFileRows ? std::to_string(files - kResultFileRows) + (files - kResultFileRows == 1 ? " more file" : " more files") : "";
 }
 
 std::vector<std::string> named_files(const std::string& text) {

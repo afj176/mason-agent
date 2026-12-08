@@ -34,7 +34,8 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 ## What it does
 
 - **One window.** Projects, their sessions and your chats in the sidebar; one conversation in the centre.
-- **An honest result.** Each run ends with one card that says what was checked and what is for you to try. A run reads as passed only when a check proved it.
+- **An honest result.** A run that changed files ends with one card: the files, the checks Mason actually ran, and Review, Keep or Undo. A run reads as passed only when a check proved it.
+- **Questions you click.** Mason asks in plain words and offers short answers on the message box; at Plan it asks for access the same way.
 - **One access level.** A chip under the message box sets what Mason may do in the session: Plan, Ask before changes, Edit files or Auto. Shift+Tab switches it. Changes can wait for your review when a run is done, and Mason can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
 - **A sandbox for Auto.** In Auto, commands run in your system's sandbox, limited to the project and with no network unless you allow a destination.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
