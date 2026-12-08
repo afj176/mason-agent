@@ -9,6 +9,8 @@ public sealed class WrapRow : Panel
 {
     public double Spacing { get; set; } = 6;
     public double LineSpacing { get; set; } = 6;
+    // Layout rounding can hand back a width a fraction of a pixel under what was asked for; that is not a reason to wrap.
+    const double Slack = 1;
 
     protected override Size MeasureOverride(Size available)
     {
@@ -17,7 +19,7 @@ public sealed class WrapRow : Panel
         {
             child.Measure(new Size(available.Width, double.PositiveInfinity));
             var size = child.DesiredSize;
-            if (x > 0 && x + size.Width > available.Width) { y += line + LineSpacing; x = 0; line = 0; }
+            if (x > 0 && x + size.Width > available.Width + Slack) { y += line + LineSpacing; x = 0; line = 0; }
             x += size.Width + Spacing; line = Math.Max(line, size.Height); widest = Math.Max(widest, x - Spacing);
         }
         return new Size(double.IsInfinity(available.Width) ? widest : Math.Min(widest, available.Width), y + line);
@@ -29,7 +31,7 @@ public sealed class WrapRow : Panel
         foreach (var child in Children)
         {
             var size = child.DesiredSize;
-            if (x > 0 && x + size.Width > final.Width) { y += line + LineSpacing; x = 0; line = 0; }
+            if (x > 0 && x + size.Width > final.Width + Slack) { y += line + LineSpacing; x = 0; line = 0; }
             line = Math.Max(line, size.Height);
             child.Arrange(new Rect(x, y, Math.Min(size.Width, final.Width), size.Height));
             x += size.Width + Spacing;
