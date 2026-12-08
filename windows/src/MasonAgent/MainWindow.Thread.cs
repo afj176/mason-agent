@@ -125,11 +125,12 @@ public sealed partial class MainWindow
         Grid.SetColumn(words, 1); head.Children.Add(words);
 
         // The state's actions sit at the right of the header; the primary one is last, nearest the edge.
-        StackPanel? actions = null;
+        // A wrapping row, so beside the review panel the buttons go onto a second line instead of being cut off.
+        WrapRow? actions = null;
         var headerActions = result.Actions.Where(a => a != "Open preview").ToArray();
         if (act != null && headerActions.Length > 0)
         {
-            actions = Row(); actions.Spacing = 8; actions.VerticalAlignment = VerticalAlignment.Center;
+            actions = new WrapRow { Spacing = 8, LineSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
             var ordered = result.PrimaryFirst ? headerActions.Skip(1).Reverse().Append(headerActions[0]).ToArray() : headerActions;
             foreach (var name in ordered)
             {
@@ -232,14 +233,14 @@ public sealed partial class MainWindow
             card.Children.Add(new Border { Child = footer, Style = Token("MasonCardFooter") });
         }
         var surface = new Border { Child = card, Style = Token("MasonResultCard") };
-        // Under 600 px (the thread beside the review panel) the actions move under the headline.
+        // Under 600 px (the thread beside the review panel) the actions move under the header and use the card's full width.
         bool? narrowShown = null;
         surface.SizeChanged += (_, e) =>
         {
             bool narrow = e.NewSize.Width < NarrowCardWidth;
             if (narrow == narrowShown || actions == null) return;
             narrowShown = narrow;
-            Grid.SetRow(actions, narrow ? 1 : 0); Grid.SetColumn(actions, narrow ? 1 : 2); Grid.SetColumnSpan(actions, narrow ? 2 : 1);
+            Grid.SetRow(actions, narrow ? 1 : 0); Grid.SetColumn(actions, narrow ? 0 : 2); Grid.SetColumnSpan(actions, narrow ? 3 : 1);
             actions.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         };
         AutomationProperties.SetName(surface, result.Headline + (result.Files > 0 ? ", " + result.ChangeLine : ""));
