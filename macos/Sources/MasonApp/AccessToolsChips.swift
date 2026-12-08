@@ -62,30 +62,38 @@ struct AccessChip: View {
     /// Accent-dark text: the accent toward the text colour on light windows, the accent itself on dark ones.
     static let ink = Brand.themed { t, dark in dark ? t.accent : ThemeFamilies.mix(t.accent, t.text, 0.3) }
 
+    // Split into small typed pieces: as one expression this body was too much for the type checker.
     var body: some View {
-        let level = AccessLevel.of(session)
-        Button { open.toggle() } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
-                Text(level.name).font(.system(size: 12, weight: .medium))
-                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-            }
+        let level: AccessLevel = AccessLevel.of(session)
+        let tip: String = "\(AccessLevel.menuTitle): \(level.detail) \(AccessLevel.switchHint)."
+        let name: String = "Access: \(level.name)"
+        return Button(action: { open.toggle() }, label: { chipLabel(level) })
+            .buttonStyle(.plain)
+            .fixedSize()
+            .disabled(model.running)
+            .help(tip)
+            .accessibilityLabel(name)
+            .popover(isPresented: $open, arrowEdge: .bottom) { menu }
+    }
+
+    private var menu: some View {
+        AccessMenu(fallback: session, close: { open = false }).environmentObject(model)
+    }
+
+    private func chipLabel(_ level: AccessLevel) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Size.radius)
+        return HStack(spacing: 5) {
+            Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
+            Text(level.name).font(.system(size: 12, weight: .medium))
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+        }
             .lineLimit(1)
             .foregroundStyle(AccessChip.ink)
             .padding(.horizontal, 9)
             .frame(height: Size.control)
-            .background(Brand.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: Size.radius))
-            .overlay(RoundedRectangle(cornerRadius: Size.radius).stroke(Brand.accent.opacity(0.6), lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: Size.radius))
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .disabled(model.running)
-        .help(AccessLevel.menuTitle + ": " + level.detail + " " + AccessLevel.switchHint + ".")
-        .accessibilityLabel("Access: " + level.name)
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            AccessMenu(fallback: session, close: { open = false }).environmentObject(model)
-        }
+            .background(Brand.accent.opacity(0.12), in: shape)
+            .overlay(shape.stroke(Brand.accent.opacity(0.6), lineWidth: 1))
+            .contentShape(shape)
     }
 }
 
