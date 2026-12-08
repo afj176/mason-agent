@@ -118,6 +118,24 @@ private:
     Glyph glyph_;
 };
 
+/// Check words with `code` in them, as Windows and macOS show them: the code in the monospace font, without the
+/// backticks. An unmatched backtick stays as typed.
+void set_inline_code(Gtk::Label& item, const std::string& text) {
+    std::vector<std::string> parts{""};
+    for (char c : text) {
+        if (c == '`') parts.emplace_back();
+        else parts.back() += c;
+    }
+    if (parts.size() % 2 == 0) { item.set_text(text); return; }
+    std::string markup;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].empty()) continue;
+        const std::string escaped = Glib::Markup::escape_text(parts[i]);
+        markup += i % 2 == 1 ? "<tt>" + escaped + "</tt>" : escaped;
+    }
+    item.set_markup(markup);
+}
+
 Gtk::Label* label(const std::string& text, const char* css, bool wrap = true) {
     auto* item = Gtk::make_managed<Gtk::Label>(text);
     item->set_xalign(0);
@@ -301,6 +319,7 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
             what->set_hexpand(true);
             what->set_valign(Gtk::Align::CENTER);
             auto* sentence = label(row.what, "result-what", false);
+            set_inline_code(*sentence, row.what);
             sentence->set_ellipsize(Pango::EllipsizeMode::END);
             sentence->set_tooltip_text(row.details.empty() ? row.what : row.what + "\n" + row.details);
             what->append(*sentence);

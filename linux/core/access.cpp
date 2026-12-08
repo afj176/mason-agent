@@ -64,7 +64,13 @@ std::optional<Level> level_from(const std::string& word) {
 
 const Choice& choice(Level level) { return levels()[static_cast<int>(level)]; }
 
-bool review_when_done(const Session& session, const fs::path& home) { return keep::mode_of(session, home) != keep::Mode::Keep; }
+// The session's own review/keep choice, else the default from Settings; like Windows and macOS it does not depend on
+// the access level (an older stored "ask" reads as no choice).
+bool review_when_done(const Session& session, const fs::path& home) {
+    const std::optional<keep::Mode> chosen = keep::mode_from(session.changes_mode);
+    if (chosen && *chosen != keep::Mode::Ask) return *chosen == keep::Mode::Review;
+    return keep::defaults(home).mode != keep::Mode::Keep;
+}
 
 void set_review_when_done(Session& session, bool on) { session.changes_mode = keep::key(on ? keep::Mode::Review : keep::Mode::Keep); }
 

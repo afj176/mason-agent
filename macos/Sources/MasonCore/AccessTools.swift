@@ -159,7 +159,7 @@ public enum Access {
             "  Level     " + row(AccessLevel.allCases.map { ($0.word, $0 == current) }),
             "  Internet  " + row(internets.map { ($0.printed, $0 == net) }),
             "  Shell     " + Shell.path,
-            "  " + ChangesMode.switchTitle + ": " + (session.changes == .review ? "on" : "off")
+            "  " + ChangesMode.switchTitle + ": " + (session.reviewsWhenDone(ChangesDefaults.load(home: home)) ? "on" : "off")
                 + " · " + ChangesMode.commitTitle + ": " + (session.commitAfterRun == true ? "on" : "off"),
             "/access plan|ask|edits|auto · /access internet off|web|all",
         ].joined(separator: "\n")

@@ -6704,6 +6704,13 @@ static void test_keep_and_undo() {
     // Ask before changes level.
     Session other = store.create(box.project.string(), Permission::ReviewEdits);
     CHECK(keep::mode_of(other, box.home) == keep::Mode::Ask && access_tools::review_when_done(other, box.home));
+    // A session that never chose follows the Settings default, whatever its level.
+    keep::save_defaults(box.home, keep::Defaults{keep::Mode::Keep, false});
+    CHECK(!access_tools::review_when_done(other, box.home));
+    other.changes_mode = "review";
+    CHECK(access_tools::review_when_done(other, box.home));
+    other.changes_mode.clear();
+    keep::save_defaults(box.home, keep::Defaults{});
     keep::set_mode(other, keep::Mode::Keep);
     CHECK(other.permission == Permission::ReviewEdits && keep::mode_of(other, box.home) == keep::Mode::Keep && !access_tools::review_when_done(other, box.home));
     other.permission = Permission::Auto;
