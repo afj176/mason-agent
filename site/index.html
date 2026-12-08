@@ -17,7 +17,7 @@
 <meta property="og:image" content="https://masonagent.site/assets/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The Mason Agent bear opening a workshop door beside a coding session and its result card: Ready to review, 3 checked and 3 for you to try">
+<meta property="og:image:alt" content="The Mason Agent bear opening a workshop door beside a coding session and its result card: Ready to review, three changed files and the tests Mason ran">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Mason Agent: make the next move clear">
 <meta name="twitter:description" content="A coding workspace and command line that run on your own local models. For Windows, macOS and Linux.">
@@ -81,7 +81,7 @@
       <figure class="hero-shot">
         <picture>
           <source srcset="assets/code-dark.webp" media="(prefers-color-scheme: dark)">
-          <img src="assets/code-light.webp" width="1600" height="1029" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, 3 checked and 3 for you to try, with Review changes, Keep all and Undo all" fetchpriority="high">
+          <img src="assets/code-light.webp" width="1600" height="1029" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, the three changed files, the tests Mason ran, and Review changes, Keep all and Undo all" fetchpriority="high">
         </picture>
       </figure>
     </div>
@@ -95,7 +95,7 @@
         <li class="step"><img src="assets/poses/listening.png" alt="" loading="lazy" decoding="async"><h3>You ask</h3><p>Describe a change, or ask about the project.</p></li>
         <li class="step"><img src="assets/poses/reading-files.png" alt="" loading="lazy" decoding="async"><h3>It reads</h3><p>Mason opens and searches the files it needs.</p></li>
         <li class="step"><img src="assets/poses/editing.png" alt="" loading="lazy" decoding="async"><h3>It edits</h3><p>It asks before each edit, or lets you review when it's done.</p></li>
-        <li class="step"><img src="assets/poses/running-checks.png" alt="" loading="lazy" decoding="async"><h3>It checks</h3><p>It runs your tests and says what is for you to try.</p></li>
+        <li class="step"><img src="assets/poses/running-checks.png" alt="" loading="lazy" decoding="async"><h3>It checks</h3><p>It runs your tests and shows what it checked.</p></li>
         <li class="step"><img src="assets/poses/ready-to-review.png" alt="" loading="lazy" decoding="async"><h3>You review</h3><p>Keep or undo each file, or each part of one.</p></li>
       </ol>
     </div>
@@ -108,7 +108,7 @@
       <div class="feature-row">
         <div class="feature-copy">
           <h3>An honest result, reviewed your way</h3>
-          <p>Each run ends with one card: what was checked, and what is for you to try. The review panel has Changes, Preview and Files. Keep or undo each file or each part, and comment on a line to ask Mason to fix it. One access chip sets what Mason may do: Plan, Ask before changes, Edit files or Auto. Changes can wait for your review when the run is done, and Mason can commit after each run.</p>
+          <p>A run that changes files ends with one card: the files, the checks Mason ran, and Review, Keep or Undo. When Mason needs a decision, it asks in plain words and offers short answers you click. The review panel has Changes, Preview and Files. Keep or undo each file or each part, and comment on a line to ask Mason to fix it. One access chip sets what Mason may do: Plan, Ask before changes, Edit files or Auto. Changes can wait for your review when the run is done, and Mason can commit after each run.</p>
         </div>
         <figure class="shot">
           <picture>
@@ -118,6 +118,18 @@
         </figure>
       </div>
       <div class="feature-row flip">
+        <div class="feature-copy">
+          <h3>Or let it run in Auto</h3>
+          <p>Switch review off and pick Auto, and Mason keeps each change as it lands. Commands run in your system's sandbox, limited to the project and with no network unless you allow a destination. The card says <strong>Kept 3 files</strong>, with the checks Mason ran, and <strong>Undo run</strong> puts the whole run back.</p>
+        </div>
+        <figure class="shot">
+          <picture>
+            <source srcset="assets/auto-dark.webp" media="(prefers-color-scheme: dark)">
+            <img src="assets/auto-light.webp" width="1600" height="1029" loading="lazy" decoding="async" alt="A session at Auto with review off: the result card says Kept 3 files, lists catalog.py, test_catalog.py and README.md, shows the three tests Mason ran, and offers See changes and Undo run; the access chip reads Auto">
+          </picture>
+        </figure>
+      </div>
+      <div class="feature-row">
         <div class="feature-copy">
           <h3>Runs on your own models</h3>
           <p><strong>Picks for this PC</strong> are read live from Hugging Face and sized to your memory, and Mason's coding test shows how your own models really do. A model shows Ready only once it answers. Mason tells you when a newer llama.cpp is out, and offers new versions of itself and installs them from inside the app. A local OpenAI-compatible server works too.</p>
@@ -129,7 +141,7 @@
           </picture>
         </figure>
       </div>
-      <div class="feature-row">
+      <div class="feature-row flip">
         <div class="feature-copy">
           <h3>Chat beside your code</h3>
           <p>Talk a problem through with the running model, apart from your coding sessions. Chats sit in the sidebar; attach documents and pictures, and keep the conversations on your computer.</p>
@@ -186,26 +198,6 @@
   Allow?  y once   a always for this project…   n decline</code></pre>
       </div>
       <p class="section-lede">Approvals take one key. <code>/diff</code> and <code>/undo</code> review and reverse changes, <code>/access</code> sets what Mason may do, <code>/changes</code> whether you review when a run is done, and <code>/models</code> shows picks and runs the coding test.</p>
-    </div>
-  </section>
-
-  <section class="screens" id="platforms" aria-labelledby="platforms-title">
-    <div class="wrap">
-      <h2 id="platforms-title">A native app on each system</h2>
-      <p class="section-lede">The Windows, macOS and Linux apps do the same things, and each one looks and behaves like it belongs on its system.</p>
-      <div class="gallery">
-        <figure class="shot">
-          <img src="assets/mac-app.png" width="1024" height="684" loading="lazy" decoding="async" alt="Mason Agent on macOS in dark mode: a request to fix a CSV importer, Mason's explanation and its result card with the two changed files, and the request box with the access chip set to Ask before changes">
-          <figcaption>macOS</figcaption>
-        </figure>
-        <figure class="shot">
-          <picture>
-            <source srcset="assets/linux-dark.webp" media="(prefers-color-scheme: dark)">
-            <img src="assets/linux-light.webp" width="1280" height="800" loading="lazy" decoding="async" alt="Mason Agent on Linux: a request to fix a CSV importer, Mason's explanation and its result card (Ready to review, with a regression test that proves the change and the two changed files), and the request box with the access chip set to Ask before changes">
-          </picture>
-          <figcaption>Linux</figcaption>
-        </figure>
-      </div>
     </div>
   </section>
 

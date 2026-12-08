@@ -36,6 +36,8 @@
 #include "model_memory.hpp"
 #include "catalogue.hpp"
 #include "access.hpp"
+#include "asks.hpp"
+#include "visuals.hpp"
 #include "updates.hpp"
 #include "chat.hpp"
 #include "abilities.hpp"
@@ -408,7 +410,7 @@ public:
             try {
                 if (*input == "\x1b\x1b" || *input == "^[^[") { rewind_command(""); continue; }
                 if ((*input)[0] == '/') { if (!command(*input)) return; }
-                else send(*input);
+                else send(answer_ask(*input));
             } catch (const Cancelled&) {
                 term::line(paint(term::yellow, "  Cancelled."));
             } catch (const std::exception& error) {
@@ -917,18 +919,19 @@ private:
                 if (file.state == "kept") facts.kept++;
                 else if (file.state == "undone") facts.undone++;
                 else facts.undecided++;
+                if (facts.page.empty() && !file.deleted && visuals::opens_in_preview(file.path)) facts.page = file.path;
             }
             facts.mode = keep::key(keep::mode_of(session_, store_.home()));
             facts.ask_only = session_.ask_only || session_.permission == Permission::ReadOnly;
+            // Nothing for a run that changed no files (docs/design/asks.md §5).
             if (const std::optional<check_words::Result> card = check_words::result(*turn, steps, facts)) {
-                const std::string tone = card->outcome == check_words::Outcome::Failed ? term::red : card->outcome == check_words::Outcome::Couldnt || card->outcome == check_words::Outcome::Nothing ? term::yellow : term::green;
+                const std::string tone = card->outcome == check_words::Outcome::Failed ? term::red : term::green;
                 bool first = true;
                 for (const std::string& line : split(check_words::result_text(*card), '\n')) {
                     if (first) term::line("  " + paint(tone, line));
                     else if (starts_with(line, "      ")) term::line("  " + paint(term::dim, line));
                     else if (starts_with(line, "  ✓ ")) term::line("  " + paint(term::green, line.substr(0, 5)) + line.substr(5));
                     else if (starts_with(line, "  ✗ ")) term::line("  " + paint(term::red, line.substr(0, 5)) + line.substr(5));
-                    else if (starts_with(line, "  ○ ")) term::line("  " + paint(term::accent, line.substr(0, 5)) + line.substr(5));
                     else term::line(line.empty() ? std::string() : "  " + line);
                     first = false;
                 }
@@ -978,7 +981,35 @@ private:
         } else if (!session_.detail.empty()) {
             term::line("  " + paint(term::dim, session_.detail));
         }
+        if (turn && session_.ask) show_ask(*session_.ask);
         if (turn && !session_.suggested_note.empty()) suggested_note();
+    }
+
+    /// The answers of an open ask (docs/design/asks.md §5): one numbered line each, ` · recommended` dim. The reply at
+    /// the prompt answers it: a number picks that answer, anything else is sent as typed.
+    void show_ask(const OpenAsk& ask) {
+        const std::vector<asks::Row> rows = asks::rows(ask);
+        if (rows.empty()) return;
+        term::line();
+        if (ask.access()) term::line("  " + paint(term::bold, asks::kAccessTitle) + paint(term::dim, "  ·  Now: " + mode_name()));
+        for (size_t i = 0; i < rows.size(); i++) {
+            const asks::Row& row = rows[i];
+            term::line("  " + paint(term::accent, std::to_string(i + 1)) + "  " + row.answer + paint(term::dim, std::string(row.recommended ? " · recommended" : "") + (row.detail.empty() ? "" : " · " + row.detail)));
+        }
+        term::line(paint(term::dim, "  " + std::string(ask.access() ? "1–4 sets the access level" : "Type 1–" + std::to_string(rows.size())) + ", or answer in your own words"));
+    }
+
+    /// A reply to an open ask: a number picks that answer; for access, 1–3 set the level as /access does first.
+    std::string answer_ask(const std::string& typed) {
+        if (!session_.ask) return typed;
+        const asks::Picked picked = asks::reply(*session_.ask, typed);
+        if (picked.level) {
+            const std::string said = access_tools::command(access_tools::choice(*picked.level).word, session_, store_.home());
+            store_.save(session_);
+            for (const std::string& line : split(said, '\n')) term::line(paint(term::dim, "  " + line));
+        }
+        if (picked.message != typed) term::line(paint(term::dim, "  › ") + picked.message);
+        return picked.message;
     }
 
     /// Mason suggested a note with this answer: y keeps it, n dismisses it, Enter leaves it undecided and unsaved.

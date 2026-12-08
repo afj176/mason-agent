@@ -260,7 +260,6 @@ private:
     /// One request in the thread: the request bubble, the folded "Worked …" line, the reply and the result card.
     Gtk::Widget* worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live);
     Gtk::Widget* result_card(const Turn& turn, const std::vector<Activity>& activities);
-    Gtk::Widget* try_items(const Turn& turn);
     std::set<std::string> worked_open_;
     /// The steps under an opened "Worked …" line (steps_view.cpp, docs/design/steps-and-rewind.md §2): one row per
     /// step, each opening in place. `steps_open_` holds "<turn id>|<first call>" of the rows opened.
@@ -340,6 +339,25 @@ private:
     void refresh_access();
     /// Shift+Tab in the request box: the next level.
     void next_level();
+    // ---- the answers panel (asks_panel.cpp, docs/design/asks.md §1 and §2) ----
+    /// On top of the message box while the session waits on an ask with answers: the pose, the title and ✕, one row
+    /// per answer, and "Or answer in your own words…". Picking sends the answer as the user's next message.
+    Gtk::Box asks_panel_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Entry asks_entry_;
+    std::vector<Gtk::Button*> asks_rows_;
+    int asks_highlight_ = 0;
+    std::string asks_shown_;   ///< What the panel shows: session, ask and highlight.
+    std::string asks_closed_;  ///< The ask the user closed with ✕ or Esc; it stays closed until another ask.
+    void build_asks();
+    void refresh_asks();
+    /// Picks answer `index` (0-based): sets the access level for an access answer, then sends its message.
+    void asks_pick(int index);
+    void asks_move(int delta);
+    /// Enter: the typed text when the field has some, else the highlighted answer.
+    void asks_enter();
+    void asks_close();
+    /// 1–N, ↑/↓, Enter and Esc for the panel; `typing` is true in the field, where digits are text.
+    bool asks_key(guint key, Gdk::ModifierType state, bool typing);
     /// What Mason can use: built-in tools, skills and connectors, switched per project.
     Gtk::MenuButton tools_button_;
     Gtk::Popover tools_popover_;

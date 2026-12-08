@@ -11,6 +11,7 @@ final class PosesTests: XCTestCase {
         XCTAssertEqual(Pose.forTool("search_files"), .readingFiles)
         XCTAssertEqual(Pose.forTool("inspect_symbol"), .readingFiles)
         XCTAssertEqual(Pose.forTool("ask_user"), .planning)
+        XCTAssertEqual(Pose.forTool("request_access"), .awaitingApproval)
         XCTAssertEqual(Pose.forTool(nil), .planning)
     }
 

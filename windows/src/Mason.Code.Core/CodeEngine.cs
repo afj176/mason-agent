@@ -105,6 +105,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         input=input?.ReplaceLineEndings("\n")??"";
         bool newTask=input?.StartsWith("/new ",StringComparison.OrdinalIgnoreCase)==true;
         if(newTask)input=input![5..].Trim();
+        // The next message answers any open ask, so the panel on the message box goes away.
+        session.Ask=null;
         var modelRequest=CodeCustomization.Prepare(store.SettingsRoot,session,input!);
         if (string.IsNullOrWhiteSpace(input) || input.Length > 16_000) throw new ArgumentException("Describe a change in 1–16,000 characters.");
         bool verificationOnly=session.Mode=="build" && session.Permission==CodePermission.Auto &&
@@ -385,7 +387,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 var turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };
                 CodeAction action;
-                string? question = null;
+                CodeAsk? ask = null;
                 try
                 {
                     var quickFix=repairPage!=null && acceptance!=null && session.Permission==CodePermission.Auto && createdFiles.Contains(repairPage.Path) &&
@@ -395,7 +397,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     try { action = quickFix ?? await model.Next(messages, text => session.LiveMessage = text, cancellation); }
                     finally { if (quickFix == null) session.Live?.ModelCallEnded("step"); }
                     cancellation.ThrowIfCancellationRequested();
-                    if (action.Tool == "ask_user") question = ReadQuestion(action.Arguments);
+                    if (action.Tool == "ask_user") ask = CodeAsks.ReadQuestion(action.Arguments);
+                    else if (action.Tool == "request_access") ask = CodeAsks.ReadAccess(action.Arguments);
                 }
                 catch (HttpRequestException) { endCode = CodeRunEnding.ModelUnavailable; throw; }
                 catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested)
@@ -534,10 +537,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(lastProof is { Proven: > 0 } proven) session.Detail+=$" · proven by {proven.Proven} {(proven.Proven==1?"test":"tests")}";
                     Save(); return;
                 }
-                if (question != null)
+                if (ask != null)
                 {
-                    if (!turn.Text.Contains(question, StringComparison.Ordinal)) turn.Text += "\n\n" + question;
-                    session.Messages.Add(new("user", "The agent requested user input: " + question + ". Wait for the next user message."));
+                    // docs/design/asks.md: the question (or the reason for more access) stays in the reply; the answers go on the message box.
+                    if (!turn.Text.Contains(ask.Text, StringComparison.Ordinal)) turn.Text = (turn.Text.Length == 0 ? "" : turn.Text + "\n\n") + ask.Text;
+                    session.Ask = ask;
+                    session.Messages.Add(new("user", ask.Kind == CodeAsk.AccessKind
+                        ? "The agent asked the user for more access: " + ask.Text + ". Wait for the next user message."
+                        : "The agent requested user input: " + ask.Text + (ask.Options.Length > 0 ? " Offered answers: " + string.Join("; ", ask.Options) + "." : "") + " Wait for the next user message."));
                     session.State = "Waiting for input"; session.Detail = "Waiting for your answer"; Save(); return;
                 }
                 var activity = new CodeActivity { Tool = action.Tool, Arguments = action.Arguments.GetRawText() }; session.Activities.Add(activity); turn.ActivityCount = 1;
@@ -1148,16 +1155,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     static bool SameOperation(CodeAction left, CodeAction right) =>
         left.Tool == right.Tool && JsonElement.DeepEquals(left.Arguments, right.Arguments);
 
-    static string ReadQuestion(JsonElement arguments)
-    {
-        if (arguments.ValueKind == JsonValueKind.Object && arguments.EnumerateObject().Count() == 1 &&
-            arguments.TryGetProperty("question", out var value) && value.ValueKind == JsonValueKind.String &&
-            value.GetString() is { Length: <= 4000 } question && !string.IsNullOrWhiteSpace(question))
-            return question;
-        throw new CodeResponseException("ask_user requires one nonblank question of at most 4,000 characters.",
-            arguments.ValueKind == JsonValueKind.Undefined ? "" : arguments.GetRawText());
-    }
-
     static CodeMessage WorkspacePrompt(CodeSession session, CodeFiles listing, string instructions,
         IReadOnlySet<string> available, IReadOnlySet<string>? conflictedFiles = null)
     {
@@ -1379,7 +1376,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a, "url"); var uri = CodeProtocol.PreviewUri(S(a, "url")); return new("Preview tab opened. Browser contents have not been inspected by the agent.", "web", uri.AbsoluteUri);
             case "create_directory":
                 CodeProtocol.Exact(a, "path");
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, call request_access with the reason.");
                 var folder = scope.Relative(scope.ResolveAgentCreate(S(a, "path"), directory: true));
                 if (session.EditScope is { } helperScope && folder != "." && !helperScope.Any(f => f.StartsWith(folder.Replace('\\', '/').TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase)))
                     throw new UnauthorizedAccessException(CodeHelpers.Refusal(helperScope));
@@ -1393,7 +1390,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 return new(JsonSerializer.Serialize(new { path = pathCreated, state = directoryCreated ? "Directory created" : "Directory already exists" }))
                 { CreatedDirectory = directoryCreated };
             case "edit_file": case "apply_edits": case "replace_file": case "create_file":
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't change files. If the request needs changes, call request_access with the reason.");
                 bool editing = tool != "create_file";
                 if (tool == "edit_file") CodeProtocol.Exact(a, "path", "expected_sha256", "old_text", "new_text");
                 else if (tool == "apply_edits") CodeProtocol.Exact(a, "path", "expected_sha256", "edits");
@@ -1448,7 +1445,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "run_command":
                 if (tool == "run_shell") CodeProtocol.Exact(a, "command", "directory");
                 else CodeProtocol.Exact(a, "executable", "arguments", "directory");
-                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box.");
+                if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, call request_access with the reason.");
                 var directory = scope.Resolve(S(a, "directory"), true);
                 if (tool == "run_shell" && session.Permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } unavailable)
                     throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run.");

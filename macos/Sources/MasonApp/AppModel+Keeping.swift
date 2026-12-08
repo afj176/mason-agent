@@ -96,21 +96,6 @@ extension AppModel {
         return turn.changes.map(\.path).first { ["html", "htm"].contains(($0 as NSString).pathExtension.lowercased()) }
     }
 
-    /// "Looks right": a thing to try that the user tried is checked, by them.
-    func confirmTried(_ turn: UUID, _ what: String) {
-        guard var current = session, let index = current.turns.firstIndex(where: { $0.id == turn }) else { return }
-        var confirmed = current.turns[index].confirmed ?? []
-        if !confirmed.contains(what) { confirmed.append(what) }
-        current.turns[index].confirmed = confirmed
-        save(current)
-    }
-
-    /// "Not quite…": the item goes into the request box, so Mason fixes it next.
-    func notQuite(_ what: String) {
-        let line = "Not quite: \(what) — "
-        draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? line : draft + "\n" + line
-    }
-
     /// "Fix it": what failed, with what was expected and what was seen, sent as the next request.
     func fixFailures(_ card: RunCard) {
         let failed = card.rows.filter { $0.mark == .failed }

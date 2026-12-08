@@ -279,6 +279,17 @@ struct Milestone {
     std::optional<MilestoneReceipt> receipt;
 };
 
+/// What the model asked the user and is waiting on (docs/design/asks.md): a question from ask_user, with its short
+/// answers when it gave them, or an access ask from request_access, whose answers are the access levels. Kept with the
+/// session until the next user message.
+struct OpenAsk {
+    std::string kind = "question";  ///< "question" or "access"
+    std::string text;               ///< The question, or for access the reason.
+    std::vector<std::string> options = {};
+    int recommended = 0;  ///< 1-based; 0 when none is recommended.
+    bool access() const { return kind == "access"; }
+};
+
 struct Session {
     std::string id = new_id();
     std::string title = "New session";
@@ -320,6 +331,8 @@ struct Session {
     std::optional<RepeatStop> repeat_stop;
     /// How the latest request ended; empty while one runs and in sessions saved before endings existed.
     std::optional<RunEnding> ending;
+    /// The ask the latest request ended on, until the next user message.
+    std::optional<OpenAsk> ask;
     /// The reasoning level sent with this session's requests (off, low, medium, high); empty leaves it to the server.
     std::string reasoning;
     /// Whether a long conversation is summarized when the context fills up. Sessions saved before the setting existed are on.

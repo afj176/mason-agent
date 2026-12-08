@@ -53,6 +53,8 @@ public sealed partial class MainWindow
         ReviewDesk? reviewDesk = null;
         HyperlinkButton contextLink = null!; int runPeakPrompt = 0; TextBlock liveStrip = null!;
         TextBox draft = null!;
+    /// <summary>The answers panel on the message box (asks.md) and the ask the user closed with ✕, so it stays closed.</summary>
+    ContentControl askHost = null!; CodeAsk? askClosed = null; FrameworkElement composerBox = null!;
         ComboBox reasoning = null!; Segmented agentMode = null!;
         var approvalHost = new ContentControl();
         TaskCompletionSource<bool>? pendingApproval = null;
@@ -539,7 +541,9 @@ public sealed partial class MainWindow
         }
         composerBody.Children.Add(referencesRow); composerBody.Children.Add(draft); composerBody.Children.Add(composerTools);
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
-        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(composerSurface);
+        askHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+        composerBox = composerSurface;
+        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(askHost); composerStack.Children.Add(composerSurface);
         composer = composerStack;
         composer.MaxWidth = 720; composer.HorizontalAlignment = HorizontalAlignment.Stretch;
         composer.SizeChanged += (_, _) => ArrangeComposer();
@@ -1972,11 +1976,42 @@ public sealed partial class MainWindow
             ToolTipService.SetToolTip(chip, owner.Workspace);
             return chip;
         }
+        // asks.md §1–§2: while the session waits on a question with answers, or on access, the panel takes the message
+        // box's place. Picking sends the answer as the next message; access answers set the level first.
+        void ShowAsk()
+        {
+            var ask = session?.Ask;
+            if (askHost == null || composerBox == null) return;
+            bool show = ask != null && CodeAsks.HasPanel(ask) && !ReferenceEquals(ask, askClosed) && codeOperation == null && session!.State is not ("Running" or "Awaiting review");
+            if (!show)
+            {
+                if (askHost.Content != null) { askHost.Content = null; askHost.Tag = null; }
+                askHost.Visibility = Visibility.Collapsed; composerBox.Visibility = Visibility.Visible;
+                return;
+            }
+            if (!ReferenceEquals(askHost.Tag, ask))
+            {
+                var owner = session!;
+                askHost.Tag = ask;
+                askHost.Content = AskPanel(ask!,
+                    answer =>
+                    {
+                        if (owner != session || codeOperation != null) return;
+                        var message = answer.Message;
+                        if (answer.Level is { } level) ChooseLevel(owner, level);
+                        draft.Text = message; _ = Send();
+                    },
+                    text => { if (owner != session || codeOperation != null) return; draft.Text = text; _ = Send(); },
+                    () => { askClosed = ask; ShowAsk(); draft.Focus(FocusState.Programmatic); });
+            }
+            askHost.Visibility = Visibility.Visible; composerBox.Visibility = Visibility.Collapsed;
+        }
         void RenderTranscript()
         {
             // The composer cannot be used until a session exists. Give the empty
             // project state the space instead of showing a disabled input panel.
             composer.Visibility = session == null ? Visibility.Collapsed : Visibility.Visible;
+            ShowAsk();
             sessionHeader.Visibility = session == null || session.Turns.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             ShowMood(); UpdateStatusRow();
             // The thread is reconciled, never cleared (live-runs.md): kept views stay, only what changed is replaced.
@@ -2035,25 +2070,17 @@ public sealed partial class MainWindow
                 bool hasChecks = plan is { Checks.Count: > 0 } || request.TestProof != null || request.PageChecks.Count > 0;
                 if (!hasChecks && size.Files == 0) return;
                 var result = CodeCheckWords.ResultFor(plan, request.PageChecks, request.TestProof, latest ? owner.State : "Completed", latest ? owner.Detail : "", false, keep, size, request.TriedOk);
+                // asks.md §3: a run that changed no files ends with its reply alone.
+                if (!result.Shown) return;
                 string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeCheckWords.Text(result) + "|" + CodeChangeDecisions.ToGo(owner) + "|" + string.Join(",", runChanges.Select(c => c.Path + c.AfterHash));
                 if (!resultCards.TryGetValue(request, out var cached) || cached.Key != key)
                 {
                     Func<string, Task>? act = latest ? name => CardAction(owner, request, result, name) : null;
-                    var card = ResultCard(result, act, row => TryBox(row,
-                        preview: () => _ = OpenWebsite(),
-                        looksRight: () =>
-                        {
-                            (request.TriedOk ??= []).Add(row.What);
-                            if (TrySaveCurrent()) RenderTranscript();
-                        },
-                        notQuite: () =>
-                        {
-                            var text = "Not quite: " + row.What.TrimEnd('.') + " — ";
-                            draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
-                        }),
+                    var card = ResultCard(result, act,
                         runChanges.Select(c => { var s = CodeChangeDecisions.Size(owner, [c]); return (c.Path.Replace('\\', '/'), s.Added, s.Removed); }).ToList(),
                         // rich-replies.md §7: a page opens in Preview, any other file in the file viewer.
-                        path => { if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase)) OpenPreview("site:" + path); else OpenTab("file", path, true); });
+                        path => { if (path.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".htm", StringComparison.OrdinalIgnoreCase)) OpenPreview("site:" + path); else OpenTab("file", path, true); },
+                        () => OpenPanel("changes"));
                     resultCards[request] = cached = (key, card);
                 }
                 desired.Add(cached.View);

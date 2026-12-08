@@ -12,6 +12,8 @@ public enum Pose: String, CaseIterable, Sendable {
     public static func forTool(_ tool: String?) -> Pose {
         guard let tool, !tool.isEmpty else { return .planning }
         let name = tool.lowercased()
+        // Asking for more access waits on the user's decision.
+        if name == "request_access" { return .awaitingApproval }
         func has(_ words: String...) -> Bool { words.contains { name.contains($0) } }
         if has("edit", "replace", "create", "write", "delete", "rename", "move", "patch") { return .editing }
         if has("run_", "shell", "check", "review", "test", "browser", "build", "verify", "workflow", "preview") { return .runningChecks }
@@ -24,14 +26,15 @@ public enum Pose: String, CaseIterable, Sendable {
     /// undo, redo or restore; `reviewableChanges` is true when the session left changes that were not put back.
     /// `ending` is the code of how the latest request ended; a known one decides the pose, so a model that looped or a
     /// limit that paused the request never shows the failed pose. Without one, the state decides, as before endings.
-    public static func forStatus(state: String, hasTurns: Bool, runningTool: String?, restoredRecently: Bool, reviewableChanges: Bool, ending: String? = nil) -> Pose? {
+    /// `asksAccess` is true while the session waits on a request_access ask, which shows awaiting approval.
+    public static func forStatus(state: String, hasTurns: Bool, runningTool: String?, restoredRecently: Bool, reviewableChanges: Bool, ending: String? = nil, asksAccess: Bool = false) -> Pose? {
         guard hasTurns else { return nil }
         if state == "Running" { return forTool(runningTool) }
         if restoredRecently { return .restored }
         if state != "Awaiting review", let ending, RunEnding.style(ending) != nil {
             switch ending {
             case "done": return reviewableChanges ? .readyToReview : .connected
-            case "question": return .listening
+            case "question": return asksAccess ? .awaitingApproval : .listening
             case "unverified", "model_unavailable", "failed": return .checkFailed
             default: return nil
             }

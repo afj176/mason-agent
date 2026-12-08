@@ -39,10 +39,10 @@ differences before calling it done.
 - **Thread:** one centred column, 720 px max. The request is a right-aligned bubble. Mason's reply is plain text.
   All tool steps of a turn fold into one 28 px line: `Worked 1m 12s · created 6 files · ran 1 command · checked in a browser`;
   expanding it shows today's moments as compact rows.
-- **Result card** (one per run, at the end of the reply): header row with the 28 px pose for the state, the headline
-  (14 px semibold), the count line, and `N files +A −D` at the right. Check rows: 16 px status dot, the sentence, and how
-  it was checked muted at the right (`browser`, `12 clicks tried`) or a `Try it` link. Footer: the actions for the state
-  (section 4).
+- **Result card** (one per run that changed files, at the end of the reply): since 2026-12-08 it follows
+  [asks.md](asks.md) §3: the pose, the headline and `N files changed +A −D` with the actions at the right, failed checks
+  with what was expected and seen, the first three files, and a footer of chips for the checks that ran. No card when
+  nothing changed, and no `Try it`.
 - **Composer:** 720 px, 14 px radius. Message field, then one row: `+` (attach, Notes, Tools), the access chip
   ([access.md](access.md)), flexible gap, `Shift+Tab to switch`, context as `16k / 32k` (11 px muted), Send (28 px
   accent square). The model is picked from the title bar chip. The Tools chip moves into the `+` menu.
@@ -57,7 +57,6 @@ differences before calling it done.
 - Diff: each hunk has a header row `<what it is> · lines a–b` with `Undo this part`.
 - Clicking a line number opens a comment box under the line: text, `Delete`, `Ask Mason to fix`. Unsent comments ride
   with the next message (`1 comment attached` pill in the composer).
-- `For you to try` items in the thread get `Open preview`, `Looks right`, `Not quite…` (puts the item in the composer).
 - Footer hint: `Click a line number to comment · J / K next file · Ctrl+Enter keep file`.
 
 ## 4. Honest status (board 4)
@@ -70,8 +69,10 @@ is **for you to try**: it never counts as failed and never produces "0 passed".
 | Keep automatically, nothing failed | ready-to-review | Kept N files | `A checked · B for you to try` | See changes, Undo run |
 | Review when done, nothing failed | ready-to-review | Ready to review | `A checked · B for you to try` | Review changes (primary), Keep all, Undo all, Commit… |
 | Something failed | needs-attention | N check(s) failed | `A passed` | Fix it (primary), Review anyway; failure rows show what was expected and what was seen |
-| No checks could run | running-checks | Couldn't check this one | `<reason> · B for you to try` | Open preview |
-| No files changed | connected | Nothing changed | — | — |
+| No files changed | — | no card ([asks.md](asks.md) §3) | — | — |
+
+Since asks.md (2026-12-08) the count line is `A checked` only, things for you to try are not shown, and
+`Couldn't check this one` is gone; Review and Kept add `Open preview` when the run has a page.
 
 ### Engine rules behind it (all three engines + CLI)
 

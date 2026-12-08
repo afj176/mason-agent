@@ -117,8 +117,9 @@ public final class Agent {
     var offeredNames: [String] = []
     /// The tool groups this request has loaded with enable_tools.
     var enabledGroups: Set<String> = []
-    /// A question the model asked with ask_user. The request stops there and waits for the user's next message.
-    var pendingQuestion: String?
+    /// A question the model asked with ask_user, or the access it asked for with request_access. The request stops
+    /// there and waits for the user's next message.
+    var pendingAsk: OpenAsk?
     /// Whether the model already suggested a note in this request; it may suggest one per request.
     var noteSuggested = false
     /// The reviewer that reads a request's changes before it may finish. Normally the model chosen with /roles; a test supplies its own.
@@ -425,6 +426,8 @@ public final class Agent {
     func runTurn(_ session: inout Session, request: String) async {
         session.repeatStop = nil
         session.ending = nil
+        // The user's message answers the open ask, if there was one.
+        session.ask = nil
         // How the request ended, with the files it changed that are still changed.
         let turnsBefore = session.turns.count
         // The most context any step of this request used, for the model's track record.
@@ -452,7 +455,7 @@ public final class Agent {
             + Agent.desktopTools(for: session, available: (desktop ?? Desktop.system) != nil) + (servers.isEmpty ? [] : Agent.mcpTools) + Agent.webTools(for: session, home: home)
         // A tool the user's policy switches off is not offered at all.
         // A helper does its one task: it cannot start a helper, ask the user, suggest notes or show things in the app.
-        let helperless: Set<String> = helperScope == nil ? [] : ["delegate_task", "ask_user", "suggest_note", "open_file", "open_preview"]
+        let helperless: Set<String> = helperScope == nil ? [] : ["delegate_task", "ask_user", "request_access", "suggest_note", "open_file", "open_preview"]
         let allowed = everything.filter { !(policy?.disabledTools.contains($0.name) ?? false) && !helperless.contains($0.name) }
         lastObservation = []
         let skills = Skills.list(workspace, home: home)
@@ -501,7 +504,7 @@ public final class Agent {
             var baselineTaken = false, baseline: CommandResult?, repairs = 0
             // The test proof runs again only after something changed; the note about tests that prove nothing is sent once.
             var proofDirty = true, weakTestsTold = false, testsApproved: Bool?
-            pendingQuestion = nil
+            pendingAsk = nil
             noteSuggested = false
             // In Auto, Mason works out what it can check for itself before the work starts.
             var plan: DerivedPlan?
@@ -765,12 +768,14 @@ public final class Agent {
                     }
                     session.messages.append(ChatMessage(role: "tool", content: result, toolCallId: call.id))
                     persist(session)
-                    if pendingQuestion != nil || stuck != nil { break }
+                    if pendingAsk != nil || stuck != nil { break }
                 }
-                if let question = pendingQuestion {
-                    // The model needs something only the user can say. Its question is the answer to this request.
-                    pendingQuestion = nil
-                    session.turns[session.turns.count - 1].answer = question
+                if let ask = pendingAsk {
+                    // The model needs something only the user can say. Its question, or its reason for more access, is
+                    // the answer to this request, and the session keeps the ask until the user replies.
+                    pendingAsk = nil
+                    session.ask = ask
+                    session.turns[session.turns.count - 1].answer = ask.question
                     asked = true
                     break
                 }
@@ -904,7 +909,7 @@ public final class Agent {
         if call.name == "web_fetch", let url = text("url") { return URL(string: url)?.host ?? url }
         // A helper's task is shown by its first line.
         if call.name == "delegate_task", let task = text("task") { return HelperWords.firstLine(task) }
-        let named = text("command") ?? text("path") ?? text("query") ?? text("name") ?? text("id") ?? text("question")
+        let named = text("command") ?? text("path") ?? text("query") ?? text("name") ?? text("id") ?? text("question") ?? text("reason")
         return call.name == "suggest_note" ? (text("text") ?? "") : named ?? [text("server"), text("tool") ?? text("uri")].compactMap { $0 }.joined(separator: "/")
     }
 

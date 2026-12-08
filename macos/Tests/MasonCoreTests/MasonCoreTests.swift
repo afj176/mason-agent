@@ -198,9 +198,10 @@ final class MasonCoreTests: XCTestCase {
         var (store2, readOnly) = try self.session(.readOnly)
         await Agent(store: store2, model: ScriptedModel([edit, call("run_shell", ["command": "touch made"]), ModelReply(text: "I can only read.")]), approve: { _ in XCTFail("read-only must not ask"); return true }, emit: { _ in }).run(&readOnly, request: "Fix add")
         XCTAssertEqual(readOnly.activities.map(\.state), [.failed, .failed])
-        // The refusals name the level and the access chip, never read-only or Build.
+        // The refusals name the level and point at request_access, never read-only or Build.
         XCTAssertTrue(readOnly.activities[0].result.contains("Plan doesn't change files"), readOnly.activities[0].result)
-        XCTAssertTrue(readOnly.activities[0].result.contains("from the access chip under the message box"), readOnly.activities[0].result)
+        XCTAssertTrue(readOnly.activities[0].result.contains("call request_access with the reason"), readOnly.activities[0].result)
+        XCTAssertTrue(readOnly.activities[1].result.contains("call request_access with the reason"), readOnly.activities[1].result)
         XCTAssertTrue(readOnly.activities[1].result.contains("Plan doesn't run commands"), readOnly.activities[1].result)
         XCTAssertFalse(readOnly.activities.contains { $0.result.contains("read-only") || $0.result.contains("Build") })
         XCTAssertEqual(try Workspace(path: folder.path).read("calc.py"), "def add(a, b):\n    return a - b\n")
@@ -1329,7 +1330,7 @@ final class MasonCoreTests: XCTestCase {
         reading.askOnly = true
         // check_page is offered wherever a browser is installed, which depends on the computer.
         let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "check_page" && $0 != "inspect_symbol" }
-        XCTAssertEqual(offered, ["read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
+        XCTAssertEqual(offered, ["read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
         try "{\"version\": 2}".write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ProjectWorkflows.load(workspace))
     }

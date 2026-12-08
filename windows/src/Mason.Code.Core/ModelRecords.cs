@@ -184,7 +184,7 @@ public static class ModelRecords
         "open_preview" or "verify_acceptance" or "check_page" => "page",
         "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
-        "ask_user" or "suggest_note" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
+        "ask_user" or "request_access" or "suggest_note" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
     };
 

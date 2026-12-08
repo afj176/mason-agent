@@ -86,12 +86,13 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         let level = of(session)
         return "Access level: \(level.name). \(level.detail) The user sets it with the access chip under the message box "
             + "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it. "
-            + "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip."
+            + (level == .plan ? "Plan doesn't change files or run commands. If the request needs changes, call request_access with the reason."
+               : "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.")
     }
 
     /// Tool refusals the model sees, by the level's name and how to change it.
-    public static let planWrite = "Plan doesn't change files. If the request needs changes, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box."
-    public static let planCommand = "Plan doesn't run commands. If the request needs them, ask the user to pick Ask before changes, Edit files or Auto from the access chip under the message box."
+    public static let planWrite = "Plan doesn't change files. If the request needs changes, call request_access with the reason."
+    public static let planCommand = "Plan doesn't run commands. If the request needs changes, call request_access with the reason."
     public static let planLanguageServer = "Plan doesn't start language servers. Use navigate_code for text matches."
     /// For helpers and an attached window below a level that changes files: `A helper needs an access level …`.
     public static func needsChanges(_ what: String) -> String {

@@ -1,4 +1,5 @@
 #include "agent.hpp"
+#include "asks.hpp"
 #include "acceptance.hpp"
 #include "browser.hpp"
 #include "derived.hpp"
@@ -314,8 +315,16 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     };
     list.push_back({"repository_map", "An outline of the project: its source files with their sizes and the functions, classes and types each defines. Use it to find where things live before reading files. Or give query, an identifier or a qualified name such as Cart.total, to get where that name is defined, imported, called and tested, ranked, as labelled text matches. Use an empty query for the outline.",
                     schema({{"path", {{"type", "string"}, {"description", "Folder to map, relative to the project. Use . for the whole project."}}}, {"query", text}}, {"path", "query"})});
-    list.push_back({"ask_user", "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). The request stops and their reply continues it. Do not use it for things you can find out yourself.",
-                    schema({{"question", text}}, {"question"})});
+    list.push_back({"ask_user", asks::kQuestionDescription,
+                    schema({{"question", text},
+                            {"options", {{"type", "array"}, {"items", {{"type", "string"}, {"maxLength", asks::kMaxOption}}}, {"minItems", asks::kMinOptions}, {"maxItems", asks::kMaxOptions},
+                                         {"description", "Optional: 2–4 short answers the user can pick."}}},
+                            {"recommended", {{"type", "integer"}, {"minimum", 1}, {"maximum", asks::kMaxOptions}, {"description", "Optional: the 1-based number of the answer you suggest."}}}},
+                           {"question"})});
+    // At Plan the model cannot change anything; it asks for a level instead (docs/design/asks.md §2).
+    if (session.ask_only || session.permission == Permission::ReadOnly) {
+        list.push_back({"request_access", asks::kAccessDescription, schema({{"reason", {{"type", "string"}, {"maxLength", asks::kMaxReason}}}}, {"reason"})});
+    }
     list.push_back({"suggest_note", "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                     schema({{"text", {{"type", "string"}, {"minLength", 1}, {"maxLength", 280}}}}, {"text"})});
     list.push_back({"navigate_code", "Find where a name is defined, used or tested in a project folder. Returns labelled text candidates with file and line; they are whole-word matches, not a compiler's answer.",
@@ -390,7 +399,7 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
     if (!mcp::enabled(store_.home()).empty()) offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
     // A helper does its one task: it starts no helper, asks the user nothing and suggests no notes.
     if (depth_ > 0) {
-        offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "delegate_task" || tool.name == "ask_user" || tool.name == "suggest_note"; }), offered.end());
+        offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "delegate_task" || tool.name == "ask_user" || tool.name == "request_access" || tool.name == "suggest_note"; }), offered.end());
     }
     return offered;
 }
@@ -456,10 +465,13 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         return Outcome{"completed", "Showing " + path + " at line " + std::to_string(line) + " to the user."};
     }
     if (call.name == "ask_user") {
-        const std::string question = trim(text("question").value_or(""));
-        if (question.empty() || utf8_length(question) > 2000) throw Error("ask_user needs a question of up to 2,000 characters.");
-        pending_question_ = question;
+        pending_ask_ = asks::question(arguments);
         return Outcome{"completed", "Asked the user. The request stops here; their reply will come as the next message."};
+    }
+    if (call.name == "request_access") {
+        if (!read_only || depth_ > 0) throw Error("request_access is only for the Plan access level; this level can already change files.");
+        pending_ask_ = asks::access(arguments);
+        return Outcome{"completed", "Asked the user for an access level. The request stops here; their choice will come as the next message."};
     }
     if (call.name == "suggest_note") {
         if (suggested_note_) throw Error("Only one note can be suggested per request.");
@@ -1024,7 +1036,7 @@ std::string call_subject(const json& arguments) {
         return std::nullopt;
     };
     std::string subject = text("command").value_or(text("path").value_or(text("query").value_or("")));
-    if (subject.empty()) subject = text("name").value_or(text("id").value_or(text("question").value_or(text("text").value_or(text("task").value_or("")))));
+    if (subject.empty()) subject = text("name").value_or(text("id").value_or(text("question").value_or(text("text").value_or(text("task").value_or(text("reason").value_or(""))))));
     if (subject.empty() && text("server")) subject = *text("server") + (text("tool") ? "/" + *text("tool") : text("uri") ? "/" + *text("uri") : "");
     return subject;
 }
@@ -1095,6 +1107,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // A repeat stop and an ending belong to the request they ended.
     session.repeat_stop.reset();
     session.ending.reset();
+    // The user's message answers whatever the last request asked.
+    session.ask.reset();
     std::optional<Workspace> workspace;
     try {
         workspace.emplace(session.workspace);
@@ -1222,7 +1236,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         int empty_replies = 0;
         std::string stuck;
         static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"};
-        pending_question_.reset();
+        pending_ask_.reset();
         // In Auto, Mason works out what it can check for itself before the work starts.
         std::optional<DerivedPlan> plan;
         if (derives_checks && session.permission == Permission::Auto && !session.ask_only) {
@@ -1563,13 +1577,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     stuck = "The model could not produce a valid path after correction. Use a relative path or try another model.";
                     break;
                 }
-                if (pending_question_) break;
+                if (pending_ask_) break;
             }
             if (session.repeat_stop || !stuck.empty()) break;
-            if (pending_question_) {
-                // The model needs something only the user can say. Its question is the answer to this request.
-                session.turns.back().answer = *pending_question_;
-                pending_question_.reset();
+            if (pending_ask_) {
+                // The model needs something only the user can say. Its question (or, for access, its reason) is the
+                // answer to this request, and the ask waits on the session until the user's next message.
+                session.turns.back().answer = pending_ask_->text;
+                session.ask = std::move(*pending_ask_);
+                pending_ask_.reset();
                 asked = true;
                 break;
             }

@@ -12,7 +12,7 @@
 
 </div>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, 3 checked and 3 for you to try, with Review changes, Keep all and Undo all"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, the three changed files, the tests Mason ran, and Review changes, Keep all and Undo all"></picture>
 
 Add a project folder, ask for a change, and review every edit before you keep it. Your code and your conversations stay on your computer: models are reached only on localhost, and there is no account and no telemetry.
 
@@ -34,8 +34,10 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 ## What it does
 
 - **One window.** Projects, their sessions and your chats in the sidebar; one conversation in the centre.
-- **An honest result.** Each run ends with one card that says what was checked and what is for you to try. A run reads as passed only when a check proved it.
+- **An honest result.** A run that changed files ends with one card: the files, the checks Mason actually ran, and Review, Keep or Undo. A run reads as passed only when a check proved it.
+- **Questions you click.** Mason asks in plain words and offers short answers on the message box; at Plan it asks for access the same way.
 - **One access level.** A chip under the message box sets what Mason may do in the session: Plan, Ask before changes, Edit files or Auto. Shift+Tab switches it. Changes can wait for your review when a run is done, and Mason can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
+- **Auto, with no review.** Switch review off and pick Auto, and Mason keeps each change as it lands: the card says **Kept N files**, and **Undo run** puts the whole run back.
 - **A sandbox for Auto.** In Auto, commands run in your system's sandbox, limited to the project and with no network unless you allow a destination.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
 - **Your own models.** GGUF models run through llama.cpp, with no separate server to start. Transformers weights and any OpenAI-compatible server on localhost work too.
@@ -47,6 +49,8 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Notes.** Keep short facts about the project in Notes. Mason reads every one with each request, and can suggest one for you to keep.
 - **Schedules and notifications.** Run a request hourly, daily or weekly, unattended. Your system tells you when a session finishes or needs you.
 - **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
 

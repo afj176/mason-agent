@@ -52,6 +52,7 @@
 #include "catalogue.hpp"
 #include "web.hpp"
 #include "access.hpp"
+#include "asks.hpp"
 #include "updates.hpp"
 #include "policy.hpp"
 #include "mcp.hpp"
@@ -1235,6 +1236,64 @@ static void test_extra_tools() {
         CHECK(session.state == "Needs your answer" && session.turns[0].answer == "Which currency should totals use?" && model.seen.size() == 1);
         Agent(store, model, approve, quiet).run(session, "EUR");
         CHECK(session.state == "Completed" && session.turns[1].answer == "Using EUR." && model.seen[1].back().content == "EUR");
+        CHECK(!session.ask);
+    }
+
+    // ask_user's short answers (docs/design/asks.md §1): 2–4 distinct nonblank answers of at most 80 characters, and a
+    // recommended one by its 1-based number; anything else is a response error the model repairs.
+    {
+        CHECK(std::string(asks::kQuestionDescription).find("Give 2–4 short answers in options") != std::string::npos);
+        const OpenAsk plain = asks::question({{"question", " Which currency? "}});
+        CHECK(plain.text == "Which currency?" && plain.options.empty() && plain.recommended == 0 && asks::rows(plain).empty());
+        const OpenAsk chosen = asks::question({{"question", "Which currency?"}, {"options", {"EUR", " USD ", "GBP"}}, {"recommended", 2}});
+        CHECK(chosen.options == (std::vector<std::string>{"EUR", "USD", "GBP"}) && chosen.recommended == 2 && asks::first_highlight(chosen) == 1);
+        CHECK(asks::question({{"question", "Which?"}, {"options", {"a", "b"}}, {"recommended", "1"}}).recommended == 1);
+        CHECK(asks::question({{"question", "Which?"}, {"options", nullptr}}).options.empty());
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"only one"}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", "b", "c", "d", "e"}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", "  "}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"Same", "same"}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", std::string(81, 'x')}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", 2}}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", "a, b"}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", "b"}}, {"recommended", 3}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"options", {"a", "b"}}, {"recommended", 0}}));
+        CHECK_THROWS(asks::question({{"question", "Which?"}, {"recommended", 1}}));
+        CHECK_THROWS(asks::question({{"question", "  "}, {"options", {"a", "b"}}}));
+        // The panel's title, hint, rows, and what a number or typed text sends.
+        CHECK(asks::title(chosen) == "Which currency?" && asks::title(asks::question({{"question", std::string(91, 'q')}})) == "Mason is asking");
+        CHECK(asks::hint(chosen) == "1–3 or Enter" && asks::rows(chosen)[1].recommended && !asks::rows(chosen)[0].recommended);
+        CHECK(asks::pick(chosen, 3) && asks::pick(chosen, 3)->message == "GBP" && !asks::pick(chosen, 3)->level && !asks::pick(chosen, 4) && !asks::pick(chosen, 0));
+        CHECK(asks::reply(chosen, " 1 ").message == "EUR" && asks::reply(chosen, "9").message == "9" && asks::reply(chosen, "Yen, please").message == "Yen, please");
+        // The access ask: four fixed answers, Edit files recommended; 1–3 set a level, 4 stays in Plan.
+        OpenAsk access = asks::access({{"reason", "Add a button."}});
+        CHECK(asks::title(access) == "Let Mason change files?" && asks::hint(access) == "1–4 or Enter · sets the access chip" && asks::first_highlight(access) == 0);
+        const std::vector<asks::Row> rows = asks::rows(access);
+        CHECK(rows.size() == 4 && rows[0].answer == "Edit files" && rows[0].recommended && rows[0].detail == "still asks before commands" && rows[1].answer == "Ask before changes" &&
+              rows[1].detail == "you OK each one" && rows[2].answer == "Auto" && rows[2].detail == "sandboxed to this project" && rows[3].answer == "Stay in Plan" && rows[3].detail == "describe it instead");
+        CHECK(asks::pick(access, 2)->level == access_tools::Level::Ask && asks::pick(access, 2)->message == "Access is now Ask before changes. Go ahead.");
+        CHECK(asks::pick(access, 3)->level == access_tools::Level::Auto && asks::pick(access, 3)->message == "Access is now Auto. Go ahead.");
+        CHECK(!asks::pick(access, 4)->level && asks::pick(access, 4)->message == "Stay in Plan: describe it instead, without changing files.");
+        CHECK(!asks::reply(access, "Only the header").level && asks::reply(access, "Only the header").message == "Only the header");
+        CHECK_THROWS(asks::access({{"reason", " "}}));
+        CHECK_THROWS(asks::access({{"reason", std::string(301, 'r')}}));
+
+        // In a run: bad options fail the call and the model repairs it; the ask waits on the session, saved, until the next message.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root(), Permission::ReadOnly);
+        ScriptedModel model;
+        model.replies = {call("ask_user", {{"question", "Which currency?"}, {"options", {"EUR"}}}),
+                         call("ask_user", {{"question", "Which currency?"}, {"options", {"EUR", "USD"}}, {"recommended", 1}}), say("Using EUR.")};
+        Agent(store, model, approve, quiet).run(session, "Add totals");
+        CHECK(session.activities.size() == 2 && session.activities[0].state == "failed" && session.activities[0].result.find("2–4 short answers") != std::string::npos);
+        CHECK(session.state == "Needs your answer" && session.ending && session.ending->code == "question" && session.turns[0].answer == "Which currency?");
+        CHECK(session.ask && !session.ask->access() && session.ask->options == (std::vector<std::string>{"EUR", "USD"}) && session.ask->recommended == 1);
+        const std::optional<Session> loaded = SessionStore(box.home).reload(session.id);
+        CHECK(loaded && loaded->ask && loaded->ask->options.size() == 2 && loaded->ask->recommended == 1 && loaded->ask->text == "Which currency?");
+        Agent(store, model, approve, quiet).run(session, asks::reply(*session.ask, "1").message);
+        CHECK(session.state == "Completed" && model.seen.back().back().content == "EUR" && !session.ask);
+        CHECK(!session_from_json(to_json(session)).ask);
     }
 
     // The repository map lists what each file defines.
@@ -2132,7 +2191,7 @@ static void test_extra_tools() {
         std::vector<std::string> offered = names(reading);
         offered.erase(std::remove(offered.begin(), offered.end(), "check_page"), offered.end());
         offered.erase(std::remove(offered.begin(), offered.end(), "inspect_symbol"), offered.end());
-        CHECK(offered == (std::vector<std::string>{"read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "suggest_note", "navigate_code", "read_skill", "web_fetch", "web_search"}));  // no editing, job or workflow tools; reading the web changes nothing
+        CHECK(offered == (std::vector<std::string>{"read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill", "web_fetch", "web_search"}));  // no editing, job or workflow tools; reading the web changes nothing
         box.write("mason.workflows.json", "{\"version\": 2}");
         CHECK_THROWS(workflows::load(workspace));
     }
@@ -4557,11 +4616,45 @@ static void test_access_and_tools() {
         Agent(store, planned, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(planning, "Write plan.txt");
         const std::string plan_prompt = planned.seen.at(0).at(0).content;
         CHECK(plan_prompt.find("Access level: Plan. Reads and answers. Changes nothing, runs nothing.") != std::string::npos && !old_words(plan_prompt));
+        // At Plan the prompt says to ask with request_access (docs/design/asks.md §2); other levels do not mention it.
+        CHECK(plan_prompt.find("If the request needs changes, call request_access with the reason.") != std::string::npos);
+        CHECK(prompt.find("request_access") == std::string::npos);
         CHECK(!fs::exists(box.project / "plan.txt") && planning.activities.size() == 2);
-        // A refusal names the level and the access chip.
+        // A refusal names the level and request_access.
         CHECK(planning.activities[0].state == "failed" && planning.activities[0].result.find(access_tools::kPlanWrites) != std::string::npos &&
-              planning.activities[0].result.find("access chip") != std::string::npos && !old_words(planning.activities[0].result));
-        CHECK(planning.activities[1].state == "failed" && planning.activities[1].result.find("Plan doesn't run commands.") != std::string::npos);
+              planning.activities[0].result.find("Plan doesn't change files. If the request needs changes, call request_access with the reason.") != std::string::npos && !old_words(planning.activities[0].result));
+        CHECK(planning.activities[1].state == "failed" && planning.activities[1].result.find("Plan doesn't run commands. If the request needs changes, call request_access with the reason.") != std::string::npos);
+
+        // request_access is offered only at Plan, and stops the run like ask_user with an access ask on the session.
+        const auto offers = [](const ScriptedModel& model, const char* name) {
+            return !model.seen_tools.empty() && std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), name) != model.seen_tools[0].end();
+        };
+        CHECK(offers(planned, "request_access") && !offers(told, "request_access") && offers(told, "ask_user"));
+        Session wanting = store.create(workspace.root(), Permission::Auto);
+        access_tools::apply(wanting, access_tools::Level::Plan);
+        ScriptedModel needs;
+        needs.replies = {call("request_access", {{"reason", ""}}), call("request_access", {{"reason", "Add a Save button to index.html."}}), say("Not reached.")};
+        Agent(store, needs, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(wanting, "Add a Save button");
+        CHECK(wanting.activities.size() == 2 && wanting.activities[0].state == "failed" && wanting.activities[1].state == "completed");
+        CHECK(wanting.state == "Needs your answer" && wanting.ending && wanting.ending->code == "question" && needs.seen.size() == 2);
+        CHECK(wanting.turns.back().answer == "Add a Save button to index.html.");
+        CHECK(wanting.ask && wanting.ask->access() && wanting.ask->text == "Add a Save button to index.html.");
+        // Saved with the session, so it survives a restart.
+        const Session reread = session_from_json(to_json(wanting));
+        CHECK(reread.ask && reread.ask->access() && reread.ask->text == wanting.ask->text);
+        // Choosing Edit files sets the level and continues; the next message clears the ask.
+        const std::optional<asks::Picked> picked = asks::pick(*wanting.ask, 1);
+        CHECK(picked && picked->level == access_tools::Level::Edits && picked->message == "Access is now Edit files. Go ahead.");
+        access_tools::apply(wanting, *picked->level);
+        ScriptedModel goes;
+        goes.replies = {say("Done.")};
+        Agent(store, goes, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(wanting, picked->message);
+        CHECK(!wanting.ask && access_tools::level_of(wanting) == access_tools::Level::Edits && !offers(goes, "request_access"));
+        // Called above Plan it is a response error, not an ask.
+        ScriptedModel above;
+        above.replies = {call("request_access", {{"reason", "Edit it."}}), say("Fine.")};
+        Agent(store, above, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(wanting, "Edit it");
+        CHECK(!wanting.ask && wanting.state == "Completed");
     }
     access_tools::command("internet off", session, box.home);
     CHECK(session.network == "off" && access_tools::label(session, box.home) == "Ask before changes · Offline");
@@ -6575,17 +6668,24 @@ static void test_honest_status() {
     six.added = 620;
     six.undecided = 6;
 
-    // Only for-you-to-try items: never failed, never "0 passed".
+    // Only unverified requirements: no rows, no "for you to try", no "Couldn't check this one"; simply Ready to review
+    // with no check line (docs/design/asks.md §3). Never failed, never "0 passed".
     Turn untried;
     untried.request = "Make each page feel like its part of the Earth, and make it fun";
     DerivedReceipt nothing;
     nothing.unverified = {"Make each page feel like its part of the Earth", "make it fun"};
     untried.checks = nothing;
     std::optional<words::Result> card = words::result(untried, {}, six);
-    CHECK(card && card->outcome == words::Outcome::Couldnt && card->headline == "Couldn't check this one" && card->failed == 0 &&
-          card->count == "Nothing here had an automatic check · 2 for you to try" && card->actions == std::vector<std::string>{"Open preview"} && card->pose == "running-checks");
-    CHECK(card->files == "6 files +620 −0" && card->rows.size() == 2 && card->rows[0].mark == words::Mark::ToTry && card->rows[0].how == "Try it");
-    CHECK(words::result_text(*card).find("0 passed") == std::string::npos && words::result_text(*card).find("0/") == std::string::npos);
+    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->failed == 0 && card->checked == 0 && card->count.empty() &&
+          card->rows.empty() && card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"}) && card->pose == "ready-to-review");
+    CHECK(card->files == "6 files changed +620 −0" && words::ran(*card).empty());
+    CHECK(words::result_text(*card) == "Ready to review  ·  6 files changed +620 −0");
+    for (const char* gone : {"0 passed", "0/", "try", "Try it", "Not run", "Couldn't check", "Looks right", "Not quite"}) CHECK(words::result_text(*card).find(gone) == std::string::npos);
+    // A changed page offers Open preview when nothing failed.
+    words::RunFacts paged = six;
+    paged.page = "index.html";
+    card = words::result(untried, {}, paged);
+    CHECK(card && card->page == "index.html" && card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Open preview", "Commit…"}));
 
     // Mason's own page checks count: one row per page, newest result wins; clicks say how many were tried.
     const std::vector<Activity> steps = {
@@ -6598,15 +6698,21 @@ static void test_honest_status() {
     CHECK(rows.size() == 2 && rows[0].what == "Clicking “Next” works" && rows[0].how == "2 clicks tried" && rows[0].mark == words::Mark::Passed);
     CHECK(rows[1].what == "index.html opens with no errors" && rows[1].how == "browser");
     card = words::result(untried, steps, six);
-    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->count == "2 checked · 2 for you to try" && card->primary &&
-          card->actions == std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"} && card->pose == "ready-to-review");
+    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->count.empty() && card->checked == 2 && card->primary &&
+          card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Open preview", "Commit…"}) && card->pose == "ready-to-review" && card->page == "atmosphere.html");
+    // The footer's "Mason ran" chips are the checks that passed; the CLI text lists them, and nothing to try.
+    CHECK(words::ran(*card) == (std::vector<std::string>{"Clicking “Next” works", "index.html opens with no errors"}));
+    CHECK(words::result_text(*card) == "Ready to review  ·  6 files changed +620 −0\n  ✓ Clicking “Next” works\n  ✓ index.html opens with no errors");
     // A failing page check is a failed row, with what was expected and what was seen.
     const std::vector<Activity> broken = {page_check("biosphere.html", "failed", "FAILED: biosphere.html\n1. click Desert: ok\nScript errors:\n  TypeError: climate is undefined\nWhat the page shows:\n  Tundra"),
                                           page_check("index.html", "completed", "PASSED: index.html")};
     card = words::result(untried, broken, six);
-    CHECK(card && card->outcome == words::Outcome::Failed && card->headline == "1 check failed" && card->count == "1 passed" && card->actions == std::vector<std::string>{"Fix it", "Review anyway"} &&
-          card->pose == "needs-attention");
+    // No Open preview while anything failed.
+    CHECK(card && card->outcome == words::Outcome::Failed && card->headline == "1 check failed" && card->count.empty() && card->actions == (std::vector<std::string>{"Fix it", "Review anyway"}) &&
+          card->pose == "needs-attention" && card->page.empty());
     CHECK(card->rows[0].mark == words::Mark::Failed && card->rows[0].saw && card->rows[0].saw->find("climate is undefined") != std::string::npos && card->rows[0].expected);
+    CHECK(words::result_text(*card).find("      Expected  ") != std::string::npos && words::result_text(*card).find("      Saw       ") != std::string::npos &&
+          words::result_text(*card).find("  ✓ index.html opens with no errors") != std::string::npos);
 
     // Keep automatically: "Kept N files" with See changes and Undo run; a request's checks and tried items count.
     Turn built;
@@ -6620,10 +6726,8 @@ static void test_honest_status() {
     kept.mode = "keep";
     kept.undecided = 2;
     card = words::result(built, {}, kept);
-    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 2 files" && card->count == "1 checked · 1 for you to try" && card->actions == std::vector<std::string>{"See changes", "Undo run"});
-    built.looked_right = {"make it look calm"};
-    card = words::result(built, {}, kept);
-    CHECK(card && card->count == "2 checked" && card->to_try == 0);
+    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 2 files" && card->count.empty() && card->checked == 1 && card->rows.size() == 1 &&
+          card->actions == (std::vector<std::string>{"See changes", "Undo run"}));
     // Review when done, every file decided: it reads as kept.
     words::RunFacts decided;
     decided.files = 2;
@@ -6631,13 +6735,14 @@ static void test_honest_status() {
     decided.undone = 1;
     card = words::result(built, {}, decided);
     CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 1 file");
-    // No files changed; and an answer that changed and checked nothing gets no card at all.
+    // No files changed: no card ("Nothing changed" is gone), unless a check failed, which still offers Fix it.
     Turn answered;
     answered.request = "What does this do?";
     CHECK(!words::result(answered, {}, words::RunFacts{}));
-    card = words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, words::RunFacts{});
-    CHECK(card && card->outcome == words::Outcome::Nothing && card->headline == "Nothing changed" && card->pose == "connected");
-    // An Ask request gets no card.
+    CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, words::RunFacts{}));
+    const auto failed_only = words::result(answered, broken, words::RunFacts{});
+    CHECK(failed_only && failed_only->outcome == words::Outcome::Failed && failed_only->actions.front() == "Fix it");
+    // A Plan request gets no card.
     words::RunFacts asking;
     asking.ask_only = true;
     CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, asking));
@@ -7638,9 +7743,9 @@ static void test_rich_replies() {
     CHECK(pictures("See ![the chart](out/rev.png) here.").size() == 1 && pictures("![a](b.png)")[0].source == "b.png");
     CHECK(without_pictures("See ![the chart](out/rev.png) here.") == "See  here.");
     CHECK(file_badge("reports/revenue.html") == "html" && file_badge("notes.txt").empty());
-    // The result card's changed files: pages open in Preview, the rest in the file viewer; past 12, one line for the rest.
+    // The result card's changed files: pages open in Preview, the rest in the file viewer; past 3, one line for the rest.
     CHECK(opens_in_preview("site/index.html") && opens_in_preview("About.HTM") && !opens_in_preview("style.css") && !opens_in_preview("report.pdf"));
-    CHECK(more_in_changes(12).empty() && more_in_changes(15) == "3 more in Changes");
+    CHECK(more_in_changes(3).empty() && more_in_changes(4) == "1 more file" && more_in_changes(15) == "12 more files");
     const std::vector<Visual> shown = mason::visuals::visuals("Here:\n\n```chart\n{\"kind\":\"bar\",\"title\":\"Sales\",\"x\":[\"a\"],\"series\":[{\"name\":\"s\",\"values\":[1]}]}\n```\n\n| a | b |\n|---|---|\n| x | 1 |\n\nOpen `reports/revenue.html`.\n");
     CHECK(shown.size() == 3 && shown[0].kind == "chart" && shown[0].title == "Sales" && shown[1].kind == "table" && shown[2].kind == "page" && shown[2].source == "reports/revenue.html");
 

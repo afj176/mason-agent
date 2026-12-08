@@ -80,10 +80,14 @@ void start(Session& session, const fs::path& home) {
 }
 
 std::string prompt_line(const Session& session) {
-    const Choice& level = choice(level_of(session));
+    const Level now = level_of(session);
+    const Choice& level = choice(now);
+    // At Plan the model asks for a level with request_access (docs/design/asks.md §2); above it, it names the level.
+    const std::string more = now == Level::Plan ? " Plan doesn't change files or run commands. If the request needs changes, call request_access with the reason."
+                                                : " If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
     return std::string("Access level: ") + level.name + ". " + level.detail +
            " The user sets it with the access chip under the message box (Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal."
-           " You cannot change it. If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
+           " You cannot change it." + more;
 }
 
 int changes_index(const Session& session) { return static_cast<int>(level_of(session)); }

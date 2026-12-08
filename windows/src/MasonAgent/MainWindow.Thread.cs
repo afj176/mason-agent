@@ -98,67 +98,67 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// One card per run (§2, §4): the 28 px pose, the headline, the count line and the size; a row per check with how it
-    /// was checked or a Try it link; and the state's actions in the footer when <paramref name="act"/> is given.
+    /// One card per run that changed files (docs/design/asks.md §3): the 28 px pose, the headline and "N files changed +A −D",
+    /// the state's actions at the right; failed checks with what was expected and seen; the first three files and "N more
+    /// files"; and a footer with a chip for each check that ran ("Mason ran ✓ …") and Open preview.
     /// </summary>
     const double NarrowCardWidth = 600;
 
-    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, Func<Words.Row, FrameworkElement>? tryBox, IReadOnlyList<(string Path, int Added, int Removed)>? files = null, Action<string>? openFile = null)
+    static FrameworkElement ResultCard(Words.Result result, Func<string, Task>? act, IReadOnlyList<(string Path, int Added, int Removed)>? files = null, Action<string>? openFile = null, Action? openChanges = null)
     {
-        var head = new Grid { ColumnSpacing = 10, Padding = new Thickness(14, 12, 14, 12) };
-        head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var pose = MascotImage(result.Pose, 28, result.Headline.ToLowerInvariant()); pose.Height = 28;
-        head.Children.Add(pose);
-        var headline = new TextBlock { Text = result.Headline, FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(headline, 1); head.Children.Add(headline);
-        var count = new TextBlock { Text = result.CountLine, Style = Token("MasonBodySecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis };
-        Grid.SetColumn(count, 2); head.Children.Add(count);
+        var head = new Grid { ColumnSpacing = 12, RowSpacing = 8, Padding = new Thickness(14, 12, 14, 12) };
+        head.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         head.RowDefinitions.Add(new() { Height = GridLength.Auto }); head.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        if (result.Files > 0) { var size = ChangeSize(result.Files, result.Added, result.Removed); Grid.SetColumn(size, 3); head.Children.Add(size); }
+        var pose = MascotImage(result.Pose, 28, result.Headline.ToLowerInvariant()); pose.Height = 28; pose.VerticalAlignment = VerticalAlignment.Center;
+        head.Children.Add(pose);
+        var words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        words.Children.Add(new TextBlock { Text = result.Headline, FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        var sub = Row(); sub.Spacing = 6;
+        if (result.Files > 0)
+        {
+            sub.Children.Add(new TextBlock { Text = result.Files == 1 ? "1 file changed" : result.Files + " files changed", Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
+            sub.Children.Add(ChangeSize(result.Files, result.Added, result.Removed, withFiles: false));
+        }
+        if (result.Outcome == Words.Outcome.Failed && result.CountLine.Length > 0)
+            sub.Children.Add(new TextBlock { Text = (result.Files > 0 ? "· " : "") + result.CountLine, Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
+        if (sub.Children.Count > 0) words.Children.Add(sub);
+        Grid.SetColumn(words, 1); head.Children.Add(words);
+
+        // The state's actions sit at the right of the header; the primary one is last, nearest the edge.
+        // A wrapping row, so beside the review panel the buttons go onto a second line instead of being cut off.
+        WrapRow? actions = null;
+        var headerActions = result.Actions.Where(a => a != "Open preview").ToArray();
+        if (act != null && headerActions.Length > 0)
+        {
+            actions = new WrapRow { Spacing = 8, LineSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            var ordered = result.PrimaryFirst ? headerActions.Skip(1).Reverse().Append(headerActions[0]).ToArray() : headerActions;
+            foreach (var name in ordered)
+            {
+                bool primary = result.PrimaryFirst && name == headerActions[0];
+                var button = new Button { Content = name, Style = Token(primary ? "MasonPrimaryButton" : name == "Commit…" ? "MasonQuietButton" : "MasonToolButton"), Height = 30 };
+                button.Click += async (_, _) => await act(name);
+                actions.Children.Add(button);
+            }
+            Grid.SetColumn(actions, 2); head.Children.Add(actions);
+        }
         var card = new StackPanel();
         card.Children.Add(head);
 
-        var narrowSwaps = new List<(FrameworkElement Right, FrameworkElement Below)>();
-        if (result.Rows.Count > 0)
+        // Failed checks keep their rows: the sentence, then what was expected and what was seen.
+        var failed = result.Rows.Where(r => r.Mark == Words.Mark.Failed).ToList();
+        if (failed.Count > 0)
         {
             var rows = new StackPanel { Padding = new Thickness(14, 6, 14, 6) };
-            foreach (var row in result.Rows)
+            foreach (var row in failed)
             {
                 var line = new Grid { ColumnSpacing = 10, MinHeight = 30 };
-                line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
                 line.Children.Add(CheckMark(row));
                 var what = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
                 InlineCode(what, row.What);
                 Grid.SetColumn(what, 1); line.Children.Add(what);
                 var holder = new StackPanel();
                 holder.Children.Add(line);
-                if (row.ToTry && tryBox != null)
-                {
-                    FrameworkElement? box = null;
-                    var tryIt = CodeLink("Try it", (_, _) =>
-                    {
-                        if (box == null) { box = tryBox(row); box.Margin = new Thickness(26, 2, 0, 8); holder.Children.Add(box); }
-                        else box.Visibility = box.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
-                    });
-                    tryIt.FontSize = 12; tryIt.Padding = new Thickness(0); tryIt.VerticalAlignment = VerticalAlignment.Center;
-                    AutomationProperties.SetName(tryIt, "Try it: " + row.What.Replace("`", ""));
-                    Grid.SetColumn(tryIt, 2); line.Children.Add(tryIt);
-                }
-                else
-                {
-                    var howText = row.ToTry ? "for you to try" : row.How;
-                    var how = new TextBlock { Text = howText, Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center, MaxWidth = 220, TextTrimming = TextTrimming.CharacterEllipsis };
-                    Grid.SetColumn(how, 2); line.Children.Add(how);
-                    // A narrow card (the thread beside the review panel) moves how it was checked to a second muted line.
-                    if (howText.Length > 0)
-                    {
-                        var below = new TextBlock { Text = howText, Style = Token("MasonCaptionTertiary"), TextTrimming = TextTrimming.CharacterEllipsis, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 1, 0, 5) };
-                        var words = new StackPanel(); line.Children.Remove(what); words.Children.Add(what); words.Children.Add(below);
-                        words.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumn(words, 1); line.Children.Add(words);
-                        narrowSwaps.Add((how, below));
-                    }
-                }
                 if (row.Expected != null || row.Saw != null)
                 {
                     var detail = new StackPanel { Spacing = 2, Margin = new Thickness(26, 0, 0, 6) };
@@ -166,78 +166,85 @@ public sealed partial class MainWindow
                     if (row.Saw != null) detail.Children.Add(new TextBlock { Text = "Saw  " + row.Saw, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
                     holder.Children.Add(detail);
                 }
-                AutomationProperties.SetName(holder, row.What.Replace("`", "") + ", " + (row.ToTry ? "for you to try" : row.Mark == Words.Mark.Failed ? "failed" : row.Mark is Words.Mark.Passed or Words.Mark.Looked ? "checked, " + row.How : "not checked"));
+                AutomationProperties.SetName(holder, row.What.Replace("`", "") + ", failed");
                 rows.Children.Add(holder);
             }
             card.Children.Add(new Border { Child = rows, Style = Token("MasonCardSection") });
         }
 
-        // rich-replies.md §7: each file the run changed, its size, and Open.
-        if (files is { Count: > 0 } && openFile != null)
+        // The first three files the run changed, then "N more files", which opens Changes.
+        if (files is { Count: > 0 })
         {
-            var list = new StackPanel { Padding = new Thickness(14, 4, 14, 4) };
-            foreach (var file in files.Take(12))
+            var list = new StackPanel { Padding = new Thickness(14, 2, 14, 2) };
+            foreach (var file in files.Take(3))
             {
-                var line = new Grid { ColumnSpacing = 10, MinHeight = 28 };
-                line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                line.Children.Add(new TextBlock { Text = file.Path, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-                var size = ChangeSize(1, file.Added, file.Removed, withFiles: false); Grid.SetColumn(size, 1); size.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(size);
+                var line = new Grid { ColumnSpacing = 10, MinHeight = 30 };
+                line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 var path = file.Path;
-                var open = CodeLink("Open", (_, _) => openFile(path)); open.FontSize = 12; open.Padding = new Thickness(0); open.VerticalAlignment = VerticalAlignment.Center;
-                AutomationProperties.SetName(open, "Open " + path);
-                Grid.SetColumn(open, 2); line.Children.Add(open);
+                FrameworkElement name = openFile != null
+                    ? CodeLink(path, (_, _) => openFile(path))
+                    : new TextBlock { Text = path };
+                // The name follows the window's theme: a brush taken from the app's resources keeps the app theme instead.
+                if (name is HyperlinkButton link) { link.Padding = new Thickness(0); link.Content = new TextBlock { Text = path, Style = Token("MasonFileLinkText") }; AutomationProperties.SetName(link, "Open " + path); }
+                else if (name is TextBlock text) { text.FontFamily = new FontFamily("Cascadia Mono, Consolas"); text.FontSize = 12; text.TextTrimming = TextTrimming.CharacterEllipsis; }
+                name.VerticalAlignment = VerticalAlignment.Center;
+                line.Children.Add(name);
+                var size = ChangeSize(1, file.Added, file.Removed, withFiles: false); Grid.SetColumn(size, 1); size.VerticalAlignment = VerticalAlignment.Center; line.Children.Add(size);
                 list.Children.Add(line);
             }
-            if (files.Count > 12) list.Children.Add(new TextBlock { Text = (files.Count - 12) + " more in Changes", Style = Token("MasonCaptionTertiary"), Margin = new Thickness(0, 2, 0, 4) });
+            if (files.Count > 3)
+            {
+                int more = files.Count - 3;
+                var rest = CodeLink(more == 1 ? "1 more file" : more + " more files", (_, _) => openChanges?.Invoke());
+                rest.FontSize = 12; rest.Padding = new Thickness(0); rest.Margin = new Thickness(0, 2, 0, 6);
+                list.Children.Add(rest);
+            }
             card.Children.Add(new Border { Child = list, Style = Token("MasonCardSection") });
         }
-        if (act != null && result.Actions.Length > 0)
+
+        // The footer: a chip for each check that ran, and Open preview when there is a page and nothing failed.
+        var ran = result.Ran.ToList();
+        bool preview = act != null && result.Actions.Contains("Open preview");
+        if (ran.Count > 0 || preview)
         {
             var footer = new Grid { ColumnSpacing = 8 };
-            footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); footer.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            var left = Row(); left.Spacing = 8;
-            for (int i = 0; i < result.Actions.Length; i++)
+            footer.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            // The chips wrap onto more lines rather than run past the card's edge.
+            var lead = new WrapRow { Spacing = 6, LineSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            if (ran.Count > 0) lead.Children.Add(new Border { Height = 24, Padding = new Thickness(0, 0, 2, 0), Child = new TextBlock { Text = "Mason ran", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center } });
+            var current = lead;
+            foreach (var row in ran)
             {
-                var name = result.Actions[i];
-                var button = new Button { Content = name, Style = Token(i == 0 && result.PrimaryFirst ? "MasonPrimaryButton" : name == "Commit…" ? "MasonQuietButton" : "MasonToolButton"), Height = 30 };
-                button.Click += async (_, _) => await act(name);
-                if (name == "Commit…") { button.FontSize = 13; Grid.SetColumn(button, 2); footer.Children.Add(button); }
-                else left.Children.Add(button);
+                var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Style = Token("MasonRanChipText"), MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis };
+                InlineCode(label, row.What.TrimEnd('.'));
+                var chip = new Border { Style = Token("MasonRanChip"), Child = Row(new TextBlock { Text = "✓", Style = Token("MasonRanChipText"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center }, label) };
+                ((StackPanel)chip.Child).Spacing = 5;
+                ToolTipService.SetToolTip(chip, row.What.Replace("`", "") + (row.How.Length > 0 ? " · " + row.How : ""));
+                AutomationProperties.SetName(chip, row.What.Replace("`", "") + ", checked" + (row.How.Length > 0 ? ", " + row.How : ""));
+                current.Children.Add(chip);
             }
-            footer.Children.Add(left);
+            footer.Children.Add(lead);
+            if (preview)
+            {
+                var open = new Button { Content = "Open preview", Style = Token("MasonToolButton"), Height = 30 };
+                open.Click += async (_, _) => await act!("Open preview");
+                Grid.SetColumn(open, 1); footer.Children.Add(open);
+            }
             card.Children.Add(new Border { Child = footer, Style = Token("MasonCardFooter") });
         }
         var surface = new Border { Child = card, Style = Token("MasonResultCard") };
-        // Under 600 px the count line drops under the headline and each row's how-checked text goes to a second line,
-        // so a check sentence never wraps to three lines beside the review panel.
+        // Under 600 px (the thread beside the review panel) the actions move under the header and use the card's full width.
         bool? narrowShown = null;
         surface.SizeChanged += (_, e) =>
         {
             bool narrow = e.NewSize.Width < NarrowCardWidth;
-            if (narrow == narrowShown) return;
+            if (narrow == narrowShown || actions == null) return;
             narrowShown = narrow;
-            foreach (var (right, below) in narrowSwaps) { right.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible; below.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed; }
-            Grid.SetColumn(count, narrow ? 1 : 2); Grid.SetRow(count, narrow ? 1 : 0); Grid.SetColumnSpan(count, narrow ? 3 : 1);
-            Grid.SetRowSpan(pose, narrow ? 2 : 1);
+            Grid.SetRow(actions, narrow ? 1 : 0); Grid.SetColumn(actions, narrow ? 0 : 2); Grid.SetColumnSpan(actions, narrow ? 3 : 1);
+            actions.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         };
-        AutomationProperties.SetName(surface, result.Headline + (result.CountLine.Length > 0 ? ", " + result.CountLine : ""));
+        AutomationProperties.SetName(surface, result.Headline + (result.Files > 0 ? ", " + result.ChangeLine : ""));
         return surface;
-    }
-
-    /// <summary>The box under a for-you-to-try row: Open preview, Looks right, Not quite… ("Not quite" fills the request box).</summary>
-    static FrameworkElement TryBox(Words.Row row, Action preview, Action looksRight, Action notQuite)
-    {
-        var stack = new StackPanel { Spacing = 8 };
-        stack.Children.Add(new TextBlock { Text = "One thing for you to try", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        var question = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Style = Token("MasonBodySecondary") };
-        InlineCode(question, row.What.TrimEnd('.') + "?"); stack.Children.Add(question);
-        var open = new Button { Content = "Open preview", Style = Token("MasonToolButton") }; open.Click += (_, _) => preview();
-        var good = new Button { Content = "Looks right", Style = Token("MasonGoodButton") }; good.Click += (_, _) => looksRight();
-        var not = new Button { Content = "Not quite…", Style = Token("MasonToolButton") }; not.Click += (_, _) => notQuite();
-        var buttons = Row(open, good, not); buttons.Spacing = 8;
-        stack.Children.Add(buttons);
-        stack.Children.Add(new TextBlock { Text = "“Not quite” opens the request box with your note, so Mason fixes it next.", Style = Token("MasonCaptionTertiary"), TextWrapping = TextWrapping.Wrap });
-        return new Border { Child = stack, Style = Token("MasonResultCard"), CornerRadius = new CornerRadius(10), Padding = new Thickness(14, 12, 14, 12) };
     }
 
     /// <summary>

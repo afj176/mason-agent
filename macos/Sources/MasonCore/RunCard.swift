@@ -1,12 +1,13 @@
 import Foundation
 
-/// The result card at the end of a run (docs/design/thread-first.md §2 and §4): one per run. Its headline comes only
-/// from the checks, never from the model saying it is done. A requirement with no automatic check is for you to try:
-/// it never counts as failed and never produces "0 passed". The app's card and the CLI's text both read from here, with
-/// the same words as the Windows and Linux apps.
+/// The result card at the end of a run (docs/design/thread-first.md §2 and §4, docs/design/asks.md §3): only when
+/// Mason has something for you to look at. A run that changed no file and failed no check has no card. Its headline
+/// comes only from the checks, never from the model saying it is done, and it lists only checks that ran: a requirement
+/// with no automatic check never shows and never counts as failed. The app's card and the CLI's text both read from
+/// here, with the same words as the Windows and Linux apps.
 public struct RunCard: Equatable, Sendable {
-    public enum State: String, Sendable { case kept, review, failed, couldntCheck, nothingChanged }
-    public enum Mark: String, Sendable { case checked, failed, toTry }
+    public enum State: String, Sendable { case kept, review, failed }
+    public enum Mark: String, Sendable { case checked, failed }
     public enum Action: String, CaseIterable, Sendable {
         case seeChanges, undoRun, reviewChanges, keepAll, undoAll, commit, fixIt, reviewAnyway, openPreview
         public var title: String {
@@ -26,13 +27,13 @@ public struct RunCard: Equatable, Sendable {
 
     public struct Row: Equatable, Sendable {
         public var mark: Mark
-        /// What was checked, or what to try, as a sentence.
+        /// What was checked, as a short sentence: the footer chip of a passed check, the row of a failed one.
         public var what: String
-        /// How it was checked, short and muted at the right: "browser", "12 clicks tried". Empty for one to try.
+        /// How it was checked, short and muted: "browser", "12 clicks tried".
         public var how: String
         public var expected: String?
         public var saw: String?
-        /// The page a row is about, when there is one, for Try it and Open preview.
+        /// The page a row is about, when there is one, for Open preview.
         public var page: String?
         public init(mark: Mark, what: String, how: String, expected: String? = nil, saw: String? = nil, page: String? = nil) {
             self.mark = mark; self.what = what; self.how = how; self.expected = expected; self.saw = saw; self.page = page
@@ -42,16 +43,17 @@ public struct RunCard: Equatable, Sendable {
     public var state: State
     public var pose: Pose
     public var headline: String
-    /// "3 checked · 1 for you to try", "3 passed", "No browser available · 5 for you to try", or empty.
-    public var countLine: String
     public var files: Int
     public var added: Int
     public var removed: Int
+    /// The checks that ran: passed ones become the footer's chips, failed ones keep their rows.
     public var rows: [Row]
     public var actions: [Action]
     /// Each file the run changed, in the order it changed them, for the card's file list with Open
     /// (docs/design/rich-replies.md §7). Empty when the run was undone.
     public var changed: [ChangedFile] = []
+    /// The page Open preview shows: one a check opened, else a page the run changed.
+    public var page: String?
 
     /// One changed file on the card: its path, its size and how Open shows it.
     public struct ChangedFile: Equatable, Sendable {
@@ -68,11 +70,17 @@ public struct RunCard: Equatable, Sendable {
         /// A web page, which Open shows in Preview; any other file opens in the file viewer.
         public var isPage: Bool { ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) }
     }
-    /// How many files the card lists before "N more in Changes".
-    public static let listedFiles = 12
+    /// How many files the card lists before "N more files", which opens the Changes panel.
+    public static let listedFiles = 3
+    /// The footer's lead before the chips of the checks that passed.
+    public static let ranLabel = "Mason ran"
     public var checked: Int { rows.filter { $0.mark == .checked }.count }
     public var failed: Int { rows.filter { $0.mark == .failed }.count }
-    public var toTry: Int { rows.filter { $0.mark == .toTry }.count }
+    public var passedRows: [Row] { rows.filter { $0.mark == .checked } }
+    public var failedRows: [Row] { rows.filter { $0.mark == .failed } }
+    /// The files after the first three: how many, and "2 more files".
+    public var moreFiles: Int { max(0, changed.count - RunCard.listedFiles) }
+    public var moreText: String { moreFiles == 0 ? "" : "\(moreFiles) more \(moreFiles == 1 ? "file" : "files")" }
     /// The one accent button, when the state has one.
     public var primary: Action? {
         switch state {
@@ -81,19 +89,15 @@ public struct RunCard: Equatable, Sendable {
         default: return nil
         }
     }
-    /// "6 files +620 −0", or empty when no file changed.
-    public var filesText: String { files == 0 ? "" : "\(files) \(files == 1 ? "file" : "files") +\(added) −\(removed)" }
+    /// "6 files changed +620 −0", or empty when no file changed.
+    public var filesText: String { files == 0 ? "" : "\(files) \(files == 1 ? "file" : "files") changed +\(added) −\(removed)" }
 
     // MARK: building
 
-    /// The card for one finished run. `activities` are the run's own calls. `mode` is the session's mode for changes.
-    public static func build(turn: Turn, activities: [Activity], mode: ChangesMode) -> RunCard {
+    /// The card for one finished run, or nil when there is nothing to look at: no file changed and no check failed.
+    /// `activities` are the run's own calls. `mode` is the session's mode for changes.
+    public static func build(turn: Turn, activities: [Activity], mode: ChangesMode) -> RunCard? {
         var rows = checkRows(turn) + pageRows(activities)
-        // Things to try the user said look right are checked, by them.
-        let confirmed = Set(turn.confirmed ?? [])
-        for index in rows.indices where rows[index].mark == .toTry && confirmed.contains(rows[index].what) {
-            rows[index].mark = .checked; rows[index].how = "you"
-        }
         // The same sentence with the same mark shows once.
         var seen = Set<String>()
         rows = rows.filter { seen.insert($0.mark.rawValue + "\n" + $0.what).inserted }
@@ -107,49 +111,31 @@ public struct RunCard: Equatable, Sendable {
             list.append(ChangedFile(path: change.path, added: counts.added, removed: counts.removed, deleted: change.deleted))
         }
         let files = turn.undone ? 0 : Agent.keptFiles(turn)
-        let checked = rows.filter { $0.mark == .checked }.count, failed = rows.filter { $0.mark == .failed }.count, toTry = rows.filter { $0.mark == .toTry }.count
-        let tryText = toTry == 0 ? "" : "\(toTry) for you to try"
-        func joined(_ parts: String...) -> String { parts.filter { !$0.isEmpty }.joined(separator: " · ") }
+        let failed = rows.filter { $0.mark == .failed }.count
+        guard files > 0 || failed > 0 else { return nil }
 
-        var card = RunCard(state: .nothingChanged, pose: .connected, headline: "Nothing changed", countLine: "", files: files, added: added, removed: removed, rows: rows, actions: [])
+        var card = RunCard(state: .kept, pose: .readyToReview, headline: "", files: files, added: added, removed: removed, rows: rows, actions: [])
         card.changed = list
+        card.page = rows.first { $0.page?.isEmpty == false }?.page ?? list.first { $0.isPage && !$0.deleted }?.path
+        let preview: [Action] = card.page == nil ? [] : [.openPreview]
         if failed > 0 {
             card.state = .failed; card.pose = .needsAttention
             card.headline = "\(failed) \(failed == 1 ? "check" : "checks") failed"
-            card.countLine = "\(checked) passed"
+            // No open-or-run button while anything failed.
             card.actions = [.fixIt, .reviewAnyway]
-        } else if files == 0 {
-            card.countLine = checked == 0 && toTry == 0 ? "" : joined(checked == 0 ? "" : "\(checked) checked", tryText)
-        } else if checked == 0 {
-            card.state = .couldntCheck; card.pose = .runningChecks
-            card.headline = "Couldn't check this one"
-            card.countLine = joined(couldntReason(turn), tryText)
-            card.actions = [.openPreview]
         } else if mode == .review {
-            card.state = .review; card.pose = .readyToReview
+            card.state = .review
             card.headline = "Ready to review"
-            card.countLine = joined("\(checked) checked", tryText)
-            card.actions = [.reviewChanges, .keepAll, .undoAll, .commit]
+            card.actions = [.reviewChanges, .keepAll, .undoAll, .commit] + preview
         } else {
-            card.state = .kept; card.pose = .readyToReview
             card.headline = "Kept \(files) \(files == 1 ? "file" : "files")"
-            card.countLine = joined("\(checked) checked", tryText)
-            card.actions = [.seeChanges, .undoRun]
+            card.actions = [.seeChanges, .undoRun] + preview
         }
         return card
     }
 
-    /// Why nothing could be checked, in a few words.
-    static func couldntReason(_ turn: Turn) -> String {
-        if let notRun = turn.checks?.results.first(where: { $0.state == "notRun" && !$0.detail.isEmpty }) {
-            if notRun.detail.contains("No Chrome, Chromium, Edge or Brave") { return "No browser available" }
-            return CheckWords.notRunWhy(notRun.detail)
-        }
-        if turn.verification?.verdict == .notRun { return "The verify workflow needs your OK" }
-        return "No automatic check for this"
-    }
-
-    /// The rows from the checks Mason worked out from the request, the project's tests and its verify workflow.
+    /// The rows from the checks Mason worked out from the request, the project's tests and its verify workflow: only
+    /// the checks that ran. Requirements nothing could check, and checks that did not run, are left out.
     static func checkRows(_ turn: Turn) -> [Row] {
         var rows: [Row] = []
         if let receipt = turn.checks, receipt.waiting != true {
@@ -162,11 +148,9 @@ public struct RunCard: Equatable, Sendable {
                     rows.append(Row(mark: .checked, what: what, how: looked ? "looked at" : how(check), page: page))
                 case "failed":
                     rows.append(Row(mark: .failed, what: what, how: how(check), expected: CheckWords.expected(check), saw: CheckWords.saw(check, result.detail), page: page))
-                default:
-                    rows.append(Row(mark: .toTry, what: what, how: "", page: page))
+                default: continue
                 }
             }
-            for text in receipt.unverified { rows.append(Row(mark: .toTry, what: CheckWords.sentence(text), how: "")) }
             for text in receipt.lookedAt ?? [] { rows.append(Row(mark: .checked, what: CheckWords.sentence(text), how: "looked at")) }
         }
         if let proof = turn.testProof {
@@ -174,7 +158,7 @@ public struct RunCard: Equatable, Sendable {
                 switch row.mark {
                 case .passed, .looked: rows.append(Row(mark: .checked, what: row.what, how: "tests"))
                 case .failed: rows.append(Row(mark: .failed, what: row.what, how: "tests", expected: row.expected, saw: row.saw))
-                default: rows.append(Row(mark: .toTry, what: row.what, how: ""))
+                default: continue
                 }
             }
         }
@@ -184,8 +168,7 @@ public struct RunCard: Equatable, Sendable {
             case .regression, .failed:
                 rows.append(Row(mark: .failed, what: "The \(receipt.workflow) workflow passes", how: "workflow", expected: "It passes" + (receipt.verdict == .regression ? ", as before" : ""),
                                 saw: receipt.verdict == .regression ? "It passed before this request and fails now" : "It fails"))
-            case .failingBefore: rows.append(Row(mark: .toTry, what: "The \(receipt.workflow) workflow fails, as it did before", how: ""))
-            case .notRun: break
+            case .failingBefore, .notRun: break
             }
         }
         return rows
@@ -261,16 +244,16 @@ public struct RunCard: Equatable, Sendable {
 
     // MARK: text
 
-    /// The card as text for the CLI: the headline, the count line, then the rows.
+    /// The card as text for the CLI: the headline with the files, each failed check with Expected / Saw, then
+    /// `Mason ran` and the checks that passed.
     public func text() -> String {
         var lines = [headline + (filesText.isEmpty ? "" : "  ·  " + filesText)]
-        if !countLine.isEmpty { lines.append("  " + countLine) }
-        for row in rows {
-            let mark = row.mark == .checked ? "✓" : row.mark == .failed ? "✗" : "◌"
-            lines.append("  \(mark) \(row.what)" + (row.how.isEmpty ? (row.mark == .toTry ? "  · for you to try" : "") : "  · " + row.how))
+        for row in failedRows {
+            lines.append("  ✗ \(row.what)" + (row.how.isEmpty ? "" : "  · " + row.how))
             if let expected = row.expected { lines.append("      Expected  " + expected) }
             if let saw = row.saw { lines.append("      Saw       " + saw) }
         }
+        if !passedRows.isEmpty { lines.append("  " + RunCard.ranLabel + "  " + passedRows.map { "✓ " + $0.what }.joined(separator: "  ")) }
         return lines.joined(separator: "\n")
     }
 }

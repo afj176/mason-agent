@@ -181,6 +181,8 @@ final class CLI {
             await RuntimeCheck.refresh(home: updateHome)
         }
         if endpoint == nil { await firstRun() }
+        // A resumed session still waiting on an ask shows its answers again.
+        if resumed { showAsk() }
         while true {
             guard let input = readRequest() else { Term.line(); return }
             if input.isEmpty { continue }
@@ -188,7 +190,7 @@ final class CLI {
                 // Esc Esc on an empty prompt (then Enter) opens /rewind (docs/design/steps-and-rewind.md §5).
                 if input.count >= 2, input.allSatisfy({ $0 == "\u{1B}" }) { _ = try await command("/rewind") }
                 else if input.hasPrefix("/") { if try await command(input) == false { return } }
-                else { await send(input) }
+                else { await send(answer(input)) }
             } catch is CancellationError { Term.line(Term.paint(Term.yellow, "  Cancelled.")) }
             catch { Term.line(Term.paint(Term.red, "✗ " + ((error as? MasonError)?.description ?? error.localizedDescription))) }
         }
@@ -248,24 +250,19 @@ final class CLI {
         }
     }
 
-    /// The result card as text: the headline in its state's colour with the files at the right, the count line, then
-    /// one line per row with ✓ / ✗ / ◌, and Expected / Saw under a failure.
+    /// The result card as text (docs/design/asks.md §3): the headline in its state's colour with the files at the right,
+    /// each failed check with Expected / Saw, then `Mason ran` and the checks that passed.
     static func resultCard(_ card: RunCard) {
-        let color: String
-        switch card.state {
-        case .failed: color = Term.red
-        case .couldntCheck: color = Term.yellow
-        case .nothingChanged: color = Term.dim
-        default: color = Term.green
-        }
+        let color = card.state == .failed ? Term.red : Term.green
         Term.line("  " + Term.paint(Term.bold + color, card.headline) + (card.filesText.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + card.filesText)))
-        if !card.countLine.isEmpty { Term.line("  " + Term.paint(Term.dim, card.countLine)) }
-        for row in card.rows {
-            let mark = row.mark == .checked ? Term.paint(Term.green, "✓") : row.mark == .failed ? Term.paint(Term.red, "✗") : Term.paint(Term.dim, "◌")
-            let how = row.how.isEmpty ? (row.mark == .toTry ? "for you to try" : "") : row.how
-            Term.line("    \(mark) " + Term.clip(row.what, max(20, Term.width - 30)) + (how.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + how)))
+        for row in card.failedRows {
+            Term.line("    " + Term.paint(Term.red, "✗") + " " + Term.clip(row.what, max(20, Term.width - 30)) + (row.how.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + row.how)))
             if let expected = row.expected { Term.line(Term.paint(Term.dim, "        Expected  ") + expected) }
             if let saw = row.saw { Term.line(Term.paint(Term.dim, "        Saw       ") + saw) }
+        }
+        if !card.passedRows.isEmpty {
+            let chips = card.passedRows.map { Term.paint(Term.green, "✓ ") + $0.what }.joined(separator: Term.paint(Term.dim, "  ·  "))
+            Term.line("  " + Term.paint(Term.dim, RunCard.ranLabel + "  ") + chips)
         }
         let actions = card.actions.filter { $0 != .openPreview }.map { action -> String in
             switch action {
@@ -590,9 +587,8 @@ final class CLI {
             Term.line()
             for line in Term.reply(answer, root: workspace.root) { Term.line("  " + line) }
         }
-        if let turn, !turn.changes.isEmpty || !RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes).rows.isEmpty {
-            // The run's result card in words (docs/design/thread-first.md §4): headline, count line, then the rows.
-            let card = RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes)
+        // The run's result card in words (docs/design/asks.md §3), only when there is something to look at.
+        if let turn, let card = RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes) {
             Term.line()
             Term.line(Term.paint(Term.dim, "  " + WorkLine.text(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)))))
             CLI.resultCard(card)
@@ -633,6 +629,7 @@ final class CLI {
         if !strip.isEmpty { facts += strip } else if let tokens = session.promptTokens { facts.append("\(tokens) tokens of context") }
         if let waiting = session.pendingInput, !waiting.isEmpty { facts.append("\(waiting.count) queued, /queue runs them") }
         Term.line("  " + state + Term.paint(Term.dim, "  ·  " + facts.joined(separator: "  ·  ")))
+        showAsk()
         // What Mason caught and set right in this request: "Mason caught 3: 2 loops stopped, 1 JavaScript error".
         if let caught = CaughtKinds.summary(turn?.caught ?? []) { Term.line("  " + Term.paint(Term.accent, "◈ " + caught)) }
         guard let ending = session.ending, style != nil else {
@@ -656,6 +653,29 @@ final class CLI {
             say(session.detail)
         default: break
         }
+    }
+
+    /// The answers of the ask the request stopped on (docs/design/asks.md §5): `  1  Edit files · recommended · …`.
+    /// A number at the next prompt picks one.
+    func showAsk() {
+        guard let ask = session.ask, Asks.showsPanel(ask) else { return }
+        Term.line()
+        if ask.kind == .access { Term.line("  " + Term.paint(Term.bold, Asks.accessTitle) + Term.paint(Term.dim, "  ·  " + Asks.accessNow)) }
+        for line in Asks.lines(ask) {
+            Term.line("  " + Term.paint(Term.accent, line.number.leftPad(2)) + "  " + line.title + Term.paint(Term.dim, line.note))
+        }
+        Term.line(Term.paint(Term.dim, "  A number picks that answer" + (ask.kind == .access ? " (1–3 set the access level)" : "") + "; anything else is sent as typed."))
+    }
+
+    /// A reply to the open ask: a number picks that answer, and for an access ask 1–3 set the level as /access does.
+    func answer(_ input: String) -> String {
+        guard let ask = session.ask, let reply = Asks.reply(input, to: ask) else { return input }
+        if let level = reply.level {
+            setLevel(level)
+            Term.line(Term.paint(Term.dim, "  " + level.name + ": " + level.detail))
+            if level == .auto, !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
+        }
+        return reply.message
     }
 
     // MARK: approvals

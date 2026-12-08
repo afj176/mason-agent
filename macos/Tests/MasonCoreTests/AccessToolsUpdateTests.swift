@@ -131,6 +131,8 @@ final class AccessToolsUpdateTests: XCTestCase {
         planning.askOnly = true
         let planPrompt = Agent.systemPrompt(planning)
         XCTAssertTrue(planPrompt.contains("Access level: Plan. "), planPrompt)
+        XCTAssertTrue(planPrompt.contains("If the request needs changes, call request_access with the reason."), planPrompt)
+        XCTAssertFalse(askPrompt.contains("request_access"), askPrompt)
         for old in ["Build mode", "Ask mode", "read-only", "Agent mode", "Permission", "write permission"] {
             XCTAssertFalse(planPrompt.contains(old), old)
             XCTAssertFalse(askPrompt.contains(old), old)

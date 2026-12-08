@@ -305,6 +305,8 @@ public struct Session: Codable, Identifiable {
     public var commitAfterRun: Bool?
     /// What the user decided about each changed file: kept or undone, against the request that last changed it.
     public var decisions: [FileDecision]?
+    /// The question or access ask the latest request stopped on (docs/design/asks.md), until the next user message.
+    public var ask: OpenAsk?
     public init(workspace: String) { self.workspace = workspace }
 }
 
