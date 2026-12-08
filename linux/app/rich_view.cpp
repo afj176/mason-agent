@@ -114,30 +114,52 @@ Gtk::Widget* code_body(const std::string& code, const std::string& language) {
     return scroll;
 }
 
-/// The grid of a table: bold muted headers, numbers right-aligned with tabular figures, a line between rows.
+/// One cell's words with their inline Markdown drawn (bold, italic, code, links). A text cell wraps, at most about
+/// 48 characters wide before it wraps and never narrower than a short word; a number stays on one line.
+Gtk::Label* table_words(const std::string& text, const char* css, bool number, bool header = false) {
+    auto* label = words("", css);
+    // A header reads as one plain name in the header's own weight: its words without Markdown markers.
+    if (header) label->set_text(visuals::plain_inline(text));
+    else label->set_markup(inline_markup(text));
+    label->set_valign(Gtk::Align::START);
+    if (number) {
+        label->set_xalign(1);
+        label->add_css_class("tabular");
+    } else {
+        label->set_wrap(true);
+        label->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        label->set_width_chars(static_cast<int>(std::min<size_t>(utf8_length(visuals::plain_inline(text)), 10)));
+        label->set_max_width_chars(48);
+    }
+    return label;
+}
+
+/// The grid of a table: semibold headers in the text colour, numbers right-aligned with tabular figures, a line between rows. Text
+/// columns share the width and wrap; numbers keep to one line at the right.
 /// `on_header` (when set) makes each header a button that sorts by its column.
 Gtk::Widget* table_grid_of(const TableData& table, size_t limit, std::function<void(size_t)> on_header = nullptr) {
     auto* grid = Gtk::make_managed<Gtk::Grid>();
     grid->add_css_class("block-table");
     std::vector<bool> numbers;
     for (size_t column = 0; column < table.headers.size(); column++) numbers.push_back(visuals::numeric_column(table, column));
+    const bool any_text = std::find(numbers.begin(), numbers.end(), false) != numbers.end();
     const int columns = static_cast<int>(table.headers.size());
     for (size_t column = 0; column < table.headers.size(); column++) {
         Gtk::Widget* cell;
         if (on_header) {
-            auto* button = Gtk::make_managed<Gtk::Button>(table.headers[column]);
+            auto* button = Gtk::make_managed<Gtk::Button>();
+            button->set_child(*table_words(table.headers[column], "table-head", numbers[column], true));
             button->add_css_class("flat");
             button->add_css_class("table-sort");
-            button->set_halign(numbers[column] ? Gtk::Align::END : Gtk::Align::START);
-            button->set_tooltip_text("Sort by " + table.headers[column]);
+            button->set_halign(numbers[column] ? Gtk::Align::END : Gtk::Align::FILL);
+            button->set_tooltip_text("Sort by " + visuals::plain_inline(table.headers[column]));
             button->signal_clicked().connect([on_header, column] { Glib::signal_idle().connect_once([on_header, column] { on_header(column); }); });
             cell = button;
         } else {
-            auto* label = words(table.headers[column], "table-head");
-            label->set_xalign(numbers[column] ? 1 : 0);
-            cell = label;
+            cell = table_words(table.headers[column], "table-head", numbers[column], true);
+            cell->set_valign(Gtk::Align::FILL);
         }
-        cell->set_hexpand(true);
+        cell->set_hexpand(!numbers[column] || !any_text);
         grid->attach(*cell, static_cast<int>(column), 0);
     }
     const size_t shown = std::min(limit, table.rows.size());
@@ -146,20 +168,14 @@ Gtk::Widget* table_grid_of(const TableData& table, size_t limit, std::function<v
         line->add_css_class("table-rule");
         grid->attach(*line, 0, static_cast<int>(row * 2 + 1), columns, 1);
         for (size_t column = 0; column < table.headers.size(); column++) {
-            auto* cell = words(column < table.rows[row].size() ? table.rows[row][column] : "", "table-cell");
+            auto* cell = table_words(column < table.rows[row].size() ? table.rows[row][column] : "", "table-cell", numbers[column]);
             cell->set_selectable(true);
-            if (numbers[column]) {
-                cell->set_xalign(1);
-                cell->add_css_class("tabular");
-            }
-            cell->set_hexpand(true);
+            cell->set_hexpand(!numbers[column] || !any_text);
             grid->attach(*cell, static_cast<int>(column), static_cast<int>(row * 2 + 2));
         }
     }
-    auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
-    scroll->set_policy(Gtk::PolicyType::AUTOMATIC, Gtk::PolicyType::NEVER);
-    scroll->set_child(*grid);
-    return scroll;
+    // No sideways scrolling: cells wrap to the card's width (a scrolled window would not give wrapped text its height).
+    return grid;
 }
 
 /// What a Drawing is painted with, as the theme's colours.
@@ -783,7 +799,7 @@ Gtk::Widget* preview_viewer(const PreviewItem& item, const std::string& workspac
             *rebuild = [body, table, order, weak, item] {
                 clear(*body);
                 body->append(*words(item.title, "preview-title"));
-                body->append(*words(order->first < 0 ? "Click a column's name to sort by it." : "Sorted by " + table->headers[static_cast<size_t>(order->first)] + (order->second ? ", largest first." : "."),
+                body->append(*words(order->first < 0 ? "Click a column's name to sort by it." : "Sorted by " + visuals::plain_inline(table->headers[static_cast<size_t>(order->first)]) + (order->second ? ", largest first." : "."),
                                     "preview-caption"));
                 const TableData shown = order->first < 0 ? *table : visuals::sorted(*table, static_cast<size_t>(order->first), order->second);
                 body->append(*table_grid_of(shown, 5000, [order, weak](size_t column) {

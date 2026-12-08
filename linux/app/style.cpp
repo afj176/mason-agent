@@ -426,11 +426,11 @@ button.block-button { min-height: 24px; padding: 0 8px; font-size: 12px; font-we
 button.block-button:hover { color: @window_fg_color; background: alpha(@view_fg_color, 0.05); }
 .block-showing-note { font-size: 12px; color: @accent_color; padding: 0 8px; }
 .block-table { padding: 0; }
-.table-head { font-size: 12px; font-weight: 500; color: @mason_muted; padding: 7px 12px; background: alpha(@view_fg_color, 0.025); }
+.table-head { font-size: 12px; font-weight: 600; color: @window_fg_color; padding: 7px 12px; background: alpha(@view_fg_color, 0.025); }
 .block-card label { line-height: 1.25; }
 .table-cell { font-size: 13px; padding: 5px 12px; font-feature-settings: "tnum"; }
 separator.table-rule { min-height: 1px; margin: 0; background: alpha(@view_fg_color, 0.06); }
-button.table-sort { min-height: 0; padding: 0; font-size: 12px; font-weight: 500; color: @mason_muted; background: none; box-shadow: none; }
+button.table-sort { min-height: 0; padding: 0; font-size: 12px; font-weight: 600; color: @window_fg_color; background: none; box-shadow: none; }
 .block-footer { min-height: 30px; padding: 0 12px; border-top: 1px solid alpha(@view_fg_color, 0.05); }
 .block-footer-text { font-size: 12px; color: @mason_muted; }
 .block-footer button { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; box-shadow: none; }

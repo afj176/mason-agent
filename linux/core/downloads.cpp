@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <signal.h>
 #include <sys/file.h>
 #include <thread>
@@ -58,6 +59,7 @@ json download_json(const UnfinishedDownload& download) {
                  {"useAfter", download.use_after}};
     if (download.pid > 0) item["pid"] = download.pid;
     if (!download.stop.empty()) item["stop"] = download.stop;
+    if (!download.problem.empty()) item["problem"] = download.problem;
     return item;
 }
 
@@ -78,6 +80,7 @@ std::optional<UnfinishedDownload> download_from(const json& item) {
     download.use_after = item.value("useAfter", false);
     download.pid = item.value("pid", 0);
     download.stop = item.value("stop", "");
+    download.problem = item.value("problem", "");
     static const std::regex repository(R"([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+)"), revision("[a-f0-9]{40}"), hash("[a-f0-9]{64}");
     if (!std::regex_match(download.repository.id, repository) || download.repository.id.find("..") != std::string::npos || !std::regex_match(download.repository.revision, revision)) return std::nullopt;
     if (!item.contains("files") || !item["files"].is_array()) return std::nullopt;
@@ -166,7 +169,14 @@ std::string shown_name(const HubRepository& repository, const HubBuild& build) {
     for (const char* suffix : {"-GGUF", "-gguf"}) {
         if (ends_with(shown, suffix)) shown = shown.substr(0, shown.size() - std::string(suffix).size());
     }
-    if (!build.quant().empty()) shown += " " + build.quant();
+    // The last quantisation-shaped part of the name, so UD-Q4_K_XL or Q4_1 are named in full.
+    static const std::regex shaped(R"((?:UD-)?(?:I?Q\d[A-Z0-9_]*|MXFP\d[A-Z0-9_]*|BF16|F16|F32))", std::regex::icase);
+    const std::string stem = fs::path(build.file).stem().string();
+    std::string quant;
+    for (auto it = std::sregex_iterator(stem.begin(), stem.end(), shaped); it != std::sregex_iterator(); ++it) quant = it->str();
+    std::transform(quant.begin(), quant.end(), quant.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (quant.empty()) quant = build.quant();
+    if (!quant.empty()) shown += " " + quant;
     return shown;
 }
 
@@ -176,7 +186,7 @@ UnfinishedDownload prepare(const HubRepository& repository, const HubBuild& buil
     download.repository = repository;
     download.repository.builds.clear();
     download.repository.entry = nullptr;
-    download.files.push_back(build);
+    for (const HubBuild& file : build.files()) download.files.push_back(file);
     if (companion) download.files.push_back(*companion);
     download.use_after = use_after;
     return download;
@@ -261,6 +271,53 @@ void discard(const UnfinishedDownload& download, const fs::path& home) {
     forget(download.key(), home);
 }
 
+std::vector<UnfinishedDownload> in_list_order(std::vector<UnfinishedDownload> waiting) {
+    std::stable_partition(waiting.begin(), waiting.end(), [](const UnfinishedDownload& item) { return !item.problem.empty(); });
+    return waiting;
+}
+
+std::string button_text(const std::string& running, int percent, const std::vector<UnfinishedDownload>& waiting, const std::string& ready) {
+    if (!running.empty()) return "Downloading " + running + " · " + std::to_string(percent) + "%" + (waiting.empty() ? "" : " · +" + std::to_string(waiting.size()) + " more");
+    const size_t attention = static_cast<size_t>(std::count_if(waiting.begin(), waiting.end(), [](const UnfinishedDownload& item) { return !item.problem.empty(); }));
+    if (attention > 0) return "Downloads · " + std::to_string(attention) + (attention == 1 ? " needs attention" : " need attention");
+    if (!waiting.empty()) return "Downloads · " + std::to_string(waiting.size()) + " paused";
+    if (!ready.empty()) return "Ready · " + ready;
+    return "";
+}
+
+bool complete(const UnfinishedDownload& download) {
+    if (download.files.empty()) return false;
+    for (const HubBuild& build : download.files) {
+        if (size_of(target_of(download.repository.id, build)) != build.bytes) return false;
+    }
+    return true;
+}
+
+size_t prune(const fs::path& home) {
+    size_t forgotten = 0;
+    for (const UnfinishedDownload& download : unfinished(home)) {
+        if (download.running() || !complete(download)) continue;
+        forget(download.key(), home);
+        forgotten++;
+    }
+    return forgotten;
+}
+
+size_t forget_files(const std::vector<fs::path>& files, const fs::path& home) {
+    std::set<std::string> gone;
+    for (const fs::path& file : files) gone.insert(file.lexically_normal().string());
+    size_t forgotten = 0;
+    for (const UnfinishedDownload& download : unfinished(home)) {
+        bool has = false;
+        for (const HubBuild& build : download.files) has = has || gone.count(target_of(download.repository.id, build).lexically_normal().string()) > 0;
+        if (!has) continue;
+        if (download.running()) request_stop(download.key(), "cancel", home);
+        else discard(download, home);
+        forgotten++;
+    }
+    return forgotten;
+}
+
 fs::path fetch_file(const HubRepository& repository, const HubBuild& build, const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel,
                     const Source& source, DownloadResult* result) {
     const fs::path target = target_of(repository.id, build);
@@ -321,6 +378,7 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
     }
     download.pid = static_cast<int>(::getpid());
     download.stop.clear();
+    download.problem.clear();
     remember(download, home);
     // A pause or cancel asked from elsewhere (the app's strip, `/models pause`) is read from the list twice a second.
     const CancelToken inner = make_cancel();
@@ -364,9 +422,11 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
         wake.notify_all();
         if (watcher.joinable()) watcher.join();
     };
-    const auto paused = [&](const std::string& why) {
+    // `problem` is empty for a pause asked for, and says why for one that stopped by itself.
+    const auto paused = [&](const std::string& why, const std::string& problem) {
         download.pid = 0;
         download.stop.clear();
+        download.problem = problem;
         remember(download, home);
         return DownloadPaused(why);
     };
@@ -384,10 +444,19 @@ fs::path run(UnfinishedDownload download, const std::function<void(int64_t, int6
             discard(download, home);
             throw Cancelled();
         }
-        throw paused("Paused " + download.name + " at " + byte_text(download.done()) + " of " + byte_text(total) + ".");
+        throw paused("Paused " + download.name + " at " + byte_text(download.done()) + " of " + byte_text(total) + ".", "");
     } catch (const DownloadInterrupted& error) {
         stop_watching();
-        throw paused(std::string(error.what()) + " Resume continues from " + byte_text(download.done()) + ".");
+        throw paused(std::string(error.what()) + " Retry continues from " + byte_text(download.done()) + ".", error.what());
+    } catch (const std::exception& error) {
+        // A file that did not match what was published, a full disk, a refused request: kept in the list as needing
+        // attention, so Retry can try again and Cancel clears it.
+        stop_watching();
+        download.pid = 0;
+        download.stop.clear();
+        download.problem = error.what();
+        remember(download, home);
+        throw;
     } catch (...) {
         stop_watching();
         forget(download.key(), home);

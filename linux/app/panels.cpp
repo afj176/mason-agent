@@ -374,6 +374,11 @@ void MainWindow::open_address(const std::string& given) {
     const Session* session = controller_.session();
     const std::string text = trim(given);
     if (!session || text.empty()) return;
+    // Another address: Preview no longer shows the page a reply opened, so its block stops saying so.
+    if (preview_item_.kind == "page" && text != preview_item_.source) {
+        preview_item_ = {};
+        Glib::signal_idle().connect_once([this] { sync_showing(); });
+    }
     std::string address;
     web_page_.clear();
     picked_.reset();

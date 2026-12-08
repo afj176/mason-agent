@@ -141,7 +141,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
         }
         split->append(*list);
     }
-    // The repository panel and the downloads strip.
+    // The repository panel (downloads are in the header's Downloads popover).
     {
         auto* panel = parts::card();
         panel->set_hexpand(true);
@@ -220,7 +220,7 @@ void ModelsPage::build_discover(Gtk::Box& body) {
             const std::optional<std::string> best = best_fit(repository, machine_);
             const std::vector<std::pair<double, double>> speeds = measured_speeds();
             if (repository.builds.empty()) {
-                auto* none = wrapped("This repository has no single-file GGUF builds Mason can download and run directly.", {"mp-note"});
+                auto* none = wrapped("This repository has no GGUF builds Mason can download and run directly.", {"mp-note"});
                 none->set_margin(18);
                 panel->append(*none);
             }
@@ -243,7 +243,11 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 grid->attach(*size, 1, 0);
                 auto* where = row(6);
                 where->set_hexpand(true);
-                where->append(*clipped(fit.text, {"mp-small-text", tone_class(fit.tone)}));
+                // A file in Downloads says where its download is instead of how it would fit.
+                const std::string key = repository.id + "/" + build.file;
+                const std::string queued = queue_state(key);
+                if (queued.empty()) where->append(*clipped(fit.text, {"mp-small-text", tone_class(fit.tone)}));
+                else where->append(*clipped(queued, {"mp-small-text", queued == "Needs attention" ? "mp-over" : "mp-muted"}));
                 if (is_best) where->append(*label("BEST FIT", {"mp-pill"}));
                 grid->attach(*where, 2, 0);
                 auto* action = row(0);
@@ -253,6 +257,10 @@ void ModelsPage::build_discover(Gtk::Box& body) {
                 for (const LocalModel& model : c.local_models) here = here || fs::path(model.path).filename() == fs::path(build.file).filename();
                 if (here) {
                     action->append(*label("✓ On this PC", {"mp-small-text", "mp-muted"}));
+                } else if (queued == "Paused" || queued == "Needs attention") {
+                    action->append(*link(queued == "Paused" ? "Resume" : "Retry", [this, key] { controller_.resume_download(key); }, !busy));
+                } else if (!queued.empty()) {
+                    action->append(*link("Downloads", [this] { download_chip_.popup(); }));
                 } else if (too_large) {
                     action->append(*label("—", {"mp-small-text", "mp-muted"}));
                 } else {
@@ -274,75 +282,128 @@ void ModelsPage::build_discover(Gtk::Box& body) {
         auto* fill = Gtk::make_managed<Gtk::Box>();
         fill->set_vexpand(true);
         panel->append(*fill);
-        if (Gtk::Widget* strip = downloads_strip()) panel->append(*strip);
         split->append(*panel);
     }
     body.append(*split);
 }
 
-Gtk::Widget* ModelsPage::downloads_strip() {
+namespace {
+
+/// "4.2 of 16.6 GB".
+std::string bytes_of(int64_t done, int64_t total) { return gb_number(static_cast<double>(done)) + " of " + gb_text(static_cast<double>(total)); }
+
+}  // namespace
+
+void ModelsPage::refresh_downloads() {
     Controller& c = controller_;
-    if (!c.download && !c.finished_download && c.paused_downloads.empty()) return nullptr;
+    const bool ready = !c.download && c.finished_download.has_value();
+    chip_bar_.set_visible(c.download.has_value());
+    if (c.download) chip_bar_.set_parts({{c.download->fraction, "accent_bg_color"}});
+    const std::string text = downloads::button_text(c.download ? (c.download->name.empty() ? c.download->title : c.download->name) : "",
+                                                    c.download ? static_cast<int>(std::lround(c.download->fraction * 100)) : 0, c.paused_downloads,
+                                                    ready ? c.finished_download->name : "");
+    chip_label_.set_text(text);
+    download_chip_.set_visible(!text.empty());
+    if (text.empty()) downloads_popover_.popdown();
+    fill_downloads();
+}
+
+void ModelsPage::fill_downloads() {
+    Controller& c = controller_;
     const bool busy = !c.model_busy.empty() || c.download.has_value();
-    auto* strip = column(8, {"mp-strip"});
-    bool first = true;
-    // One line per download: "Downloads" leads the first; the others line up under it.
-    auto line_for = [&](const std::string& name) {
-        auto* line = row(12);
-        auto* title = label(first ? "Downloads" : "", {"mp-small-text", "mp-strong"});
-        title->set_size_request(72, -1);
-        first = false;
-        line->append(*title);
-        auto* body = row(8);
-        body->set_hexpand(true);
-        body->append(*clipped(name, {"mp-small-text", "mp-muted"}));
-        line->append(*body);
-        strip->append(*line);
-        return std::make_pair(line, body);
-    };
-    auto bar_of = [](double fraction, bool paused) {
+    // The rows are built again only when what they are changes; while one runs, its bar and bytes move in place.
+    std::string print = std::string(busy ? "busy" : "") + "|" + (c.download ? c.download->key + (c.download->pausing ? "p" : "") : "") + "|" +
+                        (c.finished_download && !c.download ? c.finished_download->path : "") + "|" + (c.server() ? c.server()->model.path : "");
+    for (const UnfinishedDownload& item : c.paused_downloads) print += "|" + item.key() + (item.running() ? "r" : "") + item.problem + std::to_string(item.done());
+    if (print == downloads_shown_ && running_bar_ && running_facts_ && c.download) {
+        const DownloadState& d = *c.download;
+        running_bar_->set_parts({{d.fraction, "accent_bg_color"}});
+        std::vector<std::string> facts = {bytes_of(d.done, d.total)};
+        if (d.bytes_per_second > 0) facts.push_back(speed_text(d.bytes_per_second));
+        if (const std::string left = left_text(d.seconds_left); !left.empty()) facts.push_back(left);
+        running_facts_->set_text(join(facts, " · "));
+        return;
+    }
+    if (print == downloads_shown_) return;
+    downloads_shown_ = print;
+    running_bar_ = nullptr;
+    running_facts_ = nullptr;
+    while (Gtk::Widget* child = downloads_list_.get_first_child()) downloads_list_.remove(*child);
+    downloads_list_.set_spacing(14);
+    // One row: the name, then a bar across, then the bytes or the state under it; what can be done at the right.
+    auto row_for = [&](const std::string& name, double fraction, const char* colour) {
+        auto* item = column(6);
+        auto* top = row(12);
+        auto* title = clipped(name, {"mp-small-text", "mp-medium"});
+        title->set_hexpand(true);
+        top->append(*title);
+        item->append(*top);
         auto* bar = Gtk::make_managed<SegmentBar>(4, false);
-        bar->set_size_request(160, 4);
-        bar->set_hexpand(false);
-        bar->set_valign(Gtk::Align::CENTER);
-        bar->set_parts({{fraction, paused ? "mason_muted" : "accent_bg_color"}});
-        return bar;
+        bar->set_size_request(-1, 4);
+        bar->set_hexpand(true);
+        bar->set_parts({{fraction, colour}});
+        item->append(*bar);
+        downloads_list_.append(*item);
+        return std::make_tuple(item, top, bar);
     };
     if (c.download) {
         const DownloadState& d = *c.download;
-        auto [line, body] = line_for(d.name.empty() ? d.title : d.name);
-        body->append(*bar_of(d.fraction, false));
-        std::vector<std::string> facts = {gb_number(static_cast<double>(d.done)) + " of " + gb_text(static_cast<double>(d.total))};
+        auto [item, top, bar] = row_for(d.name.empty() ? d.title : d.name, d.fraction, "accent_bg_color");
+        top->append(*link("Pause", [this] { controller_.pause_download(); }, !d.pausing && !d.key.empty()));
+        top->append(*link("Cancel", [this, key = d.key] { controller_.cancel_download(key); }, !d.key.empty()));
+        std::vector<std::string> facts = {bytes_of(d.done, d.total)};
         if (d.pausing) facts.push_back("Pausing…");
         else {
             if (d.bytes_per_second > 0) facts.push_back(speed_text(d.bytes_per_second));
             if (const std::string left = left_text(d.seconds_left); !left.empty()) facts.push_back(left);
         }
-        body->append(*label(join(facts, " · "), {"mp-small-text", "mp-muted"}));
-        line->append(*link("Pause", [this] { controller_.pause_download(); }, !d.pausing && !d.key.empty()));
-        line->append(*link("Cancel", [this, key = d.key] { controller_.cancel_download(key); }, !d.key.empty()));
+        auto* says = label(join(facts, " · "), {"mp-small-text", "mp-muted"});
+        item->append(*says);
+        running_bar_ = bar;
+        running_facts_ = d.pausing ? nullptr : says;
     }
-    // Paused ones keep their bytes, here and after a restart, until Resume or Cancel.
-    for (const UnfinishedDownload& paused : c.paused_downloads) {
-        const int64_t done = paused.done(), total = paused.total();
-        auto [line, body] = line_for(paused.name);
-        body->append(*bar_of(total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, true));
-        body->append(*label(gb_number(static_cast<double>(done)) + " of " + gb_text(static_cast<double>(total)) + " · Paused", {"mp-small-text", "mp-muted"}));
-        line->append(*link("Resume", [this, key = paused.key()] { controller_.resume_download(key); }, !busy && !paused.running()));
-        line->append(*link("Cancel", [this, key = paused.key()] { controller_.cancel_download(key); }));
+    // Paused ones keep their bytes, here and after a restart, until Resume or Cancel; one that stopped by itself needs
+    // attention and says why, with Retry.
+    // Running first, then those needing attention, then the paused ones, then one just finished.
+    for (const UnfinishedDownload& waiting : downloads::in_list_order(c.paused_downloads)) {
+        const int64_t done = waiting.done(), total = waiting.total();
+        const bool attention = !waiting.problem.empty();
+        auto [item, top, bar] = row_for(waiting.name, total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 0, attention ? "mason_fit_over" : "mason_muted");
+        (void)bar;
+        const std::string key = waiting.key();
+        if (waiting.running()) {
+            item->append(*label(bytes_of(done, total) + " · Downloading in another Mason window", {"mp-small-text", "mp-muted"}));
+        } else {
+            top->append(*link(attention ? "Retry" : "Resume", [this, key] { controller_.resume_download(key); }, !busy));
+            item->append(*wrapped(bytes_of(done, total) + (attention ? " · Needs attention · " + waiting.problem : " · Paused"), {"mp-small-text", attention ? "mp-over" : "mp-muted"}));
+        }
+        top->append(*link("Cancel", [this, key] { controller_.cancel_download(key); }));
     }
     if (!c.download && c.finished_download) {
-        const FinishedDownload done = *c.finished_download;
-        auto [line, body] = line_for(done.name);
-        body->append(*label("Ready", {"mp-small-text", "mp-good"}));
-        const bool loaded = c.server() && c.server()->model.path == done.path;
-        line->append(*link(loaded ? "In use" : "Use", [this, path = done.path] {
+        const FinishedDownload finished = *c.finished_download;
+        auto [item, top, bar] = row_for(finished.name, 1, "mason_fit_good");
+        (void)bar;
+        const bool loaded = c.server() && c.server()->model.path == finished.path;
+        top->append(*link(loaded ? "In use" : "Use", [this, path = finished.path] {
+            downloads_popover_.popdown();
             for (const LocalModel& model : controller_.local_models) {
                 if (model.path == path) controller_.start_model(model);
             }
         }, !loaded && c.model_busy.empty()));
+        item->append(*label("Ready · in the Library", {"mp-small-text", "mp-good"}));
     }
-    return strip;
+}
+
+/// What the file table says for a file that is downloading, paused or needs attention; empty for any other file.
+std::string ModelsPage::queue_state(const std::string& key) const {
+    const Controller& c = controller_;
+    if (c.download && c.download->key == key) return c.download->pausing ? "Pausing…" : "Downloading · " + std::to_string(static_cast<int>(std::lround(c.download->fraction * 100))) + "%";
+    for (const UnfinishedDownload& item : c.paused_downloads) {
+        if (item.key() != key) continue;
+        if (item.running()) return "Downloading in another window";
+        return item.problem.empty() ? "Paused" : "Needs attention";
+    }
+    return "";
 }
 
 // ---- M5 Engines ------------------------------------------------------------------------------------------------------

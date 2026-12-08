@@ -5,6 +5,7 @@
 #include "delivery.hpp"
 #include "network.hpp"
 #include "shell.hpp"
+#include "visuals.hpp"
 
 #include <array>
 
@@ -31,30 +32,26 @@ std::string caps(const std::string& text) { return Glib::ustring(text).uppercase
 
 std::string inline_markup(const std::string& text) {
     std::string out;
-    size_t at = 0;
-    while (at < text.size()) {
-        if (text[at] == '`') {
-            const size_t end = text.find('`', at + 1);
-            if (end != std::string::npos) {
-                out += "<tt>" + escape(text.substr(at + 1, end - at - 1)) + "</tt>";
-                at = end + 1;
-                continue;
-            }
-        }
-        if (text.compare(at, 2, "**") == 0) {
-            const size_t end = text.find("**", at + 2);
-            if (end != std::string::npos) {
-                out += "<b>" + escape(text.substr(at + 2, end - at - 2)) + "</b>";
-                at = end + 2;
-                continue;
-            }
-        }
-        const size_t next = text.find_first_of("`*", at + 1);
-        out += escape(text.substr(at, next == std::string::npos ? std::string::npos : next - at));
-        at = next == std::string::npos ? text.size() : next;
+    for (const visuals::Span& span : visuals::inline_spans(text)) {
+        std::string piece = escape(span.text);
+        if (span.code) piece = "<tt>" + piece + "</tt>";
+        if (span.italic) piece = "<i>" + piece + "</i>";
+        if (span.bold) piece = "<b>" + piece + "</b>";
+        // Only web addresses become links; anything else keeps its words.
+        if (!span.link.empty() && (starts_with(span.link, "http://") || starts_with(span.link, "https://"))) piece = "<a href=\"" + escape(span.link) + "\">" + piece + "</a>";
+        out += piece;
     }
     return out;
 }
+
+namespace {
+/// What Preview shows now, as the thread's blocks compare it; empty while Preview is closed or on another tab.
+std::string showing_now() {
+    if (!rich_host().showing) return "";
+    const PreviewItem item = rich_host().showing();
+    return item.empty() ? "" : item.kind + "|" + item.source;
+}
+}  // namespace
 
 void clear(Gtk::Box& box) {
     while (Gtk::Widget* child = box.get_first_child()) box.remove(*child);
@@ -166,7 +163,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         const Session* session = controller_.session();
         return session ? session->workspace : std::string();
     };
-    rich_host().showing = [this]() -> PreviewItem { return changes_toggle_.get_active() && panel_ == "website" ? preview_item_ : PreviewItem{}; };
+    rich_host().showing = [this]() -> PreviewItem { return changes_toggle_.get_active() && panel_ == "website" && center_ == "code" ? preview_item_ : PreviewItem{}; };
 
     window_ = ADW_APPLICATION_WINDOW(adw_application_window_new(application.gobj()));
     gtk_window_set_title(GTK_WINDOW(window_), "Mason Agent");
@@ -1902,7 +1899,8 @@ void MainWindow::refresh_transcript() {
     const bool running_here = controller_.running && session->id == controller_.running_session;
     std::string shared;
     // What every finished turn's result card reads besides the turn: the decisions, how changes land and the ending.
-    shared = session->changes_mode + "|" + std::to_string(session->decisions.size()) + "|" + (changes_toggle_.get_active() && panel_ == "website" ? preview_item_.kind + preview_item_.source : "") + "|" +
+    showing_key_ = showing_now();
+    shared = session->changes_mode + "|" + std::to_string(session->decisions.size()) + "|" + showing_key_ + "|" +
              (controller_.running ? "R" : "-");
     for (const FileDecision& decision : session->decisions) shared += decision.path + decision.state[0];
     if (session->ending) shared += "|end:" + session->ending->code + ":" + std::to_string(session->ending->kept);
@@ -2313,7 +2311,14 @@ void MainWindow::refresh_plan() {
     changes_.append(*form);
 }
 
+void MainWindow::sync_showing() {
+    if (showing_now() == showing_key_) return;
+    refresh_transcript();
+}
+
 void MainWindow::refresh_changes() {
+    // Another panel tab, or Preview closed: the block that said "Showing in Preview" no longer does.
+    sync_showing();
     if (!changes_toggle_.get_active()) return;
     refresh_surface();
     // Changes is the review panel; the others share the scrolled panel.

@@ -199,7 +199,7 @@ private:
         if (ready.empty()) return;
         std::string text = ready;
         if (text.back() == '\n') text.pop_back();
-        for (const std::string& line : term::rich(text, root_, true)) term::line("  " + line);
+        for (const std::string& line : term::rich(text, root_, true, term::width() - 2)) term::line("  " + line);
     }
     static std::string trim_leading_newlines(const std::string& text) {
         const size_t first = text.find_first_not_of("\r\n");
@@ -2828,7 +2828,12 @@ private:
         const int number = std::atoi(first.c_str());
         const std::string id = number >= 1 && std::to_string(number) == first && static_cast<size_t>(number) <= found_.size() ? found_[static_cast<size_t>(number) - 1].id : first;
         const HubRepository repository = busy<HubRepository>("Reading " + id, [&](const auto&, const CancelToken& cancel) { return hub_inspect(id, cancel); });
-        if (repository.builds.empty()) { term::line(paint(term::yellow, "  " + id + " has no single-file GGUF builds to download.")); return; }
+        // Prediction heads (mtp-…) are not models to run, so they are not offered.
+        std::vector<HubBuild> choices;
+        for (const HubBuild& build : repository.builds) {
+            if (!models_view::draft_head(build)) choices.push_back(build);
+        }
+        if (choices.empty()) { term::line(paint(term::yellow, "  " + id + " has no GGUF builds to download.")); return; }
         const std::optional<HubBuild> best = repository.suggested();
         if (second.empty()) {
             term::line();
@@ -2837,12 +2842,13 @@ private:
             if (!repository.entry.is_null()) {
                 for (const std::string& line : abilities::chip_lines(abilities::parse_hub(repository.entry))) term::line("  " + paint(term::dim, line));
             }
-            for (size_t i = 0; i < repository.builds.size() && i < 40; i++) {
-                const HubBuild& build = repository.builds[i];
+            for (size_t i = 0; i < choices.size() && i < 40; i++) {
+                const HubBuild& build = choices[i];
                 const std::string fit = build.is_projector() ? paint(term::dim, "vision companion file")
                                       : memory_fits(build.bytes) ? paint(term::green, "fits · about " + byte_text(memory_needed_bytes(build.bytes)))
                                       : paint(term::yellow, "needs about " + byte_text(memory_needed_bytes(build.bytes)));
-                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + term::pad(term::clip(build.file, 46), 46) + " " + paint(term::dim, term::pad(byte_text(build.bytes), 12)) + " " + fit +
+                const std::string shown = build.parts.empty() ? build.file : build.file + " (" + std::to_string(build.parts.size()) + " parts)";
+                term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + term::pad(term::clip(shown, 46), 46) + " " + paint(term::dim, term::pad(byte_text(build.bytes), 12)) + " " + fit +
                            (best && best->file == build.file ? paint(term::accent, "  ← suggested") : ""));
             }
             term::line(paint(term::dim, "  Download one with /models download " + repository.id + " NUMBER."));
@@ -2850,9 +2856,9 @@ private:
         }
         const HubBuild* build = nullptr;
         const int pick = std::atoi(second.c_str());
-        if (pick >= 1 && std::to_string(pick) == second && static_cast<size_t>(pick) <= repository.builds.size()) build = &repository.builds[static_cast<size_t>(pick) - 1];
+        if (pick >= 1 && std::to_string(pick) == second && static_cast<size_t>(pick) <= choices.size()) build = &choices[static_cast<size_t>(pick) - 1];
         else {
-            for (const HubBuild& candidate : repository.builds) {
+            for (const HubBuild& candidate : choices) {
                 if (contains_ci(candidate.file, second)) { build = &candidate; break; }
             }
         }
@@ -2898,13 +2904,14 @@ private:
 
     /// The downloads that haven't finished (`/models pause` with none running).
     void list_downloads() {
+        downloads::prune(store_.home());
         const std::vector<UnfinishedDownload> all = downloads::unfinished(store_.home());
         if (all.empty()) { term::line(paint(term::dim, "  No download is paused or running.")); return; }
         term::line();
         for (const UnfinishedDownload& item : all) {
             const int64_t done = item.done(), total = item.total();
             term::line("  " + paint(term::bold, term::clip(item.name, 48)) + "  " + paint(term::dim, models_view::gb_number(static_cast<double>(done)) + " of " + models_view::gb_text(static_cast<double>(total)) + " · " +
-                       std::to_string(total > 0 ? done * 100 / total : 0) + "% · ") + (item.running() ? paint(term::accent, "Downloading") : paint(term::yellow, "Paused")));
+                       std::to_string(total > 0 ? done * 100 / total : 0) + "% · ") + (item.running() ? paint(term::accent, "Downloading") : !item.problem.empty() ? paint(term::red, "Needs attention") + paint(term::dim, " · " + term::clip(item.problem, 60)) : paint(term::yellow, "Paused")));
         }
         term::line(paint(term::dim, "  /models resume [NAME] continues one · /models cancel [NAME] deletes one"));
     }

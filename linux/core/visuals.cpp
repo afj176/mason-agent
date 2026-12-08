@@ -1,6 +1,7 @@
 #include "visuals.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <map>
 #include <regex>
@@ -1200,13 +1201,115 @@ std::vector<std::string> named_files(const std::string& text) {
     return found;
 }
 
+// ---- inline Markdown ----
+
+namespace {
+
+bool word_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || (static_cast<unsigned char>(c) & 0x80); }
+
+void parse_inline(const std::string& text, Span style, std::vector<Span>& out) {
+    std::string plain;
+    const auto flush = [&] {
+        if (plain.empty()) return;
+        Span span = style;
+        span.text = plain;
+        if (!out.empty() && out.back().bold == span.bold && out.back().italic == span.italic && out.back().code == span.code && out.back().link == span.link) out.back().text += plain;
+        else out.push_back(span);
+        plain.clear();
+    };
+    size_t at = 0;
+    while (at < text.size()) {
+        const char c = text[at];
+        if (c == '\\' && at + 1 < text.size() && std::ispunct(static_cast<unsigned char>(text[at + 1]))) {
+            plain += text[at + 1];
+            at += 2;
+            continue;
+        }
+        if (c == '`') {
+            const size_t end = text.find('`', at + 1);
+            if (end != std::string::npos && end > at + 1) {
+                flush();
+                Span span = style;
+                span.code = true;
+                span.text = text.substr(at + 1, end - at - 1);
+                out.push_back(span);
+                at = end + 1;
+                continue;
+            }
+        }
+        if ((c == '*' || c == '_') && text.compare(at, 2, std::string(2, c)) == 0) {
+            const size_t end = text.find(std::string(2, c), at + 2);
+            const bool opens = at + 2 < text.size() && text[at + 2] != ' ' && (c == '*' || at == 0 || !word_char(text[at - 1]));
+            if (opens && end != std::string::npos && end > at + 2 && text[end - 1] != ' ') {
+                flush();
+                Span inner = style;
+                inner.bold = true;
+                parse_inline(text.substr(at + 2, end - at - 2), inner, out);
+                at = end + 2;
+                continue;
+            }
+        }
+        if (c == '*' || c == '_') {
+            const bool opens = at + 1 < text.size() && text[at + 1] != ' ' && text[at + 1] != c && (c == '*' || at == 0 || !word_char(text[at - 1]));
+            if (opens) {
+                size_t end = at + 1;
+                while ((end = text.find(c, end)) != std::string::npos) {
+                    const bool closes = text[end - 1] != ' ' && (end + 1 >= text.size() || text[end + 1] != c) && (c == '*' || end + 1 >= text.size() || !word_char(text[end + 1]));
+                    if (closes) break;
+                    end += text.compare(end, 2, std::string(2, c)) == 0 ? 2 : 1;
+                }
+                if (end != std::string::npos && end > at + 1) {
+                    flush();
+                    Span inner = style;
+                    inner.italic = true;
+                    parse_inline(text.substr(at + 1, end - at - 1), inner, out);
+                    at = end + 1;
+                    continue;
+                }
+            }
+        }
+        if (c == '[' && style.link.empty()) {
+            const size_t close = text.find("](", at + 1);
+            const size_t end = close == std::string::npos ? std::string::npos : text.find(')', close + 2);
+            if (close != std::string::npos && end != std::string::npos && text.find('[', at + 1) > close) {
+                const std::string address = trim(text.substr(close + 2, end - close - 2));
+                if (!address.empty() && address.find(' ') == std::string::npos) {
+                    flush();
+                    Span inner = style;
+                    inner.link = address;
+                    parse_inline(text.substr(at + 1, close - at - 1), inner, out);
+                    at = end + 1;
+                    continue;
+                }
+            }
+        }
+        plain += c;
+        at++;
+    }
+    flush();
+}
+
+}  // namespace
+
+std::vector<Span> inline_spans(const std::string& text) {
+    std::vector<Span> out;
+    parse_inline(text, Span{}, out);
+    return out;
+}
+
+std::string plain_inline(const std::string& text) {
+    std::string out;
+    for (const Span& span : inline_spans(text)) out += span.text;
+    return out;
+}
+
 // ---- tables ----
 
 bool numeric_column(const TableData& table, size_t column) {
     bool any = false;
     for (const auto& row : table.rows) {
         if (column >= row.size()) return false;
-        const std::string cell = trim(row[column]);
+        const std::string cell = trim(plain_inline(row[column]));
         if (cell.empty() || cell == "—" || cell == "-") continue;
         if (!tables::number(cell)) return false;
         any = true;
@@ -1227,7 +1330,8 @@ std::string table_markdown(const TableData& table) {
 }
 
 std::string table_csv(const TableData& table) {
-    const auto cell = [](const std::string& text) {
+    const auto cell = [](const std::string& raw) {
+        const std::string text = plain_inline(raw);
         if (text.find_first_of(",\"\n") == std::string::npos) return text;
         return "\"" + replace_all(text, "\"", "\"\"") + "\"";
     };
@@ -1241,24 +1345,146 @@ std::string table_csv(const TableData& table) {
     return text + "\n";
 }
 
-std::vector<std::string> table_lines(const TableData& table, bool rules) {
+namespace {
+
+/// A cell's words without markers, with which bytes are bold.
+struct PlainCell {
+    std::string text;
+    std::vector<bool> bold;
+};
+PlainCell plain_cell(const std::string& raw) {
+    PlainCell cell;
+    for (const Span& span : inline_spans(raw)) {
+        cell.text += span.text;
+        cell.bold.insert(cell.bold.end(), span.text.size(), span.bold);
+    }
+    return cell;
+}
+
+/// Where a cell's lines start and end (byte ranges), at most `columns` characters each: broken at spaces, and inside
+/// a word only when the word alone is longer than a line.
+std::vector<std::pair<size_t, size_t>> wrap_ranges(const std::string& text, size_t columns) {
+    std::vector<std::pair<size_t, size_t>> lines;
+    if (text.empty() || columns == 0) return {{0, text.size()}};
+    const auto char_end = [&](size_t at) {
+        at++;
+        while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) at++;
+        return at;
+    };
+    size_t start = 0;
+    while (start < text.size()) {
+        while (start < text.size() && text[start] == ' ') start++;
+        if (start >= text.size()) break;
+        size_t at = start, count = 0, last_space = std::string::npos;
+        while (at < text.size() && count < columns) {
+            if (text[at] == ' ') last_space = at;
+            at = char_end(at);
+            count++;
+        }
+        if (at >= text.size()) {
+            lines.push_back({start, text.size()});
+            break;
+        }
+        if (text[at] == ' ') {
+            lines.push_back({start, at});
+            start = at;
+            continue;
+        }
+        if (last_space != std::string::npos && last_space > start) {
+            size_t end = last_space;
+            while (end > start && text[end - 1] == ' ') end--;
+            lines.push_back({start, end});
+            start = last_space;
+            continue;
+        }
+        lines.push_back({start, at});
+        start = at;
+    }
+    if (lines.empty()) lines.push_back({0, 0});
+    return lines;
+}
+
+}  // namespace
+
+std::vector<std::string> table_lines(const TableData& table, bool rules, int width, bool styled) {
     const size_t columns = table.headers.size();
+    if (columns == 0) return {};
+    std::vector<PlainCell> heads;
+    std::vector<std::vector<PlainCell>> body;
+    for (const std::string& head : table.headers) heads.push_back(plain_cell(head));
+    for (const auto& row : table.rows) {
+        std::vector<PlainCell> cells;
+        for (size_t c = 0; c < columns; c++) cells.push_back(plain_cell(c < row.size() ? row[c] : ""));
+        body.push_back(std::move(cells));
+    }
     std::vector<size_t> widths(columns, 0);
     std::vector<bool> numbers(columns, false);
     for (size_t c = 0; c < columns; c++) {
-        widths[c] = utf8_length(table.headers[c]);
+        widths[c] = utf8_length(heads[c].text);
         numbers[c] = numeric_column(table, c);
-        for (const auto& row : table.rows) widths[c] = std::max(widths[c], c < row.size() ? utf8_length(row[c]) : 0);
+        for (const auto& row : body) widths[c] = std::max(widths[c], utf8_length(row[c].text));
     }
-    const auto fit = [&](const std::string& text, size_t c) {
-        const size_t length = utf8_length(text);
-        const std::string space(widths[c] > length ? widths[c] - length : 0, ' ');
-        return numbers[c] ? space + text : text + space;
+    // Too wide for the terminal: numbers keep their width, and the widest text columns give way until it fits.
+    if (width > 0) {
+        const size_t overhead = rules ? 3 * columns + 1 : 2 * (columns - 1);
+        const size_t room = static_cast<size_t>(width) > overhead ? static_cast<size_t>(width) - overhead : 0;
+        size_t fixed = 0, text_total = 0, widest = 0;
+        for (size_t c = 0; c < columns; c++) {
+            if (numbers[c]) fixed += widths[c];
+            else {
+                text_total += widths[c];
+                widest = std::max(widest, widths[c]);
+            }
+        }
+        if (fixed + text_total > room && text_total > 0) {
+            const size_t text_room = room > fixed ? room - fixed : 0;
+            const auto used = [&](size_t limit) {
+                size_t sum = 0;
+                for (size_t c = 0; c < columns; c++) sum += numbers[c] ? 0 : std::min(widths[c], limit);
+                return sum;
+            };
+            size_t cap = widest;
+            while (cap > 1 && used(cap) > text_room) cap--;
+            cap = std::max<size_t>(cap, 6);
+            for (size_t c = 0; c < columns; c++) {
+                if (!numbers[c]) widths[c] = std::min(widths[c], cap);
+            }
+        }
+    }
+    const auto cell_lines = [&](const PlainCell& cell, size_t c, bool head) {
+        std::vector<std::string> out;
+        const auto ranges = numbers[c] && !head ? std::vector<std::pair<size_t, size_t>>{{0, cell.text.size()}} : wrap_ranges(cell.text, widths[c]);
+        for (const auto& [start, end] : ranges) {
+            std::string shown;
+            bool on = false;
+            for (size_t i = start; i < end; i++) {
+                const bool want = styled && (head || cell.bold[i]);
+                if (want != on) {
+                    shown += want ? "\x1b[1m" : "\x1b[22m";
+                    on = want;
+                }
+                shown += cell.text[i];
+            }
+            if (on) shown += "\x1b[22m";
+            const size_t length = utf8_length(cell.text.substr(start, end - start));
+            const std::string space(widths[c] > length ? widths[c] - length : 0, ' ');
+            out.push_back(numbers[c] ? space + shown : shown + space);
+        }
+        return out;
     };
-    const auto row_line = [&](const std::vector<std::string>& cells) {
-        std::vector<std::string> parts;
-        for (size_t c = 0; c < columns; c++) parts.push_back(fit(c < cells.size() ? cells[c] : "", c));
-        return rules ? "│ " + join(parts, " │ ") + " │" : join(parts, "  ");
+    std::vector<std::string> lines;
+    const auto add_row = [&](const std::vector<PlainCell>& cells, bool head) {
+        std::vector<std::vector<std::string>> parts;
+        size_t height = 1;
+        for (size_t c = 0; c < columns; c++) {
+            parts.push_back(cell_lines(cells[c], c, head));
+            height = std::max(height, parts.back().size());
+        }
+        for (size_t line = 0; line < height; line++) {
+            std::vector<std::string> pieces;
+            for (size_t c = 0; c < columns; c++) pieces.push_back(line < parts[c].size() ? parts[c][line] : std::string(widths[c], ' '));
+            lines.push_back(rules ? "│ " + join(pieces, " │ ") + " │" : join(pieces, "  "));
+        }
     };
     const auto rule = [&](const char* left, const char* middle, const char* right) {
         std::string text = left;
@@ -1268,11 +1494,10 @@ std::vector<std::string> table_lines(const TableData& table, bool rules) {
         }
         return text;
     };
-    std::vector<std::string> lines;
     if (rules) lines.push_back(rule("┌", "┬", "┐"));
-    lines.push_back(row_line(table.headers));
+    add_row(heads, true);
     if (rules) lines.push_back(rule("├", "┼", "┤"));
-    for (const auto& row : table.rows) lines.push_back(row_line(row));
+    for (const auto& row : body) add_row(row, false);
     if (rules) lines.push_back(rule("└", "┴", "┘"));
     return lines;
 }
@@ -1285,12 +1510,13 @@ TableData sorted(const TableData& table, size_t column, bool descending) {
         const std::string& left = column < a.size() ? a[column] : "";
         const std::string& right = column < b.size() ? b[column] : "";
         bool less;
-        if (numbers) less = tables::number(left).value_or(-1e300) < tables::number(right).value_or(-1e300);
-        else less = to_lower(left) < to_lower(right);
+        const std::string a_words = plain_inline(left), b_words = plain_inline(right);
+        if (numbers) less = tables::number(a_words).value_or(-1e300) < tables::number(b_words).value_or(-1e300);
+        else less = to_lower(a_words) < to_lower(b_words);
         if (descending) {
             bool more;
-            if (numbers) more = tables::number(right).value_or(-1e300) < tables::number(left).value_or(-1e300);
-            else more = to_lower(right) < to_lower(left);
+            if (numbers) more = tables::number(b_words).value_or(-1e300) < tables::number(a_words).value_or(-1e300);
+            else more = to_lower(b_words) < to_lower(a_words);
             return more;
         }
         return less;

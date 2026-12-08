@@ -550,7 +550,11 @@ std::optional<std::vector<Candidate>> cached_candidates(const fs::path& home, st
             candidate.repository.pipeline_tag = item.value("pipelineTag", "");
             candidate.repository.tags = item.value("tags", std::vector<std::string>{});
             candidate.repository.entry = item.contains("entry") ? item["entry"] : json(nullptr);
-            for (const json& build : item.value("builds", json::array())) candidate.repository.builds.push_back({build.value("file", ""), build.value("bytes", int64_t{0}), build.value("sha256", "")});
+            for (const json& build : item.value("builds", json::array())) {
+                HubBuild found{build.value("file", ""), build.value("bytes", int64_t{0}), build.value("sha256", "")};
+                for (const json& part : build.value("parts", json::array())) found.parts.push_back({part.value("file", ""), part.value("bytes", int64_t{0}), part.value("sha256", "")});
+                candidate.repository.builds.push_back(std::move(found));
+            }
             candidate.thinking = item.value("thinking", false);
             candidate.architecture = item.value("architecture", "");
             candidate.downloads = item.value("downloads", int64_t{0});
@@ -566,7 +570,14 @@ void cache_candidates(const std::vector<Candidate>& candidates, const fs::path& 
     json list = json::array();
     for (const Candidate& candidate : candidates) {
         json builds = json::array();
-        for (const HubBuild& build : candidate.repository.builds) builds.push_back({{"file", build.file}, {"bytes", build.bytes}, {"sha256", build.sha256}});
+        for (const HubBuild& build : candidate.repository.builds) {
+            json saved = {{"file", build.file}, {"bytes", build.bytes}, {"sha256", build.sha256}};
+            if (!build.parts.empty()) {
+                saved["parts"] = json::array();
+                for (const HubBuild& part : build.parts) saved["parts"].push_back({{"file", part.file}, {"bytes", part.bytes}, {"sha256", part.sha256}});
+            }
+            builds.push_back(saved);
+        }
         list.push_back({{"id", candidate.repository.id}, {"revision", candidate.repository.revision}, {"license", candidate.repository.license},
                         {"pipelineTag", candidate.repository.pipeline_tag}, {"tags", candidate.repository.tags}, {"entry", candidate.repository.entry}, {"builds", builds},
                         {"thinking", candidate.thinking}, {"architecture", candidate.architecture}, {"downloads", candidate.downloads}});

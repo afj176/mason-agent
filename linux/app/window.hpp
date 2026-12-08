@@ -35,7 +35,7 @@ void advise_images(Gtk::Widget& parent, Controller& controller, const std::strin
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
-/// Inline Markdown (bold and code) as Pango markup.
+/// Inline Markdown (bold, italic, code and web links) as Pango markup.
 std::string inline_markup(const std::string& text);
 /// Removes every child of a box.
 void clear(Gtk::Box& box);
@@ -441,6 +441,10 @@ private:
     PreviewItem preview_item_;
     bool preview_source_ = false;
     void show_in_preview(const PreviewItem& item);
+    /// What the thread last marked "Showing in Preview"; when Preview closes or shows something else the thread is
+    /// drawn again so the mark follows it.
+    std::string showing_key_;
+    void sync_showing();
     Gtk::Widget* preview_picker();
     /// The picker's entries: what the conversation showed, in reply order, then the project's pages.
     std::vector<PreviewItem> preview_choices(bool project);
