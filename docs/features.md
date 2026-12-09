@@ -14,6 +14,7 @@ Everything here works in the Windows, macOS and Linux apps. Where a feature is r
 - **Queue and steer.** While Mason works, queue a follow-up for after it finishes, or steer it to stop and do something else next.
 - **Long sessions.** Older messages are summarized when the context fills, and the originals are kept. `/compact` does it now.
 - **Fork, export and import.** Start a new session from before an earlier request, or save a session to a file and open it in another project.
+- **Your project's files.** **Files** in the session header (Ctrl+Shift+E, ⌘⇧E on macOS) opens the folder tree beside the conversation; files Mason changed carry **A** or **M**. Ctrl+P (⌘P) jumps to its filter. Click a file, or a path in a reply, to read it. Type `@` in the message box to pick a file and send it with the request. In `mason`, `/files` prints the tree, `/files TEXT` finds files, `/files show PATH` prints one with line numbers, and `@path` in a request attaches it.
 - **Search.** Ctrl+K (⌘K on macOS) finds sessions, projects, files, commands and chats.
 
 ## Checking the work

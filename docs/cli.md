@@ -15,6 +15,7 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 
 | | |
 | --- | --- |
+| `/files [TEXT]` · `/files show PATH\|N [LINE]` | The project's files as a tree, the ones matching TEXT, or one file with line numbers; `@path` in a request attaches a file |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
 | `/access` | What Mason may do in this session: the level, internet and shell |
 | `/access plan\|ask\|edits\|auto` | Set the level: Plan, Ask before changes, Edit files or Auto. `auto` runs commands in your system's sandbox |

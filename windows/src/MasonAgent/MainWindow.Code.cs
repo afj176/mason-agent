@@ -79,7 +79,7 @@ public sealed partial class MainWindow
         ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
         bool updating = false, refreshQueued = false, emptySidebarVisible = true; string[] allFiles = []; int fileGeneration = 0; string? forcedPanel = null; CodeGitStatus? gitStatus = null;
-        Button send = null!, openFolder = null!, branch = null!, changeButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
+        Button send = null!, openFolder = null!, branch = null!, changeButton = null!, filesButton = null!, preview = null!, deliveryChip = null!, tasksChip = null!, runBackground = null!;
         TextBlock backgroundCaption = null!; ProgressBar contextBar = null!; StackPanel composerActions = null!;
         // B3: a background run's session is watched here while its worker runs; it takes messages once it has ended.
         bool BackgroundLive(CodeSession? s) => s is { BackgroundTask: not null, BackgroundSettled: false };
@@ -92,7 +92,7 @@ public sealed partial class MainWindow
         HyperlinkButton reference = null!;
         TextBlock rewindHint = null!;
         ToggleButton sideToggle = null!, viewerToggle = null!, pinned = null!;
-        KeyboardAccelerator workspaceShortcut = null!, viewerShortcut = null!, notesShortcut = null!;
+        KeyboardAccelerator workspaceShortcut = null!, viewerShortcut = null!, notesShortcut = null!, filesShortcut = null!, findShortcut = null!;
         TabView tabs = null!;
         Grid sideBody = null!, viewer = null!, center = null!;
         StackPanel toolbarLeft=null!,toolbarRight=null!,outputPanel=null!; Grid composerTools=null!;
@@ -211,7 +211,7 @@ public sealed partial class MainWindow
         var deleteSession = ChatIcon("Delete selected coding session", "\uE74D", (_, _) => { });
         ToolTipService.SetToolTip(deleteSession, "Delete the selected session history. Workspace files are preserved.");
         var files = BrandControl(CodeExplorer());
-        var fileSearch = new TextBox { PlaceholderText = "Find a file…", Visibility = Visibility.Collapsed }; AutomationProperties.SetName(fileSearch, "Find workspace file");
+        var fileSearch = new TextBox { PlaceholderText = CodeFileMentions.FilterHint }; AutomationProperties.SetName(fileSearch, "Find workspace file");
         fileSearch.TextChanged += (_, _) => RenderFiles();
         var fileState = CodeNote("");
         var fileProject=CodeNote("",11);fileProject.MaxWidth=150;fileProject.MaxLines=1;fileProject.TextTrimming=TextTrimming.CharacterEllipsis;
@@ -290,6 +290,7 @@ public sealed partial class MainWindow
         sideToggle.Click += (_, _) => ToggleWorkspace(); viewerToggle.Click += (_, _) => ToggleViewer();
         var closeViewer = ChatIcon("Close artifact viewer", "\uE711", (_, _) => { if (session != null) CodePanels.Hide(session); Arrange(); Save(); });
         changeButton = Button("Changes", (_, _) => OpenTab("changes", "", true));
+        filesButton = Button("Files", (_, _) => ToggleFiles());
         async Task OpenWebsite()
         {
             if (session == null || dialogOpen) return;
@@ -332,22 +333,12 @@ public sealed partial class MainWindow
         newSession = Button("New session", (_, _) => { if (project != null) NewProjectSession(project); });
         AutomationProperties.SetName(newSession, "New session in selected project");
         projectList=Vertical(Row(openFolder,newSession),sessions);projectList.Children.Add(noProjects);Grid.SetRow(noProjects,1);Grid.SetRow(projectList,1);sideBody.Children.Add(projectList);
-        var filterFiles = ChatIcon("Filter workspace files", "\uE721", (_, _) =>
-        {
-            if (fileSearch.Visibility == Visibility.Visible)
-            {
-                // A collapsed TextBox can defer TextChanged until it is loaded again.
-                // Restore the unfiltered graph explicitly before hiding the field.
-                fileSearch.Text = ""; RenderFiles(); fileSearch.Visibility = Visibility.Collapsed;
-            }
-            else { fileSearch.Visibility = Visibility.Visible; fileSearch.Focus(FocusState.Programmatic); }
-        });
-        filterFiles.MinWidth = filterFiles.MinHeight = 28; filterFiles.Padding = new Thickness(5); filterFiles.Content = MotifIcon(Fluent.Motif.Find, 16);
         reference.Content = new FontIcon { Glyph = "\uE710", FontSize = 15 }; reference.Padding = new Thickness(5); reference.MinWidth = reference.MinHeight = 28; AutomationProperties.SetName(reference, "Reference selected file"); ToolTipService.SetToolTip(reference, "Reference selected file");
         var refreshFiles = ChatIcon("Refresh workspace files", "\uE72C", async (_, _) => { if (session != null) await RefreshWorkspaceFiles(session, true); });
         refreshFiles.MinWidth = refreshFiles.MinHeight = 28; refreshFiles.Padding = new Thickness(5);
-        var fileHeader = Toolbar(Stack(Row(Text("Files", 16), fileState),fileProject), refreshFiles, filterFiles, reference);
-        fileArea = Vertical(Stack(fileHeader, fileSearch), files); fileArea.RowSpacing = 6; fileArea.Padding = new Thickness(0, 12, 0, 0); Grid.SetRow(fileArea, 1); sideBody.Children.Add(fileArea); Grid.SetRow(fileSkeleton, 1); fileArea.Children.Add(fileSkeleton);
+        // The tab already says Files: the filter leads, then the count and the actions (option C, files-access).
+        var fileHeader = Toolbar(fileState, refreshFiles, reference);
+        fileArea = Vertical(Stack(fileSearch, fileHeader), files); fileArea.RowSpacing = 6; fileArea.Padding = new Thickness(0, 12, 0, 0); Grid.SetRow(fileArea, 1); sideBody.Children.Add(fileArea); Grid.SetRow(fileSkeleton, 1); fileArea.Children.Add(fileSkeleton);
         projectSurface=SurfaceCard(sideBody);projectSurface.Padding=new Thickness(0);projectSurface.CornerRadius=new CornerRadius(8);
         // Projects and their sessions are in the window sidebar now; the file list moves to the side panel's Files tab.
         sideBody.Children.Remove(fileArea); fileArea.Padding = new Thickness(12, 8, 12, 8);
@@ -772,16 +763,17 @@ public sealed partial class MainWindow
         // The 48 px session header: title, "<project> · <branch>", a gap, Changes +N, Preview and ⋯.
         title.FontSize=14;title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;title.VerticalAlignment=VerticalAlignment.Center;
         folderPath.Style=Token("MasonCaptionTertiary");folderPath.Opacity=1;folderPath.VerticalAlignment=VerticalAlignment.Center;folderPath.IsTextSelectionEnabled=false;
-        changeButton.Style=Token("MasonToolButton");preview.Style=Token("MasonToolButton");
+        changeButton.Style=Token("MasonToolButton");filesButton.Style=Token("MasonToolButton");preview.Style=Token("MasonToolButton");
         var headerGrid=new Grid{ColumnSpacing=10,Padding=new Thickness(20,0,12,0)};
         headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});headerGrid.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         headerGrid.Children.Add(title);Grid.SetColumn(folderPath,1);headerGrid.Children.Add(folderPath);
-        Grid.SetColumn(changeButton,2);headerGrid.Children.Add(changeButton);Grid.SetColumn(preview,3);headerGrid.Children.Add(preview);Grid.SetColumn(sessionTools,4);headerGrid.Children.Add(sessionTools);
+        Grid.SetColumn(changeButton,2);headerGrid.Children.Add(changeButton);Grid.SetColumn(filesButton,3);headerGrid.Children.Add(filesButton);Grid.SetColumn(preview,4);headerGrid.Children.Add(preview);Grid.SetColumn(sessionTools,5);headerGrid.Children.Add(sessionTools);
         sessionHeader=new Border{Child=headerGrid,Style=Token("MasonHeaderBar")};
         center = Vertical(sessionHeader, transcriptBody); center.RowSpacing = 0; center.Children.Insert(0, welcomeArt); layout.Children.Add(center);
         preview.Content = "Preview";
         AutomationProperties.SetName(changeButton, "Review session file changes"); ToolTipService.SetToolTip(changeButton, "Review the files Mason changed in this session");
+        AutomationProperties.SetName(filesButton, "Browse project files"); ToolTipService.SetToolTip(filesButton, CodeFileMentions.ButtonTip);
         AutomationProperties.SetName(preview, "Open local website preview"); ToolTipService.SetToolTip(preview, "Open the project's website in the side panel");
 
         outputTitle=CodeNote("Command output",12);var outputText=ChatInline("",12,true);
@@ -1080,6 +1072,8 @@ public sealed partial class MainWindow
         // The session as the README and site show it: the conversation with the Changes panel beside it.
         extraCaptures.Add(("code-session", () => CaptureViewer("changes")));
         extraCaptures.Add(("code-changes", () => CaptureViewer("changes")));
+        // The Files panel with a filter typed, and the @ picker open in the message box.
+        extraCaptures.Add(("code-files", () => { CaptureViewer(null); OpenPanel("files"); fileSearch.Text = "xaml"; draft.Focus(FocusState.Programmatic); draft.Text = "Make the home page match @Home"; draft.SelectionStart = draft.Text.Length; }));
         // The latest checks card at the top of the transcript, to compare with docs/design/run-screen.md.
         // The latest result card (thread-first.md §2, §4), scrolled to the top of the thread.
         void ShowLatestCard()
@@ -1185,8 +1179,11 @@ public sealed partial class MainWindow
         workspaceShortcut = Shortcut(VirtualKey.B, VirtualKeyModifiers.Control, ToggleWorkspace);
         viewerShortcut = Shortcut(VirtualKey.V, VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu, ToggleViewer);
         notesShortcut = Shortcut(VirtualKey.N, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => notesTray.Toggle());
+        filesShortcut = Shortcut(VirtualKey.E, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, ToggleFiles);
+        findShortcut = Shortcut(VirtualKey.P, VirtualKeyModifiers.Control, FindFile);
+        root.KeyboardAccelerators.Add(filesShortcut); root.KeyboardAccelerators.Add(findShortcut);
         root.KeyboardAccelerators.Add(viewerShortcut); root.KeyboardAccelerators.Add(notesShortcut); // Ctrl+B folds the window sidebar (MainWindow.Sidebar.cs)
-        void Shortcuts() { workspaceShortcut.IsEnabled = page.Visibility == Visibility.Visible; viewerShortcut.IsEnabled = page.Visibility == Visibility.Visible && session?.Tabs.Count > 0; notesShortcut.IsEnabled = page.Visibility == Visibility.Visible && session != null; }
+        void Shortcuts() { workspaceShortcut.IsEnabled = page.Visibility == Visibility.Visible; viewerShortcut.IsEnabled = page.Visibility == Visibility.Visible && session?.Tabs.Count > 0; notesShortcut.IsEnabled = filesShortcut.IsEnabled = findShortcut.IsEnabled = page.Visibility == Visibility.Visible && session != null; }
         deleteSession.Click += async (_, _) => await DeleteSession();
         projectMenu.Opening+=(_,_)=>RefreshProjectMenu();
         sessions.ContextRequested += (_, e) =>
@@ -1257,6 +1254,55 @@ public sealed partial class MainWindow
                 return;
             }
             if (e.Key == VirtualKey.Enter && !Down(VirtualKey.Shift)) { e.Handled = true; await Send(); }
+        };
+        // The @ picker: files matching what follows an @ in the message box (CodeFileMentions).
+        var mentionList = new ListView { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, MaxHeight = 264, Margin = new Thickness(6, 6, 6, 0), Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(mentionList, "Files matching what follows @");
+        composerBody.Children.Insert(composerBody.Children.IndexOf(referencesRow), mentionList);
+        bool mentionLoading = false; string? mentionShown = null;
+        void RefreshMentions()
+        {
+            var typed = session == null || updating ? null : CodeFileMentions.Typing(draft.Text, draft.SelectionStart);
+            if (typed == null) { mentionList.Visibility = Visibility.Collapsed; mentionShown = null; return; }
+            if (allFiles.Length == 0) { LoadMentionFiles(); return; }
+            if (typed == mentionShown) return;
+            mentionShown = typed;
+            var found = CodeFileMentions.Suggest(typed, allFiles);
+            mentionList.Items.Clear();
+            foreach (var path in found)
+            {
+                int slash = path.LastIndexOf('/');
+                var row = Row(Text(path[(slash + 1)..], 13), Muted(slash < 0 ? "" : path[..slash], 12)); row.Spacing = 8; row.Tag = path;
+                AutomationProperties.SetName(row, path); mentionList.Items.Add(row);
+            }
+            mentionList.Visibility = found.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            mentionList.SelectedIndex = found.Count > 0 ? 0 : -1;
+        }
+        async void LoadMentionFiles()
+        {
+            if (session == null || mentionLoading) return;
+            mentionLoading = true;
+            try { await RefreshWorkspaceFiles(session, true); } finally { mentionLoading = false; }
+            if (allFiles.Length > 0) RefreshMentions();
+        }
+        void PickMention(string path)
+        {
+            var (text, caret) = CodeFileMentions.Insert(draft.Text, draft.SelectionStart, path);
+            mentionList.Visibility = Visibility.Collapsed; mentionShown = null;
+            draft.Text = text; draft.SelectionStart = caret; draft.Focus(FocusState.Programmatic);
+        }
+        draft.TextChanged += (_, _) => RefreshMentions();
+        // The caret can move after the text changes (a paste, a click), so the picker follows the caret too.
+        draft.SelectionChanged += (_, _) => RefreshMentions();
+        mentionList.ItemClick += (_, e) => { if (e.ClickedItem is FrameworkElement { Tag: string path }) PickMention(path); };
+        draft.PreviewKeyDown += (_, e) =>
+        {
+            if (mentionList.Visibility != Visibility.Visible || mentionList.Items.Count == 0) return;
+            int count = mentionList.Items.Count, at = Math.Max(0, mentionList.SelectedIndex);
+            if (e.Key is VirtualKey.Down or VirtualKey.Up) { mentionList.SelectedIndex = (at + (e.Key == VirtualKey.Down ? 1 : count - 1)) % count; mentionList.ScrollIntoView(mentionList.SelectedItem); e.Handled = true; }
+            else if (e.Key == VirtualKey.Enter || e.Key == VirtualKey.Tab && !Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down))
+            { if (mentionList.SelectedItem is FrameworkElement { Tag: string path }) { e.Handled = true; PickMention(path); } }
+            else if (e.Key == VirtualKey.Escape) { mentionList.Visibility = Visibility.Collapsed; e.Handled = true; }
         };
         tabs.SelectionChanged += (_, _) => { if (!updating && session != null && tabs.SelectedItem is TabViewItem selected && selected.Tag is CodeTab tab) { session.SelectedTab = tab.Key; Save(); } RenderSurfaceHeader(); RefreshOutput(); };
         tabs.TabCloseRequested += (_, e) =>
@@ -2273,6 +2319,15 @@ public sealed partial class MainWindow
             Shortcuts();
         }
         void ToggleWorkspace() => ToggleSidebar();
+        // The header's Files button and Ctrl+Shift+E: the side panel on Files, or closed when it already shows Files.
+        void ToggleFiles() { if (session == null) return; if (panelMode == "files") ClosePanel(); else OpenPanel("files"); }
+        // Ctrl+P: Files with the filter focused, ready to type a name.
+        void FindFile()
+        {
+            if (session == null) return;
+            if (panelMode != "files") OpenPanel("files");
+            DispatcherQueue.TryEnqueue(() => { fileSearch.Focus(FocusState.Keyboard); fileSearch.SelectAll(); });
+        }
         void ToggleViewer()
         {
             if (session == null) return;
@@ -2576,6 +2631,12 @@ public sealed partial class MainWindow
                 return;
             }
             notesTray.Close();
+            // Files named with @ go to the model with the request, like "Reference selected file".
+            if (input.Contains('@'))
+            {
+                if (allFiles.Length == 0) await RefreshWorkspaceFiles(session, true);
+                if (CodeFileMentions.Attach(session, input, allFiles).Count > 0) RenderReferences();
+            }
             followTail = true; pendingTranscriptTail = true;
             var active = session; using var cancellation = new CancellationTokenSource(); codeOperation = cancellation; aiOperation = cancellation; draftSave.Stop(); Enable();
             // The model's record (model-records.json) gets this run when it ends, however it ends.
