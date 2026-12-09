@@ -176,8 +176,22 @@ public sealed partial class LocalAiClient : IDisposable
     const int MaxBytes = 1_048_576;
     readonly HttpClient http;
 
-    public LocalAiClient() : this(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { transport = "network"; }
+    /// <summary>One connection pool for every client: a new handler per call paid a fresh TCP connect each time.</summary>
+    static readonly SocketsHttpHandler Shared = new() { AllowAutoRedirect = false, UseProxy = false, PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30) };
+    public LocalAiClient() { http = new(Shared, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }; transport = "network"; }
     public LocalAiClient(HttpMessageHandler handler) { http = new(handler) { Timeout = Timeout.InfiniteTimeSpan }; transport = "handler:" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(handler); }
+    /// <summary>Whether anything listens on the endpoint's loopback port. Windows takes about 2 s to refuse a connect to a
+    /// closed loopback port, so probes read the listener table first (well under a millisecond). True when it can't be read.</summary>
+    public static bool Listening(Uri endpoint)
+    {
+        try
+        {
+            int port = endpoint.Port;
+            return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+                .Any(e => e.Port == port && (IPAddress.IsLoopback(e.Address) || e.Address.Equals(IPAddress.Any) || e.Address.Equals(IPAddress.IPv6Any)));
+        }
+        catch (Exception e) when (e is System.Net.NetworkInformation.NetworkInformationException or PlatformNotSupportedException) { return true; }
+    }
     /// <summary>Which transport answers: measurements are only reused for the same one.</summary>
     readonly string transport;
 
@@ -203,6 +217,8 @@ public sealed partial class LocalAiClient : IDisposable
         var endpoint = ValidateEndpoint(profile.Endpoint);
         if (capability != AiCapability.Models && string.IsNullOrWhiteSpace(profile.Model))
             throw new ArgumentException("Choose or enter the exact model ID before testing inference.");
+        // Nothing listening: answer at once instead of waiting out a refused connect.
+        if (transport == "network" && !Listening(endpoint)) return Unreachable(capability);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
         try
@@ -244,10 +260,12 @@ public sealed partial class LocalAiClient : IDisposable
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         { return new(capability, "Timed out", "No completed response within 60 seconds; model load time may contribute.", DateTimeOffset.UtcNow); }
         catch (OperationCanceledException) { throw; }
-        catch (HttpRequestException) { return new(capability, "Unreachable", "Could not complete a connection to the local endpoint. Check its address, TLS and server state.", DateTimeOffset.UtcNow); }
+        catch (HttpRequestException) { return Unreachable(capability); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or InvalidDataException or FormatException or OverflowException or IndexOutOfRangeException)
         { return new(capability, "Invalid response", "The response did not match the expected capability format, or exceeded the response limit.", DateTimeOffset.UtcNow); }
     }
+
+    static AiCheck Unreachable(AiCapability capability) => new(capability, "Unreachable", "Could not complete a connection to the local endpoint. Check its address, TLS and server state.", DateTimeOffset.UtcNow);
 
     /// <summary>
     /// "Loaded means ready": waits until the server lists <c>profile.Model</c>, then until GET /health answers 200 (503 is
@@ -257,7 +275,8 @@ public sealed partial class LocalAiClient : IDisposable
     /// </summary>
     public async Task<(AiCheck Listing, AiCheck Reply)> WaitUntilReady(AiEndpointProfile profile, AiCapability capability, Func<string?> stopped, Action<ModelStartupPhase>? phase, CancellationToken ct, TimeSpan? poll = null)
     {
-        var wait = poll ?? TimeSpan.FromMilliseconds(750);
+        // Short polls: each phase ends within 100 ms of the server being ready, and a closed port is not dialled (Check).
+        var wait = poll ?? TimeSpan.FromMilliseconds(100);
         var endpoint = ValidateEndpoint(profile.Endpoint);
         void Alive() { ct.ThrowIfCancellationRequested(); if (stopped() is { } reason) throw new ModelLoadException(reason); }
         AiCheck listing;

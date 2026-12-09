@@ -62,6 +62,20 @@ public static class ModelMemory
 {
     const double GiB=1073741824;
     const long HeaderLimit=16*1024*1024;
+    /// <summary>llama-server's logical batch (-b) for chat models.</summary>
+    public const int BatchTokens=2048;
+    /// <summary>llama-server's physical batch (-ub) for chat models: 1024 on the GPU, 512 on the CPU.</summary>
+    public static int MicroBatchTokens(bool gpu)=>gpu?1024:512;
+    /// <summary>llama-server's batch flags for a chat model, and --cache-reuse 256 so a prompt that only moved a chunk keeps
+    /// its cached KV (harness-speed §4). 16K prompt on the audit machine: 1,585 → 2,463 tok/s.</summary>
+    public static string[] ChatBatchArguments(bool gpu)=>["-b",BatchTokens.ToString(),"-ub",MicroBatchTokens(gpu).ToString(),"--cache-reuse","256"];
+    /// <summary>The micro-batch the fixed 0.75 GiB working allowance was measured at; larger batches add to it.</summary>
+    const int BaseMicroBatch=128;
+    /// <summary>The vocabulary assumed when a GGUF does not list its tokens (a large modern one, so the estimate errs high).</summary>
+    const double AssumedVocabulary=152064;
+    /// <summary>The extra compute buffer of a GPU micro-batch over the one the base allowance covers: per token the logits
+    /// (vocabulary × 4 bytes) and a few FP32 activations of the hidden size.</summary>
+    public static double ComputeBufferBytes(double vocabulary,double hidden)=>(MicroBatchTokens(true)-BaseMicroBatch)*(vocabulary+hidden*8)*4;
     public static ModelMemoryProfile Read(LocalModel model,CancellationToken ct=default)
     {
         try
@@ -129,7 +143,10 @@ public static class ModelMemory
             if(type==9){var element=reader.ReadUInt32();var length=reader.ReadUInt64();if(element==9 || length>1_000_000)throw new InvalidDataException();for(ulong j=0;j<length;j++)Value(element,false);return null;}
             object v=type switch{0=>reader.ReadByte(),1=>reader.ReadSByte(),2=>reader.ReadUInt16(),3=>reader.ReadInt16(),4=>reader.ReadUInt32(),5=>reader.ReadInt32(),6=>reader.ReadSingle(),7=>reader.ReadBoolean(),10=>reader.ReadUInt64(),11=>reader.ReadInt64(),12=>reader.ReadDouble(),_=>throw new InvalidDataException()};Bound();return v;
         }
-        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers");var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
+        for(ulong i=0;i<count;i++){var key=Text(true);var type=reader.ReadUInt32();var keep=key=="general.architecture" || key.EndsWith(".block_count") || key.EndsWith(".embedding_length") || key.Contains(".attention.head_count") || key.EndsWith(".attention.key_length") || key.EndsWith(".attention.value_length") || key.EndsWith(".context_length") || key.Contains(".ssm.") || key.EndsWith(".full_attention_interval") || key.EndsWith(".nextn_predict_layers") || key.EndsWith(".attention.recurrent_layers") || key.EndsWith(".vocab_size");
+            // The token list is skipped, but its length is the vocabulary (the logits part of the compute buffer).
+            if(key=="tokenizer.ggml.tokens"&&type==9){var start=input.Position;reader.ReadUInt32();var tokens=reader.ReadUInt64();input.Position=start;if(tokens is >0 and <=10_000_000)values["vocabulary"]=(double)tokens;}
+            var value=Value(type,keep);if(keep)values[key]=value??"unsupported array";}
         var architecture=values.GetValueOrDefault("general.architecture") as string??"";
         bool contextDeclared=values.TryGetValue(architecture+".context_length",out var declared)&&declared is not string and not bool&&double.IsFinite(Convert.ToDouble(declared))&&Convert.ToDouble(declared)>=64;
         int capacity=contextDeclared?(int)Math.Clamp(Convert.ToDouble(declared),64,int.MaxValue):4096;
@@ -139,6 +156,9 @@ public static class ModelMemory
         double N(string key,double fallback=0){var v=values.GetValueOrDefault(architecture+"."+key);if(v==null || v is string or bool)return fallback;var n=Convert.ToDouble(v);return double.IsFinite(n)&&n>0?n:fallback;}
         var layers=N("block_count");var heads=N("attention.head_count");var kvHeads=N("attention.head_count_kv",heads);var hidden=N("embedding_length");
         var keyLength=N("attention.key_length",heads>0?hidden/heads:0);var valueLength=N("attention.value_length",keyLength);
+        // The fixed allowance plus the larger compute buffer of the GPU micro-batch (ModelServing's -ub).
+        var vocabulary=values.GetValueOrDefault("vocabulary") is double listed?listed:N("vocab_size",AssumedVocabulary);
+        var working=GiB*.75+ComputeBufferBytes(vocabulary,hidden);
         if(layers<=0 || layers>1000 || kvHeads<=0 || kvHeads>1024 || keyLength<=0 || keyLength>8192 || valueLength<=0 || valueLength>8192)return Unavailable("GGUF attention metadata is insufficient for a fit estimate.");
         if(architecture=="qwen35")
         {
@@ -150,9 +170,9 @@ public static class ModelMemory
             if(geometry.Any(x=>x!=Math.Floor(x)) || mtp>8 || trunk<=0 || interval<1 || interval>trunk || state<=0 || state>4096 || inner<=0 || inner>1_000_000 || groups<=0 || groups>1024 || kernel<1 || kernel>64 || rank<=0 || rank>1024 || inner!=state*rank)return Unavailable("Qwen hybrid metadata is missing or outside the supported estimate.");
             var attention=Math.Floor(trunk/interval);var recurrent=trunk-attention;
             var stateBytes=recurrent*(state*inner+(kernel-1)*(inner+2*groups*state))*4*2;
-            return new(input.Length,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,GiB*.75+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared);
+            return new(input.Length,(attention+mtp)*kvHeads*(keyLength+valueLength)*2,working+stateBytes,capacity,$"Qwen hybrid: {attention:0} full-attention + {recurrent:0} recurrent layers; {mtp:0} optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",ContextDeclared:contextDeclared);
         }
-        return new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,GiB*.75,capacity,"GGUF file size, FP16 KV cache and bounded prompt batching",ContextDeclared:contextDeclared);
+        return new(SplitBytes(file,input.Length),layers*kvHeads*(keyLength+valueLength)*2,working,capacity,$"GGUF file size, FP16 KV cache and the {BatchTokens}/{MicroBatchTokens(true)} prompt batch's compute buffer",ContextDeclared:contextDeclared);
     }
     /// <summary>The bytes of every part of a split GGUF ("-00001-of-00003"), or the one file's size.</summary>
     static double SplitBytes(string file,long first)
@@ -190,14 +210,15 @@ public static class ModelMemory
         string state=high+reserve<=free?ModelFit.Fits:low+reserve<=free?ModelFit.Tight:ModelFit.TooLarge;
         return new(state,$"{range} {free:0.0} GiB free; {reserve:0.0} GiB kept spare. Estimate, not a guarantee.",low,high,free,reserve);
     }
-    /// <summary>The suggested start (B5): the agent needs at least 16K, so 32K when it likely fits, else the largest size of
-    /// at least 16K that likely fits. A size the model already ran at counts by what happened there (<paramref name="record"/>).
-    /// Smaller sizes are "too small for the agent" unless the record shows a run there that did not run out of room.</summary>
+    /// <summary>The suggested start (B5, harness-speed §4): the largest ladder step that likely fits, up to the model's
+    /// declared maximum and at most <see cref="ModelLadder.SuggestedMax"/>; the agent needs at least 16K. A size the model
+    /// already ran at counts by what happened there (<paramref name="record"/>). Smaller sizes are "too small for the
+    /// agent" unless the record shows a run there that did not run out of room. The user's own choice always wins.</summary>
     public static (bool Gpu,int Context,string Text) Recommend(ModelMemoryProfile? profile,GpuSample? sample,Mason.Code.ModelRecord? record=null)
     {
         var steps=ModelLadder.Steps(profile);
         bool? Fits(int tokens)=>Assess(profile,sample,tokens).State switch{ModelFit.Fits=>true,ModelFit.Tight or ModelFit.TooLarge=>false,_=>null};
-        var (pick,known)=Mason.Code.ContextAdvice.Suggest(steps,Fits,record);
+        var (pick,known)=ModelLadder.Suggest(steps,Fits,record);
         if(pick is {} tokens&&known)return (true,tokens,$"Suggested: {ModelLadder.Label(tokens)} on GPU · largest likely fit");
         // No size of at least 16K is known to fit on the GPU.
         int floor=pick??steps.Where(t=>t>=Mason.Code.ModelRecords.AgentMinimumContext).DefaultIfEmpty(steps[^1]).First();
@@ -216,6 +237,27 @@ public enum FitTone{Fits,Tight,TooLarge,Muted}
 public static class ModelLadder
 {
     static readonly int[] Candidates=[2048,4096,8192,16384,32768,65536,131072,262144];
+    /// <summary>The largest context Mason suggests by itself (harness-speed §4). A larger one is the user's choice.</summary>
+    public const int SuggestedMax=131072;
+    /// <summary>The size to suggest: the largest usable size up to <see cref="SuggestedMax"/> that fits (<paramref name="fits"/>
+    /// null: unknown). A recorded start at a size counts as fitting, a recorded failure to start as not fitting. When nothing
+    /// is known to fit, the smallest size the agent can use, to be measured when started.</summary>
+    public static (int? Tokens,bool Known) Suggest(IReadOnlyList<int> sizes,Func<int,bool?> fits,Mason.Code.ModelRecord? record=null)
+    {
+        bool? Fits(int t)
+        {
+            if(record?.At(t) is {} r)
+            {
+                if(r.Runs>0&&r.RanOutOfRoom<r.Runs || r.Starts>r.StartFailures)return true;
+                if(r.Starts>0&&r.StartFailures==r.Starts)return false;
+            }
+            return fits(t);
+        }
+        var usable=sizes.Where(t=>Mason.Code.ContextAdvice.Usable(t,record)&&t<=SuggestedMax).OrderByDescending(t=>t).ToArray();
+        foreach(var t in usable)if(Fits(t)==true)return (t,true);
+        var floor=usable.Where(t=>Fits(t)!=false).OrderBy(t=>t).FirstOrDefault();
+        return floor>0?(floor,false):(null,false);
+    }
     /// <summary>Up to six context sizes: powers of two up to the declared capacity (32K when none is declared), plus the capacity itself when it is not one of them.</summary>
     public static int[] Steps(ModelMemoryProfile? profile)
     {
@@ -267,6 +309,28 @@ public static class ModelLadder
         var match=System.Text.RegularExpressions.Regex.Match(Path.GetFileNameWithoutExtension(model.Path),@"(?<![A-Za-z0-9])((UD-)?(IQ\d_[A-Z0-9_]+|Q\d(_[A-Z0-9]+)*)|BF16|F16|F32)(?![A-Za-z0-9])",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return match.Success?match.Value.ToUpperInvariant():null;
     }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string,(string? Type,long? Parameters)> Headers=new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>The quant label (from the file name, else general.file_type) and bits per weight (bytes of every shard × 8 /
+    /// general.parameter_count). A model scanned before these were kept has its header read once (bounded, cached).</summary>
+    public static (string? Quant,double? Bits) Precision(LocalModel model)
+    {
+        if(model.Format!="GGUF")return (Quant(model),null);
+        var (type,parameters)=model.FileType!=null||model.Parameters!=null?(model.FileType,model.Parameters)
+            :Headers.GetOrAdd(model.Path+"|"+model.Bytes,_=>GgufHeader.TryRead(model.Path) is {} h?(h.FileType,h.Parameters):(null,null));
+        return (Quant(model)??type,GgufHeader.BitsPerWeight(model.Bytes,parameters));
+    }
+    /// <summary>Below this many bits per weight the file is very low precision (a property of the file, not the family).</summary>
+    public const double LowPrecisionBits=3.0;
+    public const string LowPrecisionNote="Very low precision: coding tool calls are often unreliable.";
+    /// <summary>"IQ1_S · 1.6 bits/weight", "Q4_K_M" when the parameter count is unknown, or null.</summary>
+    public static string? QuantLabel(LocalModel model)=>QuantLabel(Precision(model));
+    public static string? QuantLabel((string? Quant,double? Bits) precision)
+    {
+        var parts=new[]{precision.Quant,precision.Bits is {} bits?bits.ToString("0.0",System.Globalization.CultureInfo.InvariantCulture)+" bits/weight":null}.Where(x=>!string.IsNullOrEmpty(x)).ToArray();
+        return parts.Length==0?null:string.Join(" · ",parts);
+    }
+    /// <summary><see cref="LowPrecisionNote"/> below <see cref="LowPrecisionBits"/>, else null.</summary>
+    public static string? PrecisionWarning(LocalModel model)=>Precision(model).Bits is < LowPrecisionBits?LowPrecisionNote:null;
     /// <summary>The Hugging Face repository a local file came from: a Mason download record or the hub cache folder name.</summary>
     public static string? Repository(LocalModel model)
     {

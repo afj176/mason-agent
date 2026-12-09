@@ -2158,7 +2158,7 @@ public sealed partial class MainWindow
             AddResultCard();
             if (session.State is not ("Running" or "Awaiting review"))
             {
-                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending));
+                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending, CodeContinue.Offered(session) ? () => _ = ContinueRun() : null));
                 if (session.SuggestedNote is { Length: > 0 } suggested)
                 {
                     var owner = session;
@@ -2526,7 +2526,22 @@ public sealed partial class MainWindow
                 await bitmap.SetSourceAsync(stream);
                 approvalBody.Children.Add(new Image { Source = bitmap, MaxHeight = 200, Stretch = Stretch.Uniform });
             }
-            approvalBody.Children.Add(Row(allow, always, decline));
+            // A question with named choices (the sandbox question): one button per choice, in order, the first accented.
+            var choices = CodeApprovalChoices.Of(request);
+            if (choices.Length >= 2)
+            {
+                if (CodeApprovalChoices.Title(request) is { } choiceTitle && !elsewhere) ((TextBlock)heading.Children[0]).Text = choiceTitle;
+                var choiceRow = Row();
+                for (int i = 0; i < choices.Length; i++)
+                {
+                    int index = i;
+                    var choice = Button(choices[i], (_, _) => completion.TrySetResult(CodeApprovalChoices.Choose(request, index, choices.Length)), i == 0);
+                    AutomationProperties.SetName(choice, choices[i]);
+                    choiceRow.Children.Add(choice);
+                }
+                approvalBody.Children.Add(choiceRow);
+            }
+            else approvalBody.Children.Add(Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
             approvalHost.Content = approvalCard; FadeIn(approvalCard);
@@ -2609,6 +2624,14 @@ public sealed partial class MainWindow
                 if (await ask.ShowAsync() == ContentDialogResult.Primary) Navigate("Models");
             }
             finally { dialogOpen = false; }
+        }
+        // Continue on the step-limit card (harness-speed §8): the same request resumes with a fresh step budget. It goes
+        // through the one send path, so held models, follow-ups and records behave exactly as for a typed message.
+        async Task ContinueRun()
+        {
+            if (!CodeContinue.Offered(session) || codeOperation != null || aiOperation != null) return;
+            updating = true; draft.Text = CodeContinue.Request; updating = false;
+            await Send();
         }
         async Task Send()
         {

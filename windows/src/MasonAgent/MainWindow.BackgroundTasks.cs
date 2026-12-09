@@ -101,18 +101,51 @@ public sealed partial class MainWindow
             if (!argument.StartsWith("background=", StringComparison.Ordinal) || !Guid.TryParseExact(argument["background=".Length..], "N", out var id)) return;
             DispatcherQueue.TryEnqueue(() => { Activate(); openBackgroundRun?.Invoke(id); });
         };
-        backgroundTimer.Tick += (_, _) =>
+        // The folder is looked at off the UI thread each second; the sync itself (which updates the session list, so it
+        // stays on the UI thread) runs only while a run is active or after a task's status file changed.
+        bool checking = false; string? seen = null;
+        backgroundTimer.Tick += async (_, _) =>
         {
+            if (checking) return;
+            checking = true;
             try
             {
+                var (stamp, active) = await Task.Run(() => BackgroundStamp(Store.Root));
+                if (!active && stamp == seen) return;
+                seen = stamp;
                 var changed = CodeBackground.Sync(store, tasks);
                 if (changed.Count > 0) synced(changed);
                 backgroundWatcher.Poll();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+            finally { checking = false; }
         };
         backgroundTimer.Start();
         Closed += (_, _) => backgroundTimer.Stop();
+    }
+
+    /// <summary>Every background task's status file write time (and whether it is hidden), and whether any status says
+    /// the run is still going. Read off the UI thread; an unreadable status counts as active so it is synced.</summary>
+    static (string Stamp, bool Active) BackgroundStamp(string profile)
+    {
+        var root = Path.Combine(Path.GetFullPath(profile), "background-tasks");
+        if (!Directory.Exists(root)) return ("", false);
+        var stamp = new System.Text.StringBuilder(); bool active = false;
+        foreach (var folder in Directory.EnumerateDirectories(root))
+        {
+            var status = Path.Combine(folder, "status.json");
+            if (!File.Exists(status)) continue;
+            stamp.Append(Path.GetFileName(folder)).Append(File.GetLastWriteTimeUtc(status).Ticks).Append(File.Exists(Path.Combine(folder, "hidden.json")) ? 'h' : '-').Append(';');
+            if (active) continue;
+            try
+            {
+                using var stream = new FileStream(status, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var text = new StreamReader(stream).ReadToEnd();
+                active = text.Contains("\"Running\"", StringComparison.Ordinal) || text.Contains("\"Starting\"", StringComparison.Ordinal) || text.Contains("\"Waiting for approval\"", StringComparison.Ordinal);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { active = true; }
+        }
+        return (stamp.ToString(), active);
     }
 
     /// <summary>B4: the Background panel. Runs of this project with their state pill, newest first, updating every second.

@@ -37,7 +37,8 @@ public sealed partial class MainWindow
         return pill;
     }
 
-    static FrameworkElement EndingCard(CodeSession session, CodeRunEnding ending)
+    /// <param name="resume">The step-limit card's Continue button; null shows no button.</param>
+    static FrameworkElement EndingCard(CodeSession session, CodeRunEnding ending, Action? resume = null)
     {
         var look = CodeRunEnding.Look(ending.Code)!;
         string brush = look.Tone == CodeEndingTone.Danger ? "SystemFillColorCriticalBrush" : "SystemFillColorCautionBrush";
@@ -56,6 +57,13 @@ public sealed partial class MainWindow
         Line(body, 13);
         Line(CodeRunEnding.Hint(ending.Code, terminal: false), 12);
         if (ending.KeptText is { } kept) Line(kept + " · review them below", 12);
+        if (resume != null)
+        {
+            var go = new Button { Content = CodeContinue.Button, Style = (Style)Application.Current.Resources["AccentButtonStyle"], Margin = new Thickness(0, 6, 0, 0) };
+            go.Click += (_, _) => { go.IsEnabled = false; resume(); };
+            AutomationProperties.SetName(go, CodeContinue.Button + " with a fresh step budget");
+            words.Children.Add(go);
+        }
         var grid = new Grid { ColumnSpacing = 12 };
         grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         grid.Children.Add(bar); Grid.SetColumn(glyph, 1); grid.Children.Add(glyph); Grid.SetColumn(words, 2); grid.Children.Add(words);

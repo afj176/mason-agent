@@ -43,7 +43,8 @@ internal sealed partial class Interactive
         {
             var m = loaded.Model;
             Term.Line("  " + Term.Paint(Term.Green, "● " + ModelsPage.StateLine(loaded.Job, null)));
-            Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(m)) + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.Quant(m), ModelLadder.Repository(m)?.Split('/')[0], m.Architecture, ModelsPage.Size(m.Bytes) }.Where(x => !string.IsNullOrEmpty(x)))));
+            Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.Name(m)) + Term.Paint(Term.Dim, "  " + string.Join(" · ", new[] { ModelLadder.QuantLabel(m), ModelLadder.Repository(m)?.Split('/')[0], m.Architecture, ModelsPage.Size(m.Bytes) }.Where(x => !string.IsNullOrEmpty(x)))));
+            if (ModelLadder.PrecisionWarning(m) is { } lowPrecision) Term.Line("  " + Term.Paint(Term.Yellow, lowPrecision));
             if ((await ReadMemory([m])).Sample is { Error: null, Adapters: [{ TotalMiB: > 0, UsedMiB: { } used } gpu, ..] })
             {
                 var (usedText, spare, spills) = ModelsPage.MemoryLine(used / 1024, gpu.TotalMiB!.Value / 1024);
@@ -112,12 +113,12 @@ internal sealed partial class Interactive
         Term.Line();
         Term.Line("  " + Term.Paint(Term.Bold, ModelsPage.LibraryLine(shown.Length, shown.Sum(r => r.Model.Bytes), shown.Select(r => r.Model.Source).Distinct().Count(), null, 0, DateTimeOffset.Now).Count)
             + Term.Paint(Term.Dim, "  " + string.Join(" · ", ModelsPage.JobFilters.Select((_, i) => ModelsPage.FilterLabel(i, counts[i])))));
-        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 40) + Cell("JOB", 16) + Cell("FITS", 28) + Cell("YOUR RUNS", 20) + "SIZE"));
+        Term.Line(Term.Paint(Term.Dim, "    " + Cell("MODEL", 52) + Cell("JOB", 16) + Cell("FITS", 28) + Cell("YOUR RUNS", 20) + "SIZE"));
         foreach (var r in shown.Where(r => ModelsPage.InFilter(r.Job, filter)))
         {
             var (runs, bad) = ModelsPage.Runs(r.Record);
             string fits = r.Job == ModelJob.NotForMason ? "—" : ModelsPage.FitCell(r.Fit, pc.GpuGiB != null);
-            Term.Line($"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.Quant(r.Model) ?? ""), 40) + Cell(r.Job == ModelJob.NotForMason ? "Not for Mason" : ModelsPage.JobLabel(r.Job), 16)
+            Term.Line($"  {Array.IndexOf(local, r.Model) + 1,2} " + Cell(ModelsPage.Name(r.Model) + " " + (ModelLadder.QuantLabel(r.Model) ?? ""), 52) + Cell(r.Job == ModelJob.NotForMason ? "Not for Mason" : ModelsPage.JobLabel(r.Job), 16)
                 + Term.Paint(r.Fit is PcFitKind.OnGraphicsCard or PcFitKind.Tiny ? Term.Green : r.Fit == PcFitKind.TooLarge ? Term.Red : Term.Yellow, Cell(fits, 28)) + Term.Paint(bad ? Term.Red : Term.Dim, Cell(r.Job == ModelJob.NotForMason ? "—" : runs, 20)) + ModelsPage.Size(r.Model.Bytes));
         }
         Term.Line(Term.Paint(Term.Dim, "  /models start NUMBER loads one."));

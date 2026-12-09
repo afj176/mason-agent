@@ -59,7 +59,7 @@ internal sealed partial class Interactive
             return (Paint(single, Symbol(single)), 1, single.State == ModelFit.Fits ? "fits" : single.State.ToLowerInvariant());
         }
         if (!Startable(model)) return ("─", 1, "start it in the desktop app");
-        var steps = ModelLadder.Steps(profile).Where(t => t <= 32768).TakeLast(5).ToArray();
+        var steps = ModelLadder.Steps(profile).Where(t => t <= ModelLadder.SuggestedMax).TakeLast(5).ToArray();
         var fits = steps.Select(t => ModelMemory.Assess(profile, reading.Sample, t)).ToArray();
         if (fits.All(f => ModelLadder.Tone(f) == FitTone.Muted))
             return fits[0].State == ModelFit.Unverified ? (Term.Paint(Term.Dim, "?"), 1, "fit unverified") : (Term.Paint(Term.Dim, "—"), 1, fits[0].State.ToLowerInvariant());
@@ -154,11 +154,12 @@ internal sealed partial class Interactive
         {
             string Cell(string text, int i, string color) => i == at ? Term.Paint(Term.Selected, (Term.Styled ? " " + text + " " : "[" + text + "]").PadLeft(8)) : Term.Paint(color, text.PadLeft(8));
             var fit = fits[at];
-            var facts = new[] { ModelLadder.Quant(model), model.Format, model.Architecture, profile is { ContextDeclared: true } ? "max " + ModelLadder.Label(profile.MaxContext) : "", model.Size + " on disk" }.Where(x => !string.IsNullOrEmpty(x));
+            var facts = new[] { ModelLadder.QuantLabel(model), model.Format, model.Architecture, profile is { ContextDeclared: true } ? "max " + ModelLadder.Label(profile.MaxContext) : "", model.Size + " on disk" }.Where(x => !string.IsNullOrEmpty(x));
             var lines = new List<string>
             {
                 "", "  " + Term.Paint(Term.Bold, model.Name), Term.Paint(Term.Dim, "  " + string.Join(" · ", facts))
             };
+            if (ModelLadder.PrecisionWarning(model) is { } lowPrecision) lines.Add("  " + Term.Paint(Term.Yellow, lowPrecision));
             lines.AddRange(abilities);
             lines.AddRange(new[]
             {

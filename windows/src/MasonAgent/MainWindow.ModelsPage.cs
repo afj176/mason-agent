@@ -261,7 +261,7 @@ public sealed partial class MainWindow
             {
                 var name = Across(0, Txt(model, 13, strong: model != "None"), Txt(detail, 13, Ink.Muted));
                 var change = Act(action, () => { });
-                change.Click += (s, _) => Choices((FrameworkElement)s, job, items.Where(fits).Select(i => (ModelsPage.Name(i.Model) + " " + (ModelLadder.Quant(i.Model) ?? ""), ModelsPage.Size(i.Model.Bytes) + " · " + ModelsPage.FitCell(i.Fit).TrimStart('●', '◐', ' '), (Action)(() => use?.Invoke(i)))));
+                change.Click += (s, _) => Choices((FrameworkElement)s, job, items.Where(fits).Select(i => (ModelsPage.Name(i.Model) + " " + (ModelLadder.QuantLabel(i.Model) ?? ""), ModelsPage.Size(i.Model.Bytes) + " · " + ModelsPage.FitCell(i.Fit).TrimStart('●', '◐', ' '), (Action)(() => use?.Invoke(i)))));
                 jobs.Children.Add(Rule(Columns("150 * 200 90", 12, Txt(job), name, Txt(state, 12, stateInk), change), new Thickness(0), 46));
             }
             var coder = chat != null ? Info(chat.Model) : null;
@@ -320,7 +320,8 @@ public sealed partial class MainWindow
             left.Children.Add(Across(8, Spot(Ink.Good), Caps(ModelsPage.StateLine(item.Job, speed.First), Ink.Good)));
             left.Children.Add(Txt(ModelsPage.Name(m), 24, strong: true));
             var publisher = ModelLadder.Repository(m)?.Split('/')[0];
-            left.Children.Add(Txt(string.Join(" · ", new[] { ModelLadder.Quant(m), publisher }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted, mono: true));
+            left.Children.Add(Txt(string.Join(" · ", new[] { ModelLadder.QuantLabel(m), publisher }.Where(x => !string.IsNullOrEmpty(x))), 12, Ink.Muted, mono: true));
+            if (ModelLadder.PrecisionWarning(m) is { } lowPrecision) left.Children.Add(Wrapped(lowPrecision, 12, Ink.Warn));
             var tags = Across(6);
             if (m.Architecture.Length > 0) tags.Children.Add(Tag(m.Architecture));
             if (ModelsPage.Shape(item.Declared?.Parameters, null) is { Length: > 0 } shape) tags.Children.Add(Tag(shape));
@@ -562,7 +563,7 @@ public sealed partial class MainWindow
                 {
                     var item = i; bool selected = librarySelected == i.Model.Path;
                     string second = i.Pick.CanPick ? string.Join(" · ", new[] { ModelLadder.Repository(i.Model)?.Split('/')[0] ?? (Managed(i.Model) ? "Mason download" : null), i.Model.Architecture, ModelsPage.Shape(i.Declared?.Parameters, null), i.Projector != null ? "+ picture reader" : null }.Where(x => !string.IsNullOrEmpty(x))) : i.Pick.Text;
-                    var name = Down(2, Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.Quant(i.Model) ?? "", 11, Ink.Muted, mono: true)), Txt(second, 12, i.Pick.CanPick ? Ink.Muted : Ink.Warn));
+                    var name = Down(2, Across(6, Txt(ModelsPage.Name(i.Model), 13, strong: true), Txt(ModelLadder.QuantLabel(i.Model) ?? "", 11, Ink.Muted, mono: true)), Txt(second, 12, i.Pick.CanPick ? Ink.Muted : Ink.Warn));
                     var (runs, bad) = ModelsPage.Runs(i.Record);
                     var live = LiveFor(i.Model);
                     UIElement action = live != null ? Txt(i.Model.Task == "Chat" ? "Loaded" : "In use", 12, Ink.Good)
@@ -589,7 +590,8 @@ public sealed partial class MainWindow
         UIElement Detail(ModelItem i, ModelItem[] all, bool managed)
         {
             var m = i.Model; var lines = Down(12);
-            lines.Children.Add(Down(2, Txt(ModelsPage.Name(m), 17, strong: true), Txt(ModelLadder.Quant(m) ?? m.Format, 12, Ink.Muted, mono: true)));
+            lines.Children.Add(Down(2, Txt(ModelsPage.Name(m), 17, strong: true), Txt(ModelLadder.QuantLabel(m) ?? m.Format, 12, Ink.Muted, mono: true)));
+            if (ModelLadder.PrecisionWarning(m) is { } lowPrecision) lines.Children.Add(Wrapped(lowPrecision, 12, Ink.Warn));
             var (right, wrong) = ModelsPage.Tools(i.Record);
             string sentence = i.Record is { Jobs.Coding.Runs: > 0 } r ? $"Finished {r.Jobs.Coding.Completed} of your {r.Jobs.Coding.Runs} coding runs" + (wrong > 0 ? $"; {wrong} tool calls went wrong." : ".")
                 : i.Specialty != null ? $"Its model card says it is for {i.Specialty}." : ModelsPage.Codes(i.Job) ? "Not used for coding on this PC yet." : ModelsPage.JobLabel(i.Job) + ".";

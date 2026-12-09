@@ -383,7 +383,7 @@ public sealed partial class MainWindow
             if(chat){var at=ModelMemory.Assess(profile,gpuSample,Context());sizeNote.Text="At "+ModelLadder.Label(Context())+" · "+ContextAdvice.Note(Context(),record,at.Estimated&&at.LowGiB is {} low?$"{low:0.0}–{at.HighGiB:0.0} GiB estimated":null);}
             suggestionRow.Visibility=!live&&chat?Visibility.Visible:Visibility.Collapsed;
             if(start!=null&&start.Content is string label&&label.StartsWith("Start & connect"))start.Content=StartLabel(model);
-            fitBasis.Text=(profile==null||!profile.ContextDeclared?"Model capacity unavailable. ":$"Model capacity: {profile.MaxContext:N0} tokens. ")+(profile?.Unknown??profile?.Basis??"Metadata unavailable")+". Based on metadata from the last scan and current driver readings. Estimates include runtime headroom, not model quality or speed. Other apps can change free memory before Start. GGUF prompt batch 256 / microbatch 128; one request at a time. Context includes prompt, reasoning and output. Restart the model to apply a different loaded window.";
+            fitBasis.Text=(profile==null||!profile.ContextDeclared?"Model capacity unavailable. ":$"Model capacity: {profile.MaxContext:N0} tokens. ")+(profile?.Unknown??profile?.Basis??"Metadata unavailable")+$". Based on metadata from the last scan and current driver readings. Estimates include runtime headroom, not model quality or speed. Other apps can change free memory before Start. GGUF prompt batch {ModelMemory.BatchTokens} / microbatch {ModelMemory.MicroBatchTokens(true)} on the GPU ({ModelMemory.MicroBatchTokens(false)} on the CPU); one request at a time. Context includes prompt, reasoning and output. Restart the model to apply a different loaded window.";
             if(applyRecommendation!=null){applyRecommendation.IsEnabled=!live&&aiOperation==null;}
         }
         string StartLabel(LocalModel? model)=>model?.Task=="Chat"?"Start & connect · "+ModelLadder.Label(Context()):"Start & connect";
@@ -793,7 +793,9 @@ public sealed partial class MainWindow
         // Checked at start and once a day (runtime-check.json); only the build Mason manages gets a notice.
         async Task RefreshLlamaNotice(bool force)
         {
-            try{var check=await Task.Run(()=>LlamaRuntime.CheckDaily(Store.Root,llama.Text,force,CancellationToken.None));SetLlamaNotice(LlamaRuntime.Notice(llamaBuild,check));}
+            // The path is read here, on the UI thread: a TextBox read from the worker crashed the app (RPC_E_WRONG_THREAD).
+            var llamaServerPath=llama.Text;
+            try{var check=await Task.Run(()=>LlamaRuntime.CheckDaily(Store.Root,llamaServerPath,force,CancellationToken.None));SetLlamaNotice(LlamaRuntime.Notice(llamaBuild,check));}
             catch(Exception e) when(e is IOException or UnauthorizedAccessException or OperationCanceledException){}
         }
         extraCaptures.Add(("models-llama-notice",()=>{Navigate("Models and connections");selectModelView?.Invoke(0);SetLlamaNotice(new(7240,7102,"Vulkan","b7240",new Uri("https://github.com/ggml-org/llama.cpp/releases/tag/b7240"),"vulkan"));ShowLlamaNotice();}));

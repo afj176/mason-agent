@@ -47,6 +47,66 @@ internal static class ModelLadderChecks
             "ladder labels read 16K, 40K and 128K");
         check(ModelLadder.Parse("16k") == 16384 && ModelLadder.Parse("16K") == 16384 && ModelLadder.Parse("16384") == 16384 && ModelLadder.Parse("cpu") == null,
             "a typed size accepts 16384, 16k or 16K");
+
+        // harness-speed §4: the larger prompt batch's compute buffer is in the estimate, from the listed vocabulary.
+        check(profile.WorkspaceBytes == .75 * GiB + ModelMemory.ComputeBufferBytes(152064, 3584) && profile.Basis.Contains("2048/1024"),
+            "without a token list the compute buffer of the 2048/1024 batch assumes a large vocabulary");
+        var listed = WriteFull(Path.Combine(folder, "ladder-vocab.gguf"), "qwen2", null, null, 32000, ("block_count", 28u), ("attention.head_count", 28u), ("attention.head_count_kv", 4u), ("embedding_length", 3584u), ("context_length", 32768u));
+        check(ModelMemory.Read(Gguf(listed)).WorkspaceBytes == .75 * GiB + ModelMemory.ComputeBufferBytes(32000, 3584) && ModelMemory.ComputeBufferBytes(32000, 3584) > .1 * GiB,
+            "the token list's length is the vocabulary in the compute buffer, and a 1024-token micro-batch adds real memory");
+
+        // harness-speed §4: the default is the largest step that fits, up to the declared maximum, at most 128K.
+        var roomy = new GpuSample(DateTimeOffset.Now, [new GpuReading("0", "NVIDIA GeForce RTX 5090", 5, 32768, 1024, 31 * 1024)], [], null, null);
+        var long7 = new ModelMemoryProfile(4.36 * GiB, 57344 / 4, .75 * GiB, 262144, "test");
+        check(ModelLadder.SuggestedMax == 131072 && ModelMemory.Recommend(long7, roomy) is (true, 131072, "Suggested: 128K on GPU · largest likely fit"),
+            "a model that fits at 256K is suggested 128K, the cap: " + ModelMemory.Recommend(long7, roomy).Text);
+        check(ModelMemory.Recommend(long7 with { MaxContext = 65536 }, roomy).Context == 65536 && ModelMemory.Recommend(long7 with { MaxContext = 40960 }, roomy).Context == 40960,
+            "the declared maximum bounds the suggestion (64K, or an odd 40K capacity)");
+        check(ModelMemory.Recommend(long7, sample).Context == 65536 && ModelLadder.Suggest([16384, 32768, 65536, 131072], t => t <= 65536) == (65536, true),
+            "with less free memory the largest step that still fits is suggested: " + ModelMemory.Recommend(long7, sample).Text);
+        check(ModelLadder.Suggest([16384, 32768, 131072, 262144], _ => null) == (16384, false) && ModelLadder.Suggest([4096, 8192], t => true) == (null, false),
+            "with no memory reading the agent minimum is suggested; sizes below 16K are never suggested by fit alone");
+
+        // harness-speed §4: llama-server batch flags and --cache-reuse.
+        var gpuArgs = ModelMemory.ChatBatchArguments(true);
+        var cpuArgs = ModelMemory.ChatBatchArguments(false);
+        string? After(string[] argv, string flag) => Array.IndexOf(argv, flag) is var i and >= 0 && i + 1 < argv.Length ? argv[i + 1] : null;
+        check(After(gpuArgs, "-b") == "2048" && After(gpuArgs, "-ub") == "1024" && After(gpuArgs, "--cache-reuse") == "256" && After(cpuArgs, "-b") == "2048" && After(cpuArgs, "-ub") == "512" && After(cpuArgs, "--cache-reuse") == "256",
+            "chat models start with -b 2048 -ub 1024 on the GPU, -ub 512 on the CPU, and --cache-reuse 256: " + string.Join(' ', gpuArgs));
+
+        // harness-speed §7: general.file_type and bits per weight from the header, no names.
+        var lowPath = WriteFull(Path.Combine(folder, "ladder-low.gguf"), "qwen2", 24u, 0, null, ("block_count", 28u));
+        long lowBytes = new FileInfo(lowPath).Length;
+        lowPath = WriteFull(lowPath, "qwen2", 24u, (ulong)Math.Round(lowBytes * 8 / 1.6), null, ("block_count", 28u));
+        var low = Gguf(lowPath);
+        check(GgufHeader.TryRead(lowPath) is { FileType: "IQ1_S" } header && header.Parameters == (long)Math.Round(lowBytes * 8 / 1.6),
+            "the header gives general.file_type in llama.cpp's words (24 → IQ1_S) and general.parameter_count");
+        check(ModelLadder.QuantLabel(low) == "IQ1_S · 1.6 bits/weight" && ModelLadder.PrecisionWarning(low) == "Very low precision: coding tool calls are often unreliable.",
+            "below 3 bits per weight the label reads \"IQ1_S · 1.6 bits/weight\" with the low precision line: " + ModelLadder.QuantLabel(low));
+        var fourPath = WriteFull(Path.Combine(folder, "ladder-Q4_K_M.gguf"), "qwen2", 15u, (ulong)Math.Round(lowBytes * 8 / 4.8), null, ("block_count", 28u));
+        var four = Gguf(fourPath) with { FileType = "Q4_K_M", Parameters = (long)Math.Round(new FileInfo(fourPath).Length * 8 / 4.8) };
+        check(ModelLadder.QuantLabel(four) == "Q4_K_M · 4.8 bits/weight" && ModelLadder.PrecisionWarning(four) == null && GgufHeader.FileTypeName(15) == "Q4_K_M" && GgufHeader.FileTypeName(99) == null,
+            "a 4.8 bits/weight file has no warning; the file name's quant label comes first");
+        var bare = Gguf(WriteFull(Path.Combine(folder, "ladder-bare.gguf"), "qwen2", null, null, null, ("block_count", 28u)));
+        check(ModelLadder.QuantLabel(bare) == null && ModelLadder.PrecisionWarning(bare) == null && GgufHeader.BitsPerWeight(100, null) == null,
+            "without a file type or parameter count nothing is claimed");
+    }
+
+    /// <summary>A GGUF v3 header like <see cref="Write"/>, plus optional general.file_type, general.parameter_count and a
+    /// tokenizer.ggml.tokens list of <paramref name="tokens"/> strings.</summary>
+    static string WriteFull(string path, string architecture, uint? fileType, ulong? parameters, int? tokens, params (string Key, uint Value)[] keys)
+    {
+        using var output = new BinaryWriter(File.Create(path), Encoding.UTF8);
+        void Text(string value) { var bytes = Encoding.UTF8.GetBytes(value); output.Write((ulong)bytes.Length); output.Write(bytes); }
+        output.Write(0x46554747u); output.Write(3u); output.Write(1ul);
+        output.Write((ulong)(keys.Length + 1 + (fileType != null ? 1 : 0) + (parameters != null ? 1 : 0) + (tokens != null ? 1 : 0)));
+        Text("general.architecture"); output.Write(8u); Text(architecture);
+        if (fileType is { } type) { Text("general.file_type"); output.Write(4u); output.Write(type); }
+        if (parameters is { } count) { Text("general.parameter_count"); output.Write(10u); output.Write(count); }
+        foreach (var (key, value) in keys) { Text(architecture + "." + key); output.Write(4u); output.Write(value); }
+        if (tokens is { } n) { Text("tokenizer.ggml.tokens"); output.Write(9u); output.Write(8u); output.Write((ulong)n); for (int i = 0; i < n; i++) Text("t" + i); }
+        output.Write(new byte[4096]);
+        return path;
     }
 
     /// <summary>A GGUF v3 header with general.architecture and ARCH.* uint32 keys, followed by 4 KiB of padding.</summary>
