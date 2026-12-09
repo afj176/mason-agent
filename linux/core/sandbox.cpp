@@ -376,10 +376,33 @@ std::vector<std::string> arguments(const Policy& policy) {
     } else if (home_usable && !policy.overlay_upper.empty()) {
         args.insert(args.end(), {"--overlay-src", home, "--overlay", policy.overlay_upper, policy.overlay_work, home});
     }
-    // §4 credentials and Mason's own data.
-    auto mask = [&](const std::string& target) {
+    // §1 where commands write: the project, the cache root and the project's own writable folders. They come before
+    // every mask below, because bwrap applies mounts in order: a writable root bound later would show a hidden path
+    // inside it again (Mason's data folder under $XDG_CACHE_HOME, a secret inside an allowed folder).
+    args.insert(args.end(), {"--bind", policy.workspace, policy.workspace});
+    auto real = [&](const std::string& path) {
+        const fs::path resolved = fs::weakly_canonical(path, failure);
+        const std::string out = failure ? path : normal(resolved.string());
+        failure.clear();
+        return out;
+    };
+    if (!policy.cache.empty() && policy.cache != "/" && !inside(home, policy.cache) && !inside(home, real(policy.cache))) {
+        fs::create_directories(policy.cache, failure);
+        if (is_dir(policy.cache)) args.insert(args.end(), {"--bind", policy.cache, policy.cache});
+    }
+    for (const std::string& folder : policy.project.writable) {
+        if (is_dir(folder) && !refused_folder(folder, home) && !refused_folder(real(folder), home)) args.insert(args.end(), {"--bind", folder, folder});
+    }
+    // §4 credentials and Mason's own data, by the name given and by the real path a link leads to.
+    auto mask_one = [&](const std::string& target) {
         if (is_dir(target)) args.insert(args.end(), {"--tmpfs", target});
         else if (fs::exists(target, failure)) args.insert(args.end(), {"--ro-bind", "/dev/null", target});
+        failure.clear();
+    };
+    auto mask = [&](const std::string& target) {
+        mask_one(target);
+        const std::string resolved = real(target);
+        if (resolved != target && !inside(resolved, policy.workspace) && !inside(policy.workspace, resolved)) mask_one(resolved);
     };
     if (home_usable && !policy.project.hide_home) {
         for (const std::string& secret : secret_paths()) {
@@ -393,17 +416,10 @@ std::vector<std::string> arguments(const Policy& policy) {
     if (settings != policy.data_folder) data.push_back(settings);
     for (const std::string& folder : data) {
         if (folder.empty() || inside(folder, policy.workspace)) continue;
-        if (policy.project.hide_home && inside(folder, home)) continue;
-        if (!starts_with(folder, "/tmp/") && folder != "/tmp") mask(folder);
-    }
-    // §1 where commands write: the project, the cache root and the project's own writable folders.
-    args.insert(args.end(), {"--bind", policy.workspace, policy.workspace});
-    if (!policy.cache.empty()) {
-        fs::create_directories(policy.cache, failure);
-        if (is_dir(policy.cache)) args.insert(args.end(), {"--bind", policy.cache, policy.cache});
-    }
-    for (const std::string& folder : policy.project.writable) {
-        if (is_dir(folder) && !refused_folder(folder, home)) args.insert(args.end(), {"--bind", folder, folder});
+        // Under the private /tmp or a hidden home it is already out of sight, unless a writable root brought it back.
+        const bool unseen = folder == "/tmp" || ((starts_with(folder, "/tmp/") || (policy.project.hide_home && inside(folder, home))) &&
+                                                 !inside(folder, policy.cache) && std::none_of(policy.project.writable.begin(), policy.project.writable.end(), [&](const std::string& root) { return inside(folder, root); }));
+        if (!unseen) mask(folder);
     }
     // §3 protected paths in the project are read-only (a missing one has a placeholder for the run).
     for (const std::string& name : protected_paths()) {

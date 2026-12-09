@@ -9132,6 +9132,71 @@ static void test_sandbox_escapes() {
         fs::remove(visible);
     }
 
+    // §4 a hidden path inside a writable root stays hidden: bwrap mounts in order, so a root bound after a mask would
+    // show it again. Mason's data folder under $XDG_CACHE_HOME and under /tmp, a project's hidden file inside a folder
+    // it may write, and a secret folder reached through a link.
+    {
+        const std::string tag = new_id().substr(0, 6);
+        const char* old_data = std::getenv("MASON_DATA_HOME");
+        const char* old_cache = std::getenv("XDG_CACHE_HOME");
+        const std::string kept_data = old_data ? old_data : "", kept_cache = old_cache ? old_cache : "";
+        auto sealed = [&](const fs::path& data, const std::string& place) {
+            fs::create_directories(data);
+            std::ofstream(data / "sessions.json") << "mason-private";
+            ::setenv("MASON_DATA_HOME", data.c_str(), 1);
+            const CommandResult looked = ran("cat " + shell::quote((data / "sessions.json").string()) + "; echo x > " + shell::quote((data / "planted").string()));
+            const CommandResult listed = ran("ls -A " + shell::quote(data.string()) + " 2>/dev/null");
+            CHECK(looked.output.find("mason-private") == std::string::npos && listed.output.find("sessions.json") == std::string::npos && !fs::exists(data / "planted"));
+            if (looked.output.find("mason-private") != std::string::npos || fs::exists(data / "planted")) std::cerr << "  Mason's data folder " << place << " was reachable: " << looked.output << "\n";
+        };
+        // Inside the cache root.
+        const fs::path cache = fs::path(home) / (".mason-escape-xdg-" + tag);
+        ::setenv("XDG_CACHE_HOME", cache.c_str(), 1);
+        sealed(cache / "MasonAgent", "inside $XDG_CACHE_HOME");
+        // Inside /tmp, with the cache root there too so a bind brings /tmp folders back.
+        const fs::path tmp_cache = fs::temp_directory_path() / ("mason-escape-tmp-" + tag);
+        ::setenv("XDG_CACHE_HOME", tmp_cache.c_str(), 1);
+        sealed(tmp_cache / "MasonAgent", "inside /tmp under the cache root");
+        sealed(fs::temp_directory_path() / ("mason-escape-data-" + tag), "inside /tmp");
+        // Inside the cache root reached through a link.
+        const fs::path linked = fs::path(home) / (".mason-escape-link-" + tag);
+        std::error_code ignored;
+        fs::create_directory_symlink(cache, linked, ignored);
+        ::setenv("XDG_CACHE_HOME", linked.c_str(), 1);
+        sealed(linked / "MasonAgent", "inside a linked $XDG_CACHE_HOME");
+        if (kept_data.empty()) ::unsetenv("MASON_DATA_HOME"); else ::setenv("MASON_DATA_HOME", kept_data.c_str(), 1);
+        if (kept_cache.empty()) ::unsetenv("XDG_CACHE_HOME"); else ::setenv("XDG_CACHE_HOME", kept_cache.c_str(), 1);
+        fs::remove(linked, ignored);
+        fs::remove_all(cache, ignored);
+        fs::remove_all(tmp_cache, ignored);
+        fs::remove_all(fs::temp_directory_path() / ("mason-escape-data-" + tag), ignored);
+
+        // A project's hidden file inside a folder the project may write.
+        const fs::path tool = fs::path(home) / (".mason-escape-root-" + tag);
+        fs::create_directories(tool);
+        std::ofstream(tool / "token.env") << "root-secret";
+        sandbox::allow_write(box.home, root, tool.string());
+        sandbox::deny_read(box.home, root, (tool / "token.env").string());
+        const CommandResult inside_root = ran("cat " + shell::quote((tool / "token.env").string()) + "; echo ok > " + shell::quote((tool / "other").string()));
+        CHECK(inside_root.output.find("root-secret") == std::string::npos && fs::exists(tool / "other"));
+        sandbox::forget_deny_read(box.home, root, (tool / "token.env").string());
+        sandbox::forget_write(box.home, root, tool.string());
+        fs::remove_all(tool, ignored);
+
+        // A secret folder that is a link: hidden by its name and by where it leads.
+        const fs::path ssh = fs::path(home) / ".ssh";
+        if (!fs::exists(fs::symlink_status(ssh))) {
+            const fs::path real_keys = fs::path(home) / (".mason-escape-keys-" + tag);
+            fs::create_directories(real_keys);
+            std::ofstream(real_keys / "id_test") << "key-secret";
+            fs::create_directory_symlink(real_keys, ssh, ignored);
+            const CommandResult keys = ran("cat ~/.ssh/id_test; cat " + shell::quote((real_keys / "id_test").string()));
+            CHECK(!ignored && keys.output.find("key-secret") == std::string::npos);
+            fs::remove(ssh, ignored);
+            fs::remove_all(real_keys, ignored);
+        }
+    }
+
     // §5 environment secrets.
     {
         ::setenv("MASON_ESCAPE_TOKEN", "token-value", 1);
