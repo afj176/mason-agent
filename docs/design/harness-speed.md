@@ -155,7 +155,25 @@ sessions and internal host actions, but offers only these to the model.
 
 ## 9. Speed across the app
 
-Findings from the bottleneck hunts are listed per platform in the PR, each with a measured or cited cause.
+The bottleneck hunts found the same costs on all three platforms. Windows numbers are measured with a fake instant
+model; macOS and Linux are from reading the code.
+
+- **Language checks after edits:** each write starts a cold checker process. On Windows this costs 0.4–1.3 s per
+  write. Keep one checker per workspace across requests and send it only the changed file. Run it while the next model
+  call starts, and attach its findings to the next tool result.
+- **Repository map and project snapshot:** these are rebuilt per write or per request (0.5–0.7 s per refresh on a
+  250-file project, 1–6 s at request start). Build them once per request, and keep the index per workspace across
+  runs, keyed by modification time and size.
+- **Session saves:** use compact JSON, and write in the background so that only the newest copy is written. Use a
+  small session index for the sidebar and the CLI, and load a full session only when it is opened.
+- **Model start:** check readiness every 75–100 ms, not 500–750 ms. Use a fast check for whether a port is listening
+  (a closed localhost port on Windows costs 2 s per connect). An already-running server gets `/health` only, with no
+  test reply. Cache runtime `--version` and device lists, and read the GPU off the start path.
+- **CLI start:** show the prompt first and find the model in the background.
+- **Request labels:** every model request carries its purpose (`X-Mason-Purpose: step|digest|plan|measure|review|test`)
+  so that the server log shows who sent it.
+- **UI timers and the transcript:** no full-session parsing on timers or on window focus (check the modification time
+  first, and parse off the UI thread). Show only the tail of open thinking. Cache rendered blocks for finished turns.
 
 ## 10. Windows crash
 
