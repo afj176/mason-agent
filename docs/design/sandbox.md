@@ -30,7 +30,7 @@ An allowed folder or host is remembered for the project, listed in Settings with
 
 ## 3. What commands may not change, even inside the project
 
-Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. Git commits, branches and fetches into `.git` otherwise work.
+Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. Git commits, branches and fetches into `.git` otherwise work.
 
 ## 4. What commands may not read
 
@@ -38,7 +38,7 @@ Credential folders and files in the home folder (SSH, cloud, GPG, Docker, Kubern
 
 ## 5. Environment
 
-Commands get the user's environment minus secrets: any variable whose name contains KEY, SECRET, TOKEN, PASSWORD, CREDENTIAL, AUTH or SESSION (any case), and agent sockets (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`). A project can pass a named variable through, remembered like the other choices.
+Commands get the user's environment minus secrets: any variable with a name part (split on `_`, any case) of KEY, APIKEY, SECRET, TOKEN, PASSWORD, PASSWD, PASS, CREDENTIAL, CREDENTIALS, AUTH or SESSION, so `GITHUB_TOKEN` and `AWS_SECRET_ACCESS_KEY` go but `GIT_AUTHOR_NAME` and `KEYBOARD` stay, and agent sockets (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`). A project can pass a named variable through, remembered like the other choices.
 
 ## 6. Escapes closed
 
@@ -52,7 +52,7 @@ Off by default. When on, every program reaches the internet through Mason's rela
 
 ## 8. Limits
 
-Every command has a timeout (default 120 s, the model may ask for longer up to 10 min) and a process-count limit; the whole process tree is killed at the end.
+Every command has a timeout (default 120 s, the model may ask for longer up to 10 min) and a process-count limit; the whole process tree is killed at the end, including processes that started their own session or process group (Windows job object, Linux PID namespace, macOS tracked by descendant PIDs).
 
 ## 9. Speed
 
