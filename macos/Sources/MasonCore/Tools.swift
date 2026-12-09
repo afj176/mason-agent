@@ -437,8 +437,8 @@ extension Agent {
             tools.append(ToolSpec(name: "poll_job", description: "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                                   parameters: schema(["id": text, "wait_ms": ["type": "integer", "minimum": 0, "maximum": 10000]], required: ["id", "wait_ms"])))
             tools.append(ToolSpec(name: "stop_job", description: "Stop a job and return its output.", parameters: schema(["id": text], required: ["id"])))
-            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit." + StepOut.fields,
-                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
+            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit unless timeout_seconds asks for up to 600." + StepOut.fields,
+                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text, "timeout_seconds": Shell.timeoutProperty] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
                                                      required: ["program", "arguments", "directory"])))
             tools.append(ToolSpec(name: "start_terminal", description: "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
@@ -654,6 +654,7 @@ extension Agent {
             // run_command's outside_sandbox and reason come together or not at all (StepOut).
             let outside = call.name == "run_command" && StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
             let confined = sandboxed && !outside
+            let limit = call.name == "run_workflow" ? Shell.defaultTimeout : Shell.timeout(arguments)
             if call.name == "run_workflow" {
                 guard let name = text("name"), let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(text("name") ?? "") in mason.workflows.json.") }
                 command = ProjectWorkflows.commandLine(workflow); title = "Run the workflow \(name): \(command)"; subject = "workflow " + name
@@ -676,7 +677,7 @@ extension Agent {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
-                let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: 120 seconds.")
+                let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
                 if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
@@ -691,7 +692,7 @@ extension Agent {
             var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
             var sandboxNote: String?, ranOutside = false
-            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, network: through) }
+            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: home) }
             catch {
                 // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                 guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -700,7 +701,7 @@ extension Agent {
                     if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                     throw error
                 }
-                let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, session: &session)
+                let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, timeout: limit, session: &session)
                 // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
                 if answer == nil {
                     _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
@@ -714,7 +715,7 @@ extension Agent {
             }
             // A failure the sandbox caused is put to the user at once, instead of to the model.
             if confined, sandboxNote == nil, result.exitCode != 0 || result.timedOut,
-               let answer = try await resolveSandboxBlock(command, output: result.output, workspace: workspace, session: &session) {
+               let answer = try await resolveSandboxBlock(command, output: result.output, result: result, workspace: workspace, timeout: limit, session: &session) {
                 if let rerun = answer.result { result = rerun; ranOutside = answer.outside }
                 sandboxNote = answer.note
             }

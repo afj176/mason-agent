@@ -101,9 +101,13 @@ struct ToolsPane: View {
     @State private var internet = "ask"
     @State private var projectHosts: [String] = []
     @State private var chatHosts: [String] = []
+    @State private var sandbox = ProjectSandbox()
+    @State private var blockHomeReads = false
 
     var home: URL { model.store?.folder.deletingLastPathComponent() ?? DataHome.url }
     var workspace: Workspace? { model.session.flatMap { try? Workspace(path: $0.workspace) } }
+    /// The project the sandbox choices belong to: a worktree session's project, not the worktree.
+    var project: String? { model.session?.listedProject }
 
     var body: some View {
         Form {
@@ -155,6 +159,48 @@ struct ToolsPane: View {
             } footer: {
                 Text(NetworkSettings.note + " The setting for this computer; a session can choose its own with /network.")
             }
+            Section {
+                Toggle(isOn: Binding(get: { sandbox.localServers }, set: { on in changeSandbox { $0.localServers = on } })) {
+                    Text("Local servers")
+                    Text("Commands may listen on this computer, and other commands and the browser may reach them")
+                }
+                .disabled(project == nil)
+                Toggle(isOn: Binding(get: { blockHomeReads }, set: { setBlockHomeReads($0) })) {
+                    Text("Block reading outside the project")
+                    Text("Commands see only the project, the folders they may write and the system")
+                }
+                if project != nil && sandbox.writable.isEmpty && sandbox.unreadable.isEmpty && sandbox.environment.isEmpty {
+                    Text("No other folders are writable.").foregroundStyle(.secondary)
+                }
+                ForEach(sandbox.writable, id: \.self) { folder in
+                    LabeledContent {
+                        Button("Remove") { forgetSandbox(folder) }
+                    } label: {
+                        Text(SandboxPaths.shown(folder))
+                        Text("Writable in this project")
+                    }
+                }
+                ForEach(sandbox.unreadable, id: \.self) { path in
+                    LabeledContent {
+                        Button("Remove") { forgetSandbox(path) }
+                    } label: {
+                        Text(SandboxPaths.shown(path))
+                        Text("Hidden from this project's commands")
+                    }
+                }
+                ForEach(sandbox.environment, id: \.self) { name in
+                    LabeledContent {
+                        Button("Remove") { forgetSandbox(name) }
+                    } label: {
+                        Text(name)
+                        Text("Passed to this project's commands")
+                    }
+                }
+            } header: {
+                Text("Sandbox")
+            } footer: {
+                Text("Commands in Auto write the project, the temporary folder and ~/Library/Caches. A folder you allow when a command is blocked is listed here; /sandbox adds and removes them.")
+            }
         }
         .formStyle(.grouped)
         .onAppear(perform: load)
@@ -189,6 +235,27 @@ struct ToolsPane: View {
         internet = NetworkSettings.mode(home: home)
         projectHosts = model.session.map { NetworkSettings.alwaysAllowed(home: home, workspace: $0.workspace).sorted() } ?? []
         chatHosts = NetworkSettings.chatHosts(home: home)
+        sandbox = project.map { SandboxSettings.project(home: home, workspace: $0) } ?? ProjectSandbox()
+        blockHomeReads = SandboxSettings.blockHomeReads(home: home)
+    }
+
+    func changeSandbox(_ change: (inout ProjectSandbox) -> Void) {
+        guard let project else { return }
+        var choices = SandboxSettings.project(home: home, workspace: project)
+        change(&choices)
+        do { try SandboxSettings.save(choices, home: home, workspace: project) } catch { model.notice = model.describe(error) }
+        load()
+    }
+
+    func forgetSandbox(_ entry: String) {
+        guard let project else { return }
+        do { try SandboxSettings.forget(entry, home: home, workspace: project) } catch { model.notice = model.describe(error) }
+        load()
+    }
+
+    func setBlockHomeReads(_ on: Bool) {
+        do { try SandboxSettings.setBlockHomeReads(on, home: home) } catch { model.notice = model.describe(error) }
+        load()
     }
 
     func change(_ tool: ToolCatalogue.Entry, _ on: Bool) {

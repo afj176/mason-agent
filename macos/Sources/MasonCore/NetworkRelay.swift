@@ -1,13 +1,14 @@
 import Foundation
 
 /// In Auto, commands have no network. With "ask when needed" on, the sandbox may reach one thing: a relay Mason runs
-/// on this computer. The relay only tunnels HTTPS (CONNECT to port 443) to a public, named host, and only after the
-/// user has allowed that host for the request. A command cannot use it to reach this computer or the local network.
+/// on this computer, set as every command's proxy (docs/design/sandbox.md §7). The relay tunnels (CONNECT) or forwards
+/// plain HTTP to a public, named host, and only after the user has allowed that host and port. A command cannot use
+/// it to reach this computer or the local network.
 public enum NetworkPolicy {
-    /// The destination as it will be asked about: a DNS name, lowercased. Anything but HTTPS to a public name is refused.
+    /// The destination as it will be asked about: a DNS name, lowercased. Anything but a public name is refused.
     public static func host(_ value: String, port: Int) throws -> String {
-        guard port == 443, (3...253).contains(value.utf8.count), value == value.trimmingCharacters(in: .whitespaces), !value.hasSuffix("."), !value.contains(":") else {
-            throw MasonError("Only HTTPS (port 443) to a named host is relayed.")
+        guard (1...65535).contains(port), (3...253).contains(value.utf8.count), value == value.trimmingCharacters(in: .whitespaces), !value.hasSuffix("."), !value.contains(":") else {
+            throw MasonError("Only a named host and a port from 1 to 65535 are relayed.")
         }
         let name = value.lowercased()
         let labels = name.split(separator: ".", omittingEmptySubsequences: false)
@@ -20,6 +21,9 @@ public enum NetworkPolicy {
         }
         return name
     }
+
+    /// What an approval names: the host alone for HTTPS on 443 (as saved rules always have), host:port otherwise.
+    public static func subject(_ host: String, port: Int) -> String { port == 443 ? host : host + ":\(port)" }
 
     /// True for an address on the public internet: not this computer, a private network, a link-local, shared,
     /// documentation, benchmark or multicast range, nor an IPv6 form that carries one of those inside it.
@@ -193,7 +197,7 @@ public enum NetworkSettings {
         }
         let computer = mode(home: home)
         return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
-            "\nOnly HTTPS to public hosts is reachable: not this computer, not your local network, not plain HTTP."
+            "\nOnly public hosts are reachable, each host and port asked once: not this computer, not your local network (see /sandbox local)."
     }
 }
 
@@ -235,10 +239,13 @@ public final class NetworkRelay: @unchecked Sendable {
     /// What the relay let through and what it refused, in order.
     public var receipts: [String] { lock.lock(); defer { lock.unlock() }; return log }
 
-    /// What a command needs in its environment to use the relay.
+    /// What a command needs in its environment to use the relay: every proxy variable, in both spellings, so any
+    /// program that honours one goes through it.
     public var environment: [String: String] {
         let proxy = "http://127.0.0.1:\(port)"
-        return ["HTTPS_PROXY": proxy, "https_proxy": proxy, "npm_config_https_proxy": proxy, "NO_PROXY": "", "no_proxy": ""]
+        var all = ["npm_config_https_proxy": proxy, "npm_config_proxy": proxy, "NO_PROXY": "", "no_proxy": ""]
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] { all[name] = proxy; all[name.lowercased()] = proxy }
+        return all
     }
 
     public func stop() {
@@ -265,7 +272,7 @@ public final class NetworkRelay: @unchecked Sendable {
         }
     }
 
-    /// One question at a time, and one answer for each host while this relay lives.
+    /// One question at a time, and one answer for each host and port while this relay lives.
     private func allowed(_ host: String) -> Bool {
         asking.lock(); defer { asking.unlock() }
         lock.lock(); let earlier = decided[host]; lock.unlock()
@@ -289,33 +296,44 @@ public final class NetworkRelay: @unchecked Sendable {
         func refuse(_ status: String, _ reason: String) {
             NetworkRelay.send(client, Array("HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: \(reason.utf8.count + 1)\r\n\r\n\(reason)\n".utf8))
         }
-        // Anything a client sent after the request's head already belongs to the tunnel.
+        // Anything a client sent after the request's head already belongs to the tunnel (or the request's body).
         let end = NetworkRelay.headEnd(head) ?? head.count
         let early = Array(head[end...])
-        let words = (String(decoding: head[..<end], as: UTF8.self).components(separatedBy: "\r\n").first ?? "").split(separator: " ")
-        guard NetworkRelay.ends(head), words.count == 3, words[0] == "CONNECT", let colon = words[1].lastIndex(of: ":"), let wanted = Int(words[1][words[1].index(after: colon)...]) else {
-            record("refused: a request that was not an HTTPS tunnel")
-            return refuse("405 Method Not Allowed", "Mason relays only HTTPS, through CONNECT to port 443.")
+        let headText = String(decoding: head[..<end], as: UTF8.self)
+        let words = (headText.components(separatedBy: "\r\n").first ?? "").split(separator: " ").map(String.init)
+        guard NetworkRelay.ends(head), let wanted = NetworkRelay.destination(words) else {
+            record("refused: a request that was not a proxy request")
+            return refuse("405 Method Not Allowed", "Mason relays CONNECT tunnels and plain HTTP requests to named hosts.")
         }
         let name: String
-        do { name = try NetworkPolicy.host(String(words[1][..<colon]), port: wanted) }
+        do { name = try NetworkPolicy.host(wanted.host, port: wanted.port) }
         catch {
-            record("refused: \(words[1])")
+            record("refused: \(wanted.host):\(wanted.port)")
             return refuse("403 Forbidden", (error as? MasonError)?.description ?? "Refused.")
         }
-        guard allowed(name) else {
-            record("denied by you: \(name)")
-            return refuse("403 Forbidden", "The user did not allow \(name).")
+        let subject = NetworkPolicy.subject(name, port: wanted.port)
+        guard allowed(subject) else {
+            record("denied by you: \(subject)")
+            return refuse("403 Forbidden", "The user did not allow \(subject).")
         }
         // The name is looked up here, outside the sandbox, and only a public address is connected to.
-        guard let target = resolve(name).first(where: { !publicOnly || NetworkPolicy.isPublic($0.bytes) }), let upstream = NetworkRelay.connected(to: target) else {
-            record("allowed but unreachable: \(name)")
-            return refuse("502 Bad Gateway", "\(name) could not be reached at a public address.")
+        guard let found = resolve(name).first(where: { !publicOnly || NetworkPolicy.isPublic($0.bytes) }),
+              let upstream = NetworkRelay.connected(to: (found.bytes, found.port == 0 ? wanted.port : found.port)) else {
+            record("allowed but unreachable: \(subject)")
+            return refuse("502 Bad Gateway", "\(subject) could not be reached at a public address.")
         }
         defer { close(upstream) }
-        NetworkRelay.send(client, Array("HTTP/1.1 200 Connection established\r\n\r\n".utf8))
-        var moved = early.count
-        if !early.isEmpty, !NetworkRelay.send(upstream, early) { return }
+        var moved = 0
+        if words[0] == "CONNECT" {
+            NetworkRelay.send(client, Array("HTTP/1.1 200 Connection established\r\n\r\n".utf8))
+            if !early.isEmpty, !NetworkRelay.send(upstream, early) { return }
+        } else {
+            // Plain HTTP: the request goes on with its path alone, the way the server expects it.
+            var lines = headText.components(separatedBy: "\r\n")
+            lines[0] = words[0] + " " + wanted.path + " " + words[2]
+            if !NetworkRelay.send(upstream, Array(lines.joined(separator: "\r\n").utf8) + early) { return }
+        }
+        moved = early.count
         var fds = [pollfd(fd: client, events: Int16(POLLIN), revents: 0), pollfd(fd: upstream, events: Int16(POLLIN), revents: 0)]
         var chunk = [UInt8](repeating: 0, count: 32 * 1024)
         pumping: while moved < 4 * 1024 * 1024 * 1024 {
@@ -327,7 +345,27 @@ public final class NetworkRelay: @unchecked Sendable {
                 moved += count
             }
         }
-        record("allowed: \(name), \(moved) bytes")
+        record("allowed: \(subject), \(moved) bytes")
+    }
+
+    /// Where a proxy request goes: CONNECT host:port, or an absolute http:// URL (port 80 unless it names one).
+    static func destination(_ words: [String]) -> (host: String, port: Int, path: String)? {
+        guard words.count == 3, words[2].hasPrefix("HTTP/1.") else { return nil }
+        if words[0] == "CONNECT" {
+            guard let colon = words[1].lastIndex(of: ":"), let port = Int(words[1][words[1].index(after: colon)...]) else { return nil }
+            return (String(words[1][..<colon]), port, "")
+        }
+        guard words[0].allSatisfy({ $0.isASCII && $0.isUppercase }), words[1].lowercased().hasPrefix("http://") else { return nil }
+        let rest = words[1].dropFirst("http://".count)
+        let authority = rest.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+        var path = String(rest.dropFirst(authority.count))
+        if path.isEmpty || !path.hasPrefix("/") { path = "/" + path }
+        guard !authority.contains("@") else { return nil }
+        if let colon = authority.lastIndex(of: ":") {
+            guard let port = Int(authority[authority.index(after: colon)...]) else { return nil }
+            return (String(authority[..<colon]), port, path)
+        }
+        return (String(authority), 80, path)
     }
 
     // MARK: sockets
@@ -381,15 +419,15 @@ public final class NetworkRelay: @unchecked Sendable {
         hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
         #endif
         var found: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, "443", &hints, &found) == 0 else { return [] }
+        guard getaddrinfo(host, nil, &hints, &found) == 0 else { return [] }
         defer { freeaddrinfo(found) }
         var addresses: [Address] = []
         var next = found
         while let entry = next {
             if entry.pointee.ai_family == AF_INET, let raw = entry.pointee.ai_addr {
-                addresses.append((raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } }, 443))
+                addresses.append((raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin_addr) { Array($0) } }, 0))
             } else if entry.pointee.ai_family == AF_INET6, let raw = entry.pointee.ai_addr {
-                addresses.append((raw.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) } }, 443))
+                addresses.append((raw.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { withUnsafeBytes(of: $0.pointee.sin6_addr) { Array($0) } }, 0))
             }
             next = entry.pointee.ai_next
         }

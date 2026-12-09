@@ -25,6 +25,7 @@ extension AppModel {
         guard let session, let workspace = try? Workspace(path: session.workspace) else { throw MasonError("Open a project first.") }
         switch name {
         case "/policy": return (try Policies.command(rest, workspace: workspace, home: home), nil)
+        case "/sandbox": return (try SandboxSettings.command(rest, workspace: session.listedProject, home: home), nil)
         case "/notes": return (try ProjectNotes.command(rest, workspace: workspace, home: home), nil)
         case "/experiment": return (try await Experiments.command(rest, workspace: workspace, home: home), nil)
         case "/deliver": return try await Delivery.command(rest, workspace: workspace, receipt: session.passedReceipt, home: home)

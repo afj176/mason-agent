@@ -56,10 +56,17 @@ public enum StepOut {
 }
 
 /// The harness, not the model, notices when the Auto sandbox made a command fail, and asks the user right away, the
-/// way Codex does (docs/design/harness-speed.md §6): run it once outside the sandbox, allow internet, or keep it blocked.
+/// way Codex does (docs/design/sandbox.md §2): the sandbox's own refusal log names the exact path, host or service;
+/// the command's output is read only when the log said nothing. The question offers only the choices that apply.
 public enum SandboxBlock: Equatable {
     case internet(host: String?)
     case sandbox(line: String)
+    /// A write outside the writable folders; `folder` is the nearest sensible one to allow, nil when none is.
+    case write(path: String, folder: String?)
+    /// A read of a hidden path: credentials, Mason's data, or a path the project hid.
+    case read(path: String)
+    /// Opening an app, sending Apple Events or asking launchd: never allowed inside the sandbox.
+    case launch(what: String)
 
     static let internetSigns = ["Unable to load the service index", "ENOTFOUND", "EAI_AGAIN", "Failed to establish a new connection",
                                 "Could not resolve host", "Temporary failure in name resolution", "No such host is known", "Network is unreachable",
@@ -70,9 +77,31 @@ public enum SandboxBlock: Equatable {
     public static let allowInternet = "Allow internet for this project"
     public static let keepBlocked = "Keep blocked"
     public static let keptNote = "The user kept this blocked."
+    public static func allowWriting(_ folder: String) -> String { "Allow writing to \(SandboxPaths.shown(folder)) for this project" }
+    public static func allowHost(_ host: String) -> String { "Allow \(host) for this project" }
+
+    /// What the sandbox's own refusals say, most useful first: a write (a folder may be offered), the network, a
+    /// launch, a hidden read, any other refusal. Nil when there were none.
+    public static func from(_ denials: [SandboxDenial], workspace: String, host: String? = nil, data: String = DataHome.url.path) -> SandboxBlock? {
+        if let write = denials.first(where: { $0.operation.hasPrefix("file-write") || $0.operation == "file-link" }) {
+            let path = write.target
+            if SandboxPaths.within(path, workspace) || SandboxPaths.within(path, "/private" + workspace) {
+                return .sandbox(line: "\(write.process) may not change \(path): commands may not change this part of the project")
+            }
+            return .write(path: path, folder: write.operation == "file-link" ? nil : SandboxPaths.folder(for: path, workspace: workspace, data: data))
+        }
+        if denials.contains(where: { $0.operation.hasPrefix("network") || $0.operation == "system-socket" }) { return .internet(host: host) }
+        if let launch = denials.first(where: { ["process-exec", "process-exec*", "lsopen", "appleevent-send"].contains($0.operation) }) {
+            return .launch(what: launch.operation == "appleevent-send" ? "sending Apple Events" : launch.operation == "lsopen" ? "opening an app" : launch.target)
+        }
+        if let read = denials.first(where: { $0.operation.hasPrefix("file-read") }) { return .read(path: read.target) }
+        if let other = denials.first { return .sandbox(line: "\(other.process): \(other.operation) \(other.target)") }
+        return nil
+    }
 
     /// What a failed sandboxed command's output says about the sandbox, or nil when nothing points at it. A write
-    /// refused inside the project is the project's own business, not the sandbox's.
+    /// refused inside the project is the project's own business, not the sandbox's. Used only when the sandbox's log
+    /// named nothing.
     public static func detect(_ output: String, workspace: String) -> SandboxBlock? {
         let lines = output.split(whereSeparator: \.isNewline).map(String.init)
         if let line = lines.first(where: { line in internetSigns.contains { line.localizedCaseInsensitiveContains($0) } }) {
@@ -88,6 +117,15 @@ public enum SandboxBlock: Equatable {
         return nil
     }
 
+    /// The block a failed run shows: the refusal log first, the output's words as the fallback.
+    public static func find(_ result: CommandResult?, output: String, workspace: String, data: String = DataHome.url.path) -> SandboxBlock? {
+        let fromText = detect(output, workspace: workspace)
+        var host: String?
+        if case .internet(let named)? = fromText { host = named }
+        if let result, let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data) { return found }
+        return fromText
+    }
+
     /// The first host a failure names: a URL's host, or the word after "resolve host".
     static func host(in text: String) -> String? {
         if let match = Rx.matches(#"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})"#, in: text).first, match.count > 1 { return match[1] }
@@ -95,21 +133,34 @@ public enum SandboxBlock: Equatable {
         return nil
     }
 
-    /// The question: its title, what happened in one line, and the choices. Allow internet is offered only when it
-    /// would change something: for a network failure while the session's commands have no internet.
+    /// The question: its title, what happened in one line, and only the choices that would change something.
+    /// Allowing a host or the internet is offered for a network failure while the session's commands have no
+    /// internet; allowing a folder for a write outside the writable folders that has a sensible folder.
     public func question(command: String, internetOff: Bool) -> ApprovalRequest {
         let shown = command.count > 80 ? String(command.prefix(80)) + "…" : command
+        let request: (String, String) -> ApprovalRequest = { ApprovalRequest(tool: "sandbox", title: $0, detail: $1, subject: command) }
         switch self {
         case .internet(let host):
-            var request = ApprovalRequest(tool: "sandbox", title: "This needs the internet",
-                                          detail: "`\(shown)` couldn't reach \(host ?? "the internet") from the sandbox.", subject: command)
-            request.choices = internetOff ? [SandboxBlock.runOutside, SandboxBlock.allowInternet, SandboxBlock.keepBlocked] : [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
-            return request
+            var asked = request("This needs the internet", "`\(shown)` couldn't reach \(host ?? "the internet") from the sandbox.")
+            let allow = internetOff ? [host.map(SandboxBlock.allowHost) ?? SandboxBlock.allowInternet] : []
+            asked.choices = allow + [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return asked
+        case .write(let path, let folder):
+            var asked = request("This was blocked by the sandbox", "`\(shown)` tried to write \(SandboxPaths.shown(path)), outside the folders commands may write.")
+            asked.choices = (folder.map { [SandboxBlock.allowWriting($0)] } ?? []) + [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return asked
+        case .read(let path):
+            var asked = request("This was blocked by the sandbox", "`\(shown)` tried to read \(SandboxPaths.shown(path)), which commands may not read.")
+            asked.choices = [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return asked
+        case .launch(let what):
+            var asked = request("This was blocked by the sandbox", "`\(shown)` tried \(what.hasPrefix("/") ? "to run " + what : what), which commands may not do in the sandbox.")
+            asked.choices = [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return asked
         case .sandbox(let line):
-            var request = ApprovalRequest(tool: "sandbox", title: "This was blocked by the sandbox",
-                                          detail: "`\(shown)` was blocked by the sandbox: \(line)", subject: command)
-            request.choices = [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
-            return request
+            var asked = request("This was blocked by the sandbox", "`\(shown)` was blocked by the sandbox: \(line)")
+            asked.choices = [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return asked
         }
     }
 }
@@ -128,32 +179,46 @@ extension Agent {
         return await approve(question) ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
     }
 
-    /// A sandboxed command that failed: when its output (or the error it could not start with) shows the sandbox
-    /// caused it, the user is asked and the command runs again as they chose. Returns the result to use, whether it
-    /// ran outside the sandbox, and the note for the model; nil when the sandbox was not the cause.
-    func resolveSandboxBlock(_ command: String, output: String, workspace: Workspace, session: inout Session,
-                             onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> (result: CommandResult?, outside: Bool, note: String)? {
-        guard let block = SandboxBlock.detect(output, workspace: workspace.root.path) else { return nil }
+    /// A sandboxed command that failed: when the sandbox's refusals (or, without them, its output or the error it
+    /// could not start with) show the sandbox caused it, the user is asked and the command runs again as they chose.
+    /// Returns the result to use, whether it ran outside the sandbox, and the note for the model; nil when the
+    /// sandbox was not the cause.
+    func resolveSandboxBlock(_ command: String, output: String, result failed: CommandResult? = nil, workspace: Workspace, timeout: TimeInterval = Shell.defaultTimeout,
+                             session: inout Session, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> (result: CommandResult?, outside: Bool, note: String)? {
+        guard let block = SandboxBlock.find(failed, output: output, workspace: workspace.root.path, data: home.path) else { return nil }
         let internetOff = !NetworkSettings.asks(session, home: home)
         let picked = await askSandbox(block.question(command: command, internetOff: internetOff), session: &session)
         try Task.checkCancellation()
-        switch picked {
-        case SandboxBlock.runOutside:
-            emit(.status("Running command outside the sandbox"))
-            let result = try await Shell.run(command, in: workspace, sandboxed: false, onOutput: onOutput)
-            return (result, true, StepOut.receipt("Allowed once"))
-        case SandboxBlock.allowInternet:
+        func again() async throws -> CommandResult {
+            emit(.status("Running sandboxed command"))
+            return try await Shell.run(command, in: workspace, sandboxed: true, timeout: timeout, network: relay(session), project: session.listedProject, home: home, onOutput: onOutput)
+        }
+        func internetOn() {
             // The project's commands may now reach the internet (this session's and later ones'); each new host is
-            // asked about through the relay.
+            // asked about through the relay unless the project allows it.
             session.network = "ask"
             try? NetworkSettings.setProject("ask", home: home, workspace: session.listedProject)
             network?.stop(); network = nil
-            let through = relay(session)
-            emit(.status("Running sandboxed command"))
-            let result = try await Shell.run(command, in: workspace, sandboxed: true, network: through, onOutput: onOutput)
-            return (result, false, "Internet allowed for this project's commands; each new host asks.")
-        default:
-            return (nil, false, SandboxBlock.keptNote)
         }
+        if picked == SandboxBlock.runOutside {
+            emit(.status("Running command outside the sandbox"))
+            let result = try await Shell.run(command, in: workspace, sandboxed: false, timeout: timeout, onOutput: onOutput)
+            return (result, true, StepOut.receipt("Allowed once"))
+        }
+        if picked == SandboxBlock.allowInternet {
+            internetOn()
+            return (try await again(), false, "Internet allowed for this project's commands; each new host asks.")
+        }
+        if case .internet(let host?) = block, picked == SandboxBlock.allowHost(host) {
+            internetOn()
+            var rules = ApprovalRules(home: home, workspace: session.workspace)
+            try rules.add(tool: "network", prefix: host)
+            return (try await again(), false, "\(host) allowed for this project's commands; it is listed in Settings › Tools under Internet.")
+        }
+        if case .write(_, let folder?) = block, picked == SandboxBlock.allowWriting(folder) {
+            try SandboxSettings.allowWriting(folder, home: home, workspace: session.listedProject)
+            return (try await again(), false, "Writing to \(SandboxPaths.shown(folder)) allowed for this project's commands; it is listed in Settings and /sandbox.")
+        }
+        return (nil, false, SandboxBlock.keptNote)
     }
 }

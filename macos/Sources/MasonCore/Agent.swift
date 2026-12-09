@@ -269,8 +269,11 @@ public final class Agent {
                 let answered = DispatchSemaphore(value: 0)
                 let answer = Answer()
                 Task {
-                    answer.allowed = await ask(ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host) over HTTPS",
-                                                               detail: "A sandboxed command is trying to connect to \(host) on port 443. Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer, your local network and plain HTTP.",
+                    // The relay names a host for HTTPS on 443 and host:port for anything else (docs/design/sandbox.md §7).
+                    let port = host.contains(":") ? String(host.split(separator: ":").last ?? "") : "443"
+                    let name = host.split(separator: ":").first.map(String.init) ?? host
+                    answer.allowed = await ask(ApprovalRequest(tool: "network", title: "Let this request's commands reach \(host)",
+                                                               detail: "A sandboxed command is trying to connect to \(name) on port \(port). Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: other hosts and ports, this computer and your local network.",
                                                                subject: host))
                     answered.signal()
                 }
@@ -317,8 +320,8 @@ public final class Agent {
                      parameters: schema(["path": path, "old_text": ["type": "string"], "new_text": ["type": "string"], "replace_all": ["type": "boolean", "description": "Optional: replace every match instead of exactly one."]], required: ["path", "old_text", "new_text"])),
             ToolSpec(name: "write_file", description: "Create a file (folders are made), or replace a whole file whose current text you have seen in this request.", parameters: schema(["path": path, "content": ["type": "string"]], required: ["path", "content"])),
             // outside_sandbox and reason are optional and come together (StepOut).
-            ToolSpec(name: "run_shell", description: "Run a shell command in the project folder and return its output. No interactive input; 120 second limit." + StepOut.fields,
-                     parameters: schema((["command": ["type": "string"]] as [String: [String: Any]]).merging(StepOut.properties) { first, _ in first }, required: ["command"])),
+            ToolSpec(name: "run_shell", description: "Run a shell command in the project folder and return its output. No interactive input; 120 second limit unless timeout_seconds asks for up to 600." + StepOut.fields,
+                     parameters: schema((["command": ["type": "string"], "timeout_seconds": Shell.timeoutProperty] as [String: [String: Any]]).merging(StepOut.properties) { first, _ in first }, required: ["command"])),
         ]
     }()
 
@@ -1395,13 +1398,14 @@ public final class Agent {
                 // one command outside the sandbox, the way a reviewed command runs.
                 let outside = StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
                 let sandboxed = session.permission == .auto && !outside
+                let limit = Shell.timeout(arguments)
                 if outside {
                     let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path)
                     if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + command, detail: detail, subject: command), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 } else if !sandboxed {
-                    let detail = "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed. Limit: 120 seconds."
+                    let detail = "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
                     if !(await allowed(ApprovalRequest(tool: call.name, title: command, detail: detail, subject: command), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
@@ -1415,7 +1419,7 @@ public final class Agent {
                 let running = activity.id, tell = emit
                 let show: @Sendable (Data) -> Void = { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }
                 var sandboxNote: String?, ranOutside = false
-                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through, onOutput: show) }
+                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, timeout: limit, network: through, project: session.listedProject, home: home, onOutput: show) }
                 catch {
                     // A program the sandbox refuses to start: Mason asks the user what to do (§6).
                     guard sandboxed, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
@@ -1424,7 +1428,7 @@ public final class Agent {
                         if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                         throw error
                     }
-                    let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, session: &session, onOutput: show)
+                    let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, timeout: limit, session: &session, onOutput: show)
                     // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
                     if answer == nil {
                         _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
@@ -1438,7 +1442,7 @@ public final class Agent {
                 }
                 // A failure the sandbox caused is put to the user at once, instead of to the model.
                 if sandboxed, sandboxNote == nil, result.exitCode != 0 || result.timedOut,
-                   let answer = try await resolveSandboxBlock(command, output: result.output, workspace: workspace, session: &session, onOutput: show) {
+                   let answer = try await resolveSandboxBlock(command, output: result.output, result: result, workspace: workspace, timeout: limit, session: &session, onOutput: show) {
                     if let rerun = answer.result { result = rerun; ranOutside = answer.outside }
                     sandboxNote = answer.note
                 }

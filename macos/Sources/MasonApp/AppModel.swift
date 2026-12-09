@@ -658,7 +658,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
+        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return

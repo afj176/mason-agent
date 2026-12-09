@@ -881,7 +881,10 @@ final class MasonCoreTests: XCTestCase {
 
     func testTheNetworkRelayTunnelsOnlyWhatTheUserAllowed() async throws {
         XCTAssertEqual(try NetworkPolicy.host("Registry.NPMJS.org", port: 443), "registry.npmjs.org")
-        for (host, port) in [("registry.npmjs.org", 80), ("localhost", 443), ("printer.local", 443), ("10.0.0.5", 443), ("intranet", 443), ("a..b.com", 443), ("-bad.example.com", 443), ("db.internal", 443)] {
+        XCTAssertEqual(try NetworkPolicy.host("registry.npmjs.org", port: 80), "registry.npmjs.org", "any port of a public name may be asked about")
+        XCTAssertEqual(NetworkPolicy.subject("registry.npmjs.org", port: 443), "registry.npmjs.org")
+        XCTAssertEqual(NetworkPolicy.subject("registry.npmjs.org", port: 80), "registry.npmjs.org:80")
+        for (host, port) in [("registry.npmjs.org", 0), ("registry.npmjs.org", 70000), ("localhost", 443), ("printer.local", 443), ("10.0.0.5", 443), ("intranet", 443), ("a..b.com", 443), ("-bad.example.com", 443), ("db.internal", 443)] {
             XCTAssertThrowsError(try NetworkPolicy.host(host, port: port), "\(host):\(port) is not relayed")
         }
         for address: [UInt8] in [[8, 8, 8, 8], [93, 184, 216, 34], [0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]] { XCTAssertTrue(NetworkPolicy.isPublic(address), "\(address)") }
@@ -895,8 +898,10 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertFalse(NetworkSettings.asks(home: home))
         XCTAssertTrue(try NetworkSettings.command("ask", home: home).contains("ask before each new host"))
         XCTAssertTrue(NetworkSettings.asks(home: home))
-        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s", relay: 4321).hasSuffix("(deny network*)\n(allow network-outbound (remote tcp \"localhost:4321\"))"))
-        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s").hasSuffix("(deny network*)"), "without the relay the sandbox has no network at all")
+        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s", relay: 4321).hasSuffix("(allow network-outbound (remote tcp \"localhost:4321\"))"))
+        let offline = SandboxProfile.profile(workspace: "/w", scratch: "/s")
+        XCTAssertTrue(offline.contains("(deny network* (with message"), "without the relay the sandbox has no network at all")
+        XCTAssertFalse(offline.contains("remote tcp") || offline.contains("remote ip"), "without the relay the sandbox has no network at all")
 
         // A stand-in for a site: the project's page server on this computer. The test's resolver points names at it.
         try "<h1>upstream</h1>".write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
@@ -904,7 +909,7 @@ final class MasonCoreTests: XCTestCase {
         defer { site.stop() }
         var asked: [String] = []
         let lock = NSLock()
-        let relay = try NetworkRelay(approve: { host in lock.lock(); asked.append(host); lock.unlock(); return host != "denied.example.com" },
+        let relay = try NetworkRelay(approve: { host in lock.lock(); asked.append(host); lock.unlock(); return host != "denied.example.com" && host != "files.example.com:22" },
                                      resolve: { _ in [([127, 0, 0, 1], site.port)] }, publicOnly: false)
         defer { relay.stop() }
         func exchange(_ request: String, then follow: String? = nil) -> String {
@@ -929,9 +934,11 @@ final class MasonCoreTests: XCTestCase {
         _ = exchange("CONNECT files.example.com:443 HTTP/1.1\r\n\r\n", then: "GET /index.html HTTP/1.1\r\nConnection: close\r\n\r\n")
         XCTAssertTrue(exchange("CONNECT denied.example.com:443 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "a host the user refused is not reached")
         XCTAssertTrue(exchange("CONNECT localhost:443 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "this computer is never a destination")
-        XCTAssertTrue(exchange("CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "only port 443")
-        XCTAssertTrue(exchange("GET http://files.example.com/ HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 405"), "plain HTTP is not relayed")
-        XCTAssertEqual(asked, ["files.example.com", "denied.example.com"], "each host is asked about once, and a refused destination never")
+        XCTAssertTrue(exchange("CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "another port is its own question, and this one was refused")
+        let plain = exchange("GET http://files.example.com/index.html HTTP/1.1\r\nHost: files.example.com\r\nConnection: close\r\n\r\n")
+        XCTAssertTrue(plain.hasPrefix("HTTP/1.1 200") && plain.contains("<h1>upstream</h1>"), "plain HTTP is forwarded once its host and port are allowed: " + plain.prefix(200))
+        XCTAssertTrue(exchange("GET /index.html HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 405"), "a request that is not for a proxy is refused")
+        XCTAssertEqual(asked, ["files.example.com", "denied.example.com", "files.example.com:22", "files.example.com:80"], "each host and port is asked about once, and a refused destination never")
         XCTAssertTrue(relay.receipts.contains { $0.hasPrefix("allowed: files.example.com") } && relay.receipts.contains("denied by you: denied.example.com"), "\(relay.receipts)")
 
         // The same relay with its real rule refuses a name that resolves to this computer.
@@ -1645,8 +1652,8 @@ final class MasonCoreTests: XCTestCase {
     func testSandboxProfileLimitsWritesToTheProjectAndDeniesNetwork() {
         let profile = SandboxProfile.profile(workspace: "/Users/me/My \"Project\"", scratch: "/private/tmp/mason-1")
         XCTAssertTrue(profile.contains(#"(allow file-write* (subpath "/Users/me/My \"Project\"") (subpath "/private/tmp/mason-1"))"#))
-        XCTAssertTrue(profile.contains("(deny network*)"))
-        XCTAssertTrue(profile.hasPrefix("(version 1)\n(deny default)"))
+        XCTAssertTrue(profile.contains("(deny network* (with message"))
+        XCTAssertTrue(profile.hasPrefix("(version 1)\n(deny default (with message"))
     }
 }
 

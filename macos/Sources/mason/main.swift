@@ -1056,6 +1056,8 @@ final class CLI {
         case "/network":
             for line in try NetworkSettings.sessionCommand(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
+        case "/sandbox":
+            for line in try SandboxSettings.command(rest, workspace: session.listedProject, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/roles", "/role":
             let words = rest.split(separator: " ").map(String.init)
             // "/roles visual" alone: which of your models can look at pages and windows.
@@ -1248,6 +1250,7 @@ final class CLI {
             ("/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"),
             ("/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"),
             ("/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"),
+            ("/sandbox", "Folders outside the project this project's commands may write, hidden paths, passed variables, local servers (see /sandbox help)"),
             ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
             ("/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree); you review and apply its changes when it's done"),
             ("/bg", "The background runs of this project; allow, deny, open, apply, discard or stop one by its number (see /bg help)"),

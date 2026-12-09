@@ -235,7 +235,8 @@ final class HarnessSpeedTests: XCTestCase {
 
         let internet = SandboxBlock.internet(host: "example.com").question(command: "curl example.com", internetOff: true)
         XCTAssertEqual(internet.title, "This needs the internet")
-        XCTAssertEqual(internet.choices, ["Run outside the sandbox", "Allow internet for this project", "Keep blocked"])
+        XCTAssertEqual(internet.choices, ["Allow example.com for this project", "Run outside the sandbox", "Keep blocked"])
+        XCTAssertEqual(SandboxBlock.internet(host: nil).question(command: "curl x", internetOff: true).choices, ["Allow internet for this project", "Run outside the sandbox", "Keep blocked"])
         let blocked = SandboxBlock.sandbox(line: "x").question(command: "touch /etc/x", internetOff: false)
         XCTAssertEqual(blocked.title, "This was blocked by the sandbox")
         XCTAssertEqual(blocked.choices, ["Run outside the sandbox", "Keep blocked"])
