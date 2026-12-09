@@ -14,6 +14,7 @@
 #include "web.hpp"
 #include "policy.hpp"
 #include "tools.hpp"
+#include "hooks.hpp"
 #include "model.hpp"
 #include "semantic.hpp"
 #include "shell.hpp"
@@ -47,7 +48,7 @@ struct AgentEvent {
     /// "planning", "reviewer", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
     /// `text`, their first bytes). Check: one of Mason's own checks (`id`, `text` its label, `state` running/completed/failed).
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check } kind;
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
@@ -90,6 +91,10 @@ public:
     static constexpr int kMinActionLimit = 1, kMaxActionLimit = 500;
     /// The saved choice as a limit: 0 (nothing saved) is the default, anything else is kept within 1–500.
     static int step_limit(int saved) { return saved <= 0 ? kActionLimit : std::clamp(saved, kMinActionLimit, kMaxActionLimit); }
+    /// How many times one step is asked again when the model server drops it (§2), and the unit of the waits between
+    /// (1, 2, 4, 8, 16 of them). Tests make the unit small.
+    static constexpr int kModelRetries = 5;
+    std::chrono::duration<double> retry_unit = std::chrono::seconds(1);
     /// How many model steps one request may take before it pauses at the step limit. Tests make it small.
     int action_limit = kActionLimit;
     /// What resumes a request paused at its step or time limit, with a fresh step budget: the Continue button and /continue.
@@ -309,7 +314,20 @@ private:
     std::string perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::string network_note(size_t since);
     std::function<void(const std::string&, const std::string&, int)> present_;
-    struct Search { std::string query, path = ".", glob; };
+    struct Search {
+        std::string query, path = ".", glob;
+        bool regex = false, case_sensitive = false;
+        int context = 0;
+        std::string mode = "lines";
+    };
+    std::vector<hooks::Command> hooks_;  // this request's hooks (§12)
+    std::set<std::string> mcp_hosts_;    // HTTPS MCP hosts the user allowed in this agent's life (§11)
+    std::vector<std::string> pending_images_, pending_image_names_;  // pictures read_file returned this step (§13)
+    bool model_reads_images();
+    bool hook_allows_ = false, hook_denied_ = false;
+    std::string hook_context_;
+    int stop_blocks_ = 0;
+    std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
     std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<SemanticModels> semantic_;
     std::shared_ptr<DesktopAutomation> desktop_;

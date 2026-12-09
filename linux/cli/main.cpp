@@ -92,6 +92,8 @@ public:
         turn_.apply(event);
         settle();
         if (event.kind == AgentEvent::Kind::Text) write_text(event.text);
+        // update_plan's list is printed whole each time it changes.
+        if (event.kind == AgentEvent::Kind::Plan) write_text("\nPlan:\n" + event.text + "\n");
     }
     /// The run ended: open text and thinking close, rows still running end.
     void finish() {
@@ -1271,7 +1273,7 @@ private:
         if (name == "/status") { status(); return true; }
         if (name == Agent::kContinue) {
             // Resumes the request paused at its step or time limit, with a fresh step budget (the app's Continue).
-            if (!session_.ending || (session_.ending->code != "step_limit" && session_.ending->code != "time_limit")) {
+            if (!session_.ending || !resumable_ending(session_.ending->code)) {
                 term::line(paint(term::dim, "  There is no paused request to continue."));
                 return true;
             }
@@ -1413,6 +1415,10 @@ private:
         }
         if (name == "/sandbox") {
             for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
+            return true;
+        }
+        if (name == "/remote") {
+            for (const std::string& line : split(remote_command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/roles" || name == "/role") {
@@ -1627,6 +1633,7 @@ private:
             {"/update [on|off]", "Check for a newer Mason release now, or switch the daily check"},
             {"/update install", "Download, verify and install the newer release"},
             {"/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"},
+            {"/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"},
             {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
             {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
             {"/task", "Background runs by id, for scripts and older habits (see /task help)"},
@@ -1644,6 +1651,7 @@ private:
             {"/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"},
             {"/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"},
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
+            {"/mcp import", "Register the servers in this project's .mcp.json"},
             {"/rules [revoke NUMBER]", "Saved always-allow rules for this project"},
             {"/model [number]", "List running model servers, or switch to one"},
             {"/models", "The model in use: its state, memory, what it can do, and the jobs"},
@@ -1784,7 +1792,14 @@ private:
             }
         };
         const std::string verb = words.empty() ? "list" : to_lower(words[0]);
+        if (verb == "import") {
+            term::line("  " + mcp::import_project(workspace_.root(), store_.home()));
+            return;
+        }
         if (verb == "list") {
+            if (const std::vector<std::string> offered = mcp::importable(workspace_.root(), store_.home()); !offered.empty()) {
+                term::line(paint(term::dim, "  This project's .mcp.json lists " + join(offered, ", ") + ". /mcp import registers them."));
+            }
             if (servers.empty()) {
                 term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments]."));
                 return;
@@ -2043,7 +2058,8 @@ private:
 
     void use(const ModelEndpoint& chosen, const std::string& name) {
         endpoint = chosen;
-        endpoint_name = name;
+        // A server on another computer is marked remote wherever its name shows (§15).
+        endpoint_name = is_remote_url(chosen.url) && name.find("(remote)") == std::string::npos ? name + " (remote)" : name;
         Preferences preferences = Preferences::load();
         preferences.last_endpoint = chosen;
         preferences.save();
@@ -3822,6 +3838,15 @@ int main(int argc, char** argv) {
         if (permission) cli.set_permission(*permission);
         if (!endpoint_url.empty()) {
             // Remembered, so the next plain "mason" and the app use the same server while it is running.
+            // A server on another computer named on the command line is added explicitly by doing so (§15).
+            if (is_remote_url(endpoint_url)) {
+                bool known = false;
+                std::string root = trim(endpoint_url);
+                while (!root.empty() && root.back() == '/') root.pop_back();
+                if (root.size() >= 3 && root.compare(root.size() - 3, 3, "/v1") == 0) root.resize(root.size() - 3);
+                for (const RemoteServer& item : remote_servers(store.home())) known = known || to_lower(item.url) == to_lower(root + "/");
+                if (!known) add_remote_server(store.home(), endpoint_url);
+            }
             cli.remember(ModelEndpoint{validated_endpoint(endpoint_url), model_id, ""}, model_id);
         }
         cli.loop(resume);

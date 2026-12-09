@@ -49,6 +49,22 @@ public:
     /// `under` is a folder (everything under it) or one file; `glob` keeps the files whose name (or, with a "/", path
     /// under `under`) matches it.
     std::vector<SearchMatch> search(const std::string& query, size_t limit = 100, size_t skip = 0, const std::string& under = ".", const std::string& glob = "") const;
+    /// docs/design/harness-parity.md §7: a search with the options Claude Code's Grep has. The pattern is literal unless
+    /// `regex`; case-insensitive unless `case_sensitive`. Lines around each match come with `context`.
+    struct Grep {
+        std::string pattern, under = ".", glob;
+        bool regex = false, case_sensitive = false;
+        int context = 0;
+        size_t limit = 100, skip = 0;
+    };
+    /// Matching lines (with context lines, text marked by "-" instead of ":" in the output), in file order.
+    struct GrepLine {
+        std::string path;
+        int line;
+        std::string text;
+        bool match;
+    };
+    std::vector<GrepLine> grep(const Grep& query, size_t* matched_lines = nullptr) const;
 
 private:
     std::string root_;

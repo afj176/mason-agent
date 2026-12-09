@@ -1,0 +1,130 @@
+#include "instructions.hpp"
+
+#include <regex>
+
+namespace mason::instructions {
+
+namespace {
+
+std::string clip(const std::string& text, size_t limit, const std::string& name) {
+    if (text.size() <= limit) return text;
+    return utf8_prefix(text, limit) + "\n[" + name + " was clipped: it is longer than " + std::to_string(limit / 1024) + " KB.]";
+}
+
+std::string read_text(const fs::path& file) {
+    std::error_code failure;
+    if (!fs::is_regular_file(file, failure)) return "";
+    try {
+        std::string text = read_file(file);
+        if (text.size() > 4 * kFileLimit) text.resize(4 * kFileLimit);
+        return is_valid_utf8(text) ? text : "";
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+
+/// The folders from `top` down to `bottom` (both included), when bottom is inside top.
+std::vector<fs::path> chain(const fs::path& top, const fs::path& bottom) {
+    std::vector<fs::path> folders;
+    fs::path at = bottom;
+    while (true) {
+        folders.insert(folders.begin(), at);
+        if (at == top || !at.has_parent_path() || at.parent_path() == at) break;
+        at = at.parent_path();
+    }
+    if (folders.front() != top) return {bottom};
+    return folders;
+}
+
+/// The repository root above a project: the nearest folder with .git, or the project itself.
+fs::path repository_root(const fs::path& project) {
+    std::error_code failure;
+    for (fs::path at = project; !at.empty(); at = at.parent_path()) {
+        if (fs::exists(at / ".git", failure)) return at;
+        if (at.parent_path() == at) break;
+    }
+    return project;
+}
+
+void add_folder(const fs::path& folder, std::set<std::string>& seen, std::string& out, const std::string& label) {
+    for (const std::string& name : names()) {
+        const fs::path file = folder / name;
+        std::error_code failure;
+        const std::string key = fs::weakly_canonical(file, failure).string();
+        if (seen.count(key)) continue;
+        const std::string text = trim(read_with_imports(file));
+        if (text.empty()) continue;
+        seen.insert(key);
+        out += "\n\n## " + (label.empty() ? file.string() : label + "/" + name) + "\n" + text;
+    }
+}
+
+}  // namespace
+
+const std::vector<std::string>& names() {
+    static const std::vector<std::string> list = {"AGENTS.md", "CLAUDE.md", "CLAUDE.local.md"};
+    return list;
+}
+
+std::string read_with_imports(const fs::path& file) {
+    const std::string text = read_text(file);
+    if (text.empty()) return "";
+    // "@path" at the start of a line or after a space, outside code fences: the file is put in its place (one level).
+    static const std::regex import(R"((^|\s)@((?:~/|\.{0,2}/)?[A-Za-z0-9_\-./]+[A-Za-z0-9_\-]))");
+    std::string out;
+    bool fenced = false;
+    for (const std::string& line : split(text, '\n')) {
+        if (starts_with(trim(line), "```")) fenced = !fenced;
+        out += line + "\n";
+        if (fenced) continue;
+        for (std::sregex_iterator it(line.begin(), line.end(), import), end; it != end; ++it) {
+            std::string target = (*it)[2].str();
+            if (target.find('/') == std::string::npos && target.find('.') == std::string::npos) continue;  // an @mention, not a path
+            fs::path path = starts_with(target, "~/") ? fs::path(home_dir()) / target.substr(2) : target[0] == '/' ? fs::path(target) : file.parent_path() / target;
+            const std::string imported = trim(read_text(path));
+            if (!imported.empty()) out += "\n[" + target + "]\n" + clip(imported, kFileLimit, target) + "\n";
+        }
+    }
+    return clip(out, kFileLimit, file.filename().string());
+}
+
+std::string context(const std::string& project, const std::string& home, std::set<std::string>* seen_given) {
+    std::set<std::string> local;
+    std::set<std::string>& seen = seen_given ? *seen_given : local;
+    std::string out;
+    for (const fs::path& file : {fs::path(home) / ".mason" / "AGENTS.md", fs::path(home) / ".codex" / "AGENTS.md", fs::path(home) / ".claude" / "CLAUDE.md"}) {
+        std::error_code failure;
+        const std::string key = fs::weakly_canonical(file, failure).string();
+        if (seen.count(key)) continue;
+        const std::string text = trim(read_with_imports(file));
+        if (text.empty()) continue;
+        seen.insert(key);
+        out += "\n\n## " + ("~/" + fs::relative(file, home, failure).string()) + "\n" + text;
+    }
+    const fs::path root = fs::path(project);
+    for (const fs::path& folder : chain(repository_root(root), root)) {
+        std::error_code failure;
+        const std::string label = folder == root ? "." : fs::relative(folder, root, failure).string();
+        add_folder(folder, seen, out, label);
+    }
+    if (out.empty()) return "";
+    out = "Project instructions (from AGENTS.md and CLAUDE.md files; deeper folders add to and override earlier ones):" + out;
+    return clip(out, kTotalLimit, "The project instructions");
+}
+
+std::string for_path(const std::string& project, const std::string& relative, std::set<std::string>& seen) {
+    if (relative.empty() || relative == ".") return "";
+    const fs::path root(project);
+    fs::path folder = (root / relative).parent_path();
+    std::error_code failure;
+    if (fs::is_directory(root / relative, failure)) folder = root / relative;
+    std::string out;
+    for (const fs::path& each : chain(root, folder)) {
+        if (each == root) continue;
+        add_folder(each, seen, out, fs::relative(each, root, failure).string());
+    }
+    if (out.empty()) return "";
+    return clip("[Instructions for this folder, from its AGENTS.md / CLAUDE.md:" + out + "]", kTotalLimit, "These instructions");
+}
+
+}  // namespace mason::instructions

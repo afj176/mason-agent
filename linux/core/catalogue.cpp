@@ -26,6 +26,8 @@ const std::vector<CatalogueTool>& all() {
         {"edit_file", "core", "Replace one passage in a file.", true, false, false},
         {"apply_edits", "core", "Make several replacements in one file at once.", true, false, false},
         {"write_file", "core", "Create a file or replace its content.", true, false, false},
+        {"apply_patch", "core", "Add, change, move or delete files with one patch.", true, false, false},
+        {"update_plan", "core", "Keep a short plan of the steps and show it as it goes.", false, false, false},
         {"run_shell", "core", "Run a shell command in the project folder.", true, false, false},
         {"run_command", "core", "Run one program with exact arguments, without a shell.", true, false, false},
         {"navigate_code", "core", "Find where a name is defined, used or tested.", false, false, false},

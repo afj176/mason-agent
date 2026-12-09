@@ -191,6 +191,13 @@ bool Turn::apply(const AgentEvent& event) {
             return false;
         }
         case AgentEvent::Kind::Status: set_phrase(event.text); return false;
+        // update_plan: the step in progress is the run line's phrase (docs/design/harness-parity.md §10).
+        case AgentEvent::Kind::Plan: {
+            for (const std::string& line : split(event.text, '\n')) {
+                if (starts_with(line, "[~] ")) set_phrase(line.substr(4));
+            }
+            return false;
+        }
         case AgentEvent::Kind::FollowUp: start(); return true;
         case AgentEvent::Kind::Caught:
         case AgentEvent::Kind::Progress: return false;

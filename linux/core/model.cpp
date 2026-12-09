@@ -177,7 +177,15 @@ struct LineSink {
     std::string buffer, error_body;
     CURL* curl;
     std::exception_ptr failure;
+    std::map<std::string, std::string>* headers = nullptr;
 };
+size_t header_collector(char* data, size_t size, size_t count, void* user) {
+    auto* headers = static_cast<std::map<std::string, std::string>*>(user);
+    const std::string line(data, size * count);
+    const size_t colon = line.find(':');
+    if (headers && colon != std::string::npos) (*headers)[to_lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    return size * count;
+}
 size_t line_writer(char* data, size_t size, size_t count, void* user) {
     LineSink* sink = static_cast<LineSink*>(user);
     long status = 0;
@@ -204,7 +212,8 @@ size_t line_writer(char* data, size_t size, size_t count, void* user) {
 }  // namespace
 
 long http_post_lines(const std::string& url, const std::vector<std::string>& headers, const std::string& body,
-                     const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body) {
+                     const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body,
+                     std::map<std::string, std::string>* reply_headers) {
     ensure_curl();
     Handle handle(true);
     if (!handle.curl) throw Error("The network library could not start.");
@@ -223,11 +232,20 @@ long http_post_lines(const std::string& url, const std::vector<std::string>& hea
     curl_easy_setopt(handle.curl, CURLOPT_WRITEFUNCTION, line_writer);
     curl_easy_setopt(handle.curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(handle.curl, CURLOPT_ERRORBUFFER, error);
+    if (reply_headers) {
+        curl_easy_setopt(handle.curl, CURLOPT_HEADERFUNCTION, header_collector);
+        curl_easy_setopt(handle.curl, CURLOPT_HEADERDATA, reply_headers);
+    }
     watch_cancel(handle.curl, &cancel);
     const CURLcode code = curl_easy_perform(handle.curl);
     if (sink.failure) std::rethrow_exception(sink.failure);
     if (code == CURLE_ABORTED_BY_CALLBACK && is_cancelled(cancel)) throw Cancelled();
-    if (code != CURLE_OK) throw ModelUnavailable("The model server did not answer: " + std::string(error[0] ? error : curl_easy_strerror(code)));
+    if (code != CURLE_OK) {
+        ModelUnavailable failure("The model server did not answer: " + std::string(error[0] ? error : curl_easy_strerror(code)));
+        // Reached, then lost: worth asking again. Nothing listening, or no such host: not.
+        failure.dropped = code != CURLE_COULDNT_CONNECT && code != CURLE_COULDNT_RESOLVE_HOST && code != CURLE_COULDNT_RESOLVE_PROXY && code != CURLE_UNSUPPORTED_PROTOCOL && code != CURLE_URL_MALFORMAT;
+        throw failure;
+    }
     if (!sink.buffer.empty()) on_line(sink.buffer);
     long status = 0;
     curl_easy_getinfo(handle.curl, CURLINFO_RESPONSE_CODE, &status);
@@ -563,6 +581,115 @@ std::string http_download(const std::string& first_url, const fs::path& file, in
 
 // ---- endpoint --------------------------------------------------------------------------------------------------
 
+namespace {
+
+std::string server_host(const std::string& url) {
+    static const std::regex pattern(R"(^https?://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:\d{1,5})?(/.*)?$)");
+    std::smatch match;
+    const std::string trimmed = trim(url);
+    if (!std::regex_match(trimmed, match, pattern)) return "";
+    std::string host = to_lower(match[1].str());
+    if (host.front() == '[') host = host.substr(1, host.size() - 2);
+    return host;
+}
+
+bool loopback_host(const std::string& host) {
+    static const std::regex loopback(R"(127(\.\d{1,3}){3})");
+    return host == "localhost" || host == "::1" || std::regex_match(host, loopback);
+}
+
+/// A host on the local network: a private or link-local address, a .local/.lan/.home.arpa name or a one-word name.
+bool lan_host(const std::string& host) {
+    std::smatch match;
+    static const std::regex four(R"((\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}))");
+    if (std::regex_match(host, match, four)) {
+        const int a = std::stoi(match[1].str()), b = std::stoi(match[2].str());
+        return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254);
+    }
+    if (host.find(':') != std::string::npos) return starts_with(host, "fd") || starts_with(host, "fc") || starts_with(host, "fe80");
+    if (host.find('.') == std::string::npos) return !host.empty();
+    for (const char* suffix : {".local", ".lan", ".home.arpa", ".internal"}) {
+        if (host.size() > std::strlen(suffix) && host.compare(host.size() - std::strlen(suffix), std::strlen(suffix), suffix) == 0) return true;
+    }
+    return false;
+}
+
+fs::path remote_file(const fs::path& home) { return home / "remote-model-servers.json"; }
+
+std::string root_of(const std::string& url) {
+    std::string root = trim(url);
+    while (!root.empty() && root.back() == '/') root.pop_back();
+    if (root.size() >= 3 && root.compare(root.size() - 3, 3, "/v1") == 0) root.resize(root.size() - 3);
+    return root + "/";
+}
+
+}  // namespace
+
+std::vector<RemoteServer> remote_servers(const fs::path& home) {
+    std::vector<RemoteServer> found;
+    std::error_code failure;
+    if (!fs::is_regular_file(remote_file(home), failure)) return found;
+    try {
+        const json list = json::parse(read_file(remote_file(home)), nullptr, false);
+        if (!list.is_array()) return found;
+        for (const json& item : list) {
+            if (item.is_object() && item.contains("url") && item["url"].is_string()) found.push_back({item["url"].get<std::string>(), item.value("key", "")});
+        }
+    } catch (const std::exception&) {
+    }
+    return found;
+}
+
+bool is_remote_url(const std::string& url) {
+    const std::string host = server_host(url);
+    return !host.empty() && !loopback_host(host);
+}
+
+void add_remote_server(const fs::path& home, const std::string& url, const std::string& key) {
+    const std::string host = server_host(url);
+    if (host.empty()) throw Error("Use the server's address, such as http://192.168.1.20:8080.");
+    if (loopback_host(host)) throw Error("That server is on this computer; it needs no adding.");
+    if (!lan_host(host)) throw Error(host + " is not on the local network. Add a server by its private address (192.168.x.x, 10.x.x.x), a .local name, or its one-word host name.");
+    std::vector<RemoteServer> servers = remote_servers(home);
+    const std::string root = root_of(url);
+    servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const RemoteServer& item) { return root_of(item.url) == root; }), servers.end());
+    servers.push_back({root, key});
+    json list = json::array();
+    for (const RemoteServer& item : servers) list.push_back({{"url", item.url}, {"key", item.key}});
+    fs::create_directories(home);
+    write_file_atomic(remote_file(home), list.dump(2));
+}
+
+void remove_remote_server(const fs::path& home, const std::string& url) {
+    std::vector<RemoteServer> servers = remote_servers(home);
+    const std::string root = root_of(url);
+    const size_t before = servers.size();
+    servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const RemoteServer& item) { return root_of(item.url) == root; }), servers.end());
+    if (servers.size() == before) throw Error("No remote server " + url + " was added.");
+    json list = json::array();
+    for (const RemoteServer& item : servers) list.push_back({{"url", item.url}, {"key", item.key}});
+    write_file_atomic(remote_file(home), list.dump(2));
+}
+
+std::string remote_command(const std::string& arguments, const fs::path& home) {
+    const std::vector<std::string> words = split(trim(arguments), ' ', false);
+    const std::string verb = words.empty() ? "" : to_lower(words[0]);
+    if (verb == "add" && words.size() >= 2 && words.size() <= 3) {
+        add_remote_server(home, words[1], words.size() == 3 ? words[2] : "");
+        return "Added " + root_of(words[1]) + " (remote)." + (words.size() == 3 ? " Its key is sent to that host only." : "") + " Choose it with --endpoint or /model.";
+    }
+    if (verb == "remove" && words.size() == 2) {
+        remove_remote_server(home, words[1]);
+        return "Removed " + root_of(words[1]) + ".";
+    }
+    if (!verb.empty()) throw Error("Use /remote, /remote add URL [API_KEY] or /remote remove URL.");
+    const std::vector<RemoteServer> servers = remote_servers(home);
+    if (servers.empty()) return "No model servers on other computers. Add one with /remote add http://192.168.1.20:8080 [API_KEY].";
+    std::string said;
+    for (const RemoteServer& item : servers) said += (said.empty() ? "" : "\n") + item.url + "  (remote" + (item.key.empty() ? "" : ", with a key") + ")";
+    return said;
+}
+
 std::string validated_endpoint(const std::string& text) {
     static const std::regex pattern(R"(^(https?)://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:(\d{1,5}))?(/[^?#]*)?$)");
     std::smatch match;
@@ -572,7 +699,13 @@ std::string validated_endpoint(const std::string& text) {
     const std::string bare = host.front() == '[' ? host.substr(1, host.size() - 2) : host;
     // A literal loopback address only: a name such as 127.0.0.1.example.com resolves wherever its owner likes.
     static const std::regex loopback(R"(127(\.\d{1,3}){3})");
-    if (!(to_lower(bare) == "localhost" || bare == "::1" || std::regex_match(bare, loopback))) throw Error("Local model connections require localhost or a loopback address.");
+    if (!(to_lower(bare) == "localhost" || bare == "::1" || std::regex_match(bare, loopback))) {
+        // A server on another computer only when the user added it (§15).
+        const std::string root = match[1].str() + "://" + host + (match[4].matched ? ":" + match[4].str() : "") + "/";
+        const std::vector<RemoteServer> added = remote_servers(data_home());
+        const bool known = std::any_of(added.begin(), added.end(), [&](const RemoteServer& item) { return to_lower(root_of(item.url)) == to_lower(root); });
+        if (!known) throw Error("Local model connections require localhost or a loopback address. A server on another computer of your network can be used once you add it: /remote add " + root);
+    }
     const std::string path = match[5].str();
     if (!(path.empty() || path == "/" || path == "/v1" || path == "/v1/")) throw Error("Use the server's root URL or its /v1 base URL.");
     if (to_lower(bare) == "localhost") host = "127.0.0.1";
@@ -614,6 +747,7 @@ std::string StreamAssembler::split_thinking(const std::string& piece, std::strin
 std::string StreamAssembler::feed(const std::string& line, const StreamSink* sink) {
     if (!starts_with(line, "data:")) return "";
     const std::string payload = trim(line.substr(5));
+    if (payload == "[DONE]") ended_ = true;
     if (payload == "[DONE]" || payload.empty()) return "";
     const json object = json::parse(payload, nullptr, false);
     if (!object.is_object()) return "";
@@ -627,7 +761,10 @@ std::string StreamAssembler::feed(const std::string& line, const StreamSink* sin
     }
     if (!object.contains("choices") || !object["choices"].is_array() || object["choices"].empty()) return "";
     const json& choice = object["choices"][0];
-    if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) reply_.finish_reason = choice["finish_reason"].get<std::string>();
+    if (choice.contains("finish_reason") && choice["finish_reason"].is_string()) {
+        reply_.finish_reason = choice["finish_reason"].get<std::string>();
+        ended_ = true;
+    }
     if (!choice.contains("delta") || !choice["delta"].is_object()) return "";
     const json& delta = choice["delta"];
     std::string thought;
@@ -744,21 +881,30 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         }
     }
     std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: " + request_purpose()};
-    if (!endpoint_.key.empty()) headers.push_back("Authorization: Bearer " + endpoint_.key);
+    // An API key goes only to the host it was entered for: a remote server gets the key added with it (§15).
+    if (is_remote_url(base_)) {
+        for (const RemoteServer& item : remote_servers(data_home())) {
+            if (to_lower(root_of(item.url)) == to_lower(base_) && !item.key.empty()) headers.push_back("Authorization: Bearer " + item.key);
+        }
+    } else if (!endpoint_.key.empty()) {
+        headers.push_back("Authorization: Bearer " + endpoint_.key);
+    }
     StreamAssembler assembler;
     std::string error_body;
     const std::string payload = body.dump(-1, ' ', false, json::error_handler_t::replace);
     // A server still loading its model answers 503 ("Loading model"): asked again for up to two minutes instead of failing.
     const auto patience = std::chrono::steady_clock::now() + std::chrono::minutes(2);
     long status = 0;
+    std::map<std::string, std::string> reply_headers;
     while (true) {
         error_body.clear();
+        reply_headers.clear();
         status = http_post_lines(base_ + "v1/chat/completions", headers, payload,
                                  [&](const std::string& line) {
                                      const std::string text = assembler.feed(line, &sink);
                                      if (!text.empty() && sink.text) sink.text(text);
                                  },
-                                 cancel, &error_body);
+                                 cancel, &error_body, &reply_headers);
         if (status != 503 || std::chrono::steady_clock::now() >= patience) break;
         for (int waited = 0; waited < 10; waited++) {
             check_cancel(cancel);
@@ -767,9 +913,32 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     }
     if (status != 200) {
         const std::string detail = trim(error_body);
-        throw ModelUnavailable("The model server returned HTTP " + std::to_string(status) + "." + (detail.empty() ? "" : " " + utf8_prefix(detail, 600)), static_cast<int>(status));
+        ModelUnavailable failure("The model server returned HTTP " + std::to_string(status) + "." + (detail.empty() ? "" : " " + utf8_prefix(detail, 600)), static_cast<int>(status));
+        if (const auto wait = reply_headers.find("retry-after"); wait != reply_headers.end()) {
+            const std::string& value = wait->second;
+            if (!value.empty() && value.find_first_not_of("0123456789.") == std::string::npos) failure.retry_after = std::min(300.0, std::atof(value.c_str()));
+        }
+        throw failure;
+    }
+    // A stream that stopped without saying it was over was cut off: the step is asked again.
+    if (!assembler.ended()) {
+        ModelUnavailable failure("The model server's reply stopped part way.", 0);
+        failure.dropped = true;
+        throw failure;
     }
     return assembler.finish();
+}
+
+std::vector<std::pair<std::string, std::string>> OpenAIClient::template_markers() {
+    if (markers_) return *markers_;
+    markers_.emplace();
+    try {
+        const HttpResponse response = http_get(base_ + "props", {}, 3);
+        const json object = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
+        if (object.is_object() && object.contains("chat_template") && object["chat_template"].is_string()) *markers_ = tool_call_markers(object["chat_template"].get<std::string>());
+    } catch (const std::exception&) {
+    }
+    return *markers_;
 }
 
 int OpenAIClient::context_window() {
@@ -826,7 +995,14 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
         // Nothing listening on a local port: no HTTP request, so a closed port costs a refused connect, not a timeout.
         if (!local_port_open(url)) return std::nullopt;
         std::vector<std::string> headers;
-        if (!key.empty()) headers.push_back("Authorization: Bearer " + key);
+        // A remote server gets only the key added with it (§15).
+        if (is_remote_url(url)) {
+            for (const RemoteServer& item : remote_servers(data_home())) {
+                if (to_lower(root_of(item.url)) == to_lower(validated_endpoint(url)) && !item.key.empty()) headers.push_back("Authorization: Bearer " + item.key);
+            }
+        } else if (!key.empty()) {
+            headers.push_back("Authorization: Bearer " + key);
+        }
         const HttpResponse response = http_get(validated_endpoint(url) + "v1/models", headers, timeout_seconds);
         if (response.status != 200) return std::nullopt;
         const json object = json::parse(response.body, nullptr, false);
@@ -844,32 +1020,204 @@ std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& 
 
 // ---- tool call recovery ----------------------------------------------------------------------------------------
 
-std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools) {
-    std::vector<std::string> candidates;
-    static const std::regex tagged(R"(<tool_call>\s*([\s\S]*?)\s*</tool_call>)");
-    static const std::regex fenced(R"(```[A-Za-z_]*\s*\n([\s\S]*?)```)");
-    for (const std::regex* pattern : {&tagged, &fenced}) {
-        for (std::sregex_iterator it(text.begin(), text.end(), *pattern), end; it != end; ++it) candidates.push_back(trim((*it)[1].str()));
-    }
-    const std::string whole = trim(text);
-    if (!whole.empty() && whole.front() == '{' && whole.back() == '}') candidates.push_back(whole);
+namespace {
 
-    for (const std::string& candidate : candidates) {
-        if (candidate.empty() || candidate.front() != '{') continue;
-        const json object = json::parse(candidate, nullptr, false);
-        if (!object.is_object()) continue;
-        // {"name": ..., "arguments": {...}} or the OpenAI shape {"function": {"name": ..., "arguments": ...}}.
-        const json& inner = object.contains("function") && object["function"].is_object() ? object["function"] : object;
-        std::string name;
-        if (inner.contains("name") && inner["name"].is_string()) name = inner["name"].get<std::string>();
-        else if (inner.contains("tool") && inner["tool"].is_string()) name = inner["tool"].get<std::string>();
-        if (std::none_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name; })) continue;
-        json arguments = inner.contains("arguments") ? inner["arguments"] : inner.contains("parameters") ? inner["parameters"] : json::object();
-        if (arguments.is_string()) arguments = json::parse(arguments.get<std::string>(), nullptr, false);
-        if (!arguments.is_object()) continue;
-        return ToolCall{"recovered_" + new_id().substr(0, 8), name, arguments.dump()};
+bool offered(const std::vector<ToolSpec>& tools, const std::string& name) {
+    return std::any_of(tools.begin(), tools.end(), [&](const ToolSpec& tool) { return tool.name == name; });
+}
+
+/// One call from a JSON object in any of the usual shapes: {"name", "arguments"}, {"function": {...}}, {"tool", "parameters"}.
+std::optional<ToolCall> call_from_json(const json& object, const std::vector<ToolSpec>& tools, std::string* why) {
+    if (!object.is_object()) return std::nullopt;
+    const json& inner = object.contains("function") && object["function"].is_object() ? object["function"] : object;
+    std::string name;
+    if (inner.contains("name") && inner["name"].is_string()) name = inner["name"].get<std::string>();
+    else if (inner.contains("tool") && inner["tool"].is_string()) name = inner["tool"].get<std::string>();
+    if (name.empty()) return std::nullopt;
+    if (!offered(tools, name)) {
+        if (why) *why = "there is no tool named " + name + " here";
+        return std::nullopt;
     }
-    return std::nullopt;
+    json arguments = inner.contains("arguments") ? inner["arguments"] : inner.contains("parameters") ? inner["parameters"] : json::object();
+    // Arguments written as a string stay as written: the agent repairs almost-JSON.
+    if (arguments.is_string()) return ToolCall{"recovered_" + new_id().substr(0, 8), name, arguments.get<std::string>()};
+    if (!arguments.is_object()) {
+        if (why) *why = "the arguments of " + name + " are not an object";
+        return std::nullopt;
+    }
+    return ToolCall{"recovered_" + new_id().substr(0, 8), name, arguments.dump()};
+}
+
+/// <function=name><parameter=key>value</parameter>…</function> (Qwen3-Coder and others). A value that reads as JSON
+/// (a number, true, an array) is kept as that; anything else is text.
+std::vector<ToolCall> calls_from_parameters(const std::string& body, const std::vector<ToolSpec>& tools, std::string* why) {
+    std::vector<ToolCall> calls;
+    static const std::regex function(R"(<function=([A-Za-z0-9_.\-]+)>([\s\S]*?)(?:</function>|$))");
+    static const std::regex parameter(R"(<parameter=([A-Za-z0-9_.\-]+)>\n?([\s\S]*?)\n?</parameter>)");
+    for (std::sregex_iterator it(body.begin(), body.end(), function), end; it != end; ++it) {
+        const std::string name = (*it)[1].str(), inside = (*it)[2].str();
+        if (!offered(tools, name)) {
+            if (why) *why = "there is no tool named " + name + " here";
+            continue;
+        }
+        json arguments = json::object();
+        for (std::sregex_iterator p(inside.begin(), inside.end(), parameter); p != end; ++p) {
+            const std::string value = (*p)[2].str();
+            const json parsed = json::parse(value, nullptr, false);
+            arguments[(*p)[1].str()] = !parsed.is_discarded() && !parsed.is_string() && !value.empty() && (parsed.is_number() || parsed.is_boolean() || parsed.is_array() || parsed.is_object()) ? parsed : json(value);
+        }
+        calls.push_back({"recovered_" + new_id().substr(0, 8), name, arguments.dump()});
+    }
+    return calls;
+}
+
+/// Every JSON value written one after another in `text` (objects, or arrays of them), read from its first '{' or '['.
+std::vector<json> json_values(const std::string& text) {
+    std::vector<json> values;
+    size_t at = 0;
+    while (at < text.size()) {
+        const size_t open = text.find_first_of("{[", at);
+        if (open == std::string::npos) break;
+        // The value's end: the bracket that closes the first one, outside strings.
+        int depth = 0;
+        bool quoted = false, escaped = false;
+        size_t close = std::string::npos;
+        for (size_t i = open; i < text.size(); i++) {
+            const char c = text[i];
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') quoted = false;
+                continue;
+            }
+            if (c == '"') quoted = true;
+            else if (c == '{' || c == '[') depth++;
+            else if ((c == '}' || c == ']') && --depth == 0) { close = i; break; }
+        }
+        const std::string piece = text.substr(open, close == std::string::npos ? std::string::npos : close - open + 1);
+        const json value = json::parse(piece, nullptr, false);
+        if (!value.is_discarded()) values.push_back(value);
+        else values.push_back(json(piece));  // kept as text: perhaps almost-JSON
+        if (close == std::string::npos) break;
+        at = close + 1;
+    }
+    return values;
+}
+
+std::vector<ToolCall> calls_in_body(const std::string& body, const std::vector<ToolSpec>& tools, std::string* why) {
+    if (body.find("<function=") != std::string::npos) return calls_from_parameters(body, tools, why);
+    std::vector<ToolCall> calls;
+    for (const json& value : json_values(body)) {
+        if (value.is_array()) {
+            for (const json& item : value) {
+                if (auto call = call_from_json(item, tools, why)) calls.push_back(*call);
+            }
+        } else if (value.is_string()) {
+            // Almost-JSON: the name is read, the arguments are left for the agent to repair.
+            static const std::regex named(R"re("name"\s*:\s*"([A-Za-z0-9_.\-]+)"[\s\S]*?"(?:arguments|parameters)"\s*:\s*(\{[\s\S]*))re");
+            std::smatch found;
+            const std::string written = value.get<std::string>();
+            if (std::regex_search(written, found, named) && offered(tools, found[1].str())) {
+                std::string arguments = found[2].str();
+                while (!arguments.empty() && (arguments.back() == '}' || std::isspace(static_cast<unsigned char>(arguments.back())))) arguments.pop_back();
+                calls.push_back({"recovered_" + new_id().substr(0, 8), found[1].str(), arguments + "}"});
+            } else if (why) {
+                *why = "the call is not valid JSON";
+            }
+        } else if (auto call = call_from_json(value, tools, why)) {
+            calls.push_back(*call);
+        }
+    }
+    return calls;
+}
+
+std::string escape_regex(const std::string& text) {
+    static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
+    return std::regex_replace(text, special, R"(\$&)");
+}
+
+}  // namespace
+
+std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template) {
+    std::vector<std::pair<std::string, std::string>> markers;
+    auto add = [&](const std::string& open, const std::string& close) {
+        if (std::find(markers.begin(), markers.end(), std::make_pair(open, close)) == markers.end()) markers.emplace_back(open, close);
+    };
+    // Tags the template writes around a call: <tool_call>…</tool_call>, <|tool_call_start|>…<|tool_call_end|>,
+    // <｜tool▁call▁begin｜>…<｜tool▁call▁end｜>, and a lone opener such as [TOOL_CALLS] or <|python_tag|> that runs to the end.
+    static const std::regex tag(R"((<\|?[^<>\s"']{0,40}tool[^<>\s"']{0,40}\|?>|<｜[^｜]{0,40}tool[^｜]{0,40}｜>|\[TOOL_CALLS\]|<\|python_tag\|>|<function_calls>))", std::regex::icase);
+    std::vector<std::string> found;
+    for (std::sregex_iterator it(chat_template.begin(), chat_template.end(), tag), end; it != end; ++it) {
+        const std::string token = (*it)[1].str();
+        if (std::find(found.begin(), found.end(), token) == found.end()) found.push_back(token);
+    }
+    for (const std::string& token : found) {
+        if (starts_with(token, "</")) continue;
+        const std::string lowered = to_lower(token);
+        if (lowered.find("end") != std::string::npos || lowered.find("response") != std::string::npos || lowered.find("output") != std::string::npos || lowered.find("result") != std::string::npos) continue;
+        // Its closer: </name>, or the same token with begin/start turned into end.
+        std::string close;
+        if (token.size() > 2 && token[0] == '<' && token[1] != '|' && token.find("｜") == std::string::npos) close = "</" + token.substr(1);
+        for (const char* opener : {"begin", "start"}) {
+            const size_t at = lowered.find(opener);
+            if (close.empty() && at != std::string::npos) close = token.substr(0, at) + "end" + token.substr(at + std::strlen(opener));
+        }
+        if (!close.empty() && std::find(found.begin(), found.end(), close) == found.end() && chat_template.find(close) == std::string::npos) close.clear();
+        add(token, close);
+    }
+    return markers;
+}
+
+std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools, const std::vector<std::pair<std::string, std::string>>& template_markers, std::string* why) {
+    // The template's own markers first, then the ones most templates use.
+    std::vector<std::pair<std::string, std::string>> markers = template_markers;
+    for (const auto& usual : std::vector<std::pair<std::string, std::string>>{{"<tool_call>", "</tool_call>"}, {"<|tool_call_start|>", "<|tool_call_end|>"}, {"[TOOL_CALLS]", ""}, {"<|python_tag|>", ""}}) {
+        if (std::find(markers.begin(), markers.end(), usual) == markers.end()) markers.push_back(usual);
+    }
+    for (const auto& [open, close] : markers) {
+        if (open.empty() || text.find(open) == std::string::npos) continue;
+        std::vector<ToolCall> calls;
+        const std::regex between(escape_regex(open) + R"(([\s\S]*?))" + (close.empty() ? std::string("(?=" + escape_regex(open) + "|$)") : "(?:" + escape_regex(close) + "|$)"));
+        for (std::sregex_iterator it(text.begin(), text.end(), between), end; it != end; ++it) {
+            const std::vector<ToolCall> found = calls_in_body((*it)[1].str(), tools, why);
+            calls.insert(calls.end(), found.begin(), found.end());
+            if (it->length(0) == 0) break;
+        }
+        if (!calls.empty()) return calls;
+    }
+    // Bare <function=…> blocks, fenced JSON, or a reply that is one JSON object.
+    if (text.find("<function=") != std::string::npos) {
+        std::vector<ToolCall> calls = calls_from_parameters(text, tools, why);
+        if (!calls.empty()) return calls;
+    }
+    std::vector<ToolCall> calls;
+    static const std::regex fenced(R"(```[A-Za-z_]*\s*\n([\s\S]*?)```)");
+    for (std::sregex_iterator it(text.begin(), text.end(), fenced), end; it != end; ++it) {
+        const std::string body = trim((*it)[1].str());
+        if (body.empty() || (body.front() != '{' && body.front() != '[')) continue;
+        const std::vector<ToolCall> found = calls_in_body(body, tools, why);
+        calls.insert(calls.end(), found.begin(), found.end());
+    }
+    if (!calls.empty()) return calls;
+    const std::string whole = trim(text);
+    if (!whole.empty() && ((whole.front() == '{' && whole.back() == '}') || (whole.front() == '[' && whole.back() == ']'))) return calls_in_body(whole, tools, why);
+    return {};
+}
+
+std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools) {
+    const std::vector<ToolCall> calls = recover_tool_calls(text, tools);
+    if (calls.empty()) return std::nullopt;
+    return calls.front();
+}
+
+bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers) {
+    for (const auto& [open, close] : template_markers) {
+        if (!open.empty() && text.find(open) != std::string::npos) return true;
+    }
+    for (const char* sign : {"<tool_call>", "<function=", "<|tool_call", "[TOOL_CALLS]", "<|python_tag|>"}) {
+        if (text.find(sign) != std::string::npos) return true;
+    }
+    return false;
 }
 
 }  // namespace mason

@@ -1,5 +1,8 @@
 #include "workspace.hpp"
 #include "edits.hpp"
+#include "ignore.hpp"
+
+#include <regex>
 
 #include <algorithm>
 #include <set>
@@ -7,9 +10,8 @@
 namespace mason {
 
 namespace {
-const std::set<std::string> kExcluded = {
-    ".git", ".svn", ".hg", ".ssh", ".aws", ".azure", ".gnupg", "node_modules", ".build", "build", "builddir", "_build", "vendor",
-    ".venv", "venv", "dist", "target", ".cache", "__pycache__", ".mason-sandbox", ".flatpak-builder"};
+// docs/design/harness-parity.md §1: the only names refused are secrets (Git's internals, private keys, .env files).
+// What listing and search skip comes from the project's ignore files, not from a list here.
 const char* const kSecretSuffixes[] = {".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring"};
 
 std::string shown(const std::string& relative) { return relative.size() > 160 ? relative.substr(0, 160) + "…" : relative; }
@@ -47,7 +49,7 @@ std::string Workspace::relative_form(const std::string& path, bool* corrected) c
 
 bool Workspace::forbidden(const std::string& name) {
     const std::string lower = to_lower(name);
-    if (kExcluded.count(name) || lower == ".env" || starts_with(lower, ".env.") || starts_with(lower, "id_rsa") || starts_with(lower, "id_ed25519")) return true;
+    if (name == ".git" || lower == ".env" || starts_with(lower, ".env.") || starts_with(lower, "id_rsa") || starts_with(lower, "id_ed25519")) return true;
     for (const char* suffix : kSecretSuffixes) {
         if (ends_with(lower, suffix)) return true;
     }
@@ -132,6 +134,7 @@ void Workspace::remove(const std::string& relative) const {
 
 FileListing Workspace::files(const std::string& under, size_t limit) const {
     FileListing listing;
+    const IgnoreRules rules(root_);
     std::vector<fs::path> pending = {under.empty() || relative_form(under) == "." ? fs::path(root_) : resolve(under)};
     while (!pending.empty() && !listing.truncated) {
         const fs::path folder = pending.back();
@@ -143,7 +146,9 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
         for (const auto& entry : entries) {
             const std::string name = entry.path().filename().string();
             if (forbidden(name) || entry.is_symlink(failure)) continue;
-            if (entry.is_directory(failure)) {
+            const bool folder = entry.is_directory(failure);
+            if (rules.ignored_here(entry.path().string().substr(root_.size() + 1), folder)) continue;
+            if (folder) {
                 pending.push_back(entry.path());
                 continue;
             }
@@ -157,6 +162,69 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
     }
     std::sort(listing.paths.begin(), listing.paths.end());
     return listing;
+}
+
+std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matched_lines) const {
+    if (query.pattern.empty() || query.pattern.size() > 400) throw Error("Search for a pattern of 1–400 characters.");
+    std::optional<std::regex> pattern;
+    if (query.regex) {
+        try {
+            pattern.emplace(query.pattern, query.case_sensitive ? std::regex::ECMAScript : std::regex::ECMAScript | std::regex::icase);
+        } catch (const std::regex_error& error) {
+            throw Error("The pattern is not a valid regular expression (" + std::string(error.what()) + "). Leave regex out to search for the text as written.");
+        }
+    }
+    const std::string needle = query.case_sensitive ? query.pattern : to_lower(query.pattern);
+    const int context = std::clamp(query.context, 0, 20);
+    std::vector<std::string> paths;
+    const std::string start = query.under.empty() ? "." : relative_form(query.under);
+    std::string prefix;
+    std::error_code failure;
+    if (start != "." && fs::is_regular_file(resolve(start), failure)) {
+        paths.push_back(start);
+    } else {
+        if (start != "." && !fs::is_directory(resolve(start), failure)) throw Error(start + " does not exist.");
+        paths = files(start, 20000).paths;
+        if (start != ".") prefix = start + "/";
+    }
+    std::vector<GrepLine> out;
+    size_t seen = 0;
+    for (const std::string& path : paths) {
+        if (!query.glob.empty() && !edits::glob_match(query.glob, starts_with(path, prefix) ? path.substr(prefix.size()) : path)) continue;
+        std::string content;
+        try {
+            content = read(path);
+        } catch (const Error&) {
+            continue;
+        }
+        std::vector<std::string> lines = split(content, '\n');
+        if (!lines.empty() && lines.back().empty()) lines.pop_back();
+        int shown_to = -1;  // the last line index already in `out` for this file
+        for (size_t i = 0; i < lines.size(); i++) {
+            std::string& line = lines[i];
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const bool hit = pattern ? std::regex_search(line, *pattern) : (query.case_sensitive ? line : to_lower(line)).find(needle) != std::string::npos;
+            if (!hit) continue;
+            if (++seen <= query.skip) continue;
+            const int from = std::max(static_cast<int>(i) - context, shown_to + 1);
+            for (int j = from; j < static_cast<int>(i); j++) out.push_back({path, j + 1, utf8_prefix(lines[static_cast<size_t>(j)], 300), false});
+            out.push_back({path, static_cast<int>(i) + 1, utf8_prefix(line, 300), true});
+            shown_to = static_cast<int>(i);
+            // Context after: lines that are not matches themselves (a match there is reported as one).
+            for (size_t j = i + 1; j < lines.size() && j <= i + static_cast<size_t>(context); j++) {
+                const bool next_hit = pattern ? std::regex_search(lines[j], *pattern) : (query.case_sensitive ? lines[j] : to_lower(lines[j])).find(needle) != std::string::npos;
+                if (next_hit) break;
+                out.push_back({path, static_cast<int>(j) + 1, utf8_prefix(lines[j], 300), false});
+                shown_to = static_cast<int>(j);
+            }
+            if (seen - query.skip >= query.limit) {
+                if (matched_lines) *matched_lines = seen - query.skip;
+                return out;
+            }
+        }
+    }
+    if (matched_lines) *matched_lines = seen > query.skip ? seen - query.skip : 0;
+    return out;
 }
 
 std::vector<SearchMatch> Workspace::search(const std::string& query, size_t limit, size_t skip, const std::string& under, const std::string& glob) const {

@@ -767,6 +767,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
                 said = background::bg_command(rest, workspace, target, permission, mason_program(), home);
             } else if (name == "/roles" || name == "/role") said = roles::command(rest, home);
             else if (name == "/policy") said = policies::command(rest, workspace, home);
+            else if (name == "/remote") said = remote_command(rest, home);
             else if (name == "/bundle" || name == "/bundles") said = bundles::command(rest, home);
             else if (name == "/notes" || name == "/note") said = project_notes::command(project_notes::arguments(name, rest), workspace, home);
             else if (name == "/generation") said = generation::command(rest, target, home);
@@ -805,6 +806,14 @@ void Controller::send(const std::string& text) {
         return;
     }
     if (lowered == "/mcp") { show_mcp_servers(); return; }
+    if (lowered == "/mcp import") {
+        try {
+            notice.emit(mcp::import_project(current->workspace, store_->home()));
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+        }
+        return;
+    }
     if (lowered == "/schedule" || lowered == "/schedules" || starts_with(lowered, "/schedule ")) {
         const size_t space = input.find(' ');
         schedule_command(space == std::string::npos ? "" : trim(input.substr(space)));
@@ -823,7 +832,7 @@ void Controller::send(const std::string& text) {
             else host_command(word, rest);
             return;
         }
-        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
+        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/remote", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
     }
     if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
@@ -1586,13 +1595,21 @@ void Controller::show_mcp_servers() {
     if (!store_) return;
     // Servers are registered for every project in Mason's data folder; the mason command manages them.
     const std::vector<McpServer> servers = mcp::enabled(store_->home());
+    // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
+    const Session* current = session();
+    const std::vector<std::string> offered = current ? mcp::importable(current->workspace, store_->home()) : std::vector<std::string>{};
+    const std::string import_hint = offered.empty() ? "" : "\nThis project's .mcp.json lists " + join(offered, ", ") + ". Type /mcp import to register them.";
+    if (servers.empty() && !import_hint.empty()) {
+        notice.emit("No MCP servers are registered." + import_hint);
+        return;
+    }
     if (servers.empty()) {
         notice.emit("No MCP servers are registered. In a terminal, run mason and type /mcp add NAME http://127.0.0.1:PORT/mcp (or the full path of a program).");
         return;
     }
     std::string text;
     for (const McpServer& server : servers) text += server.name + ": " + (server.tools.empty() ? std::string("no tools allowed yet") : join(server.tools, ", ")) + "\n";
-    notice.emit(text + "\nEvery call asks first. Manage servers with /mcp in the mason command.");
+    notice.emit(text + "\nEvery call asks first. Manage servers with /mcp in the mason command." + import_hint);
 }
 
 void Controller::undo(bool redo) {

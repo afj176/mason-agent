@@ -1,6 +1,10 @@
 #include "agent.hpp"
 #include <deque>
 #include "asks.hpp"
+#include "documents.hpp"
+#include "hooks.hpp"
+#include "instructions.hpp"
+#include "patch.hpp"
 #include "acceptance.hpp"
 #include "browser.hpp"
 #include "derived.hpp"
@@ -24,6 +28,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <regex>
 #include <set>
@@ -109,19 +114,28 @@ const std::vector<ToolSpec>& Agent::tools() {
                     {})},
             {"read_file", "Read a UTF-8 text file with line numbers. For a long file, give offset (the first line, 1-based) and limit (how many lines).",
              schema({{"path", path}, {"offset", {{"type", "integer"}, {"minimum", 1}}}, {"limit", {{"type", "integer"}, {"minimum", 1}}}}, {"path"})},
-            {"search_files", "Search the project's files for text (case-insensitive). Returns up to 100 matches and, when there may be more, a cursor for search_next.",
-             schema({{"query", {{"type", "string"}}},
+            {"search_files", "Search the project's files (the ones .gitignore and .masonignore do not hide). The pattern is text unless regex is true; case-insensitive unless case_sensitive. Returns up to 100 matches and, when there may be more, a cursor for search_next.",
+             schema({{"pattern", {{"type", "string"}, {"description", "The text to find, or a regular expression when regex is true."}}},
+                     {"regex", {{"type", "boolean"}, {"description", "Optional: read pattern as a regular expression."}}},
+                     {"case_sensitive", {{"type", "boolean"}}},
+                     {"context", {{"type", "integer"}, {"minimum", 0}, {"maximum", 20}, {"description", "Optional: lines to show before and after each match."}}},
+                     {"output_mode", {{"type", "string"}, {"enum", {"lines", "files", "count"}}, {"description", "lines (default): matching lines; files: only the files that match; count: matches per file."}}},
                      {"path", {{"type", "string"}, {"description", "Optional: a folder to search under, or one file to search."}}},
                      {"glob", {{"type", "string"}, {"description", "Optional: only files matching it, such as *.cs or src/**/*.ts."}}}},
-                    {"query"})},
+                    {"pattern"})},
             {"search_next", "Continue the latest search_files call from the cursor it returned, to see later files and matches.", schema({{"cursor", {{"type", "string"}}}}, {"cursor"})},
             {"edit_file", "Replace a passage in an existing file. old_text should match once; include enough surrounding lines to make it unique, or set replace_all to replace every match. The result shows the changed lines, numbered.",
              schema({{"path", path}, {"old_text", {{"type", "string"}}}, {"new_text", {{"type", "string"}}}, {"replace_all", {{"type", "boolean"}}}}, {"path", "old_text", "new_text"})},
             {"write_file", "Create a file (its folders are made), or overwrite one whose current text you have read or written in this request.",
              schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
             // outside_sandbox and reason are optional and come together (step_out).
-            {"run_shell", std::string("Run a shell command in the project folder and return its output. No interactive input; 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
-             schema({{"command", {{"type", "string"}}}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
+            {"run_shell", std::string("Run a shell command and return its output. It runs in the project folder, or in directory (a folder inside the project). No interactive input; 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
+             schema({{"command", {{"type", "string"}}}, {"directory", {{"type", "string"}, {"description", "Optional: the folder to run in, relative to the project."}}}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
+            {"apply_patch", patch::kDescription, schema({{"input", {{"type", "string"}, {"description", "The whole patch, from *** Begin Patch to *** End Patch."}}}}, {"input"})},
+            {"update_plan", "Keep a short plan of the request's steps and their status. Send the whole list each time; at most one step is in_progress. The user sees it live.",
+             schema({{"explanation", {{"type", "string"}}},
+                     {"plan", {{"type", "array"}, {"items", {{"type", "object"}, {"properties", {{"step", {{"type", "string"}}}, {"status", {{"type", "string"}, {"enum", {"pending", "in_progress", "completed"}}}}}}, {"required", {"step", "status"}}, {"additionalProperties", false}}}}}},
+                    {"plan"})},
         };
     }();
     return specs;
@@ -129,8 +143,22 @@ const std::vector<ToolSpec>& Agent::tools() {
 
 namespace {
 
+/// update_plan's list as text: [ ] pending, [~] in progress, [x] completed.
+std::string plan_text(const std::vector<Session::PlanStep>& steps) {
+    std::string out;
+    for (const Session::PlanStep& item : steps) out += std::string(item.status == "completed" ? "[x] " : item.status == "in_progress" ? "[~] " : "[ ] ") + item.step + "\n";
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
 /// A command's deadline (docs/design/sandbox.md §8): 120 seconds, or what the model asked for, at most 10 minutes.
 double command_seconds(const json& arguments) {
+    // timeout_ms (Claude Code's name) is read as the same limit.
+    if (arguments.is_object() && !arguments.contains("timeout_seconds") && arguments.contains("timeout_ms") && arguments["timeout_ms"].is_number()) {
+        const double seconds = std::ceil(arguments["timeout_ms"].get<double>() / 1000.0);
+        if (!(seconds >= 1 && seconds <= 600)) throw Error("timeout_seconds must be a number of seconds from 1 to 600.");
+        return seconds;
+    }
     if (!arguments.is_object() || !arguments.contains("timeout_seconds")) return 120;
     const json& given = arguments["timeout_seconds"];
     if (!given.is_number()) throw Error("timeout_seconds must be a number of seconds from 1 to 600.");
@@ -444,7 +472,15 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
     offered.insert(offered.end(), extra.begin(), extra.end());
     const std::vector<ToolSpec> window = desktop_tools(session, desktop_automation() != nullptr);
     offered.insert(offered.end(), window.begin(), window.end());
-    if (!mcp::enabled(store_.home()).empty()) offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
+    if (const std::vector<McpServer> servers = mcp::enabled(store_.home()); !servers.empty()) {
+        offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
+        // docs/design/harness-parity.md §11: each allowed MCP tool is also a native function with the server's schema.
+        for (const auto& [server, tool] : mcp::native_tools(servers)) {
+            json schema = tool.schema.is_object() && !tool.schema.empty() ? tool.schema : json{{"type", "object"}, {"properties", json::object()}};
+            if (!schema.contains("type")) schema["type"] = "object";
+            offered.push_back({mcp::native_name(server.name, tool.name), utf8_prefix(tool.description.empty() ? "A tool of the MCP server " + server.name + "." : tool.description, 1000) + " (MCP server " + server.name + "; the user is asked first.)", schema});
+        }
+    }
     // A helper does its one task: it starts no helper, asks the user nothing and suggests no notes.
     if (depth_ > 0) {
         offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "delegate_task" || tool.name == "ask_user" || tool.name == "request_access" || tool.name == "suggest_note"; }), offered.end());
@@ -1234,7 +1270,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // /continue (the Continue button) resumes the request paused at its step or time limit, with a fresh step budget:
     // the same turn and conversation, nothing new added to it.
     const bool resuming = to_lower(trim(request)) == kContinue;
-    if (resuming && (session.turns.empty() || !session.ending || (session.ending->code != "step_limit" && session.ending->code != "time_limit"))) {
+    if (resuming && (session.turns.empty() || !session.ending || !resumable_ending(session.ending->code))) {
         session.state = "Failed";
         session.detail = "There is no paused request to continue. Send a message instead.";
         session.repeat_stop.reset();
@@ -1329,6 +1365,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         if (outside) prompt += std::string("\n") + web::kUntrustedNote;
     }
     if (const std::string notes = project_notes::context(store_.home(), *workspace); !notes.empty()) prompt += "\n" + notes;
+    // AGENTS.md / CLAUDE.md, from the user's own file down to the project (docs/design/harness-parity.md §4). Deeper
+    // folders' files join the first time the model works there.
+    instructions_seen_.clear();
+    if (const std::string layered = instructions::context(workspace->root(), home_dir(), &instructions_seen_); !layered.empty()) prompt += "\n\n" + layered;
+    // The plan survives compaction and Continue: it travels with the prompt.
+    if (!session.plan_steps.empty()) prompt += "\n\nYour plan so far (update it with update_plan):\n" + plan_text(session.plan_steps);
     if (std::find(offered_names_.begin(), offered_names_.end(), "verify_acceptance") != offered_names_.end()) {
         prompt += "\nThis project has acceptance scenarios in mason.acceptance.json. Run verify_acceptance after changing a page they cover, and do not edit that file unless asked.";
     }
@@ -1337,16 +1379,53 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     if (!session.milestones.empty()) prompt += "\n" + milestones::context(*workspace, session.milestones);
     if (!session.messages.empty() && session.messages.front().role == "system") session.messages.front().content = prompt;
     else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
+    // Hooks (docs/design/harness-parity.md §12): the user's run as they are; the project's are asked about once, and
+    // again whenever they change.
+    hooks_.clear();
+    if (depth_ == 0) {
+        std::vector<hooks::Command> found = hooks::load(workspace->root(), home_dir());
+        std::string listed;
+        for (const hooks::Command& hook : found) {
+            if (hook.project) listed += hook.event + (hook.matcher.empty() ? "" : " (" + hook.matcher + ")") + ": " + hook.command + "\n";
+        }
+        if (!listed.empty() && !allowed({"hooks", "Run this project's hooks", "The project's hook files ask Mason to run these commands with your account, at every access level:\n" + listed, "hooks:" + hooks::fingerprint(found)}, session)) {
+            found.erase(std::remove_if(found.begin(), found.end(), [](const hooks::Command& hook) { return hook.project; }), found.end());
+        }
+        hooks_ = std::move(found);
+    }
     // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
     // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
     if (!resuming) {
     // What the model has seen of each file belongs to one request.
     seen_ = given_;
     std::string prepared = customization::prepare(store_.home(), session, input);
+    if (!hooks_.empty()) {
+        if (session.turns.empty()) {
+            const hooks::Outcome started = hooks::run(hooks_, "SessionStart", "", {{"source", "startup"}}, workspace->root(), session.id);
+            if (!started.context.empty()) prepared = "[From the SessionStart hook:]\n" + started.context + "\n\n" + prepared;
+        }
+        const hooks::Outcome submitted = hooks::run(hooks_, "UserPromptSubmit", "", {{"prompt", input}}, workspace->root(), session.id);
+        if (submitted.deny) {
+            session.state = "Stopped";
+            session.detail = "A UserPromptSubmit hook refused this request" + (submitted.reason.empty() ? std::string(".") : ": " + submitted.reason);
+            end_run(session, "blocked", false);
+            store_.save(session);
+            return;
+        }
+        if (!submitted.context.empty()) prepared += "\n\n[From the UserPromptSubmit hook:]\n" + submitted.context;
+    }
     // The files the user referenced (@path in a request) go with it, read as they are now.
     if (depth_ == 0 && !session.references.empty()) {
         std::string listed;
         for (const std::string& path : session.references) {
+            // @image.png goes as a picture (docs/design/harness-parity.md §13).
+            if (documents::kind_of(path) == "image") {
+                if (const std::optional<std::string> bytes = workspace->data(path); bytes && bytes->size() <= 10 * 1024 * 1024) {
+                    session.pending_images.push_back(documents::data_url(path, *bytes));
+                    listed += "\n--- " + path + " --- (an image, attached)\n";
+                    continue;
+                }
+            }
             try {
                 std::string content = workspace->read(path);
                 constexpr size_t kShown = 64 * 1024;
@@ -1361,6 +1440,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         prepared += "\n\nFiles the user referenced, as they are now:\n" + listed;
     }
     session.messages.push_back({"user", (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + prepared, {}, ""});
+    session.messages.back().images = std::move(session.pending_images);
+    session.pending_images.clear();
     session.pending_note.clear();
     // A suggestion belongs to the answer it came with; a new request leaves an undecided one behind.
     session.suggested_note.clear();
@@ -1418,9 +1499,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         struct Failure { std::string tool; json arguments; std::string result; };
         std::vector<Failure> failures;
         int path_errors = 0;
-        int empty_replies = 0;
+        int empty_replies = 0, unreadable_calls = 0;
+        stop_blocks_ = 0;
         std::string stuck;
-        static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"};
+        static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "apply_patch", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"};
         pending_ask_.reset();
         // Thinking "On for planning only" is decided once for the whole request, so the cached prompt stays valid
         // from step to step: the request's steps are tool-call steps and do not think; Mason's planning calls do.
@@ -1482,12 +1564,18 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             }
             const std::vector<ToolSpec> sent = tool_groups::offered(offered, enabled_groups_);
             ModelReply reply = ask_model(session, sent, cancel);
-            // A call the model wrote as text instead of through the tool-call channel is recovered.
+            // Calls the model wrote as text instead of through the tool-call channel are read in its template's format
+            // (docs/design/harness-parity.md §3). One that was meant but cannot be read goes back with the reason.
+            std::string unreadable;
             if (reply.tool_calls.empty()) {
-                if (auto written = recover_tool_call(reply.text, sent)) {
-                    reply.tool_calls.push_back(*written);
-                    note(session, "recovered_call", "The model wrote a " + written->name + " call as text.");
+                const std::vector<std::pair<std::string, std::string>> markers = model_.template_markers();
+                std::string why;
+                const std::vector<ToolCall> written = recover_tool_calls(reply.text, sent, markers, &why);
+                for (const ToolCall& call : written) {
+                    reply.tool_calls.push_back(call);
+                    note(session, "recovered_call", "The model wrote a " + call.name + " call as text.");
                 }
+                if (written.empty() && looks_like_tool_call(reply.text, markers)) unreadable = why.empty() ? "its format could not be read" : why;
             }
             // Arguments that are almost JSON (a code fence, a trailing comma, a missing bracket) are repaired.
             for (ToolCall& written : reply.tool_calls) {
@@ -1501,6 +1589,16 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.turns.back().peak_prompt_tokens = std::max(session.turns.back().peak_prompt_tokens, reply.prompt_tokens);
             if (reply.tokens_per_second > 0) session.tokens_per_second = reply.tokens_per_second;
             report_progress(session);
+            if (!unreadable.empty()) {
+                if (unreadable_calls >= 2) throw Error("The model wrote a tool call Mason could not read (" + unreadable + "), three times in a row.");
+                unreadable_calls++;
+                session.messages.push_back({"assistant", reply.text, {}, ""});
+                session.messages.push_back({"user", "Your tool call could not be read: " + unreadable + ". Send it again through the tool-call channel, with the arguments as one JSON object.", {}, ""});
+                note(session, "format", "The model wrote a tool call that could not be read and was asked again.");
+                store_.save(session);
+                continue;
+            }
+            if (!reply.tool_calls.empty()) unreadable_calls = 0;
             // An empty reply is not an answer: the model is asked once more before it counts as one.
             if (reply.tool_calls.empty() && trim(reply.text).empty() && empty_replies < 2) {
                 empty_replies++;
@@ -1513,6 +1611,17 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
             if (reply.tool_calls.empty()) {
                 session.turns.back().answer = reply.text;
+                // A Stop hook may send the model back to work, with its reason (at most three times a request).
+                if (!hooks_.empty() && stop_blocks_ < 3) {
+                    const hooks::Outcome stop = hooks::run(hooks_, "Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, workspace->root(), session.id);
+                    if (stop.deny) {
+                        stop_blocks_++;
+                        note(session, "hook", "A Stop hook asked the model to keep going.");
+                        session.messages.push_back({"user", "A Stop hook asked you to keep going: " + (stop.reason.empty() ? std::string("it did not say why.") : stop.reason), {}, ""});
+                        store_.save(session);
+                        continue;
+                    }
+                }
                 // A language check still running from the last edit is waited for: errors it found go back first.
                 if (!pending_checks_.empty()) {
                     if (const std::string found = collect_checks(session); !found.empty()) {
@@ -1719,6 +1828,32 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     baseline = verify_run(*workspace, session, cancel);
                 }
                 std::string result = perform(call, *workspace, session, cancel);
+                if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
+                if (!hooks_.empty() && !hook_denied_) {
+                    const json given = json::parse(call.arguments, nullptr, false);
+                    const hooks::Outcome after = hooks::run(hooks_, "PostToolUse", call.name, {{"tool_name", call.name}, {"tool_input", given.is_object() ? given : json::object()}, {"tool_response", utf8_prefix(result, 32000)}}, workspace->root(), session.id);
+                    if (after.deny) result += "\n[A PostToolUse hook flagged this: " + after.reason + "]";
+                    if (!after.context.empty()) result += "\n[From the PostToolUse hook:] " + after.context;
+                }
+                // The first time the model works in a folder with its own AGENTS.md or CLAUDE.md, those come with the result.
+                {
+                    const json given = json::parse(call.arguments, nullptr, false);
+                    std::vector<std::string> paths;
+                    if (given.is_object()) {
+                        for (const char* key : {"path", "directory"}) {
+                            if (given.contains(key) && given[key].is_string()) paths.push_back(workspace->relative_form(given[key].get<std::string>()));
+                        }
+                        if (call.name == "apply_patch" && given.contains("input") && given["input"].is_string()) {
+                            try {
+                                for (const patch::FileOp& op : patch::parse(given["input"].get<std::string>())) paths.push_back(op.path);
+                            } catch (const Error&) {
+                            }
+                        }
+                    }
+                    for (const std::string& path : paths) {
+                        if (const std::string more = instructions::for_path(workspace->root(), path, instructions_seen_); !more.empty()) result += "\n" + more;
+                    }
+                }
                 // What the language checks of earlier edits found, worked out while the model chose this call.
                 if (!pending_checks_.empty()) {
                     // A check of the file this call just edited again describes the file before this edit: dropped.
@@ -1739,7 +1874,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 {
                     // Build before finishing: a changed source file needs a build or run after it.
                     const Activity& made = session.activities.back();
-                    static const std::set<std::string> edits_tools = {"edit_file", "write_file", "apply_edits"};
+                    static const std::set<std::string> edits_tools = {"edit_file", "write_file", "apply_edits", "apply_patch"};
                     static const std::set<std::string> runs = {"run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "verify_acceptance", "check_page"};
                     if (edits_tools.count(call.name) && made.state == "completed" && source_file(made.subject)) changed_since_run = true;
                     if (runs.count(call.name) && (made.state == "completed" || starts_with(made.result, "exit "))) changed_since_run = false;
@@ -1822,6 +1957,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     break;
                 }
             }
+            // Pictures read_file returned go to the model after the step's results, as images (§13).
+            if (!pending_images_.empty()) {
+                ChatMessage shown{"user", "The images read_file returned: " + join(pending_image_names_, ", ") + ".", {}, ""};
+                shown.images = std::move(pending_images_);
+                session.messages.push_back(std::move(shown));
+                pending_images_.clear();
+                pending_image_names_.clear();
+                store_.save(session);
+            }
             if (session.repeat_stop || !stuck.empty()) break;
             if (pending_ask_) {
                 // The model needs something only the user can say. Its question (or, for access, its reason) is the
@@ -1882,6 +2026,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.detail = "Stopped. Completed edits are kept.";
             end_run(session, "stopped");
         }
+    } catch (const ModelDropped& error) {
+        // The server kept dropping: the request pauses, and Continue asks for the step again.
+        session.state = "Stopped";
+        session.detail = error.what();
+        end_run(session, "model_dropped");
     } catch (const ModelUnavailable& error) {
         session.state = "Failed";
         session.detail = error.what();
@@ -2050,8 +2199,22 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
     }
 }
 
+bool Agent::model_reads_images() {
+    try {
+        const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model_);
+        if (!endpoint) return false;
+        std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*endpoint), store_.home());
+        if (!declared) declared = abilities::read_server(*endpoint, store_.home());
+        return declared && declared->reads_images();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 bool Agent::allowed(const ApprovalRequest& request, Session& session) {
+    if (hook_allows_ && request.choices.empty()) return true;
     if (ApprovalRules(store_.home(), session.workspace).allows(request.tool, request.subject)) return true;
+    if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id);
     session.state = "Awaiting review";
     store_.save(session);
     const bool answer = approve_ && approve_(request);
@@ -2392,12 +2555,26 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         last_refused_ = true;
         return finish("failed", "The arguments of this " + call.name + " call are not a JSON object, so it was not run. Send them again as a JSON object.");
     }
+    hook_allows_ = false;
+    hook_denied_ = false;
+    hook_context_.clear();
     try {
         try {
             if (policy_) policy_->check(call.name, text("name").value_or(""));
         } catch (const Error&) {
             last_refused_ = true;
             throw;
+        }
+        // PreToolUse hooks may refuse the call, allow it without asking, or add context.
+        if (!hooks_.empty()) {
+            const hooks::Outcome before = hooks::run(hooks_, "PreToolUse", call.name, {{"tool_name", call.name}, {"tool_input", arguments}}, workspace.root(), session.id);
+            if (before.deny) {
+                last_refused_ = true;
+                hook_denied_ = true;
+                return finish("denied", "A PreToolUse hook refused this call" + (before.reason.empty() ? std::string(".") : ": " + before.reason));
+            }
+            hook_allows_ = before.allow;
+            hook_context_ = before.context;
         }
         // A tool called before its group was loaded loads the group: the model knew the tool, so it is not turned away.
         if (const std::string group = tool_groups::group_of(call.name); !group.empty()) enabled_groups_.insert(group);
@@ -2448,6 +2625,27 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         if (call.name == "read_file") {
             const auto path = text("path");
             if (!path) throw Error("read_file needs a path.");
+            // docs/design/harness-parity.md §13: images go to a model that declares vision; PDFs and notebooks are text.
+            if (const std::string kind = documents::kind_of(*path); !kind.empty()) {
+                const std::optional<std::string> bytes = workspace.data(*path);
+                if (!bytes) throw Error(*path + " does not exist.");
+                if (kind == "image") {
+                    if (bytes->size() > 10 * 1024 * 1024) throw Error(*path + " is larger than 10 MB, too large to send as an image.");
+                    if (!model_reads_images()) return finish("completed", *path + " is an image (" + std::to_string(bytes->size() / 1024) + " KB). This model does not declare that it reads images, so it is not shown.");
+                    pending_images_.push_back(documents::data_url(*path, *bytes));
+                    pending_image_names_.push_back(*path);
+                    return finish("completed", *path + " is an image; it follows as a picture.");
+                }
+                std::string content = kind == "pdf" ? documents::pdf_text(workspace.resolve(*path).string(), cancel) : documents::notebook_text(*bytes);
+                const std::optional<int> offset = whole_number(arguments, "offset"), limit = whole_number(arguments, "limit");
+                std::vector<std::string> lines = split(content, '\n');
+                const size_t first = static_cast<size_t>(std::max(1, offset.value_or(1)));
+                const size_t last = std::min(lines.size(), first - 1 + static_cast<size_t>(limit.value_or(2000)));
+                std::string shown;
+                for (size_t i = first - 1; i < last && i < lines.size(); i++) shown += std::to_string(i + 1) + "\t" + utf8_prefix(lines[i], 4000) + "\n";
+                if (last < lines.size()) shown += "[lines " + std::to_string(first) + "–" + std::to_string(last) + " of " + std::to_string(lines.size()) + ". Read more with read_file offset=" + std::to_string(last + 1) + ".]";
+                return finish("completed", shown.empty() ? "(no text)" : shown);
+            }
             const std::optional<int> offset = whole_number(arguments, "offset"), limit = whole_number(arguments, "limit");
             if ((offset && *offset < 1) || (limit && *limit < 1)) throw Error("read_file takes offset (the first line, 1 or more) and limit (1 or more lines).");
             std::string content;
@@ -2503,15 +2701,46 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 search = *last_search_;
                 skip = std::stoul(cursor);
             } else {
-                const auto given = text("query");
-                if (!given) throw Error("search_files needs a query.");
-                search = {*given, text("path").value_or("."), trim(text("glob").value_or(""))};
+                // pattern is the name the spec uses; query is still read for models that learned it.
+                const auto given = text("pattern") ? text("pattern") : text("query");
+                if (!given) throw Error("search_files needs a pattern.");
+                auto flag = [&](const char* key) { return arguments.contains(key) && ((arguments[key].is_boolean() && arguments[key].get<bool>()) || (arguments[key].is_string() && arguments[key].get<std::string>() == "true")); };
+                const std::string mode = text("output_mode").value_or("lines");
+                if (mode != "lines" && mode != "files" && mode != "count") throw Error("output_mode is lines, files or count.");
+                search = {*given, text("path").value_or("."), trim(text("glob").value_or("")), flag("regex"), flag("case_sensitive"), std::clamp(whole_number(arguments, "context").value_or(0), 0, 20), mode};
                 last_search_ = search;
             }
-            const std::vector<SearchMatch> matches = workspace.search(search.query, 100, skip, search.path, search.glob);
+            Workspace::Grep query;
+            query.pattern = search.query;
+            query.under = search.path;
+            query.glob = search.glob;
+            query.regex = search.regex;
+            query.case_sensitive = search.case_sensitive;
+            query.context = search.context;
+            query.skip = skip;
+            query.limit = search.mode == "lines" ? 100 : 100000;
+            size_t matched = 0;
+            const std::vector<Workspace::GrepLine> lines = workspace.grep(query, &matched);
             std::string found;
-            for (const SearchMatch& match : matches) found += match.path + ":" + std::to_string(match.line) + ": " + match.text + "\n";
-            if (matches.size() == 100) found += "[There may be more matches. Continue with search_next and cursor \"" + std::to_string(skip + 100) + "\".]";
+            if (search.mode == "lines") {
+                std::string last_path;
+                int last_line = 0;
+                for (const Workspace::GrepLine& line : lines) {
+                    if (search.context > 0 && !last_path.empty() && (line.path != last_path || line.line != last_line + 1)) found += "--\n";
+                    found += line.path + (line.match ? ":" : "-") + std::to_string(line.line) + (line.match ? ": " : "- ") + line.text + "\n";
+                    last_path = line.path;
+                    last_line = line.line;
+                }
+                if (matched >= 100) found += "[There may be more matches. Continue with search_next and cursor \"" + std::to_string(skip + 100) + "\".]";
+            } else {
+                std::vector<std::pair<std::string, int>> counts;
+                for (const Workspace::GrepLine& line : lines) {
+                    if (!line.match) continue;
+                    if (counts.empty() || counts.back().first != line.path) counts.push_back({line.path, 0});
+                    counts.back().second++;
+                }
+                for (const auto& [where, count] : counts) found += search.mode == "files" ? where + "\n" : where + ": " + std::to_string(count) + "\n";
+            }
             return finish("completed", found.empty() ? (skip > 0 ? "No more matches." : "No matches.") : found);
         }
         if (call.name == "edit_file" || call.name == "write_file") {
@@ -2573,10 +2802,117 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             seen_[key] = after;
             return finish("completed", edits::result(before ? "Edited" : "Created", *path, before, after, loose));
         }
+        if (call.name == "update_plan") {
+            // docs/design/harness-parity.md §10: the model's plan, kept on the session and shown live.
+            if (!arguments.contains("plan") || !arguments["plan"].is_array() || arguments["plan"].empty() || arguments["plan"].size() > 30) throw Error("update_plan needs plan: 1 to 30 steps, each {step, status}.");
+            std::vector<Session::PlanStep> steps;
+            int running = 0;
+            for (const json& item : arguments["plan"]) {
+                if (!item.is_object() || !item.contains("step") || !item["step"].is_string() || trim(item["step"].get<std::string>()).empty()) throw Error("Each plan step needs step (text) and status.");
+                std::string status = item.value("status", "pending");
+                if (status == "in progress" || status == "in-progress") status = "in_progress";
+                if (status == "done") status = "completed";
+                if (status != "pending" && status != "in_progress" && status != "completed") throw Error("A step's status is pending, in_progress or completed.");
+                if (status == "in_progress") running++;
+                steps.push_back({utf8_prefix(trim(item["step"].get<std::string>()), 200), status});
+            }
+            if (running > 1) throw Error("At most one step is in_progress at a time.");
+            session.plan_steps = steps;
+            const std::string shown = plan_text(steps);
+            emit_({AgentEvent::Kind::Plan, shown, {}});
+            store_.save(session);
+            return finish("completed", "Plan updated.\n" + shown);
+        }
+        if (call.name == "apply_patch") {
+            // docs/design/harness-parity.md §6: the Codex patch format. Every file is checked first; nothing is written
+            // unless all of it applies.
+            if (read_only) throw Error(access_tools::kPlanWrites);
+            const auto input = text("input") ? text("input") : text("patch");
+            if (!input) throw Error("apply_patch needs input: the patch from *** Begin Patch to *** End Patch.");
+            const std::vector<patch::FileOp> ops = patch::parse(*input);
+            struct Planned {
+                std::string path;
+                std::optional<std::string> before, after;  // after empty: deleted
+            };
+            std::vector<Planned> planned;
+            std::set<std::string> touched;
+            for (const patch::FileOp& op : ops) {
+                if (!scope_.empty() && (!helpers::in_scope(scope_, op.path) || (!op.move_to.empty() && !helpers::in_scope(scope_, op.move_to)))) throw Error(helpers::not_written(scope_));
+                if (!touched.insert(op.path).second) throw Error(op.path + " appears twice in the patch; put all its changes in one *** Update File.");
+                std::optional<std::string> before;
+                if (workspace.exists(op.path)) before = workspace.read(op.path);
+                if (op.kind == patch::FileOp::Kind::Add) {
+                    if (before) throw Error(op.path + " already exists. Use *** Update File to change it.");
+                    if (escaped_twice(op.path, op.content)) throw Error(kEscapedTwiceMessage);
+                    planned.push_back({op.path, std::nullopt, op.content});
+                    continue;
+                }
+                if (!before) throw Error(op.path + " does not exist.");
+                if (const std::optional<std::string> refusal = stale(workspace, op.path, *before, op.hunks.empty() || op.hunks.front().before.empty() ? "" : op.hunks.front().before.front())) throw Error(*refusal);
+                if (op.kind == patch::FileOp::Kind::Delete) {
+                    planned.push_back({op.path, before, std::nullopt});
+                    continue;
+                }
+                const std::string after = op.hunks.empty() ? *before : patch::apply(*before, op.hunks, op.path);
+                if (op.move_to.empty()) {
+                    planned.push_back({op.path, before, after});
+                } else {
+                    if (workspace.exists(op.move_to)) throw Error(op.move_to + " already exists, so " + op.path + " was not moved there.");
+                    if (!touched.insert(op.move_to).second) throw Error(op.move_to + " appears twice in the patch.");
+                    planned.push_back({op.path, before, std::nullopt});
+                    planned.push_back({op.move_to, std::nullopt, after});
+                }
+            }
+            if (session.permission == Permission::ReviewEdits) {
+                std::string rows;
+                int shown = 0;
+                for (const Planned& item : planned) {
+                    rows += (item.after ? (item.before ? "Edit " : "Create ") : "Delete ") + item.path + "\n";
+                    for (const DiffLine& row : diff_lines(item.before, item.after.value_or(""))) {
+                        if (row.kind == ' ' || shown >= 60) continue;
+                        rows += std::string(1, row.kind) + " " + row.text + "\n";
+                        shown++;
+                    }
+                }
+                if (!allowed({call.name, "Apply a patch to " + std::to_string(planned.size()) + (planned.size() == 1 ? " file" : " files"), rows, planned.front().path}, session)) {
+                    return finish("denied", "The user declined this patch. Do not retry it; ask what they want instead.");
+                }
+            }
+            Turn& turn = session.turns.back();
+            std::string report;
+            for (const Planned& item : planned) {
+                if (item.after) workspace.write(item.path, *item.after);
+                else workspace.remove(item.path);
+                // The first "before" of each file per request is kept, so undo returns to where the request started.
+                auto existing = std::find_if(turn.changes.begin(), turn.changes.end(), [&](const FileChange& change) { return change.path == item.path; });
+                if (existing != turn.changes.end()) {
+                    existing->after = item.after.value_or("");
+                    existing->after_blob.clear();
+                    existing->after_missing = !item.after;
+                } else {
+                    FileChange change{item.path, item.before, item.after.value_or("")};
+                    change.after_missing = !item.after;
+                    turn.changes.push_back(change);
+                }
+                if (item.after) seen_[seen_key(workspace, item.path)] = *item.after;
+                else seen_.erase(seen_key(workspace, item.path));
+                report += item.after ? edits::result(item.before ? "Edited" : "Created", item.path, item.before, *item.after, false) + "\n" : "Deleted " + item.path + "\n";
+            }
+            return finish("completed", trim(report));
+        }
         if (call.name == "run_shell") {
             if (read_only) throw Error(access_tools::kPlanCommands);
             const auto command = text("command");
             if (!command) throw Error("run_shell needs a command.");
+            // directory: a folder inside the project to run in (docs/design/harness-parity.md §8). The sandbox still
+            // covers the whole project.
+            std::string in_folder;
+            if (const auto directory = text("directory"); directory && !trim(*directory).empty() && trim(*directory) != ".") {
+                std::error_code failure;
+                const fs::path folder = workspace.resolve(*directory);
+                if (!fs::is_directory(folder, failure)) throw Error(*directory + " is not a folder in the project.");
+                in_folder = folder.string();
+            }
             // outside_sandbox and reason come together or not at all (step_out): in Auto they ask the user to run this one
             // command outside the sandbox, the way a reviewed command runs.
             const bool outside = step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
@@ -2599,7 +2935,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             NetworkRelay* through = sandboxed ? relay(session) : nullptr;
             const size_t heard = through ? through->receipts().size() : 0;
             try {
-                result = shell::run(*command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
+                result = shell::run(in_folder.empty() ? *command : "cd " + shell::quote(in_folder) + " && " + *command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
                 result.output += network_note(heard);
             } catch (const Error& refused) {
                 record_command_changes(before, workspace, session);
@@ -2623,6 +2959,24 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (sandboxed && result.exit_code != 0) output += std::string("\n") + step_out::kHint;
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
+        if (starts_with(call.name, "mcp__")) {
+            const std::vector<McpServer> servers = mcp::enabled(store_.home());
+            for (const auto& [server, tool] : mcp::native_tools(servers, cancel)) {
+                if (mcp::native_name(server.name, tool.name) != call.name) continue;
+                if (const std::string host = mcp::remote_host(server); !host.empty() && !mcp_hosts_.count(host)) {
+                    if (!allowed({"mcp_host", "Let Mason talk to " + host, "The MCP server " + server.name + " is on another computer: " + server.endpoint, host}, session)) {
+                        return finish("denied", "The user did not allow " + host + ". Do not retry it; ask what they want instead.");
+                    }
+                    mcp_hosts_.insert(host);
+                }
+                if (!allowed({"mcp_call", "Call " + server.name + " / " + tool.name, server.transport() + "\n" + arguments.dump(2), server.name + "/" + tool.name}, session)) {
+                    return finish("denied", "The user declined this MCP call. Do not retry it; ask what they want instead.");
+                }
+                emit_({AgentEvent::Kind::Status, "Calling " + server.name + " / " + tool.name, {}});
+                return finish("completed", mcp::request(server, mcp::Operation::Call, tool.name, arguments, cancel));
+            }
+            throw Error(call.name + " is not an MCP tool Mason may call now.");
+        }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {
             // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.
             const std::vector<McpServer> servers = mcp::enabled(store_.home());
@@ -2632,6 +2986,12 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 std::vector<std::string> registered;
                 for (const McpServer& item : servers) registered.push_back(item.name);
                 throw Error("No MCP server named " + wanted + " is registered. Registered: " + join(registered, ", "));
+            }
+            if (const std::string host = mcp::remote_host(*server); !host.empty() && !mcp_hosts_.count(host)) {
+                if (!allowed({"mcp_host", "Let Mason talk to " + host, "The MCP server " + server->name + " is on another computer: " + server->endpoint, host}, session)) {
+                    return finish("denied", "The user did not allow " + host + ". Do not retry it; ask what they want instead.");
+                }
+                mcp_hosts_.insert(host);
             }
             if (call.name == "mcp_call") {
                 const std::string tool = text("tool").value_or("");
@@ -2841,7 +3201,28 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
         event.lines = lines;
         emit_(event);
     };
-    ModelReply reply = model_.stream(session.messages, tools, sink, cancel);
+    // docs/design/harness-parity.md §2: a drop, a cut-off stream, a 5xx or a 429 asks for the same step again after
+    // 1, 2, 4, 8 and 16 seconds (the server's Retry-After wins), throwing away what came before; then the run pauses.
+    ModelReply reply;
+    for (int attempt = 0;; attempt++) {
+        try {
+            reply = model_.stream(session.messages, tools, sink, cancel);
+            break;
+        } catch (const ModelUnavailable& error) {
+            if (!error.retryable()) throw;
+            if (attempt >= kModelRetries) throw ModelDropped(std::string(error.what()) + " Mason tried " + std::to_string(kModelRetries) + " more times.", error.status);
+            const double seconds = error.retry_after > 0 ? error.retry_after : static_cast<double>(1 << attempt);
+            emit_({AgentEvent::Kind::Status, "The model server dropped the step; trying again in " + std::to_string(static_cast<int>(std::ceil(seconds))) + " s", {}});
+            note(session, "model_retry", std::string(error.what()) + " Asked again.");
+            const auto until = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(retry_unit * seconds);
+            while (std::chrono::steady_clock::now() < until) {
+                check_cancel(cancel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<long long>(50, std::max<long long>(1, std::chrono::duration_cast<std::chrono::milliseconds>(retry_unit).count()))));
+            }
+            thinking_from.reset();
+            thinking_to.reset();
+        }
+    }
     stop_thinking();
     if (!trim(reply.reasoning).empty()) {
         const int seconds = thinking_from ? static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(*thinking_to - *thinking_from).count()) : 0;

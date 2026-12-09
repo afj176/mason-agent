@@ -62,6 +62,7 @@ std::optional<EndingStyle> ending_style(const std::string& code) {
         {"model_stuck", {"⊘", "warning", "Model stuck", "model"}},
         {"step_limit", {"⏸", "warning", "Paused at the step limit", "Mason limit"}},
         {"time_limit", {"⏸", "warning", "Paused at the time limit", "Mason limit"}},
+        {"model_dropped", {"⏸", "warning", "Paused: the model server dropped", "model server"}},
         {"blocked", {"⊘", "warning", "Blocked by checks", "project"}},
         {"stopped", {"■", "neutral", "Stopped by you", "you"}},
         {"model_unavailable", {"✗", "danger", "Model unavailable", "model server"}},
@@ -78,6 +79,7 @@ std::string ending_hint(const std::string& code, bool terminal) {
     if (code == "model_loop") return std::string(RepeatStop::kOrigin) + " Send another message to continue, or " + larger;
     if (code == "model_stuck") return std::string(RepeatStop::kOrigin) + " Try rephrasing, or " + larger;
     if (code == "step_limit" || code == "time_limit") return terminal ? "Type /continue to resume this request with a fresh step budget, or send another message." : "Continue resumes this request with a fresh step budget, or send another message.";
+    if (code == "model_dropped") return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
 }
@@ -343,6 +345,10 @@ json to_json(const Session& session) {
             result["milestones"].push_back(std::move(saved));
         }
     }
+    if (!session.plan_steps.empty()) {
+        result["planSteps"] = json::array();
+        for (const Session::PlanStep& item : session.plan_steps) result["planSteps"].push_back({{"step", item.step}, {"status", item.status}});
+    }
     if (!session.archived.empty()) {
         result["archived"] = json::array();
         for (const ChatMessage& message : session.archived) result["archived"].push_back(message_json(message));
@@ -413,6 +419,9 @@ Session session_from_json(const json& value) {
     }
     for (const json& item : value.value("comments", json::array())) {
         if (item.is_object()) session.comments.push_back({item.value("id", new_id()), item.value("path", ""), item.value("revision", ""), item.value("original", false), item.value("line", 0), item.value("quote", ""), item.value("note", "")});
+    }
+    for (const json& item : value.value("planSteps", json::array())) {
+        if (item.is_object()) session.plan_steps.push_back({item.value("step", ""), item.value("status", "pending")});
     }
     for (const json& item : value.value("milestones", json::array())) {
         if (!item.is_object()) continue;

@@ -159,7 +159,7 @@ namespace {
 
 /// The endings that get a card at the end of the transcript: the ones the user should understand before going on.
 bool has_end_card(const std::string& code) {
-    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_unavailable" || code == "blocked";
+    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "model_unavailable" || code == "blocked";
 }
 
 /// At the end of a request that a loop, a limit, the model server or the project's checks ended: a calm card in the
@@ -206,7 +206,7 @@ Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const 
     }
     card->append(*glyph);
     card->append(*text);
-    if (ending.code == "step_limit" || ending.code == "time_limit") {
+    if (resumable_ending(ending.code)) {
         // Continue resumes the same request with a fresh step budget (docs/design/harness-speed.md §8).
         auto* go_on = Gtk::make_managed<Gtk::Button>("Continue");
         go_on->add_css_class("suggested-action");

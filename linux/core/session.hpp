@@ -100,6 +100,8 @@ struct EndingStyle {
 /// The one table of endings: done, unverified, question, model_loop, model_stuck, step_limit, time_limit, blocked,
 /// stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
 std::optional<EndingStyle> ending_style(const std::string& code);
+/// Whether Continue resumes a run that ended this way: the step and time limits, and a model server that kept dropping.
+inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped"; }
 /// The line said after an ending's detail, or empty when the ending has none.
 std::string ending_hint(const std::string& code, bool terminal = true);
 
@@ -327,6 +329,14 @@ struct Session {
     std::vector<ReviewComment> comments;
     /// The saved plan, if the user made one.
     std::vector<Milestone> milestones;
+    /// The model's working plan from update_plan (docs/design/harness-parity.md §10): steps and their status (pending,
+    /// in_progress, completed). Kept through compaction and Continue.
+    struct PlanStep {
+        std::string step, status;
+    };
+    std::vector<PlanStep> plan_steps;
+    /// Pictures that go with the next request (mason exec -i), as data: addresses. Not saved.
+    std::vector<std::string> pending_images;
     /// The window of another app the user attached, which Mason may read and, with approval, operate.
     std::optional<DesktopWindow> desktop;
     /// Set when the latest request ended because the model repeated a tool call.

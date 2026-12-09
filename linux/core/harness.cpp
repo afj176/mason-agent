@@ -406,7 +406,6 @@ std::string prepare(const fs::path& home, const Session& session, const std::str
 namespace compaction {
 namespace {
 
-constexpr size_t kTranscriptLimit = 48000;
 constexpr const char* kSummaryHeading = "Summary of the earlier conversation (the original messages are archived):";
 
 std::string upper(std::string text) {
@@ -428,26 +427,44 @@ std::optional<std::string> read_marker(const ToolCall& call, const std::string& 
     return "[read " + path + ", " + std::to_string(lines) + (lines == 1 ? " line]" : " lines]");
 }
 
-std::string transcript(const std::vector<ChatMessage>& messages, size_t from, size_t to) {
+/// The conversation from `from` to `to` as text pieces, one per message (file bodies replaced by markers).
+std::vector<std::string> transcript_pieces(const std::vector<ChatMessage>& messages, size_t from, size_t to) {
     std::map<std::string, const ToolCall*> calls;
     for (size_t index = 0; index < to && index < messages.size(); index++) {
         for (const ToolCall& call : messages[index].tool_calls) calls[call.id] = &call;
     }
-    std::string joined;
+    std::vector<std::string> pieces;
     for (size_t index = from; index < to; index++) {
         const ChatMessage& message = messages[index];
         // The previous digest goes in whole, so each compaction builds on it with only the newer messages.
         const bool digest = starts_with(message.content, kSummaryHeading);
-        std::string text = !digest && utf8_length(message.content) > 2000 ? utf8_prefix(message.content, 1400) + "\n[…]\n" + utf8_suffix(message.content, 500) : message.content;
+        std::string text = !digest && utf8_length(message.content) > 4000 ? utf8_prefix(message.content, 2800) + "\n[…]\n" + utf8_suffix(message.content, 1000) : message.content;
         // File bodies are not summarised: the agent reads the file again if it needs it.
         if (message.role == "tool" && calls.count(message.tool_call_id)) {
             if (const std::optional<std::string> marker = read_marker(*calls[message.tool_call_id], message.content)) text = *marker;
         }
         for (const ToolCall& call : message.tool_calls) text += (text.empty() ? "" : "\n") + std::string("calls ") + call.name + " " + utf8_prefix(call.arguments, 600);
-        joined += (joined.empty() ? "" : "\n\n") + upper(message.role) + ": " + text;
+        pieces.push_back(upper(message.role) + ": " + text);
     }
-    if (utf8_length(joined) <= kTranscriptLimit) return joined;
-    return utf8_prefix(joined, kTranscriptLimit / 3) + "\n\n[… the middle of the conversation is omitted …]\n\n" + utf8_suffix(joined, kTranscriptLimit * 2 / 3);
+    return pieces;
+}
+
+/// The files the archived part of the conversation touched: what the requests changed and what tools named.
+std::vector<std::string> files_touched(const Session& session, size_t to) {
+    std::vector<std::string> files;
+    auto add = [&](const std::string& path) {
+        if (!path.empty() && std::find(files.begin(), files.end(), path) == files.end() && files.size() < 60) files.push_back(path);
+    };
+    for (const Turn& turn : session.turns) {
+        for (const FileChange& change : turn.changes) add(change.path);
+    }
+    for (size_t index = 0; index < to && index < session.messages.size(); index++) {
+        for (const ToolCall& call : session.messages[index].tool_calls) {
+            const json arguments = json::parse(call.arguments, nullptr, false);
+            if (arguments.is_object() && arguments.contains("path") && arguments["path"].is_string() && call.name != "list_files" && call.name != "search_files") add(arguments["path"].get<std::string>());
+        }
+    }
+    return files;
 }
 
 }  // namespace
@@ -475,18 +492,42 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
     if (session.messages.size() <= 1 || session.messages.front().role != "system") return false;
     const size_t start = cut(session.messages, keep);
     if (start < 3) return false;  // fewer than two older messages
-    const std::vector<ChatMessage> ask = {
-        {"system", "You condense a coding session so the same agent can continue it with less text. Reply with the summary only.", {}, ""},
-        {"user",
-         "Summarise the session below for the agent that will continue it. Keep: what the user asked for and any constraints they set; "
-         "decisions made; each file read or changed and its current state; commands run and what they showed; what is still to do. "
-         "Use exact paths, names and values. Do not invent anything. At most 400 words.\n\n" + transcript(session.messages, 1, start),
-         {}, ""},
-    };
+    // docs/design/harness-parity.md §9: the whole history, in chunks sized to the context, each folded into the summary
+    // so far; a fixed outline; up to about 3K tokens.
+    const int window = model.context_window();
+    const size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
+    std::vector<std::string> chunks(1);
+    for (const std::string& piece : transcript_pieces(session.messages, 1, start)) {
+        const std::string clipped = utf8_length(piece) > chunk_limit ? utf8_prefix(piece, chunk_limit - 100) : piece;
+        if (!chunks.back().empty() && utf8_length(chunks.back()) + utf8_length(clipped) > chunk_limit) chunks.emplace_back();
+        chunks.back() += (chunks.back().empty() ? "" : "\n\n") + clipped;
+    }
     const RequestPurpose purpose("digest");
-    const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
-    const std::string summary = trim(reply.text);
-    if (summary.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
+    std::string summary;
+    for (size_t index = 0; index < chunks.size(); index++) {
+        check_cancel(cancel);
+        const std::string part = chunks.size() == 1 ? "the session" : "part " + std::to_string(index + 1) + " of " + std::to_string(chunks.size()) + " of the session";
+        const std::vector<ChatMessage> ask = {
+            {"system", "You condense a coding session so the same agent can continue it with less text. Reply with the summary only.", {}, ""},
+            {"user",
+             std::string(summary.empty() ? "" : "The summary of the session so far:\n" + summary + "\n\nFold the next part into it and reply with the whole updated summary.\n\n") +
+                 "Summarise " + part + " for the agent that will continue it, under exactly these headings:\n"
+                 "## Request\n## Decisions\n## Files touched\n## Commands and results\n## Errors\n## What's left\n"
+                 "Use exact paths, names and values. Do not invent anything. At most 2,000 words.\n\n" + chunks[index],
+             {}, ""},
+        };
+        const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
+        const std::string folded = trim(reply.text);
+        if (folded.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
+        summary = utf8_length(folded) > 14000 ? utf8_prefix(folded, 14000) + "\n[…]" : folded;
+    }
+    // The files touched and the current plan come back after the summary, as they are.
+    const std::vector<std::string> touched = files_touched(session, start);
+    if (!touched.empty()) summary += "\n\nFiles touched so far: " + join(touched, ", ") + ".";
+    if (!session.plan_steps.empty()) {
+        summary += "\n\nThe current plan:";
+        for (const Session::PlanStep& step : session.plan_steps) summary += std::string("\n") + (step.status == "completed" ? "[x] " : step.status == "in_progress" ? "[~] " : "[ ] ") + step.step;
+    }
     const std::string block = std::string(kSummaryHeading) + "\n" + summary;
     session.archived.insert(session.archived.end(), session.messages.begin() + 1, session.messages.begin() + static_cast<std::ptrdiff_t>(start));
     std::vector<ChatMessage> kept = {session.messages.front()};

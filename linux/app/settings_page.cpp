@@ -691,6 +691,17 @@ void SettingsPage::refresh() {
         }
     }
 
+    // ---- model servers on other computers (docs/design/harness-parity.md §15) ----
+    {
+        AdwPreferencesGroup* remote_group = group(content_, "Model servers on other computers", "A model server elsewhere on your network, used only once you add it here. Its API key is sent to that host only.");
+        for (const RemoteServer& server : remote_servers(home)) {
+            const std::string url = server.url;
+            AdwActionRow* line = row(remote_group, url, std::string("Remote") + (server.key.empty() ? "" : " · with an API key"));
+            button(line, "Remove", [run, url] { run("/remote", "remove " + url); });
+        }
+        entry_row(remote_group, "Add a server", "http://192.168.1.20:8080  [API_KEY]", "Add", [run](const std::string& text) { run("/remote", "add " + text); });
+    }
+
     // ---- model roles ----
     AdwPreferencesGroup* roles_group = group(content_, "Model roles", "Other local models beside the one doing the work. A reviewer reads what a request changed before it may finish, and for the Review button. A visual model looks at pictures of a window.");
     AdwActionRow* reviewer_row = row(roles_group, "Reviewer", chosen_roles.reviewer ? chosen_roles.reviewer->model + " at " + chosen_roles.reviewer->url : "The model doing the work");

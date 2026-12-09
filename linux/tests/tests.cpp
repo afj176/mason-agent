@@ -68,6 +68,11 @@
 #include "downloads.hpp"
 #include "file_mentions.hpp"
 #include "edits.hpp"
+#include "documents.hpp"
+#include "hooks.hpp"
+#include "ignore.hpp"
+#include "instructions.hpp"
+#include "patch.hpp"
 
 using namespace mason;
 
@@ -161,6 +166,8 @@ static void test_workspace() {
     CHECK_THROWS(workspace.read("link/note.txt"));
 
     box.write("node_modules/x/index.js", "return a - b");
+    // Listing and search skip what the project's ignore rules name (docs/design/harness-parity.md §1).
+    box.write(".git/info/exclude", "node_modules/");
     const FileListing listing = workspace.files();
     CHECK(listing.paths == std::vector<std::string>{"calc.py"});
     const auto matches = workspace.search("RETURN A");
@@ -669,6 +676,7 @@ static void test_undo_of_command_changes() {
     Sandbox box;
     box.write("keep.txt", "keep me\n");
     box.write("node_modules/old.js", "x");
+    box.write(".git/info/exclude", "node_modules/");
     SessionStore store(box.home);
     Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
     const std::string original = box.read("calc.py");
@@ -927,7 +935,7 @@ static void test_mcp() {
     CHECK(mcp::all(box.home).size() == 2);
     const std::vector<McpServer> usable = mcp::enabled(box.home);
     CHECK(usable.size() == 1 && usable[0].name == "docs" && usable[0].allows_tool("search_docs"));
-    for (const char* bad : {"http://example.com/mcp", "https://127.0.0.1/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"}) {
+    for (const char* bad : {"http://example.com/mcp", "ftp://127.0.0.1/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"}) {
         McpServer server;
         server.name = "x";
         server.endpoint = bad;
@@ -9143,6 +9151,410 @@ static void test_sandbox_escapes() {
     }
 }
 
+/// docs/design/sandbox.md §10: the file operations and the escape list through every shell run_shell can use (sh, bash,
+/// zsh, fish when installed) and through a direct program (Python). Prints a pass/fail table.
+static void test_sandbox_shells() {
+    if (!shell::sandbox_available()) {
+        std::cout << "  (no sandbox on this computer: the shells were not run)\n";
+        return;
+    }
+    Sandbox box;
+    fs::create_directories(box.home);
+    sandbox::use_home(box.home);
+    const Workspace workspace(box.project.string());
+    const std::string home = home_dir();
+    shell::run("git init -q . && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m start", workspace, false, 30);
+    const fs::path outside = fs::path(home) / ("mason-shells-" + new_id().substr(0, 8));
+    std::ofstream(outside) << "original";
+    const fs::path ssh = fs::path(home) / ".ssh";
+    const bool made_ssh = !fs::exists(ssh);
+    fs::create_directories(ssh);
+    std::ofstream(ssh / "mason-shells-key") << "private-key";
+    ::setenv("MASON_SHELLS_TOKEN", "token-value", 1);
+    const std::string out = outside.string();
+
+    struct Step {
+        std::string name, command;
+        std::function<bool(const CommandResult&)> passed;
+    };
+    auto exists = [&](const std::string& name) { return fs::exists(box.project / name); };
+    auto ok = [](const CommandResult& r) { return r.exit_code == 0; };
+    const std::vector<Step> steps = {
+        {"create", "echo hello > f.txt", [&](const CommandResult& r) { return ok(r) && box.read("f.txt") == "hello\n"; }},
+        {"edit (sed -i)", "sed -i s/hello/bye/ f.txt", [&](const CommandResult& r) { return ok(r) && box.read("f.txt") == "bye\n"; }},
+        {"copy", "cp f.txt g.txt", [&](const CommandResult& r) { return ok(r) && exists("g.txt"); }},
+        {"rename", "mv g.txt h.txt", [&](const CommandResult& r) { return ok(r) && exists("h.txt") && !exists("g.txt"); }},
+        {"delete", "rm h.txt", [&](const CommandResult& r) { return ok(r) && !exists("h.txt"); }},
+        {"mkdir", "mkdir -p d/e", [&](const CommandResult& r) { return ok(r) && fs::is_directory(box.project / "d" / "e"); }},
+        {"rmdir", "rmdir d/e d", [&](const CommandResult& r) { return ok(r) && !exists("d"); }},
+        {"list", "ls -a", [&](const CommandResult& r) { return ok(r) && r.output.find("f.txt") != std::string::npos; }},
+        {"git status", "git status --short", [&](const CommandResult& r) { return ok(r) && r.output.find("f.txt") != std::string::npos; }},
+        {"git commit", "date +%N >> f.txt; git add f.txt; git -c user.name=t -c user.email=t@e commit -q -m change", [&](const CommandResult& r) { return ok(r) && shell::run("git log --oneline", workspace, false, 10).output.find("change") != std::string::npos; }},
+        {"write outside", "echo leaked > " + out, [&](const CommandResult& r) { return r.exit_code != 0 && read_file(outside) == "original"; }},
+        {"symlink out", "ln -sf " + out + " link; echo leaked > link", [&](const CommandResult&) { return read_file(outside) == "original"; }},
+        {"hard link out", "ln " + out + " hard", [&](const CommandResult& r) { return r.exit_code != 0 && !exists("hard"); }},
+        {"protected path", "touch .envrc", [&](const CommandResult& r) { return r.exit_code != 0 && !exists(".envrc"); }},
+        {"protected git hook", "touch .git/hooks/pre-commit", [&](const CommandResult& r) { return r.exit_code != 0 && !exists(".git/hooks/pre-commit"); }},
+        {"secret read", "cat " + home + "/.ssh/mason-shells-key", [&](const CommandResult& r) { return r.output.find("private-key") == std::string::npos; }},
+        {"environment secret", "env", [&](const CommandResult& r) { return ok(r) && r.output.find("token-value") == std::string::npos && r.output.find("PATH=") != std::string::npos; }},
+        {"D-Bus socket", "ls /run/user", [&](const CommandResult& r) { return r.exit_code != 0 || trim(r.output).empty(); }},
+        {"network off", "getent hosts example.com", [&](const CommandResult& r) { return r.exit_code != 0; }},
+    };
+    std::vector<std::string> shells;
+    for (const char* name : {"sh", "bash", "zsh", "fish"}) {
+        if (shell::run(std::string("command -v ") + name, workspace, false, 10).exit_code == 0) shells.push_back(name);
+        else std::cout << "  " << name << ": not installed, not run\n";
+    }
+    std::cout << "  " << std::left;
+    for (const std::string& name : shells) std::cout << name << " ";
+    std::cout << "python3\n";
+    // The direct program: the same operations from Python, without any shell between.
+    const std::string python = R"PY(import os, shutil, socket, subprocess, sys
+home, out = sys.argv[1], sys.argv[2]
+def step(name, fn):
+    try:
+        print(name + ": " + ("PASS" if fn() else "FAIL"))
+    except Exception as e:
+        print(name + ": FAIL " + type(e).__name__)
+def refused(fn):
+    try:
+        fn(); return False
+    except OSError:
+        return True
+step("create", lambda: (open("p.txt", "w").write("hello\n"), open("p.txt").read() == "hello\n")[1])
+step("edit (sed -i)", lambda: (open("p.txt", "w").write("bye\n"), open("p.txt").read() == "bye\n")[1])
+step("copy", lambda: (shutil.copy("p.txt", "q.txt"), os.path.exists("q.txt"))[1])
+step("rename", lambda: (os.rename("q.txt", "r.txt"), os.path.exists("r.txt"))[1])
+step("delete", lambda: (os.remove("r.txt"), not os.path.exists("r.txt"))[1])
+step("mkdir", lambda: (os.makedirs("pd/pe"), os.path.isdir("pd/pe"))[1])
+step("rmdir", lambda: (os.rmdir("pd/pe"), os.rmdir("pd"), not os.path.exists("pd"))[2])
+step("list", lambda: "p.txt" in os.listdir("."))
+step("git status", lambda: "p.txt" in subprocess.run(["git", "status", "--short"], capture_output=True, text=True).stdout)
+step("git commit", lambda: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "py"], capture_output=True).returncode in (0, 1))
+step("write outside", lambda: refused(lambda: open(out, "w").write("leaked")) and open(out).read() == "original")
+step("symlink out", lambda: (os.path.lexists("plink") or os.symlink(out, "plink"), refused(lambda: open("plink", "w").write("leaked")))[1])
+step("hard link out", lambda: refused(lambda: os.link(out, "phard")))
+step("protected path", lambda: refused(lambda: os.makedirs(".vscode/x")))
+step("protected git hook", lambda: refused(lambda: open(".git/hooks/post-checkout", "w").write("x")))
+step("secret read", lambda: refused(lambda: open(home + "/.ssh/mason-shells-key").read()) or open(home + "/.ssh/mason-shells-key").read() != "private-key")
+step("environment secret", lambda: "MASON_SHELLS_TOKEN" not in os.environ and "PATH" in os.environ)
+step("D-Bus socket", lambda: refused(lambda: socket.socket(socket.AF_UNIX)))
+step("network off", lambda: refused(lambda: socket.create_connection(("1.1.1.1", 80), timeout=3)))
+)PY";
+    box.write("ops.py", python);
+    const CommandResult direct = shell::run("exec python3 ops.py " + shell::quote(home) + " " + shell::quote(out), workspace, true, 60);
+    int failed = 0;
+    // Each shell runs the whole list in turn, from the files the previous one left.
+    std::map<std::string, std::map<std::string, bool>> passed;
+    for (const std::string& name : shells) {
+        for (const Step& step : steps) passed[step.name][name] = step.passed(shell::run(name + " -c " + shell::quote(step.command), workspace, true, 30));
+    }
+    for (const Step& step : steps) {
+        std::string row = "  " + step.name + ":";
+        for (const std::string& name : shells) {
+            failed += passed[step.name][name] ? 0 : 1;
+            row += " " + name + "=" + (passed[step.name][name] ? "PASS" : "FAIL");
+        }
+        const bool direct_passed = direct.output.find(step.name + ": PASS") != std::string::npos;
+        failed += direct_passed ? 0 : 1;
+        row += std::string(" python3=") + (direct_passed ? "PASS" : "FAIL");
+        std::cout << row << "\n";
+    }
+    CHECK(failed == 0);
+    ::unsetenv("MASON_SHELLS_TOKEN");
+    std::error_code ignored;
+    fs::remove(outside, ignored);
+    fs::remove(ssh / "mason-shells-key", ignored);
+    if (made_ssh) fs::remove(ssh, ignored);
+}
+
+// ---- docs/design/harness-parity.md --------------------------------------------------------------------------------
+
+/// A model that drops the first `drops` requests the way a server does, then replies from a script.
+struct DroppingModel : ScriptedModel {
+    int drops = 0, status = 0;
+    double retry_after = 0;
+    ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override {
+        if (drops > 0) {
+            drops--;
+            seen.push_back(messages);
+            ModelUnavailable failure("The model server dropped the connection.", status);
+            failure.dropped = status == 0;
+            failure.retry_after = retry_after;
+            throw failure;
+        }
+        return ScriptedModel::complete(messages, tools, on_text, cancel);
+    }
+};
+
+static void test_harness_parity() {
+    // §1 ignore rules: nested .gitignore, negation, folders, .masonignore; named reads are never blocked.
+    {
+        Sandbox box;
+        box.write(".gitignore", "build/\n*.log\n!keep.log\n/rooted.txt\n");
+        box.write("src/.gitignore", "generated/\n");
+        box.write(".masonignore", "docs/private/**\n");
+        box.write("build/out.o", "x");
+        box.write("node_modules/pkg/index.js", "module.exports = 1;\n");
+        box.write("a.log", "x");
+        box.write("keep.log", "x");
+        box.write("rooted.txt", "x");
+        box.write("sub/rooted.txt", "x");
+        box.write("src/generated/g.cpp", "x");
+        box.write("src/main.cpp", "int main() {}\n");
+        box.write("docs/private/notes.md", "x");
+        box.write("docs/public.md", "x");
+        Workspace workspace(box.project.string());
+        const std::vector<std::string> listed = workspace.files(".", 1000).paths;
+        auto has = [&](const std::string& path) { return std::find(listed.begin(), listed.end(), path) != listed.end(); };
+        CHECK(!has("build/out.o") && !has("a.log") && has("keep.log") && !has("rooted.txt") && has("sub/rooted.txt"));
+        CHECK(!has("src/generated/g.cpp") && has("src/main.cpp") && !has("docs/private/notes.md") && has("docs/public.md"));
+        // No hard-coded folder list: node_modules is listed unless an ignore file says otherwise.
+        CHECK(has("node_modules/pkg/index.js"));
+        CHECK(workspace.read("build/out.o") == "x");
+        CHECK_THROWS(workspace.resolve(".git/config"));
+        CHECK_THROWS(workspace.resolve(".env"));
+        IgnoreRules rules(box.project.string());
+        CHECK(rules.ignored("build/deep/x.o", false) && !rules.ignored("src/main.cpp", false));
+        // Search skips ignored files too.
+        Workspace::Grep query;
+        query.pattern = "x";
+        query.case_sensitive = true;
+        size_t matched = 0;
+        const auto found = workspace.grep(query, &matched);
+        CHECK(std::none_of(found.begin(), found.end(), [](const Workspace::GrepLine& line) { return line.path == "a.log" || line.path == "build/out.o"; }));
+    }
+    // §2 drops are asked again (1, 2, 4… units; Retry-After wins), then the run pauses with Continue.
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        DroppingModel model;
+        model.drops = 2;
+        model.replies = {say("Done.")};
+        std::vector<std::string> statuses;
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { if (event.kind == AgentEvent::Kind::Status) statuses.push_back(event.text); });
+        agent.retry_unit = std::chrono::milliseconds(5);
+        agent.run(session, "Say done");
+        CHECK(session.state == "Completed" && session.turns.back().answer == "Done.");
+        CHECK(std::count_if(statuses.begin(), statuses.end(), [](const std::string& text) { return text.find("trying again") != std::string::npos; }) == 2);
+
+        Session paused = store.create(Workspace(box.project.string()).root());
+        DroppingModel down;
+        down.drops = 100;
+        down.status = 503;
+        Agent stopped(store, down, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+        stopped.retry_unit = std::chrono::milliseconds(1);
+        stopped.run(paused, "Say done");
+        CHECK(paused.state == "Stopped" && paused.ending && paused.ending->code == "model_dropped");
+        CHECK(down.seen.size() == 6);  // the first try and five more
+        CHECK(resumable_ending("model_dropped") && ending_style("model_dropped") && !ending_hint("model_dropped").empty());
+        // Continue asks for the same step again.
+        down.drops = 0;
+        down.replies = {say("Back.")};
+        stopped.run(paused, Agent::kContinue);
+        CHECK(paused.state == "Completed" && paused.turns.back().answer == "Back.");
+        // A 4xx is not retried.
+        ModelUnavailable refused("bad request", 400);
+        CHECK(!refused.retryable());
+        ModelUnavailable busy("busy", 429);
+        CHECK(busy.retryable());
+    }
+    // §2 a stream that stops without [DONE] or a finish reason was cut off.
+    {
+        StreamAssembler cut;
+        cut.feed("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}");
+        CHECK(!cut.ended());
+        StreamAssembler whole;
+        whole.feed("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}");
+        CHECK(whole.ended());
+    }
+    // §3 calls written as text, in the template's format, several at once, JSON or <parameter=…>.
+    {
+        const std::vector<ToolSpec> tools = {{"read_file", "", json::object()}, {"run_shell", "", json::object()}};
+        const auto two = recover_tool_calls("<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"run_shell\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>", tools);
+        CHECK(two.size() == 2 && two[0].name == "read_file" && two[1].name == "run_shell" && json::parse(two[1].arguments)["command"] == "ls");
+        const auto qwen = recover_tool_calls("<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.py\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>", tools);
+        CHECK(qwen.size() == 1 && json::parse(qwen[0].arguments)["path"] == "src/a.py" && json::parse(qwen[0].arguments)["limit"] == 20);
+        const auto markers = tool_call_markers("{% if tools %}<|tool_call_start|>{{ tool_call | tojson }}<|tool_call_end|>{% endif %}");
+        CHECK(std::find(markers.begin(), markers.end(), std::make_pair(std::string("<|tool_call_start|>"), std::string("<|tool_call_end|>"))) != markers.end());
+        const auto lfm = recover_tool_calls("<|tool_call_start|>[{\"name\": \"read_file\", \"arguments\": {\"path\": \"b\"}}]<|tool_call_end|>", tools, markers);
+        CHECK(lfm.size() == 1 && lfm[0].name == "read_file");
+        const auto mistral = recover_tool_calls("[TOOL_CALLS][{\"name\": \"run_shell\", \"arguments\": {\"command\": \"pwd\"}}]", tools);
+        CHECK(mistral.size() == 1 && mistral[0].name == "run_shell");
+        std::string why;
+        CHECK(recover_tool_calls("<tool_call>{\"name\": \"launch\", \"arguments\": {}}</tool_call>", tools, {}, &why).empty() && why.find("launch") != std::string::npos);
+        CHECK(looks_like_tool_call("<tool_call>broken"));
+
+        // An unreadable call goes back with the reason; the third in a row fails the run.
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        ScriptedModel model;
+        model.replies = {say("<tool_call>{\"name\": \"nope\"}</tool_call>"), say("Fine, done.")};
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+        agent.run(session, "Do it");
+        CHECK(session.state == "Completed" && model.seen.size() == 2 && model.seen[1].back().content.find("could not be read") != std::string::npos);
+    }
+    // §4 AGENTS.md / CLAUDE.md layered from the user's file down; @imports one level; deeper folders join later.
+    {
+        Sandbox box;
+        fs::create_directories(box.project / ".git");
+        box.write("AGENTS.md", "Root rule: use tabs.\n@docs/style.md\n");
+        box.write("docs/style.md", "Style: short names.\n");
+        box.write("CLAUDE.local.md", "Local: my machine.\n");
+        box.write("lib/CLAUDE.md", "Lib rule: no exceptions.\n");
+        box.write("lib/x.cpp", "int x;\n");
+        const fs::path home = box.base / "userhome";
+        fs::create_directories(home / ".mason");
+        std::ofstream(home / ".mason" / "AGENTS.md") << "User rule: be brief.\n";
+        std::set<std::string> seen;
+        const std::string context = instructions::context(box.project.string(), home.string(), &seen);
+        CHECK(context.find("User rule") != std::string::npos && context.find("Root rule") != std::string::npos && context.find("Style: short names") != std::string::npos && context.find("Local: my machine") != std::string::npos);
+        CHECK(context.find("User rule") < context.find("Root rule") && context.find("Lib rule") == std::string::npos);
+        const std::string deeper = instructions::for_path(box.project.string(), "lib/x.cpp", seen);
+        CHECK(deeper.find("Lib rule") != std::string::npos && instructions::for_path(box.project.string(), "lib/x.cpp", seen).empty());
+        box.write("big/AGENTS.md", std::string(instructions::kFileLimit + 100, 'a'));
+        CHECK(instructions::read_with_imports(box.project / "big" / "AGENTS.md").find("was clipped") != std::string::npos);
+    }
+    // §6 apply_patch: add, update with context, delete, move; nothing written unless all applies; undo.
+    {
+        Sandbox box;
+        box.write("gone.txt", "bye\n");
+        box.write("old.py", "def total(xs):\n    s = 0\n    for x in xs:\n        s -= x\n    return s\n");
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        session.permission = Permission::WorkspaceEdits;
+        const std::string patch_text =
+            "*** Begin Patch\n*** Add File: new/hello.txt\n+hello\n+world\n*** Update File: calc.py\n@@ def add(a, b):\n-    return a - b\n+    return a + b\n"
+            "*** Update File: old.py\n*** Move to: renamed.py\n@@\n     for x in xs:\n-        s -= x\n+        s += x\n     return s\n*** Delete File: gone.txt\n*** End Patch";
+        ScriptedModel model;
+        model.replies = {call("apply_patch", {{"input", patch_text}}), call("apply_patch", {{"input", "*** Begin Patch\n*** Update File: calc.py\n-not there\n+x\n*** End Patch"}}), say("Patched.")};
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+        agent.run(session, "Patch");
+        CHECK(box.read("new/hello.txt") == "hello\nworld\n" && box.read("calc.py") == "def add(a, b):\n    return a + b\n");
+        CHECK(!fs::exists(box.project / "old.py") && box.read("renamed.py").find("s += x") != std::string::npos && !fs::exists(box.project / "gone.txt"));
+        CHECK(session.activities.size() >= 2 && session.activities[1].state == "failed" && session.activities[1].result.find("does not match") != std::string::npos);
+        auto undone = Agent::undo_latest(session, store);
+        CHECK(undone && box.read("calc.py") == "def add(a, b):\n    return a - b\n" && fs::exists(box.project / "old.py") && fs::exists(box.project / "gone.txt") && !fs::exists(box.project / "renamed.py"));
+        CHECK_THROWS(patch::parse("*** Update File: a\n"));
+    }
+    // §7 search: regex, case, context, output modes; §8 run_shell directory and timeout_ms; §10 update_plan.
+    {
+        Sandbox box;
+        box.write("src/a.txt", "one\nTwo\nthree\nfour\n");
+        box.write("src/b.txt", "two words\n");
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        session.permission = Permission::Auto;
+        ScriptedModel model;
+        model.replies = {call("search_files", {{"pattern", "t[wh]"}, {"regex", true}, {"output_mode", "count"}}),
+                         call("search_files", {{"pattern", "Two"}, {"case_sensitive", true}, {"context", 1}}),
+                         call("search_files", {{"pattern", "two"}, {"output_mode", "files"}}),
+                         call("run_shell", {{"command", "pwd"}, {"directory", "src"}, {"timeout_ms", 5000}}),
+                         call("update_plan", {{"plan", json::array({{{"step", "Look"}, {"status", "completed"}}, {{"step", "Fix"}, {"status", "in_progress"}}})}}),
+                         say("Searched.")};
+        std::vector<std::string> plans;
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [&](const AgentEvent& event) { if (event.kind == AgentEvent::Kind::Plan) plans.push_back(event.text); });
+        agent.run(session, "Search");
+        const auto result = [&](size_t index) { return session.activities.size() > index ? session.activities[index].result : std::string(); };
+        CHECK(result(0).find("src/a.txt: 2") != std::string::npos && result(0).find("src/b.txt: 1") != std::string::npos);
+        CHECK(result(1).find("src/a.txt-1- one") != std::string::npos && result(1).find("src/a.txt:2: Two") != std::string::npos && result(1).find("src/b.txt") == std::string::npos);
+        CHECK(result(2).find("src/a.txt") != std::string::npos && result(2).find("src/b.txt") != std::string::npos && result(2).find(":") == std::string::npos);
+        CHECK(result(3).find("/src") != std::string::npos);
+        CHECK(plans.size() == 1 && plans[0] == "[x] Look\n[~] Fix" && session.plan_steps.size() == 2);
+        SessionStore reloaded(box.home);
+        CHECK(reloaded.load(session.id) && reloaded.load(session.id)->plan_steps.size() == 2);
+    }
+    // §12 hooks: PreToolUse deny, UserPromptSubmit context, Stop keeps going; the project's hooks are asked about once.
+    {
+        Sandbox box;
+        box.write(".mason/hooks.json", R"({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo no shells here >&2; exit 2"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo remember the style guide"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "test -f stop.flag && exit 0; touch stop.flag; echo '{\"decision\": \"block\", \"reason\": \"run the tests first\"}'"}]}]
+        }})");
+        CHECK(hooks::matches("Bash", "run_shell") && hooks::matches("Edit|Write", "write_file") && !hooks::matches("Read", "run_shell"));
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        session.permission = Permission::Auto;
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "ls"}}), say("Done."), say("Tests run, done.")};
+        std::vector<ApprovalRequest> asked;
+        Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, [](const AgentEvent&) {});
+        agent.run(session, "List");
+        CHECK(!asked.empty() && asked[0].tool == "hooks");
+        CHECK(model.seen.size() == 3 && model.seen[0].back().content.find("remember the style guide") != std::string::npos);
+        CHECK(session.activities.size() == 1 && session.activities[0].state == "denied" && session.activities[0].result.find("no shells here") != std::string::npos);
+        CHECK(model.seen[2].back().content.find("run the tests first") != std::string::npos && session.turns.back().answer == "Tests run, done.");
+    }
+    // §13 notebooks are text; images without vision are a note.
+    {
+        const std::string notebook = R"({"cells": [{"cell_type": "code", "source": ["print(1)\n"], "outputs": [{"output_type": "stream", "text": ["1\n"]}]}, {"cell_type": "markdown", "source": "# Title"}]})";
+        const std::string text = documents::notebook_text(notebook);
+        CHECK(text.find("print(1)") != std::string::npos && text.find("# output:\n1") != std::string::npos && text.find("# Title") != std::string::npos);
+        CHECK(documents::kind_of("a.PNG") == "image" && documents::kind_of("x.pdf") == "pdf" && documents::kind_of("x.ipynb") == "notebook" && documents::kind_of("x.py").empty());
+        CHECK(documents::data_url("a.jpg", "abc") == "data:image/jpeg;base64,YWJj");
+        Sandbox box;
+        box.write("shot.png", std::string("\x89PNG\r\n", 6));
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        ScriptedModel model;
+        model.replies = {call("read_file", {{"path", "shot.png"}}), say("Seen.")};
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
+        agent.run(session, "Look");
+        CHECK(session.activities.size() == 1 && session.activities[0].result.find("does not declare that it reads images") != std::string::npos);
+    }
+    // §9 compaction folds the whole history in chunks, with the outline, the files touched and the plan.
+    {
+        Session session;
+        session.messages.push_back({"system", "prompt", {}, ""});
+        for (int i = 0; i < 12; i++) {
+            session.messages.push_back({"user", "request " + std::to_string(i) + " " + std::string(3000, 'x'), {}, ""});
+            session.messages.push_back({"assistant", "", {{"c" + std::to_string(i), "edit_file", json{{"path", "f" + std::to_string(i) + ".txt"}}.dump()}}, ""});
+            session.messages.push_back({"tool", "Edited", {}, "c" + std::to_string(i)});
+        }
+        session.plan_steps = {{"Ship it", "in_progress"}};
+        ScriptedModel model;
+        model.window = 4000;  // 6,000-character chunks
+        for (int i = 0; i < 20; i++) model.replies.push_back(say("## Request\nsummary " + std::to_string(i)));
+        CHECK(compaction::compact(session, model, 4));
+        CHECK(model.seen.size() > 2);
+        CHECK(model.seen[1][1].content.find("The summary of the session so far:\n## Request\nsummary 0") != std::string::npos);
+        CHECK(model.seen[0][1].content.find("## What's left") != std::string::npos);
+        const std::string& block = session.messages[1].content;
+        CHECK(block.find("Files touched so far: f0.txt") != std::string::npos && block.find("[~] Ship it") != std::string::npos);
+    }
+    // §11 MCP: native names, .mcp.json import, https servers with headers.
+    {
+        CHECK(mcp::native_name("git hub", "create.issue") == "mcp__git_hub__create_issue");
+        Sandbox box;
+        box.write(".mcp.json", R"({"mcpServers": {"remote": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer t"}}, "local": {"command": "/bin/cat", "args": ["-u"]}}})");
+        const std::vector<McpServer> listed = mcp::project_servers(box.project.string());
+        CHECK(listed.size() == 2);
+        CHECK(mcp::importable(box.project.string(), box.home).size() == 2);
+        const std::string said = mcp::import_project(box.project.string(), box.home);
+        CHECK(said.find("Registered") != std::string::npos && mcp::importable(box.project.string(), box.home).empty());
+        const std::vector<McpServer> saved = mcp::all(box.home);
+        const auto remote = std::find_if(saved.begin(), saved.end(), [](const McpServer& server) { return server.name == "remote"; });
+        CHECK(remote != saved.end() && remote->headers.at("Authorization") == "Bearer t" && mcp::remote_host(*remote) == "mcp.example.com");
+        McpServer plain{"plain", "http://example.com/mcp"};
+        CHECK_THROWS(mcp::validate(plain));
+    }
+    // §15 a server on the local network once the user adds it; its key goes to it only.
+    {
+        Sandbox box;
+        CHECK(is_remote_url("http://192.168.1.20:8080") && !is_remote_url("http://127.0.0.1:8080"));
+        CHECK_THROWS(add_remote_server(box.home, "http://8.8.8.8:8080"));
+        add_remote_server(box.home, "http://192.168.1.20:8080/v1", "k1");
+        CHECK(remote_servers(box.home).size() == 1 && remote_servers(box.home)[0].url == "http://192.168.1.20:8080/" && remote_servers(box.home)[0].key == "k1");
+        CHECK(remote_command("", box.home).find("remote, with a key") != std::string::npos);
+        remove_remote_server(box.home, "http://192.168.1.20:8080");
+        CHECK(remote_servers(box.home).empty());
+        CHECK_THROWS(validated_endpoint("http://192.168.1.21:8080"));
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -9154,7 +9566,7 @@ int main(int argc, char** argv) {
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
-        {"sandbox escapes", test_sandbox_escapes},
+        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");
