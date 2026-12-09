@@ -566,8 +566,11 @@ bool port_free(int port) {
     return free;
 }
 
+/// How often a starting server is asked whether it is ready: often, because each answer is a local connect.
+constexpr int kReadyPollMs = 75;
+
 void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::time_point deadline, const CancelToken& cancel, const std::function<void()>& warming,
-                      const std::function<bool()>& alive) {
+                      const std::function<bool()>& alive, bool warm_up) {
     using clock = std::chrono::steady_clock;
     auto left = [&] { return std::chrono::duration<double>(deadline - clock::now()).count(); };
     auto still_there = [&] {
@@ -588,12 +591,14 @@ void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::
         } catch (const Error& error) {
             last = error.what();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kReadyPollMs));
     }
+    // A server already running (adopted, not started here) is ready once healthy: no warm-up chat.
+    if (!warm_up) return;
     // 2. Warm-up: one short real reply. A 503 means still loading, and a timeout is tried again, until the deadline.
     if (warming) warming();
     const json body = {{"model", endpoint.model}, {"messages", json::array({{{"role", "user"}, {"content", "Reply with OK."}}})}, {"max_tokens", 8}, {"stream", false}};
-    std::vector<std::string> headers = {"Content-Type: application/json"};
+    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: measure"};
     if (!endpoint.key.empty()) headers.push_back("Authorization: Bearer " + endpoint.key);
     while (true) {
         check_cancel(cancel);
@@ -630,14 +635,15 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
     }
     if (context <= 0) {
         // Nothing chosen: the largest context that likely fits the free memory now, as the panel suggests.
-        const Recommendation suggestion = recommend(read_profile(model), read_memory());
+        const Recommendation suggestion = recommend(read_profile(model), recent_memory(std::chrono::seconds(30)));
         context = suggestion.context;
         cpu_only = cpu_only || !suggestion.gpu;
     }
     // Every start goes on the model's record at this size: whether it started, why not, and the video memory it took
     // when the GPU can be read before and after.
     const std::string key = abilities::key_of_file(model.path);
-    const MemoryReading before = read_memory();
+    // The reading the picker took moments ago will do; nvidia-smi is not run again on the way to the start.
+    const MemoryReading before = recent_memory(std::chrono::seconds(30));
     std::unique_ptr<ModelServer> server;
     try {
         server = start_process(model, runtime, context, cpu_only, progress, cancel, stage);
@@ -660,18 +666,31 @@ std::unique_ptr<ModelServer> ModelServer::start(const LocalModel& model, const s
         }
         throw;
     }
-    std::optional<double> used;
-    if (before.gpu && !server->cpu_only) {
-        const MemoryReading after = read_memory();
-        if (after.gpu && after.device == before.device && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
-    }
+    forget_memory_reading();
     abilities::register_server(server->endpoint, model.path);
     try {
-        records::record_start(data_home(), key, model.name, server->context, true, "", used);
         abilities::read_server(server->endpoint);
     } catch (const std::exception&) {
     }
+    // The memory it took is measured after the model is ready, off the start path: the record is written when
+    // nvidia-smi answers, and the model is in use meanwhile.
+    std::thread([home = data_home(), key, name = model.name, context = server->context, measure = before.gpu && !server->cpu_only, before] {
+        std::optional<double> used;
+        if (measure) {
+            const MemoryReading after = read_memory();
+            if (after.gpu && after.device == before.device && before.free_bytes > after.free_bytes) used = (before.free_bytes - after.free_bytes) / kGiB;
+        }
+        try {
+            records::record_start(home, key, name, context, true, "", used);
+        } catch (const std::exception&) {
+        }
+    }).detach();
     return server;
+}
+
+std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only) {
+    return {runtime, "-m", model, "--host", "127.0.0.1", "--port", std::to_string(port), "--alias", alias, "-c", std::to_string(context), "--jinja", "-ngl", cpu_only ? "0" : "999",
+            "-b", std::to_string(kPromptBatch), "-ub", std::to_string(cpu_only ? kCpuMicrobatch : kGpuMicrobatch), "--cache-reuse", std::to_string(kCacheReuse)};
 }
 
 std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model, const std::string& runtime, int context, bool cpu_only,
@@ -695,9 +714,9 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
     server->context = tokens;
     server->cpu_only = cpu_only;
     server->log = folder / (alias + ".log");
-    // Prompt batch 256 and microbatch 128 bound the working memory that the fit estimate allows for.
-    std::vector<std::string> arguments = {runtime, "-m", model.path, "--host", "127.0.0.1", "--port", std::to_string(port), "--alias", alias,
-                                          "-c", std::to_string(tokens), "--jinja", "-ngl", cpu_only ? "0" : "999", "-b", "256", "-ub", "128"};
+    // Prompt batch 2048 and microbatch 1024 on the GPU (512 on the CPU) read prompts fast; the fit estimate allows for
+    // their compute buffer. --cache-reuse lets a prompt that differs only in a moved chunk keep its cache.
+    std::vector<std::string> arguments = launch_arguments(runtime, model.path, port, alias, tokens, cpu_only);
     if (const std::string projector = model.projector(); model.role() == "vision" && !projector.empty()) arguments.insert(arguments.end(), {"--mmproj", projector});
     server->pid_ = shell::spawn_owned(arguments, server->log);
     if (stage) stage(1);
@@ -713,14 +732,15 @@ std::unique_ptr<ModelServer> ModelServer::start_process(const LocalModel& model,
         throw Error(why.empty() ? "llama.cpp stopped while loading " + model.name + "." : why);
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
-    // 1. The server lists the alias.
+    // 1. The port Mason gave it is listening. The server is Mason's own child with Mason's alias, so there is no model
+    // list to wait for: a cheap connect every 75 ms, then /health (docs/design/harness-speed.md §9).
     while (true) {
         if (is_cancelled(cancel)) throw Cancelled();  // the server stops when `server` is destroyed
         if (!raw->running()) stopped();
         if (std::chrono::steady_clock::now() >= deadline) throw Error(model.name + " did not finish loading in five minutes. Log: " + raw->log.string());
-        if (const auto listed = OpenAIClient::models(raw->endpoint.url, "", 1); listed && std::find(listed->begin(), listed->end(), alias) != listed->end()) break;
+        if (port_listening(port, 50)) break;
         if (progress) progress(last_lines(raw->log, 1));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(kReadyPollMs));
     }
     // 2–3. /health, then the warm-up reply. "check" begins with the warm-up; "ready" only after its reply.
     try {
@@ -921,7 +941,10 @@ std::unique_ptr<ModelServer> ModelServer::start_transformers(const LocalModel& m
 ModelServer::~ModelServer() { stop(); }
 bool ModelServer::running() const { return shell::is_running(pid_); }
 void ModelServer::stop() {
-    if (pid_ > 0) shell::stop_owned(pid_);
+    if (pid_ > 0) {
+        shell::stop_owned(pid_);
+        forget_memory_reading();  // its memory is free again
+    }
     pid_ = 0;
 }
 
@@ -933,6 +956,7 @@ std::vector<RunningServer> detect_servers() {
         checks.push_back(std::async(std::launch::async, [name = name, port = port] {
             std::vector<RunningServer> found;
             const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+            if (!port_listening(port)) return found;  // nothing there: no HTTP request at all
             if (const auto listed = OpenAIClient::models(url, "", 0.8)) {
                 for (size_t i = 0; i < listed->size() && i < 8; i++) found.push_back({name, {url, (*listed)[i], ""}});
             }
@@ -960,6 +984,7 @@ Preferences Preferences::load() {
         preferences.python = saved.value("python", "");
         preferences.runtime = saved.value("runtime", "");
         preferences.full_step_details = saved.value("fullStepDetails", false);
+        preferences.step_limit = saved.value("stepLimit", 0);
         if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
@@ -978,6 +1003,7 @@ void Preferences::save() const {
     if (!runtime.empty()) saved["runtime"] = runtime;
     if (!thinking.empty()) saved["thinking"] = thinking;
     if (full_step_details) saved["fullStepDetails"] = true;
+    if (step_limit > 0) saved["stepLimit"] = step_limit;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}

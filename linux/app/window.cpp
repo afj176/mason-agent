@@ -164,7 +164,7 @@ bool has_end_card(const std::string& code) {
 
 /// At the end of a request that a loop, a limit, the model server or the project's checks ended: a calm card in the
 /// ending's tone (warning, or danger only when the model server is gone), never a failure for what the model did.
-Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const std::function<void()>& review) {
+Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const std::function<void()>& review, const std::function<void()>& resume) {
     const RunEnding& ending = *session.ending;
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
     card->add_css_class("ending-card");
@@ -206,6 +206,14 @@ Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const 
     }
     card->append(*glyph);
     card->append(*text);
+    if (ending.code == "step_limit" || ending.code == "time_limit") {
+        // Continue resumes the same request with a fresh step budget (docs/design/harness-speed.md §8).
+        auto* go_on = Gtk::make_managed<Gtk::Button>("Continue");
+        go_on->add_css_class("suggested-action");
+        go_on->set_valign(Gtk::Align::CENTER);
+        go_on->signal_clicked().connect(resume);
+        card->append(*go_on);
+    }
     return card;
 }
 
@@ -935,8 +943,18 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     });
     chips_timer_ = Glib::signal_timeout().connect_seconds([this] {
         refresh_chips(true);
-        // Skills and connectors can change on disk; the Tools count is read again with the other chips.
-        tools_dirty_ = true;
+        // Skills and connectors can change on disk; the Tools count is read again only when their files moved.
+        const Session* session = controller_.session();
+        const fs::path home = controller_.home();
+        std::vector<fs::path> watched = {home / "project-policies", home / "mcp-servers.json", home / "bundles"};
+        if (session && !session->workspace.empty()) {
+            for (const char* folder : {".mason", ".claude/skills", ".agents/skills", ".claude/commands"}) watched.push_back(fs::path(session->workspace) / folder);
+        }
+        const std::string print = disk_print(watched, 3);
+        if (print != tools_disk_print_) {
+            tools_disk_print_ = print;
+            tools_dirty_ = true;
+        }
         refresh_tools(false);
         return true;
     }, 4);
@@ -1210,8 +1228,11 @@ void MainWindow::ask_git(const std::string& text) {
 void MainWindow::refresh_chips(bool force) {
     const Session* session = controller_.session();
     const std::string project = session ? session->workspace : "";
-    // The draft and the tasks are files on disk: read when the project changes and every few seconds, not on every update.
+    // The draft and the tasks are files on disk: read when the project changes, and when those files move.
     if (!force && project == chips_project_) return;
+    const std::string print = project + "|" + disk_print({controller_.home() / "background-tasks", controller_.home() / "deliveries.json"}, 2);
+    if (force && project == chips_project_ && print == chips_disk_print_) return;
+    chips_disk_print_ = print;
     chips_project_ = project;
     std::optional<std::string> pull_request;
     int active = 0;
@@ -1415,12 +1436,23 @@ void MainWindow::refresh_header() {
     }
     std::string branch;
     if (session) {
-        // The branch is read from the repository's HEAD file, so nothing is run to show it.
-        try {
-            const std::string head = trim(read_file(fs::path(session->workspace) / ".git" / "HEAD"));
-            if (starts_with(head, "ref: refs/heads/")) branch = head.substr(16);
-        } catch (const std::exception&) {
+        // The branch is read from the repository's HEAD file, so nothing is run to show it; the file is read again
+        // only when its modification time moves.
+        const fs::path head_file = fs::path(session->workspace) / ".git" / "HEAD";
+        std::error_code failure;
+        const auto modified = fs::last_write_time(head_file, failure);
+        const long long stamp = failure ? -1 : static_cast<long long>(modified.time_since_epoch().count());
+        auto& known = head_cache_[session->workspace];
+        if (known.first != stamp || stamp == -1) {
+            known.first = stamp;
+            known.second.clear();
+            try {
+                const std::string head = trim(read_file(head_file));
+                if (starts_with(head, "ref: refs/heads/")) known.second = head.substr(16);
+            } catch (const std::exception&) {
+            }
         }
+        branch = known.second;
     }
     const std::string print = (session ? session->id + session->title : "") + "|" + std::to_string(files) + "|" + std::to_string(added) + "|" + branch;
     if (print == header_shown_) return;
@@ -1770,13 +1802,8 @@ void MainWindow::refresh_sidebar() {
 }
 
 bool MainWindow::has_review_cached(const Session& item) {
-    // Reading every session's files on each refresh would be slow, so the answer is kept per session and turn count.
-    const std::string key = item.id + "|" + std::to_string(item.turns.size()) + "|" + std::to_string(item.decisions.size()) + "|" + item.state + "|" + (controller_.running ? "run" : "");
-    auto found = review_cache_.find(item.id);
-    if (found != review_cache_.end() && found->second.first == key) return found->second.second;
-    const bool review = controller_.has_review(item);
-    review_cache_[item.id] = {key, review};
-    return review;
+    // Worked out off the main thread and kept per session; the sidebar redraws when an answer arrives.
+    return controller_.review_known(item).value_or(false);
 }
 
 Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
@@ -1915,6 +1942,34 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
 }
 
 Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
+    if (!request.choices.empty()) {
+        // The sandbox question: what happened in one line, then one button per choice (docs/design/harness-speed.md §6).
+        auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
+        card->add_css_class("approval-card");
+        card->set_margin_start(16);
+        card->set_margin_end(16);
+        card->set_margin_top(8);
+        card->set_margin_bottom(4);
+        auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
+        top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
+        auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
+        heading->set_xalign(0);
+        heading->set_hexpand(true);
+        heading->set_wrap(true);
+        heading->add_css_class("heading");
+        top->append(*heading);
+        card->append(*top);
+        if (!request.detail.empty()) card->append(*text_label(utf8_prefix(request.detail, 1200)));
+        auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        for (size_t i = 0; i < request.choices.size(); i++) {
+            auto* button = Gtk::make_managed<Gtk::Button>(request.choices[i]);
+            if (i == 0) button->add_css_class("suggested-action");
+            button->signal_clicked().connect([this, i] { controller_.answer_choice(i); });
+            buttons->append(*button);
+        }
+        card->append(*buttons);
+        return card;
+    }
     const std::string tool = label_of(request.tool);
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     card->add_css_class("approval-card");
@@ -2166,7 +2221,7 @@ void MainWindow::refresh_transcript() {
         tail_shown_ = tail;
         clear(thread_tail_);
         if (!controller_.running && !last_card && look && has_end_card(session->ending->code) && !session->turns.empty()) {
-            thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }));
+            thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }, [this] { Glib::signal_idle().connect_once([this] { controller_.send(Agent::kContinue); }); }));
         } else if (!controller_.running && !last_card && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
             thread_tail_.append(*dim_label(check_words::status_line(session->detail)));
         }

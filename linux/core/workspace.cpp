@@ -1,4 +1,5 @@
 #include "workspace.hpp"
+#include "edits.hpp"
 
 #include <algorithm>
 #include <set>
@@ -158,25 +159,51 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
     return listing;
 }
 
-std::vector<SearchMatch> Workspace::search(const std::string& query, size_t limit, size_t skip) const {
+std::vector<SearchMatch> Workspace::search(const std::string& query, size_t limit, size_t skip, const std::string& under, const std::string& glob) const {
     if (query.empty() || query.size() > 400) throw Error("Search for 1–400 characters.");
     const std::string needle = to_lower(query);
     std::vector<SearchMatch> matches;
     size_t seen = 0;
-    for (const std::string& path : files(".", 5000).paths) {
+    // A file path searches just that file; a folder, everything under it.
+    std::vector<std::string> paths;
+    const std::string start = under.empty() ? "." : relative_form(under);
+    std::string prefix;
+    std::error_code failure;
+    if (start != "." && fs::is_regular_file(resolve(start), failure)) {
+        paths.push_back(start);
+    } else {
+        if (start != "." && !fs::is_directory(resolve(start), failure)) throw Error(start + " does not exist.");
+        paths = files(start, 5000).paths;
+        if (start != ".") prefix = start + "/";
+    }
+    for (const std::string& path : paths) {
+        if (!glob.empty() && !edits::glob_match(glob, starts_with(path, prefix) ? path.substr(prefix.size()) : path)) continue;
         std::string content;
         try {
             content = read(path);
         } catch (const Error&) {
             continue;
         }
-        int number = 0;
-        for (const std::string& line : split(content, '\n')) {
+        // The file is lowercased once and searched as a whole; each matching line is reported once.
+        const std::string lower = to_lower(content);
+        int number = 1;
+        size_t counted = 0;
+        for (size_t at = lower.find(needle); at != std::string::npos;) {
+            number += static_cast<int>(std::count(lower.begin() + static_cast<std::ptrdiff_t>(counted), lower.begin() + static_cast<std::ptrdiff_t>(at), '\n'));
+            const size_t line_start = content.rfind('\n', at) == std::string::npos ? 0 : content.rfind('\n', at) + 1;
+            const size_t line_end = std::min(content.find('\n', at), content.size());
+            counted = line_start;
+            if (++seen > skip) {
+                std::string line = content.substr(line_start, line_end - line_start);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                matches.push_back({path, number, utf8_prefix(line, 300)});
+                if (matches.size() >= limit) return matches;
+            }
+            if (line_end >= content.size()) break;
+            counted = line_end;
             number++;
-            if (to_lower(line).find(needle) == std::string::npos) continue;
-            if (++seen <= skip) continue;
-            matches.push_back({path, number, utf8_prefix(line, 300)});
-            if (matches.size() >= limit) return matches;
+            counted++;
+            at = lower.find(needle, line_end + 1);
         }
     }
     return matches;

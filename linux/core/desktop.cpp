@@ -35,7 +35,7 @@ PixelDecision ModelVision::see(const std::string& task, const DesktopFrame& fram
     }
     const json content = json::array({{{"type", "text"}, {"text", desktop::vision_prompt(task, frame)}}, {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + encoded}}}}});
     const json body = {{"model", endpoint_.model}, {"stream", false}, {"temperature", 0}, {"max_tokens", 400}, {"messages", json::array({{{"role", "user"}, {"content", content}}})}};
-    std::vector<std::string> headers = {"Content-Type: application/json"};
+    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: " + request_purpose()};
     if (!endpoint_.key.empty()) headers.push_back("Authorization: Bearer " + endpoint_.key);
     const HttpResponse reply = http_send("POST", validated_endpoint(endpoint_.url) + "v1/chat/completions", headers, body.dump(), 300, 8 * 1024 * 1024, nullptr, cancel);
     if (reply.status != 200) throw Error("The model could not look at the picture (HTTP " + std::to_string(reply.status) + "). It needs a model that takes images.");

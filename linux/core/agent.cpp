@@ -18,6 +18,7 @@
 #include "test_proof.hpp"
 #include "visuals.hpp"
 #include "step_out.hpp"
+#include "edits.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -94,14 +95,23 @@ const std::vector<ToolSpec>& Agent::tools() {
         };
         const json path = {{"type", "string"}, {"description", "Path relative to the project folder."}};
         return std::vector<ToolSpec>{
-            {"list_files", "List the project's files.",
-             schema({{"path", {{"type", "string"}, {"description", "Folder to list, relative to the project. Use . for the whole project."}}}}, {"path"})},
-            {"read_file", "Read a UTF-8 text file with line numbers.", schema({{"path", path}}, {"path"})},
-            {"search_files", "Search the project's files for text (case-insensitive). Returns up to 100 matches and, when there may be more, a cursor for search_next.", schema({{"query", {{"type", "string"}}}}, {"query"})},
+            {"list_files", "List the project's files, optionally only those matching a glob.",
+             schema({{"path", {{"type", "string"}, {"description", "Folder to list, relative to the project. Leave it out or use . for the whole project."}}},
+                     {"glob", {{"type", "string"}, {"description", "Optional: keep files matching it, such as *.ts or src/**/*.cpp."}}},
+                     {"limit", {{"type", "integer"}, {"minimum", 1}, {"maximum", 5000}, {"description", "Optional: at most this many paths (800 when left out)."}}}},
+                    {})},
+            {"read_file", "Read a UTF-8 text file with line numbers. For a long file, give offset (the first line, 1-based) and limit (how many lines).",
+             schema({{"path", path}, {"offset", {{"type", "integer"}, {"minimum", 1}}}, {"limit", {{"type", "integer"}, {"minimum", 1}}}}, {"path"})},
+            {"search_files", "Search the project's files for text (case-insensitive). Returns up to 100 matches and, when there may be more, a cursor for search_next.",
+             schema({{"query", {{"type", "string"}}},
+                     {"path", {{"type", "string"}, {"description", "Optional: a folder to search under, or one file to search."}}},
+                     {"glob", {{"type", "string"}, {"description", "Optional: only files matching it, such as *.cs or src/**/*.ts."}}}},
+                    {"query"})},
             {"search_next", "Continue the latest search_files call from the cursor it returned, to see later files and matches.", schema({{"cursor", {{"type", "string"}}}}, {"cursor"})},
-            {"edit_file", "Replace one exact passage in an existing file. old_text must match exactly once; include enough surrounding lines to make it unique.",
-             schema({{"path", path}, {"old_text", {{"type", "string"}}}, {"new_text", {{"type", "string"}}}}, {"path", "old_text", "new_text"})},
-            {"write_file", "Create a file, or replace its whole content.", schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
+            {"edit_file", "Replace a passage in an existing file. old_text should match once; include enough surrounding lines to make it unique, or set replace_all to replace every match. The result shows the changed lines, numbered.",
+             schema({{"path", path}, {"old_text", {{"type", "string"}}}, {"new_text", {{"type", "string"}}}, {"replace_all", {{"type", "boolean"}}}}, {"path", "old_text", "new_text"})},
+            {"write_file", "Create a file (its folders are made), or overwrite one whose current text you have read or written in this request.",
+             schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
             // outside_sandbox and reason are optional and come together (step_out).
             {"run_shell", std::string("Run a shell command in the project folder and return its output. No interactive input; 120 second limit.") + step_out::kFields,
              schema({{"command", {{"type", "string"}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
@@ -116,7 +126,8 @@ std::string system_prompt(const Session& session) {
     const bool plan = access_tools::level_of(session) == access_tools::Level::Plan;
     return std::string("You are Mason Agent, a coding agent working in a project folder on Linux. Workspace root is '.': write every path relative to it, such as index.html or src/app.py.\n") +
            access_tools::prompt_line(session) + "\n"
-           "Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.\n"
+           "Use the tools to inspect the project before changing it. You may call several independent tools in one response (for example reading three files); they run in order. "
+           "Edit and write results show the changed lines, numbered, so there is no need to read a file again to see your edit.\n"
            "When the level allows changes, make the smallest change that does what was asked, then check your work when a quick check exists. Never change the access level yourself.\n"
            "Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. "
            "Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). "
@@ -124,18 +135,14 @@ std::string system_prompt(const Session& session) {
            "Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside a bubblewrap sandbox: only the project is writable, the rest of the system is read-only and credentials are hidden. "
            "Commands have no network unless the session's internet setting asks; then HTTPS to a public host goes through Mason's relay once the user allows that host. "
            "Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. "
-           "Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox.\n" +
+           "Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox.\n"
+           "Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask.\n" +
            (plan ? "At Plan, answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
            "When you are done, reply in plain text with a short summary of what you did and anything the user should verify. "
            "Do not claim a check passed unless you ran it.";
 }
 
-size_t count_occurrences(const std::string& text, const std::string& part) {
-    size_t count = 0;
-    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) count++;
-    return count;
-}
 
 /// True when every non-empty line of old_text starts with a line number the way read_file and read_lines show them
 /// ("12\t" or "12: "): the model copied the numbers along with the text.
@@ -150,11 +157,25 @@ bool numbered_lines(const std::string& text) {
     return lines > 0;
 }
 
-/// What edit_file and apply_edits say when old_text does not match exactly once.
-std::string mismatch_message(const std::string& path, const std::string& old_text, size_t occurrences) {
-    if (occurrences == 0 && numbered_lines(old_text)) return "old_text starts with line numbers from read_file; copy the text without them. Nothing was changed in " + path + ".";
-    if (occurrences == 0) return "old_text was not found in " + path + ". Read the file again and copy the passage exactly.";
-    return "old_text matches " + std::to_string(occurrences) + " places in " + path + ". Include more surrounding lines so it matches once.";
+/// What edit_file and apply_edits say when old_text matches nowhere, even ignoring whitespace: the closest lines, so
+/// the model can fix its old_text without reading the file again.
+std::string mismatch_message(const std::string& path, const std::string& old_text, const std::string& file) {
+    if (numbered_lines(old_text)) return "old_text starts with line numbers from read_file; copy the text without them. Nothing was changed in " + path + ".";
+    const std::string near = edits::closest(file, old_text);
+    if (near.empty()) return "old_text was not found in " + path + ", and no lines there resemble it. Nothing was changed.";
+    return "old_text was not found in " + path + ", even ignoring whitespace. Nothing was changed. The closest lines are:\n" + near + "\nCopy the passage from these lines exactly.";
+}
+
+/// A whole number argument, given as a number or as digits.
+std::optional<int> whole_number(const json& arguments, const char* key) {
+    if (!arguments.is_object() || !arguments.contains(key)) return std::nullopt;
+    const json& value = arguments[key];
+    if (value.is_number()) return static_cast<int>(std::clamp(value.get<double>(), -1e9, 1e9));
+    if (value.is_string()) {
+        const std::string digits = trim(value.get<std::string>());
+        if (!digits.empty() && digits.size() <= 9 && digits.find_first_not_of("0123456789") == std::string::npos) return std::stoi(digits);
+    }
+    return std::nullopt;
 }
 
 /// Tool arguments a model wrote as almost-JSON: inside a code fence, with trailing commas, or with closing brackets
@@ -351,7 +372,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     }
     const bool read_only = session.ask_only || session.permission == Permission::ReadOnly;
     if (!read_only) {
-        list.push_back({"apply_edits", "Make several exact replacements in one existing file at once. Each old_text must match exactly once. Nothing is written unless every edit applies.",
+        list.push_back({"apply_edits", "Make several replacements in one existing file at once. Each old_text must match once. Nothing is written unless every edit applies. The result shows the changed lines, numbered.",
                         schema({{"path", text}, {"edits", {{"type", "array"}, {"minItems", 1}, {"maxItems", 32}, {"items", schema({{"old_text", text}, {"new_text", text}}, {"old_text", "new_text"})}}}}, {"path", "edits"})});
         list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands at this run's access level, and has 16 steps. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
                         schema({{"task", {{"type", "string"}, {"minLength", 1}, {"maxLength", 2000}, {"description", "What to do and what done looks like."}}},
@@ -440,6 +461,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         const std::optional<std::string> data = workspace.data(*path);
         if (!data) throw Error(*path + " does not exist.");
         if (data->size() > 64 * 1024 * 1024) throw Error(*path + " is larger than 64 MiB.");
+        if (data->size() <= Workspace::kMaxFileBytes && is_valid_utf8(*data) && data->find('\0') == std::string::npos) seen_[seen_key(workspace, *path)] = *data;
         const std::vector<std::string> lines = split(*data, '\n');
         if (static_cast<size_t>(*start) > lines.size()) throw Error(*path + " has " + std::to_string(lines.size()) + " lines.");
         const size_t end = std::min(lines.size(), static_cast<size_t>(*start + *count - 1));
@@ -516,7 +538,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
                 if (!language_answers_[server->name]) return Outcome{"denied", "The user declined. Do not retry it; use navigate_code instead."};
             }
             emit_({AgentEvent::Kind::Status, "Asking " + server->name, {}});
-            return Outcome{"completed", language_servers::query(workspace, *server, *path, whole("line"), whole("column"), *mode, sandboxed, languages_, cancel)};
+            return Outcome{"completed", language_servers::query(workspace, *server, *path, whole("line"), whole("column"), *mode, sandboxed, languages(workspace), cancel)};
         }
         emit_({AgentEvent::Kind::Status, "Asking the language service", {}});
         return Outcome{"completed", symbols::query(workspace, *path, whole("line"), whole("column"), *mode, cancel)};
@@ -577,23 +599,24 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             if (edit.is_object() && edit.contains("new_text") && edit["new_text"].is_string() && escaped_twice(*path, edit["new_text"].get<std::string>())) throw Error(kEscapedTwiceMessage);
         }
         const std::string before = workspace.read(*path);
+        if (const std::optional<std::string> refusal = stale(workspace, *path, before, arguments["edits"].front().is_object() ? arguments["edits"].front().value("old_text", "") : "")) throw Error(*refusal);
         std::string after = before;
         size_t index = 0;
+        bool loose = false;
+        // Every edit is checked against the text the ones before it made; nothing is written unless all of them apply.
         for (const json& edit : arguments["edits"]) {
             index++;
             if (!edit.is_object() || !edit.contains("old_text") || !edit["old_text"].is_string() || !edit.contains("new_text") || !edit["new_text"].is_string() || edit["old_text"].get<std::string>().empty()) {
                 throw Error("Edit " + std::to_string(index) + " needs old_text and new_text.");
             }
             const std::string old_text = edit["old_text"].get<std::string>(), new_text = edit["new_text"].get<std::string>();
-            const size_t occurrences = count_occurrences(after, old_text);
-            if (occurrences != 1) {
-                if (occurrences == 0 && numbered_lines(old_text)) throw Error("Edit " + std::to_string(index) + ": old_text starts with line numbers from read_file; copy the text without them. Nothing was changed in " + *path + ".");
-                throw Error("Edit " + std::to_string(index) + ": old_text " + (occurrences == 0 ? std::string("was not found") : "matches " + std::to_string(occurrences) + " places") + " in " + *path +
-                            ". Nothing was changed. Read the file again and make each old_text match exactly once.");
-            }
-            after.replace(after.find(old_text), old_text.size(), new_text);
+            const edits::Found found = edits::find(after, old_text);
+            if (found.matches.empty()) throw Error("Edit " + std::to_string(index) + ": " + mismatch_message(*path, old_text, after));
+            if (found.matches.size() > 1) throw Error("Edit " + std::to_string(index) + ": " + edits::several(*path, found));
+            after = edits::apply(after, found, new_text, false);
+            loose = loose || found.loose;
         }
-        const size_t edits = arguments["edits"].size();
+        const size_t changes = arguments["edits"].size();
         if (session.permission == Permission::ReviewEdits) {
             std::string rows;
             int shown = 0;
@@ -602,7 +625,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
                 rows += std::string(1, row.kind) + " " + row.text + "\n";
                 shown++;
             }
-            if (!allowed({call.name, "Edit " + *path + " (" + std::to_string(edits) + " changes)", rows, *path}, session)) {
+            if (!allowed({call.name, "Edit " + *path + " (" + std::to_string(changes) + " changes)", rows, *path}, session)) {
                 return Outcome{"denied", "The user declined these edits. Do not retry them; ask what they want instead."};
             }
         }
@@ -616,8 +639,8 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         } else {
             turn.changes.push_back({*path, before, after});
         }
-        const DiffCounts counts = diff_counts(before, after);
-        return Outcome{"completed", "Edited " + *path + " with " + std::to_string(edits) + (edits == 1 ? " change" : " changes") + " (+" + std::to_string(counts.added) + " −" + std::to_string(counts.removed) + ")."};
+        seen_[seen_key(workspace, *path)] = after;
+        return Outcome{"completed", edits::result("Edited", *path, before, after, loose, " with " + std::to_string(changes) + (changes == 1 ? " change" : " changes"))};
     }
     if (call.name == "start_job" || call.name == "run_workflow" || call.name == "run_command" || call.name == "start_terminal") {
         if (read_only) throw Error(access_tools::kPlanCommands);
@@ -698,8 +721,14 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             const std::vector<std::string> shown(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
             output += std::string("\n[Files changed by this ") + (call.name == "run_command" ? "command" : "workflow") + ": " + join(shown, ", ") + "]";
         }
-        // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
-        if (sandboxed && call.name == "run_command" && result.exit_code != 0) output = step_out::with_hint(output);
+        // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
+        if (sandboxed && result.exit_code != 0 && !result.timed_out) {
+            Activity receipt;
+            if (const auto asked = ask_about_sandbox(command, subject, output, receipt, workspace, session, cancel)) {
+                stepped_out_ = !receipt.subject.empty();
+                return *asked;
+            }
+        }
         return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output};
     }
     if (call.name == "poll_job" || call.name == "stop_job" || call.name == "terminal_status" || call.name == "terminal_stop") {
@@ -916,6 +945,11 @@ void Agent::apply_thinking(const std::string& choice, ChatModel& model) {
 }
 
 void Agent::run(Session& session, const std::string& request, const CancelToken& cancel) {
+    // Saves during the run are written in the background; when the run ends, however it ends, they are on disk.
+    struct FlushAtEnd {
+        bool top;
+        ~FlushAtEnd() { if (top) SessionStore::flush(); }
+    } flush_at_end{depth_ == 0};
     apply_reasoning(session.reasoning, model_);
     std::string input = request;
     if (to_lower(trim(request)) == "/queue") {
@@ -996,7 +1030,10 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         if (!continuing) {
             // Whatever the request left running in the background ends with it.
             jobs_.stop_all();
-            languages_.stop_all();
+            // The project's language servers keep running for the next request; a check still running is waited for.
+            for (PendingCheck& check : pending_checks_) check.found.wait();
+            pending_checks_.clear();
+            if (languages_) languages_->forget_failures();
             language_answers_.clear();
             language_told_.clear();
             network_.reset();
@@ -1066,6 +1103,28 @@ std::string call_subject(const json& arguments) {
     return subject;
 }
 
+/// A file whose change calls for a build or a test run: not prose or notes.
+bool source_file(const std::string& path) {
+    static const std::set<std::string> prose = {".md", ".markdown", ".txt", ".rst", ".adoc", ".log"};
+    return !path.empty() && !prose.count(to_lower(fs::path(path).extension().string()));
+}
+
+/// A project with something to build or test: a build or package manifest at its top.
+bool buildable(const Workspace& workspace) {
+    static const char* const manifests[] = {"package.json", "Makefile", "makefile", "CMakeLists.txt", "meson.build", "Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "pom.xml",
+                                            "build.gradle", "build.gradle.kts", "Package.swift", "composer.json", "Gemfile", "mason.workflows.json", "tox.ini", "pytest.ini"};
+    std::error_code failure;
+    const fs::path root(workspace.root());
+    for (const char* name : manifests) {
+        if (fs::exists(root / name, failure)) return true;
+    }
+    for (fs::directory_iterator it(root, failure), end; !failure && it != end; it.increment(failure)) {
+        const std::string kind = to_lower(it->path().extension().string());
+        if (kind == ".csproj" || kind == ".sln" || kind == ".fsproj" || kind == ".vcxproj" || kind == ".xcodeproj") return true;
+    }
+    return false;
+}
+
 /// The model's name as a person reads it: a file name without its folder or ".gguf".
 std::string model_display_name(const std::string& name) {
     std::string shown = name.substr(name.find_last_of("/\\") == std::string::npos ? 0 : name.find_last_of("/\\") + 1);
@@ -1129,6 +1188,17 @@ bool Agent::escaped_twice(const std::string& path, const std::string& text) {
 }
 
 void Agent::run_turn(Session& session, const std::string& request, const CancelToken& cancel) {
+    // /continue (the Continue button) resumes the request paused at its step or time limit, with a fresh step budget:
+    // the same turn and conversation, nothing new added to it.
+    const bool resuming = to_lower(trim(request)) == kContinue;
+    if (resuming && (session.turns.empty() || !session.ending || (session.ending->code != "step_limit" && session.ending->code != "time_limit"))) {
+        session.state = "Failed";
+        session.detail = "There is no paused request to continue. Send a message instead.";
+        session.repeat_stop.reset();
+        end_run(session, "failed", false);
+        return;
+    }
+    resuming_ = resuming;
     // A repeat stop and an ending belong to the request they ended.
     session.repeat_stop.reset();
     session.ending.reset();
@@ -1144,22 +1214,24 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         return;
     }
     // Comments on lines of the project travel with the request, and only while those files are unchanged.
-    try {
-        review::validate(*workspace, session.comments);
-    } catch (const Error& error) {
-        session.state = "Failed";
-        session.detail = error.what();
-        end_run(session, "failed", false);
-        return;
+    if (!resuming) {
+        try {
+            review::validate(*workspace, session.comments);
+        } catch (const Error& error) {
+            session.state = "Failed";
+            session.detail = error.what();
+            end_run(session, "failed", false);
+            return;
+        }
     }
-    const std::string input = review::request(request, session.comments);
+    const std::string input = resuming ? session.turns.back().request : review::request(request, session.comments);
     if (input.empty() || utf8_length(input) > 16000) {
         session.state = "Failed";
         session.detail = "Describe a request in 1–16,000 characters.";
         end_run(session, "failed", false);
         return;
     }
-    session.comments.clear();
+    if (!resuming) session.comments.clear();
     if (session.title == "New session") session.title = utf8_length(input) > 55 ? utf8_prefix(input, 55) + "…" : input;
     policy_ = policies::load(store_.home(), workspace->root());
     std::vector<ToolSpec> offered = offered_tools(session, *workspace);
@@ -1208,6 +1280,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
     // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
     // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
+    if (!resuming) {
+    // What the model has seen of each file belongs to one request.
+    seen_ = given_;
     std::string prepared = customization::prepare(store_.home(), session, input);
     // The files the user referenced (@path in a request) go with it, read as they are now.
     if (depth_ == 0 && !session.references.empty()) {
@@ -1217,6 +1292,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 std::string content = workspace->read(path);
                 constexpr size_t kShown = 64 * 1024;
                 const bool cut = content.size() > kShown && utf8_length(content) > kShown;
+                if (!cut) see(*workspace, path, content);
                 if (cut) content = utf8_prefix(content, kShown);
                 listed += "\n--- " + path + " ---\n" + content + (cut ? "\n(cut at 64 KB; read_file shows the rest)" : "") + "\n";
             } catch (const std::exception& error) {
@@ -1235,13 +1311,14 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     turn.first_activity = session.activities.size();
     turn.started = now_iso();
     session.turns.push_back(std::move(turn));
+    }
     session.state = "Running";
     session.detail.clear();
     store_.save(session);
     // A test proof that was stopped while the original code was back is put back first, then the project is read as
-    // the request finds it: the "before" of the test proof.
-    request_start_.reset();
-    if (depth_ == 0 && !session.ask_only && session.permission != Permission::ReadOnly) {
+    // the request finds it: the "before" of the test proof. A resumed request keeps the start it had.
+    if (!resuming) request_start_.reset();
+    if (!resuming && depth_ == 0 && !session.ask_only && session.permission != Permission::ReadOnly) {
         try {
             test_proof::recover(store_.home(), workspace->root());
             request_start_complete_ = true;
@@ -1278,9 +1355,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         std::string stuck;
         static const std::set<std::string> changing = {"edit_file", "write_file", "apply_edits", "run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "delegate_task"};
         pending_ask_.reset();
+        // Thinking "On for planning only" is decided once for the whole request, so the cached prompt stays valid
+        // from step to step: the request's steps are tool-call steps and do not think; Mason's planning calls do.
+        const RequestThinking thinking(false);
+        // Build before finishing: source files changed and nothing built or ran since. Told once per request.
+        bool changed_since_run = false, build_told = false;
+        const bool can_build = !session.ask_only && session.permission != Permission::ReadOnly && buildable(*workspace);
         // In Auto, Mason works out what it can check for itself before the work starts.
         std::optional<DerivedPlan> plan;
-        if (derives_checks && session.permission == Permission::Auto && !session.ask_only) {
+        if (!resuming && derives_checks && session.permission == Permission::Auto && !session.ask_only) {
             if (catalog::applies(input, *workspace) && build_catalog(input, *workspace, session, cancel)) {
                 session.state = "Completed";
                 session.detail.clear();
@@ -1305,7 +1388,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             }
         }
         // With hooks on, the project's afterPlan workflows run once the checks are worked out and before any work.
-        const std::string planned = run_hooks("afterPlan", *workspace, session, cancel);
+        const std::string planned = resuming ? std::string() : run_hooks("afterPlan", *workspace, session, cancel);
         if (!planned.empty()) session.messages.back().content += "\n\nThe project's afterPlan hook failed before work began:\n" + planned;
         const int window = model_.context_window();
         window_ = window;
@@ -1363,7 +1446,16 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
             if (reply.tool_calls.empty()) {
                 session.turns.back().answer = reply.text;
+                // A language check still running from the last edit is waited for: errors it found go back first.
+                if (!pending_checks_.empty()) {
+                    if (const std::string found = collect_checks(session); !found.empty()) {
+                        session.messages.push_back({"user", "Mason checked your last edit." + found, {}, ""});
+                        store_.save(session);
+                        continue;
+                    }
+                }
                 // The project's own gate comes first: a beforeVerify hook that fails goes back to the model, and blocks completion if it keeps failing.
+                gate_ran_ = false;
                 const std::string gate = run_hooks("beforeVerify", *workspace, session, cancel);
                 if (!gate.empty()) {
                     if (repairs < kRepairLimit) {
@@ -1488,10 +1580,29 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         continue;
                     }
                 }
+                // Last of all: changed source files and nothing built or run since, by the model or by Mason's own
+                // checks above. The first such answer goes back once with a note.
+                {
+                    const Turn& turn = session.turns.back();
+                    const bool mason_ran = gate_ran_ || (turn.verification && turn.verification->verdict != "notRun") || turn.test_proof || turn.checks;
+                    if (changed_since_run && can_build && !build_told && !mason_ran) {
+                        build_told = true;
+                        session.messages.push_back({"user", kBuildNote, {}, ""});
+                        note(session, "early_finish", "The model answered after changing files without building or running anything since.");
+                        store_.save(session);
+                        continue;
+                    }
+                }
                 finished = true;
                 break;
             }
-            for (const ToolCall& call : reply.tool_calls) {
+            // A response may hold several calls. They run in order; a call that is refused, cannot be read, is declined
+            // or needs the user stops the batch, and each call after it is answered as not run.
+            const auto answer_rest = [&](size_t from) {
+                for (size_t rest = from; rest < reply.tool_calls.size(); rest++) session.messages.push_back({"tool", kNotRunInBatch, {}, reply.tool_calls[rest].id});
+            };
+            for (size_t call_index = 0; call_index < reply.tool_calls.size(); call_index++) {
+                const ToolCall& call = reply.tool_calls[call_index];
                 check_cancel(cancel);
                 // The identical call again (arguments compared as JSON, so spacing does not matter). When its last two runs
                 // returned exactly the same thing, the model is looping: Mason does not run it a third time and ends the
@@ -1541,8 +1652,20 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     baseline = verify_run(*workspace, session, cancel);
                 }
                 std::string result = perform(call, *workspace, session, cancel);
+                // What the language checks of earlier edits found, worked out while the model chose this call.
+                if (!pending_checks_.empty()) {
+                    if (const std::string found = collect_checks(session); !found.empty()) result += "\n[Checked after your earlier edit:]" + found;
+                }
                 // Anything that can change the project means the tests run again when the model next finishes.
                 if (changing.count(call.name)) proof_dirty = true;
+                {
+                    // Build before finishing: a changed source file needs a build or run after it.
+                    const Activity& made = session.activities.back();
+                    static const std::set<std::string> edits_tools = {"edit_file", "write_file", "apply_edits"};
+                    static const std::set<std::string> runs = {"run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "verify_acceptance", "check_page"};
+                    if (edits_tools.count(call.name) && made.state == "completed" && source_file(made.subject)) changed_since_run = true;
+                    if (runs.count(call.name) && (made.state == "completed" || starts_with(made.result, "exit "))) changed_since_run = false;
+                }
                 {
                     // What Mason caught in this call goes on the ledger.
                     const Activity& made = session.activities.back();
@@ -1561,14 +1684,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     // The file's language server reads it again, and its errors go back with the result.
                     const json given = json::parse(call.arguments, nullptr, false);
                     if (given.is_object() && given.contains("path") && given["path"].is_string()) {
+                        // Says at once only that no server is installed; a real check runs beside the next model call.
                         const std::string said = language_note(given["path"].get<std::string>(), *workspace, session, cancel);
                         if (!said.empty()) {
                             result += said;
                             session.activities.back().result += said;
-                            // A note that only says no server is installed, or that it could not check, reports no errors.
-                            if (said.find("[No language server") == std::string::npos && said.find("could not check") == std::string::npos) {
-                                note(session, "type_note", "The language server reported errors in " + session.activities.back().subject + ".", session.activities.back().id);
-                            }
                         }
                     }
                 }
@@ -1618,7 +1738,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     stuck = "The model could not produce a valid path after correction. Use a relative path or try another model.";
                     break;
                 }
-                if (pending_ask_) break;
+                if (pending_ask_ || last_refused_ || done.state == "denied") {
+                    answer_rest(call_index + 1);
+                    store_.save(session);
+                    break;
+                }
             }
             if (session.repeat_stop || !stuck.empty()) break;
             if (pending_ask_) {
@@ -1739,6 +1863,7 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
         emit_({AgentEvent::Kind::Status, "Running the " + name + " hook", {}});
         try {
             const CommandResult result = shell::run(workflows::command_line(workflow), workspace, hooks_need_sandbox_, 120, cancel);
+            if (event == "beforeVerify") gate_ran_ = true;
             if (result.exit_code != 0 || result.timed_out) {
                 failures += (failures.empty() ? "" : "\n") + ("The hook " + name + " (" + event + ") failed with exit " + std::to_string(result.exit_code) + ":\n" + (utf8_length(result.output) > 1500 ? utf8_suffix(result.output, 1500) : result.output));
             }
@@ -1926,12 +2051,14 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     if (files.empty() || files.size() > helpers::kMaxFiles) throw Error("delegate_task needs 1 to 12 project files the helper may edit.");
     // The fresh context: the helper's instructions, the listed files as they are now, and (added by the run) the project notes.
     std::string contents;
+    std::map<std::string, std::string> given;
     for (const std::string& path : files) {
         std::string text;
         if (!workspace.exists(path)) text = "(does not exist yet)";
         else {
             try {
                 text = workspace.read(path);
+                if (text.size() <= helpers::kFileLimit && contents.size() + text.size() <= helpers::kFilesLimit) given[seen_key(workspace, path)] = text;
             } catch (const std::exception& error) {
                 text = std::string("(not readable as text: ") + error.what() + ")";
             }
@@ -1992,6 +2119,7 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     helper.depth_ = 1;
     helper.scope_ = files;
     helper.helper_prompt_ = prompt;
+    helper.given_ = std::move(given);
     helper.action_limit = helpers::kStepBudget;
     helper.time_limit = time_limit;
     helper.derives_checks = false;
@@ -2029,6 +2157,71 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     return report.to_json().dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
+std::string Agent::seen_key(const Workspace& workspace, const std::string& path) {
+    try {
+        return workspace.resolve(path).string();
+    } catch (const std::exception&) {
+        return path;
+    }
+}
+
+std::optional<std::string> Agent::stale(const Workspace& workspace, const std::string& path, const std::string& current, const std::string& old_text) {
+    const auto seen = seen_.find(seen_key(workspace, path));
+    if (seen == seen_.end() || seen->second == current) return std::nullopt;
+    // The model now has the text as it is, so its next try is judged against that.
+    seen->second = current;
+    return path + " changed on disk since you last saw it (the user or another program changed it), so nothing was changed. Its current text:\n" + edits::current_region(current, old_text) +
+           "\nMake your change against this text.";
+}
+
+void Agent::see(const Workspace& workspace, const std::string& path, const std::string& text) { seen_[seen_key(workspace, path)] = text; }
+
+std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
+                                                                            const Workspace& workspace, Session& session, const CancelToken& cancel) {
+    using Outcome = std::pair<std::string, std::string>;
+    const std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root());
+    if (!found) return std::nullopt;
+    ApprovalRequest request{"sandbox", found->title, found->line, shown};
+    request.choices = step_out::choices(*found, network_settings::asks(session, store_.home()));
+    request.chosen = std::make_shared<int>(-1);
+    session.state = "Awaiting review";
+    store_.save(session);
+    const bool answer = approve_ && approve_(request);
+    session.state = "Running";
+    // An approver that knows nothing of choices answers yes or no: yes runs it outside, no keeps it blocked.
+    int index = *request.chosen;
+    if (index < 0 || static_cast<size_t>(index) >= request.choices.size()) index = answer ? 0 : static_cast<int>(request.choices.size()) - 1;
+    const std::string picked = request.choices[static_cast<size_t>(index)];
+    if (picked == step_out::kKeepBlocked) return Outcome{"failed", output + "\n" + step_out::kKeptBlocked};
+    const bool outside = picked == step_out::kRunOutside;
+    if (!outside) {
+        // Allow internet: this project's internet becomes Ask, and the command runs again through the relay.
+        session.network = "ask";
+        store_.save(session);
+    }
+    emit_({AgentEvent::Kind::Status, outside ? "Running the command outside the sandbox" : "Running the command again with internet", {}});
+    const snapshot::Map before = snapshot::capture(workspace, snapshot_);
+    NetworkRelay* through = outside ? nullptr : relay(session);
+    const size_t heard = through ? through->receipts().size() : 0;
+    CommandResult result;
+    try {
+        result = shell::run(command, workspace, !outside, 120, cancel, nullptr, -1, through);
+        result.output += network_note(heard);
+    } catch (...) {
+        record_command_changes(before, workspace, session);
+        throw;
+    }
+    const std::vector<std::string> changed = record_command_changes(before, workspace, session);
+    if (outside) activity.subject = step_out::receipt(activity.subject);
+    std::string said = "exit " + std::to_string(result.exit_code) + "\n" + result.output;
+    if (!changed.empty()) {
+        const std::vector<std::string> listed(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
+        said += "\n[Files changed by this command: " + join(listed, ", ") + (changed.size() > 12 ? " and " + std::to_string(changed.size() - 12) + " more" : "") + "]";
+    }
+    said += outside ? "\n[The user ran this once outside the sandbox.]" : "\n[The user allowed internet for this project; it ran again through Mason's relay.]";
+    return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", said};
+}
+
 std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel) {
     const json parsed = json::parse(call.arguments, nullptr, false);
     json arguments = parsed.is_object() ? parsed : json::object();
@@ -2058,11 +2251,23 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         activity.result = result.size() > 8000 ? utf8_prefix(result, 8000) : result;
         session.activities[slot] = activity;
         emit_({AgentEvent::Kind::ActivityFinished, "", activity});
-        return state == "completed" ? result : "Error: " + result;
+        // A command that ran and exited nonzero is a normal result: the model sees "exit N" first, not an error.
+        return state == "completed" || starts_with(result, "exit ") ? result : "Error: " + result;
     };
     const bool read_only = session.ask_only || session.permission == Permission::ReadOnly;
+    last_refused_ = false;
+    // Arguments that are not a JSON object, even after repair, are not guessed at; the batch stops here.
+    if (!parsed.is_object() && !parsed.is_null() && trim(call.arguments) != "") {  // no arguments at all, or null, is {}
+        last_refused_ = true;
+        return finish("failed", "The arguments of this " + call.name + " call are not a JSON object, so it was not run. Send them again as a JSON object.");
+    }
     try {
-        if (policy_) policy_->check(call.name, text("name").value_or(""));
+        try {
+            if (policy_) policy_->check(call.name, text("name").value_or(""));
+        } catch (const Error&) {
+            last_refused_ = true;
+            throw;
+        }
         // A tool called before its group was loaded loads the group: the model knew the tool, so it is not turned away.
         if (const std::string group = tool_groups::group_of(call.name); !group.empty()) enabled_groups_.insert(group);
         if (call.name == "enable_tools") {
@@ -2091,54 +2296,88 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             return finish("completed", report);
         }
         if (call.name == "list_files") {
-            const FileListing listing = workspace.files(text("path").value_or("."), 800);
-            return finish("completed", listing.paths.empty() ? "No files." : join(listing.paths, "\n") + (listing.truncated ? "\n[Listing clipped at 800 files.]" : ""));
+            const std::string glob = trim(text("glob").value_or(""));
+            const int limit = std::clamp(whole_number(arguments, "limit").value_or(800), 1, 5000);
+            const std::string under = text("path").value_or(".");
+            const FileListing listing = workspace.files(under, glob.empty() ? static_cast<size_t>(limit) : 5000);
+            const std::string prefix = workspace.relative_form(under) == "." ? "" : workspace.relative_form(under) + "/";
+            std::vector<std::string> kept;
+            bool clipped = listing.truncated && glob.empty();
+            for (const std::string& path : listing.paths) {
+                if (!glob.empty() && !edits::glob_match(glob, starts_with(path, prefix) ? path.substr(prefix.size()) : path)) continue;
+                if (kept.size() >= static_cast<size_t>(limit)) {
+                    clipped = true;
+                    break;
+                }
+                kept.push_back(path);
+            }
+            return finish("completed", kept.empty() ? (glob.empty() ? "No files." : "No files match " + glob + ".")
+                                                    : join(kept, "\n") + (clipped ? "\n[Listing clipped at " + std::to_string(kept.size()) + " files. Narrow it with path or glob.]" : ""));
         }
         if (call.name == "read_file") {
             const auto path = text("path");
             if (!path) throw Error("read_file needs a path.");
+            const std::optional<int> offset = whole_number(arguments, "offset"), limit = whole_number(arguments, "limit");
+            if ((offset && *offset < 1) || (limit && *limit < 1)) throw Error("read_file takes offset (the first line, 1 or more) and limit (1 or more lines).");
             std::string content;
+            bool whole = true;
             try {
                 content = workspace.read(*path);
             } catch (const InvalidPath&) {
                 throw;
             } catch (const Error& error) {
                 // Too large to read whole: it can still be read in parts.
-                if (std::string(error.what()).find("larger than") != std::string::npos) throw Error(std::string(error.what()) + " Read it in parts with read_lines start=1 count=200.");
-                throw;
-            }
-            const std::vector<std::string> lines = split(content, '\n');
-            std::string numbered;
-            for (size_t i = 0; i < lines.size(); i++) {
-                std::string line = std::to_string(i + 1) + "\t" + lines[i] + (i + 1 < lines.size() ? "\n" : "");
-                // Whole lines only, so the model can go on from the next one with read_lines.
-                if (numbered.size() + line.size() > 60000) {
-                    if (i == 0) line = utf8_prefix(line, 60000) + "\n";
-                    else {
-                        numbered += "\n[Read the rest with read_lines start=" + std::to_string(i + 1) + " count=200. The file has " + std::to_string(lines.size()) + " lines.]";
-                        break;
+                if (std::string(error.what()).find("larger than") == std::string::npos) throw;
+                if (!offset && !limit) throw Error(std::string(error.what()) + " Read it in parts with read_file offset=1 limit=200.");
+                const std::optional<std::string> data = workspace.data(*path);
+                if (!data || data->size() > 64 * 1024 * 1024) throw;
+                content = *data;
+                whole = false;
+                if (!is_valid_utf8(content)) {
+                    for (char& c : content) {
+                        if (static_cast<unsigned char>(c) >= 0x80) c = '?';
                     }
                 }
+            }
+            // What the model has seen of the file, so a later edit or overwrite can tell whether it changed since.
+            if (whole) seen_[seen_key(workspace, *path)] = content;
+            std::vector<std::string> lines = split(content, '\n');
+            if (lines.size() > 1 && lines.back().empty()) lines.pop_back();
+            const size_t first = static_cast<size_t>(offset.value_or(1));
+            if (first > lines.size() && !(first == 1 && lines.empty())) throw Error(*path + " has " + std::to_string(lines.size()) + " lines.");
+            const size_t last = limit ? std::min(lines.size(), first + static_cast<size_t>(*limit) - 1) : lines.size();
+            std::string numbered;
+            size_t shown_to = first - 1;
+            for (size_t i = first - 1; i < last; i++) {
+                std::string line = std::to_string(i + 1) + "\t" + (lines[i].size() > 4000 ? utf8_prefix(lines[i], 4000) : lines[i]) + (i + 1 < last ? "\n" : "");
+                // Whole lines only, so the model can go on from the next one with offset.
+                if (numbered.size() + line.size() > 60000 && i + 1 > first) break;
                 numbered += line;
+                shown_to = i + 1;
+            }
+            if (shown_to < lines.size() || first > 1) {
+                if (!numbered.empty() && numbered.back() == '\n') numbered.pop_back();
+                numbered += "\n[lines " + std::to_string(first) + "–" + std::to_string(shown_to) + " of " + std::to_string(lines.size()) +
+                            (shown_to < lines.size() ? ". Read more with read_file offset=" + std::to_string(shown_to + 1) + ".]" : ".]");
             }
             return finish("completed", numbered);
         }
         if (call.name == "search_files" || call.name == "search_next") {
-            std::string query;
+            Search search;
             size_t skip = 0;
             if (call.name == "search_next") {
                 if (!last_search_) throw Error("search_next continues a search_files call, and this request has not made one.");
                 const std::string cursor = text("cursor").value_or(arguments.contains("cursor") && arguments["cursor"].is_number() ? std::to_string(arguments["cursor"].get<long>()) : "");
                 if (cursor.empty() || cursor.size() > 9 || cursor.find_first_not_of("0123456789") != std::string::npos || std::stoul(cursor) == 0) throw Error("search_next needs the cursor the search returned.");
-                query = *last_search_;
+                search = *last_search_;
                 skip = std::stoul(cursor);
             } else {
                 const auto given = text("query");
                 if (!given) throw Error("search_files needs a query.");
-                query = *given;
-                last_search_ = query;
+                search = {*given, text("path").value_or("."), trim(text("glob").value_or(""))};
+                last_search_ = search;
             }
-            const std::vector<SearchMatch> matches = workspace.search(query, 100, skip);
+            const std::vector<SearchMatch> matches = workspace.search(search.query, 100, skip, search.path, search.glob);
             std::string found;
             for (const SearchMatch& match : matches) found += match.path + ":" + std::to_string(match.line) + ": " + match.text + "\n";
             if (matches.size() == 100) found += "[There may be more matches. Continue with search_next and cursor \"" + std::to_string(skip + 100) + "\".]";
@@ -2152,17 +2391,29 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (workspace.exists(*path)) before = workspace.read(*path);
             // Line breaks the model escaped twice would land as literal "\n" text: refuse, so it sends real ones.
             if (const auto written = text(call.name == "edit_file" ? "new_text" : "content"); written && escaped_twice(*path, *written)) throw Error(kEscapedTwiceMessage);
+            const std::string key = seen_key(workspace, *path);
+            // Changed on disk since the model last saw it (by the user or another program): refused, with the text as it is now.
+            if (before) {
+                if (const std::optional<std::string> refusal = stale(workspace, *path, *before, text("old_text").value_or(""))) throw Error(*refusal);
+            }
             std::string after;
+            bool loose = false;
             if (call.name == "edit_file") {
                 const auto old_text = text("old_text"), new_text = text("new_text");
-                if (!before || !old_text || !new_text || old_text->empty()) throw Error("edit_file needs an existing file, old_text and new_text.");
-                const size_t occurrences = count_occurrences(*before, *old_text);
-                if (occurrences != 1) throw Error(mismatch_message(*path, *old_text, occurrences));
-                after = *before;
-                after.replace(after.find(*old_text), old_text->size(), *new_text);
+                if (!before) throw Error(*path + " does not exist. Use write_file to create it.");
+                if (!old_text || !new_text || old_text->empty()) throw Error("edit_file needs an existing file, old_text and new_text.");
+                const bool all = arguments.contains("replace_all") && ((arguments["replace_all"].is_boolean() && arguments["replace_all"].get<bool>()) || (arguments["replace_all"].is_string() && arguments["replace_all"].get<std::string>() == "true"));
+                const edits::Found found = edits::find(*before, *old_text);
+                if (found.matches.empty()) throw Error(mismatch_message(*path, *old_text, *before));
+                if (found.matches.size() > 1 && !all) throw Error(edits::several(*path, found));
+                after = edits::apply(*before, found, *new_text, all);
+                loose = found.loose;
             } else {
                 const auto content = text("content");
                 if (!content) throw Error("write_file needs content.");
+                if (before && !seen_.count(key)) {
+                    throw Error(*path + " already exists and you have not read it in this request, so it was not overwritten. Read it first, or change it with edit_file.");
+                }
                 after = *content;
             }
             if (session.permission == Permission::ReviewEdits) {
@@ -2188,8 +2439,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             } else {
                 turn.changes.push_back({*path, before, after});
             }
-            const DiffCounts counts = diff_counts(before, after);
-            return finish("completed", std::string(before ? "Edited " : "Created ") + *path + " (+" + std::to_string(counts.added) + " −" + std::to_string(counts.removed) + ").");
+            seen_[key] = after;
+            return finish("completed", edits::result(before ? "Edited" : "Created", *path, before, after, loose));
         }
         if (call.name == "run_shell") {
             if (read_only) throw Error(access_tools::kPlanCommands);
@@ -2234,8 +2485,10 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 const std::vector<std::string> shown(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
                 output += "\n[Files changed by this command: " + join(shown, ", ") + (changed.size() > 12 ? " and " + std::to_string(changed.size() - 12) + " more" : "") + "]";
             }
-            // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
-            if (sandboxed && result.exit_code != 0) output = step_out::with_hint(output);
+            // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
+            if (sandboxed && result.exit_code != 0 && !result.timed_out) {
+                if (const auto asked = ask_about_sandbox(*command, *command, output, activity, workspace, session, cancel)) return finish(asked->first, asked->second);
+            }
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {
@@ -2291,7 +2544,13 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         last_invalid_path_ = true;
         return finish("failed", error.what());
     } catch (const std::exception& error) {
-        return finish("failed", error.what());
+        // The access level refusing the call stops the batch, the way the policy does.
+        const std::string said = error.what();
+        for (const char* refusal : {access_tools::kPlanWrites, access_tools::kPlanCommands, access_tools::kPlanLanguageServers, access_tools::kPlanPreviews}) {
+            if (said == refusal) last_refused_ = true;
+        }
+        if (said.find(access_tools::kNeedsChanges) != std::string::npos) last_refused_ = true;
+        return finish("failed", said);
     }
 }
 
@@ -2333,6 +2592,12 @@ std::vector<std::string> Agent::record_command_changes(const snapshot::Map& befo
             entry.after_missing = !change.after;
             entry.by_command = true;
             turn.changes.push_back(std::move(entry));
+        }
+        // The model's own command changed it, so what it last saw of the file is now what the command left.
+        const std::string key = seen_key(workspace, change.path);
+        if (seen_.count(key)) {
+            if (now.text) seen_[key] = *now.text;
+            else seen_.erase(key);
         }
         paths.push_back(change.path);
     }
@@ -2641,11 +2906,26 @@ std::string Agent::look_at_pages(Session& session, const Workspace& workspace, c
 
 std::string Agent::language_note(const std::string& path, const Workspace& workspace, Session& session, const CancelToken& cancel) {
     const std::string kind = language_servers::kind_of(path);
+    const std::string activity_id = session.activities.empty() ? "" : session.activities.back().id;
+    // The check itself runs beside the next model call; what it finds goes with the next tool result.
+    const auto later = [&](const std::string& server, std::function<std::string()> check) {
+        pending_checks_.push_back({activity_id, server, std::async(std::launch::async, [check = std::move(check), server]() -> std::pair<std::string, bool> {
+            try {
+                return {check(), false};
+            } catch (const Cancelled&) {
+                return {"", false};
+            } catch (const std::exception& error) {
+                return {"\n[" + server + " could not check this edit: " + error.what() + "]", true};
+            }
+        })});
+        return std::string();
+    };
     static const std::set<std::string> script = {"ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"};
-    if (script.count(kind)) return language_servers::built_in_errors(workspace, path, cancel);
+    const Workspace copy = workspace;
+    if (script.count(kind)) return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
     const std::optional<LanguageServer> server = language_servers::server_for(kind, store_.home());
     if (!server) {
-        if (kind == "py" || kind == "pyi") return language_servers::built_in_errors(workspace, path, cancel);
+        if (kind == "py" || kind == "pyi") return later("The language service", [copy, path, cancel] { return language_servers::built_in_errors(copy, path, cancel); });
         const Language* language = language_servers::language_for(kind);
         // Data and markup are left out: a note about them with every request would be noise.
         static const std::set<std::string> quiet = {"json", "yaml", "toml", "html", "css", "docker", "latex", "typst"};
@@ -2657,22 +2937,42 @@ std::string Agent::language_note(const std::string& path, const Workspace& works
     const bool sandboxed = session.permission == Permission::Auto;
     if (!sandboxed) {
         if (!language_answers_.count(server->name)) {
-            const std::string detail = "Starts " + join(server->command, " ") + " on this project with your account and environment, until this request ends, so the errors it finds in each edit go back to the model. "
+            const std::string detail = "Starts " + join(server->command, " ") + " on this project with your account and environment, and keeps it running while Mason works in this project, so the errors it finds in each edit go back to the model. "
                                        "It is not sandboxed, and some language servers run the project's build.";
             language_answers_[server->name] = allowed({"inspect_symbol", "Start " + server->name + " to check this request's edits", detail, "language server " + server->name}, session);
         }
         if (!language_answers_[server->name]) return "";
     }
     emit_({AgentEvent::Kind::Status, "Checking with " + server->name, {}});
+    std::string text;
     try {
-        return language_servers::errors(workspace, *server, path, workspace.read(path), sandboxed, languages_, cancel);
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception& error) {
-        if (language_told_.count(server->name)) return "";
-        language_told_.insert(server->name);
-        return "\n[" + server->name + " could not check this edit: " + error.what() + "]";
+        text = workspace.read(path);
+    } catch (const std::exception&) {
+        return "";
     }
+    // One checker per project, kept across requests; only the changed file is sent to it.
+    std::shared_ptr<LanguageSessions> shared = languages_ ? languages_ : (languages_ = LanguageSessions::for_workspace(workspace.root()));
+    return later(server->name, [copy, found = *server, path, text, sandboxed, shared, cancel] { return language_servers::errors(copy, found, path, text, sandboxed, *shared, cancel); });
+}
+
+std::string Agent::collect_checks(Session& session) {
+    std::string said;
+    for (PendingCheck& check : pending_checks_) {
+        auto [text, failed] = check.found.get();
+        if (text.empty()) continue;
+        if (failed) {
+            if (language_told_.count(check.server)) continue;
+            language_told_.insert(check.server);
+        }
+        auto activity = std::find_if(session.activities.begin(), session.activities.end(), [&](const Activity& item) { return item.id == check.activity_id; });
+        if (activity != session.activities.end()) {
+            activity->result += text;
+            if (!failed) note(session, "type_note", "The language server reported errors in " + activity->subject + ".", activity->id);
+        }
+        said += text;
+    }
+    pending_checks_.clear();
+    return said;
 }
 
 }  // namespace mason

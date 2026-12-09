@@ -210,7 +210,7 @@ std::string image_warning(const std::string& name, const DeclaredAbilities& decl
 /// The models here that declare image input, each with its record for `job` ("visual" or "computerUse").
 std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, const std::string& job, const fs::path& home = data_home());
 
-/// The context to suggest: 32K when it fits, else the largest size of at least 16K that fits, else 0.
+/// The context to suggest: the largest size of at least 16K that fits, up to 128K (kSuggestedContextCap), else 0.
 int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits);
 /// Below 16K the agent has no room to work, unless a run there did not run out of room.
 bool too_small(int tokens, const ModelRecord* record);

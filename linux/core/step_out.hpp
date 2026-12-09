@@ -31,6 +31,26 @@ std::string detail(const std::string& reason, const std::string& directory);
 std::string receipt(const std::string& subject);
 /// The command result with the hint added: as a "sandbox" field when the result is a JSON object, else on its own line.
 std::string with_hint(const std::string& result);
+
+/// When a sandboxed command fails, whether the sandbox caused it (docs/design/harness-speed.md §6): no name resolution
+/// or connection (the sandbox has no internet), a write the read-only system refused outside the project, or the
+/// sandbox refusing to start the program. Then the harness asks the user, Codex-style, instead of the model.
+struct Cause {
+    bool internet = false;   ///< a network failure; otherwise the sandbox blocked it
+    std::string title;       ///< "This needs the internet" or "This was blocked by the sandbox"
+    std::string line;        ///< "`dotnet restore` couldn't reach api.nuget.org from the sandbox."
+};
+std::optional<Cause> cause(const std::string& command, const std::string& output, const std::string& workspace);
+inline constexpr const char* kInternetTitle = "This needs the internet";
+inline constexpr const char* kBlockedTitle = "This was blocked by the sandbox";
+inline constexpr const char* kRunOutside = "Run outside the sandbox";
+inline constexpr const char* kAllowInternet = "Allow internet for this project";
+inline constexpr const char* kKeepBlocked = "Keep blocked";
+/// Added to the original failure when the user keeps it blocked.
+inline constexpr const char* kKeptBlocked = "The user kept this blocked.";
+/// The choices for a cause: all three for the internet (Allow internet only while the project's internet is not
+/// already Ask), else Run outside the sandbox and Keep blocked.
+std::vector<std::string> choices(const Cause& found, bool internet_asks);
 }  // namespace step_out
 
 /// What the app and the command line say when a session has no model of its own: none at all, or one Mason picked.

@@ -9,6 +9,15 @@
 namespace mason::app {
 
 namespace {
+/// What a thinking row shows: while it runs, the last 3000 characters; once done, all of it.
+std::string thinking_shown(const std::string& text, bool running) {
+    if (!running || text.size() <= 3000) return text;  // 3000 bytes or fewer is at most 3000 characters
+    return utf8_length(text) > 3000 ? "…" + utf8_suffix(text, 3000) : text;
+}
+}  // namespace
+
+
+namespace {
 
 /// Prose, a heading or a list as Pango markup.
 std::string block_markup(const live::Block& block) {
@@ -372,8 +381,7 @@ void LiveView::refresh(Row& row, const live::Item& item) {
         case live::ItemKind::Check: row.label->set_text(item.text); break;
         case live::ItemKind::Thinking: {
             // While it runs, the end of what it thought; the whole of it once done.
-            const std::string shown = running && utf8_length(item.text) > 3000 ? "…" + utf8_suffix(item.text, 3000) : item.text;
-            if (row.expander->get_expanded() || !running) row.body->set_text(trim(shown));
+            if (row.expander->get_expanded() || !running) row.body->set_text(trim(thinking_shown(item.text, running)));
             break;
         }
         case live::ItemKind::Tool: {
@@ -414,7 +422,10 @@ void LiveView::tick(live::Turn& turn) {
         auto found = rows_.find(item.id);
         if (found != rows_.end() && item.running()) times(found->second, item);
         // Thinking that was opened while running shows its words from then on.
-        if (found != rows_.end() && found->second.expander && item.kind == live::ItemKind::Thinking && found->second.expander->get_expanded()) found->second.body->set_text(trim(item.text));
+        // The same 3000-character tail as refresh(), not the whole text on every tick.
+        if (found != rows_.end() && found->second.expander && item.kind == live::ItemKind::Thinking && found->second.expander->get_expanded()) {
+            found->second.body->set_text(trim(thinking_shown(item.text, item.running())));
+        }
     }
     if (line_) {
         line_phrase_->set_text(turn.phrase());

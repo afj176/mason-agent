@@ -42,6 +42,7 @@ void check(BrowseOutcome& outcome, const Workspace& workspace, const std::string
     std::error_code failure;
     if (!shot.empty() && fs::exists(shot, failure) && fs::file_size(shot, failure) > 0 && fs::file_size(shot, failure) <= 4 * 1024 * 1024) message.images.push_back("data:image/png;base64," + base64(read_file(shot)));
     if (!shot.empty()) fs::remove(shot, failure);
+    const RequestPurpose purpose("review");
     const ModelReply reply = reviewer.complete({ChatMessage{"system", kReviewInstructions, {}, ""}, message}, {}, [](const std::string&) {}, cancel);
     const size_t start = reply.text.find('{'), end = reply.text.rfind('}');
     const json verdict = start != std::string::npos && end != std::string::npos && start < end ? json::parse(reply.text.substr(start, end - start + 1), nullptr, false) : json();

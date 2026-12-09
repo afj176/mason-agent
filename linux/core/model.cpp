@@ -9,6 +9,12 @@
 #include <regex>
 #include <thread>
 #include <curl/curl.h>
+#include <cerrno>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace mason {
 
@@ -21,11 +27,37 @@ struct CurlGlobal {
 void ensure_curl() { static CurlGlobal once; }
 
 struct Handle {
-    CURL* curl = curl_easy_init();
+    CURL* curl = nullptr;
     curl_slist* headers = nullptr;
+    bool* busy = nullptr;
+    /// `reuse`: this thread's kept handle, so the connection to the model server stays open between steps
+    /// (keep-alive, docs/design/harness-speed.md §9). A nested request on the same thread gets a fresh handle.
+    explicit Handle(bool reuse = false) {
+        if (reuse) {
+            thread_local struct Kept {
+                CURL* curl = nullptr;
+                bool busy = false;
+                ~Kept() { if (curl) curl_easy_cleanup(curl); }
+            } kept;
+            if (!kept.busy) {
+                if (!kept.curl) kept.curl = curl_easy_init();
+                else curl_easy_reset(kept.curl);  // options cleared; open connections kept
+                if (kept.curl) {
+                    kept.busy = true;
+                    busy = &kept.busy;
+                    curl = kept.curl;
+                    return;
+                }
+            }
+        }
+        curl = curl_easy_init();
+    }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
     ~Handle() {
         if (headers) curl_slist_free_all(headers);
-        if (curl) curl_easy_cleanup(curl);
+        if (busy) *busy = false;
+        else if (curl) curl_easy_cleanup(curl);
     }
     void set_headers(const std::vector<std::string>& values) {
         for (const std::string& value : values) headers = curl_slist_append(headers, value.c_str());
@@ -174,7 +206,7 @@ size_t line_writer(char* data, size_t size, size_t count, void* user) {
 long http_post_lines(const std::string& url, const std::vector<std::string>& headers, const std::string& body,
                      const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body) {
     ensure_curl();
-    Handle handle;
+    Handle handle(true);
     if (!handle.curl) throw Error("The network library could not start.");
     LineSink sink{&on_line, "", "", handle.curl, nullptr};
     char error[CURL_ERROR_SIZE] = "";
@@ -467,6 +499,20 @@ PlanningCall::PlanningCall() : outer_(planning_now) { planning_now = true; }
 PlanningCall::~PlanningCall() { planning_now = outer_; }
 bool in_planning_call() { return planning_now; }
 
+namespace {
+thread_local std::optional<bool> request_think;
+}
+RequestThinking::RequestThinking(bool think) : outer_(request_think) { request_think = think; }
+RequestThinking::~RequestThinking() { request_think = outer_; }
+std::optional<bool> request_thinking() { return request_think; }
+
+namespace {
+thread_local const char* purpose_now = nullptr;
+}
+RequestPurpose::RequestPurpose(const char* purpose) : outer_(purpose_now) { purpose_now = purpose; }
+RequestPurpose::~RequestPurpose() { purpose_now = outer_; }
+std::string request_purpose() { return purpose_now ? purpose_now : planning_now ? "plan" : "step"; }
+
 std::string http_download(const std::string& first_url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t, int64_t)>& progress, const CancelToken& cancel) {
     ensure_curl();
@@ -684,7 +730,9 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
     // first call of a request, a call after Mason handed back a failed check); one whose last message is a tool result
     // is a tool-call step. The same rule as on macOS and Windows.
     if (thinking_for_planning_) {
-        const bool think = in_planning_call() || messages.empty() || messages.back().role != "tool";
+        // Inside an agent request the choice was made once for the whole request (RequestThinking).
+        const std::optional<bool> pinned = request_thinking();
+        const bool think = in_planning_call() || (pinned ? *pinned : messages.empty() || messages.back().role != "tool");
         json kwargs = body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() ? body["chat_template_kwargs"] : json::object();
         kwargs["enable_thinking"] = think;
         body["chat_template_kwargs"] = kwargs;
@@ -695,7 +743,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
             body["tools"].push_back({{"type", "function"}, {"function", {{"name", tool.name}, {"description", tool.description}, {"parameters", tool.parameters}}}});
         }
     }
-    std::vector<std::string> headers = {"Content-Type: application/json"};
+    std::vector<std::string> headers = {"Content-Type: application/json", "X-Mason-Purpose: " + request_purpose()};
     if (!endpoint_.key.empty()) headers.push_back("Authorization: Bearer " + endpoint_.key);
     StreamAssembler assembler;
     std::string error_body;
@@ -742,8 +790,41 @@ int OpenAIClient::context_window() {
     return *window_;
 }
 
+bool port_listening(int port, int timeout_ms) {
+    const int sock = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock < 0) return true;  // cannot tell: let the HTTP probe decide
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool open = false;
+    if (::connect(sock, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0) {
+        open = true;
+    } else if (errno == EINPROGRESS) {
+        pollfd waiting{sock, POLLOUT, 0};
+        if (::poll(&waiting, 1, timeout_ms) == 1) {
+            int failure = 0;
+            socklen_t size = sizeof failure;
+            open = ::getsockopt(sock, SOL_SOCKET, SO_ERROR, &failure, &size) == 0 && failure == 0;
+        }
+    }
+    ::close(sock);
+    return open;
+}
+
+bool local_port_open(const std::string& url) {
+    static const std::regex local(R"(^https?://(127\.0\.0\.1|localhost|\[::1\])(:(\d+))?(/|$))", std::regex::icase);
+    std::smatch match;
+    if (!std::regex_search(url, match, local)) return true;
+    const int port = match[3].matched ? std::stoi(match[3].str()) : (starts_with(to_lower(url), "https") ? 443 : 80);
+    if (match[1].str() == "[::1]") return true;  // IPv6 loopback: left to the HTTP probe
+    return port > 0 && port < 65536 ? port_listening(port) : true;
+}
+
 std::optional<std::vector<std::string>> OpenAIClient::models(const std::string& url, const std::string& key, double timeout_seconds) {
     try {
+        // Nothing listening on a local port: no HTTP request, so a closed port costs a refused connect, not a timeout.
+        if (!local_port_open(url)) return std::nullopt;
         std::vector<std::string> headers;
         if (!key.empty()) headers.push_back("Authorization: Bearer " + key);
         const HttpResponse response = http_get(validated_endpoint(url) + "v1/models", headers, timeout_seconds);

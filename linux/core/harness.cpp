@@ -1,6 +1,8 @@
 #include "harness.hpp"
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 
@@ -10,7 +12,33 @@ namespace mason {
 
 namespace snapshot {
 
-Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
+namespace {
+/// The latest capture of each project this process read, so the next run's first capture reads only the files whose
+/// size or modification time changed since (docs/design/harness-speed.md §9). A few projects at most.
+std::mutex kept_lock;
+std::vector<std::pair<std::string, Map>> kept_maps;
+constexpr size_t kKeptProjects = 4;
+
+Map kept_for(const std::string& root) {
+    std::lock_guard<std::mutex> guard(kept_lock);
+    for (const auto& [kept_root, map] : kept_maps) {
+        if (kept_root == root) return map;
+    }
+    return {};
+}
+
+void keep_for(const std::string& root, const Map& map) {
+    std::lock_guard<std::mutex> guard(kept_lock);
+    kept_maps.erase(std::remove_if(kept_maps.begin(), kept_maps.end(), [&](const auto& item) { return item.first == root; }), kept_maps.end());
+    kept_maps.insert(kept_maps.begin(), {root, map});
+    if (kept_maps.size() > kKeptProjects) kept_maps.resize(kKeptProjects);
+}
+}  // namespace
+
+Map capture(const Workspace& workspace, const Map& given, bool* complete) {
+    // With nothing to go on, this project's last capture in this process; each entry is still checked by size and time.
+    const Map remembered = given.empty() ? kept_for(workspace.root()) : Map{};
+    const Map& previous = given.empty() ? remembered : given;
     // A file written within this window of the capture is read again next time instead of trusted by size and time.
     const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     Map entries;
@@ -51,6 +79,7 @@ Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
         }
     }
     if (complete) *complete = all;
+    keep_for(workspace.root(), entries);
     return entries;
 }
 
@@ -59,7 +88,8 @@ std::vector<Change> changes(const Map& before, const Map& after) {
     for (const auto& [path, old] : before) {
         const auto now = after.find(path);
         if (now == after.end()) found.push_back({path, old.data, nullptr});
-        else if (*now->second.data != *old.data) found.push_back({path, old.data, now->second.data});
+        // The same shared data (taken over from the previous capture) is the same text: no comparison needed.
+        else if (now->second.data != old.data && *now->second.data != *old.data) found.push_back({path, old.data, now->second.data});
     }
     for (const auto& [path, now] : after) {
         if (!before.count(path)) found.push_back({path, nullptr, now.data});
@@ -213,7 +243,7 @@ std::optional<std::string> BlobStore::get(const std::string& name) const {
 namespace customization {
 namespace {
 
-const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help"};
+const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help", "continue", "steps"};
 const std::vector<std::string> kAgentFolders = {".mason/agents", ".agents/agents", ".claude/agents"};
 const std::vector<std::string> kCommandFolders = {".mason/commands", ".claude/commands", ".opencode/command", ".opencode/commands"};
 constexpr size_t kMaxBody = 8000, kMaxFiles = 64;
@@ -377,17 +407,42 @@ namespace compaction {
 namespace {
 
 constexpr size_t kTranscriptLimit = 48000;
+constexpr const char* kSummaryHeading = "Summary of the earlier conversation (the original messages are archived):";
 
 std::string upper(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return text;
 }
 
+/// A file body a read returned, as the digest keeps it: "[read app.js, 120 lines]".
+std::optional<std::string> read_marker(const ToolCall& call, const std::string& result) {
+    if ((call.name != "read_file" && call.name != "read_lines") || starts_with(result, "Error:")) return std::nullopt;
+    const json arguments = json::parse(call.arguments, nullptr, false);
+    const std::string path = arguments.is_object() && arguments.contains("path") && arguments["path"].is_string() ? arguments["path"].get<std::string>() : "";
+    if (path.empty()) return std::nullopt;
+    size_t lines = 0;
+    for (const std::string& line : split(result, '\n')) {
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos && tab > 0 && line.find_first_not_of("0123456789") == tab) lines++;
+    }
+    return "[read " + path + ", " + std::to_string(lines) + (lines == 1 ? " line]" : " lines]");
+}
+
 std::string transcript(const std::vector<ChatMessage>& messages, size_t from, size_t to) {
+    std::map<std::string, const ToolCall*> calls;
+    for (size_t index = 0; index < to && index < messages.size(); index++) {
+        for (const ToolCall& call : messages[index].tool_calls) calls[call.id] = &call;
+    }
     std::string joined;
     for (size_t index = from; index < to; index++) {
         const ChatMessage& message = messages[index];
-        std::string text = utf8_length(message.content) > 2000 ? utf8_prefix(message.content, 1400) + "\n[…]\n" + utf8_suffix(message.content, 500) : message.content;
+        // The previous digest goes in whole, so each compaction builds on it with only the newer messages.
+        const bool digest = starts_with(message.content, kSummaryHeading);
+        std::string text = !digest && utf8_length(message.content) > 2000 ? utf8_prefix(message.content, 1400) + "\n[…]\n" + utf8_suffix(message.content, 500) : message.content;
+        // File bodies are not summarised: the agent reads the file again if it needs it.
+        if (message.role == "tool" && calls.count(message.tool_call_id)) {
+            if (const std::optional<std::string> marker = read_marker(*calls[message.tool_call_id], message.content)) text = *marker;
+        }
         for (const ToolCall& call : message.tool_calls) text += (text.empty() ? "" : "\n") + std::string("calls ") + call.name + " " + utf8_prefix(call.arguments, 600);
         joined += (joined.empty() ? "" : "\n\n") + upper(message.role) + ": " + text;
     }
@@ -428,10 +483,11 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
          "Use exact paths, names and values. Do not invent anything. At most 400 words.\n\n" + transcript(session.messages, 1, start),
          {}, ""},
     };
+    const RequestPurpose purpose("digest");
     const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
     const std::string summary = trim(reply.text);
     if (summary.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
-    const std::string block = "Summary of the earlier conversation (the original messages are archived):\n" + summary;
+    const std::string block = std::string(kSummaryHeading) + "\n" + summary;
     session.archived.insert(session.archived.end(), session.messages.begin() + 1, session.messages.begin() + static_cast<std::ptrdiff_t>(start));
     std::vector<ChatMessage> kept = {session.messages.front()};
     std::vector<ChatMessage> tail(session.messages.begin() + static_cast<std::ptrdiff_t>(start), session.messages.end());

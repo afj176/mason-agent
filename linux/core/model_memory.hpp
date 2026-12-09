@@ -2,6 +2,7 @@
 // tensor data), and how that compares with the memory free right now. The rules are the same on Windows, macOS
 // and Linux, so the numbers a person sees match on every computer.
 #pragma once
+#include <chrono>
 #include "models.hpp"
 
 namespace mason {
@@ -24,6 +25,10 @@ struct MemoryProfile {
     std::string chat_template;
     std::string basis;
     std::string unknown;
+    /// general.file_type from the GGUF header (llama.cpp's quantisation number), or -1 when the file does not say.
+    int file_type = -1;
+    /// File bytes (all shards) × 8 / general.parameter_count, when both are known.
+    std::optional<double> bits_per_weight() const;
     bool estimated() const { return unknown.empty(); }
     /// The largest context the ladder offers: the declared one, else 32K.
     int context_cap() const { return context_declared ? max_context : 32768; }
@@ -56,6 +61,11 @@ std::optional<MemoryReading> parse_nvidia_memory(const std::string& output);
 std::optional<MemoryReading> parse_meminfo(const std::string& text);
 /// Takes a reading now. An empty device and zero sizes when nothing could be read.
 MemoryReading read_memory();
+/// The last reading when it is at most `max_age` old, else a new one: a model start does not run nvidia-smi again
+/// when the picker just did (docs/design/harness-speed.md §9).
+MemoryReading recent_memory(std::chrono::seconds max_age);
+/// Forgets the last reading: memory was freed or taken (a model stopped or started).
+void forget_memory_reading();
 /// A GPU's name without the vendor's brand words: "NVIDIA GeForce RTX 4070" → "RTX 4070".
 std::string short_device_name(const std::string& name);
 
@@ -92,7 +102,7 @@ struct Recommendation {
     int context = 2048;
     std::string text;
 };
-/// The largest step up to 32K that likely fits on the GPU; else CPU when the GPU is too tight even at 512 tokens;
+/// The largest step up to 128K (kSuggestedContextCap) that likely fits on the GPU; else CPU when the GPU is too tight even at 512 tokens;
 /// else a 2K starting point whose fit is checked when it starts.
 Recommendation recommend(const MemoryProfile& profile, const MemoryReading& memory);
 
@@ -116,5 +126,18 @@ FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, 
 
 /// The quantisation named in a file name, such as Q4_K_M, or empty.
 std::string quant_in_name(const std::string& name);
+
+/// The default context is the largest step that fits, up to the model's declared maximum, at most 128K.
+constexpr int kSuggestedContextCap = 131072;
+
+/// The quantisation general.file_type names ("Q4_K_M", "IQ1_S"), or empty for a number Mason does not know.
+std::string file_type_name(int type);
+/// "IQ1_S · 1.6 bits/weight": the header's quantisation (else the one in the file name) and bits per weight, when known.
+std::string precision_label(const MemoryProfile& profile, const std::string& file_name);
+/// Below this many bits per weight a file gets the low-precision line. A property of the file, not the model family.
+constexpr double kLowPrecisionBits = 3.0;
+inline constexpr const char* kLowPrecision = "Very low precision: coding tool calls are often unreliable.";
+/// kLowPrecision below 3.0 bits per weight, else empty.
+std::string precision_warning(const MemoryProfile& profile);
 
 }  // namespace mason

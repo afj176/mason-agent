@@ -121,7 +121,7 @@ std::string load_failure(const std::string& log_tail, std::string* architecture 
 /// then send one warm-up reply (`Reply with OK.`, 8 tokens) and retry it on 503 or a timeout, until `deadline`.
 /// `warming` is told when the warm-up starts. Throws Error with the reason when it fails, Cancelled when cancelled.
 void wait_until_ready(const ModelEndpoint& endpoint, std::chrono::steady_clock::time_point deadline, const CancelToken& cancel,
-                      const std::function<void()>& warming = nullptr, const std::function<bool()>& alive = nullptr);
+                      const std::function<void()>& warming = nullptr, const std::function<bool()>& alive = nullptr, bool warm_up = true);
 /// Whether nothing on this computer listens on the port (it can be bound on 127.0.0.1).
 bool port_free(int port);
 /// The first loading percentage in a llama-server log line ("… 62%"), or -1.
@@ -150,6 +150,12 @@ std::string check(const LocalModel& model, bool cpu_only = false, const CancelTo
 /// away, and when the owning process exits for any reason.
 /// The steps of starting a model, in order, as the command line shows them.
 inline const char* const kStartStages[] = {"inspect", "load", "check", "ready"};
+
+/// llama-server's prompt batch and microbatch (docs/design/harness-speed.md §4): 2048/1024 on the GPU, 2048/512 on
+/// the CPU. The memory estimate allows for the microbatch's compute buffer.
+constexpr int kPromptBatch = 2048, kGpuMicrobatch = 1024, kCpuMicrobatch = 512, kCacheReuse = 256;
+/// The llama-server command line for a model: context, layers on the GPU or none, batch sizes and --cache-reuse.
+std::vector<std::string> launch_arguments(const std::string& runtime, const std::string& model, int port, const std::string& alias, int context, bool cpu_only);
 
 class ModelServer {
 public:
@@ -203,6 +209,8 @@ struct Preferences {
     std::string thinking;
     /// "Show full step details" in a session's ⋯ menu: every step under "Worked …" opens with its full output.
     bool full_step_details = false;
+    /// The step limit the user chose (1–500), or 0 for the default of 200 (Agent::step_limit).
+    int step_limit = 0;
     static Preferences load();
     void save() const;
 };

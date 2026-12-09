@@ -215,6 +215,18 @@ void SettingsPage::build_changes() {
         page->controller_.set_keep_defaults(now);
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit);
+    // How many model steps one request takes before it pauses; Continue on the pause card gives it a fresh budget.
+    GtkWidget* steps = adw_spin_row_new_with_range(Agent::kMinActionLimit, Agent::kMaxActionLimit, 1);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steps), "Step limit");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "Model steps one request may take before Mason pauses it (1–500). Continue on the pause card resumes it with a fresh budget.");
+    adw_spin_row_set_value(ADW_SPIN_ROW(steps), Agent::step_limit(Preferences::load().step_limit));
+    g_signal_connect(steps, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        const int chosen = Agent::step_limit(static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
+        preferences.step_limit = chosen == Agent::kActionLimit ? 0 : chosen;
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), steps);
     gtk_box_append(page_.gobj(), group);
 }
 

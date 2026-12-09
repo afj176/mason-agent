@@ -1,4 +1,8 @@
 #include "model_memory.hpp"
+#include <cstdlib>
+#include <unistd.h>
+#include <chrono>
+#include <mutex>
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +16,8 @@ namespace mason {
 namespace {
 
 constexpr int64_t kHeaderLimit = 16LL * 1024 * 1024;
+/// The compute buffer of a 1024-token microbatch (logits and activations), on top of the runtime's own 0.75 GiB.
+constexpr double kComputeBuffer = kGiB * 0.5;
 constexpr int kCandidates[] = {2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144};
 const char* const kUnreadable = "Model metadata could not be read safely. Check files and compatibility; no fit claim is made.";
 
@@ -98,7 +104,7 @@ private:
 };
 
 bool kept_key(const std::string& key) {
-    return key == "general.architecture" || key == "general.parameter_count" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
+    return key == "general.architecture" || key == "general.parameter_count" || key == "general.file_type" || ends_with(key, ".block_count") || ends_with(key, ".embedding_length") || key.find(".attention.head_count") != std::string::npos ||
            ends_with(key, ".attention.key_length") || ends_with(key, ".attention.value_length") || ends_with(key, ".context_length") || key.find(".ssm.") != std::string::npos ||
            ends_with(key, ".full_attention_interval") || ends_with(key, ".nextn_predict_layers") || ends_with(key, ".attention.recurrent_layers");
 }
@@ -186,6 +192,9 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
         if (const auto counted = values.find("general.parameter_count"); counted != values.end() && counted->second.kind == Value::Kind::Number && std::isfinite(counted->second.number) && counted->second.number > 0) {
             profile.parameters = static_cast<int64_t>(counted->second.number);
         }
+        if (const auto type = values.find("general.file_type"); type != values.end() && type->second.kind == Value::Kind::Number && whole(type->second.number) && type->second.number >= 0 && type->second.number < 1000) {
+            profile.file_type = static_cast<int>(type->second.number);
+        }
         const auto declared = values.find(architecture + ".context_length");
         profile.context_declared = declared != values.end() && declared->second.kind == Value::Kind::Number && std::isfinite(declared->second.number) && declared->second.number >= 64;
         profile.max_context = profile.context_declared ? static_cast<int>(std::clamp(declared->second.number, 64.0, 2147483647.0)) : 4096;
@@ -219,13 +228,13 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
             const double attention = std::floor(trunk / interval), recurrent = trunk - attention;
             const double state_bytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2;
             profile.kv_bytes_per_token = (attention + mtp) * kv_heads * (key_length + value_length) * 2;
-            profile.workspace_bytes = kGiB * 0.75 + state_bytes;
+            profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer + state_bytes;
             profile.basis = "Qwen hybrid: " + fixed(attention, 0) + " full-attention + " + fixed(recurrent, 0) + " recurrent layers; " + fixed(mtp, 0) +
                             " optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding";
             return profile;
         }
         profile.kv_bytes_per_token = layers * kv_heads * (key_length + value_length) * 2;
-        profile.workspace_bytes = kGiB * 0.75;
+        profile.workspace_bytes = kGiB * 0.75 + kComputeBuffer;
         profile.basis = "GGUF file size, FP16 KV cache and bounded prompt batching";
         return profile;
     } catch (const Invalid&) {
@@ -233,8 +242,39 @@ MemoryProfile read_gguf_profile(const fs::path& file) {
     }
     MemoryProfile unread;
     unread.weight_bytes = profile.weight_bytes;
+    unread.parameters = profile.parameters;
+    unread.file_type = profile.file_type;
     unread.unknown = kUnreadable;
     return unread;
+}
+
+std::string file_type_name(int type) {
+    // llama.cpp's LLAMA_FTYPE numbers, as general.file_type stores them.
+    static const std::map<int, const char*> names = {
+        {0, "F32"}, {1, "F16"}, {2, "Q4_0"}, {3, "Q4_1"}, {7, "Q8_0"}, {8, "Q5_0"}, {9, "Q5_1"}, {10, "Q2_K"}, {11, "Q3_K_S"}, {12, "Q3_K_M"}, {13, "Q3_K_L"},
+        {14, "Q4_K_S"}, {15, "Q4_K_M"}, {16, "Q5_K_S"}, {17, "Q5_K_M"}, {18, "Q6_K"}, {19, "IQ2_XXS"}, {20, "IQ2_XS"}, {21, "Q2_K_S"}, {22, "IQ3_XS"}, {23, "IQ3_XXS"},
+        {24, "IQ1_S"}, {25, "IQ4_NL"}, {26, "IQ3_S"}, {27, "IQ3_M"}, {28, "IQ2_S"}, {29, "IQ2_M"}, {30, "IQ4_XS"}, {31, "IQ1_M"}, {32, "BF16"}, {36, "TQ1_0"}, {37, "TQ2_0"}, {38, "MXFP4"},
+    };
+    const auto found = names.find(type);
+    return found == names.end() ? "" : found->second;
+}
+
+std::optional<double> MemoryProfile::bits_per_weight() const {
+    if (parameters <= 0 || weight_bytes <= 0) return std::nullopt;
+    return weight_bytes * 8.0 / static_cast<double>(parameters);
+}
+
+std::string precision_label(const MemoryProfile& profile, const std::string& file_name) {
+    std::string quant = file_type_name(profile.file_type);
+    if (quant.empty()) quant = quant_in_name(file_name);
+    const std::optional<double> bits = profile.bits_per_weight();
+    if (!bits) return quant;
+    return (quant.empty() ? "" : quant + " · ") + fixed(*bits, 1) + " bits/weight";
+}
+
+std::string precision_warning(const MemoryProfile& profile) {
+    const std::optional<double> bits = profile.bits_per_weight();
+    return bits && *bits < kLowPrecisionBits ? kLowPrecision : "";
 }
 
 MemoryProfile read_transformers_profile(const fs::path& folder) {
@@ -406,13 +446,49 @@ std::optional<MemoryReading> parse_meminfo(const std::string& text) {
     return reading;
 }
 
+namespace {
+std::mutex reading_lock;
+std::optional<std::pair<std::chrono::steady_clock::time_point, MemoryReading>> last_reading;
+
+/// Whether nvidia-smi is on this computer, looked up once: without it, no program is started for a reading.
+bool has_nvidia_smi() {
+    static const bool found = [] {
+        const char* search = std::getenv("PATH");
+        for (const std::string& folder : split(search ? search : "/usr/local/bin:/usr/bin", ':', false)) {
+            if (::access((folder + "/nvidia-smi").c_str(), X_OK) == 0) return true;
+        }
+        return ::access("/usr/bin/nvidia-smi", X_OK) == 0;
+    }();
+    return found;
+}
+}  // namespace
+
 MemoryReading read_memory() {
-    if (auto gpu = parse_nvidia_memory(program_output({"nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"}))) return *gpu;
-    try {
-        if (auto system = parse_meminfo(read_file("/proc/meminfo"))) return *system;
-    } catch (const std::exception&) {
+    MemoryReading reading;
+    if (auto gpu = has_nvidia_smi() ? parse_nvidia_memory(program_output({"nvidia-smi", "--query-gpu=name,memory.free,memory.total", "--format=csv,noheader,nounits"})) : std::nullopt) {
+        reading = *gpu;
+    } else {
+        try {
+            if (auto system = parse_meminfo(read_file("/proc/meminfo"))) reading = *system;
+        } catch (const std::exception&) {
+        }
     }
-    return {};
+    std::lock_guard<std::mutex> guard(reading_lock);
+    last_reading = std::make_pair(std::chrono::steady_clock::now(), reading);
+    return reading;
+}
+
+MemoryReading recent_memory(std::chrono::seconds max_age) {
+    {
+        std::lock_guard<std::mutex> guard(reading_lock);
+        if (last_reading && std::chrono::steady_clock::now() - last_reading->first <= max_age) return last_reading->second;
+    }
+    return read_memory();
+}
+
+void forget_memory_reading() {
+    std::lock_guard<std::mutex> guard(reading_lock);
+    last_reading.reset();
 }
 
 // ---- fit ---------------------------------------------------------------------------------------------------------
@@ -490,7 +566,7 @@ std::string group_digits(int64_t value) {
 std::string gib_text(double gib) { return fixed(gib, 1); }
 
 Recommendation recommend(const MemoryProfile& profile, const MemoryReading& memory) {
-    const int cap = std::min(profile.context_cap(), 32768);
+    const int cap = std::min(profile.context_cap(), kSuggestedContextCap);
     const std::vector<int> steps = ladder_steps(profile);
     for (auto step = steps.rbegin(); step != steps.rend(); ++step) {
         if (*step <= cap && assess(profile, memory, *step).fit == Fit::Likely) return {true, *step, "Suggested: " + context_label(*step) + " on GPU · largest likely fit"};
@@ -526,7 +602,7 @@ std::string fit_explanation(const MemoryProfile& profile) {
     const std::string basis = !profile.unknown.empty() ? profile.unknown : !profile.basis.empty() ? profile.basis : "Metadata unavailable";
     return capacity + without_period(basis) +
            ". Based on metadata from the last scan and current memory readings. Estimates include runtime headroom, not model quality or speed. Other apps can change free "
-           "memory before Start. GGUF prompt batch 256 / microbatch 128; one request at a time. Context includes prompt, reasoning and output. Restart the model to apply a "
+           "memory before Start. GGUF prompt batch 2048 / microbatch 1024 (512 on the CPU), including its compute buffer; one request at a time. Context includes prompt, reasoning and output. Restart the model to apply a "
            "different loaded window.";
 }
 
@@ -554,7 +630,7 @@ FitSummary summarize_fit(const LocalModel& model, const MemoryProfile& profile, 
     }
     std::vector<int> steps;
     for (int step : all_steps(profile)) {
-        if (step <= 32768) steps.push_back(step);
+        if (step <= kSuggestedContextCap) steps.push_back(step);
     }
     if (steps.size() > 5) steps.erase(steps.begin(), steps.end() - 5);
     if (steps.empty()) steps.push_back(std::min(2048, profile.context_cap()));

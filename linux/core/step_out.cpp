@@ -1,5 +1,7 @@
 #include "step_out.hpp"
 
+#include <regex>
+
 namespace mason::step_out {
 
 const char* const kTitle = "Run outside the sandbox?";
@@ -42,6 +44,64 @@ std::string with_hint(const std::string& result) {
         return parsed.dump(-1, ' ', false, json::error_handler_t::replace);
     }
     return result + "\n" + kHint;
+}
+
+namespace {
+/// The host a failed connection names: a URL's host, or the name after "resolve host" / "getaddrinfo".
+std::string host_in(const std::string& output) {
+    static const std::regex url(R"(https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,}))");
+    static const std::regex named(R"((?:resolve host:?|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|host is known\.? \(?)\s*'?([A-Za-z0-9.-]+\.[A-Za-z]{2,}))", std::regex::icase);
+    std::smatch found;
+    if (std::regex_search(output, found, named)) return found[1].str();
+    if (std::regex_search(output, found, url)) return found[1].str();
+    return "";
+}
+
+std::string first_words(const std::string& command) {
+    const std::string line = trim(command.substr(0, command.find('\n')));
+    return utf8_length(line) > 80 ? utf8_prefix(line, 79) + "…" : line;
+}
+}  // namespace
+
+std::optional<Cause> cause(const std::string& command, const std::string& output, const std::string& workspace) {
+    static const char* const network[] = {"Unable to load the service index", "ENOTFOUND", "EAI_AGAIN", "Failed to establish a new connection", "Could not resolve host",
+                                          "Temporary failure in name resolution", "No such host is known", "Network is unreachable", "Name or service not known", "Could not resolve hostname"};
+    for (const char* sign : network) {
+        if (!contains_ci(output, sign)) continue;
+        Cause found;
+        found.internet = true;
+        found.title = kInternetTitle;
+        const std::string host = host_in(output);
+        found.line = "`" + first_words(command) + "` couldn't reach " + (host.empty() ? std::string("the internet") : host) + " from the sandbox.";
+        return found;
+    }
+    // A write the read-only system refused outside the project, or bubblewrap refusing to start the program.
+    for (const std::string& line : split(output, '\n')) {
+        const bool read_only = contains_ci(line, "Read-only file system");
+        const bool denied = contains_ci(line, "Permission denied");
+        const bool refused = starts_with(trim(line), "bwrap:");
+        if (!read_only && !denied && !refused) continue;
+        if (!refused) {
+            // Only a path outside the project: a project file the program cannot write is the project's own problem.
+            static const std::regex absolute(R"((?:^|[\s'"`(:])(/[^\s'"`):]+))");
+            bool outside = false;
+            for (std::sregex_iterator it(line.begin(), line.end(), absolute), end; it != end && !outside; ++it) {
+                const std::string path = (*it)[1].str();
+                outside = !(path == workspace || starts_with(path, workspace + "/")) && !starts_with(path, "/tmp") && !starts_with(path, "/proc") && !starts_with(path, "/dev");
+            }
+            if (!outside) continue;
+        }
+        Cause found;
+        found.title = kBlockedTitle;
+        found.line = "`" + first_words(command) + "` was blocked by the sandbox: " + utf8_prefix(trim(line), 200);
+        return found;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> choices(const Cause& found, bool internet_asks) {
+    if (found.internet && !internet_asks) return {kRunOutside, kAllowInternet, kKeepBlocked};
+    return {kRunOutside, kKeepBlocked};
 }
 
 }  // namespace mason::step_out

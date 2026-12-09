@@ -1,7 +1,10 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <map>
+#include <set>
+#include <thread>
 
 namespace mason {
 
@@ -74,7 +77,7 @@ std::string ending_hint(const std::string& code, bool terminal) {
     const std::string larger = terminal ? "choose a larger model with /model." : "choose a larger model.";
     if (code == "model_loop") return std::string(RepeatStop::kOrigin) + " Send another message to continue, or " + larger;
     if (code == "model_stuck") return std::string(RepeatStop::kOrigin) + " Try rephrasing, or " + larger;
-    if (code == "step_limit" || code == "time_limit") return "Send another message to continue from here.";
+    if (code == "step_limit" || code == "time_limit") return terminal ? "Type /continue to resume this request with a fresh step budget, or send another message." : "Continue resumes this request with a fresh step budget, or send another message.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
 }
@@ -497,21 +500,195 @@ Session session_from_json(const json& value) {
     return session;
 }
 
+namespace {
+
+/// A session the last run left running is shown as interrupted; nothing is replayed.
+void mark_interrupted(Session& session) {
+    if (session.state != "Running" && session.state != "Awaiting review") return;
+    session.state = "Interrupted";
+    session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed.";
+    for (Activity& activity : session.activities) {
+        if (activity.state == "running") activity.state = "failed";
+    }
+}
+
+/// A file's modification time, as a count (it may be negative: the file clock's epoch can be in the future).
+std::optional<int64_t> stamp_of(const fs::path& file, uintmax_t* size) {
+    std::error_code failure;
+    *size = fs::file_size(file, failure);
+    if (failure) return std::nullopt;
+    const auto modified = fs::last_write_time(file, failure);
+    if (failure) return std::nullopt;
+    return static_cast<int64_t>(modified.time_since_epoch().count());
+}
+
+/// A session's summary, as the index keeps it: everything but the heavy parts.
+json light_json(const Session& session) {
+    json light = to_json(session);
+    for (const char* heavy : {"messages", "activities", "turns", "archived", "caught"}) light.erase(heavy);
+    return light;
+}
+
+/// The session from an index entry: its summary, marked partial.
+Session from_entry(const json& entry) {
+    Session stub = session_from_json(entry.at("light"));
+    stub.partial = true;
+    stub.partial_turns = entry.value("turns", static_cast<size_t>(0));
+    stub.partial_untouched = entry.value("untouched", false);
+    return stub;
+}
+
+/// Writes sessions and the index on one thread for the whole process. A newer save of a session replaces the one
+/// still waiting; flush() waits until everything saved so far is written.
+class Writer {
+public:
+    struct Job {
+        fs::path home;
+        std::string id;
+        std::shared_ptr<const Session> session;  ///< null: the session was removed
+        bool write = true;                       ///< false: only its index entry is refreshed
+    };
+    ~Writer() {
+        {
+            std::unique_lock<std::mutex> guard(lock_);
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+    void add(Job job) {
+        std::lock_guard<std::mutex> guard(lock_);
+        auto key = std::make_pair(job.home.string(), job.id);
+        auto waiting = pending_.find(key);
+        // An index refresh never replaces a write that is still waiting.
+        if (waiting != pending_.end() && !job.write && job.session && waiting->second.write) return;
+        pending_[key] = std::move(job);
+        if (!thread_.joinable()) thread_ = std::thread([this] { loop(); });
+        wake_.notify_all();
+    }
+    void flush() {
+        std::unique_lock<std::mutex> guard(lock_);
+        idle_.wait(guard, [this] { return pending_.empty() && !busy_; });
+    }
+
+private:
+    void loop() {
+        while (true) {
+            std::map<std::pair<std::string, std::string>, Job> taken;
+            {
+                std::unique_lock<std::mutex> guard(lock_);
+                wake_.wait(guard, [this] { return stopping_ || !pending_.empty(); });
+                if (pending_.empty() && stopping_) return;
+                taken.swap(pending_);
+                busy_ = true;
+            }
+            std::set<std::string> homes;
+            for (auto& [key, job] : taken) {
+                try {
+                    write(job);
+                    homes.insert(key.first);
+                } catch (const std::exception&) {
+                    // A session that could not be written stays as it was on disk; the next save tries again.
+                }
+            }
+            for (const std::string& home : homes) {
+                try {
+                    // A folder removed meanwhile (a test's sandbox, say) is not made again.
+                    if (fs::exists(fs::path(home) / "sessions")) write_file_atomic(fs::path(home) / "session-index.json", index_of(home).dump(-1, ' ', false, json::error_handler_t::replace));
+                } catch (const std::exception&) {
+                }
+            }
+            {
+                std::lock_guard<std::mutex> guard(lock_);
+                busy_ = false;
+            }
+            idle_.notify_all();
+        }
+    }
+    json& index_of(const std::string& home) {
+        auto found = indexes_.find(home);
+        if (found != indexes_.end()) return found->second;
+        json loaded = json::parse(read_or_empty(fs::path(home) / "session-index.json"), nullptr, false);
+        if (!loaded.is_object() || !loaded.contains("sessions") || !loaded["sessions"].is_object()) loaded = {{"version", 1}, {"sessions", json::object()}};
+        return indexes_[home] = std::move(loaded);
+    }
+    static std::string read_or_empty(const fs::path& file) {
+        try {
+            return read_file(file);
+        } catch (const std::exception&) {
+            return "";
+        }
+    }
+    void write(const Job& job) {
+        const fs::path folder = job.home / "sessions";
+        const fs::path file = folder / (job.id + ".json");
+        json& sessions = index_of(job.home.string())["sessions"];
+        if (!job.session) {
+            std::error_code ignored;
+            fs::remove(file, ignored);
+            sessions.erase(job.id);
+            return;
+        }
+        if (job.write) {
+            if (!fs::exists(folder)) return;
+            write_file_atomic(file, to_json(*job.session).dump(-1, ' ', false, json::error_handler_t::replace));
+        }
+        uintmax_t size = 0;
+        const std::optional<int64_t> modified = stamp_of(file, &size);
+        if (!modified) return;
+        sessions[job.id] = {{"size", size}, {"modified", *modified}, {"turns", job.session->turns.size()}, {"untouched", untouched(*job.session)}, {"light", light_json(*job.session)}};
+    }
+
+    std::mutex lock_;
+    std::condition_variable wake_, idle_;
+    std::map<std::pair<std::string, std::string>, Job> pending_;
+    std::map<std::string, json> indexes_;
+    bool busy_ = false, stopping_ = false;
+    std::thread thread_;
+};
+
+Writer& writer() {
+    static Writer one;
+    return one;
+}
+
+}  // namespace
+
+void SessionStore::flush() { writer().flush(); }
+
 SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home_ / "sessions") {
     fs::create_directories(folder_);
+    flush();  // what this process saved is on disk before it is read
+    json index = json::object();
+    try {
+        const json read = json::parse(read_file(home_ / "session-index.json"), nullptr, false);
+        if (read.is_object() && read.contains("sessions") && read["sessions"].is_object()) index = read["sessions"];
+    } catch (const std::exception&) {
+    }
     std::error_code failure;
     for (fs::directory_iterator it(folder_, failure), end; !failure && it != end; it.increment(failure)) {
         if (it->path().extension() != ".json") continue;
+        const std::string id = it->path().stem().string();
         try {
-            Session session = session_from_json(json::parse(read_file(it->path())));
-            if (session.state == "Running" || session.state == "Awaiting review") {
-                session.state = "Interrupted";
-                session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed.";
-                for (Activity& activity : session.activities) {
-                    if (activity.state == "running") activity.state = "failed";
+            // A session whose file is as the index recorded it is listed from the index without decoding it.
+            uintmax_t size = 0;
+            const std::optional<int64_t> modified = stamp_of(it->path(), &size);
+            const auto entry = index.find(id);
+            if (modified && entry != index.end() && entry->is_object() && entry->contains("modified") && entry->value("size", static_cast<uintmax_t>(0)) == size && entry->value("modified", static_cast<int64_t>(0)) == *modified &&
+                entry->contains("light")) {
+                Session stub = from_entry(*entry);
+                if (stub.id == id) {
+                    mark_interrupted(stub);
+                    sessions_.push_back(std::move(stub));
+                    continue;
                 }
             }
-            sessions_.push_back(std::move(session));
+            auto session = std::make_shared<const Session>(session_from_json(json::parse(read_file(it->path()))));
+            // Its index entry is brought up to date in the background, from the file as it is.
+            writer().add({home_, session->id, session, false});
+            Session shown = *session;
+            mark_interrupted(shown);
+            sessions_.push_back(std::move(shown));
         } catch (const std::exception&) {
             // A file that is not a session is left alone; it is neither loaded nor deleted.
         }
@@ -521,10 +698,46 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
 
 SessionStore::SessionStore(fs::path home, bool persist) : home_(std::move(home)), folder_(home_ / "sessions"), persist_(persist) {}
 
+SessionStore::~SessionStore() = default;
+
 std::unique_ptr<SessionStore> SessionStore::in_memory(fs::path home) { return std::unique_ptr<SessionStore>(new SessionStore(std::move(home), false)); }
+
+std::optional<Session> SessionStore::whole(const Session& stub) const {
+    if (!stub.partial) return stub;
+    if (const auto kept = kept_.find(stub.id); kept != kept_.end()) return *kept->second;
+    if (const auto recent = recent_.find(stub.id); recent != recent_.end()) {
+        if (const std::shared_ptr<const Session> latest = recent->second.lock()) return *latest;
+    }
+    if (!persist_) return std::nullopt;
+    flush();
+    try {
+        Session found = session_from_json(json::parse(read_file(folder_ / (stub.id + ".json"))));
+        mark_interrupted(found);
+        return found;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::optional<Session> SessionStore::load(const std::string& id) {
+    std::lock_guard<std::mutex> guard(lock_);
+    const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
+    if (found == sessions_.end()) return std::nullopt;
+    return whole(*found);
+}
+
+const std::vector<Session>& SessionStore::sessions() const {
+    std::lock_guard<std::mutex> guard(lock_);
+    for (Session& session : sessions_) {
+        if (!session.partial) continue;
+        if (std::optional<Session> full = whole(session)) session = std::move(*full);
+    }
+    return sessions_;
+}
 
 std::optional<Session> SessionStore::reload(const std::string& id) {
     if (!persist_ || id.empty() || id.find('/') != std::string::npos || id.find("..") != std::string::npos) return std::nullopt;
+    flush();
     std::optional<Session> found;
     try {
         found = session_from_json(json::parse(read_file(folder_ / (id + ".json"))));
@@ -532,6 +745,7 @@ std::optional<Session> SessionStore::reload(const std::string& id) {
         return std::nullopt;
     }
     std::lock_guard<std::mutex> guard(lock_);
+    recent_.erase(id);
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; });
     if (existing != sessions_.end()) *existing = *found;
     else sessions_.insert(sessions_.begin(), *found);
@@ -539,6 +753,7 @@ std::optional<Session> SessionStore::reload(const std::string& id) {
 }
 
 bool untouched(const Session& session) {
+    if (session.partial) return session.partial_untouched;
     return session.turns.empty() && session.messages.empty() && session.activities.empty() && session.pending_input.empty() && session.comments.empty() &&
            session.milestones.empty() && session.archived.empty() && session.project.empty() && session.title == "New session";
 }
@@ -549,7 +764,9 @@ std::vector<Session> SessionStore::sessions_in(const std::string& workspace) con
     std::lock_guard<std::mutex> guard(lock_);
     std::vector<Session> mine;
     for (const Session& session : sessions_) {
-        if (session.workspace == workspace || session.project == workspace) mine.push_back(session);
+        if (session.workspace != workspace && session.project != workspace) continue;
+        // Only this project's sessions are read whole.
+        if (std::optional<Session> full = whole(session)) mine.push_back(std::move(*full));
     }
     return mine;
 }
@@ -565,16 +782,42 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 void SessionStore::save(Session& session) {
     std::lock_guard<std::mutex> guard(lock_);
     session.updated = now_iso();
-    if (persist_) write_file_atomic(folder_ / (session.id + ".json"), to_json(session).dump(1, ' ', false, json::error_handler_t::replace));
+    // One copy of the whole session, shared with the writer; the list keeps only its summary (the conversation and
+    // file bodies are not copied again).
+    auto latest = std::make_shared<const Session>(session);
+    Session stub;
+    {
+        std::vector<ChatMessage> messages = std::move(session.messages), archived = std::move(session.archived);
+        std::vector<Activity> activities = std::move(session.activities);
+        std::vector<Turn> turns = std::move(session.turns);
+        std::vector<Caught> caught = std::move(session.caught);
+        session.messages.clear(), session.archived.clear(), session.activities.clear(), session.turns.clear(), session.caught.clear();
+        stub = session;
+        session.messages = std::move(messages), session.archived = std::move(archived), session.activities = std::move(activities);
+        session.turns = std::move(turns), session.caught = std::move(caught);
+    }
+    stub.partial = true;
+    stub.partial_turns = latest->turns.size();
+    stub.partial_untouched = untouched(*latest);
+    if (persist_) {
+        recent_[session.id] = latest;
+        writer().add({home_, session.id, latest, true});
+    } else {
+        kept_[session.id] = latest;
+    }
     auto existing = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == session.id; });
-    if (existing != sessions_.end()) *existing = session;
-    else sessions_.insert(sessions_.begin(), session);
+    if (existing != sessions_.end()) *existing = std::move(stub);
+    else sessions_.insert(sessions_.begin(), std::move(stub));
 }
 
 void SessionStore::remove(const std::string& id) {
     std::lock_guard<std::mutex> guard(lock_);
     std::error_code failure;
     fs::remove(folder_ / (id + ".json"), failure);
+    // A write of it still waiting is replaced by the removal.
+    if (persist_) writer().add({home_, id, nullptr, true});
+    kept_.erase(id);
+    recent_.erase(id);
     sessions_.erase(std::remove_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == id; }), sessions_.end());
 }
 

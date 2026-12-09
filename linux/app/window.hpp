@@ -581,8 +581,10 @@ private:
     bool updating_ = false;
     std::string sidebar_shown_, changes_shown_;
     /// Whether each session waits for review, by session id: the fingerprint it was read for, and the answer.
-    std::map<std::string, std::pair<std::string, bool>> review_cache_;
     bool has_review_cached(const Session& item);
+    /// Each project's .git/HEAD modification time and the branch it named.
+    std::map<std::string, std::pair<long long, std::string>> head_cache_;
+    std::string tools_disk_print_, chips_disk_print_;
 };
 
 }  // namespace mason::app

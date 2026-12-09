@@ -167,6 +167,41 @@ private:
 };
 bool in_planning_call();
 
+/// While one lives on this thread, Thinking "On for planning only" is decided once for the agent's request instead of
+/// per step (docs/design/harness-speed.md §1): the request's steps all send `think`, so the prompt the server cached
+/// does not change between steps. Mason's own planning calls (PlanningCall) still think.
+class RequestThinking {
+public:
+    explicit RequestThinking(bool think);
+    ~RequestThinking();
+    RequestThinking(const RequestThinking&) = delete;
+    RequestThinking& operator=(const RequestThinking&) = delete;
+private:
+    std::optional<bool> outer_;
+};
+/// The request's decision, when a RequestThinking lives on this thread.
+std::optional<bool> request_thinking();
+
+/// True when something accepts connections on 127.0.0.1:port within `timeout_ms`: the fast check before an HTTP probe,
+/// so ports with nothing on them cost a refused connect instead of a request timeout (docs/design/harness-speed.md §9).
+bool port_listening(int port, int timeout_ms = 150);
+/// For a URL on this computer (127.0.0.1, localhost, ::1): whether its port is listening. Any other URL: true.
+bool local_port_open(const std::string& url);
+
+/// What a model request is for, sent as the X-Mason-Purpose header on every request (docs/design/harness-speed.md §9):
+/// step, digest, plan, measure, review or test. While one lives on this thread its requests carry `purpose`.
+class RequestPurpose {
+public:
+    explicit RequestPurpose(const char* purpose);
+    ~RequestPurpose();
+    RequestPurpose(const RequestPurpose&) = delete;
+    RequestPurpose& operator=(const RequestPurpose&) = delete;
+private:
+    const char* outer_;
+};
+/// The purpose of a request made now on this thread: the innermost RequestPurpose, else "plan" in a PlanningCall, else "step".
+std::string request_purpose();
+
 /// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
 /// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
 std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools);
