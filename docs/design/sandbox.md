@@ -1,0 +1,63 @@
+# Sandbox: what every platform does
+
+Auto runs each command in the platform's own sandbox: Windows LPAC AppContainer, macOS sandbox-exec, Linux bubblewrap with seccomp. The rules below are the same on all three, in the app and in `mason`. Nothing here names a particular tool, package manager or language: the sandbox works from OS categories and from what it actually blocked.
+
+## 1. Where commands may write
+
+- The project.
+- The OS temp folder and the user cache root: `%LOCALAPPDATA%\Temp` and `%LOCALAPPDATA%` caches on Windows, `~/Library/Caches` and the per-user temp folder on macOS, `$XDG_CACHE_HOME` (default `~/.cache`) and `/tmp` on Linux.
+- On Windows, a persistent sandbox home per project, kept outside the project, so caches survive between commands.
+- The project's own writable roots: folders the user allowed, kept in the project settings next to its allowed sites.
+
+Anything else is read-only, and deletes, renames and links inside the writable roots work like they do outside the sandbox.
+
+## 2. Learning from what was blocked
+
+The sandbox reports the exact path or host it refused, not a guess from the output:
+
+- macOS: deny rules carry a per-run message tag; the run reads the sandbox violation log for that tag.
+- Linux: the home folder is an overlay; writes outside the roots land in a throwaway layer that is listed after the command. Other refusals come from EROFS or EACCES paths.
+- Windows: the runtime broker records access-denied results with their paths.
+
+When a command failed on such a refusal, Mason asks, with only the choices that apply:
+
+- **Allow writing to `<folder>` for this project** (the nearest sensible folder, never the home folder or a drive root)
+- **Allow `<host>` for this project**
+- **Run outside the sandbox** (this command only)
+- **Keep blocked**
+
+An allowed folder or host is remembered for the project, listed in Settings with the others, and can be removed there. After a yes the command runs again.
+
+## 3. What commands may not change, even inside the project
+
+Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. Git commits, branches and fetches into `.git` otherwise work.
+
+## 4. What commands may not read
+
+Credential folders and files in the home folder (SSH, cloud, GPG, Docker, Kubernetes, `gh`, netrc, git credentials, package-registry tokens, browser profiles) and Mason's own data folder. The project may add its own paths. Settings has **Block reading outside the project**, which hides the whole home folder except the writable roots.
+
+## 5. Environment
+
+Commands get the user's environment minus secrets: any variable whose name contains KEY, SECRET, TOKEN, PASSWORD, CREDENTIAL, AUTH or SESSION (any case), and agent sockets (`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `DBUS_SESSION_BUS_ADDRESS`). A project can pass a named variable through, remembered like the other choices.
+
+## 6. Escapes closed
+
+- macOS: only the system services a build needs are reachable; no launching apps, no Apple Events, no launchctl; hard links to files outside the writable roots are refused.
+- Linux: `--clearenv` with the filtered environment, `--cap-drop ALL`, `/run/user/<uid>` and other host sockets hidden, and a seccomp filter that blocks connecting to Unix sockets other than Mason's relay, `ptrace`, `unshare`, `mount`, `setns`, `keyctl` and `TIOCSTI`.
+- Windows: one stable AppContainer identity per project, granted once and checked again only where files changed; links in the project are allowed and access is checked where they lead; a crash never leaves grants behind beyond that identity.
+
+## 7. Network
+
+Off by default. When on, every program reaches the internet through Mason's relay (proxy variables for all commands; on Windows a firewall filter for the sandbox identity allows only the relay), so it is not limited to particular runtimes. Approvals are per host and port, HTTP and HTTPS. Resolved addresses must be public. **Local servers** (a project setting) lets a command bind localhost and other commands and the browser reach it.
+
+## 8. Limits
+
+Every command has a timeout (default 120 s, the model may ask for longer up to 10 min) and a process-count limit; the whole process tree is killed at the end.
+
+## 9. Speed
+
+Starting a sandboxed command costs well under 100 ms on every platform once the project's sandbox is set up. No per-command walk of the whole project.
+
+## 10. Tests
+
+The same escape list runs on every platform: write outside, delete and rename inside, symlink and hard link out, protected paths, secret reads, environment secrets, Unix sockets and D-Bus (Linux), launching apps (macOS), network off and per-host, local servers, and a denial turning into the right question.
