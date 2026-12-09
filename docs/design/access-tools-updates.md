@@ -40,8 +40,10 @@ A three-way segmented control. This is the session network setting, stored where
 | Name | Detail | Short label | CLI word | Stored value |
 |---|---|---|---|---|
 | Off | No internet. Web tools are off and commands stay offline. | Offline | off | session network `off` |
-| Web asks | Web search and page reading ask before each new site. Commands stay offline. | Internet asks | web | session network `default` (none) |
+| Web asks | Web search and page reading ask before each new site. Commands stay offline. | Internet asks | web | session network `web` |
 | All ask | Web tools and commands both ask before each new site, HTTPS only. | All ask | all | session network `ask` |
+
+New sessions start at All ask unless this computer's setting says otherwise (`/network computer`), so a package restore asks instead of failing.
 
 Under the control, show the Detail of the selected mode. The selected segment is the session's **effective** mode: its own
 choice, or else the computer's setting.

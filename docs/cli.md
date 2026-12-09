@@ -38,7 +38,7 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | `/skills` · `/skills new NAME` · `/skills on\|off NAME` | Every skill and where it comes from; make one; switch one for this project |
 | `/skill NAME request` | Run a request that follows a skill |
 | `/tools` · `/tools on\|off NAME` | Every tool by group; switch one for this project |
-| `/network default\|ask\|off` | The web asks before each site; `ask` lets commands in Auto ask too; `off` is no internet |
+| `/network ask\|web\|off\|default` | `ask` (the default): commands in Auto and the web ask before each new site; `web`: only the web asks, commands stay offline; `off`: no internet; `default`: this computer's setting |
 | `/mcp` · `/bundle` · `/policy` | MCP servers, installed bundles and the project's policy |
 | `/languages` | The language servers that check your code; install a missing one |
 | `/notes` · `/note TEXT` | The notes Mason reads with every request; add one, `/notes about PATH TEXT`, `/notes remove N`, `/notes clear` |

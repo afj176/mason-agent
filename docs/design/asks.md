@@ -89,7 +89,7 @@ Only when Mason has something for you to look at.
 | While it works | No card; steps fold into `Worked …` |
 | At the end | The changes card, a failed-checks card, or nothing |
 
-While a session waits on an ask, the sidebar row shows an `Asks` pill (10 px semibold, accent tint) instead of the
+While a session waits on an ask, the sidebar row shows a `Needs you` pill (10 px semibold, accent tint) instead of the
 review dot.
 
 ## 5. CLI

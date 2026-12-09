@@ -31,7 +31,7 @@ The live turn is an ordered list of items, each with a stable id:
 
 | Item | While live | When done |
 |---|---|---|
-| Thinking | collapsed row `Thinking · 12s` (elapsed ticks every second), expands to the streamed reasoning | `Thought for 12s`, stays collapsed in place |
+| Thinking | open row `Thinking · 12s` (elapsed ticks every second) over the streamed reasoning; the header folds it | `Thought for 12s`, stays open in place; the finished reply keeps its thinking above it under `Thought` |
 | Text | the streamed answer, rendered as Markdown as it arrives | frozen; never replaced |
 | Tool | row appears on `ToolCallStarted`: spinner + human label (`Writing index.html · 412 lines`, `Reading app.js`, `Running npm test`) + elapsed; command output tails inside it | same row turns ✓ / ✗ with its result |
 | Check | `Checking the request · 6s`, `Opening the page in a browser`, `Having the reviewer read the changes` | ✓ / ✗ row, then the result card |
