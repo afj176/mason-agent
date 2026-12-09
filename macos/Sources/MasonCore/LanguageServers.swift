@@ -644,7 +644,9 @@ final class LanguageSession: @unchecked Sendable {
     }
 }
 
-/// The language servers one request has started.
+/// The language servers a request uses. A sandboxed server (Auto) is kept per project across requests and told only
+/// the files that changed, so the next request's first check does not wait for it to start again (harness-speed.md
+/// §9); one started outside the sandbox was approved for one request and stops when it ends.
 final class LanguageSessions: @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [String: LanguageSession] = [:]
@@ -652,11 +654,44 @@ final class LanguageSessions: @unchecked Sendable {
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
+    /// Sandboxed servers kept between requests, by project and command, with when each was last used.
+    private static let poolLock = NSLock()
+    private static var pool: [String: (session: LanguageSession, used: Date)] = [:]
+    /// A kept server not used for this long is stopped the next time any server is asked for.
+    static let idleLimit: TimeInterval = 600
+
+    private static func pooled(_ key: String) -> LanguageSession? {
+        poolLock.lock(); defer { poolLock.unlock() }
+        guard let found = pool[key] else { return nil }
+        if found.session.hasEnded { pool[key] = nil; return nil }
+        pool[key] = (found.session, Date())
+        return found.session
+    }
+    private static func keep(_ key: String, _ session: LanguageSession) {
+        poolLock.lock(); pool[key] = (session, Date()); poolLock.unlock()
+    }
+    /// Stops kept servers idle past the limit.
+    private static func sweep() {
+        poolLock.lock()
+        let stale = pool.filter { Date().timeIntervalSince($0.value.used) > idleLimit }
+        for key in stale.keys { pool[key] = nil }
+        poolLock.unlock()
+        for (_, entry) in stale { Task { await entry.session.stop() } }
+    }
+    /// Stops every kept server: the app or command line is closing.
+    static func stopKept() async {
+        poolLock.lock(); let all = pool.values.map(\.session); pool = [:]; poolLock.unlock()
+        for session in all { await session.stop() }
+    }
+
     /// The running server, started now if this request has not used it yet. `fresh` is true when it was started
     /// by this call, so the caller gives it longer.
     func session(_ server: LanguageServers.Server, workspace: Workspace, sandboxed: Bool) async throws -> (LanguageSession, fresh: Bool) {
         let key = server.command.joined(separator: " ")
+        let poolKey = workspace.root.path + "\u{0}" + key
+        Self.sweep()
         if let problem = locked({ failed[key] }) { throw MasonError(problem) }
+        if sandboxed, let kept = Self.pooled(poolKey) { return (kept, false) }
         if let running = locked({ sessions[key] }) {
             if !running.hasEnded { return (running, false) }
             locked { sessions[key] = nil }
@@ -667,29 +702,80 @@ final class LanguageSessions: @unchecked Sendable {
             locked { failed[key] = problem }
             throw error
         }
-        locked { sessions[key] = session }
+        if sandboxed { Self.keep(poolKey, session) } else { locked { sessions[key] = session } }
         return (session, true)
     }
 
+    /// Stops the servers this request started outside the sandbox; kept sandboxed ones go on.
     func stopAll() async {
         let all = locked { let held = Array(sessions.values); sessions = [:]; failed = [:]; return held }
         for session in all { await session.stop() }
     }
 }
 
+/// The sandboxed language servers kept between requests, for the app and command line to stop as they close.
+public enum KeptLanguageServers {
+    public static func stop() async { await LanguageSessions.stopKept() }
+}
+
+/// A language check that runs beside the model's next step: what it found, or why it could not check.
+struct LanguageCheckOutcome {
+    var errors: String?
+    var failure: String?
+    var server: String?
+}
+
 extension Agent {
+    /// Errors a language service found go back to the model and onto the ledger.
+    func reportedErrors(_ errors: String?, path: String, session: inout Session) -> String {
+        guard let errors, !errors.isEmpty else { return "" }
+        caught("type_note", "Errors in \(path) after the edit went back to the model.", activity: session.activities.last?.id, session: &session)
+        return errors
+    }
+
+    /// Runs a check now, or (checksAlongside) starts it beside the model's next step: its findings then go with the
+    /// next tool result, or before the request finishes (harness-speed.md §9).
+    func check(_ path: String, session: inout Session, _ work: @escaping @Sendable () async -> LanguageCheckOutcome) async -> String {
+        if Agent.checksAlongside {
+            // A newer edit of the same file makes the older check's answer stale.
+            for earlier in pendingChecks where earlier.path == path { earlier.task.cancel() }
+            pendingChecks.removeAll { $0.path == path }
+            pendingChecks.append((path, Task { await work() }))
+            return ""
+        }
+        return outcomeNote(await work(), path: path, session: &session)
+    }
+
+    func outcomeNote(_ outcome: LanguageCheckOutcome, path: String, session: inout Session) -> String {
+        if let failure = outcome.failure, let server = outcome.server {
+            guard !languageTold.contains(server) else { return "" }
+            languageTold.insert(server)
+            return "\n[\(server) could not check this edit: \(failure)]"
+        }
+        return reportedErrors(outcome.errors, path: path, session: &session)
+    }
+
+    /// The findings of checks started earlier, waited for now; empty when they found nothing.
+    func collectChecks(_ checks: [(path: String, task: Task<LanguageCheckOutcome, Never>)], session: inout Session) async -> String {
+        var notes = ""
+        for check in checks {
+            let outcome = await check.task.value
+            guard !check.task.isCancelled else { continue }
+            notes += outcomeNote(outcome, path: check.path, session: &session)
+        }
+        return notes
+    }
+
     /// What the language's server says about a file this request just wrote, to go back with the edit's result.
     func languageNote(path: String, text: String, workspace: Workspace, session: inout Session) async -> String {
         let kind = LanguageServers.kind(of: path)
-        // Errors the language service found go back to the model and onto the ledger.
-        func reported(_ errors: String?) -> String {
-            guard let errors, !errors.isEmpty else { return "" }
-            caught("type_note", "Errors in \(path) after the edit went back to the model.", activity: session.activities.last?.id, session: &session)
-            return errors
+        if SymbolService.script.contains(kind) {
+            return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
         }
-        if SymbolService.script.contains(kind) { return reported(await LanguageServers.builtInErrors(workspace, path: path)) }
         guard let server = LanguageServers.server(for: kind) else {
-            if SymbolService.python.contains(kind) { return reported(await LanguageServers.builtInErrors(workspace, path: path)) }
+            if SymbolService.python.contains(kind) {
+                return await check(path, session: &session) { LanguageCheckOutcome(errors: await LanguageServers.builtInErrors(workspace, path: path)) }
+            }
             guard let language = LanguageServers.language(for: kind), !LanguageServers.quiet.contains(language.key), !languageTold.contains(language.key) else { return "" }
             languageTold.insert(language.key)
             emit(.status("No \(language.name) language server is installed"))
@@ -706,13 +792,10 @@ extension Agent {
             guard languageAnswers[server.name] == true else { return "" }
         }
         emit(.status("Checking with \(server.name)"))
-        do {
-            return reported(try await LanguageServers.errors(workspace, server: server, path: path, text: text, sandboxed: sandboxed, sessions: languages))
-        } catch {
-            guard !languageTold.contains(server.name) else { return "" }
-            languageTold.insert(server.name)
-            let problem = (error as? MasonError)?.description ?? error.localizedDescription
-            return "\n[\(server.name) could not check this edit: \(problem)]"
+        let sessions = languages
+        return await check(path, session: &session) {
+            do { return LanguageCheckOutcome(errors: try await LanguageServers.errors(workspace, server: server, path: path, text: text, sandboxed: sandboxed, sessions: sessions)) }
+            catch { return LanguageCheckOutcome(failure: (error as? MasonError)?.description ?? error.localizedDescription, server: server.name) }
         }
     }
 }

@@ -148,12 +148,16 @@ struct ModelsLibrary: View {
         let loaded = model.loadedFile?.path == item.path
         let inUse = !loaded && job == .search && EmbeddingSettings.load(home: model.dataHome)?.model.localizedCaseInsensitiveContains(item.name) == true
         let action = LibraryJobs.action(job: job, pick: pick, loaded: loaded, inUse: inUse)
+        let precision = ModelPrecision.label(item)
         let isSelected = page.selected == item.path
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(displayName(item)).font(.system(size: 13, weight: .medium)).foregroundStyle(pick.isSelectable ? Brand.ink : Brand.muted).lineLimit(1)
-                    if !item.quantization.isEmpty { Text(item.quantization).font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted) }
+                    if !precision.isEmpty { Text(precision).font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted) }
+                }
+                if let warning = ModelPrecision.of(item)?.warning {
+                    Text(warning).font(.system(size: 11)).foregroundStyle(Brand.caution).lineLimit(1)
                 }
                 if let why = pick.text {
                     Text(why).font(.system(size: 11)).foregroundStyle(Brand.caution).lineLimit(1)

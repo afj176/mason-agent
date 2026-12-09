@@ -127,7 +127,7 @@ public enum Steps {
             if let last {
                 let summary = ActivityScenes.command(last)
                 if ActivityScenes.failed(last) { figure = last.state == .denied ? "Declined" : "Failed" }
-                else if let exit = summary.exitCode, exit != 0 { figure = "Failed · exit \(exit)" }
+                else if let exit = summary.exitCode, exit != 0 { figure = "Exit \(exit)" }
                 else if let bad = summary.failed, bad > 0 { figure = "\(bad) failed" + (summary.passed.map { " · \($0) passed" } ?? "") }
                 else if let good = summary.passed { figure = "\(good) passed" }
                 else if last.state == .running { figure = "Running" }
@@ -183,7 +183,7 @@ public enum Steps {
             let failed = Steps.commandFailed(last)
             let status: String
             if last.state == .denied { status = "Declined" }
-            else if let exit = summary.exitCode { status = exit == 0 ? "Finished · exit 0" : "Failed · exit \(exit)" }
+            else if let exit = summary.exitCode { status = exit == 0 ? "Finished · exit 0" : "Exit \(exit)" }
             else { status = failed ? "Failed" : last.state == .running ? "Running" : "Finished" }
             return .command(line: "$ " + ActivityScenes.commandLine(last.subject), output: output, status: status, failed: failed)
         case .read:

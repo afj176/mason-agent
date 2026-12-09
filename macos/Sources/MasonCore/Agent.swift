@@ -6,6 +6,9 @@ public struct ApprovalRequest {
     public let detail: String
     /// What an always-allow rule would match: the command text or the file path.
     public let subject: String
+    /// Set for a question with named answers instead of allow or decline: the sandbox question (§6). The answer is the
+    /// index of the choice.
+    public var choices: [String] = []
 }
 
 public enum AgentEvent {
@@ -74,18 +77,78 @@ public struct ApprovalRules {
 
 /// One bounded, sequential agent loop: ask the model, run the tool it calls, hand the result back, until it answers in text.
 public final class Agent {
-    public static let actionLimit = 64
-    /// The steps one request may take before it pauses; `actionLimit` unless a test sets a smaller one.
-    public var stepLimit = Agent.actionLimit
+    /// The default step limit of a request (docs/design/harness-speed.md §8); the user may set 1–500.
+    public static let actionLimit = 200
+    public static let stepRange = 1...500
+    /// The steps one request may take before it pauses: the user's saved limit, or `actionLimit`; tests set less.
+    public var stepLimit = Agent.savedStepLimit()
+    /// The step limit the user saved (Preferences.stepLimit), kept within 1–500; the default when none was saved.
+    public static func savedStepLimit() -> Int {
+        guard let saved = Preferences.load().stepLimit else { return actionLimit }
+        return min(stepRange.upperBound, max(stepRange.lowerBound, saved))
+    }
+    /// Saves the step limit for every later request (the app's settings and the CLI's /steps); kept within 1–500.
+    public static func saveStepLimit(_ steps: Int) {
+        var preferences = Preferences.load()
+        preferences.stepLimit = min(stepRange.upperBound, max(stepRange.lowerBound, steps))
+        preferences.save()
+    }
+    /// What the prompt says about several calls in one response (it replaced "call one tool at a time").
+    public static let batchLine = "You may call several independent tools in one response (for example reading three files); they run in order."
+    /// What the prompt says about stopping in prose when the sandbox blocks something.
+    public static let askNotInProse = "Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask."
+    /// The result of a call in the same response after one that was refused, did not parse, needs the user or was declined.
+    public static let notRunInBatch = "Not run: an earlier call in this response was refused, could not be read, needs the user or was declined, so the rest of the response was not run. Call it again if it is still needed."
+    /// The note a first final answer gets when files changed after the last command (§6, once per request).
+    public static let buildFirstNote = "You changed files but did not build or run anything since. Build or run the tests now, or say why that is not possible here."
+    /// True when the file's current text is what this session last wrote to it (an earlier request's write or edit,
+    /// not undone): the model has seen that text, so replacing the file needs no read first.
+    static func wroteEarlier(_ key: String, text: String, session: Session, workspace: Workspace) -> Bool {
+        for turn in session.turns.reversed() where !turn.undone {
+            if let change = turn.changes.last(where: { scopePath($0.path, workspace: workspace) == key }) {
+                return change.afterBlob == nil && change.afterMissing != true && change.after == text
+            }
+        }
+        return false
+    }
+    /// "/continue": the pause card's Continue, and the command line's.
+    public static func isContinue(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/continue" }
+    /// Whether a session's latest request paused at its step or time limit and can go on with a fresh budget.
+    public static func continuable(_ session: Session) -> Bool {
+        ["step_limit", "time_limit"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
+    }
+    /// Whether write_file over an existing file needs its text seen first (§3). Scripted tests written before the rule
+    /// turn it off; nothing else does.
+    static var overwriteNeedsSeen = true
+    /// Whether the language check after an edit runs beside the model's next step (harness-speed.md §9), its
+    /// findings going with the next tool result. Scripted tests written before turn it off; nothing else does.
+    static var checksAlongside = true
+    /// Checks started after edits whose findings have not gone to the model yet.
+    var pendingChecks: [(path: String, task: Task<LanguageCheckOutcome, Never>)] = []
+    /// The most paths list_files returns.
+    public static let listLimit = 5000
+    /// The text of each file as the model last saw it in this request (read, written or edited), by project path. An
+    /// edit or overwrite is refused only when the file changed on disk since then.
+    var seen: [String: String] = [:]
+    /// Where the latest search page stopped: its cursor, and the file and line to go on from, so search_next does not scan again.
+    var searchResume: (cursor: Int, file: Int, line: Int)?
+    /// The project's files as the latest search listed them, kept for the request's later searches.
+    var searchFiles: [String]?
     /// How long one request may run, in seconds, before Mason pauses it as the user's stop would; tests set less.
     public var timeLimit: TimeInterval = 30 * 60
     /// Set when the running request's time limit expired, so its stop ends as time_limit rather than the user's stop.
     private var expired = false
     /// Whether the latest tool call failed because Workspace rejected its path.
     var rejectedPath = false
+    /// Set when the latest call was refused (policy, unknown tool) or its arguments did not parse: the rest of its
+    /// response is not run.
+    var batchStop = false
     let store: SessionStore
     let model: ChatModel
     let approve: (ApprovalRequest) async -> Bool
+    /// Asks a question with named answers (ApprovalRequest.choices) and returns the index picked, nil for none. Left
+    /// nil, the question goes through `approve`: allowing picks the first choice, declining the last.
+    public var choose: ((ApprovalRequest) async -> Int?)?
     let emit: (AgentEvent) -> Void
     /// The project as last read, so each command only re-reads the files that changed.
     var snapshot: [String: Snapshot.Entry] = [:]
@@ -134,6 +197,12 @@ public final class Agent {
     var testsNeedSandbox = true
     /// The snapshot taken before the current request, the "before" of the test proof; nil when the project has no tests.
     var requestStart: UUID?
+    /// The capture of `requestStart` while it runs; awaited before the first call that can change the project.
+    var requestStartTask: Task<UUID?, Never>?
+    /// Waits for the request's "before" capture, if one is still running.
+    func settleRequestStart() async {
+        if let task = requestStartTask { requestStart = await task.value; requestStartTask = nil }
+    }
     /// Set on a helper's own loop: the only files it may change. A helper's session is never saved on its own, it
     /// cannot start another helper, and its run is recorded under the job "helper".
     var helperScope: [String]?
@@ -152,7 +221,8 @@ public final class Agent {
     /// Saves the session after a step. A helper's session lives inside its parent's call and is not saved on its own.
     func persist(_ session: Session) {
         guard helperScope == nil else { return }
-        try? store.save(session)
+        // Saved by the store's writer, newest wins; the run's end waits for it (store.flush()).
+        store.saveSoon(session)
         // The request as it stands, so counts such as the files changed follow each saved step.
         if let turn = session.turns.last { emit(.progress(turn)) }
     }
@@ -212,7 +282,7 @@ public final class Agent {
     /// Set by an app that can show things to the user: a file at a line ("file") or a project page ("page").
     public var present: ((_ kind: String, _ path: String, _ line: Int) -> Void)?
     /// The text of this request's latest search_files call, which search_next continues.
-    var lastSearch: String?
+    var lastSearch: (query: String, path: String?, glob: String?)?
 
     public init(store: SessionStore, model: ChatModel, approve: @escaping (ApprovalRequest) async -> Bool, emit: @escaping (AgentEvent) -> Void) {
         self.store = store; self.model = model; self.approve = approve; self.emit = emit
@@ -224,13 +294,20 @@ public final class Agent {
         }
         let path: [String: Any] = ["type": "string", "description": "Path relative to the project folder."]
         return [
-            ToolSpec(name: "list_files", description: "List the project's files.", parameters: schema(["path": ["type": "string", "description": "Folder to list, relative to the project. Use . for the whole project."]], required: ["path"])),
-            ToolSpec(name: "read_file", description: "Read a UTF-8 text file with line numbers.", parameters: schema(["path": path], required: ["path"])),
-            ToolSpec(name: "search_files", description: "Search the project's files for text (case-insensitive). Returns up to 100 matches and, when there may be more, a cursor for search_next.", parameters: schema(["query": ["type": "string"]], required: ["query"])),
+            ToolSpec(name: "list_files", description: "List the project's files, optionally only those matching a glob such as **/*.swift.",
+                     parameters: schema(["path": ["type": "string", "description": "Folder to list, relative to the project. Leave out or use . for the whole project."],
+                                         "glob": ["type": "string", "description": "Optional: only paths matching this glob. Without a slash it matches file names anywhere."],
+                                         "limit": ["type": "integer", "minimum": 1, "maximum": Agent.listLimit, "description": "Optional: the most paths to return (default 800)."]], required: [])),
+            ToolSpec(name: "read_file", description: "Read a UTF-8 text file. Returns numbered lines. Give offset and limit (in lines) to read part of a long file.",
+                     parameters: schema(["path": path, "offset": ["type": "integer", "minimum": 1, "description": "Optional: the first line to read, from 1."],
+                                         "limit": ["type": "integer", "minimum": 1, "description": "Optional: how many lines to read."]], required: ["path"])),
+            ToolSpec(name: "search_files", description: "Search the project's files for text (case-insensitive). path narrows it to one file or folder; glob to matching files. Returns up to 100 matches and, when there may be more, a cursor for search_next.",
+                     parameters: schema(["query": ["type": "string"], "path": ["type": "string", "description": "Optional: a file or folder to search, relative to the project."],
+                                         "glob": ["type": "string", "description": "Optional: only files matching this glob, such as *.ts."]], required: ["query"])),
             ToolSpec(name: "search_next", description: "Continue the latest search_files call from the cursor it returned, to see later files and matches.", parameters: schema(["cursor": ["type": "string"]], required: ["cursor"])),
-            ToolSpec(name: "edit_file", description: "Replace one exact passage in an existing file. old_text must match exactly once; include enough surrounding lines to make it unique.",
-                     parameters: schema(["path": path, "old_text": ["type": "string"], "new_text": ["type": "string"]], required: ["path", "old_text", "new_text"])),
-            ToolSpec(name: "write_file", description: "Create a file, or replace its whole content.", parameters: schema(["path": path, "content": ["type": "string"]], required: ["path", "content"])),
+            ToolSpec(name: "edit_file", description: "Replace a passage in an existing file. old_text should match once; it is tried exactly, then ignoring line endings and whitespace. Set replace_all to change every match. The result shows the changed lines numbered.",
+                     parameters: schema(["path": path, "old_text": ["type": "string"], "new_text": ["type": "string"], "replace_all": ["type": "boolean", "description": "Optional: replace every match instead of exactly one."]], required: ["path", "old_text", "new_text"])),
+            ToolSpec(name: "write_file", description: "Create a file (folders are made), or replace a whole file whose current text you have seen in this request.", parameters: schema(["path": path, "content": ["type": "string"]], required: ["path", "content"])),
             // outside_sandbox and reason are optional and come together (StepOut).
             ToolSpec(name: "run_shell", description: "Run a shell command in the project folder and return its output. No interactive input; 120 second limit." + StepOut.fields,
                      parameters: schema((["command": ["type": "string"]] as [String: [String: Any]]).merging(StepOut.properties) { first, _ in first }, required: ["command"])),
@@ -262,13 +339,14 @@ public final class Agent {
     static func systemPrompt(_ session: Session, servers: [McpServer] = []) -> String {
         """
         You are Mason Agent, a coding agent working in a project folder on macOS. Workspace root is '.': name every file by its path relative to it.
-        Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.
+        Use the tools to inspect the project before changing it. \(Agent.batchLine) Read a file before editing it.
         Make the smallest change that does what was asked, then check your work when a quick check exists.
         \(AccessLevel.promptLine(session))
         \(AccessLevel.of(session) == .plan ? "At Plan, answer from what you read; do not edit files or run commands. Never change the access level yourself.\n" + RichBlocks.promptLine : "Never change the access level yourself.")
         \(servers.isEmpty ? "" : "The user registered these MCP servers: " + servers.map(\.name).joined(separator: ", ") + ". Use mcp_tools to see what one offers before calling it.")
         \(Agent.stackInstructions)
         \(Agent.sandboxInstructions)
+        \(Agent.askNotInProse)
         When you learn a short, lasting fact about this project worth remembering every time, you may suggest it once per request with suggest_note; the user decides whether to keep it.
         When you are done, reply in plain text with a short summary of what you did and anything the user should verify. Do not claim a check passed unless you ran it.
         """
@@ -292,6 +370,14 @@ public final class Agent {
         return text.components(separatedBy: #"\n"#).count - 1 >= 3 && text.range(of: #"\\n(?:[ \t]{2,}|<)"#, options: .regularExpression) != nil
     }
     static let escapedTwiceMessage = #"Not written: this text has no real line breaks but contains literal \n sequences, so its newlines were escaped twice. The page would show "\n" and stop reading the CSS. Send the same text again with real line breaks (a single \n in the JSON string, not \\n)."#
+
+    /// Tools that edit files themselves, and tools that run something (a build, the tests, a program).
+    static let editing: Set<String> = ["edit_file", "write_file", "apply_edits"]
+    static let ranSomething: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "verify_acceptance", "check_page"]
+    /// A file whose change calls for a build or a test run: not documentation or plain text.
+    static func isSource(_ path: String) -> Bool {
+        !["md", "markdown", "txt", "rst", "adoc", ""].contains((path as NSString).pathExtension.lowercased())
+    }
 
     /// Tools that only look at the workspace. Repeating one with nothing changed in between cannot make progress.
     static let readOnly: Set<String> = ["read_file", "read_lines", "list_files", "search_files", "search_next", "semantic_search", "open_file"]
@@ -319,6 +405,51 @@ public final class Agent {
         return result
     }
 
+    /// Verify results of a project state, by the hash of its files and the command (harness-speed.md §9): a request
+    /// that starts where an earlier one left the project does not run the verify workflow again for its baseline.
+    private static let baselineLock = NSLock()
+    private static var baselines: [String: CommandResult] = [:]
+
+    /// The hash of a complete snapshot with the command and whether it runs sandboxed; nil for an incomplete one.
+    static func baselineKey(_ captured: (entries: [String: Snapshot.Entry], complete: Bool), root: String, command: String, sandboxed: Bool) -> String? {
+        guard captured.complete else { return nil }
+        var hasher = Sha256()
+        hasher.update(Data(root.utf8))
+        hasher.update(Data((command + (sandboxed ? "\u{0}sandboxed" : "\u{0}open")).utf8))
+        for path in captured.entries.keys.sorted() {
+            guard let entry = captured.entries[path] else { continue }
+            hasher.update(Data(("\u{0}" + path + "\u{0}").utf8))
+            hasher.update(entry.data)
+        }
+        return hasher.hex()
+    }
+
+    /// The verify result before the request's first change: from the cache when the project's files and the command
+    /// are as they were after an earlier run, otherwise run now and remembered for the state before and after it.
+    func baselineRun(_ workspace: Workspace, session: Session) async -> CommandResult? {
+        guard let command = verifyCommand(workspace), mayVerify(session) else { return nil }
+        let sandboxed = session.permission == .auto
+        let captured = Snapshot.capture(workspace, previous: snapshot)
+        snapshot = captured.entries
+        let before = Agent.baselineKey(captured, root: workspace.root.path, command: command, sandboxed: sandboxed)
+        if let before {
+            Agent.baselineLock.lock(); let known = Agent.baselines[before]; Agent.baselineLock.unlock()
+            if let known { return known }
+        }
+        guard let result = await verifyRun(workspace, session: session) else { return nil }
+        remember(result, workspace: workspace, command: command, sandboxed: sandboxed, also: before)
+        return result
+    }
+
+    /// Remembers a verify result for the project as it is now (and `also` another state's key).
+    func remember(_ result: CommandResult, workspace: Workspace, command: String, sandboxed: Bool, also: String? = nil) {
+        let now = Agent.baselineKey(Snapshot.capture(workspace, previous: snapshot), root: workspace.root.path, command: command, sandboxed: sandboxed)
+        Agent.baselineLock.lock()
+        if Agent.baselines.count > 64 { Agent.baselines.removeAll() }
+        for key in [also, now].compactMap({ $0 }) { Agent.baselines[key] = result }
+        Agent.baselineLock.unlock()
+    }
+
     /// After the model's answer: when the request changed files and the project has a verify workflow, the receipt.
     func verify(_ workspace: Workspace, session: inout Session, baseline: CommandResult?, repairs: Int) async throws -> Verification? {
         guard !session.turns[session.turns.count - 1].changes.isEmpty, let command = verifyCommand(workspace) else { return nil }
@@ -328,6 +459,8 @@ public final class Agent {
         }
         try Task.checkCancellation()
         guard let after = await verifyRun(workspace, session: session) else { return nil }
+        // The next request starting from here has its baseline already.
+        remember(after, workspace: workspace, command: command, sandboxed: session.permission == .auto)
         try Task.checkCancellation()
         let passed = after.exitCode == 0 && !after.timedOut
         let before = baseline.map { $0.exitCode == 0 && !$0.timedOut }
@@ -369,6 +502,7 @@ public final class Agent {
     /// Runs a request, then any follow-ups sent while it ran. "/queue" resumes follow-ups left from an earlier stop.
     /// A queued follow-up runs only after a request that completed; a steering one runs whatever happened.
     public func run(_ session: inout Session, request: String) async {
+        defer { store.flush() }
         Agent.applyReasoning(session.reasoning, to: model)
         var input = request
         if request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "/queue" {
@@ -414,6 +548,8 @@ public final class Agent {
             if !continuing {
                 // Whatever the request left running in the background ends with it.
                 await jobs.stopAll()
+                for check in pendingChecks { check.task.cancel() }
+                pendingChecks.removeAll()
                 await languages.stopAll()
                 languageAnswers = [:]; languageTold = []
                 network?.stop(); network = nil
@@ -432,13 +568,19 @@ public final class Agent {
     }
 
     /// Runs one request to completion. The session is saved after every step, so an interruption loses nothing that already happened.
-    func runTurn(_ session: inout Session, request: String) async {
+    func runTurn(_ session: inout Session, request typed: String) async {
+        // "/continue" (the pause card's Continue) resumes a request paused at its step or time limit with a fresh
+        // budget: the same turn goes on, and nothing is added to the conversation (harness-speed.md §8).
+        let resuming = Agent.isContinue(typed) && Agent.continuable(session)
+        let request = Agent.isContinue(typed) && !resuming ? "Continue." : typed
         session.repeatStop = nil
         session.ending = nil
         // The user's message answers the open ask, if there was one.
         session.ask = nil
+        // What the model saw of each file, and the search listing, belong to one request.
+        seen = [:]; searchFiles = nil; searchResume = nil
         // How the request ended, with the files it changed that are still changed.
-        let turnsBefore = session.turns.count
+        let turnsBefore = session.turns.count - (resuming ? 1 : 0)
         // The most context any step of this request used, for the model's track record.
         var peakPrompt = 0
         func end(_ code: String, _ session: inout Session) {
@@ -449,10 +591,10 @@ public final class Agent {
             session.state = "Failed"; session.detail = "The project folder \(session.workspace) is no longer available."; end("failed", &session); return
         }
         // Comments on lines of the project travel with the request, and only while those files are unchanged.
-        let comments = session.comments ?? []
+        let comments = resuming ? [] : session.comments ?? []
         do { try Review.validate(workspace, comments: comments) }
         catch { session.state = "Failed"; session.detail = "\(error)"; end("failed", &session); return }
-        let input = Review.request(request, comments: comments)
+        let input = resuming ? session.turns[session.turns.count - 1].request : Review.request(request, comments: comments)
         guard !input.isEmpty, input.count <= 16_000 else {
             session.state = "Failed"; session.detail = "Describe a request in 1–16,000 characters."; end("failed", &session); return
         }
@@ -490,25 +632,37 @@ public final class Agent {
         else { session.messages.insert(ChatMessage(role: "system", content: prompt), at: 0) }
         // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
         // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
-        let prepared = Customization.prepare(home: home, session: session, input: input)
-        // Files named with @path join the session's references; their contents go with the request, which is unchanged.
-        if input.contains("@"), let listing = try? workspace.files() { FileMentions.attach(&session, request: input, files: listing.paths) }
-        let referenced = FileMentions.context(session, workspace: workspace).map { "\n\n" + $0 } ?? ""
-        session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced))
-        session.pendingNote = nil
-        var started = Turn(request: input, firstActivity: session.activities.count)
-        started.started = Date()
-        session.turns.append(started)
+        if resuming {
+            // The paused turn goes on. A conversation that ended on an answer gets a short user turn so roles alternate.
+            session.turns[session.turns.count - 1].finished = nil
+            if session.messages.last?.role == "assistant", session.messages.last?.toolCalls?.isEmpty ?? true {
+                session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + "Continue."))
+                session.pendingNote = nil
+            }
+        } else {
+            let prepared = Customization.prepare(home: home, session: session, input: input)
+            // Files named with @path join the session's references; their contents go with the request, which is unchanged.
+            if input.contains("@"), let listing = try? workspace.files() { FileMentions.attach(&session, request: input, files: listing.paths) }
+            let referenced = FileMentions.context(session, workspace: workspace).map { "\n\n" + $0 } ?? ""
+            session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced))
+            session.pendingNote = nil
+            var started = Turn(request: input, firstActivity: session.activities.count)
+            started.started = Date()
+            session.turns.append(started)
+        }
         session.state = "Running"; session.detail = ""
         persist(session)
         // A test proof that was stopped while the original code was back is put back first; then, when the project has
         // tests, its files are recorded so the proof can compare against them (docs/design/test-proof.md).
-        requestStart = nil
-        if helperScope == nil, !session.askOnly, session.permission != .readOnly {
+        // The capture reads every file, so it runs beside the first model call and is awaited before anything can
+        // change the project. A resumed request keeps no proof: its "before" is gone.
+        if !resuming { requestStart = nil; requestStartTask = nil }
+        if !resuming, helperScope == nil, !session.askOnly, session.permission != .readOnly {
             TestProof.recover(home: home, workspace: workspace)
             let workflows = (try? ProjectWorkflows.load(workspace))?.workflows ?? [:]
             if !TestFrameworks.suites(workspace.root.path, hasWorkflow: { workflows[$0] != nil }).isEmpty {
-                requestStart = try? StoredSnapshots.capture(home: home, workspace: workspace).id
+                let folder = home
+                requestStartTask = Task.detached { try? StoredSnapshots.capture(home: folder, workspace: workspace).id }
             }
         }
         do {
@@ -520,7 +674,7 @@ public final class Agent {
             noteSuggested = false
             // In Auto, Mason works out what it can check for itself before the work starts.
             var plan: DerivedPlan?
-            if derivesChecks, session.permission == .auto, !session.askOnly {
+            if !resuming, derivesChecks, session.permission == .auto, !session.askOnly {
                 if Catalog.applies(input, workspace: workspace), try await buildCatalog(input, workspace: workspace, session: &session) {
                     session.state = "Completed"; session.detail = ""
                     end(Agent.finishedCode(session.turns[session.turns.count - 1]), &session)
@@ -530,7 +684,7 @@ public final class Agent {
                 // Planning the checks is a model call of its own: it shows as a named row, not as silence.
                 emit(.check(LiveWords.planning))
                 emit(.modelCallStarted("planning"))
-                let made = await Derived.prepare(input, workspace: workspace, model: model, requireSandbox: true)
+                let made = await ModelPurpose.$current.withValue("plan") { await Derived.prepare(input, workspace: workspace, model: model, requireSandbox: true) }
                 emit(.checkFinished(passed: true))
                 if !made.checks.isEmpty {
                     plan = made
@@ -544,6 +698,9 @@ public final class Agent {
             var answered: String?
             var reviewed = false
             var looked = false
+            // Whether source files changed since the last command ran, and whether the build note was sent (§6).
+            var changedSinceRun = false, buildTold = false
+            var heldAnswer: String?
             // The previous call of this request, how many times in a row the model has asked for it, and what each of
             // those identical calls returned.
             var lastCall: String?, inARow = 0
@@ -557,7 +714,7 @@ public final class Agent {
             var failures: [Failure] = [], rejectedPaths = 0
             var stuck: String?
             // With hooks on, the project's afterPlan workflows run once the checks are worked out and before any work.
-            if let failure = await runHooks("afterPlan", in: workspace, session: session) {
+            if !resuming, let failure = await runHooks("afterPlan", in: workspace, session: session) {
                 session.messages[session.messages.count - 1].content += "\n\nThe project's afterPlan hook failed before work began:\n" + failure
             }
             let window = await model.contextWindow()
@@ -579,6 +736,8 @@ public final class Agent {
                     else { session.promptTokens = nil }
                 }
                 let offered = Agent.offered(allowed, enabled: enabledGroups)
+                // What was saved so far is on disk while the model works: other processes and windows read it from there.
+                store.flush()
                 let askedAt = Date()
                 // A repair round's answer stays in the thread as what the model said before it went on.
                 if let earlier = answered { note(earlier, &session); answered = nil }
@@ -608,11 +767,36 @@ public final class Agent {
                 }
                 if let tokens = reply.promptTokens { session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens) }
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
+                // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
+                if let held = heldAnswer {
+                    heldAnswer = nil
+                    if !reply.toolCalls.isEmpty || held != reply.text { note(held, &session) }
+                }
                 // What the model said before its calls stays where it said it.
                 if !reply.toolCalls.isEmpty { note(reply.text, &session) }
                 if reply.toolCalls.isEmpty {
                     session.turns[session.turns.count - 1].answer = reply.text
                     answered = reply.text
+                    // Checks of the last edits that are still out: what they found goes back before the request finishes.
+                    if !pendingChecks.isEmpty {
+                        let carried = pendingChecks
+                        pendingChecks.removeAll()
+                        let found = await collectChecks(carried, session: &session)
+                        if !found.isEmpty {
+                            heldAnswer = reply.text; answered = nil
+                            session.messages.append(ChatMessage(role: "user", content: "Mason checked your last edits:" + found))
+                            persist(session)
+                            continue
+                        }
+                    }
+                    // Source files changed since the last command: the first final answer is handed back once to build.
+                    if changedSinceRun, !buildTold, !session.askOnly, session.permission != .readOnly {
+                        buildTold = true
+                        heldAnswer = reply.text; answered = nil
+                        session.messages.append(ChatMessage(role: "user", content: Agent.buildFirstNote))
+                        persist(session)
+                        continue
+                    }
                     // The project's own gate comes first: a beforeVerify hook that fails goes back to the model, and blocks completion if it keeps failing.
                     if let failure = await runHooks("beforeVerify", in: workspace, session: session) {
                         if repairs < Agent.repairLimit {
@@ -708,7 +892,8 @@ public final class Agent {
                         reviewed = true
                         emit(.check(LiveWords.reviewing))
                         emit(.modelCallStarted("reviewer"))
-                        let findings = try? await Review.findings(session, workspace: workspace, model: reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home))
+                        let reading = reviewer ?? Roles.reviewer(main: model, workspace: workspace, home: home), current = session
+                        let findings = try? await ModelPurpose.$current.withValue("review") { try await Review.findings(current, workspace: workspace, model: reading) }
                         emit(.checkFinished(passed: findings?.comments.isEmpty ?? true))
                         if let found = findings, !found.comments.isEmpty {
                             repairs += 1
@@ -721,7 +906,7 @@ public final class Agent {
                     finished = true
                     break
                 }
-                for call in reply.toolCalls {
+                for (index, call) in reply.toolCalls.enumerated() {
                     try Task.checkCancellation()
                     // A model stuck in a loop asks for the identical call again and again. Once two identical calls in a
                     // row came back the same, Mason does not run a third and ends the request instead of spending the
@@ -744,12 +929,17 @@ public final class Agent {
                         break
                     }
                     // Before the first step that can change the project, note whether it verifies as it stands.
+                    if Agent.changing.contains(call.name) { await settleRequestStart() }
                     if !baselineTaken, Agent.changing.contains(call.name) {
                         baselineTaken = true
-                        baseline = await verifyRun(workspace, session: session)
+                        baseline = await baselineRun(workspace, session: session)
                     }
                     let started = Date(), row = session.activities.count
+                    // Checks of earlier edits ran while the model wrote this step; their findings go with this result.
+                    let carried = pendingChecks
+                    pendingChecks.removeAll()
                     var result = await perform(call, in: workspace, session: &session)
+                    if !carried.isEmpty { result += await collectChecks(carried, session: &session) }
                     if Agent.changing.contains(call.name) { proofDirty = true }
                     let state = row < session.activities.count ? session.activities[row].state : .completed
                     if row < session.activities.count { noteCaught(call, session.activities[row], session: &session) }
@@ -781,8 +971,21 @@ public final class Agent {
                         unchangedReads.removeAll()
                     }
                     session.messages.append(ChatMessage(role: "tool", content: result, toolCallId: call.id))
+                    // Build before finishing: source files changed since the last command that ran.
+                    if state == .completed {
+                        if Agent.ranSomething.contains(call.name) { changedSinceRun = false }
+                        else if Agent.editing.contains(call.name), row < session.activities.count, Agent.isSource(session.activities[row].subject) { changedSinceRun = true }
+                    }
+                    // A call that was refused, did not parse, needs the user or was declined ends the batch: the calls
+                    // after it in the same response are answered as not run (harness-speed.md §2).
+                    let endsBatch = batchStop || state == .denied || pendingAsk != nil
+                    if endsBatch {
+                        for rest in reply.toolCalls.dropFirst(index + 1) {
+                            session.messages.append(ChatMessage(role: "tool", content: Agent.notRunInBatch, toolCallId: rest.id))
+                        }
+                    }
                     persist(session)
-                    if pendingAsk != nil || stuck != nil { break }
+                    if endsBatch || stuck != nil { break }
                 }
                 if let ask = pendingAsk {
                     // The model needs something only the user can say. Its question, or its reason for more access, is
@@ -824,7 +1027,7 @@ public final class Agent {
                 session.state = "Stopped"; session.detail = String(blocked.prefix(600))
                 end("blocked", &session)
             } else {
-                session.state = "Stopped"; session.detail = "Stopped after \(stepLimit) steps. Send another message to continue."
+                session.state = "Stopped"; session.detail = "Paused after \(stepLimit) steps. Continue goes on with a fresh step budget."
                 end("step_limit", &session)
             }
         } catch is CancellationError {
@@ -1006,7 +1209,11 @@ public final class Agent {
     }
 
     func perform(_ call: ToolCall, in workspace: Workspace, session: inout Session) async -> String {
-        var arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]
+        let parsed = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any]
+        var arguments = parsed ?? [:]
+        batchStop = false
+        // The file listing a search keeps is stale once anything may have changed.
+        if Agent.changing.contains(call.name) { searchFiles = nil }
         // "/workspace/index.html", "/" and the project's absolute path all mean the project: they are read as relative paths.
         let corrected = Agent.correctPaths(&arguments, workspace: workspace)
         func text(_ key: String) -> String? { arguments[key] as? String }
@@ -1024,8 +1231,13 @@ public final class Agent {
             return state == .completed ? result : "Error: " + result
         }
         let readOnly = session.askOnly || session.permission == .readOnly
+        // Arguments that are not a JSON object cannot be run; the rest of the response is not run either (§2).
+        if parsed == nil, !call.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            batchStop = true
+            return finish(.failed, "The arguments of this \(call.name) call are not a valid JSON object, so it was not run. Send the call again with valid JSON arguments.")
+        }
         do {
-            try policy?.check(call.name, workflow: text("name"))
+            do { try policy?.check(call.name, workflow: text("name")) } catch { batchStop = true; throw error }
             // A tool called before its group was loaded loads the group: the model knew the tool, so it is not turned away.
             if let group = Agent.group(of: call.name) { enabledGroups.insert(group) }
             // A helper changes only the files it was given.
@@ -1047,41 +1259,84 @@ public final class Agent {
                 enabledGroups.insert(name)
                 return finish(.completed, "Loaded the \(name) tools: " + loaded.joined(separator: ", ") + ". They can be called from the next step.")
             case "list_files":
-                let listing = try workspace.files(under: text("path") ?? ".", limit: 800)
-                return finish(.completed, listing.paths.isEmpty ? "No files." : listing.paths.joined(separator: "\n") + (listing.truncated ? "\n[Listing clipped at 800 files.]" : ""))
+                let limit = min(Agent.listLimit, max(1, Agent.integer(arguments["limit"]) ?? 800))
+                let glob = text("glob")
+                let listing = try workspace.files(under: text("path") ?? ".", limit: glob == nil ? limit : Agent.listLimit * 4)
+                let paths = listing.paths.filter { FileTools.matches($0, glob: glob) }
+                let shown = Array(paths.prefix(limit)), clipped = paths.count > limit || (glob == nil && listing.truncated)
+                return finish(.completed, shown.isEmpty ? "No files." : shown.joined(separator: "\n") + (clipped ? "\n[Listing clipped at \(limit) files. Narrow it with path or glob.]" : ""))
             case "read_file":
                 guard let path = text("path") else { throw MasonError("read_file needs a path.") }
+                let offset = Agent.integer(arguments["offset"]), limit = Agent.integer(arguments["limit"])
+                if offset != nil || limit != nil {
+                    let shown = try Agent.readPart(path, offset: max(1, offset ?? 1), limit: max(1, limit ?? 200), workspace: workspace)
+                    if let whole = shown.text { seen[Agent.scopePath(path, workspace: workspace)] = whole }
+                    return finish(.completed, shown.result)
+                }
                 if let size = try workspace.data(path)?.count, size > Workspace.maxFileBytes {
                     throw MasonError("\(path) is larger than 2 MiB. " + Agent.readRest(from: 1))
                 }
                 let content = try workspace.read(path)
+                seen[Agent.scopePath(path, workspace: workspace)] = content
                 return finish(.completed, Agent.numbered(content))
             case "search_files", "search_next":
                 let query: String, skip: Int
+                var scope: (path: String?, glob: String?) = (nil, nil)
                 if call.name == "search_next" {
                     guard let last = lastSearch else { throw MasonError("search_next continues a search_files call, and this request has not made one.") }
                     guard let cursor = (arguments["cursor"] as? String).flatMap({ Int($0) }) ?? (arguments["cursor"] as? Int), cursor > 0 else { throw MasonError("search_next needs the cursor the search returned.") }
-                    query = last; skip = cursor
+                    query = last.query; skip = cursor; scope = (last.path, last.glob)
                 } else {
                     guard let given = text("query") else { throw MasonError("search_files needs a query.") }
-                    query = given; skip = 0; lastSearch = given
+                    scope = (text("path").flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty || $0 == "." ? nil : $0 }, text("glob"))
+                    query = given; skip = 0; lastSearch = (given, scope.path, scope.glob); searchResume = nil
                 }
-                let matches = try workspace.search(query, skip: skip)
+                let files: [String]
+                if let folder = scope.path, !workspace.isFolder(folder) {
+                    guard workspace.exists(folder) else { throw MasonError("\(folder) does not exist.") }
+                    files = [Agent.scopePath(folder, workspace: workspace)]
+                } else {
+                    if searchFiles == nil { searchFiles = try workspace.files(limit: 5000).paths }
+                    let prefix = scope.path.map { Agent.scopePath($0, workspace: workspace) + "/" }
+                    files = (searchFiles ?? []).filter { path in (prefix.map { path.hasPrefix($0) } ?? true) && FileTools.matches(path, glob: scope.glob) }
+                }
+                let resume = searchResume.flatMap { $0.cursor == skip ? (file: $0.file, line: $0.line) : nil }
+                let page = try workspace.search(query, in: files, skip: resume == nil ? skip : 0, from: resume)
+                searchResume = page.next.map { (skip + 100, $0.file, $0.line) }
+                let matches = page.matches
                 let more = matches.count == 100 ? "\n[There may be more matches. Continue with search_next and cursor \"\(skip + 100)\".]" : ""
                 return finish(.completed, matches.isEmpty ? (skip > 0 ? "No more matches." : "No matches.") : matches.map { "\($0.path):\($0.line): \($0.text)" }.joined(separator: "\n") + more)
             case "edit_file", "write_file":
                 if readOnly { throw MasonError(AccessLevel.planWrite) }
                 guard let path = text("path") else { throw MasonError("\(call.name) needs a path.") }
                 if let written = text(call.name == "edit_file" ? "new_text" : "content"), Agent.escapedTwice(path, written) { throw MasonError(Agent.escapedTwiceMessage) }
+                let key = Agent.scopePath(path, workspace: workspace)
                 let before: String? = workspace.exists(path) ? try workspace.read(path) : nil
                 let after: String
+                var loose = false
+                // A file the model saw that changed on disk since (the user or another program) is shown again, not overwritten.
+                if let before, let saw = seen[key], saw != before {
+                    seen[key] = before
+                    throw MasonError(FileTools.staleMessage(path: path, current: before, near: text("old_text")))
+                }
                 if call.name == "edit_file" {
-                    guard let before, let old = text("old_text"), let new = text("new_text"), !old.isEmpty else { throw MasonError("edit_file needs an existing file, old_text and new_text.") }
-                    let occurrences = before.components(separatedBy: old).count - 1
-                    guard occurrences == 1 else { throw MasonError(Agent.snippetProblem(old, occurrences: occurrences, path: path)) }
-                    after = before.replacingOccurrences(of: old, with: new)
+                    guard let old = text("old_text"), let new = text("new_text"), !old.isEmpty else { throw MasonError("edit_file needs old_text and new_text.") }
+                    guard let before else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
+                    let all = (arguments["replace_all"] as? Bool) ?? ((arguments["replace_all"] as? String) == "true")
+                    guard let located = FileTools.locate(old, in: before) else {
+                        seen[key] = before
+                        throw MasonError(FileTools.missMessage(old, path: path, text: before))
+                    }
+                    guard located.ranges.count == 1 || all else { throw MasonError(FileTools.manyMessage(located, path: path, text: before)) }
+                    after = FileTools.replacing(located, in: before, with: new, old: old)
+                    loose = located.loose
                 } else {
                     guard let content = text("content") else { throw MasonError("write_file needs content.") }
+                    // Replacing a whole file needs its current text seen in this request; otherwise it is shown first.
+                    if Agent.overwriteNeedsSeen, let before, seen[key] == nil, before != content, !Agent.wroteEarlier(key, text: before, session: session, workspace: workspace) {
+                        seen[key] = before
+                        throw MasonError(FileTools.unseenMessage(path: path, current: before))
+                    }
                     after = content
                 }
                 if session.permission == .reviewEdits {
@@ -1091,10 +1346,10 @@ public final class Agent {
                     }
                 }
                 try workspace.write(path, after)
+                seen[key] = after
                 record(path: path, before: before, after: after, session: &session)
-                let counts = Diff.counts(before: before, after: after)
                 let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
-                return finish(.completed, "\(before == nil ? "Created" : "Edited") \(path) (+\(counts.added) −\(counts.removed))." + said)
+                return finish(.completed, Agent.changeResult(before == nil ? "Created" : "Edited", path: path, before: before, after: after, loose: loose) + said)
             case "run_shell":
                 if readOnly { throw MasonError(AccessLevel.planCommand) }
                 guard let command = text("command") else { throw MasonError("run_shell needs a command.") }
@@ -1116,26 +1371,43 @@ public final class Agent {
                 emit(.status(sandboxed ? "Running sandboxed command" : "Running command"))
                 // The project is read before and after, so whatever the command changed can be shown and undone.
                 let before = Snapshot.capture(workspace, previous: snapshot)
-                let result: CommandResult
+                var result: CommandResult
                 let through = sandboxed ? relay(session) : nil, heard = through?.receipts.count ?? 0
                 // The output shows in the call's row as it arrives.
                 let running = activity.id, tell = emit
-                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through, onOutput: { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }) }
+                let show: @Sendable (Data) -> Void = { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }
+                var sandboxNote: String?, ranOutside = false
+                do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through, onOutput: show) }
                 catch {
-                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-                    // A program the sandbox refuses tells the model the way out.
-                    if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
-                    throw error
+                    // A program the sandbox refuses to start: Mason asks the user what to do (§6).
+                    guard sandboxed, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
+                        _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                        // Without a sandbox on this computer Auto refuses the command; the model hears the way out.
+                        if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                        throw error
+                    }
+                    let answer = try await resolveSandboxBlock(command, output: "sandbox-exec: " + refused.description, workspace: workspace, session: &session, onOutput: show)
+                    guard let answer, let rerun = answer.result else {
+                        _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                        throw MasonError(refused.description + (answer.map { " " + $0.note } ?? ""))
+                    }
+                    result = rerun; ranOutside = answer.outside; sandboxNote = answer.note
+                }
+                // A failure the sandbox caused is put to the user at once, instead of to the model.
+                if sandboxed, sandboxNote == nil, result.exitCode != 0 || result.timedOut,
+                   let answer = try await resolveSandboxBlock(command, output: result.output, workspace: workspace, session: &session, onOutput: show) {
+                    if let rerun = answer.result { result = rerun; ranOutside = answer.outside }
+                    sandboxNote = answer.note
                 }
                 let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                 var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard)
                 if !changed.isEmpty {
                     output += "\n[Files changed by this command: " + changed.prefix(12).joined(separator: ", ") + (changed.count > 12 ? " and \(changed.count - 12) more" : "") + "]"
                 }
-                // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
-                if sandboxed && result.exitCode != 0 { output = StepOut.withHint(output) }
+                if let sandboxNote { output += ranOutside ? "\n[" + sandboxNote + "]" : "\n" + sandboxNote }
                 if outside { output += "\n[" + StepOut.receipt() + "]" }
-                return finish(result.exitCode == 0 && !result.timedOut ? .completed : .failed, output)
+                // A nonzero exit is a normal result the model reads (exit N first); only a timeout is a broken step.
+                return finish(result.timedOut ? .failed : .completed, output)
             case "mcp_tools", "mcp_resources", "mcp_read", "mcp_call":
                 // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.
                 guard let name = text("server"), let server = Mcp.enabled(home: home).first(where: { $0.name == name }) else {
@@ -1166,6 +1438,7 @@ public final class Agent {
                 if let (state, result) = try await performExtra(call, arguments: arguments, in: workspace, session: &session) { return finish(state, result) }
                 if let (state, result) = try await performDesktop(call, arguments: arguments, session: &session) { return finish(state, result) }
                 if let (state, result) = try await performWeb(call, arguments: arguments, session: &session) { return finish(state, result) }
+                batchStop = true
                 throw MasonError("Unknown tool \(call.name). Use one of: " + offeredNames.joined(separator: ", "))
             }
         } catch is CancellationError {
@@ -1231,6 +1504,9 @@ public final class Agent {
             }
             paths.append(change.path)
         }
+        // What the model saw of a file a command changed is no longer its text; the result names the file instead.
+        for path in paths { seen[path] = nil }
+        if !paths.isEmpty { searchFiles = nil }
         return paths
     }
 

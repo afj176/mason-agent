@@ -446,11 +446,10 @@ public enum ContextAdvice {
         return ModelMemory.assess(profile, memory: memory, context: tokens).state == .likelyFits
     }
 
-    /// The suggested size: 32K when it fits, else the largest size of 16K or more that fits; nil when none is known to.
+    /// The suggested size (harness-speed.md §4): the largest size of 16K or more that fits, up to the model's
+    /// declared maximum and at most 131,072; nil when none is known to.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
-        let usable = sizes.filter { $0 >= agentMinimum || workedThere(record?.contexts[String($0)]) }
-        if usable.contains(preferred), fits(preferred, profile: profile, memory: memory, record: record) { return preferred }
-        return usable.filter { $0 >= agentMinimum && fits($0, profile: profile, memory: memory, record: record) }.max()
+        sizes.filter { $0 >= agentMinimum && $0 <= ModelMemory.suggestionCap && fits($0, profile: profile, memory: memory, record: record) }.max()
     }
 
     /// The note for one size: the record first, else an estimate made for that size, else "memory measured when started".

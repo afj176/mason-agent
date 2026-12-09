@@ -92,6 +92,9 @@ public enum ModelReadiness {
 
     public enum Health: Equatable { case ok, loading, absent, noAnswer }
 
+    /// How often a starting server is asked whether it is ready (harness-speed.md §9).
+    public static let pollInterval: TimeInterval = 0.075
+
     /// GET /health: 200 is ok, 503 is still loading, 404 is an older build or another server (go on).
     public static func health(_ endpoint: ModelEndpoint, timeout: TimeInterval = 2) async -> Health {
         guard let request = request(endpoint, "health", timeout: timeout), let answer = await exchange(request) else { return .noAnswer }
@@ -111,6 +114,7 @@ public enum ModelReadiness {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["model": endpoint.model, "stream": false, "max_tokens": 8, "messages": [["role": "user", "content": warmUpPrompt]]]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        request.setValue("test", forHTTPHeaderField: ModelPurpose.header)
         guard let answer = await exchange(request) else { return .noAnswer }
         switch answer.status {
         case 200: return .answered
@@ -126,7 +130,7 @@ public enum ModelReadiness {
     /// 2. Poll /health until 200 (503 = loading; 404 = older build, go on).
     /// 3. Warm up with one short reply, retrying on 503 or no answer.
     /// It stops at the deadline, on cancellation, or when `stopped` says why the server went away.
-    public static func wait(_ endpoint: ModelEndpoint, deadline: Date, listed: Bool = false, interval: TimeInterval = 0.5,
+    public static func wait(_ endpoint: ModelEndpoint, deadline: Date, listed: Bool = false, warm: Bool = true, interval: TimeInterval = 0.5,
                             stopped: () -> String? = { nil }, stage: (ModelStartStage) -> Void = { _ in }, tick: () -> Void = {}) async throws {
         func pause() async throws {
             try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
@@ -153,6 +157,8 @@ public enum ModelReadiness {
             tick()
             try await pause()
         }
+        // A server Mason adopted (already running, already answering) needs no warm-up reply.
+        guard warm else { return }
         stage(.warmUp)
         var failures = 0
         while true {

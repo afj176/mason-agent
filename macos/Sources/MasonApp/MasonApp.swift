@@ -189,6 +189,12 @@ struct GeneralPane: View {
                 Toggle(ChangesMode.commitTitle, isOn: Binding(get: { model.changesDefaults.commit }, set: { on in
                     var defaults = model.changesDefaults; defaults.commit = on; model.setChangesDefaults(defaults)
                 }))
+                Stepper(value: Binding(get: { Agent.savedStepLimit() }, set: { Agent.saveStepLimit($0); model.objectWillChange.send() }),
+                        in: Agent.stepRange, step: 10) {
+                    Text("A request pauses after \(Agent.savedStepLimit()) steps")
+                }
+                Text("Continue on the pause card goes on with a fresh budget. Helpers keep 16 steps; a request still stops after 30 minutes.")
+                    .font(.callout).foregroundStyle(.secondary)
                 Text("New sessions start at " + AccessLevel.ask.name + ". "
                      + (model.changesDefaults.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail)
                      + " Each session can change these from the access chip in the request box.")

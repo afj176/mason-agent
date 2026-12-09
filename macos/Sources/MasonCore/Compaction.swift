@@ -6,6 +6,8 @@ public enum Compaction {
     /// Compaction starts by itself when the last request used this share of the model's context.
     public static let threshold = 0.75
     static let transcriptLimit = 48_000
+    /// The most tokens the summary may take.
+    public static let summaryTokens = 700
 
     public static func needed(_ session: Session, window: Int?) -> Bool { needed(promptTokens: session.promptTokens, window: window) }
 
@@ -43,10 +45,30 @@ public enum Compaction {
         return start
     }
 
+    /// A tool result without the file text it carried: a read becomes "[read <path>, N lines]", and the numbered lines
+    /// of any other result (an edit's changed region) are left out after its first line (harness-speed.md §5).
+    static func withoutFileBodies(_ content: String, call: ToolCall?) -> String {
+        let lines = content.components(separatedBy: "\n")
+        func numbered(_ line: String) -> Bool {
+            guard let tab = line.firstIndex(of: "\t"), tab > line.startIndex else { return false }
+            return line[..<tab].allSatisfy(\.isNumber)
+        }
+        let count = lines.filter(numbered).count
+        guard count > 0 else { return content }
+        let arguments = call.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.arguments.utf8))) as? [String: Any] } ?? [:]
+        let path = (arguments["path"] as? String) ?? "a file"
+        if let name = call?.name, ["read_file", "read_lines"].contains(name) { return "[read \(path), \(count) lines]" }
+        let kept = lines.filter { !numbered($0) }
+        return kept.joined(separator: "\n") + "\n[\(count) numbered lines of \(path) left out]"
+    }
+
     static func transcript(_ messages: ArraySlice<ChatMessage>) -> String {
         var lines: [String] = []
+        var calls: [String: ToolCall] = [:]
+        for message in messages { for call in message.toolCalls ?? [] { calls[call.id] = call } }
         for message in messages {
-            var text = message.content.count > 2000 ? String(message.content.prefix(1400)) + "\n[…]\n" + String(message.content.suffix(500)) : message.content
+            let content = message.role == "tool" ? withoutFileBodies(message.content, call: message.toolCallId.flatMap { calls[$0] }) : message.content
+            var text = content.count > 2000 ? String(content.prefix(1400)) + "\n[…]\n" + String(content.suffix(500)) : content
             for call in message.toolCalls ?? [] { text += (text.isEmpty ? "" : "\n") + "calls \(call.name) \(call.arguments.prefix(600))" }
             lines.append("\(message.role.uppercased()): \(text)")
         }
@@ -72,7 +94,12 @@ public enum Compaction {
                 \(transcript(older))
                 """),
         ]
-        let reply = try await model.complete(messages: ask, tools: []) { _ in }
+        // One short tool-less call: the summary is at most 400 words, written without thinking.
+        let reply = try await ModelPurpose.$current.withValue("digest") {
+            try await ModelPurpose.$maxTokens.withValue(Compaction.summaryTokens) {
+                try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
+            }
+        }
         let summary = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !summary.isEmpty else { throw MasonError("The model returned no summary, so the conversation was left as it is.") }
         let block = "Summary of the earlier conversation (the original messages are archived):\n\(summary)"

@@ -146,7 +146,7 @@ public struct RunEnding: Codable, Equatable {
         switch code {
         case "model_loop": return RepeatStop.origin + " Send another message to continue, or " + larger
         case "model_stuck": return RepeatStop.origin + " Try rephrasing, or " + larger
-        case "step_limit", "time_limit": return "Send another message to continue from here."
+        case "step_limit", "time_limit": return terminal ? "/continue goes on from here with a fresh budget, or send another message." : "Continue goes on from here with a fresh budget, or send another message."
         case "model_unavailable": return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model."
         default: return nil
         }
@@ -331,31 +331,129 @@ public enum DataHome {
     }
 }
 
-/// Sessions as one JSON file each, written atomically. A session interrupted mid-run is marked so on load; nothing is replayed.
-public final class SessionStore {
+/// What the session list needs of a session, kept in a small index beside the session files (harness-speed.md §9):
+/// the app and the command line read it first and open a session's full file only when it is opened.
+public struct SessionSummary: Codable, Equatable, Identifiable {
+    public var id: UUID
+    public var title: String
+    public var state: String
+    public var updated: Date
+    public var workspace: String
+    public var project: String?
+    public var background: String?
+    /// How many requests the session has; 0 for a new, empty one.
+    public var turns: Int
+    /// The session file's modified time when this entry was made, so an entry another process outdated is read again.
+    public var saved: Double?
+
+    public var listedProject: String { project ?? workspace }
+
+    public init(_ session: Session, saved: Double? = nil) {
+        id = session.id; title = session.title; state = session.state; updated = session.updated; workspace = session.workspace
+        project = session.project; background = session.background; turns = session.turns.count; self.saved = saved
+    }
+}
+
+/// Sessions as one JSON file each, written atomically, and an index of them (sessions.index). A session interrupted
+/// mid-run is marked so on load; nothing is replayed.
+public final class SessionStore: @unchecked Sendable {
     public let folder: URL
-    public private(set) var sessions: [Session] = []
-    let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }()
+    /// The index file: every session's summary.
+    public var indexFile: URL { folder.appendingPathComponent("sessions.index") }
+    /// The sessions, newest first. Reads and writes go through a lock: a run saves from its own task while the window
+    /// or the command line reads. A store opened `lazily` reads every session file the first time this is asked for;
+    /// `summaries` and `session(_:)` do not.
+    public var sessions: [Session] {
+        loadAll()
+        lock.lock(); defer { lock.unlock() }
+        return order.compactMap { loaded[$0.id] }
+    }
+    /// Every session's summary, in the order of `sessions`.
+    public var summaries: [SessionSummary] { lock.lock(); defer { lock.unlock() }; return order }
+    private var order: [SessionSummary] = []
+    private var loaded: [UUID: Session] = [:]
+    private var allLoaded = false
+    private let lock = NSLock()
+    /// Each session's latest save; a queued write that is no longer the latest is skipped (newest wins).
+    private var generations: [UUID: Int] = [:]
+    private var indexPending = false
+    /// One writer, in order: saves during a run are encoded and written here, off the run's own path.
+    private let writer = DispatchQueue(label: "mason.sessions.writer", qos: .utility)
+    // Compact JSON: a session is written after every tool call, and spaces only cost time (harness-speed.md §9).
+    let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e }()
     let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
 
-    public init(home: URL = DataHome.url) throws {
+    /// Opens the store. `lazily` reads the index (and only the session files changed since it was written) instead
+    /// of every session file.
+    public init(home: URL = DataHome.url, lazily: Bool = false) throws {
         folder = home.appendingPathComponent("sessions")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for file in (try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file), var session = try? decoder.decode(Session.self, from: data) else { continue }
-            if session.state == "Running" || session.state == "Awaiting review" {
-                session.state = "Interrupted"
-                session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed."
-                for index in session.activities.indices where session.activities[index].state == .running { session.activities[index].state = .failed }
+        let files = (try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])).filter { $0.pathExtension == "json" }
+        let indexed: [UUID: SessionSummary] = lazily ? Dictionary(((try? decoder.decode([SessionSummary].self, from: Data(contentsOf: indexFile))) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) : [:]
+        var rebuilt = !lazily
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+            if lazily, let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), var entry = indexed[id],
+               let saved = entry.saved, let modified, abs(saved - modified) < 0.001 {
+                if Self.interrupts(entry.state) { entry.state = "Interrupted" }
+                order.append(entry)
+                continue
             }
-            sessions.append(session)
+            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { continue }
+            let adjusted = Self.adjusted(session)
+            loaded[adjusted.id] = adjusted
+            var entry = SessionSummary(session, saved: modified)
+            entry.state = adjusted.state
+            order.append(entry)
+            rebuilt = true
         }
-        sessions.sort { $0.updated > $1.updated }
+        order.sort { $0.updated > $1.updated }
+        allLoaded = !lazily
+        if lazily, indexed.count != order.count { rebuilt = true }
+        if rebuilt { scheduleIndex() }
         // A test proof stopped while the original code was back is put back as Mason starts (docs/design/test-proof.md).
-        TestProof.recoverAll(home: home, workspaces: sessions.map { $0.workspace })
+        TestProof.recoverAll(home: home, workspaces: order.map(\.workspace))
+    }
+
+    static func interrupts(_ state: String) -> Bool { state == "Running" || state == "Awaiting review" }
+
+    /// A session that was running when it was last saved is shown as interrupted; nothing is replayed.
+    static func adjusted(_ session: Session) -> Session {
+        var session = session
+        if interrupts(session.state) {
+            session.state = "Interrupted"
+            session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed."
+            for index in session.activities.indices where session.activities[index].state == .running { session.activities[index].state = .failed }
+        }
+        return session
+    }
+
+    /// Reads every session not read yet (a lazily opened store, asked for all of them).
+    private func loadAll() {
+        lock.lock()
+        if allLoaded { lock.unlock(); return }
+        let missing = order.map(\.id).filter { loaded[$0] == nil }
+        lock.unlock()
+        for id in missing { _ = session(id) }
+        lock.lock(); allLoaded = true; lock.unlock()
+    }
+
+    /// One session, read from its file the first time it is asked for.
+    public func session(_ id: UUID) -> Session? {
+        lock.lock()
+        if let known = loaded[id] { lock.unlock(); return known }
+        lock.unlock()
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        let adjusted = Self.adjusted(session)
+        lock.lock(); defer { lock.unlock() }
+        if let known = loaded[id] { return known }
+        loaded[id] = adjusted
+        return adjusted
     }
 
     public func sessions(in workspace: String) -> [Session] { sessions.filter { $0.workspace == workspace } }
+    /// The summaries of a folder's sessions, newest first, without reading their files.
+    public func summaries(in workspace: String) -> [SessionSummary] { summaries.filter { $0.workspace == workspace } }
 
     public func create(workspace: String, permission: Permission = .reviewEdits) throws -> Session {
         var session = Session(workspace: workspace)
@@ -364,25 +462,95 @@ public final class SessionStore {
         return session
     }
 
+    /// Records the session in memory and returns its save number.
+    private func remember(_ copy: Session) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        loaded[copy.id] = copy
+        var entry = SessionSummary(copy)
+        if let index = order.firstIndex(where: { $0.id == copy.id }) { entry.saved = order[index].saved; order[index] = entry } else { order.insert(entry, at: 0) }
+        let generation = (generations[copy.id] ?? 0) + 1
+        generations[copy.id] = generation
+        return generation
+    }
+    private func isLatest(_ id: UUID, _ generation: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return generations[id] == generation }
+
+    /// Writes a session file and notes its modified time in the index entry. Runs on the writer.
+    private func write(_ data: Data, for id: UUID) throws {
+        let file = folder.appendingPathComponent(id.uuidString + ".json")
+        try data.write(to: file, options: .atomic)
+        let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        lock.lock()
+        if let index = order.firstIndex(where: { $0.id == id }) { order[index].saved = modified }
+        lock.unlock()
+        scheduleIndex()
+    }
+
+    /// Writes the index after the writes queued so far; several saves in a row write it once.
+    private func scheduleIndex() {
+        lock.lock()
+        if indexPending { lock.unlock(); return }
+        indexPending = true
+        lock.unlock()
+        writer.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); let entries = self.order; self.indexPending = false; self.lock.unlock()
+            if let data = try? self.encoder.encode(entries) { try? data.write(to: self.indexFile, options: .atomic) }
+        }
+    }
+
+    /// Saves now: the file is written before this returns, after any queued save of the same session.
     public func save(_ session: Session) throws {
         var copy = session
         copy.updated = Date()
         let data = try encoder.encode(copy)
-        try data.write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
-        if let index = sessions.firstIndex(where: { $0.id == copy.id }) { sessions[index] = copy } else { sessions.insert(copy, at: 0) }
+        let generation = remember(copy)
+        try writer.sync {
+            guard isLatest(copy.id, generation) else { return }
+            try write(data, for: copy.id)
+        }
     }
+
+    /// Saves soon: the session is current in memory at once and written by the store's writer, in order; when several
+    /// saves of a session wait, only the newest is written. `flush()` waits for the writes.
+    public func saveSoon(_ session: Session) {
+        var copy = session
+        copy.updated = Date()
+        let generation = remember(copy)
+        let encoder = encoder
+        writer.async { [weak self] in
+            guard let self, self.isLatest(copy.id, generation), let data = try? encoder.encode(copy) else { return }
+            try? self.write(data, for: copy.id)
+        }
+    }
+
+    /// Waits until every save so far, and the index, is on disk.
+    public func flush() { writer.sync {} }
 
     /// Reads one session again from its file, as another process (a background run) may have saved it since.
     /// Unlike opening the store, a session that is running is left as it is.
     @discardableResult
     public func reload(_ id: UUID) -> Session? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
-        if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index] = session } else { sessions.insert(session, at: 0) }
+        flush()
+        let file = folder.appendingPathComponent(id.uuidString + ".json")
+        guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        lock.lock()
+        loaded[id] = session
+        let entry = SessionSummary(session, saved: modified)
+        if let index = order.firstIndex(where: { $0.id == id }) { order[index] = entry } else { order.insert(entry, at: 0) }
+        lock.unlock()
+        scheduleIndex()
         return session
     }
 
     public func delete(_ id: UUID) throws {
+        lock.lock()
+        loaded[id] = nil
+        order.removeAll { $0.id == id }
+        generations[id] = (generations[id] ?? 0) + 1
+        lock.unlock()
+        flush()
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
-        sessions.removeAll { $0.id == id }
+        scheduleIndex()
     }
 }

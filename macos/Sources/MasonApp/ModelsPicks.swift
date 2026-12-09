@@ -150,8 +150,11 @@ struct ModelsPicks: View {
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Text([item.quantization, inUse ? "in use" : "", job.writesCode ? "" : "reads pictures, can't write code"].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([ModelPrecision.label(item), inUse ? "in use" : "", job.writesCode ? "" : "reads pictures, can't write code"].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(Brand.muted)
+                if let warning = ModelPrecision.of(item)?.warning {
+                    Text(warning).font(.system(size: 11)).foregroundStyle(Brand.caution).lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !job.writesCode {

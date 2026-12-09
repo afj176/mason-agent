@@ -171,24 +171,50 @@ public struct Workspace {
         return (found.sorted(), truncated)
     }
 
+    /// True when the path names a folder of the project ("." is the project itself).
+    public func isFolder(_ relative: String) -> Bool {
+        let named = alias(relative) ?? relative
+        if named == "." || named.isEmpty { return true }
+        guard let url = try? resolve(named) else { return false }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
     /// Case-insensitive text search over the project's UTF-8 files.
     public func search(_ query: String, limit: Int = 100, skip: Int = 0) throws -> [SearchMatch] {
+        try search(query, in: try files(limit: 5000).paths, limit: limit, skip: skip).matches
+    }
+
+    /// Case-insensitive text search over the given files, in order. Binary files (a NUL byte in the first 8 KB) and
+    /// files over 2 MiB are skipped. `from` resumes at a file and line a previous page stopped at, instead of counting
+    /// `skip` matches again; `next` is where this page stopped when it filled up.
+    public func search(_ query: String, in paths: [String], limit: Int = 100, skip: Int = 0, from: (file: Int, line: Int)? = nil) throws -> (matches: [SearchMatch], next: (file: Int, line: Int)?) {
         guard !query.isEmpty, query.count <= 400 else { throw MasonError("Search for 1–400 characters.") }
+        let needle = query.lowercased()
         var matches: [SearchMatch] = []
         var seen = 0
-        for path in try files(limit: 5000).paths {
-            guard let text = try? read(path) else { continue }
+        let first = from?.file ?? 0
+        guard first < paths.count else { return ([], nil) }
+        for index in first..<paths.count {
+            let path = paths[index]
+            guard let url = try? resolve(path), let data = try? Data(contentsOf: url), data.count <= Workspace.maxFileBytes,
+                  !data.prefix(8192).contains(0) else { continue }
+            let text = String(decoding: data, as: UTF8.self)
+            // Most files hold no match: one look at the whole file first.
+            guard text.lowercased().contains(needle) else { continue }
+            let startLine = index == first ? (from?.line ?? 0) : 0
             var number = 0
-            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            for line in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }) {
                 number += 1
-                if line.range(of: query, options: .caseInsensitive) != nil {
+                if number <= startLine { continue }
+                if line.lowercased().contains(needle) {
                     seen += 1
                     if seen <= skip { continue }
                     matches.append(SearchMatch(path: path, line: number, text: String(line.prefix(300))))
-                    if matches.count >= limit { return matches }
+                    if matches.count >= limit { return (matches, (index, number)) }
                 }
             }
         }
-        return matches
+        return (matches, nil)
     }
 }

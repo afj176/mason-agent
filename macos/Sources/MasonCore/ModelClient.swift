@@ -237,6 +237,18 @@ public struct ThinkSplitter {
     }
 }
 
+/// What a model request is for, sent as the `X-Mason-Purpose` header (step, digest, plan, measure, review, test), and
+/// the limits a kind of request carries. Set around a call with `ModelPurpose.$current.withValue("digest") { … }`; an
+/// agent step is the default.
+public enum ModelPurpose {
+    @TaskLocal public static var current: String = "step"
+    /// An output limit for this call only (the compaction summary's 700).
+    @TaskLocal public static var maxTokens: Int? = nil
+    /// Thinking off for this call only, whatever the model's setting.
+    @TaskLocal public static var thinkingOff: Bool = false
+    public static let header = "X-Mason-Purpose"
+}
+
 /// An OpenAI-compatible chat completions client (llama.cpp, LM Studio, Ollama and others) with streaming and native tool calls.
 public final class OpenAIClient: ChatModel {
     /// Extra fields for the request body, set by a caller that wants an output limit or a reasoning level.
@@ -308,11 +320,29 @@ public final class OpenAIClient: ChatModel {
         // What a caller asked for beyond the usual: an output limit, a reasoning level.
         for (name, value) in extraBody { body[name] = value }
         // On for planning only: planning calls think, tool-call steps do not.
-        ModelThinking.apply(thinking, messages: messages, to: &body)
+        ModelThinking.apply(thinking, messages: messages, tools: !tools.isEmpty, to: &body)
+        if let limit = ModelPurpose.maxTokens { body["max_tokens"] = limit }
+        if ModelPurpose.thinkingOff {
+            var kwargs = body["chat_template_kwargs"] as? [String: Any] ?? [:]
+            kwargs["enable_thinking"] = false
+            body["chat_template_kwargs"] = kwargs
+        }
         if !tools.isEmpty {
             body["tools"] = tools.map { ["type": "function", "function": ["name": $0.name, "description": $0.description, "parameters": $0.parameters] as [String: Any]] as [String: Any] }
         }
         return body
+    }
+
+    /// The HTTP request for a chat completion, labelled with what it is for (X-Mason-Purpose).
+    func chatRequest(messages: [ChatMessage], tools: [ToolSpec]) throws -> URLRequest {
+        var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 600
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(ModelPurpose.current, forHTTPHeaderField: ModelPurpose.header)
+        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
+        request.httpBody = try JSONSerialization.data(withJSONObject: requestBody(messages: messages, tools: tools))
+        return request
     }
 
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
@@ -320,13 +350,7 @@ public final class OpenAIClient: ChatModel {
     }
 
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
-        let body = requestBody(messages: messages, tools: tools)
-        var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = 600
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let request = try chatRequest(messages: messages, tools: tools)
         // A server still loading its model answers 503; that is retried for up to two minutes instead of failing.
         let started = Date()
         while true {
@@ -364,6 +388,37 @@ public final class OpenAIClient: ChatModel {
     }
 }
 
+/// The one URLSession model requests share; it hands each task's events to the EventStream that started it.
+final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = StreamRouter()
+    private let lock = NSLock()
+    private var streams: [Int: EventStream] = [:]
+    lazy var session: URLSession = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 600
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }()
+
+    func register(_ task: URLSessionTask, _ stream: EventStream) { lock.lock(); streams[task.taskIdentifier] = stream; lock.unlock() }
+    private func stream(_ task: URLSessionTask, remove: Bool = false) -> EventStream? {
+        lock.lock(); defer { lock.unlock() }
+        return remove ? streams.removeValue(forKey: task.taskIdentifier) : streams[task.taskIdentifier]
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let stream = stream(dataTask) else { completionHandler(.cancel); return }
+        stream.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stream(dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stream(task, remove: true)?.urlSession(session, task: task, didCompleteWithError: error)
+    }
+}
+
 /// One streaming request. A URLSession delegate is used because it behaves the same on macOS and Linux.
 /// URLSession calls the delegate on one serial queue, so the mutable state below is only touched from there;
 /// the continuation and task, shared with the caller, are guarded by the lock.
@@ -381,8 +436,9 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     init(onDelta: @escaping (ModelDelta) -> Void) { self.onDelta = onDelta }
 
     func run(_ request: URLRequest) async throws -> ModelReply {
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        // One URLSession for every model request (its connection to the server is kept), with each task's events
+        // routed to its own stream (harness-speed.md §9).
+        let session = StreamRouter.shared.session
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ModelReply, Error>) in
                 lock.lock()
@@ -390,6 +446,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 let task = session.dataTask(with: request)
                 self.task = task
                 lock.unlock()
+                StreamRouter.shared.register(task, self)
                 if Task.isCancelled { task.cancel() }
                 task.resume()
             }
@@ -407,9 +464,12 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard status == 200 else { if errorBody.count < 4000 { errorBody.append(data) }; return }
         buffer.append(data)
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            buffer.removeSubrange(buffer.startIndex...newline)
+        // Lines are read with an index and the consumed part removed once, not shifted after every line.
+        var start = buffer.startIndex
+        defer { if start > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<start) } }
+        while start < buffer.endIndex, let newline = buffer[start...].firstIndex(of: 0x0A) {
+            let line = String(decoding: buffer[start..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            start = buffer.index(after: newline)
             do { for delta in try assembler.deltas(line: line) { onDelta(delta) } }
             catch { failure = error; dataTask.cancel(); return }
         }

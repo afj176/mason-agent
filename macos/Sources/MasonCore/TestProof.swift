@@ -514,6 +514,7 @@ extension Agent {
     /// run on the change and on the original source with the current tests. In Auto it runs in the sandbox, as the
     /// agent's commands do; in the edit modes it is asked about once, with the commands listed; read-only never.
     func proveWithTests(_ workspace: Workspace, session: inout Session, approved: inout Bool?) async throws -> TestProofResult? {
+        await settleRequestStart()
         guard helperScope == nil, !session.askOnly, session.permission != .readOnly, let start = requestStart else { return nil }
         let auto = session.permission == .auto
         let sandboxed = auto && testsNeedSandbox

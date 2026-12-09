@@ -23,14 +23,53 @@ extension Agent {
     }
 
     /// What read_file and a clipped read say about the rest of a file.
-    static func readRest(from line: Int) -> String { "Read the rest with read_lines start=\(line) count=200." }
+    static func readRest(from line: Int) -> String { "Read the rest with read_file offset=\(line) limit=200." }
+
+    /// A whole number the model sent as a number or as text.
+    static func integer(_ value: Any?) -> Int? {
+        if let number = value as? Int { return number }
+        if let number = value as? Double, number.isFinite { return Int(number) }
+        if let text = value as? String { return Int(text.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    /// read_file with offset and limit: numbered lines of a file of up to 64 MiB. `text` is the whole file when it is
+    /// small enough to keep as what the model saw.
+    static func readPart(_ path: String, offset: Int, limit: Int, workspace: Workspace) throws -> (result: String, text: String?) {
+        guard let data = try workspace.data(path) else { throw MasonError("\(path) does not exist.") }
+        guard data.count <= 64 * 1024 * 1024 else { throw MasonError("\(path) is larger than 64 MiB.") }
+        let text = String(decoding: data, as: UTF8.self)
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: FileTools.isBreak)
+        // The line break that ends the last line does not start another.
+        if lines.count > 1, lines.last?.isEmpty == true { lines.removeLast() }
+        guard offset <= lines.count else { throw MasonError("\(path) has \(lines.count) lines.") }
+        let end = min(lines.count, offset + min(limit, 2000) - 1)
+        var rows: [String] = [], size = 0
+        var last = offset - 1
+        for number in offset...end {
+            let row = "\(number)\t\(lines[number - 1].prefix(2000))"
+            if size + row.count + 1 > readLimit, !rows.isEmpty { break }
+            rows.append(row); size += row.count + 1; last = number
+        }
+        let trailer = "[lines \(offset)–\(last) of \(lines.count)" + (last < lines.count ? ". " + readRest(from: last + 1) : "") + "]"
+        return (rows.joined(separator: "\n") + "\n" + trailer, data.count <= Workspace.maxFileBytes ? text : nil)
+    }
+
+    /// What a write or edit returns: the path, +a −r line counts and the changed region numbered with three lines of
+    /// context, so the model never has to read the file again to see its edit.
+    static func changeResult(_ verb: String, path: String, before: String?, after: String, loose: Bool = false, changes: Int? = nil) -> String {
+        let counts = Diff.counts(before: before, after: after)
+        let head = "\(verb) \(path)" + (changes.map { " with \($0) change\($0 == 1 ? "" : "s")" } ?? "") + " (+\(counts.added) −\(counts.removed))." + (loose ? " " + FileTools.looseNote : "")
+        let region = FileTools.changedRegion(before: before, after: after)
+        return region.isEmpty ? head : head + "\n" + region
+    }
 
     /// The most text read_file returns at once.
     static let readLimit = 60_000
 
     /// A file's text with each line numbered, cut at a whole line when it is long, saying where to read on.
     static func numbered(_ content: String) -> String {
-        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = content.split(omittingEmptySubsequences: false, whereSeparator: FileTools.isBreak)
         var shown: [String] = [], size = 0
         for (index, line) in lines.enumerated() {
             let row = "\(index + 1)\t\(line)"
@@ -67,7 +106,7 @@ extension Agent {
                 caught("escaped_write", "Refused \(activity.subject): its line breaks were escaped twice.", activity: activity.id, session: &session)
             } else if rejectedPath {
                 caught("path", "Rejected \(activity.subject.prefix(120)) and said to use a path inside the project.", activity: activity.id, session: &session)
-            } else if result.contains(Agent.lineNumbersMessage) || (result.contains("old_text ") && (result.contains("was not found in") || result.contains(" places in "))) {
+            } else if result.contains(Agent.lineNumbersMessage) || result.contains("changed on disk since you last saw it") || (result.contains("old_text ") && (result.contains("was not found in") || result.contains(" places in "))) {
                 caught("stale_edit", "The passage to replace in \(activity.subject) did not match the file, so it has to read it again.", activity: activity.id, session: &session)
             }
         }
@@ -111,7 +150,7 @@ extension Agent {
         _ = try? await BrowserCheck.run(workspace, page: page, steps: [], screenshot: picture)
         guard let png = try? Data(contentsOf: picture), !png.isEmpty else { done("The page could not be captured, so it was not looked at."); return nil }
         do {
-            var verdict = try await VisualJudge.ask(judge, request: request, unverified: receipt.unverified, png: png)
+            var verdict = try await ModelPurpose.$current.withValue("review") { try await VisualJudge.ask(judge, request: request, unverified: receipt.unverified, png: png) }
             verdict.judge = judge.name
             done(VisualJudge.describe(verdict), screenshot: picture.path)
             // The judge's own track record: how many pages it looked at and what it said.

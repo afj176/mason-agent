@@ -144,9 +144,15 @@ final class StepOutTests: XCTestCase {
         agent.derivesChecks = false
         await agent.run(&auto, request: "Run it.")
         let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
-        XCTAssertEqual(ran.state, .failed)
-        // Without a sandbox (Linux) Auto refuses the command; with one the command fails inside it. Both say the way out.
-        XCTAssertTrue(ran.result.contains(StepOut.hint), ran.result)
+        if Shell.sandboxAvailable {
+            // Inside the sandbox a nonzero exit is a normal result: exit N first, and nothing the sandbox caused to ask about.
+            XCTAssertEqual(ran.state, .completed)
+            XCTAssertTrue(ran.result.hasPrefix("exit 3"), ran.result)
+        } else {
+            // Without a sandbox Auto refuses the command and says the way out.
+            XCTAssertEqual(ran.state, .failed)
+            XCTAssertTrue(ran.result.contains(StepOut.hint), ran.result)
+        }
     }
 
     func testTheInternetAsksByDefaultTheThinkingStaysAndTheWordsMatch() async throws {

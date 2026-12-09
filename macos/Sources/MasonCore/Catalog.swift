@@ -115,7 +115,7 @@ public enum Catalog {
     /// Asks the model for the offers and checks every one against the request: each name and price must be in it.
     /// Returns nil when the request is not one the component can honestly build.
     public static func extract(_ request: String, model: ChatModel) async -> CatalogSpec? {
-        guard let reply = try? await model.complete(messages: [ChatMessage(role: "system", content: extractPrompt), ChatMessage(role: "user", content: request)], tools: [], onText: { _ in }),
+        guard let reply = try? await ModelPurpose.$current.withValue("plan", operation: { try await model.complete(messages: [ChatMessage(role: "system", content: extractPrompt), ChatMessage(role: "user", content: request)], tools: [], onText: { _ in }) }),
               let answer = object(reply.text), let listed = answer["Items"] as? [[String: Any]], (2...8).contains(listed.count) else { return nil }
         func number(_ value: Any?) -> Int? { (value as? NSNumber).map { Int(($0.doubleValue * 100).rounded()) } }
         var items: [CatalogItem] = []
@@ -192,7 +192,7 @@ public enum Catalog {
     /// The store's name, copy and colours, from the model. Anything missing or malformed falls back to a plain default.
     public static func design(_ request: String, spec: CatalogSpec, model: ChatModel) async -> CatalogDesign {
         let names = spec.items.map(\.name).joined(separator: ", ")
-        guard let reply = try? await model.complete(messages: [ChatMessage(role: "system", content: designPrompt), ChatMessage(role: "user", content: "Brief:\n\(request)\n\nProducts, in order: \(names)")], tools: [], onText: { _ in }),
+        guard let reply = try? await ModelPurpose.$current.withValue("plan", operation: { try await model.complete(messages: [ChatMessage(role: "system", content: designPrompt), ChatMessage(role: "user", content: "Brief:\n\(request)\n\nProducts, in order: \(names)")], tools: [], onText: { _ in }) }),
               let answer = object(reply.text) else { return CatalogDesign() }
         func text(_ key: String, _ limit: Int) -> String { String((answer[key] as? String ?? "").prefix(limit)) }
         // The copy may not state prices: those come only from the checked offers.

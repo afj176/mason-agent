@@ -54,3 +54,104 @@ public enum StepOut {
     /// A sandboxed command's result with the hint added as its own field, kept apart from the command's output.
     public static func withHint(_ result: String) -> String { result + "\n[sandbox: " + hint + "]" }
 }
+
+/// The harness, not the model, notices when the Auto sandbox made a command fail, and asks the user right away, the
+/// way Codex does (docs/design/harness-speed.md §6): run it once outside the sandbox, allow internet, or keep it blocked.
+public enum SandboxBlock: Equatable {
+    case internet(host: String?)
+    case sandbox(line: String)
+
+    static let internetSigns = ["Unable to load the service index", "ENOTFOUND", "EAI_AGAIN", "Failed to establish a new connection",
+                                "Could not resolve host", "Temporary failure in name resolution", "No such host is known", "Network is unreachable",
+                                "nodename nor servname provided", "Name or service not known", "Could not resolve hostname", "getaddrinfo"]
+    static let sandboxSigns = ["Operation not permitted", "Read-only file system", "sandbox-exec", "deny(1)"]
+
+    public static let runOutside = "Run outside the sandbox"
+    public static let allowInternet = "Allow internet for this project"
+    public static let keepBlocked = "Keep blocked"
+    public static let keptNote = "The user kept this blocked."
+
+    /// What a failed sandboxed command's output says about the sandbox, or nil when nothing points at it. A write
+    /// refused inside the project is the project's own business, not the sandbox's.
+    public static func detect(_ output: String, workspace: String) -> SandboxBlock? {
+        let lines = output.split(whereSeparator: \.isNewline).map(String.init)
+        if let line = lines.first(where: { line in internetSigns.contains { line.localizedCaseInsensitiveContains($0) } }) {
+            return .internet(host: host(in: output) ?? host(in: line))
+        }
+        for line in lines where sandboxSigns.contains(where: { line.contains($0) }) || line.contains("Permission denied") {
+            // A path in the line inside the project is not the sandbox's doing.
+            let paths = line.split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "'" || $0 == "\"" }).map(String.init).filter { $0.hasPrefix("/") }
+            if paths.contains(where: { $0 == workspace || $0.hasPrefix(workspace + "/") || $0.hasPrefix("/private" + workspace + "/") }) { continue }
+            if line.contains("Permission denied"), paths.isEmpty { continue }
+            return .sandbox(line: String(line.trimmingCharacters(in: .whitespaces).prefix(200)))
+        }
+        return nil
+    }
+
+    /// The first host a failure names: a URL's host, or the word after "resolve host".
+    static func host(in text: String) -> String? {
+        if let match = Rx.matches(#"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})"#, in: text).first, match.count > 1 { return match[1] }
+        if let match = Rx.matches(#"(?i)(?:resolve host|getaddrinfo ENOTFOUND|getaddrinfo EAI_AGAIN|ENOTFOUND|EAI_AGAIN)[:\s'"]+([A-Za-z0-9.-]+\.[A-Za-z]{2,})"#, in: text).first, match.count > 1 { return match[1] }
+        return nil
+    }
+
+    /// The question: its title, what happened in one line, and the choices. Allow internet is offered only when it
+    /// would change something: for a network failure while the session's commands have no internet.
+    public func question(command: String, internetOff: Bool) -> ApprovalRequest {
+        let shown = command.count > 80 ? String(command.prefix(80)) + "…" : command
+        switch self {
+        case .internet(let host):
+            var request = ApprovalRequest(tool: "sandbox", title: "This needs the internet",
+                                          detail: "`\(shown)` couldn't reach \(host ?? "the internet") from the sandbox.", subject: command)
+            request.choices = internetOff ? [SandboxBlock.runOutside, SandboxBlock.allowInternet, SandboxBlock.keepBlocked] : [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return request
+        case .sandbox(let line):
+            var request = ApprovalRequest(tool: "sandbox", title: "This was blocked by the sandbox",
+                                          detail: "`\(shown)` was blocked by the sandbox: \(line)", subject: command)
+            request.choices = [SandboxBlock.runOutside, SandboxBlock.keepBlocked]
+            return request
+        }
+    }
+}
+
+extension Agent {
+    /// The user's answer to the sandbox question, by the words of the choice; Keep blocked when nobody answers.
+    func askSandbox(_ question: ApprovalRequest, session: inout Session) async -> String {
+        session.state = "Awaiting review"
+        persist(session)
+        defer { session.state = "Running" }
+        if let choose {
+            guard let picked = await choose(question), question.choices.indices.contains(picked) else { return SandboxBlock.keepBlocked }
+            return question.choices[picked]
+        }
+        // Without a chooser the question is a plain approval: allowing runs it outside the sandbox once.
+        return await approve(question) ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
+    }
+
+    /// A sandboxed command that failed: when its output (or the error it could not start with) shows the sandbox
+    /// caused it, the user is asked and the command runs again as they chose. Returns the result to use, whether it
+    /// ran outside the sandbox, and the note for the model; nil when the sandbox was not the cause.
+    func resolveSandboxBlock(_ command: String, output: String, workspace: Workspace, session: inout Session,
+                             onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> (result: CommandResult?, outside: Bool, note: String)? {
+        guard let block = SandboxBlock.detect(output, workspace: workspace.root.path) else { return nil }
+        let internetOff = !NetworkSettings.asks(session, home: home)
+        let picked = await askSandbox(block.question(command: command, internetOff: internetOff), session: &session)
+        try Task.checkCancellation()
+        switch picked {
+        case SandboxBlock.runOutside:
+            emit(.status("Running command outside the sandbox"))
+            let result = try await Shell.run(command, in: workspace, sandboxed: false, onOutput: onOutput)
+            return (result, true, StepOut.receipt("Allowed once"))
+        case SandboxBlock.allowInternet:
+            // The session's commands may now reach the internet; each new host is asked about through the relay.
+            session.network = "ask"
+            network?.stop(); network = nil
+            let through = relay(session)
+            emit(.status("Running sandboxed command"))
+            let result = try await Shell.run(command, in: workspace, sandboxed: true, network: through, onOutput: onOutput)
+            return (result, false, "Internet allowed for this session's commands; each new host asks.")
+        default:
+            return (nil, false, SandboxBlock.keptNote)
+        }
+    }
+}

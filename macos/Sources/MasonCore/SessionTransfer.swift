@@ -74,6 +74,15 @@ public enum SessionTransfer {
 
     /// The session as a file. With `sanitize`, the project's path and likely secrets are removed, and so are the
     /// contents of the files it changed.
+    /// A result without the numbered file lines read and edit results show (12<tab>text): file contents stay home.
+    static func withoutFileLines(_ text: String) -> String {
+        guard text.contains("\t") else { return text }
+        return text.components(separatedBy: "\n").filter { line in
+            guard let tab = line.firstIndex(of: "\t"), tab > line.startIndex else { return true }
+            return !line[..<tab].allSatisfy(\.isNumber)
+        }.joined(separator: "\n")
+    }
+
     public static func export(_ session: Session, sanitize: Bool) throws -> Data {
         var copy = session
         copy.desktop = nil
@@ -84,13 +93,13 @@ public enum SessionTransfer {
             copy.title = clean(copy.title, root: root)
             copy.detail = clean(copy.detail, root: root)
             for index in copy.messages.indices {
-                copy.messages[index].content = clean(copy.messages[index].content, root: root)
+                copy.messages[index].content = clean(withoutFileLines(copy.messages[index].content), root: root)
                 if let calls = copy.messages[index].toolCalls { copy.messages[index].toolCalls = calls.map { ToolCall(id: $0.id, name: $0.name, arguments: clean($0.arguments, root: root)) } }
             }
             if let archived = copy.archived { copy.archived = archived.map { ChatMessage(role: $0.role, content: clean($0.content, root: root), toolCalls: $0.toolCalls, toolCallId: $0.toolCallId) } }
             for index in copy.activities.indices {
                 copy.activities[index].subject = clean(copy.activities[index].subject, root: root)
-                copy.activities[index].result = clean(copy.activities[index].result, root: root)
+                copy.activities[index].result = clean(withoutFileLines(copy.activities[index].result), root: root)
             }
             for index in copy.turns.indices {
                 copy.turns[index].request = clean(copy.turns[index].request, root: root)

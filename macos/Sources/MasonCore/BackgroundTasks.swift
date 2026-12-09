@@ -377,7 +377,7 @@ public enum BackgroundTasks {
                     switch change {
                     case .activityFinished(let activity):
                         // The checks as they stand, once Mason has run them: "2 of 3 checks pass".
-                        let checks = store.sessions.first(where: { $0.id == sessionId })?.turns.last?.checks
+                        let checks = store.session(sessionId)?.turns.last?.checks
                         record.change {
                             $0.step = ($0.step ?? 0) + 1
                             if let checks, checks.waiting != true, !checks.results.isEmpty {

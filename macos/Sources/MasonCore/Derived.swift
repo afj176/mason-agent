@@ -263,7 +263,7 @@ public enum Derived {
         let aboutPages = !pages.isEmpty || workspace.exists("index.html") || Rx.found(#"\.(?:txt|md|csv)\b"#, in: request)
         guard !open.isEmpty, aboutPages, let model else { return plan }
         let listed = plan.units.enumerated().map { "\($0 + 1). \($1)" }.joined(separator: "\n")
-        guard let reply = try? await model.complete(messages: [ChatMessage(role: "system", content: plannerPrompt), ChatMessage(role: "user", content: "Request:\n\(prose(request))\n\nRequirements:\n\(listed)")], tools: [], onText: { _ in }),
+        guard let reply = try? await ModelPurpose.$current.withValue("plan", operation: { try await model.complete(messages: [ChatMessage(role: "system", content: plannerPrompt), ChatMessage(role: "user", content: "Request:\n\(prose(request))\n\nRequirements:\n\(listed)")], tools: [], onText: { _ in }) }),
               let start = reply.text.firstIndex(of: "{"), let end = reply.text.lastIndex(of: "}"), start < end,
               let object = try? JSONSerialization.jsonObject(with: Data(reply.text[start...end].utf8)) as? [String: Any], let proposed = object["checks"] as? [[String: Any]], proposed.count <= 64 else { return plan }
         for item in proposed.prefix(8) {

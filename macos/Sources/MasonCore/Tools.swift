@@ -392,8 +392,7 @@ extension Agent {
         }
         let text: [String: Any] = ["type": "string"]
         var tools = [
-            ToolSpec(name: "read_lines", description: "Read up to 200 numbered lines of a text file from a starting line. Use it for large files instead of read_file.",
-                     parameters: schema(["path": text, "start": ["type": "integer", "minimum": 1], "count": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["path", "start", "count"])),
+            // read_lines is still accepted, but read_file with offset and limit is what is offered (harness-speed.md §3).
             ToolSpec(name: "git_status", description: "Show the Git branch and which files are changed, staged or untracked.", parameters: schema([:], required: [])),
             ToolSpec(name: "delegate_readonly", description: "Ask one question about 1 to 8 named files in a separate context that can only read them. Returns findings, each citing a line and quoting it; Mason checks every quote against the file. Up to 4 times per request. Use it to keep long files out of this conversation.",
                      parameters: schema(["question": text, "paths": ["type": "array", "items": text, "minItems": 1, "maxItems": 8]], required: ["question", "paths"])),
@@ -431,8 +430,8 @@ extension Agent {
                                   parameters: schema(["task": ["type": "string", "minLength": 1, "maxLength": 2000, "description": "What to do and what done looks like."] as [String: Any],
                                                       "files": ["type": "array", "items": text, "minItems": 1, "maxItems": HelperWords.fileLimit, "description": "Project paths the helper may change."] as [String: Any],
                                                       "check": ["type": "string", "maxLength": 500, "description": "Optional: how to verify, such as a page or a command."] as [String: Any]], required: ["task", "files"])))
-            tools.append(ToolSpec(name: "apply_edits", description: "Make several exact replacements in one existing file at once. Each old_text must match exactly once. Nothing is written unless every edit applies.",
-                                  parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
+            tools.append(ToolSpec(name: "apply_edits", description: "Make several replacements in one existing file at once, in order. Each old_text should match once (tried exactly, then ignoring line endings and whitespace); set replace_all on an edit to change every match. Nothing is written unless every edit applies. The result shows the changed lines numbered.",
+                                  parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text, "replace_all": ["type": "boolean"]], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
             tools.append(ToolSpec(name: "start_job", description: "Start a long-running shell command (a server, a watcher, a long test run) and return at once with a job id. Read it with poll_job. Jobs stop when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
             tools.append(ToolSpec(name: "poll_job", description: "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
@@ -482,14 +481,11 @@ extension Agent {
         let sandboxed = session.permission == .auto
         switch call.name {
         case "read_lines":
+            // Kept for saved sessions and models that learned it: read_file with offset and limit does the same.
             guard let path = text("path"), let start = number("start"), let count = number("count"), start >= 1, (1...200).contains(count) else { throw MasonError("read_lines needs a path, a start line of 1 or more, and a count of 1 to 200.") }
-            guard let data = try workspace.data(path) else { throw MasonError("\(path) does not exist.") }
-            guard data.count <= 64 * 1024 * 1024 else { throw MasonError("\(path) is larger than 64 MiB.") }
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
-            guard start <= lines.count else { throw MasonError("\(path) has \(lines.count) lines.") }
-            let end = min(lines.count, start + count - 1)
-            let shown = (start...end).map { "\($0)\t\(lines[$0 - 1].prefix(2000))" }.joined(separator: "\n")
-            return (.completed, shown + "\n[lines \(start)–\(end) of \(lines.count)" + (end < lines.count ? ". " + Agent.readRest(from: end + 1) : "") + "]")
+            let shown = try Agent.readPart(path, offset: start, limit: count, workspace: workspace)
+            if let whole = shown.text { seen[Agent.scopePath(path, workspace: workspace)] = whole }
+            return (.completed, shown.result)
 
         case "repository_map":
             if let query = text("query")?.trimmingCharacters(in: .whitespaces), !query.isEmpty {
@@ -617,15 +613,27 @@ extension Agent {
             guard let path = text("path"), let edits = arguments["edits"] as? [[String: Any]], (1...32).contains(edits.count) else { throw MasonError("apply_edits needs a path and 1 to 32 edits.") }
             guard workspace.exists(path) else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
             let before = try workspace.read(path)
+            let key = Agent.scopePath(path, workspace: workspace)
+            if let saw = seen[key], saw != before {
+                seen[key] = before
+                throw MasonError(FileTools.staleMessage(path: path, current: before, near: (edits.first?["old_text"] as? String)))
+            }
             var after = before
+            var loose = false
+            // Every edit is checked against the text as the edits before it left it; nothing is written unless all apply.
             for (index, edit) in edits.enumerated() {
                 guard let old = edit["old_text"] as? String, let new = edit["new_text"] as? String, !old.isEmpty else { throw MasonError("Edit \(index + 1) needs old_text and new_text.") }
                 if Agent.escapedTwice(path, new) { throw MasonError(Agent.escapedTwiceMessage) }
-                let occurrences = after.components(separatedBy: old).count - 1
-                guard occurrences == 1 else {
-                    throw MasonError("Edit \(index + 1): " + Agent.snippetProblem(old, occurrences: occurrences, path: path) + " Nothing was changed.")
+                let all = (edit["replace_all"] as? Bool) ?? false
+                guard let located = FileTools.locate(old, in: after) else {
+                    seen[key] = before
+                    throw MasonError("Edit \(index + 1): " + FileTools.missMessage(old, path: path, text: after) + "\nNothing was changed.")
                 }
-                after = after.replacingOccurrences(of: old, with: new)
+                guard located.ranges.count == 1 || all else {
+                    throw MasonError("Edit \(index + 1): " + FileTools.manyMessage(located, path: path, text: after) + " Nothing was changed.")
+                }
+                after = FileTools.replacing(located, in: after, with: new, old: old)
+                loose = loose || located.loose
             }
             if session.permission == .reviewEdits {
                 let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
@@ -634,10 +642,10 @@ extension Agent {
                 }
             }
             try workspace.write(path, after)
+            seen[key] = after
             record(path: path, before: before, after: after, session: &session)
-            let counts = Diff.counts(before: before, after: after)
             let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
-            return (.completed, "Edited \(path) with \(edits.count) change\(edits.count == 1 ? "" : "s") (+\(counts.added) −\(counts.removed))." + said)
+            return (.completed, Agent.changeResult("Edited", path: path, before: before, after: after, loose: loose, changes: edits.count) + said)
 
         case "start_job", "run_workflow", "run_command", "start_terminal":
             if readOnly { throw MasonError(AccessLevel.planCommand) }
@@ -680,21 +688,37 @@ extension Agent {
             }
             emit(.status(call.name == "run_command" ? "Running the command" : "Running the workflow"))
             let before = Snapshot.capture(workspace, previous: snapshot)
-            let result: CommandResult
+            var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
+            var sandboxNote: String?, ranOutside = false
             do { result = try await Shell.run(command, in: workspace, sandboxed: confined, network: through) }
             catch {
-                _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-                // A program the sandbox refuses tells the model the way out.
-                if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
-                throw error
+                // A program the sandbox refuses to start: Mason asks the user what to do (§6).
+                guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    // Without a sandbox on this computer Auto refuses the command; the model hears the way out.
+                    if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                    throw error
+                }
+                let answer = try await resolveSandboxBlock(command, output: "sandbox-exec: " + refused.description, workspace: workspace, session: &session)
+                guard let answer, let rerun = answer.result else {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    throw MasonError(refused.description + (answer.map { " " + $0.note } ?? ""))
+                }
+                result = rerun; ranOutside = answer.outside; sandboxNote = answer.note
+            }
+            // A failure the sandbox caused is put to the user at once, instead of to the model.
+            if confined, sandboxNote == nil, result.exitCode != 0 || result.timedOut,
+               let answer = try await resolveSandboxBlock(command, output: result.output, workspace: workspace, session: &session) {
+                if let rerun = answer.result { result = rerun; ranOutside = answer.outside }
+                sandboxNote = answer.note
             }
             let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
             var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard) + (changed.isEmpty ? "" : "\n[Files changed by this \(call.name == "run_command" ? "command" : "workflow"): " + changed.prefix(12).joined(separator: ", ") + "]")
-            // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
-            if confined, call.name == "run_command", result.exitCode != 0 { output = StepOut.withHint(output) }
+            if let sandboxNote { output += ranOutside ? "\n[" + sandboxNote + "]" : "\n" + sandboxNote }
             if outside { output += "\n[" + StepOut.receipt() + "]" }
-            return (result.exitCode == 0 && !result.timedOut ? .completed : .failed, output)
+            // A nonzero exit is a normal result the model reads (exit N first); only a timeout is a broken step.
+            return (result.timedOut ? .failed : .completed, output)
 
         case "poll_job", "stop_job", "terminal_status", "terminal_stop":
             guard let id = text("id") else { throw MasonError("\(call.name) needs the id.") }

@@ -131,26 +131,52 @@ public enum ModelLibrary {
         return folders
     }
 
+    /// What a file was found to be, by its path, size and modified time, so a scan does not work it out again.
+    private static let scanLock = NSLock()
+    private static var scanned: [String: LocalModel] = [:]
+    private static func remembered(_ key: String, _ make: () -> LocalModel?) -> LocalModel? {
+        scanLock.lock()
+        if let known = scanned[key] { scanLock.unlock(); return known }
+        scanLock.unlock()
+        guard let made = make() else { return nil }
+        scanLock.lock(); scanned[key] = made; scanLock.unlock()
+        return made
+    }
+    static func fileKey(_ path: String, _ attributes: [FileAttributeKey: Any]?) -> String {
+        "\(path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+
+    /// The models in the folders: one walk of each folder finds GGUF files and Transformers folders, and a file seen
+    /// before with the same size and modified time is not looked at again (harness-speed.md §9).
     public static func scan(_ folders: [(name: String, url: URL)] = commonFolders(), limit: Int = 400) -> [LocalModel] {
         var found: [String: LocalModel] = [:]
         for (name, root) in folders where FileManager.default.fileExists(atPath: root.path) {
             guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsPackageDescendants]) else { continue }
-            for case let file as URL in walker where file.pathExtension.lowercased() == "gguf" {
-                // The Hugging Face cache stores files as links to blobs; follow them to the real size and identity.
-                let real = file.resolvingSymlinksInPath()
-                guard let size = (try? FileManager.default.attributesOfItem(atPath: real.path))?[.size] as? NSNumber, size.int64Value > 1_000_000 else { continue }
-                // Parts 2…n of a split model belong to part 1, which is listed with the size of all its parts.
-                if file.lastPathComponent.range(of: #"-(?!00001)\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) != nil { continue }
-                let parts = ModelMemory.parts(of: file)
-                let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
-                found[real.path] = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
-                if found.count >= limit { break }
-            }
-            // Folders of Transformers weights: a config, a tokenizer and safetensors files.
-            guard let folders = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsPackageDescendants]) else { continue }
-            for case let file as URL in folders where file.lastPathComponent == "config.json" && found.count < limit {
-                let folder = file.deletingLastPathComponent()
-                if TransformersRuntime.isModelFolder(folder) { found[folder.resolvingSymlinksInPath().path] = TransformersRuntime.describe(folder, source: name) }
+            for case let file as URL in walker where found.count < limit {
+                if file.pathExtension.lowercased() == "gguf" {
+                    // Parts 2…n of a split model belong to part 1, which is listed with the size of all its parts.
+                    if file.lastPathComponent.range(of: #"-(?!00001)\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) != nil { continue }
+                    // The Hugging Face cache stores files as links to blobs; follow them to the real size and identity.
+                    let real = file.resolvingSymlinksInPath()
+                    let attributes = try? FileManager.default.attributesOfItem(atPath: real.path)
+                    guard let size = attributes?[.size] as? NSNumber, size.int64Value > 1_000_000 else { continue }
+                    let model = remembered(fileKey(file.path, attributes) + "|" + name) {
+                        let parts = ModelMemory.parts(of: file)
+                        let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
+                        return LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
+                    }
+                    if let model { found[real.path] = model }
+                } else if file.lastPathComponent == "config.json" {
+                    // Folders of Transformers weights: a config, a tokenizer and safetensors files.
+                    let folder = file.deletingLastPathComponent()
+                    let attributes = try? FileManager.default.attributesOfItem(atPath: file.resolvingSymlinksInPath().path)
+                    // The folder's own time changes as weight files arrive, so a download in progress is looked at again.
+                    let folderAttributes = try? FileManager.default.attributesOfItem(atPath: folder.resolvingSymlinksInPath().path)
+                    let model = remembered(fileKey(folder.path, attributes) + "|" + fileKey("", folderAttributes) + "|" + name) {
+                        TransformersRuntime.isModelFolder(folder) ? TransformersRuntime.describe(folder, source: name) : nil
+                    }
+                    if let model { found[folder.resolvingSymlinksInPath().path] = model }
+                }
             }
         }
         // Files the user removed from the library stay on disk and are not listed.
@@ -165,11 +191,24 @@ public enum MemoryFit {
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
-    /// The largest context, up to 32K, that leaves room: each 8K of context is counted as roughly 0.5 GiB.
+    /// The largest context, up to 128K, that leaves room when the file's metadata says nothing better: each 8K of
+    /// context is counted as roughly 0.5 GiB.
     public static func context(weights: Int64) -> Int {
         let spare = budgetBytes - neededBytes(weights: weights)
-        for context in [32768, 16384, 8192] where spare >= Int64(context / 8192 - 1) * 536_870_912 { return context }
+        for context in [131072, 65536, 32768, 16384, 8192] where spare >= Int64(context / 8192 - 1) * 536_870_912 { return context }
         return 4096
+    }
+
+    /// The context a model starts with when the user chose none (harness-speed.md §4): the largest ladder step that
+    /// likely fits, up to the model's declared maximum and at most 131,072, as the Library, picker and CLI suggest.
+    public static func defaultContext(_ model: LocalModel, cpuOnly: Bool = false) -> Int {
+        if model.transformers { return 8192 }
+        let profile = ModelMemory.read(model)
+        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 131072) }
+        let record = ModelRecords.record(ModelRecords.key(file: model.path))
+        let steps = ModelMemory.allSteps(profile)
+        if let agent = ContextAdvice.suggest(steps, profile: profile, memory: MemoryReading.unified(), record: record) { return agent }
+        return ModelMemory.recommend(profile, memory: MemoryReading.unified()).context
     }
 }
 
@@ -254,7 +293,7 @@ public final class ModelServer {
     /// `thinking` nil starts the model the way it was last set (model-thinking.json); a mode given is saved for it.
     public static func start(_ model: LocalModel, runtime: String, context: Int? = nil, cpuOnly: Bool = false, thinking chosen: ModelThinking? = nil, stage: @escaping (ModelStartStage) -> Void = { _ in },
                              progress: @escaping (String) -> Void) async throws -> ModelServer {
-        let key = ModelRecords.key(file: model.path), size = context ?? (model.transformers ? 8192 : MemoryFit.context(weights: model.bytes))
+        let key = ModelRecords.key(file: model.path), size = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         if let chosen { try? ModelThinking.save(chosen, file: model.path) }
         let thinking = chosen ?? ModelThinking.saved(file: model.path)
         do {
@@ -285,7 +324,7 @@ public final class ModelServer {
         // A build that does not know the model's architecture is not started at all.
         try RuntimeGate.require(model, runtime: runtime)
         guard let port = await freePort() else { throw MasonError("Ports 18310–18329 on this computer are all in use.") }
-        let tokens = context ?? MemoryFit.context(weights: model.bytes)
+        let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         let alias = "mason-" + UUID().uuidString.prefix(8).lowercased()
         let folder = DataHome.url.appendingPathComponent("model-servers")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -302,6 +341,7 @@ public final class ModelServer {
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         var arguments = ["-c", watcher, "mason-model", runFile.path, log.path, runtime, "-m", model.path, "--host", "127.0.0.1", "--port", String(port), "--alias", alias, "-c", String(tokens), "--jinja", "-ngl", cpuOnly ? "0" : "999"]
         arguments += serverThinkingArguments(thinking)
+        arguments += batchArguments(cpuOnly: cpuOnly)
         if model.role == .vision, let projector = (try? FileManager.default.contentsOfDirectory(atPath: URL(fileURLWithPath: model.path).deletingLastPathComponent().path))?.first(where: { $0.lowercased().hasPrefix("mmproj") && $0.hasSuffix(".gguf") }) {
             arguments += ["--mmproj", URL(fileURLWithPath: model.path).deletingLastPathComponent().appendingPathComponent(projector).path]
         }
@@ -313,9 +353,12 @@ public final class ModelServer {
         let server = ModelServer(model: model, endpoint: ModelEndpoint(url: "http://127.0.0.1:\(port)/", model: alias), context: tokens, log: log, runFile: runFile, process: process)
         let managed = LlamaRuntime.isManaged(runtime), stoppedWord = "llama-server stopped"
         do {
-            try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(300), interval: 0.7,
+            // Readiness is asked every 75 ms, so a loaded model is in use at once; the log's last line (the load
+            // percent) is read only about every 0.75 s, and the whole tail only when the server stopped.
+            var ticks = 0
+            try await ModelReadiness.wait(server.endpoint, deadline: Date().addingTimeInterval(300), interval: ModelReadiness.pollInterval,
                                           stopped: { process.isRunning ? nil : stoppedWord },
-                                          stage: stage, tick: { progress(lastLines(of: log, count: 1)) })
+                                          stage: stage, tick: { ticks += 1; if ticks % 10 == 1 { progress(lastLines(of: log, count: 1)) } })
         } catch is CancellationError {
             server.stop()
             throw CancellationError()
@@ -333,6 +376,14 @@ public final class ModelServer {
         stage(.ready)
         return server
     }
+
+    /// Prompt batches (docs/design/harness-speed.md §4): 2,048 tokens a batch, 1,024 a micro-batch on the GPU and 512 on
+    /// the CPU, so a long prompt is read in large steps; and --cache-reuse 256, so a prompt that differs only in a moved
+    /// chunk reuses the server's cache. The memory estimate counts the larger compute buffer (ModelMemory.batchBytes).
+    public static func batchArguments(cpuOnly: Bool) -> [String] {
+        ["-b", "2048", "-ub", String(microBatch(cpuOnly: cpuOnly)), "--cache-reuse", "256"]
+    }
+    public static func microBatch(cpuOnly: Bool) -> Int { cpuOnly ? 512 : 1024 }
 
     /// The llama-server arguments for a thinking mode. Off gives the model no thinking budget. On and On for planning
     /// only leave thinking available; planning only turns it off per request on tool-call steps (ModelThinking.apply).
@@ -404,6 +455,8 @@ public enum LocalServers {
             for (index, server) in ports.enumerated() {
                 group.addTask {
                     let url = "http://127.0.0.1:\(server.port)/"
+                    // A closed port is skipped before any HTTP request.
+                    guard PortCheck.listening(server.port) else { return [] }
                     return (await OpenAIClient.models(at: url, timeout: 0.8) ?? []).prefix(8).map { (index, server.name, ModelEndpoint(url: url, model: $0)) }
                 }
             }
@@ -425,6 +478,8 @@ public struct Preferences: Codable {
     public var python: String?
     /// The llama-server the user chose over Mason's own (`/models runtime PATH`, or Choose on the Models page).
     public var llamaServer: String?
+    /// The steps a request may take before it pauses, 1–500; nil is the default of 200 (Agent.actionLimit).
+    public var stepLimit: Int?
 
     static var file: URL { DataHome.url.appendingPathComponent("preferences.json") }
     public static func load() -> Preferences {

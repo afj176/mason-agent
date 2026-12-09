@@ -115,13 +115,13 @@ final class ModelAbilitiesTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Read")
         let result = model.seen[1].last!.content
         let shown = result.split(separator: "\n").count - 1
-        XCTAssertTrue(result.hasSuffix("[Lines 1–\(shown) of 4000 shown. Read the rest with read_lines start=\(shown + 1) count=200.]"), String(result.suffix(120)))
+        XCTAssertTrue(result.hasSuffix("[Lines 1–\(shown) of 4000 shown. Read the rest with read_file offset=\(shown + 1) limit=200.]"), String(result.suffix(120)))
         XCTAssertFalse(result.contains("[File clipped.]"))
         try Data(repeating: UInt8(ascii: "a"), count: Workspace.maxFileBytes + 10).write(to: folder.appendingPathComponent("huge.txt"))
         var (store2, session2) = try self.session(.reviewEdits)
         let again = ScriptedModel([call("read_file", ["path": "huge.txt"]), ModelReply(text: "Done.")])
         await Agent(store: store2, model: again, approve: { _ in true }, emit: { _ in }).run(&session2, request: "Read")
-        XCTAssertEqual(again.seen[1].last!.content, "Error: huge.txt is larger than 2 MiB. Read the rest with read_lines start=1 count=200.")
+        XCTAssertEqual(again.seen[1].last!.content, "Error: huge.txt is larger than 2 MiB. Read the rest with read_file offset=1 limit=200.")
     }
 
     func testCheckPageDescriptionListsHeadingAndCanvasSteps() throws {
@@ -211,7 +211,7 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertEqual(record.tools["read"]?.ok, 1)
         XCTAssertEqual(record.tools["edit"]?.ok, 1)
         XCTAssertEqual(record.tools["edit"]?.failed, 1)
-        XCTAssertEqual(record.tools["command"]?.failed, 1)
+        XCTAssertEqual(record.tools["command"]?.ok, 1, "a nonzero exit is a normal result")
         XCTAssertEqual(record.caught["stale_edit"], 1)
         XCTAssertEqual(record.contexts["32768"]?.runs, 1)
         XCTAssertEqual(record.contexts["32768"]?.peakPromptTokens, 2100)
@@ -253,7 +253,9 @@ final class ModelAbilitiesTests: XCTestCase {
         let profile = ModelMemoryProfile(weightBytes: 4 * ModelMemory.gib, kvBytesPerToken: 57344, workspaceBytes: 0.75 * ModelMemory.gib, maxContext: 131072)
         let roomy = MemoryReading(freeBytes: 40 * ModelMemory.gib, totalBytes: 64 * ModelMemory.gib, label: "Unified memory")
         let sizes = [4096, 8192, 16384, 32768, 65536, 131072]
-        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 32768, "32K when it fits")
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 131072, "the largest that fits, up to 128K (harness-speed.md 4)")
+        var longer = profile; longer.maxContext = 262144
+        XCTAssertEqual(ContextAdvice.suggest(sizes + [262144], profile: longer, memory: MemoryReading(freeBytes: 400 * ModelMemory.gib, totalBytes: 512 * ModelMemory.gib, label: "Unified memory"), record: nil), 131072, "never more than 131,072 by itself")
         let tight = MemoryReading(freeBytes: 8.2 * ModelMemory.gib, totalBytes: 16 * ModelMemory.gib, label: "Unified memory")
         XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tight, record: nil), 16384, "else the largest of 16K or more that fits")
         let tiny = MemoryReading(freeBytes: 5.6 * ModelMemory.gib, totalBytes: 8 * ModelMemory.gib, label: "Unified memory")

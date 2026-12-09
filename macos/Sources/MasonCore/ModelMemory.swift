@@ -24,6 +24,8 @@ public struct ModelMemoryProfile: Equatable {
     public var parameterCount: Double? = nil
     /// The chat template in tokenizer.chat_template, read up to 256 KiB, when the file has one.
     public var chatTemplate: String? = nil
+    /// The GGUF general.file_type (llama.cpp's quantisation of the file), when the file has it.
+    public var fileType: Int? = nil
 
     public init(weightBytes: Double, kvBytesPerToken: Double, workspaceBytes: Double, workspacePerToken: Double = 0, maxContext: Int, contextDeclared: Bool = true,
                 unknownReason: String? = nil, architecture: String = "", basis: String = "", sizeLabel: String = "") {
@@ -179,10 +181,17 @@ public enum ModelMemory {
         return FitAssessment(state: state, tokens: tokens, lowGiB: low, highGiB: high, weightsGiB: weights, freeGiB: free, spareGiB: spare, lowerBound: false)
     }
 
-    /// The context and device to start with: the largest step up to 32K that likely fits, else the CPU when even a
+    /// The compute buffer for prompt micro-batches (ModelServer.batchArguments): about 512 KiB a token of the
+    /// micro-batch, so 0.5 GiB at the GPU's 1,024.
+    public static func batchBytes(microBatch: Int = 1024) -> Double { Double(microBatch) * 512 * 1024 }
+
+    /// The most context Mason suggests by itself (harness-speed.md §4); the user may choose more.
+    public static let suggestionCap = 131072
+
+    /// The context and device to start with: the largest step up to 128K that likely fits, else the CPU when even a
     /// small context is tight, else a 2K starting point whose fit is checked when it starts.
     public static func recommend(_ profile: ModelMemoryProfile, memory: MemoryReading?) -> ContextRecommendation {
-        let cap = max(64, min(profile.capacity, 32768))
+        let cap = max(64, min(profile.capacity, suggestionCap))
         for step in allSteps(profile).filter({ $0 <= cap }).reversed() where assess(profile, memory: memory, context: step).state == .likelyFits {
             return ContextRecommendation(gpu: true, context: step, text: "Suggested: \(label(step)) on GPU · largest likely fit")
         }
@@ -275,8 +284,19 @@ public enum ModelMemory {
     /// The memory profile of a model file or folder. Problems become an unknown estimate, never an error.
     public static func read(_ model: LocalModel) -> ModelMemoryProfile {
         if model.transformers { return readSafetensors(URL(fileURLWithPath: model.path)) }
-        return readGguf(URL(fileURLWithPath: model.path))
+        // Each GGUF header is parsed once per file version (path, size, modified time) and kept (harness-speed.md §9).
+        let url = URL(fileURLWithPath: model.path)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+        let key = "\(model.path)|\((attributes?[.size] as? NSNumber)?.int64Value ?? -1)|\((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        profileLock.lock()
+        if let known = profiles[key] { profileLock.unlock(); return known }
+        profileLock.unlock()
+        let profile = readGguf(url)
+        profileLock.lock(); profiles[key] = profile; profileLock.unlock()
+        return profile
     }
+    private static let profileLock = NSLock()
+    private static var profiles: [String: ModelMemoryProfile] = [:]
 
     static func unknown(_ why: String, weights: Double = 0, maxContext: Int = 4096, declared: Bool = false, architecture: String = "", sizeLabel: String = "") -> ModelMemoryProfile {
         ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: 0, workspaceBytes: 0, maxContext: maxContext, contextDeclared: declared, unknownReason: why, architecture: architecture, sizeLabel: sizeLabel)
@@ -401,7 +421,7 @@ public enum ModelMemory {
             let key = try text(keep: true)
             let type = try reader.u32()
             templateNext = key == "tokenizer.chat_template"
-            let keep = key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "tokenizer.chat_template" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
+            let keep = key == "general.architecture" || key == "general.size_label" || key == "general.parameter_count" || key == "general.file_type" || key == "tokenizer.chat_template" || key.hasSuffix(".block_count") || key.hasSuffix(".embedding_length")
                 || key.contains(".attention.head_count") || key.hasSuffix(".attention.key_length") || key.hasSuffix(".attention.value_length")
                 || key.hasSuffix(".context_length") || key.contains(".ssm.") || key.hasSuffix(".full_attention_interval")
                 || key.hasSuffix(".nextn_predict_layers") || key.hasSuffix(".attention.recurrent_layers")
@@ -414,6 +434,8 @@ public enum ModelMemory {
 
         var architecture = "", sizeLabel = ""
         var parameterCount: Double?
+        var fileType: Int?
+        if case .number(let kind)? = values["general.file_type"], kind.isFinite, kind >= 0, kind < 1000 { fileType = Int(kind) }
         if case .number(let count)? = values["general.parameter_count"], count.isFinite, count > 0 { parameterCount = count }
         if case .text(let name)? = values["general.architecture"] { architecture = name }
         if case .text(let name)? = values["general.size_label"] { sizeLabel = name }
@@ -426,6 +448,7 @@ public enum ModelMemory {
             var profile = unknown(why, weights: weights, maxContext: capacity, declared: declared, architecture: architecture, sizeLabel: sizeLabel)
             profile.parameterCount = parameterCount
             profile.chatTemplate = chatTemplate
+            profile.fileType = fileType
             return profile
         }
         guard architectures.contains(architecture) else { return unavailable(unsupportedArchitecture) }
@@ -450,19 +473,21 @@ public enum ModelMemory {
             }
             let attention = (trunk / interval).rounded(.down), recurrent = trunk - attention
             let stateBytes = recurrent * (state * inner + (kernel - 1) * (inner + 2 * groups * state)) * 4 * 2
-            var hybrid = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + stateBytes,
+            var hybrid = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: (attention + mtp) * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes() + stateBytes,
                                       maxContext: capacity, contextDeclared: declared, architecture: architecture,
                                       basis: "Qwen hybrid: \(Int(attention)) full-attention + \(Int(recurrent)) recurrent layers; \(Int(mtp)) optional prediction blocks budgeted conservatively. FP16 KV + two FP32 recurrent-state allowances; one slot, no speculative decoding",
                                       sizeLabel: sizeLabel)
             hybrid.parameterCount = parameterCount
             hybrid.chatTemplate = chatTemplate
+            hybrid.fileType = fileType
             return hybrid
         }
-        var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75,
+        var profile = ModelMemoryProfile(weightBytes: weights, kvBytesPerToken: layers * kvHeads * (keyLength + valueLength) * 2, workspaceBytes: gib * 0.75 + batchBytes(),
                                          maxContext: capacity, contextDeclared: declared, architecture: architecture,
-                                         basis: "GGUF file size, FP16 KV cache and bounded prompt batching", sizeLabel: sizeLabel)
+                                         basis: "GGUF file size, FP16 KV cache and prompt batches of 2,048 tokens (1,024 at a time on the GPU)", sizeLabel: sizeLabel)
         profile.parameterCount = parameterCount
         profile.chatTemplate = chatTemplate
+        profile.fileType = fileType
         return profile
     }
 

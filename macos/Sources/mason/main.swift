@@ -48,6 +48,10 @@ final class RunFeed: @unchecked Sendable {
     func takeStarted() -> [String] { lock.lock(); defer { started = []; lock.unlock() }; return started }
     func ask(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Bool, Never>) { lock.lock(); asking = (request, continuation); lock.unlock() }
     func takeApproval() -> (ApprovalRequest, CheckedContinuation<Bool, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
+    /// A question with named answers (the sandbox question, harness-speed.md §6), answered with the choice's index.
+    private var choosing: (ApprovalRequest, CheckedContinuation<Int?, Never>)?
+    func choose(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Int?, Never>) { lock.lock(); choosing = (request, continuation); lock.unlock() }
+    func takeChoice() -> (ApprovalRequest, CheckedContinuation<Int?, Never>)? { lock.lock(); defer { choosing = nil; lock.unlock() }; return choosing }
 }
 
 final class CLI {
@@ -127,14 +131,15 @@ final class CLI {
             }
             guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
             let workspace = try Workspace(path: values["workspace"] ?? FileManager.default.currentDirectoryPath)
-            let store = try SessionStore()
-            let mine = store.sessions(in: workspace.root.path)
+            // The index is read first; only the session in use is read from its file (harness-speed.md §9).
+            let store = try SessionStore(lazily: true)
+            let mine = store.summaries(in: workspace.root.path)
             var session: Session
             if flags.contains("resume") {
-                guard let latest = mine.first(where: { !$0.turns.isEmpty }) else { throw MasonError("No saved session to resume in this folder.") }
+                guard let latest = mine.first(where: { $0.turns > 0 }).flatMap({ store.session($0.id) }) else { throw MasonError("No saved session to resume in this folder.") }
                 session = latest
             } else {
-                if let empty = mine.first(where: { $0.turns.isEmpty && $0.background == nil }) { session = empty }
+                if let empty = mine.first(where: { $0.turns == 0 && $0.background == nil }).flatMap({ store.session($0.id) }) { session = empty }
                 else {
                     session = try store.create(workspace: workspace.root.path)
                     ChangesDefaults.load().apply(to: &session)
@@ -150,6 +155,7 @@ final class CLI {
             }
             await cli.loop(resumed: flags.contains("resume"))
             cli.server?.stop()
+            await KeptLanguageServers.stop()
             return 0
         } catch {
             FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
@@ -455,6 +461,7 @@ final class CLI {
         let firstActivity = session.activities.count, turnsBefore = session.turns.count
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
+        agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
         let task = Task { var working = box.value; await agent.run(&working, request: input); box.value = working; feed.done = true }
         current.value = task
         Term.line()
@@ -469,6 +476,7 @@ final class CLI {
             for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request)); Term.cursor(false); continue }
+            if let (request, answer) = feed.takeChoice() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: choose(request)); Term.cursor(false); continue }
             // A tenth of a second for a key; input that is not a terminal is not read while the run goes.
             guard Term.interactive else { usleep(50_000); continue }
             if let key = Term.key() {
@@ -727,6 +735,30 @@ final class CLI {
         }
     }
 
+    /// A question with named answers, such as "This needs the internet": the choices are numbered and a number (or
+    /// Esc for the last, which keeps things as they are) picks one.
+    func choose(_ request: ApprovalRequest) -> Int? {
+        let bar = Term.paint(Term.yellow, "  ▌ ")
+        Term.line()
+        for (index, line) in request.title.split(separator: "\n").prefix(6).enumerated() {
+            Term.line(bar + (index == 0 ? Term.paint(Term.bold, String(line)) : Term.clip(String(line), Term.width - 6)))
+        }
+        for line in request.detail.split(separator: "\n").prefix(12) { Term.line(bar + Term.paint(Term.dim, Term.clip(String(line), Term.width - 6))) }
+        guard Term.interactive, !request.choices.isEmpty else { Term.line(bar + "Kept blocked: there is no terminal to ask."); return nil }
+        Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1)") + " " + $0.element }.joined(separator: "   ") + "  › ")
+        Term.drainKeys()
+        while true {
+            if current.value?.isCancelled == true { Term.line("cancelled"); return nil }
+            guard let key = Term.key() else { continue }
+            if key == 3 || key == 27 { Term.line(request.choices.last ?? ""); return request.choices.count - 1 }
+            if key >= 49, Int(key) - 49 < request.choices.count {
+                let picked = Int(key) - 49
+                Term.line(request.choices[picked])
+                return picked
+            }
+        }
+    }
+
     /// Opens a file in $VISUAL or $EDITOR, when one is set, and waits for it to close.
     func openInEditor(_ path: String) {
         let environment = ProcessInfo.processInfo.environment
@@ -790,7 +822,7 @@ final class CLI {
             // Background runs' sessions were saved by their workers: read them, and list them under this project.
             let runs = BackgroundTasks.all(workspace: workspace, home: home)
             for run in runs { if let id = run.status.session.flatMap(UUID.init(uuidString:)) { store.reload(id) } }
-            let mine = store.sessions.filter { $0.listedProject == workspace.root.path }.filter { !$0.turns.isEmpty || $0.id == session.id }.prefix(20).map { $0 }
+            let mine = store.summaries.filter { $0.listedProject == workspace.root.path }.filter { $0.turns > 0 || $0.id == session.id }.prefix(20).map { $0 }
             let words = rest.split(separator: " ").map(String.init)
             if words.first?.lowercased() == "delete" {
                 guard words.count == 2, let number = Int(words[1]), number >= 1, number <= mine.count else { throw MasonError("Use /sessions delete NUMBER. /sessions lists them.") }
@@ -812,7 +844,8 @@ final class CLI {
                 if let id = mine[number - 1].background, let run = runs.first(where: { $0.task.id == id }), run.status.active {
                     throw MasonError("That background run is still working. /bg open shows what it has done; continue it when it is done.")
                 }
-                session = mine[number - 1]
+                guard let opened = store.session(mine[number - 1].id) else { throw MasonError("That session's file could not be read.") }
+                session = opened
                 Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
                 Term.line()
@@ -821,6 +854,17 @@ final class CLI {
                 }
                 Term.line(Term.paint(Term.dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."))
             }
+        case "/continue":
+            // A request paused at its step or time limit goes on with a fresh budget (harness-speed.md §8).
+            if Agent.continuable(session) { await send("/continue") }
+            else { Term.line(Term.paint(Term.dim, "  Nothing to continue: the last request was not paused at its step or time limit.")) }
+        case "/steps":
+            if rest.isEmpty {
+                Term.line(Term.paint(Term.dim, "  A request pauses after \(Agent.savedStepLimit()) steps; /continue goes on. /steps N sets it (\(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound))."))
+            } else if let number = Int(rest), Agent.stepRange.contains(number) {
+                Agent.saveStepLimit(number)
+                Term.line(Term.paint(Term.dim, "  Requests now pause after \(number) steps."))
+            } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound).")) }
         case "/ask":
             // Plan: the old /ask.
             setLevel(.plan)
@@ -1178,6 +1222,8 @@ final class CLI {
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
+            ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
+            ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
             ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),
             ("/agent new NAME", "Make .mason/agents/NAME.md and open it"),
@@ -1474,7 +1520,7 @@ final class CLI {
     /// A model that is already answering: the one used last, else the first local server found. It counts only once its
     /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
     func findRunningModel() async {
-        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
+        if let last = Preferences.load().lastEndpoint, PortCheck.mayAnswer(last.url), let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
         if let first = await LocalServers.detect().first, await ready(first.endpoint) {
             use(first.endpoint, name: first.endpoint.model + " (\(first.name))")
             // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
@@ -1485,7 +1531,8 @@ final class CLI {
     /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
     func ready(_ endpoint: ModelEndpoint) async -> Bool {
         if await ModelReadiness.health(endpoint) == .loading { Term.line(Term.paint(Term.dim, "  Waiting for \(endpoint.model) to finish loading…")) }
-        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true); return true } catch { return false }
+        // An adopted server is asked /health only: it already answers, so no warm-up reply is needed.
+        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true, warm: false, interval: ModelReadiness.pollInterval); return true } catch { return false }
     }
 
     /// /models runtime: install the newest llama.cpp (and offer to reload a running model on it); /models runtime PATH
@@ -1773,14 +1820,14 @@ final class CLI {
     func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?) -> (context: Int, cpu: Bool)? {
         let steps = ModelMemory.ladder(profile), suggestion = ModelMemory.recommend(profile, memory: memory)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
-        // The agent's own rule: 32K when it fits, else the largest size of 16K or more that fits.
+        // The agent's own rule: the largest size of 16K or more that fits, up to 128K (harness-speed.md §4).
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
         var index = steps.lastIndex(where: { $0 <= (agentSize ?? suggestion.context) }) ?? 0
         let about = modelLines(model)
         var cpu = startOnCpu ?? !suggestion.gpu, explained = false
         func lines() -> [String] {
             let fits = steps.map { ModelMemory.assess(profile, memory: memory, context: $0) }
-            var facts = [profile.sizeLabel, model.quantization, model.format, profile.architecture].filter { !$0.isEmpty }
+            var facts = [profile.sizeLabel, ModelPrecision.label(model), model.format, profile.architecture].filter { !$0.isEmpty }
             if profile.contextDeclared { facts.append("max " + ModelMemory.label(profile.maxContext)) }
             facts.append("\(model.size) on disk")
             func cell(_ text: String, _ style: String, selected: Bool, width: Int = 7) -> String {
@@ -1803,7 +1850,7 @@ final class CLI {
                 }
                 return cell(symbol, cpu ? Term.dim : tone(item.element.state), selected: item.offset == index && Term.styled, width: 6)
             }.joined()
-            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + about + ["",
+            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + (ModelPrecision.of(model)?.warning.map { ["  " + Term.paint(Term.yellow, $0)] } ?? []) + about + ["",
                        "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks,
                        "  " + Term.paint(Term.dim, "Here    ") + (steps[index] == agentSize ? Term.paint(Term.accent, "suggested · ") : "") + ContextAdvice.note(steps[index], profile: profile, memory: memory, record: record), ""]
             let fit = fits[index]
@@ -1974,7 +2021,7 @@ final class CLI {
         guard let runtime else { return false }
         server?.stop(); server = nil; serverEstimate = nil
         let profile = known ?? ModelMemory.read(model), memory = MemoryReading.unified()
-        let tokens = context ?? ModelMemory.recommend(profile, memory: memory).context
+        let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly ? "CPU" : "GPU")"))
         let stage = Box(ModelStartStage.inspect), result = Box<Result<ModelServer, Error>?>(nil), began = Date()
         let task = Task {

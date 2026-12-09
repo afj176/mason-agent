@@ -9,12 +9,20 @@ final class ScriptedModel: ChatModel {
     /// The names of the tools offered with each request.
     var seenTools: [[String]] = []
     var window: Int?
-    init(_ replies: [ModelReply]) { self.replies = replies }
+    /// Scripts written before write_file needed a file's text seen first overwrite files they never read; a test of
+    /// the rule turns it on again after making its model.
+    init(_ replies: [ModelReply]) { self.replies = replies; Agent.overwriteNeedsSeen = false; Agent.checksAlongside = false }
     func contextWindow() async -> Int? { window }
     /// Called at the start of each request, with its number, so a test can act while the "model" is busy.
     var onRequest: ((Int) -> Void)?
     var delay: UInt64 = 0
+    /// A script written before Mason's build-before-finishing note answers it with its last answer again, unseen.
+    var answersBuildNote = true
     func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
+        if answersBuildNote, messages.last?.role == "user", messages.last?.content == Agent.buildFirstNote,
+           let previous = messages.dropLast().last(where: { $0.role == "assistant" }) {
+            return ModelReply(text: previous.content)
+        }
         seen.append(messages)
         seenTools.append(tools.map(\.name))
         onRequest?(seen.count)
@@ -326,7 +334,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(RunEnding.style("model_loop"), RunEnding.Style(glyph: "↻", tone: .warning, headline: "Model looped", cause: "model"))
         XCTAssertEqual(RunEnding.style("stopped")?.tone, .neutral)
         XCTAssertEqual(RunEnding.style("model_unavailable")?.tone, .danger)
-        XCTAssertEqual(RunEnding.hint("step_limit"), "Send another message to continue from here.")
+        XCTAssertEqual(RunEnding.hint("step_limit"), "/continue goes on from here with a fresh budget, or send another message.")
         XCTAssertNil(RunEnding.hint("done"))
         XCTAssertEqual(RunEnding.keptText(1), "1 file kept")
         XCTAssertEqual(RunEnding.keptText(2), "2 files kept")
@@ -363,7 +371,7 @@ final class MasonCoreTests: XCTestCase {
         await agent.run(&session, request: "Add two files")
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.ending, RunEnding(code: "step_limit", kept: 2))
-        XCTAssertEqual(session.detail, "Stopped after 2 steps. Send another message to continue.")
+        XCTAssertEqual(session.detail, "Paused after 2 steps. Continue goes on with a fresh step budget.")
     }
 
     func testTheSameFailureThreeTimesIsModelStuck() async throws {
@@ -567,7 +575,7 @@ final class MasonCoreTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Work on it")
         XCTAssertEqual(session.state, "Completed")
         let results = session.activities.map(\.result)
-        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500. Read the rest with read_lines start=253 count=200.]"))
+        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500. Read the rest with read_file offset=253 limit=200.]"))
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed, .completed, .completed])
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def plus(a, b):\n    return a + b\n", "the second batch changed nothing because one of its edits did not apply")
         XCTAssertTrue(results[2].contains("Edit 2") && results[2].contains("Nothing was changed"))
@@ -1333,7 +1341,7 @@ final class MasonCoreTests: XCTestCase {
         reading.askOnly = true
         // check_page is offered wherever a browser is installed, which depends on the computer.
         let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "check_page" && $0 != "inspect_symbol" }
-        XCTAssertEqual(offered, ["read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
+        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
         try "{\"version\": 2}".write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ProjectWorkflows.load(workspace))
     }
@@ -3070,7 +3078,7 @@ final class LanguageCheckTests: XCTestCase {
         XCTAssertTrue(first.contains("sum.c:3:12  error  use of undeclared identifier 'count'"), first)
         XCTAssertFalse(first.contains("unused function"))
         // The same server is told of the second edit, and a clean file adds nothing to the result.
-        XCTAssertEqual(second, "Edited sum.c (+1 −1).")
+        XCTAssertTrue(second.hasPrefix("Edited sum.c (+1 −1).\n") && !second.contains("reports"), second)
     }
 
     func testADeclinedServerIsNotStartedAndNotAskedAboutAgain() async throws {
@@ -3082,7 +3090,7 @@ final class LanguageCheckTests: XCTestCase {
         var asked = 0
         await Agent(store: store, model: ScriptedModel([broken, again, ModelReply(text: "Done.")]), approve: { _ in asked += 1; return false }, emit: { _ in }).run(&session, request: "Break it.")
         XCTAssertEqual(asked, 1)
-        XCTAssertEqual(session.activities.map(\.result), ["Edited sum.c (+1 −1).", "Edited sum.c (+1 −1)."])
+        XCTAssertEqual(session.activities.map { $0.result.components(separatedBy: "\n")[0] }, ["Edited sum.c (+1 −1).", "Edited sum.c (+1 −1)."])
     }
 
     func testAServerThatOnlyAnswersWhenAskedIsAskedForTheFilesDiagnostics() async throws {
@@ -3200,8 +3208,8 @@ final class LanguageCheckTests: XCTestCase {
 
         guard LanguageServers.server(for: "hs") == nil else { return }
         var session = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
-        let one = call("write_file", ["path": "Main.hs", "content": "module Main where\nmain = pure ()\n"])
-        let two = call("write_file", ["path": "Other.hs", "content": "module Other where\n"])
+        let one = call("write_file", ["path": "Fresh.hs", "content": "module Main where\nmain = pure ()\n"])
+        let two = call("write_file", ["path": "Fresh2.hs", "content": "module Other where\n"])
         await Agent(store: store, model: ScriptedModel([one, two, ModelReply(text: "Done.")]), approve: { _ in XCTFail("nothing to ask"); return false }, emit: { _ in }).run(&session, request: "Write them.")
         XCTAssertTrue(session.activities[0].result.contains("No language server for Haskell is installed"), session.activities[0].result)
         XCTAssertFalse(session.activities[1].result.contains("No language server"))

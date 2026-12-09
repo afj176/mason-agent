@@ -745,7 +745,7 @@ public enum ModelSpeed {
         if let client = model as? OpenAIClient { client.extraBody["max_tokens"] = 96 }
         let started = Date()
         var first: Date?
-        let reply = try await model.complete(messages: [ChatMessage(role: "user", content: prompt)], tools: []) { _ in if first == nil { first = Date() } }
+        let reply = try await ModelPurpose.$current.withValue("measure") { try await model.complete(messages: [ChatMessage(role: "user", content: prompt)], tools: []) { _ in if first == nil { first = Date() } } }
         let ended = Date()
         let firstToken = first.map { $0.timeIntervalSince(started) }
         var rate: Double?
