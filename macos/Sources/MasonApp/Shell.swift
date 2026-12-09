@@ -404,7 +404,7 @@ struct ShellSidebar: View {
     }
 }
 
-/// A session in the sidebar: its title, a spinner while it runs, an `Asks` pill while it waits on an ask, and a dot
+/// A session in the sidebar: its title, a spinner while it runs, a `Needs you` pill while it waits on an ask, and a dot
 /// when it has something to review.
 struct SessionRow: View {
     @EnvironmentObject var model: AppModel
@@ -421,7 +421,7 @@ struct SessionRow: View {
                 // One dot for a running session; the run's one spinner is under its live turn (docs/design/live-runs.md).
                 Circle().fill(Brand.success).frame(width: 6, height: 6).accessibilityLabel("Running")
             } else if session.ask != nil {
-                // Waiting on a question or an access ask: an `Asks` pill instead of the review dot (docs/design/asks.md §4).
+                // Waiting on a question or an access ask: a `Needs you` pill instead of the review dot (docs/design/asks.md §4).
                 AsksPill()
             } else if Keeping.needsReview(session) {
                 Circle().fill(Brand.accent).frame(width: 6, height: 6).accessibilityLabel("Something to review")
@@ -454,6 +454,8 @@ struct SessionHeader: View {
     @State private var renaming = false
     @State private var newTitle = ""
     @State private var confirmDelete = false
+    @State private var forking = false
+    @State private var worktreeName = ""
 
     var place: String {
         let project = URL(fileURLWithPath: session.listedProject).lastPathComponent
@@ -495,6 +497,13 @@ struct SessionHeader: View {
             Button("Rename") { model.rename(session, to: newTitle) }
             Button("Cancel", role: .cancel) {}
         }
+        .alert("Create a Git worktree", isPresented: $forking) {
+            TextField("Task name", text: $worktreeName)
+            Button("Create") { model.forkIntoWorktree(worktreeName) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Fork the current checkout, including pending file edits, and continue in a sibling worktree.")
+        }
         .confirmationDialog("Delete \(session.title)?", isPresented: $confirmDelete) {
             Button("Delete Session", role: .destructive) { model.delete(session) }
         } message: { Text("The session's conversation is removed. Files in the project stay as they are.") }
@@ -504,7 +513,7 @@ struct SessionHeader: View {
     var more: some View {
         Menu {
             // Rename · Notes · — · Show full step details · — · Session settings · Delete session
-            // (docs/design/steps-and-rewind.md §2); the session's other tools sit in one submenu so none is out of reach.
+            // (docs/design/steps-and-rewind.md §2), then a folded More, as on Windows and Linux.
             Button("Rename…") { newTitle = session.title; renaming = true }
             Button(model.notesOpen ? "Hide Notes" : "Notes") { model.toggleNotes() }
             Divider()
@@ -512,20 +521,32 @@ struct SessionHeader: View {
                 .help("Opens every step with its full output, as it happens. Off: one line each.")
             Divider()
             Button("Session Settings…") { openSettings() }
-            Menu("Session Tools") {
-                Button("Plan") { model.panel = "plan"; model.showChanges = true }
-                Button("Files") { model.panel = "files"; model.showChanges = true }
-                Button("Commit…") { model.openCommit() }
+            Button("Delete Session…", role: .destructive) { confirmDelete = true }
+            // Under More, only what Codex and Claude Code also offer for a session (follow-codex-claude): background
+            // tasks, commit and pull request, the model and its reasoning, undo, fork and export. Mason's other tools
+            // stay reachable from their panels and slash commands.
+            Menu("More") {
+                Button("Background Tasks…") { model.settingsTab = "project"; openSettings() }
+                Button("Commit & Pull Request…") { model.openCommit() }
                 Divider()
-                Button("Have the Model Review the Changes") { model.reviewChanges() }.disabled(model.running || model.reviewing)
-                Button("Undo Last Request's Edits") { model.undo() }.disabled(model.running)
-                Button("Redo Last Request's Edits") { model.undo(redo: true) }.disabled(model.running)
-                Button("Compact Conversation") { model.compact() }.disabled(model.running)
+                Button("Model…") { model.pane = .models }
+                Picker("Reasoning", selection: Binding(get: { session.reasoning ?? "default" }, set: { model.setSessionReasoning($0) })) {
+                    Text("Server's Default").tag("default")
+                    ForEach(Chat.reasoningLevels, id: \.self) { level in
+                        Text(level.capitalized).tag(level)
+                    }
+                }
                 Divider()
+                Button("Undo Last Request") { model.undo() }.disabled(model.running)
+                Menu("Fork from a Request…") {
+                    ForEach(session.turns) { turn in
+                        Button(String(turn.request.prefix(60))) { model.forkSession(before: turn, restoreFiles: false) }
+                    }
+                }
+                .disabled(model.running || session.turns.isEmpty)
+                Button("Fork into a Worktree…") { worktreeName = ""; forking = true }.disabled(model.running)
                 Button("Export Session…") { model.exportSession(session, sanitize: false) }
             }
-            Divider()
-            Button("Delete Session…", role: .destructive) { confirmDelete = true }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 13))
         }
@@ -545,5 +566,28 @@ extension AppModel {
         guard !trimmed.isEmpty, var current = sessions.first(where: { $0.id == session.id }) else { return }
         current.title = String(trimmed.prefix(120))
         save(current)
+    }
+
+    /// ⋯ › More › Reasoning: the level sent with this session's requests ("default" leaves it to the server).
+    func setSessionReasoning(_ level: String) {
+        guard var current = session, level == "default" || Chat.reasoningLevels.contains(level) else { return }
+        current.reasoning = level == "default" ? nil : level
+        save(current)
+    }
+
+    /// ⋯ › More › Fork into a worktree: the project as it stands, pending edits included, in a sibling Git worktree
+    /// (an experiment), with a new session there.
+    func forkIntoWorktree(_ name: String) {
+        guard let current = session, let workspace = try? Workspace(path: current.listedProject) else { return }
+        let home = dataHome
+        Task {
+            do {
+                let experiment = try await Experiments.fork(workspace, name: name.trimmingCharacters(in: .whitespacesAndNewlines), home: home)
+                newSession(in: experiment.path)
+                notice = "Forked into \(experiment.path) on the branch \(experiment.branch)."
+            } catch {
+                notice = describe(error)
+            }
+        }
     }
 }

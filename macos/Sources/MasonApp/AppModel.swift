@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
     @Published var draft = ""
     /// The ask whose answers panel the user closed with ✕ (see askKey), so the message box shows instead.
     @Published var closedAsk: String?
+    /// Sending with no model to run: the "Choose a model first" alert, which leads to Models.
+    @Published var noModelShown = false
     /// What the side panel shows: changes (the default), website (Preview), files, plan or commit. A value saved while
     /// the Moments panel existed opens on Changes (docs/design/steps-and-rewind.md §1).
     @Published var panel = SidePanelChoice.migrate(UserDefaults.standard.string(forKey: "panel")) {
@@ -248,7 +250,7 @@ final class AppModel: ObservableObject {
         let answered = isolation != nil || initialise
         let text = (given ?? (answered ? backgroundAsk : nil) ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let current = session, !text.isEmpty, !text.hasPrefix("/"), let workspace = try? Workspace(path: current.listedProject) else { return }
-        guard let endpoint else { notice = "No model is running. Open Models to start one, or start your own local server."; return }
+        guard let endpoint else { noModelShown = true; return }
         if isolation == nil, !initialise, !BackgroundTasks.isRepository(workspace) { backgroundAsk = text; backgroundAsking = true; return }
         backgroundAsk = nil; backgroundAsking = false
         if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
@@ -453,7 +455,7 @@ final class AppModel: ObservableObject {
         guard !chatRunning, let chatStore, let current = chat, !text.isEmpty || !chatAttachments.isEmpty else { return }
         if modelChip.isLoading { hold(text, chat: true); return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else {
-            notice = "No model is running. Open Models to start one, or start your own local server."
+            noModelShown = true
             return
         }
         let files = chatAttachments
@@ -653,7 +655,7 @@ final class AppModel: ObservableObject {
         // While a model loads, the message waits and is sent when the model is ready.
         if modelChip.isLoading { hold(text, chat: false); return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
-            notice = "No model is running. Open Models to start one, or start your own local server."
+            noModelShown = true
             return
         }
         draft = ""; running = true; runningSession = current.id; liveActivities = []; liveCaught = []
@@ -752,6 +754,9 @@ final class AppModel: ObservableObject {
 
     private func finish(_ result: Session) {
         if let pending = approval { pending.answer.resume(returning: false); approval = nil }
+        // A run that ends on a question shows its answers panel at once, even when an earlier panel with the same
+        // words was closed.
+        if result.ask != nil { closedAsk = nil }
         replace(result)
         notify(result.title, result.state + (result.detail.isEmpty ? "" : ": " + result.detail))
         live.end()

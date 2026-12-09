@@ -36,6 +36,8 @@ public struct ChatMessage: Codable, Equatable {
     public var toolCallId: String?
     /// Pictures that go with a chat message, each as a data: address. The model receives them beside the text.
     public var images: [String]? = nil
+    /// The model's thinking before this reply, kept for the conversation to show (Chat). Never sent to the model.
+    public var reasoning: String? = nil
     public init(role: String, content: String, toolCalls: [ToolCall]? = nil, toolCallId: String? = nil) {
         self.role = role; self.content = content; self.toolCalls = toolCalls; self.toolCallId = toolCallId
     }
@@ -236,6 +238,9 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var notes: [TurnNote]?
     /// How long the model thought during this request, in seconds.
     public var thought: Double?
+    /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude
+    /// keep it in the conversation).
+    public var reasoning: String?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
 }

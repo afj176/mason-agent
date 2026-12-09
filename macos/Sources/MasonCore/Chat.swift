@@ -492,11 +492,16 @@ public enum Chat {
                 if let tokens = reply.promptTokens { conversation.promptTokens = tokens }
                 guard let tools, !tooled.isEmpty, !reply.toolCalls.isEmpty else {
                     guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The model returned an empty answer. Try again, or choose another model.") }
-                    conversation.messages.append(ChatMessage(role: "assistant", content: reply.text))
+                    var answer = ChatMessage(role: "assistant", content: reply.text)
+                    // The thinking stays with the reply, shown open above it.
+                    answer.reasoning = Reasoning.adding(reply.reasoning, to: nil)
+                    conversation.messages.append(answer)
                     try store.save(conversation)
                     return
                 }
-                conversation.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls))
+                var calling = ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls)
+                calling.reasoning = Reasoning.adding(reply.reasoning, to: nil)
+                conversation.messages.append(calling)
                 for call in reply.toolCalls {
                     try Task.checkCancellation()
                     let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any]) ?? [:]

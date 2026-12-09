@@ -128,6 +128,13 @@ struct RootView: View {
         }
         // Closing Add tools refreshes the Tools popovers and chips.
         .sheet(isPresented: $model.addToolsShown, onDismiss: { model.toolsRevision += 1 }) { AddToolsSheet().environmentObject(model) }
+        // With no model to run, say so in a dialog that leads to Models, not in a line that is easy to miss.
+        .alert(ModelWords.noModelTitle, isPresented: $model.noModelShown) {
+            Button("Open Models") { model.pane = .models }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ModelWords.noModel)
+        }
     }
 }
 

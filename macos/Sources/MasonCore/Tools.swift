@@ -438,8 +438,9 @@ extension Agent {
             tools.append(ToolSpec(name: "poll_job", description: "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                                   parameters: schema(["id": text, "wait_ms": ["type": "integer", "minimum": 0, "maximum": 10000]], required: ["id", "wait_ms"])))
             tools.append(ToolSpec(name: "stop_job", description: "Stop a job and return its output.", parameters: schema(["id": text], required: ["id"])))
-            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit.",
-                                  parameters: schema(["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text], required: ["program", "arguments", "directory"])))
+            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit." + StepOut.fields,
+                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
+                                                     required: ["program", "arguments", "directory"])))
             tools.append(ToolSpec(name: "start_terminal", description: "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
             tools.append(ToolSpec(name: "terminal_input", description: "Send one line to a terminal started with start_terminal. Set eof to true to close its input after the line (use an empty text to only close it).",
@@ -642,6 +643,9 @@ extension Agent {
             if readOnly { throw MasonError(AccessLevel.planCommand) }
             let command: String, title: String, subject: String
             let background = call.name == "start_job" || call.name == "start_terminal"
+            // run_command's outside_sandbox and reason come together or not at all (StepOut).
+            let outside = call.name == "run_command" && StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
+            let confined = sandboxed && !outside
             if call.name == "run_workflow" {
                 guard let name = text("name"), let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(text("name") ?? "") in mason.workflows.json.") }
                 command = ProjectWorkflows.commandLine(workflow); title = "Run the workflow \(name): \(command)"; subject = "workflow " + name
@@ -657,25 +661,39 @@ extension Agent {
                 guard let given = text("command"), !given.isEmpty else { throw MasonError("\(call.name) needs a command.") }
                 command = given; title = (call.name == "start_terminal" ? "Start a terminal for: " : "Start in the background: ") + given; subject = given
             }
-            if !sandboxed {
+            if outside {
+                // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
+                let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path)
+                if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject), session: &session)) {
+                    return (.denied, "The user declined. Do not retry it; ask what they want instead.")
+                }
+            } else if !confined {
                 let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: 120 seconds.")
                 if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }
             if background {
-                let id = try jobs.start(command, workspace: workspace, sandboxed: sandboxed, interactive: call.name == "start_terminal")
+                let id = try jobs.start(command, workspace: workspace, sandboxed: confined, interactive: call.name == "start_terminal")
                 return (.completed, call.name == "start_terminal" ? "Started terminal \(id). Send lines with terminal_input and read it with terminal_status; it stops when this request ends."
                                                                   : "Started job \(id). Read it with poll_job; it stops when this request ends.")
             }
             emit(.status(call.name == "run_command" ? "Running the command" : "Running the workflow"))
             let before = Snapshot.capture(workspace, previous: snapshot)
             let result: CommandResult
-            let through = sandboxed ? relay(session) : nil, heard = through?.receipts.count ?? 0
-            do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through) }
-            catch { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session); throw error }
+            let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
+            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, network: through) }
+            catch {
+                _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                // A program the sandbox refuses tells the model the way out.
+                if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                throw error
+            }
             let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-            let output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard) + (changed.isEmpty ? "" : "\n[Files changed by this \(call.name == "run_command" ? "command" : "workflow"): " + changed.prefix(12).joined(separator: ", ") + "]")
+            var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard) + (changed.isEmpty ? "" : "\n[Files changed by this \(call.name == "run_command" ? "command" : "workflow"): " + changed.prefix(12).joined(separator: ", ") + "]")
+            // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
+            if confined, call.name == "run_command", result.exitCode != 0 { output = StepOut.withHint(output) }
+            if outside { output += "\n[" + StepOut.receipt() + "]" }
             return (result.exitCode == 0 && !result.timedOut ? .completed : .failed, output)
 
         case "poll_job", "stop_job", "terminal_status", "terminal_stop":

@@ -68,6 +68,10 @@ final class LiveScreen: @unchecked Sendable {
             case .thought(let seconds):
                 lines.append(Term.paint(Term.dim, "  Thought for \(seconds)s"))
                 last = .row
+            case .reasoning(let thought):
+                // The thinking, dim, before the reply (Codex and Claude keep it in front).
+                for line in thought.split(separator: "\n", omittingEmptySubsequences: false) { lines.append(Term.paint(Term.dim, "    " + line)) }
+                last = .row
             case .row(let item):
                 if last == .text { lines.append("") }
                 lines += finishedRow(item)

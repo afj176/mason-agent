@@ -432,7 +432,8 @@ final class CLI {
 
     func send(_ input: String) async {
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
-            Term.line(Term.paint(Term.yellow, "  No model is running.") + Term.paint(Term.dim, " /models lists the ones on this computer; /models setup finds one to download."))
+            Term.line(Term.paint(Term.yellow, "  " + ModelWords.noModelTitle + ".") + Term.paint(Term.dim, " " + ModelWords.noModel))
+            Term.line(Term.paint(Term.dim, "  /models lists the ones on this computer; /models setup finds one to download."))
             return
         }
         // The server is asked whether it answers only before the first request, or after one it did not answer: the
@@ -1399,7 +1400,11 @@ final class CLI {
     /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
     func findRunningModel() async {
         if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
-        if let first = await LocalServers.detect().first, await ready(first.endpoint) { use(first.endpoint, name: first.endpoint.model + " (\(first.name))") }
+        if let first = await LocalServers.detect().first, await ready(first.endpoint) {
+            use(first.endpoint, name: first.endpoint.model + " (\(first.name))")
+            // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
+            Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(first.endpoint.model, why: ModelWords.pickRunning)))
+        }
     }
 
     /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
@@ -2030,6 +2035,7 @@ final class CLI {
                 let size = ((try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: path).resolvingSymlinksInPath().path))?[.size] as? NSNumber)?.int64Value ?? 0
                 let model = LocalModel(name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, path: path, bytes: size, source: "Last used")
                 Term.line(Term.paint(Term.dim, "  Nothing is answering yet, so Mason is starting the model you used last."))
+                Term.line(Term.paint(Term.dim, "  " + ModelWords.picked(model.name, why: ModelWords.pickRecent)))
                 if try await start(model, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false) { return }
             }
             listed = try await busy("Looking for models on this computer") { _ in ModelLibrary.scan() }

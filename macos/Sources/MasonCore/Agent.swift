@@ -231,8 +231,9 @@ public final class Agent {
             ToolSpec(name: "edit_file", description: "Replace one exact passage in an existing file. old_text must match exactly once; include enough surrounding lines to make it unique.",
                      parameters: schema(["path": path, "old_text": ["type": "string"], "new_text": ["type": "string"]], required: ["path", "old_text", "new_text"])),
             ToolSpec(name: "write_file", description: "Create a file, or replace its whole content.", parameters: schema(["path": path, "content": ["type": "string"]], required: ["path", "content"])),
-            ToolSpec(name: "run_shell", description: "Run a shell command in the project folder and return its output. No interactive input; 120 second limit.",
-                     parameters: schema(["command": ["type": "string"]], required: ["command"])),
+            // outside_sandbox and reason are optional and come together (StepOut).
+            ToolSpec(name: "run_shell", description: "Run a shell command in the project folder and return its output. No interactive input; 120 second limit." + StepOut.fields,
+                     parameters: schema((["command": ["type": "string"]] as [String: [String: Any]]).merging(StepOut.properties) { first, _ in first }, required: ["command"])),
         ]
     }()
 
@@ -252,6 +253,12 @@ public final class Agent {
     /// The tools for this request: the built-in ones, plus the MCP tools when a server is registered.
     func offeredTools() -> [ToolSpec] { Mcp.enabled(home: home).isEmpty ? Agent.tools : Agent.tools + Agent.mcpTools }
 
+    /// The project's stack is the user's: a missing toolchain is never a reason to switch languages or frameworks.
+    public static let stackInstructions = "Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload, and a SwiftUI app is a Package.swift or Xcode project you can write by hand). When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first."
+
+    /// What Auto's macOS sandbox allows, and the one way out of it.
+    public static let sandboxInstructions = "Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside the macOS sandbox: only the project folder and a temporary folder are writable, and commands have no network unless the session's internet setting asks; then HTTPS to public hosts goes through a relay and each new host needs human approval for that request. Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox."
+
     static func systemPrompt(_ session: Session, servers: [McpServer] = []) -> String {
         """
         You are Mason Agent, a coding agent working in a project folder on macOS. Workspace root is '.': name every file by its path relative to it.
@@ -260,6 +267,8 @@ public final class Agent {
         \(AccessLevel.promptLine(session))
         \(AccessLevel.of(session) == .plan ? "At Plan, answer from what you read; do not edit files or run commands. Never change the access level yourself.\n" + RichBlocks.promptLine : "Never change the access level yourself.")
         \(servers.isEmpty ? "" : "The user registered these MCP servers: " + servers.map(\.name).joined(separator: ", ") + ". Use mcp_tools to see what one offers before calling it.")
+        \(Agent.stackInstructions)
+        \(Agent.sandboxInstructions)
         When you learn a short, lasting fact about this project worth remembering every time, you may suggest it once per request with suggest_note; the user decides whether to keep it.
         When you are done, reply in plain text with a short summary of what you did and anything the user should verify. Do not claim a check passed unless you ran it.
         """
@@ -582,6 +591,8 @@ public final class Agent {
                     }
                 }
                 if let seconds = thinking.seconds { session.turns[session.turns.count - 1].thought = (session.turns[session.turns.count - 1].thought ?? 0) + seconds }
+                // The thinking stays with the reply, for the conversation to show above it.
+                session.turns[session.turns.count - 1].reasoning = Reasoning.adding(reply.reasoning, to: session.turns[session.turns.count - 1].reasoning)
                 // How fast the model wrote, when the server reports what it wrote.
                 if let written = reply.completionTokens, written > 0 {
                     let seconds = Date().timeIntervalSince(askedAt)
@@ -1084,8 +1095,16 @@ public final class Agent {
             case "run_shell":
                 if readOnly { throw MasonError(AccessLevel.planCommand) }
                 guard let command = text("command") else { throw MasonError("run_shell needs a command.") }
-                let sandboxed = session.permission == .auto
-                if !sandboxed {
+                // outside_sandbox and reason come together or not at all (StepOut): in Auto they ask the user to run this
+                // one command outside the sandbox, the way a reviewed command runs.
+                let outside = StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
+                let sandboxed = session.permission == .auto && !outside
+                if outside {
+                    let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path)
+                    if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + command, detail: detail, subject: command), session: &session)) {
+                        return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
+                    }
+                } else if !sandboxed {
                     let detail = "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed. Limit: 120 seconds."
                     if !(await allowed(ApprovalRequest(tool: call.name, title: command, detail: detail, subject: command), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
@@ -1099,12 +1118,20 @@ public final class Agent {
                 // The output shows in the call's row as it arrives.
                 let running = activity.id, tell = emit
                 do { result = try await Shell.run(command, in: workspace, sandboxed: sandboxed, network: through, onOutput: { data in tell(.activityOutput(running, String(decoding: data, as: UTF8.self))) }) }
-                catch { _ = recordCommandChanges(since: before.entries, in: workspace, session: &session); throw error }
+                catch {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    // A program the sandbox refuses tells the model the way out.
+                    if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                    throw error
+                }
                 let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                 var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard)
                 if !changed.isEmpty {
                     output += "\n[Files changed by this command: " + changed.prefix(12).joined(separator: ", ") + (changed.count > 12 ? " and \(changed.count - 12) more" : "") + "]"
                 }
+                // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
+                if sandboxed && result.exitCode != 0 { output = StepOut.withHint(output) }
+                if outside { output += "\n[" + StepOut.receipt() + "]" }
                 return finish(result.exitCode == 0 && !result.timedOut ? .completed : .failed, output)
             case "mcp_tools", "mcp_resources", "mcp_read", "mcp_call":
                 // MCP servers run outside the sandbox and outside the project, so every call that can act asks first.

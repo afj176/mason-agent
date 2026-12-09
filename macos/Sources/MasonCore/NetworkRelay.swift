@@ -36,23 +36,51 @@ public enum NetworkPolicy {
     }
 }
 
-/// What Mason may reach on the internet. Three settings, for this computer and optionally per session:
-/// - unset (the default): sandboxed commands in Auto have no network; web_fetch and web_search ask before each host.
-/// - "ask": commands in Auto (through the relay) and the web tools both ask before each host.
+/// What Mason may reach on the internet. Three settings, for this computer (network.json, {"mode":"web"|"offline"})
+/// and optionally per session (/network):
+/// - "ask", unset (the default since 2.19): sandboxed commands in Auto (through the relay) and web_fetch/web_search both
+///   ask before each host, so a package restore asks instead of failing (Codex and Claude Code reach the internet once
+///   you allow it).
+/// - "web": only the web tools ask and commands stay offline, the default before 2.19.
 /// - "off": neither. The web tools are not offered, in the coding agent or in Chat. Stored explicitly as "offline".
+/// A session saved with "default" chose web only before 2.19, and still reads as "web".
 public enum NetworkSettings {
-    /// The computer's setting: "default", "ask" or "off".
+    public static let help = "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"
+
+    /// The settings in the order the app lists them, with their labels.
+    public static let modes = ["ask", "web", "off"]
+    public static let modeLabels = ["Default: commands and web ask", "Web only: commands offline, web asks", "Off: no internet"]
+
+    /// The computer's setting: "ask" (unset), "web" or "off".
     public static func mode(home: URL = DataHome.url) -> String {
-        guard let data = try? Data(contentsOf: home.appendingPathComponent("network.json")), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "default" }
+        guard let data = try? Data(contentsOf: home.appendingPathComponent("network.json")), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "ask" }
         switch object["mode"] as? String {
-        case "ask": return "ask"
+        case "web": return "web"
         case "offline", "off": return "off"
-        default: return "default"
+        default: return "ask"
         }
     }
 
     /// A session's setting: its own choice when it has made one, otherwise the computer's.
-    public static func mode(_ session: Session, home: URL = DataHome.url) -> String { session.network ?? mode(home: home) }
+    public static func mode(_ session: Session, home: URL = DataHome.url) -> String {
+        switch session.network {
+        case nil: return mode(home: home)
+        case "ask": return "ask"
+        case "off": return "off"
+        default: return "web"
+        }
+    }
+
+    /// Saves the computer's setting; "ask" removes it, so the computer is back to the default.
+    public static func setComputer(_ mode: String, home: URL = DataHome.url) throws {
+        let file = home.appendingPathComponent("network.json")
+        if mode == "web" || mode == "off" {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: ["mode": mode == "web" ? "web" : "offline"]).write(to: file, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
 
     /// Whether sandboxed commands in Auto ask for a host (only with "ask"); otherwise they have no network.
     public static func asks(home: URL = DataHome.url) -> Bool { mode(home: home) == "ask" }
@@ -62,12 +90,12 @@ public enum NetworkSettings {
     public static func webAllowed(home: URL = DataHome.url) -> Bool { mode(home: home) != "off" }
     public static func webAllowed(_ session: Session, home: URL = DataHome.url) -> Bool { mode(session, home: home) != "off" }
 
-    /// What a setting means, in the words /network and Settings use.
+    /// What a setting means, in one plain sentence.
     public static func describe(_ mode: String) -> String {
         switch mode {
-        case "ask": return "A command in Auto, web_fetch and web_search each asks first before reaching a new host, over HTTPS only. Nothing else is reachable: not this computer, not your local network, not plain HTTP."
-        case "off": return "No internet: commands in Auto have no network and web_fetch/web_search are not offered."
-        default: return "Commands in Auto have no network. web_fetch and web_search ask before each host, over HTTPS only."
+        case "ask": return "Commands in Auto and web_fetch/web_search ask before each new host."
+        case "off": return "No internet: commands in Auto are offline and web_fetch/web_search are not offered."
+        default: return "Web only: commands in Auto are offline; web_fetch/web_search ask before each new host."
         }
     }
 
@@ -109,38 +137,44 @@ public enum NetworkSettings {
 
     public static let note = "Web pages are read over HTTPS from public hosts only. Every new host asks first."
 
-    /// /network in a session: ask and off choose for this session, default goes back to the computer's setting, and
-    /// "computer ask" or "computer off" changes that setting.
+    /// /network in a session: ask, web or off choose for this session, default takes the computer's setting, and
+    /// "computer ask|web|off|default" changes the computer's setting.
     public static func sessionCommand(_ rest: String, session: inout Session, home: URL = DataHome.url) throws -> String {
         let words = rest.lowercased().split(separator: " ").map(String.init)
         switch words.first {
-        case "ask", "off": session.network = words[0]
+        case "ask", "web", "off": session.network = words[0]
         case "default": session.network = nil
         case "computer": return try command(words.dropFirst().joined(separator: " "), home: home)
         case nil: break
-        default: return "/network                 Internet for commands in Auto and for web_fetch/web_search in this session\n/network ask             Commands and the web tools ask before each host\n/network off             No internet: commands have no network and the web tools are not offered\n/network default         Follow the computer's setting (unset: commands offline, web tools ask)\n/network computer ask    Change the computer's setting (or: computer off, computer default)"
+        default:
+            return "/network                      " + help + "\n" +
+                "/network ask                  Commands in Auto and web_fetch/web_search ask before each new host\n" +
+                "/network web                  Commands in Auto are offline; web_fetch/web_search ask before each new host\n" +
+                "/network off                  No internet: commands are offline and the web tools are not offered\n" +
+                "/network default              This computer's setting\n" +
+                "/network computer ask|web|off|default   The setting new sessions and Chat start with (default: ask)"
         }
-        let source = session.network == nil ? "the computer's setting" : "this session's own choice"
+        let current = mode(session, home: home)
+        var said = "This session: " + describe(current)
+        if current != "off" { said += " An answer lasts for that request; Always keeps a host for this project." }
+        said += "\nThe computer's setting is " + mode(home: home) + "."
         let allowed = alwaysAllowed(home: home, workspace: session.workspace).sorted()
-        var said = "In this session (\(source)): " + describe(mode(session, home: home))
-        if mode(session, home: home) != "off" { said += " Always keeps a host for this project." }
         if !allowed.isEmpty { said += "\nAlways allowed in this project: " + allowed.joined(separator: ", ") }
         return said
     }
 
-    /// The /network command, shared by the command line and the app. "default" removes the setting, so commands
-    /// have no network and the web tools ask; "off" is stored explicitly.
+    /// The computer's setting, shared by the command line and the app. "ask" and "default" remove the setting (the
+    /// default asks); "web" and "off" are stored explicitly.
     public static func command(_ rest: String, home: URL = DataHome.url) throws -> String {
         let word = rest.trimmingCharacters(in: .whitespaces).lowercased()
-        if word == "ask" || word == "off" {
-            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            try JSONSerialization.data(withJSONObject: ["mode": word == "ask" ? "ask" : "offline"]).write(to: home.appendingPathComponent("network.json"), options: .atomic)
-        } else if word == "default" {
-            try? FileManager.default.removeItem(at: home.appendingPathComponent("network.json"))
+        if ["ask", "web", "off", "default"].contains(word) {
+            try setComputer(word == "default" ? "ask" : word, home: home)
         } else if !word.isEmpty {
-            return "/network          Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off\n/network ask      Commands and the web tools ask before each host\n/network off      No internet: commands have no network and the web tools are not offered\n/network default  Unset: commands have no network; the web tools ask before each host"
+            return "/network computer ask       New sessions: commands and web tools ask (the default). Chat: web tools ask\n/network computer web       New sessions: commands offline, web tools ask. Chat: web tools ask\n/network computer off       New sessions and Chat have no internet\n/network computer default   Back to ask"
         }
-        return describe(mode(home: home))
+        let computer = mode(home: home)
+        return "On this computer, new sessions start with: " + describe(computer) + (computer == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+            "\nOnly HTTPS to public hosts is reachable: not this computer, not your local network, not plain HTTP."
     }
 }
 

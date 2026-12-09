@@ -41,7 +41,7 @@ public enum Asks {
     public static let ownWords = "Or answer in your own words…"
     public static let recommendedNote = " · recommended"
     /// The sidebar pill of a session waiting on an ask.
-    public static let pill = "Asks"
+    public static let pill = "Needs you"
     public static let stayInPlan = "Stay in Plan: describe it instead, without changing files."
 
     public static let askDescription = "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). Give 2–4 short answers in options when the choice has clear answers; mark the one you suggest with recommended. The request stops and their reply continues it. Do not use it for things you can find out yourself."

@@ -882,8 +882,10 @@ final class MasonCoreTests: XCTestCase {
                                  [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]] {
             XCTAssertFalse(NetworkPolicy.isPublic(address), "\(address) is not on the public internet")
         }
-        XCTAssertTrue(try NetworkSettings.command("", home: home).contains("no network"))
-        XCTAssertTrue(try NetworkSettings.command("ask", home: home).contains("asks first"))
+        XCTAssertTrue(try NetworkSettings.command("", home: home).contains("Commands in Auto and web_fetch/web_search ask before each new host"))
+        XCTAssertTrue(try NetworkSettings.command("web", home: home).contains("Web only"))
+        XCTAssertFalse(NetworkSettings.asks(home: home))
+        XCTAssertTrue(try NetworkSettings.command("ask", home: home).contains("ask before each new host"))
         XCTAssertTrue(NetworkSettings.asks(home: home))
         XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s", relay: 4321).hasSuffix("(deny network*)\n(allow network-outbound (remote tcp \"localhost:4321\"))"))
         XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s").hasSuffix("(deny network*)"), "without the relay the sandbox has no network at all")
@@ -1219,8 +1221,9 @@ final class MasonCoreTests: XCTestCase {
 
     func testNetworkIsChosenPerSessionAndAHostCanBeAlwaysAllowed() async throws {
         var (store, session) = try session(.auto)
+        _ = try NetworkSettings.sessionCommand("computer web", session: &session, home: home)
         XCTAssertFalse(NetworkSettings.asks(session, home: home))
-        XCTAssertTrue(try NetworkSettings.sessionCommand("ask", session: &session, home: home).contains("this session's own choice"))
+        XCTAssertTrue(try NetworkSettings.sessionCommand("ask", session: &session, home: home).contains("The computer's setting is web."))
         XCTAssertTrue(NetworkSettings.asks(session, home: home) && !NetworkSettings.asks(home: home), "one session asking does not change the computer's setting")
         _ = try NetworkSettings.sessionCommand("computer ask", session: &session, home: home)
         _ = try NetworkSettings.sessionCommand("off", session: &session, home: home)
