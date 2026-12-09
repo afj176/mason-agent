@@ -69,6 +69,18 @@ There is no time limit by default; Settings can set one. Time spent waiting for 
 
 The message is a short summary of what changed, written from the run's own answer and file list. The user's git settings, signing included, are respected.
 
-## 11. Commands
+## 11. The answer is the answer
+
+The model's final message is what the user gets, always. A status ("Needs verification", "Blocked") is shown next to it and never replaces it.
+
+## 12. Nobody to ask
+
+In `mason exec`, and in a scheduled or background run with no one watching, a question gets this reply: "No one can answer during this run; decide yourself and say what you assumed." The run then carries on. Within one run, an approval refused for a host or command is remembered for that run. A tool that keeps retrying the same host doesn't get asked about again.
+
+## 13. Sandbox hints only for real sandbox refusals
+
+The note that offers to run a command outside the sandbox is added only when the sandbox reported a refusal for that command. An ordinary failure, such as a failing test or a missing command, gets no such note.
+
+## 14. Commands
 
 `run_shell` needs only `command`; `directory` and `timeout_seconds` are optional. The approval shows the real time limit.

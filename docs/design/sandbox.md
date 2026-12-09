@@ -11,6 +11,10 @@ Auto runs each command in the platform's own sandbox: Windows LPAC AppContainer,
 
 Anything else is read-only, and deletes, renames and links inside the writable roots work like they do outside the sandbox.
 
+## 1a. The user's own programs
+
+Commands run the programs installed on the computer, from the user's PATH. Examples are git, dotnet, python with its user-site packages, node, cargo and go. The sandbox restricts what they can write and reach, never which program may start. There is no list of admitted programs and no private copies of runtimes. Anything a toolchain needs from the operating system to build works inside the sandbox: pipes, child processes, file locks and its own caches. This includes MSBuild's node pipes and Python's user site-packages.
+
 ## 2. Learning from what was blocked
 
 The sandbox reports the exact path or host it refused, not a guess from the output:
