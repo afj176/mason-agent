@@ -812,13 +812,30 @@ std::pair<std::shared_ptr<LanguageSession>, bool> LanguageSessions::session(cons
     // A sandboxed server and one started with the user's account are different servers.
     const std::string key = join(server.command, " ") + (sandboxed ? " |sandboxed" : " |own");
     {
-        std::lock_guard<std::mutex> guard(lock_);
+        std::unique_lock<std::mutex> guard(lock_);
+        // One start per server: a second asker waits for the first start, then uses (or hears why not) what it made.
+        while (starting_.count(key)) {
+            started_.wait_for(guard, std::chrono::milliseconds(100));
+            if (cancel && cancel->load()) throw Cancelled();
+        }
         if (const auto problem = failed_.find(key); problem != failed_.end()) throw Error(problem->second);
         if (const auto running = sessions_.find(key); running != sessions_.end()) {
             if (!running->second->ended()) return {running->second, false};
             sessions_.erase(running);
         }
+        starting_.insert(key);
     }
+    struct Started {
+        LanguageSessions& sessions;
+        const std::string& key;
+        ~Started() {
+            {
+                std::lock_guard<std::mutex> guard(sessions.lock_);
+                sessions.starting_.erase(key);
+            }
+            sessions.started_.notify_all();
+        }
+    } started{*this, key};
     auto made = std::make_shared<LanguageSession>(server);
     try {
         made->start(workspace, sandboxed, cancel);

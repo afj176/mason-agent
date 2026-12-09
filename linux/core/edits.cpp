@@ -189,20 +189,78 @@ Found find(const std::string& text, const std::string& old_text) {
     found.matches = by_lines(text, old_text, rstrip);
     if (!found.matches.empty()) return found;
     found.matches = by_lines(text, old_text, strip);
-    if (found.matches.empty()) found.loose = false;
+    if (found.matches.empty()) {
+        found.loose = false;
+        return found;
+    }
+    // The indentation of old_text's first line with text, to compare with the file's at each match.
+    const std::vector<std::string> wanted = split(replace_all(old_text, "\r\n", "\n"), '\n');
+    for (size_t k = 0; k < wanted.size(); k++) {
+        if (strip(wanted[k]).empty()) continue;
+        found.indent_loose = true;
+        found.indent_line = k;
+        found.old_indent = wanted[k].substr(0, wanted[k].find_first_not_of(" \t"));
+        break;
+    }
     return found;
 }
 
+namespace {
+
+/// new_text with each line's indentation moved from `from` (old_text's) to `to` (the file's at the match).
+std::string reindent(const std::string& new_text, const std::string& from, const std::string& to) {
+    if (from == to) return new_text;
+    std::vector<std::string> lines = split(new_text, '\n');
+    for (std::string& line : lines) {
+        if (strip(line).empty()) continue;
+        if (starts_with(line, from)) {
+            line = to + line.substr(from.size());
+        } else if (starts_with(from, to)) {
+            // Less indented than old_text's first line: as much of the difference as it has is taken off.
+            const std::string extra = from.substr(to.size());
+            size_t cut = 0;
+            while (cut < extra.size() && cut < line.size() && line[cut] == extra[cut]) cut++;
+            line = line.substr(cut);
+        }
+    }
+    return join(lines, "\n");
+}
+
+/// The indentation of the line `offset` lines after the one starting at `start`.
+std::string indent_at(const std::string& text, size_t start, size_t offset) {
+    size_t at = start;
+    for (size_t i = 0; i < offset; i++) {
+        const size_t newline = text.find('\n', at);
+        if (newline == std::string::npos) return "";
+        at = newline + 1;
+    }
+    size_t end = at;
+    while (end < text.size() && (text[end] == ' ' || text[end] == '\t')) end++;
+    return text.substr(at, end - at);
+}
+
+}  // namespace
+
 std::string apply(const std::string& text, const Found& found, const std::string& new_text, bool all) {
-    std::string replacement = new_text;
-    if (found.loose && text.find("\r\n") != std::string::npos) replacement = replace_all(replace_all(new_text, "\r\n", "\n"), "\n", "\r\n");
+    // A file with CRLF line ends keeps them, however the match was made.
+    const bool crlf = text.find("\r\n") != std::string::npos;
     std::string out;
     size_t at = 0;
     for (size_t i = 0; i < found.matches.size(); i++) {
         const Match& match = found.matches[i];
+        std::string replacement = new_text;
+        // Matched ignoring indentation: new_text moves to this match's indentation (each match its own).
+        if (found.indent_loose) replacement = reindent(replace_all(replacement, "\r\n", "\n"), found.old_indent, indent_at(text, match.start, found.indent_line));
+        if (crlf) replacement = replace_all(replace_all(replacement, "\r\n", "\n"), "\n", "\r\n");
+        size_t end = match.end;
+        // Whole lines matched loosely and deleted take their line break too, so no blank line is left.
+        if (found.loose && replacement.empty() && end > match.start && text[end - 1] != '\n' && (match.start == 0 || text[match.start - 1] == '\n')) {
+            if (text.compare(end, 2, "\r\n") == 0) end += 2;
+            else if (end < text.size() && text[end] == '\n') end += 1;
+        }
         out.append(text, at, match.start - at);
         out += replacement;
-        at = match.end;
+        at = end;
         if (!all) break;
     }
     out.append(text, at, std::string::npos);

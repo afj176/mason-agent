@@ -3839,24 +3839,36 @@ static void test_language_servers() {
             box.write("sum.c", "int total(int a, int b) {\n    return a + b;\n}\n");
             Session editing = store.create(workspace.root(), Permission::WorkspaceEdits);
             ScriptedModel edits;
-            edits.replies = {call("edit_file", {{"path", "sum.c"}, {"old_text", "return a + b;"}, {"new_text", "return a + count;"}}),
+            edits.replies = {call("edit_file", {{"path", "sum.c"}, {"old_text", "return a + b;"}, {"new_text", "return a + count;"}}), call("read_file", {{"path", "sum.c"}}),
                              call("edit_file", {{"path", "sum.c"}, {"old_text", "return a + count;"}, {"new_text", "return a + b + 1;"}}), say("Done.")};
             Names titles;
             Agent(store, edits, [&](const ApprovalRequest& request) { titles.push_back(request.title); return true; }, [](const AgentEvent&) {}).run(editing, "Add one.");
             CHECK(titles == (Names{"Start " + server->name + " to check this request's edits"}));
-            CHECK(editing.activities.size() == 2);
-            if (editing.activities.size() == 2) {
+            CHECK(editing.activities.size() == 3);
+            if (editing.activities.size() == 3) {
                 const std::string first = editing.activities[0].result;
                 CHECK(starts_with(first, "Edited sum.c (+1 −1).") && first.find("reports 1 error in sum.c after this edit") != std::string::npos);
                 CHECK(first.find("sum.c:3:12  error  use of undeclared identifier 'count'") != std::string::npos && first.find("unused function") == std::string::npos);
-                CHECK(starts_with(editing.activities[1].result, "Edited sum.c (+1 −1).\n") && editing.activities[1].result.find("2\t    return a + b + 1;") != std::string::npos);
+                CHECK(starts_with(editing.activities[2].result, "Edited sum.c (+1 −1).\n") && editing.activities[2].result.find("2\t    return a + b + 1;") != std::string::npos);
                 // The model is given the same text the activity shows.
                 bool told = false;
                 // The check ran beside the next model call, and its findings went with the next tool result.
                 for (const auto& message : editing.messages) told = told || (message.role == "tool" && message.content.find("[Checked after your earlier edit:]") != std::string::npos && message.content.find("sum.c:3:12  error  use of undeclared identifier 'count'") != std::string::npos);
                 CHECK(told);
-                if (failures) std::cerr << first << "\n---\n" << editing.activities[1].result << "\n";
+                if (failures) std::cerr << first << "\n---\n" << editing.activities[2].result << "\n";
             }
+
+            // The next step edits the same file again: what the check found describes the file before that edit, so
+            // it is dropped, not carried to the model.
+            box.write("sum.c", "int total(int a, int b) {\n    return a + b;\n}\n");
+            Session again_edited = store.create(workspace.root(), Permission::WorkspaceEdits);
+            ScriptedModel same_file;
+            same_file.replies = {call("edit_file", {{"path", "sum.c"}, {"old_text", "return a + b;"}, {"new_text", "return a + count;"}}),
+                                 call("edit_file", {{"path", "sum.c"}, {"old_text", "return a + count;"}, {"new_text", "return a + b + 1;"}}), say("Done.")};
+            Agent(store, same_file, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(again_edited, "Add one.");
+            bool stale = false;
+            for (const auto& message : again_edited.messages) stale = stale || message.content.find("undeclared identifier 'count'") != std::string::npos;
+            CHECK(!stale && again_edited.activities.size() == 2 && again_edited.activities[0].result.find("reports") == std::string::npos);
 
             // A declined server is not started and not asked about again in the request.
             box.write("sum.c", "int total(int a, int b) {\n    return a + b;\n}\n");
@@ -6533,17 +6545,18 @@ static void test_models_page_picks() {
         CHECK(job.files.size() == 2 && job.total() == bf16->bytes && job.key() == "unsloth/Qwen3.8-27B-GGUF/BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf" && job.name == "Qwen3.8-27B BF16");
     }
     // Fit sentences.
-    CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 64k tokens");
+    // Without a context-memory profile the room stays within 32K.
+    CHECK(fit_sentence(16 * kGiB, machine) == "All on the graphics card, room for 32k tokens");
     CHECK(fit_sentence(19 * kGiB, machine) == "Just fits · keep the context near 16k");
     CHECK(fit_sentence(30 * kGiB, machine) == "Graphics + memory · slower");
     CHECK(fit_sentence(90 * kGiB, machine) == "Too large for this PC");
     Machine no_card;
     no_card.ram_total = 32 * kGiB;
-    CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 128k tokens");
+    CHECK(fit_sentence(4 * kGiB, no_card) == "All in memory, room for 32k tokens");
     CHECK(placement_text(Placement::Graphics, no_card) == "● All in memory" && placement_text(Placement::Graphics, machine) == "● On graphics card");
     CHECK(placement_text(place(estimate_need(4 * kGiB, 16384), machine)) == "● On graphics card" && placement_text(Placement::Split) == "◐ Graphics + memory" && placement_text(Placement::TooLarge) == "● Too large");
-    CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 64k context");
-    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 64k context · about 41 tok/s");
+    CHECK(file_fit(mid.builds[1], machine, {}).text == "● All on graphics card · 32k context");
+    CHECK(file_fit(mid.builds[1], machine, {{16.5 * kGiB, 41.4}}).text == "● All on graphics card · 32k context · about 41 tok/s");
     CHECK(file_fit(big.builds[1], machine, {}).text == "◐ Graphics + memory" && file_fit(big.builds[1], machine, {}).tone == Tone::Tight);
     {
         MemoryProfile profile;
@@ -8582,6 +8595,301 @@ static void test_harness_speed() {
     }
 }
 
+/// The review of the harness-speed work: a listed summary is never saved over a session, failed writes are said and
+/// kept, the sandbox question in the background, Continue on a new agent, indentation and line ends in edits, stale
+/// views after helpers, the index stamp, one language server start, canonical tool names and project internet.
+static void test_review_fixes() {
+    namespace ed = mason::edits;
+    // 1. A summary from the index saved as it is keeps the conversation: the whole session is read first.
+    {
+        Sandbox stored;
+        Session kept;
+        {
+            SessionStore first(stored.home);
+            kept = first.create(stored.project.string(), Permission::WorkspaceEdits);
+            Turn turn;
+            turn.request = "Fix add";
+            kept.turns.push_back(turn);
+            kept.messages.push_back({"user", "Fix add", {}, ""});
+            kept.activities.push_back(Activity{});
+            first.save(kept);
+            SessionStore::flush();
+        }
+        {
+            SessionStore second(stored.home);
+            CHECK(second.listing().size() == 1 && second.listing()[0].partial);
+            Session stub = second.listing()[0];
+            stub.automatic_compaction = !stub.automatic_compaction;
+            second.save(stub);
+            CHECK(!stub.partial && stub.messages.size() == 1 && stub.turns.size() == 1 && stub.activities.size() == 1);
+            SessionStore::flush();
+        }
+        const Session read = session_from_json(json::parse(read_file(stored.home / "sessions" / (kept.id + ".json"))));
+        CHECK(read.messages.size() == 1 && read.turns.size() == 1 && read.activities.size() == 1 && read.automatic_compaction != kept.automatic_compaction);
+        // One that cannot be read whole is refused, not written.
+        {
+            SessionStore third(stored.home);
+            Session stub = third.listing()[0];
+            stub.id = "no-such-session";
+            bool refused = false;
+            try {
+                third.save(stub);
+            } catch (const Error&) {
+                refused = true;
+            }
+            CHECK(refused);
+            SessionStore::flush();
+            CHECK(!fs::exists(stored.home / "sessions" / "no-such-session.json"));
+        }
+    }
+
+    // 2. A write that fails is said on the next save, and load() returns the newest copy, not the older file.
+    {
+        Sandbox stored;
+        SessionStore store(stored.home);
+        Session session = store.create(stored.project.string(), Permission::WorkspaceEdits);
+        session.title = "On disk";
+        store.save(session);
+        SessionStore::flush();
+        const fs::path file = stored.home / "sessions" / (session.id + ".json");
+        fs::remove(file);
+        fs::create_directories(file);  // a folder where the file goes: the write fails
+        session.title = "Newer";
+        store.save(session);
+        CHECK(!SessionStore::write_errors().empty());
+        const std::optional<Session> latest = store.load(session.id);
+        CHECK(latest && latest->title == "Newer");
+        // Said once, after the next save; the save itself never throws for it.
+        session.title = "Newest";
+        store.save(session);
+        const std::string said = store.take_write_error(session.id);
+        CHECK(said.find("could not be saved") != std::string::npos && store.take_write_error(session.id).empty());
+        SessionStore::flush();
+        fs::remove_all(file);
+        store.save(session);
+        CHECK(SessionStore::write_errors().empty());
+        CHECK(read_file(file).find("\"title\":\"Newest\"") != std::string::npos);
+    }
+
+    // 3. The sandbox question in the background carries its answers; a bare yes never runs it outside.
+    {
+        Sandbox box;
+        const std::string id = "abcdef0123";
+        const fs::path folder = box.home / "background-tasks" / id;
+        fs::create_directories(folder);
+        auto waiting = [&] {
+            write_file_atomic(folder / "status.json", json{{"state", background::kNeedsOk}, {"pid", static_cast<int>(::getpid())}, {"started", 1},
+                                                       {"approval", {{"id", "r1"}, {"tool", "run_command"}, {"title", step_out::kInternetTitle}, {"choices", {step_out::kRunOutside, step_out::kAllowInternet, step_out::kKeepBlocked}}}}}.dump());
+        };
+        waiting();
+        const TaskStatus state = background::status(id, box.home);
+        CHECK(state.approval && state.approval->choices.size() == 3 && state.approval->choices[1] == step_out::kAllowInternet);
+        bool refused = false;
+        try {
+            background::decide(id, "r1", true, box.home);
+        } catch (const Error&) {
+            refused = true;
+        }
+        CHECK(refused && !fs::exists(folder / "decision.json"));
+        background::decide(id, "r1", true, box.home, 1);
+        json decided = json::parse(read_file(folder / "decision.json"));
+        CHECK(decided.value("choice", -1) == 1 && decided.value("decision", "") == "allow");
+        background::decide(id, "r1", false, box.home);
+        decided = json::parse(read_file(folder / "decision.json"));
+        CHECK(decided.value("choice", -1) == 2 && decided.value("decision", "") == "deny");
+        // The command line lists the answers with their numbers.
+        const Workspace workspace(box.project.string());
+        CHECK(background::command("allow " + id + " 2", workspace, std::nullopt, false, "", box.home).find("Allowed") != std::string::npos);
+        decided = json::parse(read_file(folder / "decision.json"));
+        CHECK(decided.value("choice", -1) == 1);
+    }
+
+    Sandbox box;
+    SessionStore store(box.home);
+    const std::string root = Workspace(box.project.string()).root();
+    const auto never = [](const ApprovalRequest&) { return false; };
+    const auto quiet = [](const AgentEvent&) {};
+
+    // 5. Continue on a new agent: the files the paused request wrote count as seen, its start is kept, and it finishes.
+    {
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ScriptedModel first;
+        first.replies = {call("write_file", {{"path", "made.txt"}, {"content", "one\n"}}), call("read_file", {{"path", "ten.txt"}})};
+        Agent paused(store, first, never, quiet);
+        paused.action_limit = 1;
+        paused.run(session, "Make made.txt.");
+        CHECK(session.ending && session.ending->code == "step_limit");
+        const std::optional<std::pair<snapshot::Map, bool>> start = request_starts::find(session.id);
+        CHECK(start && !start->first.count("made.txt") && start->first.count("calc.py"));
+        session.turns.back().finished.clear();
+        ScriptedModel second;
+        second.replies = {call("write_file", {{"path", "made.txt"}, {"content", "two\n"}}), say("Made it.")};
+        Agent resumed(store, second, never, quiet);
+        resumed.run(session, Agent::kContinue);
+        CHECK(session.state == "Completed" && box.read("made.txt") == "two\n" && session.activities.back().state == "completed");
+        CHECK(!session.turns.back().finished.empty() && session.turns.size() == 1);
+    }
+
+    // 6. A match that ignored indentation puts new_text at the file's indentation; each match its own.
+    {
+        const std::string file = "    if x:\n        foo()";
+        const ed::Found found = ed::find(file, "if x:\n    foo()");
+        CHECK(found.matches.size() == 1 && found.indent_loose);
+        CHECK(ed::apply(file, found, "if x:\n    bar()", false) == "    if x:\n        bar()");
+        const std::string two = "  call()\n    call()\n";
+        const ed::Found both = ed::find(two, "\tcall()");
+        CHECK(both.matches.size() == 2 && both.indent_loose);
+        CHECK(ed::apply(two, both, "\tdone()", true) == "  done()\n    done()\n");
+        // An exact match into a CRLF file is written with CRLF.
+        const ed::Found crlf = ed::find("a\r\nb\r\n", "a");
+        CHECK(!crlf.loose && ed::apply("a\r\nb\r\n", crlf, "x\ny", false) == "x\r\ny\r\nb\r\n");
+        // A loose delete takes its line break, so no blank line is left.
+        const std::string lines = "keep\n    drop me\nkeep2\n";
+        const ed::Found drop = ed::find(lines, "  drop me  ");
+        CHECK(drop.loose && ed::apply(lines, drop, "", false) == "keep\nkeep2\n");
+        CHECK(ed::apply("keep\r\n  drop me\r\nkeep2\r\n", ed::find("keep\r\n  drop me\r\nkeep2\r\n", "drop me "), "", false) == "keep\r\nkeep2\r\n");
+    }
+
+    // 7. A file a helper changed is what the conversation last saw of it: the next edit is not refused as stale.
+    {
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("read_file", {{"path", "calc.py"}}), call("delegate_task", {{"task", "Make add return a + b."}, {"files", {"calc.py"}}}),
+                         call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Changed add."),
+                         call("edit_file", {{"path", "calc.py"}, {"old_text", "return a + b"}, {"new_text", "return b + a"}}), say("Done.")};
+        Agent(store, model, never, quiet).run(session, "Fix add with a helper, then swap it.");
+        CHECK(session.state == "Completed" && box.read("calc.py") == "def add(a, b):\n    return b + a\n");
+    }
+
+    // (a) A response whose calls include ask_user answers every call, run or not; on the last step the batch runs.
+    {
+        Session session = store.create(root, Permission::WorkspaceEdits);
+        ModelReply asking;
+        asking.tool_calls.push_back({"c1", "read_file", json{{"path", "ten.txt"}}.dump()});
+        asking.tool_calls.push_back({"c2", "ask_user", json{{"question", "Which line?"}}.dump()});
+        asking.tool_calls.push_back({"c3", "read_file", json{{"path", "calc.py"}}.dump()});
+        ScriptedModel model;
+        model.replies = {asking};
+        Agent(store, model, never, quiet).run(session, "Read and ask.");
+        std::set<std::string> answered;
+        for (const ChatMessage& message : session.messages) {
+            if (message.role == "tool") answered.insert(message.tool_call_id);
+        }
+        CHECK(answered == (std::set<std::string>{"c1", "c2", "c3"}) && session.state == "Needs your answer");
+
+        Session last = store.create(root, Permission::WorkspaceEdits);
+        ModelReply batch;
+        batch.tool_calls.push_back({"d1", "read_file", json{{"path", "ten.txt"}}.dump()});
+        batch.tool_calls.push_back({"d2", "read_file", json{{"path", "calc.py"}}.dump()});
+        ScriptedModel once;
+        once.replies = {call("read_file", {{"path", "ten.txt"}, {"offset", 2}}), batch};
+        Agent limited(store, once, never, quiet);
+        limited.action_limit = 2;
+        limited.run(last, "Read both.");
+        answered.clear();
+        for (const ChatMessage& message : last.messages) {
+            if (message.role == "tool") answered.insert(message.tool_call_id);
+        }
+        CHECK(answered.count("d1") && answered.count("d2") && last.ending && last.ending->code == "step_limit");
+        // (f) The tools sent stay the same from step to step.
+        CHECK(once.seen_tools.size() == 2 && once.seen_tools[0] == once.seen_tools[1]);
+    }
+
+    // 8. An index entry is written only for the file as it was read: a file changed meanwhile is read again later.
+    for (int round = 0; round < 10; round++) {
+        Sandbox stored;
+        Session made;
+        {
+            SessionStore writing(stored.home);
+            made = writing.create(stored.project.string(), Permission::WorkspaceEdits);
+            made.title = "First";
+            writing.save(made);
+        }
+        SessionStore::flush();
+        fs::remove(stored.home / "session-index.json");
+        {
+            SessionStore reading(stored.home);  // no index: decoded, and its entry is queued
+            made.title = "Changed meanwhile, with a longer title";
+            write_file_atomic(stored.home / "sessions" / (made.id + ".json"), to_json(made).dump());
+        }
+        SessionStore::flush();
+        SessionStore later(stored.home);
+        CHECK(later.listing().size() == 1 && later.listing()[0].title == "Changed meanwhile, with a longer title");
+    }
+
+    // 10. Two requests asking for the same language server at once start it once.
+    {
+        const std::string python = transformers::python();
+        const fs::path fake = fs::absolute(fs::path(__FILE__).parent_path().parent_path().parent_path() / "macos" / "Tests" / "fake-language-server.py").lexically_normal();
+        if (!python.empty() && fs::exists(fake)) {
+            const LanguageServer slow{"slow", {"sh", "-c", "sleep 0.3; exec \"$0\" \"$1\"", python, fake.string()}, "c"};
+            LanguageSessions sessions;
+            const Workspace workspace(box.project.string());
+            std::pair<std::shared_ptr<LanguageSession>, bool> one, two;
+            std::thread a([&] { one = sessions.session(slow, workspace, false); });
+            std::thread b([&] { two = sessions.session(slow, workspace, false); });
+            a.join();
+            b.join();
+            CHECK(one.first && one.first == two.first && one.second != two.second);
+        }
+    }
+
+    // (b) Saved tool names compare as the names offered now.
+    {
+        CHECK(canonical_tool("create_file") == "write_file" && canonical_tool("replace_file") == "write_file" && canonical_tool("edit_file") == "edit_file");
+        policies::set_tool("create_file", false, root, box.home);
+        const std::optional<ProjectPolicy> policy = policies::load(box.home, root);
+        CHECK(policy && policy->disabled_tools == (std::vector<std::string>{"write_file"}));
+        bool off = false;
+        try {
+            policy->check("write_file");
+        } catch (const Error&) {
+            off = true;
+        }
+        CHECK(off);
+        policies::set_tool("write_file", true, root, box.home);
+        CHECK(policies::disabled_tools(box.home, root).empty());
+        ApprovalRules rules(box.home, root);
+        rules.add("replace_file", "src");
+        CHECK(rules.allows("write_file", "src/app.js") && ApprovalRules(box.home, root).allows("create_file", "src/x.js"));
+    }
+
+    // (e) "Allow internet for this project" is kept for the project: its later sessions ask too.
+    {
+        network_settings::set_computer(box.home, "web");
+        Session here = store.create(root, Permission::Auto);
+        CHECK(network_settings::mode(here, box.home) == "web");
+        network_settings::set_project(box.home, root, "ask");
+        CHECK(network_settings::project_mode(box.home, root) == "ask" && network_settings::mode(here, box.home) == "ask" && network_settings::asks(here, box.home));
+        Session elsewhere = here;
+        elsewhere.workspace = (box.base / "other").string();
+        elsewhere.project.clear();
+        CHECK(network_settings::mode(elsewhere, box.home) == "web");
+        network_settings::set_project(box.home, root, "");
+        network_settings::set_computer(box.home, "ask");
+    }
+
+    // (h) Without a context-memory profile the room stays within 32K; 128K only when the profile is known.
+    {
+        CHECK(mason::models_view::room_for(4 * kGiB, 64 * kGiB) == 32768);
+        MemoryProfile known;
+        known.weight_bytes = 4 * kGiB;
+        known.kv_bytes_per_token = 1024;
+        known.context_declared = true;
+        known.max_context = 131072;
+        CHECK(known.estimated() && mason::models_view::room_for(4 * kGiB, 64 * kGiB, 131072, &known) == 131072);
+        MemoryProfile unknown = known;
+        unknown.unknown = "qwen9";
+        CHECK(mason::models_view::room_for(4 * kGiB, 64 * kGiB, 131072, &unknown) == 32768);
+    }
+
+    // (i) A command that does not exist is not the sandbox's doing: no question.
+    {
+        CHECK(!step_out::cause("nosuchtool --build", "bwrap: execvp nosuchtool: No such file or directory\n", root));
+        CHECK(step_out::cause("npm install", "npm ERR! getaddrinfo ENOTFOUND registry.npmjs.org\n", root).has_value());
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -8592,7 +8900,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

@@ -36,6 +36,8 @@ struct ChangedFile {
 
 struct TaskApproval {
     std::string id, tool, title, detail, subject;
+    /// A question with its own answers (the sandbox question): one button each; the last one is the "no".
+    std::vector<std::string> choices = {};
 };
 
 struct TaskStatus {
@@ -105,7 +107,9 @@ std::vector<std::pair<BackgroundTask, TaskStatus>> all(const Workspace* workspac
 std::vector<std::string> tail(const std::string& id, size_t lines, const fs::path& home);
 /// Answers the approval the run is waiting on. `request` must be that approval's id, so an answer meant for an
 /// earlier question cannot allow a later one.
-void decide(const std::string& id, const std::string& request, bool allow, const fs::path& home);
+/// Answers a run's approval. For one with choices, `choice` (0-based) picks the answer and is required for a yes; a
+/// no is the last choice. A bare yes never stands for a choice.
+void decide(const std::string& id, const std::string& request, bool allow, const fs::path& home, int choice = -1);
 void cancel(const std::string& id, const fs::path& home);
 
 /// The files a finished run changed in its worktree, with +/− and hunk counts.

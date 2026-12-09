@@ -7,6 +7,10 @@
 
 namespace mason {
 
+/// A tool's name as Mason offers it now: older names kept in saved policies and rules (create_file, replace_file)
+/// mean write_file. Every comparison of a saved tool name goes through this.
+std::string canonical_tool(const std::string& name);
+
 struct ProjectPolicy {
     std::string name, workspace;
     std::vector<std::string> disabled_tools;

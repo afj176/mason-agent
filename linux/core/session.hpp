@@ -386,6 +386,11 @@ public:
     SessionStore& operator=(const SessionStore&) = delete;
     /// Waits until every session saved so far, by any store in this process, is on disk.
     static void flush();
+    /// Waits like flush(), then says which writes failed and have not succeeded since; empty when all are on disk.
+    static std::string write_errors();
+    /// Why the last background write of this session failed, once; empty when it did not. The app shows it after its
+    /// next save (a save never throws for it, so a run on another thread is not stopped by a full disk).
+    std::string take_write_error(const std::string& id);
     /// Newest first, as the index has them: a session not opened yet is `partial` (its summary only).
     const std::vector<Session>& listing() const { return sessions_; }
     /// The whole session, read from disk when only its summary was loaded.

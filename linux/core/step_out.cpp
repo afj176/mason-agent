@@ -79,7 +79,11 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
     for (const std::string& line : split(output, '\n')) {
         const bool read_only = contains_ci(line, "Read-only file system");
         const bool denied = contains_ci(line, "Permission denied");
-        const bool refused = starts_with(trim(line), "bwrap:");
+        // "bwrap: execvp NAME: No such file or directory" is a command that does not exist, not the sandbox refusing it:
+        // running it outside would fail the same way, so it is never a reason to ask.
+        const bool missing_program = starts_with(trim(line), "bwrap:") && (contains_ci(line, "execvp") || contains_ci(line, "No such file or directory"));
+        const bool refused = starts_with(trim(line), "bwrap:") && !missing_program;
+        if (missing_program) continue;
         if (!read_only && !denied && !refused) continue;
         if (!refused) {
             // Only a path outside the project: a project file the program cannot write is the project's own problem.

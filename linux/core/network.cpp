@@ -165,7 +165,47 @@ std::string mode(const Session& session, const fs::path& home) {
     // "default" is what the access picker saved for web only before 2.19.
     if (session.network == "ask" || session.network == "off" || session.network == "web") return session.network;
     if (session.network == "default") return "web";
-    return home.empty() ? "ask" : mode(home);
+    if (home.empty()) return "ask";
+    const std::string project = project_mode(home, session.project.empty() ? session.workspace : session.project);
+    return project.empty() ? mode(home) : project;
+}
+
+namespace {
+std::string project_key(const std::string& project) {
+    std::error_code ignored;
+    const fs::path resolved = fs::weakly_canonical(project, ignored);
+    return resolved.empty() ? project : resolved.string();
+}
+}  // namespace
+
+std::string project_mode(const fs::path& home, const std::string& project) {
+    if (project.empty()) return "";
+    std::error_code failure;
+    if (!fs::exists(home / "network-projects.json", failure)) return "";
+    try {
+        const json value = json::parse(read_file(home / "network-projects.json"), nullptr, false);
+        const std::string key = project_key(project);
+        if (!value.is_object() || !value.contains(key) || !value[key].is_string()) return "";
+        const std::string word = value[key].get<std::string>();
+        return word == "ask" || word == "web" || word == "off" ? word : "";
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+
+void set_project(const fs::path& home, const std::string& project, const std::string& mode) {
+    if (project.empty()) return;
+    if (!mode.empty() && mode != "ask" && mode != "web" && mode != "off") throw Error("Use ask, web or off.");
+    json value = json::object();
+    try {
+        const json read = json::parse(read_file(home / "network-projects.json"), nullptr, false);
+        if (read.is_object()) value = read;
+    } catch (const std::exception&) {
+    }
+    if (mode.empty()) value.erase(project_key(project));
+    else value[project_key(project)] = mode;
+    fs::create_directories(home);
+    write_file_atomic(home / "network-projects.json", value.dump(2));
 }
 
 const std::array<const char*, 3>& modes() {

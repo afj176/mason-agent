@@ -41,6 +41,10 @@ const std::array<const char*, 3>& labels();
 std::string describe(const std::string& mode);
 /// Saves the computer's setting: ask or default removes it, web and off are saved.
 void set_computer(const fs::path& home, const std::string& mode);
+/// A project's own setting ("ask", "web" or "off"), saved by "Allow internet for this project"; empty when it has none.
+/// A session without its own choice follows its project's, then the computer's.
+std::string project_mode(const fs::path& home, const std::string& project);
+void set_project(const fs::path& home, const std::string& project, const std::string& mode);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
 /// Whether this session's commands ask: its own choice when it has made one, otherwise the computer's.

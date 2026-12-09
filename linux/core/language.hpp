@@ -9,6 +9,8 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
+#include <set>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -114,6 +116,8 @@ private:
     std::mutex lock_;
     std::map<std::string, std::shared_ptr<LanguageSession>> sessions_;
     std::map<std::string, std::string> failed_;
+    std::set<std::string> starting_;      ///< servers being started: another asker waits for that start
+    std::condition_variable started_;
 };
 
 namespace language_servers {

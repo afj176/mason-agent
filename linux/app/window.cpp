@@ -2081,13 +2081,25 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
     }
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     const std::string id = task.id;
-    auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
-    allow->add_css_class("suggested-action");
-    allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
-    auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
-    deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
-    buttons->append(*allow);
-    buttons->append(*deny);
+    if (!asked.choices.empty()) {
+        // The sandbox question: one button per answer, as in the foreground; the last is the no.
+        for (size_t i = 0; i < asked.choices.size(); i++) {
+            auto* choice = Gtk::make_managed<Gtk::Button>(asked.choices[i]);
+            if (i == 0) choice->add_css_class("suggested-action");
+            const bool yes = i + 1 < asked.choices.size();
+            const int picked = static_cast<int>(i);
+            choice->signal_clicked().connect([this, id, yes, picked] { Glib::signal_idle().connect_once([this, id, yes, picked] { controller_.background_answer(id, yes, picked); }); });
+            buttons->append(*choice);
+        }
+    } else {
+        auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
+        allow->add_css_class("suggested-action");
+        allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
+        auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
+        deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
+        buttons->append(*allow);
+        buttons->append(*deny);
+    }
     if (!in_view) {
         auto* go = Gtk::make_managed<Gtk::Button>("Go to it");
         go->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.open_background(id); }); });

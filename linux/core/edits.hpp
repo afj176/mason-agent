@@ -18,6 +18,11 @@ struct Found {
     std::vector<Match> matches;
     /// True when the match needed CRLF/LF normalised, trailing whitespace or leading indentation ignored.
     bool loose = false;
+    /// True when leading indentation was ignored: new_text is moved by the difference between each match's indentation
+    /// and old_text's (the line below says which line of old_text that is, and its indentation).
+    bool indent_loose = false;
+    size_t indent_line = 0;
+    std::string old_indent = "";
 };
 
 /// old_text tried exactly first; then with CRLF/LF normalised; then ignoring trailing whitespace on each line; then

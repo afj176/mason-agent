@@ -58,6 +58,7 @@ Controller::Controller() {
 
 Controller::~Controller() {
     *alive_ = false;
+    if (review_thread_.joinable()) review_thread_.join();
     SessionStore::flush();  // every save is on disk before Mason closes
     if (update_cancel_ && update.stage == UpdateStage::Downloading) update_cancel_->store(true);
     if (update_thread_.joinable()) update_thread_.join();
@@ -198,12 +199,34 @@ void Controller::flush_feed() {
 const Session* Controller::session() const {
     for (Session& item : sessions_) {
         if (item.id != selection) continue;
-        if (item.partial && store_) {
-            if (std::optional<Session> whole = store_->load(item.id)) item = std::move(*whole);
-        }
+        if (Session* full = whole(item.id)) return full;
         return &item;
     }
     return nullptr;
+}
+
+Session* Controller::whole(const std::string& id) const {
+    for (Session& item : sessions_) {
+        if (item.id != id) continue;
+        // A session listed from the index is read whole before anything copies it to change, save or export it.
+        if (item.partial && store_) {
+            if (std::optional<Session> full = store_->load(item.id)) item = std::move(*full);
+        }
+        return item.partial ? nullptr : &item;
+    }
+    return nullptr;
+}
+
+void Controller::relist() {
+    // The store lists summaries; a session already read whole here stays whole unless the list has a newer save.
+    std::vector<Session> listed = store_->listing();
+    for (Session& item : listed) {
+        if (!item.partial) continue;
+        const auto had = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& each) { return each.id == item.id; });
+        if (had != sessions_.end() && !had->partial && had->updated >= item.updated) item = *had;
+    }
+    sessions_ = std::move(listed);
+    sessions_epoch_++;
 }
 
 std::vector<std::string> Controller::projects() const {
@@ -331,8 +354,8 @@ void Controller::fork_into_worktree(const std::string& name) {
 }
 
 void Controller::export_session(const std::string& id, const std::string& path, bool sanitize) {
-    const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
-    if (found == sessions_.end()) return;
+    const Session* found = whole(id);
+    if (!found) return;
     try {
         write_file_atomic(path, transfer::export_session(*found, sanitize));
         notice.emit(std::string("Saved ") + (sanitize ? "a sanitized copy of " : "") + "the session to " + path);
@@ -378,6 +401,8 @@ void Controller::attach_window(const std::optional<DesktopWindow>& window) {
 void Controller::keep(Session& session) {
     try {
         store_->save(session);
+        // A write of this session that failed in the background is said now; the newest copy is kept for the next.
+        if (const std::string failed = store_->take_write_error(session.id); !failed.empty()) notice.emit(failed);
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }
@@ -436,7 +461,7 @@ void Controller::review_changes() {
     reviewing = true;
     plan_cancel_ = make_cancel();
     changed.emit();
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     plan_thread_ = std::thread([this, alive, working = *current, target = *endpoint, cancel = plan_cancel_, home = store_->home()] {
         ReviewFindings found;
         std::string problem;
@@ -453,8 +478,8 @@ void Controller::review_changes() {
         if (!*alive) return;
         post([this, found, problem, id = working.id] {
             reviewing = false;
-            const auto latest = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& each) { return each.id == id; });
-            if (problem.empty() && latest != sessions_.end() && !found.comments.empty()) {
+            const Session* latest = whole(id);
+            if (problem.empty() && latest && !found.comments.empty()) {
                 Session updated = *latest;
                 for (const ReviewComment& item : found.comments) {
                     if (updated.comments.size() < review::kLimit) updated.comments.push_back(item);
@@ -522,7 +547,7 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
     milestone_busy = id;
     plan_cancel_ = make_cancel();
     changed.emit();
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     plan_thread_ = std::thread([this, alive, item = *found, plan = current->milestones, folder = current->workspace, session_id = current->id, allowed, automatic, observation, cancel = plan_cancel_] {
         std::optional<MilestoneReceipt> receipt;
         std::string problem;
@@ -536,8 +561,8 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
         post([this, receipt, problem, session_id, id = item.id] {
             milestone_busy.clear();
             // The session may have moved on while the workflow ran; only the receipt is added.
-            const auto latest = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& each) { return each.id == session_id; });
-            if (receipt && latest != sessions_.end()) {
+            const Session* latest = whole(session_id);
+            if (receipt && latest) {
                 Session updated = *latest;
                 for (Milestone& each : updated.milestones) {
                     if (each.id == id) each.receipt = receipt;
@@ -605,7 +630,7 @@ void Controller::set_internet(int index) {
 }
 
 void Controller::discover_new_mcp(const McpServer& server, std::function<void(const std::vector<McpTool>&, const std::string&)> done) {
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive, server, done] {
         std::vector<McpTool> offered;
         std::string problem;
@@ -654,7 +679,7 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     const fs::path home = store_->home();
     const std::optional<ModelEndpoint> target = endpoint;
     const bool automatic = current->permission == Permission::Auto && !current->ask_only;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     // Some of these run git, so they work off the main thread and report back.
     if (name == "/network") {
         // The choice is this session's, so it is made here, where the session is kept.
@@ -851,7 +876,7 @@ void Controller::send(const std::string& text) {
     }
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     // Models › In use › Thinking, kept per model; a session's own reasoning level, when it has one, is applied after it and wins.
     const std::optional<LocalModel> file = server() && server()->endpoint == target ? std::optional<LocalModel>(server()->model) : std::nullopt;
     const std::string thinking_choice = models_view::thinking_for(models_view::thinking_choice_for(target, file, store_->home()), working.permission, working.ask_only);
@@ -1206,7 +1231,7 @@ void Controller::compact() {
     run_cancel_ = make_cancel();
     const ModelEndpoint target = *endpoint;
     const CancelToken cancel = run_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     run_thread_ = std::thread([this, working = *current, target, cancel, alive]() mutable {
         std::string message;
         bool done = false;
@@ -1232,8 +1257,8 @@ void Controller::compact() {
 
 void Controller::set_automatic_compaction(const std::string& id, bool on) {
     if (running || !store_) return;
-    const auto found = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& item) { return item.id == id; });
-    if (found == sessions_.end()) return;
+    const Session* found = whole(id);
+    if (!found) return;
     Session updated = *found;
     updated.automatic_compaction = on;
     try {
@@ -1325,7 +1350,7 @@ void Controller::run_due_schedules(const std::string& only) {
     schedules_running_ = true;
     schedule_cancel_ = make_cancel();
     const CancelToken cancel = schedule_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     const std::string program = mason_program();
     schedule_thread_ = std::thread([this, chosen, cancel, alive, program] {
         for (const Schedule& schedule : chosen) {
@@ -1335,8 +1360,7 @@ void Controller::run_due_schedules(const std::string& only) {
             if (!*alive) return;
             const std::string name = schedule.name;
             post([this, name, outcome] {
-                sessions_ = store_->listing();
-                sessions_epoch_++;
+                relist();
                 changed.emit();
                 notification.emit("Scheduled: " + name, outcome);
             });
@@ -1376,7 +1400,7 @@ void Controller::run_in_background(const std::string& text, const std::string& g
     const std::string folder = current->workspace, program = mason_program();
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
     const ModelEndpoint target = *endpoint;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     notice.emit("Starting in the background: copying the project into its own worktree");
     std::thread([this, alive, input, answer, folder, program, permission, target, home] {
         std::string said;
@@ -1393,13 +1417,14 @@ void Controller::run_in_background(const std::string& text, const std::string& g
     }).detach();
 }
 
-void Controller::background_answer(const std::string& id, bool allow) {
+void Controller::background_answer(const std::string& id, bool allow, int choice) {
     if (!store_) return;
     try {
         const TaskStatus state = background::status(id, store_->home());
         if (!state.approval) throw Error("This run is not waiting for your OK.");
-        background::decide(id, state.approval->id, allow, store_->home());
-        notice.emit((allow ? "Allowed: " : "Denied: ") + state.approval->title);
+        background::decide(id, state.approval->id, allow, store_->home(), choice);
+        const bool chosen = choice >= 0 && static_cast<size_t>(choice) < state.approval->choices.size();
+        notice.emit((chosen ? state.approval->choices[static_cast<size_t>(choice)] + ": " : allow ? "Allowed: " : "Denied: ") + state.approval->title);
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }
@@ -1409,7 +1434,7 @@ void Controller::background_answer(const std::string& id, bool allow) {
 void Controller::background_apply(const std::string& id, const std::vector<std::string>& paths) {
     if (!store_) return;
     const fs::path home = store_->home();
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive, id, paths, home] {
         std::string said;
         try {
@@ -1528,7 +1553,7 @@ void Controller::discover_mcp(const std::string& name) {
     if (mcp_thread_.joinable()) mcp_thread_.join();
     mcp_busy = name;
     changed.emit();
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     mcp_thread_ = std::thread([this, server = *found, alive] {
         std::vector<McpTool> offered;
         std::string problem;
@@ -1605,7 +1630,7 @@ void Controller::model_task(const std::string& label, std::function<std::functio
     model_busy = label;
     model_cancel_ = make_cancel();
     const CancelToken cancel = model_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     model_thread_ = std::thread([this, work = std::move(work), cancel, alive, label] {
         std::function<void()> done;
         std::string failure;
@@ -1635,7 +1660,17 @@ void Controller::start_remembered() {
     if (preferences.last_endpoint && local(preferences.last_endpoint->url) && local_port_open(preferences.last_endpoint->url)) {
         const ModelEndpoint remembered = *preferences.last_endpoint;
         model_task("Checking that " + remembered.model + " answers…", [this, remembered](const auto&, const CancelToken& cancel) -> std::function<void()> {
-            wait_until_ready(remembered, std::chrono::steady_clock::now() + std::chrono::seconds(30), cancel, nullptr, nullptr, false);
+            try {
+                wait_until_ready(remembered, std::chrono::steady_clock::now() + std::chrono::seconds(30), cancel, nullptr, nullptr, false);
+            } catch (const Cancelled&) {
+                throw;
+            } catch (const std::exception&) {
+                // It did not answer. The scan's choice is made again (a found server, or the model used last), since
+                // the scan running beside this one left the choice to it.
+                return [this] {
+                    if (!endpoint) refresh_models(true);
+                };
+            }
             return [this, remembered] {
                 if (endpoint) return;
                 endpoint = remembered;
@@ -1774,7 +1809,7 @@ void Controller::refresh_models(bool start_last_if_needed) {
         };
     };
     const CancelToken cancel = scan_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     scan_thread_ = std::thread([this, work, cancel, alive] {
         std::function<void()> done;
         try {
@@ -1820,7 +1855,7 @@ void Controller::start_model(const LocalModel& model, int context, bool cpu_only
     load_failure.clear();
     load_failure_model.clear();
     load_percent = -1;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     model_task("Starting " + model.name + "…", [this, model, context, cpu_only, runtime, alive](const auto& progress, const CancelToken& cancel) -> std::function<void()> {
         std::shared_ptr<ModelServer> started;
         // When the check began: the time to the ready reply is what In use calls "answered in".
@@ -1991,7 +2026,7 @@ void Controller::fetch(const HubBuild& build, const HubRepository& from, bool us
 
 void Controller::run_download(const UnfinishedDownload& job) {
     if (download || !model_busy.empty()) return;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     finished_download.reset();
     // The strip shows it at once, before the first bytes arrive.
     DownloadState first;
@@ -2144,7 +2179,7 @@ void Controller::test_speed() {
     if (speed_thread_.joinable()) speed_thread_.join();
     speed_testing = true;
     const ModelEndpoint target = *endpoint;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     speed_thread_ = std::thread([this, target, alive] {
         SpeedReading reading;
         reading.model = target.model;
@@ -2198,7 +2233,7 @@ void Controller::start_test_now(const LocalModel& model) {
     test_cancel_ = make_cancel();
     const CancelToken cancel = test_cancel_;
     const ModelEndpoint target = *endpoint;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     const fs::path home_folder = data_home();
     test_thread_ = std::thread([this, model, target, cancel, alive, home_folder] {
         std::string failure;

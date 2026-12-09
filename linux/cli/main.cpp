@@ -451,7 +451,8 @@ public:
         // The daily checks may still be talking to GitHub: stop them and wait, before exit tears libcurl down.
         checks_.stop();
         server_.reset();
-        SessionStore::flush();  // every save is on disk before the program ends
+        // Every save is on disk before the program ends; one that could not be written is said.
+        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) std::cerr << "Mason could not save: " << failed << "\n";
     }
 
 private:

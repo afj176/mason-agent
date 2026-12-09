@@ -7,10 +7,17 @@
 
 namespace mason {
 
-void ProjectPolicy::check(const std::string& tool, const std::string& workflow) const {
+std::string canonical_tool(const std::string& name) {
+    const std::string trimmed = trim(name);
+    if (trimmed == "create_file" || trimmed == "replace_file") return "write_file";
+    return trimmed;
+}
+
+void ProjectPolicy::check(const std::string& given, const std::string& workflow) const {
+    const std::string tool = canonical_tool(given);
     // The loop cannot work without loading tool groups, so that is never switched off.
     if (tool == "enable_tools") return;
-    const bool off =std::find(disabled_tools.begin(), disabled_tools.end(), tool) != disabled_tools.end();
+    const bool off = std::any_of(disabled_tools.begin(), disabled_tools.end(), [&](const std::string& item) { return canonical_tool(item) == tool; });
     const bool unlisted = tool == "run_workflow" && workflows && std::find(workflows->begin(), workflows->end(), workflow) == workflows->end();
     if (off || unlisted) {
         throw Error("The project policy " + name + " does not allow " + (tool == "run_workflow" ? "the workflow " + workflow : tool) + ". The user set it; do not look for a way around it.");
@@ -69,7 +76,7 @@ void switch_name(std::vector<std::string>& names, const std::string& name, bool 
 void set_tool(const std::string& tool, bool on, const std::string& workspace, const fs::path& home) {
     if (trim(tool).empty()) throw Error("Name a tool.");
     ProjectPolicy policy = load(home, workspace, true).value_or(fresh(workspace));
-    switch_name(policy.disabled_tools, trim(tool), !on);
+    switch_name(policy.disabled_tools, canonical_tool(tool), !on);
     set(policy, home, workspace);
 }
 
@@ -110,7 +117,10 @@ std::optional<ProjectPolicy> load(const fs::path& home, const std::string& works
     policy.workspace = value.value("workspace", "");
     if (value.contains("disabledTools") && value["disabledTools"].is_array()) {
         for (const json& item : value["disabledTools"]) {
-            if (item.is_string()) policy.disabled_tools.push_back(item.get<std::string>());
+            // Saved under an older name, switched off under the name offered now; each name once.
+            if (!item.is_string()) continue;
+            const std::string name = canonical_tool(item.get<std::string>());
+            if (std::find(policy.disabled_tools.begin(), policy.disabled_tools.end(), name) == policy.disabled_tools.end()) policy.disabled_tools.push_back(name);
         }
     }
     if (value.contains("disabledSkills") && value["disabledSkills"].is_array()) {
@@ -160,7 +170,10 @@ std::string command(const std::string& rest, const Workspace& workspace, const f
     }
     ProjectPolicy policy = existing.value_or(fresh(root));
     const std::string verb = to_lower(words[0]);
-    const std::vector<std::string> named(words.begin() + 1, words.end());
+    std::vector<std::string> named(words.begin() + 1, words.end());
+    if (verb == "disable" || verb == "enable") {
+        for (std::string& name : named) name = canonical_tool(name);
+    }
     if (verb == "disable") {
         if (named.empty()) throw Error("Name the tools to switch off.");
         std::set<std::string> all(policy.disabled_tools.begin(), policy.disabled_tools.end());

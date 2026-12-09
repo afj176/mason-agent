@@ -370,7 +370,7 @@ void ModelsPage::build(const std::string& tab) {
 void ModelsPage::read_machine() {
     if (reading_) return;
     reading_ = true;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     const std::string before = cpu_before_;
     std::thread([this, alive, before] {
         Machine machine = models_view::read_machine();

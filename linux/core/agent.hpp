@@ -275,10 +275,12 @@ private:
     struct PendingCheck {
         std::string activity_id, server;
         std::future<std::pair<std::string, bool>> found;  ///< the note, and whether it is a failure to check
+        std::string file = "";                             ///< the checked file (its seen_ key)
     };
     std::vector<PendingCheck> pending_checks_;
     /// Waits for the checks still running and returns what they found, also adding it to each edit's activity.
-    std::string collect_checks(Session& session);
+    /// A check of a file in `edited_again` is dropped: that file was just edited again, so what was found is stale.
+    std::string collect_checks(Session& session, const std::set<std::string>& edited_again = {});
     std::map<std::string, bool> language_answers_;
     std::set<std::string> language_told_;
     /// What the language's server says about a file this request just wrote, to go back with the edit's result.
@@ -295,7 +297,7 @@ private:
     bool hooks_need_sandbox_ = true;
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
     /// Returns what failed, or an empty string.
-    std::string run_hooks(const std::string& event, const Workspace& workspace, const Session& session, const CancelToken& cancel);
+    std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     std::unique_ptr<NetworkRelay> network_;
     NetworkRelay* relay(const Session& session);
@@ -353,6 +355,13 @@ private:
 
 /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start, so the
 /// model is not sent every definition with every step.
+/// The project as each recent request found it (the test proof's "before"), kept per session in this process so
+/// /continue, which runs on a new agent, keeps the start the paused request had.
+namespace request_starts {
+void keep(const std::string& session, const snapshot::Map& start, bool complete);
+std::optional<std::pair<snapshot::Map, bool>> find(const std::string& session);
+}  // namespace request_starts
+
 namespace tool_groups {
 struct Group {
     std::string name, summary;

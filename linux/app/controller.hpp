@@ -188,7 +188,7 @@ public:
     void run_in_background(const std::string& text, const std::string& git = "");
     /// The project has no Git repository and the user has not chosen yet: the window asks, then runs it again with the answer.
     sigc::signal<void(const std::string& text)> git_question;
-    void background_answer(const std::string& id, bool allow);
+    void background_answer(const std::string& id, bool allow, int choice = -1);
     void background_apply(const std::string& id, const std::vector<std::string>& paths);
     void background_discard(const std::string& id);
     void background_stop(const std::string& id);
@@ -221,6 +221,9 @@ public:
     /// there too). Empty until the first answer; `changed` follows each answer. The answer is kept per session until
     /// its requests, decisions, state or save time change.
     std::optional<bool> review_known(const Session& item);
+    /// The session read whole (a listed summary is loaded first), or null when it cannot be read. Every path that
+    /// copies a session to change, save or export it goes through this.
+    Session* whole(const std::string& id) const;
     void keep_file(const std::string& path);
     void keep_all();
     void undo_file(const std::string& path);
@@ -464,6 +467,8 @@ private:
     void post(std::function<void()> work, bool state = true);
     void drain();
     void replace(const Session& session);
+    /// Lists the store's sessions again, keeping the ones already read whole here.
+    void relist();
     /// Saves a changed session and shows it.
     void keep(Session& session);
     /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
@@ -500,6 +505,7 @@ private:
         bool running = false;
     };
     std::shared_ptr<ReviewWork> review_work_ = std::make_shared<ReviewWork>();
+    std::thread review_thread_;  ///< joined before the controller (and the session writer) goes away
     std::map<std::string, std::pair<std::string, bool>> review_cache_;
     std::map<std::string, std::string> review_asked_;  ///< id → the key being worked out
     std::shared_ptr<ModelServer> server_;  // shared only so a finished start can be handed from its thread to the main thread
@@ -536,7 +542,8 @@ private:
     std::condition_variable approval_answered_;
     std::optional<bool> approval_answer_;
     std::optional<ChatAnswer> chat_answer_;
-    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    /// False once the controller is going away; read from worker threads, so atomic.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     background::Watcher background_watcher_;
 };
 

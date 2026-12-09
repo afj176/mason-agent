@@ -91,12 +91,16 @@ std::optional<bool> Controller::review_known(const Session& item) {
     if (const auto asked = review_asked_.find(item.id); asked != review_asked_.end() && asked->second == key) return last;
     review_asked_[item.id] = key;
     const std::shared_ptr<ReviewWork> work = review_work_;
-    std::lock_guard<std::mutex> guard(work->lock);
-    work->jobs.emplace_back(key, item.id, item.partial ? std::nullopt : std::optional<Session>(item));
-    if (work->running) return last;
-    work->running = true;
+    {
+        std::lock_guard<std::mutex> guard(work->lock);
+        work->jobs.emplace_back(key, item.id, item.partial ? std::nullopt : std::optional<Session>(item));
+        if (work->running) return last;
+        work->running = true;
+    }
+    // The last worker has said it is done; it is joined before the next starts, and ~Controller joins the current one.
+    if (review_thread_.joinable()) review_thread_.join();
     const fs::path home = home_or_default(this->home());
-    std::thread([this, work, home, alive = alive_] {
+    review_thread_ = std::thread([this, work, home, alive = alive_] {
         while (true) {
             std::tuple<std::string, std::string, std::optional<Session>> job;
             {
@@ -125,7 +129,7 @@ std::optional<bool> Controller::review_known(const Session& item) {
                 if (const auto asked = review_asked_.find(id); asked != review_asked_.end() && asked->second == key) review_asked_.erase(asked);
             });
         }
-    }).detach();
+    });
     return last;
 }
 

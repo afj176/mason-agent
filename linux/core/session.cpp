@@ -547,6 +547,10 @@ public:
         std::string id;
         std::shared_ptr<const Session> session;  ///< null: the session was removed
         bool write = true;                       ///< false: only its index entry is refreshed
+        /// For an index refresh: the file's size and time when `session` was read from it. A file that changed since
+        /// is left for the next start to read.
+        uintmax_t read_size = 0;
+        std::optional<int64_t> read_stamp;
     };
     ~Writer() {
         {
@@ -570,6 +574,31 @@ public:
         std::unique_lock<std::mutex> guard(lock_);
         idle_.wait(guard, [this] { return pending_.empty() && !busy_; });
     }
+    /// Why the last write of this session failed, until one succeeds.
+    /// Why the last write of this session failed, said once: a later failure is said again.
+    std::string take_error(const fs::path& home, const std::string& id) {
+        std::lock_guard<std::mutex> guard(lock_);
+        const auto found = errors_.find({home.string(), id});
+        if (found == errors_.end()) return "";
+        std::string error = found->second;
+        errors_.erase(found);
+        return error;
+    }
+    /// Any write that failed and has not succeeded since, as one line.
+    std::string errors() {
+        std::lock_guard<std::mutex> guard(lock_);
+        std::string all;
+        for (const auto& [key, error] : errors_) all += (all.empty() ? "" : "; ") + error;
+        return all;
+    }
+    /// The newest copy not yet on disk: waiting to be written, or whose write failed. Kept until a write succeeds.
+    std::shared_ptr<const Session> unwritten(const fs::path& home, const std::string& id) {
+        std::lock_guard<std::mutex> guard(lock_);
+        const auto key = std::make_pair(home.string(), id);
+        if (const auto waiting = pending_.find(key); waiting != pending_.end() && waiting->second.write) return waiting->second.session;
+        if (const auto failed = failed_.find(key); failed != failed_.end()) return failed->second;
+        return nullptr;
+    }
 
 private:
     void loop() {
@@ -584,19 +613,35 @@ private:
             }
             std::set<std::string> homes;
             for (auto& [key, job] : taken) {
+                std::string error;
                 try {
                     write(job);
                     homes.insert(key.first);
-                } catch (const std::exception&) {
-                    // A session that could not be written stays as it was on disk; the next save tries again.
+                } catch (const std::exception& failure) {
+                    error = failure.what();
+                }
+                // A failed write keeps its copy (load() returns it, not the older file) and its reason, which the next
+                // save of the session reports; a later write that succeeds clears both.
+                std::lock_guard<std::mutex> guard(lock_);
+                if (!error.empty() && job.write && job.session) {
+                    failed_[key] = job.session;
+                    errors_[key] = error;
+                } else if (job.write || !job.session) {
+                    failed_.erase(key);
+                    errors_.erase(key);
                 }
             }
             for (const std::string& home : homes) {
                 try {
                     // A folder removed meanwhile (a test's sandbox, say) is not made again.
                     if (fs::exists(fs::path(home) / "sessions")) write_file_atomic(fs::path(home) / "session-index.json", index_of(home).dump(-1, ' ', false, json::error_handler_t::replace));
-                } catch (const std::exception&) {
+                } catch (const std::exception& failure) {
+                    std::lock_guard<std::mutex> guard(lock_);
+                    errors_[{home, ""}] = std::string("The session list could not be written: ") + failure.what();
+                    continue;
                 }
+                std::lock_guard<std::mutex> guard(lock_);
+                errors_.erase({home, ""});
             }
             {
                 std::lock_guard<std::mutex> guard(lock_);
@@ -636,12 +681,16 @@ private:
         uintmax_t size = 0;
         const std::optional<int64_t> modified = stamp_of(file, &size);
         if (!modified) return;
+        // An index refresh is for the file as it was read: one changed since is not described by this summary.
+        if (!job.write && (job.read_stamp != modified || job.read_size != size)) return;
         sessions[job.id] = {{"size", size}, {"modified", *modified}, {"turns", job.session->turns.size()}, {"untouched", untouched(*job.session)}, {"light", light_json(*job.session)}};
     }
 
     std::mutex lock_;
     std::condition_variable wake_, idle_;
     std::map<std::pair<std::string, std::string>, Job> pending_;
+    std::map<std::pair<std::string, std::string>, std::shared_ptr<const Session>> failed_;
+    std::map<std::pair<std::string, std::string>, std::string> errors_;
     std::map<std::string, json> indexes_;
     bool busy_ = false, stopping_ = false;
     std::thread thread_;
@@ -655,6 +704,17 @@ Writer& writer() {
 }  // namespace
 
 void SessionStore::flush() { writer().flush(); }
+
+std::string SessionStore::take_write_error(const std::string& id) {
+    if (!persist_) return "";
+    const std::string failed = writer().take_error(home_, id);
+    return failed.empty() ? "" : "The session could not be saved: " + failed + " It is kept in memory and saved again with the next change.";
+}
+
+std::string SessionStore::write_errors() {
+    writer().flush();
+    return writer().errors();
+}
 
 SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home_ / "sessions") {
     fs::create_directories(folder_);
@@ -685,7 +745,7 @@ SessionStore::SessionStore(fs::path home) : home_(std::move(home)), folder_(home
             }
             auto session = std::make_shared<const Session>(session_from_json(json::parse(read_file(it->path()))));
             // Its index entry is brought up to date in the background, from the file as it is.
-            writer().add({home_, session->id, session, false});
+            writer().add({home_, session->id, session, false, size, modified});
             Session shown = *session;
             mark_interrupted(shown);
             sessions_.push_back(std::move(shown));
@@ -709,6 +769,8 @@ std::optional<Session> SessionStore::whole(const Session& stub) const {
         if (const std::shared_ptr<const Session> latest = recent->second.lock()) return *latest;
     }
     if (!persist_) return std::nullopt;
+    // A copy whose write failed is newer than the file.
+    if (const std::shared_ptr<const Session> latest = writer().unwritten(home_, stub.id)) return *latest;
     flush();
     try {
         Session found = session_from_json(json::parse(read_file(folder_ / (stub.id + ".json"))));
@@ -781,6 +843,19 @@ Session SessionStore::create(const std::string& workspace, Permission permission
 
 void SessionStore::save(Session& session) {
     std::lock_guard<std::mutex> guard(lock_);
+    // A summary from the index is never written as the session: its conversation, activities and turns are read
+    // first and kept, with the summary's own changes on top.
+    if (session.partial) {
+        const auto listed = std::find_if(sessions_.begin(), sessions_.end(), [&](const Session& s) { return s.id == session.id; });
+        std::optional<Session> full = listed != sessions_.end() ? whole(*listed) : std::nullopt;
+        if (!full || full->partial) throw Error("The session " + session.title + " could not be read whole, so it was not saved.");
+        session.messages = std::move(full->messages);
+        session.activities = std::move(full->activities);
+        session.turns = std::move(full->turns);
+        session.archived = std::move(full->archived);
+        session.caught = std::move(full->caught);
+        session.partial = false;
+    }
     session.updated = now_iso();
     // One copy of the whole session, shared with the writer; the list keeps only its summary (the conversation and
     // file bodies are not copied again).
