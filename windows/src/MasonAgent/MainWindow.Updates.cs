@@ -261,6 +261,24 @@ public sealed partial class MainWindow
         };
         var note = Muted(CodeUpdates.SettingNote, 12); note.TextWrapping = TextWrapping.Wrap; note.MaxWidth = 300;
         panel.Children.Add(check); panel.Children.Add(automatic); panel.Children.Add(note);
+        // How many model steps one request takes before it pauses (harness-speed §8), shared with the CLI's /steps.
+        var steps = new NumberBox
+        {
+            Header = "Step limit", Minimum = CodeStepLimit.Min, Maximum = CodeStepLimit.Max, SmallChange = 10, LargeChange = 50,
+            Value = CodeStepLimit.Saved(Store.Root), SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            HorizontalAlignment = HorizontalAlignment.Left, MinWidth = 160, Margin = new Thickness(0, 8, 0, 0),
+        };
+        AutomationProperties.SetName(steps, "Step limit");
+        steps.ValueChanged += async (_, e) =>
+        {
+            if (double.IsNaN(e.NewValue)) { steps.Value = CodeStepLimit.Saved(Store.Root); return; }
+            int chosen = (int)Math.Clamp(Math.Round(e.NewValue), CodeStepLimit.Min, CodeStepLimit.Max);
+            if (chosen != e.NewValue) { steps.Value = chosen; return; }
+            try { CodeStepLimit.Save(Store.Root, chosen); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", error.Message); }
+        };
+        var stepsNote = Muted(CodeStepLimit.Note, 12); stepsNote.TextWrapping = TextWrapping.Wrap; stepsNote.MaxWidth = 300;
+        panel.Children.Add(steps); panel.Children.Add(stepsNote);
         return panel;
     }
 }

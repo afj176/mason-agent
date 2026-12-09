@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     /// and the Worked cards with their steps. It follows the run live.</summary>
     void BackgroundRunViewer(CodeTab model, CodeViewerEntry entry, ContentControl host, Action save, Action<string, string> open)
     {
-        var run = Guid.TryParse(model.Target, out var id) ? codeStore?.Sessions.FirstOrDefault(s => s.Id == id) : null;
+        var run = Guid.TryParse(model.Target, out var id) ? codeStore?.Find(id) : null;
         if (run == null) { host.Content = CodeScroll(Stack(Heading("Background run", 19), CodeNote("This run's session is not in the list any more. It may have been discarded."))); return; }
         string shownKey = "";
         void Render()
@@ -101,8 +101,8 @@ public sealed partial class MainWindow
             if (!argument.StartsWith("background=", StringComparison.Ordinal) || !Guid.TryParseExact(argument["background=".Length..], "N", out var id)) return;
             DispatcherQueue.TryEnqueue(() => { Activate(); openBackgroundRun?.Invoke(id); });
         };
-        // The folder is looked at off the UI thread each second; the sync itself (which updates the session list, so it
-        // stays on the UI thread) runs only while a run is active or after a task's status file changed.
+        // The folder is looked at off the UI thread each second; while a run is active or after a task's status file
+        // changed, the journals are read off the UI thread too, and only copying them into the sessions happens here.
         bool checking = false; string? seen = null;
         backgroundTimer.Tick += async (_, _) =>
         {
@@ -113,7 +113,8 @@ public sealed partial class MainWindow
                 var (stamp, active) = await Task.Run(() => BackgroundStamp(Store.Root));
                 if (!active && stamp == seen) return;
                 seen = stamp;
-                var changed = CodeBackground.Sync(store, tasks);
+                var updates = await Task.Run(() => CodeBackground.ReadUpdates(store, tasks));
+                var changed = updates.Count > 0 ? CodeBackground.Apply(store, updates) : [];
                 if (changed.Count > 0) synced(changed);
                 backgroundWatcher.Poll();
             }
@@ -195,7 +196,7 @@ public sealed partial class MainWindow
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             void OpenRun()
             {
-                var mine = codeStore?.Sessions.FirstOrDefault(s => s.Id == status.Session);
+                var mine = status.Session is { } mirror ? codeStore?.Find(mirror) : null;
                 if (mine == null) { message.Text = "The run's session is still being added to the list. Try again in a moment."; return; }
                 // A foreground run cannot be left mid-way, so the background run opens read-only in a tab beside it.
                 if (ForegroundBusy)
@@ -289,7 +290,7 @@ public sealed partial class MainWindow
                     };
                     if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
                     await CodeBackground.Discard(tasks, id, entry.Cancellation.Token);
-                    if (codeStore?.Sessions.FirstOrDefault(s => s.Id == status.Session) is { } mirrored && mirrored.State is not ("Running" or "Awaiting review") && spec.Branch != null)
+                    if (status.Session is { } mirror && codeStore?.Find(mirror) is { } mirrored && mirrored.State is not ("Running" or "Awaiting review") && spec.Branch != null)
                         try { codeStore.Delete(mirrored.Id); } catch (Exception e) when (e is IOException or InvalidOperationException) { }
                     message.Text = "Discarded " + spec.Name + ".";
                     open = null; signature = ""; Refresh();

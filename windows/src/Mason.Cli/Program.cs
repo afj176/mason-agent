@@ -86,8 +86,8 @@ try{
         Event("review.result",new{checks,plan.Results,plan.VerifiedRevision});return plan.Results.All(r=>r.Passed)?0:2;
     }
     var host=Environment.GetEnvironmentVariable("MASON_DATA_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent");
-    using var store=new CodeStore(profile,host);
-    var session=values.TryGetValue("resume",out var id)?store.Sessions.Single(s=>s.Id==Guid.Parse(id)):store.New(scope.Root);
+    using var store=new CodeStore(profile,host,lazy:true);
+    var session=values.TryGetValue("resume",out var id)?store.Find(Guid.Parse(id))??throw new InvalidOperationException("No saved session has that id."):store.New(scope.Root);
     if(!scope.Root.Equals(session.Workspace,StringComparison.OrdinalIgnoreCase))throw new InvalidOperationException("Resumed workspace mismatch.");
     session.Mode=auto?"build":"ask";session.Permission=auto?CodePermission.Auto:CodePermission.ReadOnly;
     Event("run.started",new{session.Id,workspace=scope.Root,profile,model=Get("model"),session.Mode});int emitted=0;

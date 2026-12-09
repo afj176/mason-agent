@@ -85,8 +85,8 @@ public sealed partial class MainWindow
             var path = CodeScenes.PathOf(step);
             string words = kind switch
             {
-                CodeSceneKind.Read => (step.Tool is "list_files" or "search_text" or "search_next" or "semantic_search" ? "Searched " : "Read ") + (path ?? CodeScenes.Argument(step, "query") ?? ""),
-                CodeSceneKind.Edit => (step.Tool == "create_file" ? "Created " : "Changed ") + (path ?? ""),
+                CodeSceneKind.Read => (step.Tool is "list_files" or "search_files" or "search_text" or "search_next" or "semantic_search" ? "Searched " : "Read ") + (path ?? CodeScenes.Argument(step, "query") ?? ""),
+                CodeSceneKind.Edit => (step.Tool == "create_file" || step.Tool == "write_file" && step.Result.StartsWith("Created ", StringComparison.Ordinal) ? "Created " : "Changed ") + (path ?? ""),
                 CodeSceneKind.Command => "Ran " + CodeActivityText.Command(step),
                 CodeSceneKind.Page => "Checked " + (path ?? "the page"),
                 _ => step.Tool.Replace('_', ' ')
@@ -98,6 +98,7 @@ public sealed partial class MainWindow
             if (kind == CodeSceneKind.Edit && step.State == "Completed" && path != null && helper.Changed.FirstOrDefault(f => f.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) is { } changed)
             { line.Children.Add(Pill("+" + changed.Added, Tone.Good)); if (changed.Removed > 0) line.Children.Add(Pill("−" + changed.Removed, Tone.Bad)); }
             if (step.State == "Denied") line.Children.Add(Pill(StateWords(step.State), Tone.Bad));
+            else if (kind == CodeSceneKind.Command && step.State == "Completed" && CodeScenes.Command(step).ExitCode is { } exit && exit != 0) line.Children.Add(Pill("Exit " + exit, Tone.Warn));
             rows.Children.Add(line);
             if (step.State == "Denied" && step.Result.Length > 0) { var why = Muted(step.Result, 12); why.TextWrapping = TextWrapping.Wrap; why.MaxLines = 2; rows.Children.Add(why); }
         }
@@ -262,7 +263,7 @@ public sealed partial class MainWindow
     static void ReadLens(CodeSession session, CodeScene scene, StackPanel body)
     {
         var calls = Indices(scene).Select(i => session.Activities[i]).ToArray();
-        bool Search(CodeActivity a) => a.Tool is "search_text" or "search_next" or "semantic_search" or "list_files";
+        bool Search(CodeActivity a) => a.Tool is "search_files" or "search_text" or "search_next" or "semantic_search" or "list_files";
         int files = calls.Where(a => !Search(a)).Select(CodeScenes.PathOf).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count();
         int searches = calls.Count(Search);
         body.Children.Add(PillRow(files > 0 ? Badge(files == 1 ? "1 file" : files + " files") : null, searches > 0 ? Badge(searches == 1 ? "1 search" : searches + " searches") : null,

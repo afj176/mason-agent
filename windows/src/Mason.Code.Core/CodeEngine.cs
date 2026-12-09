@@ -488,6 +488,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if (action.Tool == null)
                 {
+                    // Checks of the last edits that are still out: what they found goes back before the request finishes.
+                    if (ChecksOut > 0 && await CollectChecks(session, services, TakeChecks(), cancellation) is { Length: > 0 } found)
+                    {
+                        session.Messages.Add(new("user", "Mason checked your last edits:" + found)); Save(); continue;
+                    }
                     if(services.NeedsCollection){
                         session.Messages.Add(new("user","Collect completed background jobs or stop running services before finishing. Use poll_job or stop_job."));Save();continue;
                     }
@@ -623,6 +628,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 bool readOnly = ReadOnlyTools.Contains(action.Tool);
                 string readKey = readOnly ? OperationKey(action) : "";
                 repeatTimes = repeatedActions;
+                // Checks of earlier edits ran while the model wrote this step; their findings go with this result.
+                var carried = TakeChecks();
                 CodeToolResult result;
                 bool invalidPath = false, waited = false;
                 try
@@ -765,6 +772,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // Completed step for the model, and still an outstanding check here.
                     if ((activity.State == "Failed" || activity.ExitCode is not (null or 0)) && !CodeCommandProbe.Malformed(activity.Result)) failedCommands.Add(action);
                 }
+                if (carried.Count > 0) modelReceipt += await CollectChecks(session, services, carried, cancellation);
                 session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, note)));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
                 if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
@@ -871,6 +879,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         catch (Exception error) { try{diagnostic?.Invoke(error);}catch{ /* Diagnostics cannot suppress the failure receipt. */ }session.LiveMessage = ""; session.State = "Failed"; session.Detail = error.Message; Save(); }
         finally
         {
+            CancelChecks();
             // Every way out of a request leaves one ending, which the terminal and the app draw from a single table.
             if (session.State is not ("Running" or "Awaiting review"))
             {
@@ -1694,26 +1703,34 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 change.After = edited.Content; change.AfterHash = edited.Sha256;
                 session.Seen[edited.Path] = edited.Content;
                 var written = CodeEdits.Result(edited.Path, prior?.Content, edited.Content, whitespace);
-                // The file's language server reads it again, and its errors go back with the result.
-                var said = await LanguageNote(edited.Path, edited.Content);
+                // The file's language server reads it again. Its check runs beside the model's next step (harness-speed §9)
+                // and what it finds goes with the next tool result; with ChecksAlongside off it goes with this one.
+                var (said, server, later) = await LanguagePlan(edited.Path, edited.Content);
+                if (later != null && ChecksAlongside) StartCheck(edited.Path, activity.Id, server, later, ct);
+                else if (later != null)
+                {
+                    try { said = await later(ct); }
+                    catch (Exception e) when (server != null && e is InvalidOperationException or IOException or ArgumentException) { said = services.Languages.Told.Add(server) ? server + " could not check this edit: " + e.Message : null; }
+                }
                 if (said != null && said.Contains(" after this edit.", StringComparison.Ordinal)) Catch(session, CodeCaught.TypeNote, activity.Id, said.Split('\n')[0]);
                 if (said != null) written += "\nlanguage server: " + said;
                 return new(written, "changes", "") { ChangedFile = edited.Path, Created = prior == null };
             }
             catch { if (created && change.AfterHash.Length == 0) session.Changes.Remove(change); throw; }
         }
-        // What the language's server says about a file this request just wrote. A server is not sandboxed here, so
-        // starting one is asked about once in a request, unless a saved rule answers.
-        async Task<string?> LanguageNote(string path,string text)
+        // What the language's server says about a file this request just wrote: a note to say now, or the check to run
+        // (and the server it asks). A server is not sandboxed here, so starting one is asked about once in a request,
+        // unless a saved rule answers; that question is asked now, the check itself may run later.
+        async Task<(string? Now,string? Server,Func<CancellationToken,Task<string?>>? Later)> LanguagePlan(string path,string text)
         {
             var kind=CodeLanguageServers.Kind(path);var languages=services.Languages;
-            if(CodeLanguageServers.Script(kind))return await CodeLanguageServers.BuiltInErrors(scope,path,ct);
+            if(CodeLanguageServers.Script(kind))return (null,null,c=>CodeLanguageServers.BuiltInErrors(scope,path,c));
             var server=CodeLanguageServers.Server(kind,store.SettingsRoot,scope.Root);
             if(server==null)
             {
-                if(kind is "py" or "pyi")return await CodeLanguageServers.BuiltInErrors(scope,path,ct);
-                if(CodeLanguageServers.Language(kind) is not {} language || CodeLanguageServers.Quiet.Contains(language.Key) || !languages.Told.Add(language.Key))return null;
-                return "No language server for "+language.Name+" is installed on this computer, so this edit was not checked for errors. The user can see how to get one with /languages.";
+                if(kind is "py" or "pyi")return (null,null,c=>CodeLanguageServers.BuiltInErrors(scope,path,c));
+                if(CodeLanguageServers.Language(kind) is not {} language || CodeLanguageServers.Quiet.Contains(language.Key) || !languages.Told.Add(language.Key))return (null,null,null);
+                return ("No language server for "+language.Name+" is installed on this computer, so this edit was not checked for errors. The user can see how to get one with /languages.",null,null);
             }
             if(!languages.Answers.TryGetValue(server.Name,out bool allowed))
             {
@@ -1726,10 +1743,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 languages.Answers[server.Name]=allowed;
             }
-            if(!allowed)return null;
-            try{return await CodeLanguageServers.Errors(scope,server,path,text,languages,ct);}
-            catch(OperationCanceledException){throw;}
-            catch(Exception e) when(e is InvalidOperationException or IOException or ArgumentException){return languages.Told.Add(server.Name)?server.Name+" could not check this edit: "+e.Message:null;}
+            if(!allowed)return (null,null,null);
+            return (null,server.Name,c=>CodeLanguageServers.Errors(scope,server,path,text,languages,c));
         }
         async Task Review(CodeApproval request,bool allowRule=true)
         {

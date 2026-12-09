@@ -37,7 +37,8 @@ public sealed partial class MainWindow
     }
     FrameworkElement BuildCodeWorkspace()
     {
-        try { codeStore = new CodeStore(Store.Root); }
+        // harness-speed §9: open from the session index; a session is read in full when it is opened.
+        try { codeStore = new CodeStore(Store.Root, lazy: true); }
         catch (Exception error) { return TroubleNotice("Code sessions are unavailable", error.Message, "Close another Mason Agent instance using this profile, or inspect the saved session files. Existing sessions have not been replaced."); }
         var store = codeStore!;
         var references = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
@@ -521,7 +522,7 @@ public sealed partial class MainWindow
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
         {
             if (!heldSend || !ModelReady) return;
-            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send();
+            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send(resume: draft.Text.Trim() == CodeContinue.Request && CodeContinue.Offered(session));
         });
         composerBody = new StackPanel { Spacing = 0 };
         // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
@@ -1203,7 +1204,7 @@ public sealed partial class MainWindow
         sessions.ItemInvoked+=(_,e)=>
         {
             if(updating||codeOperation!=null||(e.InvokedItem as TreeViewNode)?.Content is not CodeProjectItem item)return;
-            if(item.Session!=null)Select(item.Session);
+            if(item.Session!=null){if(store.Find(item.Session.Id) is {} picked)Select(picked);}
             else SelectProject(item.Project);
         };
         sessions.Expanding+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,true);};
@@ -1404,7 +1405,7 @@ public sealed partial class MainWindow
         };
         removeCodeProject = RemoveProject;
         Select(session);
-        Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); };
+        Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); CodeLanguageHelper.StopAll(); };
         // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
         liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask; session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
         return page;
@@ -1750,7 +1751,7 @@ public sealed partial class MainWindow
         }
         async Task RefreshWorkspaceFiles(CodeSession owner, bool force = false)
         {
-            int revision = owner.Activities.Count(a => a.State == "Completed" && a.Tool is "create_file" or "create_directory" or "edit_file" or "replace_file" or "apply_edits" or "run_command" or "run_shell");
+            int revision = owner.Activities.Count(a => a.State == "Completed" && a.Tool is "write_file" or "create_file" or "create_directory" or "edit_file" or "replace_file" or "apply_edits" or "run_command" or "run_shell");
             if (!force && fileRefreshOwner == owner && fileRefreshRevision == revision) return;
             fileRefreshOwner = owner; fileRefreshRevision = revision;
             int sequence = ++fileRefreshSequence, generation = fileGeneration;
@@ -1845,7 +1846,7 @@ public sealed partial class MainWindow
                 if (profiles.SelectedIndex < 0 && choices.Length > 0)
                 {
                     var running = modelServing.Running.Where(s => s.Owner.IsRunning).Select(s => s.Profile.Id).ToHashSet();
-                    var recent = store.Sessions.Where(s => s.Model != null).OrderByDescending(s => s.Updated).Select(s => s.Model!.Value);
+                    var recent = store.Summaries.Where(s => s.Model != null).Select(s => s.Model!.Value);
                     var pick = choices.FirstOrDefault(c => running.Contains(c.Id))
                         ?? recent.Select(id => choices.FirstOrDefault(c => c.Id == id)).FirstOrDefault(c => c != null)
                         ?? choices[0];
@@ -2099,7 +2100,7 @@ public sealed partial class MainWindow
                 if (turn.Text.Length == 0 || (turn.Role == "assistant" &&
                     System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Checking the requested features\.|Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.|(Ready to review|Kept \d+ files?|Couldn't check this one|\d+ checks? failed|Nothing changed)(\s*·.*)?)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
-                if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
+                if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "read_lines" or "list_files" or "search_files" or "search_text") continue;
                 string viewKey = turn.Role + "|" + turn.Text;
                 if (!turnViews.TryGetValue(index, out var view) || view.Key != viewKey)
                 {
@@ -2631,9 +2632,9 @@ public sealed partial class MainWindow
         {
             if (!CodeContinue.Offered(session) || codeOperation != null || aiOperation != null) return;
             updating = true; draft.Text = CodeContinue.Request; updating = false;
-            await Send();
+            await Send(resume: true);
         }
-        async Task Send()
+        async Task Send(bool resume = false)
         {
             if (BackgroundLive(session)) { state.Text = "This run is working in the background. Watch it here; continue it once it is done."; return; }
             if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
@@ -2670,8 +2671,10 @@ public sealed partial class MainWindow
                 var model = SessionModels(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
                 var engine = new CodeEngine(store, model, Approve, RefreshRun) { ModelName = profile.DisplayName };
                 liveEngine=engine;liveOwner=active;Enable();
+                active.ActionLimit = CodeStepLimit.Saved(Store.Root); // Settings › General › Step limit, shared with /steps
                 submittedDraft = draft.Text;
-                var task = engine.Run(active, input, cancellation.Token, includeReview: true);
+                // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
+                var task = resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
                 await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = CodeCheckWords.StatusLine(active.Detail); title.Text = active.Title;
                 try
                 {

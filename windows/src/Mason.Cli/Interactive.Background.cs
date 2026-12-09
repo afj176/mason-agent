@@ -19,7 +19,7 @@ internal sealed partial class Interactive
     {
         SyncBackground();
         var status = tasks.Status(id);
-        var mine = store.Sessions.FirstOrDefault(s => s.Id == status.Session);
+        var mine = status.Session is { } mirror ? store.Find(mirror) : null;
         if (mine == null) { Lines("Its session could not be read yet. /resume lists it once it can."); return false; }
         Switch(mine);
         Lines("Continuing " + mine.Title + (mine.Workspace != projectScope.Root ? " in " + mine.Workspace : "") + ". Your next message goes to it; /bg apply brings its files back.");
@@ -205,10 +205,11 @@ internal sealed partial class Interactive
         Term.Line(Term.Paint(Term.Dim, "    ↳ helper · " + Term.Clip(helper.Headline, 60) + " · " + string.Join(", ", helper.Files) + " only · " + (helper.Model.Length > 0 ? helper.Model + " · " : "") + "fresh context " + ModelDeclaration.Tokens(helper.ContextTokens)));
         foreach (var step in helper.Activities)
         {
-            string mark = step.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
+            var exit = LivePrinter.NonzeroExit(step);
+            string mark = exit != null ? Term.Paint(Term.Yellow, "•") : step.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
             var changed = CodeScenes.PathOf(step) is { } path ? helper.Changed.FirstOrDefault(f => f.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) : null;
             string counts = CodeScenes.KindOf(step.Tool) == CodeSceneKind.Edit && changed != null && step.State == "Completed" ? "  " + Term.Paint(Term.Green, "+" + changed.Added) + " " + Term.Paint(Term.Red, "−" + changed.Removed) : "";
-            string note = step.State == "Denied" ? "  " + Term.Paint(Term.Yellow, Term.Clip(step.Result, 80)) : "";
+            string note = exit is { } code ? Term.Paint(Term.Dim, "  Exit " + code) : step.State == "Denied" ? "  " + Term.Paint(Term.Yellow, Term.Clip(step.Result, 80)) : "";
             Term.Line($"      {mark} {Label(step)} {Term.Clip(Subject(step), Math.Max(10, Term.Width - 40))}{counts}{note}");
         }
         foreach (var caught in helper.Caught) Term.Line("      " + Term.Paint(Term.Accent, "Mason caught · " + CodeCaught.Label(caught.Kind)) + Term.Paint(Term.Dim, " · " + Term.Clip(caught.Detail, 70)));

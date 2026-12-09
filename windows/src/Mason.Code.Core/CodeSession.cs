@@ -308,8 +308,20 @@ public sealed partial class CodeStore : IDisposable
     readonly FileStream owner;
     readonly HashSet<Guid> deleted = [];
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
-    public List<CodeSession> Sessions { get; } = [];
-    public CodeStore(string root,string? settingsRoot=null)
+    readonly List<CodeSession> sessions = [];
+    readonly object loading = new();
+    bool allLoaded;
+    /// <summary>Every session, loaded in full. A store opened lazily reads the sessions it has not loaded yet the first
+    /// time this is asked for; the sidebar and the CLI's lists use <see cref="Summaries"/> and <see cref="Find"/> instead.</summary>
+    public List<CodeSession> Sessions { get { LoadAll(); return sessions; } }
+    /// <summary>Whether every session is loaded (always, unless the store was opened lazily and nothing needed them all).</summary>
+    public bool AllLoaded { get { lock (loading) return allLoaded; } }
+    /// <summary>How many sessions are loaded in full.</summary>
+    public int LoadedCount { get { lock (loading) return sessions.Count; } }
+    /// <param name="lazy">harness-speed §9: open from the session index without reading the sessions; each is read when
+    /// it is opened (<see cref="Find"/>), or all of them when <see cref="Sessions"/> is asked for. Without a usable index
+    /// (missing, from an older Mason, or older than a session file) every session is read, as without lazy.</param>
+    public CodeStore(string root,string? settingsRoot=null,bool lazy=false)
     {
         Root = System.IO.Path.GetFullPath(root);
         SettingsRoot = settingsRoot==null?Root:Path.GetFullPath(settingsRoot);
@@ -317,36 +329,92 @@ public sealed partial class CodeStore : IDisposable
         owner = new FileStream(System.IO.Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
+            if (lazy && UsableIndex() is { } rows)
             {
-                if (new FileInfo(path).Length > 24 * 1024 * 1024) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
-                var session = JsonSerializer.Deserialize<CodeSession>(File.ReadAllText(path), Json) ?? throw new InvalidDataException("Empty code session: " + path);
-                if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
-                foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
-                CodePanels.Migrate(session);
-                if (session.State is "Running" or "Awaiting review")
-                {
-                    session.State = "Interrupted"; session.Detail = "The previous run was interrupted. Inspect changes and activity before continuing; no command or edit has been replayed.";
-                    foreach (var activity in session.Activities.Where(a => a.State is "Pending" or "Running")) activity.State = "Outcome unknown";
-                    Save(session);
-                }
-                Sessions.Add(session);
+                lock (indexLock) foreach (var row in rows) index[row.Id] = row;
+                // A run that was going when Mason closed is marked interrupted now, as a full load would.
+                foreach (var row in rows.Where(r => r.State is "Running" or "Awaiting review")) _ = Find(row.Id);
+                LoadProjects();
             }
-            LoadProjects();
-            IndexAll();
+            else
+            {
+                foreach (var path in Directory.EnumerateFiles(directory, "*.json")) sessions.Add(LoadFile(path));
+                allLoaded = true;
+                IndexAll();
+                LoadProjects();
+            }
         }
         catch { owner.Dispose(); throw; }
     }
+    /// <summary>The index rows when they can stand in for the sessions: every row knows its home folder and the index file
+    /// is no older than any session file (Mason writes it last when it closes).</summary>
+    IReadOnlyList<CodeSessionSummary>? UsableIndex()
+    {
+        if (ReadIndex(Root) is not { } rows || rows.Any(r => r.Home == null)) return null;
+        try
+        {
+            var written = File.GetLastWriteTimeUtc(Path.Combine(Root, IndexFile));
+            var ids = rows.Select(r => r.Id.ToString("N")).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*.json"))
+                if (!ids.Contains(Path.GetFileNameWithoutExtension(file.Name)) || file.LastWriteTimeUtc > written) return null;
+            return rows;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+    CodeSession LoadFile(string path)
+    {
+        if (new FileInfo(path).Length > 24 * 1024 * 1024) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
+        var session = JsonSerializer.Deserialize<CodeSession>(File.ReadAllText(path), Json) ?? throw new InvalidDataException("Empty code session: " + path);
+        if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
+        foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
+        CodePanels.Migrate(session);
+        if (session.State is "Running" or "Awaiting review")
+        {
+            session.State = "Interrupted"; session.Detail = "The previous run was interrupted. Inspect changes and activity before continuing; no command or edit has been replayed.";
+            foreach (var activity in session.Activities.Where(a => a.State is "Pending" or "Running")) activity.State = "Outcome unknown";
+            Save(session);
+        }
+        return session;
+    }
+    /// <summary>Reads every session not loaded yet. Sessions already loaded stay the same objects.</summary>
+    void LoadAll()
+    {
+        lock (loading)
+        {
+            if (allLoaded) return;
+            var known = sessions.Select(s => s.Id).ToHashSet();
+            foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && !known.Contains(id) && !deleted.Contains(id)) sessions.Add(LoadFile(path));
+            allLoaded = true;
+        }
+    }
+    /// <summary>The session with this id, read from disk the first time it is asked for; null when there is none.</summary>
+    public CodeSession? Find(Guid id)
+    {
+        lock (loading)
+        {
+            if (sessions.FirstOrDefault(s => s.Id == id) is { } known) return known;
+            if (allLoaded || deleted.Contains(id)) return null;
+            var path = Path.Combine(directory, id.ToString("N") + ".json");
+            if (!File.Exists(path)) return null;
+            var session = LoadFile(path); sessions.Add(session); return session;
+        }
+    }
+    /// <summary>A session loaded already, without reading anything.</summary>
+    CodeSession? Loaded(Guid id) { lock (loading) return sessions.FirstOrDefault(s => s.Id == id); }
+    CodeSession[] LoadedSessions() { lock (loading) return sessions.ToArray(); }
+    /// <summary>Adds a session made outside the store (a background run's mirror) to the list, first.</summary>
+    public void Adopt(CodeSession session) { lock (loading) { if (!sessions.Contains(session)) sessions.Insert(0, session); } }
     public CodeSession New(string workspace)
     {
         var scope = new CodeWorkspace(workspace);
-        var preferred = Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).OrderByDescending(s => s.Updated).FirstOrDefault();
+        var preferred = Summaries.FirstOrDefault(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)) is { } newest ? Find(newest.Id) : null;
         var selectedProject = ProjectForWorkspace(scope.Root);
         var shell=selectedProject?.PreferredShell ?? preferred?.Shell ?? CodeShellKind.Recommended;
         var changes = CodeChangesSettings.Read(SettingsRoot);
         var session = new CodeSession { Workspace = scope.Root, Shell = shell, ShellExecutable = preferred?.Shell==shell?preferred.ShellExecutable:CodeShells.Find(shell), Network = CodeNetworkSettings.Computer(SettingsRoot),
             ChangesMode = changes.Mode, CommitAfterRun = changes.CommitAfterRun };
-        Save(session); Sessions.Insert(0, session);
+        Save(session); Adopt(session);
         var project=AddProject(scope.Root); ActivateProject(project.Id,session.Id); return session;
     }
     public void Save(CodeSession session)
@@ -422,13 +490,13 @@ public sealed partial class CodeStore : IDisposable
     }
     public bool Delete(Guid id)
     {
-        var session = Sessions.SingleOrDefault(s => s.Id == id);
+        var session = Find(id);
         if (session == null) return false;
         if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("Stop the active session before deleting it.");
         // Only store-owned journal paths are removed. Workspace paths are never traversed.
         var path = System.IO.Path.Combine(directory, id.ToString("N") + ".json");
         var affected=projectState.Projects.Where(p=>p.LastSessionId==id).ToArray();
-        foreach(var project in affected)project.LastSessionId=SessionsFor(project.Id).FirstOrDefault(s=>s.Id!=id)?.Id;
+        foreach(var project in affected)project.LastSessionId=SummariesFor(project.Id).FirstOrDefault(s=>s.Id!=id)?.Id;
         // Commit recoverable selection metadata before removing the journal.
         // A blocked catalog must never leave the UI holding a deleted session.
         try{if(affected.Length>0)SaveProjects();}
@@ -436,10 +504,11 @@ public sealed partial class CodeStore : IDisposable
         lock (writes) pending.Remove(path);
         Flush();
         File.Delete(path + ".tmp"); File.Delete(path);
-        deleted.Add(id); Sessions.Remove(session); Unindex(id);
+        lock (loading) { deleted.Add(id); sessions.Remove(session); }
+        Unindex(id);
         return true;
     }
-    public void Dispose() { try { Flush(); } finally { owner.Dispose(); } }
+    public void Dispose() { try { Flush(); RefreshIndex(); } finally { owner.Dispose(); } }
 }
 
 public sealed record CodeAction(string Message, string? Tool, JsonElement Arguments)

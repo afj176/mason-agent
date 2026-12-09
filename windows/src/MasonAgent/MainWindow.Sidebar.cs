@@ -178,7 +178,9 @@ public sealed partial class MainWindow
     {
         if (codeStore is not { } store) return;
         var current = currentRoute == "Code" ? currentCodeSession?.Invoke() : null;
-        var projects = store.Projects.Select(p => (Project: p, Sessions: store.SessionsFor(p.Id)))
+        // Rows come from the session index; a session is read in full only when it is opened (harness-speed §9).
+        var summaries = store.Summaries;
+        var projects = store.Projects.Select(p => (Project: p, Sessions: summaries.Where(r => store.ProjectForWorkspace(r.ListedUnder) == p).ToArray()))
             .OrderByDescending(g => g.Sessions.FirstOrDefault()?.Updated ?? DateTimeOffset.MinValue).ToArray();
         foreach (var (project, sessions) in projects)
         {
@@ -201,7 +203,7 @@ public sealed partial class MainWindow
             sidebarGroups.Children.Add(head);
             bool all = sidebarShowAll.Contains(project.Id);
             foreach (var session in all ? sessions : sessions.Take(8))
-                sidebarGroups.Children.Add(SessionRow(session, session == current));
+                sidebarGroups.Children.Add(SessionRow(store, session, session.Id == current?.Id));
             if (sessions.Length == 0)
                 sidebarGroups.Children.Add(SidebarRow("Start a session", null, () => newCodeSession?.Invoke(project)));
             if (sessions.Length > 8)
@@ -214,22 +216,22 @@ public sealed partial class MainWindow
     }
 
     /// <summary>A 30 px session row: the title, and a dot when its run left changes nobody has kept or undone yet.</summary>
-    Button SessionRow(CodeSession session, bool selected)
+    Button SessionRow(CodeStore store, CodeSessionSummary session, bool selected)
     {
         var title = new TextBlock { Text = session.Title, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         var line = new Grid { ColumnSpacing = 8 };
         line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         line.Children.Add(title);
-        bool running = session.State is "Running" or "Awaiting review" || session.BackgroundTask != null && !session.BackgroundSettled;
+        bool running = session.Running;
         // Keep automatically has no review step, so it never leaves a dot.
-        bool review = !running && CodeChangeDecisions.ToGo(session) > 0 && CodeChangesSettings.ModeOf(session, codeStore?.SettingsRoot ?? Store.Root) != CodeChangesSettings.Keep;
+        bool review = !running && session.Review;
         string? meaning = null;
         if (running) { var ring = new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(ring, 1); line.Children.Add(ring); meaning = "working"; }
         // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot.
         else if (session.Ask != null)
         {
             var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Needs you", Style = Token("MasonAsksPillText") } };
-            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = session.Ask.Kind == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
+            Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = session.Ask == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
         }
         else if (review)
         {
@@ -237,12 +239,12 @@ public sealed partial class MainWindow
             dot.Width = dot.Height = 6; Grid.SetColumn(dot, 1); line.Children.Add(dot); meaning = "changes to review";
         }
         var row = new Button { Content = line, Style = Token(selected ? "MasonSidebarRowSelected" : "MasonSidebarRow") };
-        row.Click += (_, _) => openCodeSession?.Invoke(session);
+        row.Click += (_, _) => { if (store.Find(session.Id) is { } full) openCodeSession?.Invoke(full); };
         AutomationProperties.SetName(row, session.Title + (meaning != null ? ", " + meaning : "") + (selected ? ", current" : ""));
         ToolTipService.SetToolTip(row, session.Title);
         var menu = Fluent.Acrylic(new MenuFlyout());
-        var rename = new MenuFlyoutItem { Text = "Rename…", Icon = new FontIcon { Glyph = "" } }; rename.Click += async (_, _) => { if (renameCodeSession != null) await renameCodeSession(session); };
-        var delete = new MenuFlyoutItem { Text = "Delete session…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteCodeSession != null) await deleteCodeSession(session); };
+        var rename = new MenuFlyoutItem { Text = "Rename…", Icon = new FontIcon { Glyph = "" } }; rename.Click += async (_, _) => { if (renameCodeSession != null && store.Find(session.Id) is { } full) await renameCodeSession(full); };
+        var delete = new MenuFlyoutItem { Text = "Delete session…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteCodeSession != null && store.Find(session.Id) is { } full) await deleteCodeSession(full); };
         menu.Items.Add(rename); menu.Items.Add(delete);
         row.ContextFlyout = menu;
         return row;

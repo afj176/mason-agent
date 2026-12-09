@@ -414,6 +414,7 @@ try
     RuntimeImageChecks.Run(Check);
     await CodeNativeChecks.Run(root,Check);
     await HarnessSpeedChecks.Run(root,Check);
+    await HarnessFollowChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
     var digestAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(digestHandler));

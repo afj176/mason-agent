@@ -109,14 +109,14 @@ public static partial class CodeScenes
     /// <summary>Reads a command call's result for its exit code, test counts and the lines that name failures.</summary>
     public static CodeCommandSummary Command(CodeActivity activity)
     {
-        int? exit = null; string output = activity.Result; bool truncated = false;
+        int? exit = activity.ExitCode; string output = activity.Result; bool truncated = false;
         try
         {
             using var json = JsonDocument.Parse(activity.Result);
             var root = json.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                if (root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
+                if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
                 if (root.TryGetProperty("Truncated", out var clipped) && clipped.ValueKind is JsonValueKind.True) truncated = true;
                 output = CodeActivityText.Result(activity);
             }

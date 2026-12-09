@@ -175,7 +175,8 @@ public sealed partial class MainWindow
         {
             if(selected==null){usedBy.Text="Save the connection to assign it to agent roles.";return;}
             var id=selected.Id;var uses=new List<string>();
-            var sessions=codeStore?.Sessions.ToArray()??[];
+            // From the session index, so building this page at startup reads no session (harness-speed §9).
+            var sessions=codeStore?.Summaries??[];
             int main=sessions.Count(s=>s.Model==id),review=sessions.Count(s=>s.ReviewerModel==id),visual=sessions.Count(s=>s.VisualModel==id);
             if(main>0)uses.Add($"Implementer in {main} coding {(main==1?"session":"sessions")}");
             if(review>0)uses.Add($"Reviewer in {review} {(review==1?"session":"sessions")}");
