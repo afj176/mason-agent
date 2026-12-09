@@ -491,7 +491,10 @@ public final class Agent {
         // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
         // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
         let prepared = Customization.prepare(home: home, session: session, input: input)
-        session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared))
+        // Files named with @path join the session's references; their contents go with the request, which is unchanged.
+        if input.contains("@"), let listing = try? workspace.files() { FileMentions.attach(&session, request: input, files: listing.paths) }
+        let referenced = FileMentions.context(session, workspace: workspace).map { "\n\n" + $0 } ?? ""
+        session.messages.append(ChatMessage(role: "user", content: (session.pendingNote.map { $0 + "\n\n" } ?? "") + prepared + referenced))
         session.pendingNote = nil
         var started = Turn(request: input, firstActivity: session.activities.count)
         started.started = Date()

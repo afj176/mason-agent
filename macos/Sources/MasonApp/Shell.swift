@@ -444,7 +444,7 @@ struct SessionRow: View {
 
 // MARK: session header
 
-/// The 48 point bar over a session: its title, `<project> · <branch>`, then Changes +N, Preview and ⋯.
+/// The 48 point bar over a session: its title, `<project> · <branch>`, then Changes +N, Files, Preview and ⋯.
 struct SessionHeader: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.openSettings) private var openSettings
@@ -483,6 +483,15 @@ struct SessionHeader: View {
                     .buttonStyle(ShellButtonStyle(size: 13))
                     .help("Keep or undo each changed file")
                 }
+                Button { model.toggleFiles() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder").font(.system(size: 12))
+                        Text("Files")
+                    }
+                }
+                .buttonStyle(ShellButtonStyle(size: 13))
+                .help(FileMentions.buttonTip)
+                .accessibilityLabel("Files")
                 Button("Preview") { model.openPreview() }
                     .buttonStyle(ShellButtonStyle(size: 13))
                     .help("Open the project's pages beside the thread")

@@ -470,16 +470,19 @@ CheckState load_check(const fs::path& home) {
     return state;
 }
 
-CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get) {
+CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get, const CancelToken& cancel) {
     CheckState state = load_check(home);
     if (!force && state.checked_at != 0 && now >= state.checked_at && now - state.checked_at < 24 * 60 * 60) return state;
     state.checked_at = now;
     try {
+        check_cancel(cancel);
         if (get) state.latest = get();
-        else state.latest = latest();
+        else state.latest = latest(cancel);
     } catch (const std::exception&) {
         // Offline: asked again tomorrow, and the last answer stays.
     }
+    // Stopped on the way out: nothing was learned, so nothing is recorded and the next start asks again.
+    if (is_cancelled(cancel)) return load_check(home);
     try {
         json value = {{"checkedAt", state.checked_at}};
         if (state.latest) {

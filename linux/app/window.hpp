@@ -35,8 +35,11 @@ void advise_images(Gtk::Widget& parent, Controller& controller, const std::strin
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
-/// Inline Markdown (bold, italic, code and web links) as Pango markup.
+/// Inline Markdown (bold, italic, code and web links) as Pango markup. Paths of the project's files become
+/// "mason-file:" links, which follow_file_links opens in Files.
 std::string inline_markup(const std::string& text);
+/// Opens a "mason-file:PATH#LINE" link of the label in the side panel's Files; other links go to the browser.
+void follow_file_links(Gtk::Label& label);
 /// Removes every child of a box.
 void clear(Gtk::Box& box);
 /// A small label styled as secondary text.
@@ -239,7 +242,7 @@ private:
     /// The session header (48 px): title, "<project> · <branch>", Changes +N, Preview and ⋯.
     Gtk::Box session_header_{Gtk::Orientation::HORIZONTAL, 10};
     Gtk::Label header_title_, header_where_, header_added_;
-    Gtk::Button header_changes_, header_preview_;
+    Gtk::Button header_changes_, header_files_, header_preview_;
     Gtk::MenuButton header_more_;
     std::string header_shown_;
     void refresh_header();
@@ -447,6 +450,34 @@ private:
     std::string file_pages_root_;
     void refresh_files();
     void show_file(const std::string& path, int line);
+    // ---- Files (files_panel.cpp): the header button, Ctrl+Shift+E and Ctrl+P, the tree, the @ picker ----
+    /// Opens the side panel on Files, or closes the panel when it already shows Files (the header button, Ctrl+Shift+E).
+    void toggle_files();
+    /// Ctrl+P: opens Files and puts the focus in its filter box, with its text selected.
+    void focus_files_filter();
+    /// The filter box, always at the top of Files; typing in it while a file is open goes back to the list.
+    Gtk::SearchEntry files_filter_;
+    /// The tree (folders first, A/M marks), or with text in the filter the files that match it.
+    Gtk::Box files_rows_{Gtk::Orientation::VERTICAL, 0};
+    std::string files_rows_shown_;
+    /// Folders the user opened or closed in the tree; a folder with a changed file in it starts open.
+    std::set<std::string> files_opened_, files_closed_;
+    void fill_file_rows(bool force);
+    /// The @ picker: up to eight files under the request box while the caret is in an @partial.
+    Gtk::Popover mention_popover_;
+    Gtk::ListBox mention_list_;
+    std::vector<std::string> mention_items_;
+    int mention_index_ = 0;
+    bool mention_inserting_ = false;
+    void build_mention_picker();
+    void refresh_mention();
+    void mention_pick(int index);
+    /// Up, Down, Enter, Tab and Esc while the picker shows; false when it does not take the key.
+    bool mention_key(guint key);
+    /// The files the session references (@path in a request), as chips over the request box, each with ×.
+    Gtk::Box references_{Gtk::Orientation::HORIZONTAL, 6};
+    std::string references_shown_;
+    void refresh_references();
     /// The Website panel. Its widgets are kept while the panel is hidden, so the page stays loaded.
     Gtk::Box website_{Gtk::Orientation::VERTICAL, 8};
     bool website_built_ = false;

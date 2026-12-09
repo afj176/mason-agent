@@ -347,6 +347,9 @@ struct Session {
     std::optional<bool> commit_after_run = std::nullopt;
     /// The files the user kept or undid, one entry per file.
     std::vector<FileDecision> decisions = {};
+    /// Project files whose contents go with every request, at most six (file_mentions::kReferenceLimit): the files a
+    /// request named as @path. Read fresh for each request.
+    std::vector<std::string> references = {};
 };
 
 /// A session nothing has happened in yet: "New session" with no request, activity, follow-up, comment or plan.

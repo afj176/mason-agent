@@ -26,6 +26,8 @@ struct MasonAgentApp: App {
                 Button("New Chat") { model.newChat() }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("Open Project…") { model.openFolder() }.keyboardShortcut("o")
             }
+            // ⌘P finds a file in the Files panel (FilesShortcuts), so the File menu has no Print.
+            CommandGroup(replacing: .printItem) {}
             CommandGroup(after: .undoRedo) {
                 Divider()
                 Button("Undo Last Request's Edits") { model.undo() }.keyboardShortcut("z", modifiers: [.command, .option]).disabled(model.running)
@@ -105,6 +107,8 @@ struct RootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Brand.background)
         }
+        // ⌘⇧E toggles Files and ⌘P finds a file while a session is open.
+        .background { if model.session != nil { FilesShortcuts() } }
         .toolbar {
             ToolbarItem(placement: .navigation) { TitleBrand() }
             ToolbarItem(placement: .primaryAction) { TitleModelChip() }

@@ -254,11 +254,12 @@ public sealed partial class MainWindow
     /// </summary>
     static Grid NewSessionScreen(string project, string? workspace, ContentControl composerSlot, Action<string> fill)
     {
-        var stack = new StackPanel { Spacing = 22, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(24, 0, 24, 80) };
+        // Stretch with a cap: the column narrows beside an open side panel instead of clipping its request box.
+        var stack = new StackPanel { Spacing = 22, HorizontalAlignment = HorizontalAlignment.Stretch, MaxWidth = 728, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(24, 0, 24, 80) };
         var pose = MascotImage(PoseListening, 88, "ready for your request"); pose.HorizontalAlignment = HorizontalAlignment.Center;
         stack.Children.Add(pose);
         stack.Children.Add(new TextBlock { Text = "What should we build in " + project + "?", FontSize = 26, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap });
-        composerSlot.Width = 680; composerSlot.MaxWidth = 680; composerSlot.HorizontalAlignment = HorizontalAlignment.Center; composerSlot.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        composerSlot.MaxWidth = 680; composerSlot.HorizontalAlignment = HorizontalAlignment.Stretch; composerSlot.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         stack.Children.Add(composerSlot);
         var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Center };
         foreach (var label in Mason.Code.CodeStarters.For(workspace))

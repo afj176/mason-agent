@@ -65,6 +65,7 @@
 #include "models_view.hpp"
 #include "model_test.hpp"
 #include "downloads.hpp"
+#include "file_mentions.hpp"
 
 using namespace mason;
 
@@ -4762,6 +4763,58 @@ static void test_access_and_tools() {
     CHECK(access_tools::status(session, box.home).rfind("Auto · All ask · Tools ", 0) == 0);
 }
 
+// The CLI's daily checks run beside the prompt. They used to be detached threads, still inside libcurl when /exit
+// returned from main, where curl_global_cleanup and the TLS library's exit handlers pulled the ground from under them
+// (an abort or a segfault on leaving, most often after a short session). Now they are stopped and joined on the way out.
+static void test_stoppable_checks() {
+    Sandbox box;
+    const CancelToken stopped = make_cancel();
+    stopped->store(true);
+    // A stopped check asks nobody, records nothing, and so asks again at the next start.
+    int asked = 0;
+    const updates::State before = updates::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::string("{}"); }, nullptr, stopped);
+    CHECK(asked == 0 && before.checked_at == 0 && !fs::exists(box.home / "update-check.json"));
+    CHECK(updates::due(updates::load(box.home), 1'900'000'000));
+    const llama::CheckState runtime = llama::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::optional<llama::Release>(); }, stopped);
+    CHECK(asked == 0 && runtime.checked_at == 0 && !fs::exists(box.home / "runtime-check.json"));
+    // The real fetch gives up before it opens a connection.
+    bool gave_up = false;
+    try { updates::fetch(stopped); } catch (const Cancelled&) { gave_up = true; } catch (const std::exception&) {}
+    CHECK(gave_up);
+    // An unstopped check still runs and records as before.
+    updates::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::string(R"({"tag_name": "v99.0.0"})"); }, nullptr, make_cancel());
+    CHECK(asked == 1 && updates::load(box.home).checked_at == 1'900'000'000);
+
+    // stop() sets the token and waits for every job, however long it would otherwise have run.
+    std::atomic<int> saw_stop{0};
+    const auto started = std::chrono::steady_clock::now();
+    {
+        StoppableThreads checks;
+        for (int i = 0; i < 2; i++) {
+            checks.start([&saw_stop](const CancelToken& stop) {
+                for (int waited = 0; waited < 3000 && !is_cancelled(stop); waited++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (is_cancelled(stop)) saw_stop++;
+            });
+        }
+        checks.start([](const CancelToken&) { throw Error("a failing check does not end the process"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        checks.stop();
+        CHECK(saw_stop == 2);
+        checks.stop();
+    }
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    // Leaving the scope without stop() stops and joins too, so an error that ends the prompt is no different.
+    std::atomic<bool> finished{false};
+    {
+        StoppableThreads checks;
+        checks.start([&finished](const CancelToken& stop) {
+            while (!is_cancelled(stop)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            finished = true;
+        });
+    }
+    CHECK(finished);
+}
+
 static void test_update_notices() {
     Sandbox box;
     // The version comparison.
@@ -8126,17 +8179,94 @@ static void test_step_out() {
     CHECK(std::string(model_words::kNoModelTitle) == "Choose a model first" && std::string(model_words::kNoModel) == "This session has no model to run. Add or start one in Models, then send again.");
 }
 
+// Files access, option C: the same rules as Windows CodeFileMentions (Typing, Insert, Find, Suggest, Tree, Attach, Marks).
+static void test_file_mentions() {
+    namespace fm = file_mentions;
+    CHECK(std::string(fm::kFilterHint) == "Filter files (Ctrl+P)" && std::string(fm::kButtonTip) == "Browse the project's files (Ctrl+Shift+E)" && fm::kReferenceLimit == 6);
+
+    // Typing: the partial after an @ the caret is in; not inside a word (an email address), not after a space.
+    CHECK(fm::typing("see @src/ap", 11) == std::optional<std::string>("src/ap"));
+    CHECK(fm::typing("see @src/ap", 7) == std::optional<std::string>("sr"));
+    CHECK(fm::typing("@", 1) == std::optional<std::string>(""));
+    CHECK(!fm::typing("mail a@b.c", 10));
+    CHECK(!fm::typing("@app.js done", 12));
+    CHECK(!fm::typing("hi @x", 2));
+    CHECK(!fm::typing("", 0) && !fm::typing("plain words", 50));
+
+    // Insert: the partial becomes @path and a space, a path with spaces in quotes; the caret lands after it.
+    CHECK(fm::insert("see @ap", 7, "src/app.js") == std::make_pair(std::string("see @src/app.js "), size_t(16)));
+    CHECK(fm::insert("see @ap more", 7, "src/app.js") == std::make_pair(std::string("see @src/app.js more"), size_t(16)));
+    CHECK(fm::insert("@my", 3, "docs/my file.md") == std::make_pair(std::string("@\"docs/my file.md\" "), size_t(19)));
+    CHECK(fm::insert("hi ", 3, "a.js") == std::make_pair(std::string("hi @a.js "), size_t(9)));
+    CHECK(fm::insert("@ap.x tail", 3, "app.js") == std::make_pair(std::string("@app.js tail"), size_t(8)));
+
+    // Find: @path and @"path with spaces", case-insensitive when not exact, trailing punctuation dropped, no repeats.
+    const std::vector<std::string> files = {"src/app.js", "README.md", "docs/my file.md", "index.html"};
+    CHECK(fm::find("look at @src/app.js, then @readme.md and @\"docs/my file.md\". Also mail@index.html and @src/app.js again", files) ==
+          std::vector<std::string>({"src/app.js", "README.md", "docs/my file.md"}));
+    CHECK(fm::find("@./src\\app.js", files) == std::vector<std::string>({"src/app.js"}));
+    CHECK(fm::find("@missing.js @ @\"unclosed", files).empty());
+    CHECK(fm::find("(@index.html)", files).empty());
+    CHECK(fm::find("open @index.html)", files) == std::vector<std::string>({"index.html"}));
+
+    // Suggest: name starts with it, then name contains it, then path contains it, then the letters in order;
+    // shorter paths first within each.
+    const std::vector<std::string> project = {"src/app.js", "src/lib/apply.ts", "app.css", "docs/map.md", "test/happy.js", "zebra.txt"};
+    CHECK(fm::suggest("app", project) == std::vector<std::string>({"app.css", "src/app.js", "src/lib/apply.ts", "test/happy.js"}));
+    CHECK(fm::suggest("APP", project) == fm::suggest("app", project));
+    CHECK(fm::suggest("app", project, 2) == std::vector<std::string>({"app.css", "src/app.js"}));
+    CHECK(fm::suggest("sapp", project) == std::vector<std::string>({"src/app.js", "test/happy.js", "src/lib/apply.ts"}));
+    CHECK(fm::suggest("src\\app", project) == std::vector<std::string>({"src/app.js", "src/lib/apply.ts"}));
+    CHECK(fm::suggest("  ", project, 3) == std::vector<std::string>({"app.css", "zebra.txt", "src/app.js"}));
+    CHECK(fm::suggest("qqq", project).empty());
+
+    // Tree: folders before files at each level, then by name; folders end in /, changed files carry their mark.
+    fm::Marks marks;
+    marks["src/app.js"] = "M";
+    marks["readme.md"] = "A";
+    const std::vector<fm::TreeRow> rows = fm::tree({"src/app.js", "README.md", "src/lib/b.ts", "docs/a.md", "src/a.css"}, marks);
+    std::vector<std::string> shown;
+    for (const fm::TreeRow& row : rows) shown.push_back(std::to_string(row.depth) + "|" + row.name + "|" + (row.folder ? "F" : "f") + "|" + row.mark);
+    CHECK(shown == std::vector<std::string>({"0|docs/|F|", "1|a.md|f|", "0|src/|F|", "1|lib/|F|", "2|b.ts|f|", "1|a.css|f|", "1|app.js|f|M", "0|README.md|f|A"}));
+    CHECK(fm::tree({}, marks).empty());
+
+    // Attach: the named files join the references once each, up to six; the request is not changed.
+    Session session;
+    CHECK(fm::attach(session, "fix @src/app.js and @README.md", files) == std::vector<std::string>({"src/app.js", "README.md"}));
+    CHECK(fm::attach(session, "again @src/app.js", files).empty() && session.references.size() == 2);
+    session.references = {"1", "2", "3", "4", "5", "6"};
+    CHECK(fm::attach(session, "@index.html", files).empty() && session.references.size() == 6);
+    session.references = {"src/app.js"};
+    Session reread = session_from_json(to_json(session));
+    CHECK(reread.references == std::vector<std::string>({"src/app.js"}));
+    CHECK(!to_json(Session{}).contains("references"));
+
+    // Marks: A when the latest request that changed a file created it, M otherwise; undone requests and undone files left out.
+    Session changed;
+    Turn first, second, dropped;
+    first.changes = {FileChange{"a.js", std::nullopt, "x"}, FileChange{"b.js", std::string("old"), "new"}};
+    second.changes = {FileChange{"a.js", std::string("x"), "y"}, FileChange{"d.js", std::nullopt, "d"}};
+    dropped.changes = {FileChange{"c.js", std::nullopt, "c"}};
+    dropped.undone = true;
+    changed.turns = {first, second, dropped};
+    const fm::Marks all = fm::marks(changed);
+    CHECK(all.size() == 3 && all.at("a.js") == "M" && all.at("b.js") == "M" && all.at("d.js") == "A" && !all.count("c.js"));
+    CHECK(all.count("A.JS") == 1);
+    const fm::Marks kept = fm::marks(changed, {"b.js"});
+    CHECK(kept.size() == 2 && !kept.count("b.js"));
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

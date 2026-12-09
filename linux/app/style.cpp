@@ -260,6 +260,15 @@ button.header-button.suggested-action { background: @accent_bg_color; color: @ac
 button.header-button.flat { border-color: transparent; background: transparent; }
 .figure-added { color: @success_color; font-family: monospace; font-size: 11px; }
 .figure-removed { color: @error_color; font-family: monospace; font-size: 11px; }
+/* The Files panel's tree, and the @ picker over the request box. */
+.file-mark { color: @warning_color; font-family: monospace; font-size: 11px; font-weight: bold; }
+.file-tree row { min-height: 26px; padding: 0 6px; }
+.file-tree .file-folder { color: @mason_muted; }
+.file-tree .file-name { font-size: 13px; }
+.file-tree .file-where { font-size: 11px; color: @mason_muted; }
+.mention-picker row { min-height: 26px; padding: 2px 8px; }
+.mention-picker .file-where { font-size: 11px; color: @mason_muted; }
+.reference-chip { min-height: 22px; padding: 0 8px; border-radius: 11px; font-size: 12px; }
 /* The thread. */
 .turn { margin-bottom: 0; }
 label.request-bubble { background: alpha(@view_fg_color, 0.055); border-radius: 12px; padding: 10px 14px; font-size: 14px; }

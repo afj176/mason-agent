@@ -12,6 +12,7 @@
 #include <array>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace mason::app {
@@ -32,18 +33,87 @@ std::string compact_tokens(int n) {
 /// A sidebar group's name in capitals, the way the design writes project labels.
 std::string caps(const std::string& text) { return Glib::ustring(text).uppercase(); }
 
+namespace {
+/// A path a reply names that is one of the project's files, as a link the thread opens in Files: "src/app.js" or
+/// "src/app.js:12". Empty when it is not a file of the project in view.
+std::string file_link(const std::string& given) {
+    if (!rich_host().workspace) return "";
+    std::string path = trim(given);
+    if (path.empty() || path.size() > 260 || path.find_first_of(" \t\n<>|*?\"'`") != std::string::npos) return "";
+    int line = 1;
+    if (const size_t colon = path.find(':'); colon != std::string::npos) {
+        const std::string rest = path.substr(colon + 1);
+        size_t digits = 0;
+        while (digits < rest.size() && std::isdigit(static_cast<unsigned char>(rest[digits]))) digits++;
+        if (digits == 0 || digits > 7) return "";
+        line = std::max(1, std::atoi(rest.substr(0, digits).c_str()));
+        path = path.substr(0, colon);
+    }
+    if (starts_with(path, "./")) path = path.substr(2);
+    // A bare word is not taken for a file; a path names a folder or has an extension.
+    if (path.empty() || path[0] == '/' || path.find("..") != std::string::npos || (path.find('/') == std::string::npos && path.find('.') == std::string::npos)) return "";
+    if (path.back() == '.' || path.back() == '/') return "";
+    const std::string root = rich_host().workspace();
+    if (root.empty()) return "";
+    std::error_code failure;
+    if (!fs::is_regular_file(fs::path(root) / path, failure)) return "";
+    return "mason-file:" + path + "#" + std::to_string(line);
+}
+
+/// Plain words with the project's file paths in them made into links.
+std::string linked_words(const std::string& text) {
+    std::string out;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t start = text.find_first_not_of(" \t\n", at);
+        out += escape(text.substr(at, (start == std::string::npos ? text.size() : start) - at));
+        if (start == std::string::npos) break;
+        size_t end = text.find_first_of(" \t\n", start);
+        if (end == std::string::npos) end = text.size();
+        std::string token = text.substr(start, end - start);
+        // Punctuation around a path is not part of it: "(see src/app.js)." links only src/app.js.
+        size_t lead = 0;
+        while (lead < token.size() && (token[lead] == '(' || token[lead] == '[')) lead++;
+        size_t tail = token.size();
+        while (tail > lead && std::string(".,;!?)]").find(token[tail - 1]) != std::string::npos) tail--;
+        const std::string core = token.substr(lead, tail - lead);
+        const std::string link = (core.find('/') != std::string::npos || core.find('.') != std::string::npos) ? file_link(core) : "";
+        if (link.empty()) out += escape(token);
+        else out += escape(token.substr(0, lead)) + "<a href=\"" + escape(link) + "\" title=\"Open in Files\">" + escape(core) + "</a>" + escape(token.substr(tail));
+        at = end;
+    }
+    return out;
+}
+}  // namespace
+
 std::string inline_markup(const std::string& text) {
     std::string out;
     for (const visuals::Span& span : visuals::inline_spans(text)) {
-        std::string piece = escape(span.text);
+        const bool web = !span.link.empty() && (starts_with(span.link, "http://") || starts_with(span.link, "https://"));
+        // A path of the project in a reply opens the file in Files: in code (`src/app.js:12`) or in the words.
+        const std::string file = span.code && !web ? file_link(span.text) : "";
+        std::string piece = span.code || web ? escape(span.text) : linked_words(span.text);
         if (span.code) piece = "<tt>" + piece + "</tt>";
         if (span.italic) piece = "<i>" + piece + "</i>";
         if (span.bold) piece = "<b>" + piece + "</b>";
-        // Only web addresses become links; anything else keeps its words.
-        if (!span.link.empty() && (starts_with(span.link, "http://") || starts_with(span.link, "https://"))) piece = "<a href=\"" + escape(span.link) + "\">" + piece + "</a>";
+        // Web addresses become links too; anything else keeps its words.
+        if (web) piece = "<a href=\"" + escape(span.link) + "\">" + piece + "</a>";
+        else if (!file.empty()) piece = "<a href=\"" + escape(file) + "\" title=\"Open in Files\">" + piece + "</a>";
         out += piece;
     }
     return out;
+}
+
+void follow_file_links(Gtk::Label& label) {
+    label.signal_activate_link().connect([](const Glib::ustring& uri) {
+        const std::string address = uri;
+        if (!starts_with(address, "mason-file:")) return false;
+        const size_t hash = address.rfind('#');
+        const std::string path = address.substr(11, hash == std::string::npos ? std::string::npos : hash - 11);
+        const int line = hash == std::string::npos ? 1 : std::max(1, std::atoi(address.c_str() + hash + 1));
+        if (rich_host().open_file) Glib::signal_idle().connect_once([path, line] { rich_host().open_file(path, line); });
+        return true;
+    }, false);
 }
 
 namespace {
@@ -75,6 +145,7 @@ Gtk::Label* text_label(const std::string& text, bool selectable) {
     label->set_selectable(selectable);
     // Text can be selected with the pointer, but moving the keyboard through the window does not select whole messages.
     label->set_can_focus(false);
+    follow_file_links(*label);
     return label;
 }
 
@@ -310,6 +381,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     keys->signal_key_pressed().connect([this](guint key, guint, Gdk::ModifierType state) {
         const bool control = (state & Gdk::ModifierType::CONTROL_MASK) == Gdk::ModifierType::CONTROL_MASK;
         const bool shift = (state & Gdk::ModifierType::SHIFT_MASK) == Gdk::ModifierType::SHIFT_MASK;
+        // The @ picker takes Up, Down, Enter, Tab and Esc while it shows.
+        if (!control && mention_key(key)) return true;
         if ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) && control && shift) {
             // Ctrl+Shift+Enter runs the request in the background, even while another runs here.
             background_.activate();
@@ -341,6 +414,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     }, false);
     draft_.add_controller(keys);
     draft_.get_buffer()->signal_changed().connect([this] { refresh_composer(); });
+    build_mention_picker();
     auto* draft_scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
     draft_scroll->set_child(draft_);
     draft_scroll->set_min_content_height(40);
@@ -561,6 +635,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     pill_row->set_margin_start(10);
     pill_row->set_margin_top(8);
     pill_row->append(comments_pill_);
+    references_.set_visible(false);
+    pill_row->append(references_);
     // While a model loads: the held-message line and Cancel, in a box of their own above the request box
     // (docs/design/updates-models.md §D, board 5).
     held_text_.add_css_class("held-note");
@@ -674,6 +750,20 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     header_more_.set_valign(Gtk::Align::CENTER);
     header_changes_.set_tooltip_text("Review what this session changed");
     header_changes_.signal_clicked().connect([this] { open_panel("changes"); });
+    {
+        auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+        auto* folder = Gtk::make_managed<Gtk::Image>();
+        folder->set_from_icon_name("folder-symbolic");
+        folder->set_pixel_size(14);
+        content->append(*folder);
+        content->append(*Gtk::make_managed<Gtk::Label>("Files"));
+        header_files_.set_child(*content);
+    }
+    header_files_.add_css_class("header-button");
+    header_files_.set_valign(Gtk::Align::CENTER);
+    header_files_.set_tooltip_text(file_mentions::kButtonTip);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(header_files_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Files", -1);
+    header_files_.signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { toggle_files(); }); });
     header_preview_.set_label("Preview");
     header_preview_.add_css_class("header-button");
     header_preview_.set_tooltip_text("Look at the project's pages");
@@ -765,6 +855,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     session_header_.append(pr_chip_);
     session_header_.append(tasks_chip_);
     session_header_.append(header_changes_);
+    session_header_.append(header_files_);
     session_header_.append(header_preview_);
     session_header_.append(header_more_);
     auto* session_page = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
@@ -1043,6 +1134,15 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         const Gdk::ModifierType chord = Gdk::ModifierType::CONTROL_MASK | Gdk::ModifierType::SHIFT_MASK;
         if ((key == GDK_KEY_n || key == GDK_KEY_N) && (state & chord) == chord && on_code) {
             open_notes(!notes_open());
+            return true;
+        }
+        // Ctrl+Shift+E opens or closes Files; Ctrl+P opens it with the focus in its filter box.
+        if ((key == GDK_KEY_e || key == GDK_KEY_E) && (state & chord) == chord && on_code) {
+            toggle_files();
+            return true;
+        }
+        if ((key == GDK_KEY_p || key == GDK_KEY_P) && control && !shifted && on_code) {
+            focus_files_filter();
             return true;
         }
         // Ctrl+Shift+M compacts the current session's conversation, as /compact does.
@@ -2148,6 +2248,7 @@ void MainWindow::refresh_composer() {
     refresh_access();
     refresh_tools(false);
     refresh_asks();
+    refresh_references();
     const bool has_text = !trim(draft_.get_buffer()->get_text()).empty();
     const bool can_follow_up = has_text && !controller_.approval;
     // Line comments waiting to go with the next message: a pill, and the list with a way to drop each.

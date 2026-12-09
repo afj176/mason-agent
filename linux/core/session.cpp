@@ -351,6 +351,7 @@ json to_json(const Session& session) {
         result["decisions"] = json::array();
         for (const FileDecision& item : session.decisions) result["decisions"].push_back({{"path", item.path}, {"state", item.state}, {"version", item.version}});
     }
+    if (!session.references.empty()) result["references"] = session.references;
     return result;
 }
 
@@ -377,6 +378,9 @@ Session session_from_json(const json& value) {
     if (value.contains("commitAfterRun") && value["commitAfterRun"].is_boolean()) session.commit_after_run = value["commitAfterRun"].get<bool>();
     for (const json& item : value.value("decisions", json::array())) {
         if (item.is_object()) session.decisions.push_back({item.value("path", ""), item.value("state", ""), item.value("version", "")});
+    }
+    for (const json& item : value.value("references", json::array())) {
+        if (item.is_string() && session.references.size() < 6) session.references.push_back(item.get<std::string>());
     }
     session.caught = caught_from_json(value.value("caught", json::array()));
     if (value.contains("tokensPerSecond") && value["tokensPerSecond"].is_number()) session.tokens_per_second = value["tokensPerSecond"].get<double>();

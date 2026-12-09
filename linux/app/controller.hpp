@@ -26,6 +26,7 @@
 #include "access.hpp"
 #include "downloads.hpp"
 #include "live.hpp"
+#include "file_mentions.hpp"
 
 namespace mason::app {
 
@@ -231,6 +232,13 @@ public:
     void rename_session(const std::string& id, const std::string& title);
     /// The session's reasoning level: "" for the server's default, or off, low, medium, high (as /reasoning).
     void set_session_reasoning(const std::string& level);
+    /// The project's files for the Files panel and the @ picker (at most 2,000), read again when older than a few
+    /// seconds or for another project.
+    const std::vector<std::string>& project_files();
+    /// A/M marks for the files the current session changed (file_mentions::marks), the files the user undid left out.
+    mason::file_mentions::Marks file_marks();
+    /// Takes one file off the session's references (the chips over the request box).
+    void remove_reference(const std::string& path);
     /// Forks the current checkout, pending edits included, into a sibling Git worktree `PROJECT-NAME` on the branch
     /// `mason/NAME`, and continues the conversation there in a new session.
     void fork_into_worktree(const std::string& name);
@@ -487,6 +495,9 @@ private:
     void flush_feed();
     /// Changed files by session, kept until the session's changes or decisions change.
     mutable std::map<std::string, std::pair<std::string, std::vector<mason::keep::File>>> files_cache_;
+    std::vector<std::string> project_files_;
+    std::string project_files_root_;
+    std::chrono::steady_clock::time_point project_files_read_{};
 
     std::thread run_thread_, model_thread_;
     CancelToken run_cancel_, model_cancel_;

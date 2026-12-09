@@ -335,6 +335,7 @@ internal sealed partial class Interactive
         }
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
+        AttachMentions(input);
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
         int shown = session.Activities.Count, first = shown, turns = session.Turns.Count;
         Exception? failure = null;
@@ -692,6 +693,7 @@ internal sealed partial class Interactive
             case "/changes" when rest.Trim().Length == 0 || rest.Trim().Split(' ')[0].ToLowerInvariant() is "ask" or "review" or "keep" or "commit":
                 Lines(CodeChangesSettings.Command(rest, session, host)); store.Save(session); return true;
             case "/diff" or "/changes": Diff(rest); return true;
+            case "/files" or "/file": Files(rest); return true;
             case "/keep": Keep(rest.Trim()); return true;
             case "/undo" when rest.Trim().Length > 0: UndoFile(rest.Trim()); return true;
             case "/undo" or "/redo": Rewind(name == "/undo"); return true;
@@ -811,6 +813,8 @@ internal sealed partial class Interactive
             ("/thinking off|on|planning", "How the model thinks: Off, On for planning only, or On"),
             ("/models setup", "Suggest coding models that fit this computer and download one"),
             ("/models runtime", "Install or update llama.cpp for this computer's GPU"),
+            ("/files [text]", "The project's files as a tree, or the ones matching text; @path in a request attaches one"),
+            ("/files show PATH|N [line]", "Print a file with line numbers"),
             ("/diff [path]", "Show what this session changed"),
             ("/changes review|keep", "Review changes when done, or keep them automatically"),
             ("/changes commit on|off", "Also commit after each run"),
