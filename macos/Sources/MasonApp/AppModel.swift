@@ -102,6 +102,7 @@ final class AppModel: ObservableObject {
     }
     /// The observer that reloads chats when Mason becomes the active app.
     private var activeObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
     /// Whether the side panel (Changes, Preview, Files) is open beside the thread. Closed by default.
     @Published var showChanges = false
     /// The sidebar folded to its 52 point rail by the user. It also folds while the side panel is open.
@@ -234,6 +235,12 @@ final class AppModel: ObservableObject {
         }
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.reloadChats() }
+        }
+        // Sandboxed language servers kept between requests stop with the app, as the command line stops them.
+        terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            let stopped = DispatchSemaphore(value: 0)
+            Task.detached { await KeptLanguageServers.stop(); stopped.signal() }
+            _ = stopped.wait(timeout: .now() + 2)
         }
         Task { await refreshModels(startLastIfNeeded: true) }
         startUpdateCheck()
@@ -738,6 +745,8 @@ final class AppModel: ObservableObject {
     func followUp(steer: Bool) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard running, runningSession == selection, !text.isEmpty, approval == nil else { return }
+        // While a choice card (the sandbox question) is up, the request waits for it: answer it first.
+        guard choice == nil else { notice = "Answer the question above first, then send your message."; return }
         guard let activeAgent else { notice = "This request cannot take a follow-up. Wait for it to finish, or stop it."; return }
         do {
             try activeAgent.sendWhileRunning(text, steer: steer)

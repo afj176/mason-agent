@@ -458,7 +458,9 @@ final class CLI {
         let started = Date()
         let feed = RunFeed(started: started), box = Box(session)
         feed.screen.root = workspace.root
-        let firstActivity = session.activities.count, turnsBefore = session.turns.count
+        // Continue goes on with the paused request's own turn, so its answer, result card and files still print.
+        let resumed = Agent.isContinue(input) && Agent.continuable(session)
+        let firstActivity = session.activities.count, turnsBefore = session.turns.count - (resumed ? 1 : 0)
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
         agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }

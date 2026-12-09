@@ -113,9 +113,9 @@ struct ModelsInUse: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(displayName).font(.system(size: 24, weight: .semibold)).lineLimit(2).textSelection(.enabled)
                 if let file {
-                    Text([ModelPrecision.label(file), file.repository.map { String($0.split(separator: "/").first ?? "") } ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Text([file.precisionLabel, file.repository.map { String($0.split(separator: "/").first ?? "") } ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.system(size: 12, design: .monospaced)).foregroundStyle(Brand.muted)
-                    if let warning = ModelPrecision.of(file)?.warning {
+                    if let warning = file.precision?.warning {
                         Text(warning).font(.system(size: 12)).foregroundStyle(Brand.caution)
                     }
                 } else if let endpoint = model.endpoint {

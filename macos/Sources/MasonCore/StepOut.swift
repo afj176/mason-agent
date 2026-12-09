@@ -143,13 +143,15 @@ extension Agent {
             let result = try await Shell.run(command, in: workspace, sandboxed: false, onOutput: onOutput)
             return (result, true, StepOut.receipt("Allowed once"))
         case SandboxBlock.allowInternet:
-            // The session's commands may now reach the internet; each new host is asked about through the relay.
+            // The project's commands may now reach the internet (this session's and later ones'); each new host is
+            // asked about through the relay.
             session.network = "ask"
+            try? NetworkSettings.setProject("ask", home: home, workspace: session.listedProject)
             network?.stop(); network = nil
             let through = relay(session)
             emit(.status("Running sandboxed command"))
             let result = try await Shell.run(command, in: workspace, sandboxed: true, network: through, onOutput: onOutput)
-            return (result, false, "Internet allowed for this session's commands; each new host asks.")
+            return (result, false, "Internet allowed for this project's commands; each new host asks.")
         default:
             return (nil, false, SandboxBlock.keptNote)
         }

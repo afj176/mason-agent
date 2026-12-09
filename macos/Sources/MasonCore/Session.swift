@@ -241,8 +241,28 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude
     /// keep it in the conversation).
     public var reasoning: String?
+    /// The verify result taken before the request's first change, kept so a request resumed with Continue compares
+    /// against the project as it was when the request started, not halfway (nil in older sessions and before a change).
+    public var verifyBaseline: VerifyBaseline?
+    /// The stored snapshot that is the test proof's "before" for this request, kept for the same reason.
+    public var proofStart: UUID?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
+}
+
+/// The verify run before a request's first change. `exitCode` nil: the baseline was taken but could not run.
+public struct VerifyBaseline: Codable, Equatable {
+    public var exitCode: Int32?
+    public var timedOut: Bool
+    public var output: String
+
+    public init(_ result: CommandResult?) {
+        exitCode = result?.exitCode; timedOut = result?.timedOut ?? false; output = String((result?.output ?? "").suffix(4000))
+    }
+    /// The result to compare against, or nil when the baseline could not run.
+    public var result: CommandResult? {
+        exitCode.map { CommandResult(exitCode: $0, output: output, truncated: false, timedOut: timedOut) }
+    }
 }
 
 public struct Session: Codable, Identifiable {

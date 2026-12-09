@@ -651,6 +651,7 @@ final class LanguageSessions: @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [String: LanguageSession] = [:]
     private var failed: [String: String] = [:]
+    private var startingHere: [String: Task<LanguageSession, Error>] = [:]
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -660,16 +661,6 @@ final class LanguageSessions: @unchecked Sendable {
     /// A kept server not used for this long is stopped the next time any server is asked for.
     static let idleLimit: TimeInterval = 600
 
-    private static func pooled(_ key: String) -> LanguageSession? {
-        poolLock.lock(); defer { poolLock.unlock() }
-        guard let found = pool[key] else { return nil }
-        if found.session.hasEnded { pool[key] = nil; return nil }
-        pool[key] = (found.session, Date())
-        return found.session
-    }
-    private static func keep(_ key: String, _ session: LanguageSession) {
-        poolLock.lock(); pool[key] = (session, Date()); poolLock.unlock()
-    }
     /// Stops kept servers idle past the limit.
     private static func sweep() {
         poolLock.lock()
@@ -678,10 +669,57 @@ final class LanguageSessions: @unchecked Sendable {
         poolLock.unlock()
         for (_, entry) in stale { Task { await entry.session.stop() } }
     }
-    /// Stops every kept server: the app or command line is closing.
+    /// Starts still running, by the same key as the pool: a second check that arrives while the first one starts
+    /// the server waits for that start instead of starting a server of its own (which would be left running).
+    private static var starting: [String: Task<LanguageSession, Error>] = [:]
+
+    /// Reads or changes the pool under its lock (not held across a suspension).
+    private static func poolLocked<T>(_ body: () -> T) -> T { poolLock.lock(); defer { poolLock.unlock() }; return body() }
+
+    private enum Claim { case kept(LanguageSession), join(Task<LanguageSession, Error>), start(Task<LanguageSession, Error>) }
+
+    /// The kept server for `key`, joining a start that is under way, or starting one with `start` and keeping it.
+    /// `fresh` is true for the caller whose call started it.
+    static func keptOrStarted(_ key: String, start: @escaping @Sendable () async throws -> LanguageSession) async throws -> (LanguageSession, fresh: Bool) {
+        let claim: Claim = poolLocked {
+            if let found = pool[key] {
+                if !found.session.hasEnded { pool[key] = (found.session, Date()); return .kept(found.session) }
+                pool[key] = nil
+            }
+            if let running = starting[key] { return .join(running) }
+            let task = Task<LanguageSession, Error> {
+                do {
+                    let session = try await start()
+                    LanguageSessions.poolLocked { LanguageSessions.pool[key] = (session, Date()); LanguageSessions.starting[key] = nil }
+                    return session
+                } catch {
+                    LanguageSessions.poolLocked { LanguageSessions.starting[key] = nil }
+                    throw error
+                }
+            }
+            starting[key] = task
+            return .start(task)
+        }
+        switch claim {
+        case .kept(let session): return (session, false)
+        case .join(let task): return (try await task.value, false)
+        case .start(let task): return (try await task.value, true)
+        }
+    }
+
+    /// Stops every kept server: the app or command line is closing. Starts under way are waited for and stopped too.
     static func stopKept() async {
-        poolLock.lock(); let all = pool.values.map(\.session); pool = [:]; poolLock.unlock()
+        let (all, pending) = poolLocked { () -> ([LanguageSession], [Task<LanguageSession, Error>]) in
+            let held = (pool.values.map(\.session), Array(starting.values))
+            pool = [:]
+            return held
+        }
         for session in all { await session.stop() }
+        for task in pending {
+            guard let session = try? await task.value else { continue }
+            poolLocked { pool = pool.filter { $0.value.session !== session } }
+            await session.stop()
+        }
     }
 
     /// The running server, started now if this request has not used it yet. `fresh` is true when it was started
@@ -691,19 +729,47 @@ final class LanguageSessions: @unchecked Sendable {
         let poolKey = workspace.root.path + "\u{0}" + key
         Self.sweep()
         if let problem = locked({ failed[key] }) { throw MasonError(problem) }
-        if sandboxed, let kept = Self.pooled(poolKey) { return (kept, false) }
-        if let running = locked({ sessions[key] }) {
-            if !running.hasEnded { return (running, false) }
-            locked { sessions[key] = nil }
+        if sandboxed {
+            do {
+                return try await Self.keptOrStarted(poolKey) {
+                    let session = LanguageSession(server: server)
+                    try await session.start(workspace: workspace, sandboxed: true)
+                    return session
+                }
+            } catch {
+                let problem = (error as? MasonError)?.description ?? error.localizedDescription
+                locked { failed[key] = problem }
+                throw error
+            }
         }
-        let session = LanguageSession(server: server)
-        do { try await session.start(workspace: workspace, sandboxed: sandboxed) } catch {
-            let problem = (error as? MasonError)?.description ?? error.localizedDescription
-            locked { failed[key] = problem }
-            throw error
+        // As with kept servers, a check that arrives while another starts this server waits for that start.
+        enum Next { case running(LanguageSession), join(Task<LanguageSession, Error>), start(Task<LanguageSession, Error>) }
+        let next: Next = locked {
+            if let running = sessions[key], !running.hasEnded { return .running(running) }
+            sessions[key] = nil
+            if let pending = startingHere[key] { return .join(pending) }
+            let task = Task<LanguageSession, Error> {
+                let session = LanguageSession(server: server)
+                try await session.start(workspace: workspace, sandboxed: false)
+                return session
+            }
+            startingHere[key] = task
+            return .start(task)
         }
-        if sandboxed { Self.keep(poolKey, session) } else { locked { sessions[key] = session } }
-        return (session, true)
+        switch next {
+        case .running(let running): return (running, false)
+        case .join(let pending): return (try await pending.value, false)
+        case .start(let task):
+            do {
+                let session = try await task.value
+                locked { sessions[key] = session; startingHere[key] = nil }
+                return (session, true)
+            } catch {
+                let problem = (error as? MasonError)?.description ?? error.localizedDescription
+                locked { failed[key] = problem; startingHere[key] = nil }
+                throw error
+            }
+        }
     }
 
     /// Stops the servers this request started outside the sandbox; kept sandboxed ones go on.
@@ -753,6 +819,17 @@ extension Agent {
             return "\n[\(server) could not check this edit: \(failure)]"
         }
         return reportedErrors(outcome.errors, path: path, session: &session)
+    }
+
+    /// The carried checks whose file this step did not edit again: a check this step started for the same file
+    /// replaces the older one, whose findings describe text that is gone.
+    static func stillCurrent<T: Sendable>(_ carried: [(path: String, task: Task<T, Never>)], started: [(path: String, task: Task<T, Never>)]) -> [(path: String, task: Task<T, Never>)] {
+        let newer = Set(started.map(\.path))
+        return carried.filter { check in
+            guard newer.contains(check.path) else { return true }
+            check.task.cancel()
+            return false
+        }
     }
 
     /// The findings of checks started earlier, waited for now; empty when they found nothing.

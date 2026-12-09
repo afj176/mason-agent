@@ -231,14 +231,22 @@ public final class Agent {
     /// Returns what failed, or nil.
     func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> String? {
         guard policy?.hooks == true, session.permission == .auto, !session.askOnly, !hooksNeedSandbox || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else { return nil }
-        var failures: [String] = []
+        var failures: [String] = [], ran = false
+        // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
+        defer { if ran { forgetRewrittenSeen(workspace) } }
         for (name, workflow) in found.workflows.sorted(by: { $0.key < $1.key }) where workflow.events.contains(event) {
             do { try policy?.check("run_workflow", workflow: name) } catch { continue }
             emit(.status("Running the \(name) hook"))
+            ran = true
             guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox) else { failures.append("The hook \(name) could not run."); continue }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
         return failures.isEmpty ? nil : failures.joined(separator: "\n")
+    }
+    /// Forgets what the model saw of files whose text changed on disk by Mason's own doing (hooks, a helper), so the
+    /// next edit is not refused as "changed on disk since you read it".
+    func forgetRewrittenSeen(_ workspace: Workspace) {
+        for (key, saw) in seen where (try? workspace.read(key)) != saw { seen[key] = nil }
     }
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     var network: NetworkRelay?
@@ -373,6 +381,7 @@ public final class Agent {
 
     /// Tools that edit files themselves, and tools that run something (a build, the tests, a program).
     static let editing: Set<String> = ["edit_file", "write_file", "apply_edits"]
+    static let commandsInvalidatingBaselines: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal"]
     static let ranSomething: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "verify_acceptance", "check_page"]
     /// A file whose change calls for a build or a test run: not documentation or plain text.
     static func isSource(_ path: String) -> Bool {
@@ -407,15 +416,40 @@ public final class Agent {
 
     /// Verify results of a project state, by the hash of its files and the command (harness-speed.md §9): a request
     /// that starts where an earlier one left the project does not run the verify workflow again for its baseline.
+    /// An entry is used for at most `baselineLife`, and only while no command has run since it was remembered: a
+    /// command can change what the build sees outside the project's files (packages, caches, the network).
     private static let baselineLock = NSLock()
-    private static var baselines: [String: CommandResult] = [:]
+    private static var baselines: [String: (result: CommandResult, at: Date, generation: Int)] = [:]
+    /// Counts the commands the agent ran (run_shell, jobs, workflows, terminals); a change invalidates the cache.
+    private static var commandGeneration = 0
+    static let baselineLife: TimeInterval = 600
 
-    /// The hash of a complete snapshot with the command and whether it runs sandboxed; nil for an incomplete one.
-    static func baselineKey(_ captured: (entries: [String: Snapshot.Entry], complete: Bool), root: String, command: String, sandboxed: Bool) -> String? {
+    /// A command ran: remembered verify results may no longer hold.
+    static func commandRan() {
+        baselineLock.lock(); commandGeneration += 1; baselineLock.unlock()
+    }
+
+    /// The remembered result for a key, when it is younger than `baselineLife` and no command ran since.
+    static func cachedBaseline(_ key: String, now: Date = Date()) -> CommandResult? {
+        baselineLock.lock(); defer { baselineLock.unlock() }
+        guard let entry = baselines[key] else { return nil }
+        guard entry.generation == commandGeneration, now.timeIntervalSince(entry.at) < baselineLife else { baselines[key] = nil; return nil }
+        return entry.result
+    }
+
+    static func cacheBaseline(_ result: CommandResult, keys: [String], at: Date = Date()) {
+        baselineLock.lock(); defer { baselineLock.unlock() }
+        if baselines.count > 64 { baselines.removeAll() }
+        for key in keys { baselines[key] = (result, at, commandGeneration) }
+    }
+
+    /// The hash of a complete snapshot with the command, whether it runs sandboxed and the session's network
+    /// setting; nil for an incomplete one.
+    static func baselineKey(_ captured: (entries: [String: Snapshot.Entry], complete: Bool), root: String, command: String, sandboxed: Bool, network: String? = nil) -> String? {
         guard captured.complete else { return nil }
         var hasher = Sha256()
         hasher.update(Data(root.utf8))
-        hasher.update(Data((command + (sandboxed ? "\u{0}sandboxed" : "\u{0}open")).utf8))
+        hasher.update(Data((command + (sandboxed ? "\u{0}sandboxed" : "\u{0}open") + "\u{0}network:" + (network ?? "default")).utf8))
         for path in captured.entries.keys.sorted() {
             guard let entry = captured.entries[path] else { continue }
             hasher.update(Data(("\u{0}" + path + "\u{0}").utf8))
@@ -431,23 +465,18 @@ public final class Agent {
         let sandboxed = session.permission == .auto
         let captured = Snapshot.capture(workspace, previous: snapshot)
         snapshot = captured.entries
-        let before = Agent.baselineKey(captured, root: workspace.root.path, command: command, sandboxed: sandboxed)
-        if let before {
-            Agent.baselineLock.lock(); let known = Agent.baselines[before]; Agent.baselineLock.unlock()
-            if let known { return known }
-        }
+        let before = Agent.baselineKey(captured, root: workspace.root.path, command: command, sandboxed: sandboxed, network: session.network)
+        if let before, let known = Agent.cachedBaseline(before) { return known }
         guard let result = await verifyRun(workspace, session: session) else { return nil }
-        remember(result, workspace: workspace, command: command, sandboxed: sandboxed, also: before)
+        remember(result, workspace: workspace, command: command, session: session, also: before)
         return result
     }
 
     /// Remembers a verify result for the project as it is now (and `also` another state's key).
-    func remember(_ result: CommandResult, workspace: Workspace, command: String, sandboxed: Bool, also: String? = nil) {
-        let now = Agent.baselineKey(Snapshot.capture(workspace, previous: snapshot), root: workspace.root.path, command: command, sandboxed: sandboxed)
-        Agent.baselineLock.lock()
-        if Agent.baselines.count > 64 { Agent.baselines.removeAll() }
-        for key in [also, now].compactMap({ $0 }) { Agent.baselines[key] = result }
-        Agent.baselineLock.unlock()
+    func remember(_ result: CommandResult, workspace: Workspace, command: String, session: Session, also: String? = nil) {
+        let now = Agent.baselineKey(Snapshot.capture(workspace, previous: snapshot), root: workspace.root.path, command: command,
+                                    sandboxed: session.permission == .auto, network: session.network)
+        Agent.cacheBaseline(result, keys: [also, now].compactMap { $0 })
     }
 
     /// After the model's answer: when the request changed files and the project has a verify workflow, the receipt.
@@ -460,7 +489,7 @@ public final class Agent {
         try Task.checkCancellation()
         guard let after = await verifyRun(workspace, session: session) else { return nil }
         // The next request starting from here has its baseline already.
-        remember(after, workspace: workspace, command: command, sandboxed: session.permission == .auto)
+        remember(after, workspace: workspace, command: command, session: session)
         try Task.checkCancellation()
         let passed = after.exitCode == 0 && !after.timedOut
         let before = baseline.map { $0.exitCode == 0 && !$0.timedOut }
@@ -655,8 +684,9 @@ public final class Agent {
         // A test proof that was stopped while the original code was back is put back first; then, when the project has
         // tests, its files are recorded so the proof can compare against them (docs/design/test-proof.md).
         // The capture reads every file, so it runs beside the first model call and is awaited before anything can
-        // change the project. A resumed request keeps no proof: its "before" is gone.
+        // change the project. A resumed request (Continue) keeps the "before" its turn recorded.
         if !resuming { requestStart = nil; requestStartTask = nil }
+        else if let stored = session.turns[session.turns.count - 1].proofStart { requestStart = stored; requestStartTask = nil }
         if !resuming, helperScope == nil, !session.askOnly, session.permission != .readOnly {
             TestProof.recover(home: home, workspace: workspace)
             let workflows = (try? ProjectWorkflows.load(workspace))?.workflows ?? [:]
@@ -668,6 +698,8 @@ public final class Agent {
         do {
             var finished = false, asked = false
             var baselineTaken = false, baseline: CommandResult?, repairs = 0
+            // Continue goes on with the baseline taken before the request's first change, not the half-done state.
+            if resuming, let kept = session.turns[session.turns.count - 1].verifyBaseline { baselineTaken = true; baseline = kept.result }
             // The test proof runs again only after something changed; the note about tests that prove nothing is sent once.
             var proofDirty = true, weakTestsTold = false, testsApproved: Bool?
             pendingAsk = nil
@@ -929,18 +961,24 @@ public final class Agent {
                         break
                     }
                     // Before the first step that can change the project, note whether it verifies as it stands.
-                    if Agent.changing.contains(call.name) { await settleRequestStart() }
+                    if Agent.changing.contains(call.name) {
+                        await settleRequestStart()
+                        if let start = requestStart { session.turns[session.turns.count - 1].proofStart = start }
+                    }
                     if !baselineTaken, Agent.changing.contains(call.name) {
                         baselineTaken = true
                         baseline = await baselineRun(workspace, session: session)
+                        session.turns[session.turns.count - 1].verifyBaseline = VerifyBaseline(baseline)
                     }
                     let started = Date(), row = session.activities.count
                     // Checks of earlier edits ran while the model wrote this step; their findings go with this result.
                     let carried = pendingChecks
                     pendingChecks.removeAll()
                     var result = await perform(call, in: workspace, session: &session)
-                    if !carried.isEmpty { result += await collectChecks(carried, session: &session) }
+                    if !carried.isEmpty { result += await collectChecks(Agent.stillCurrent(carried, started: pendingChecks), session: &session) }
                     if Agent.changing.contains(call.name) { proofDirty = true }
+                    // A command can change what the build sees outside the files: remembered verify results lapse.
+                    if Agent.commandsInvalidatingBaselines.contains(call.name) { Agent.commandRan() }
                     let state = row < session.activities.count ? session.activities[row].state : .completed
                     if row < session.activities.count { noteCaught(call, session.activities[row], session: &session) }
                     if let problem = Agent.stuckProblem(call, key: key, state: state,
@@ -1213,7 +1251,7 @@ public final class Agent {
         var arguments = parsed ?? [:]
         batchStop = false
         // The file listing a search keeps is stale once anything may have changed.
-        if Agent.changing.contains(call.name) { searchFiles = nil }
+        if Agent.changing.contains(call.name) { searchFiles = nil; searchResume = nil }
         // "/workspace/index.html", "/" and the project's absolute path all mean the project: they are read as relative paths.
         let corrected = Agent.correctPaths(&arguments, workspace: workspace)
         func text(_ key: String) -> String? { arguments[key] as? String }
@@ -1386,7 +1424,12 @@ public final class Agent {
                         if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                         throw error
                     }
-                    let answer = try await resolveSandboxBlock(command, output: "sandbox-exec: " + refused.description, workspace: workspace, session: &session, onOutput: show)
+                    let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, session: &session, onOutput: show)
+                    // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
+                    if answer == nil {
+                        _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                        throw MasonError(refused.description + " " + StepOut.hint)
+                    }
                     guard let answer, let rerun = answer.result else {
                         _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                         throw MasonError(refused.description + (answer.map { " " + $0.note } ?? ""))
@@ -1506,7 +1549,7 @@ public final class Agent {
         }
         // What the model saw of a file a command changed is no longer its text; the result names the file instead.
         for path in paths { seen[path] = nil }
-        if !paths.isEmpty { searchFiles = nil }
+        if !paths.isEmpty { searchFiles = nil; searchResume = nil }
         return paths
     }
 

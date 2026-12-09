@@ -61,10 +61,10 @@ public enum NetworkSettings {
         }
     }
 
-    /// A session's setting: its own choice when it has made one, otherwise the computer's.
+    /// A session's setting: its own choice when it has made one, otherwise its project's, otherwise the computer's.
     public static func mode(_ session: Session, home: URL = DataHome.url) -> String {
         switch session.network {
-        case nil: return mode(home: home)
+        case nil: return project(home: home, workspace: session.listedProject) ?? mode(home: home)
         case "ask": return "ask"
         case "off": return "off"
         default: return "web"
@@ -80,6 +80,25 @@ public enum NetworkSettings {
         } else {
             try? FileManager.default.removeItem(at: file)
         }
+    }
+
+    static func projectFile(_ home: URL) -> URL { home.appendingPathComponent("project-network.json") }
+    static func projectKey(_ workspace: String) -> String { URL(fileURLWithPath: workspace).standardizedFileURL.resolvingSymlinksInPath().path }
+
+    /// A project's own setting, chosen with "Allow internet for this project"; nil follows the computer's.
+    public static func project(home: URL = DataHome.url, workspace: String) -> String? {
+        guard let data = try? Data(contentsOf: projectFile(home)), let all = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        return all[projectKey(workspace)].flatMap { modes.contains($0) ? $0 : nil }
+    }
+
+    /// Saves a project's setting ("ask", "web" or "off"), which its sessions follow unless they chose their own; nil
+    /// removes it.
+    public static func setProject(_ mode: String?, home: URL = DataHome.url, workspace: String) throws {
+        if let mode, !modes.contains(mode) { throw MasonError("Unknown internet setting \(mode).") }
+        var all = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: projectFile(home)))) ?? [:]
+        all[projectKey(workspace)] = mode
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try JSONEncoder().encode(all).write(to: projectFile(home), options: .atomic)
     }
 
     /// Whether sandboxed commands in Auto ask for a host (only with "ask"); otherwise they have no network.

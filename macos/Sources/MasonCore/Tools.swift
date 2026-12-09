@@ -700,7 +700,12 @@ extension Agent {
                     if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                     throw error
                 }
-                let answer = try await resolveSandboxBlock(command, output: "sandbox-exec: " + refused.description, workspace: workspace, session: &session)
+                let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, session: &session)
+                // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
+                if answer == nil {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    throw MasonError(refused.description + " " + StepOut.hint)
+                }
                 guard let answer, let rerun = answer.result else {
                     _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                     throw MasonError(refused.description + (answer.map { " " + $0.note } ?? ""))

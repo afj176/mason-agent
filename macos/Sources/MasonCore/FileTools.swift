@@ -20,8 +20,9 @@ public enum FileTools {
     public struct Located {
         public var ranges: [Range<String.Index>]
         public var loose: Bool
-        /// The extra indentation to give each new line when only the pass that ignores indentation matched.
-        var indent: String = ""
+        /// The extra indentation to give each new line, per range, when only the pass that ignores indentation
+        /// matched: each match gets the indentation its own place in the file was missing.
+        var indents: [String] = []
         /// True when a line-based pass matched: the ranges cover whole lines without their final line break.
         var lines = false
     }
@@ -98,25 +99,30 @@ public enum FileTools {
             let normalise: (Substring) -> Substring = pass == 0 ? trailingTrimmed : { trailingTrimmed($0).drop { $0 == " " || $0 == "\t" } }
             let target = wanted.map { normalise(Substring($0)) }
             var matches: [Range<String.Index>] = []
-            var first: Int?
+            var starts: [Int] = []
             var start = 0
             while start + wanted.count <= lines.count {
                 var same = true
                 for offset in 0..<wanted.count where normalise(text[lines[start + offset]]) != target[offset] { same = false; break }
                 if same {
                     matches.append(lines[start].lowerBound..<lines[start + wanted.count - 1].upperBound)
-                    if first == nil { first = start }
+                    starts.append(start)
                     start += wanted.count
                 } else { start += 1 }
             }
             if !matches.isEmpty {
                 var located = Located(ranges: matches, loose: true)
                 located.lines = true
-                // The model left out indentation the file has: its new lines get the same extra indentation.
-                if pass == 1, let first, let firstWanted = wanted.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-                    let fileIndent = String(leadingWhitespace(text[lines[first + firstWanted]]))
+                // The model left out indentation the file has: its new lines get the extra indentation of each place
+                // it matched. Indentation deeper than the file's, or tabs for spaces, cannot be put right that way:
+                // the edit is refused with the closest lines instead of being written with the model's indentation.
+                if pass == 1, let firstWanted = wanted.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                     let givenIndent = String(leadingWhitespace(Substring(wanted[firstWanted])))
-                    if fileIndent.hasPrefix(givenIndent) { located.indent = String(fileIndent.dropFirst(givenIndent.count)) }
+                    for first in starts {
+                        let fileIndent = String(leadingWhitespace(text[lines[first + firstWanted]]))
+                        guard fileIndent.hasPrefix(givenIndent) else { return nil }
+                        located.indents.append(String(fileIndent.dropFirst(givenIndent.count)))
+                    }
                 }
                 return located
             }
@@ -140,18 +146,31 @@ public enum FileTools {
     /// gives the new lines the indentation the match was missing.
     static func replacing(_ located: Located, in text: String, with new: String, old: String) -> String {
         var replacement = new
+        let crlf = text.contains("\r\n")
+        // An exact match in a CRLF file is written with the file's line endings too, unless old_text itself used bare
+        // line feeds (a file with mixed endings).
+        let convert = crlf && (located.loose || !old.replacingOccurrences(of: "\r\n", with: "").unicodeScalars.contains("\n"))
         if located.loose {
-            let crlf = text.contains("\r\n")
             replacement = replacement.replacingOccurrences(of: "\r\n", with: "\n")
             // A line match covers whole lines without their final break; a passage that ended with one drops it here too.
             if located.lines, old.hasSuffix("\n"), replacement.hasSuffix("\n") { replacement.removeLast() }
-            if !located.indent.isEmpty {
-                replacement = replacement.components(separatedBy: "\n").map { $0.isEmpty ? $0 : located.indent + $0 }.joined(separator: "\n")
-            }
-            if crlf { replacement = replacement.replacingOccurrences(of: "\n", with: "\r\n") }
         }
         var result = text
-        for range in located.ranges.reversed() { result.replaceSubrange(range, with: replacement) }
+        for (index, range) in located.ranges.enumerated().reversed() {
+            var placed = replacement
+            let indent = index < located.indents.count ? located.indents[index] : ""
+            if !indent.isEmpty {
+                placed = placed.components(separatedBy: "\n").map { $0.isEmpty ? $0 : indent + $0 }.joined(separator: "\n")
+            }
+            if convert { placed = placed.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n") }
+            // Removing whole lines takes their line break too, so no blank line is left where they were.
+            var target = range
+            if located.lines, placed.isEmpty {
+                if range.upperBound < result.endIndex { target = range.lowerBound..<result.index(after: range.upperBound) }
+                else if range.lowerBound > result.startIndex { target = result.index(before: range.lowerBound)..<range.upperBound }
+            }
+            result.replaceSubrange(target, with: placed)
+        }
         return result
     }
 

@@ -14,6 +14,11 @@ public struct LocalModel: Equatable, Identifiable {
     /// True for a folder of Transformers weights rather than a GGUF file.
     public let transformers: Bool
     public var id: String { path }
+    /// How finely the weights are stored, read from the file's header during the library scan (off the main thread),
+    /// so the Library, picker and model page do not read the file while drawing.
+    public var precision: ModelPrecision?
+    /// "Q4_K_M · 4.8 bits/weight", or the name's quantisation when the header said nothing.
+    public var precisionLabel: String { precision?.label ?? quantization }
     public init(name: String, path: String, bytes: Int64, source: String, transformers: Bool = false) {
         self.name = name; self.path = path; self.bytes = bytes; self.source = source; self.transformers = transformers
     }
@@ -163,7 +168,9 @@ public enum ModelLibrary {
                     let model = remembered(fileKey(file.path, attributes) + "|" + name) {
                         let parts = ModelMemory.parts(of: file)
                         let bytes = parts.count > 1 ? parts.reduce(Int64(0)) { $0 + ModelMemory.size($1) } : size.int64Value
-                        return LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
+                        var made = LocalModel(name: file.deletingPathExtension().lastPathComponent, path: file.path, bytes: bytes, source: name)
+                        made.precision = ModelPrecision.of(made)
+                        return made
                     }
                     if let model { found[real.path] = model }
                 } else if file.lastPathComponent == "config.json" {
@@ -191,20 +198,22 @@ public enum MemoryFit {
     /// Weights plus working memory for an 8K context: about 15% of the weights plus 1.5 GiB.
     public static func neededBytes(weights: Int64) -> Int64 { Int64(Double(weights) * 1.15) + 1_610_612_736 }
     public static func fits(weights: Int64) -> Bool { neededBytes(weights: weights) <= budgetBytes }
-    /// The largest context, up to 128K, that leaves room when the file's metadata says nothing better: each 8K of
-    /// context is counted as roughly 0.5 GiB.
-    public static func context(weights: Int64) -> Int {
-        let spare = budgetBytes - neededBytes(weights: weights)
-        for context in [131072, 65536, 32768, 16384, 8192] where spare >= Int64(context / 8192 - 1) * 536_870_912 { return context }
+    /// The largest context, up to 32K, that leaves room when the file's metadata says nothing better: each 8K of
+    /// context is counted as roughly 0.5 GiB. This rough estimate can be 2–4 times under the real KV cache, so it
+    /// never goes past 32K; larger defaults need the model's KV profile (`defaultContext`).
+    public static func context(weights: Int64, budget: Int64 = budgetBytes) -> Int {
+        let spare = budget - neededBytes(weights: weights)
+        for context in [32768, 16384, 8192] where spare >= Int64(context / 8192 - 1) * 536_870_912 { return context }
         return 4096
     }
 
     /// The context a model starts with when the user chose none (harness-speed.md §4): the largest ladder step that
     /// likely fits, up to the model's declared maximum and at most 131,072, as the Library, picker and CLI suggest.
+    /// Without a KV profile (an unknown architecture) it stays at the rough estimate's 32K at most.
     public static func defaultContext(_ model: LocalModel, cpuOnly: Bool = false) -> Int {
         if model.transformers { return 8192 }
         let profile = ModelMemory.read(model)
-        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 131072) }
+        if profile.isUnknown { return min(context(weights: model.bytes), profile.contextDeclared ? max(4096, profile.maxContext) : 32768) }
         let record = ModelRecords.record(ModelRecords.key(file: model.path))
         let steps = ModelMemory.allSteps(profile)
         if let agent = ContextAdvice.suggest(steps, profile: profile, memory: MemoryReading.unified(), record: record) { return agent }

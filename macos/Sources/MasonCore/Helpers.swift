@@ -239,6 +239,8 @@ extension Agent {
                 session.turns[turn].changes[index].afterBlob = change.afterBlob
                 session.turns[turn].changes[index].afterMissing = change.afterMissing
             } else { session.turns[turn].changes.append(change) }
+            // The helper wrote this file: what this request's model saw of it is no longer its text (as after a command).
+            seen[Agent.scopePath(change.path, workspace: workspace)] = nil
             let counts = ActivityScenes.lineCounts(change)
             changed.append(["path": change.path, "added": counts.added, "removed": counts.removed])
         }
