@@ -325,7 +325,9 @@ public sealed partial class CodeStore : IDisposable
     {
         Root = System.IO.Path.GetFullPath(root);
         SettingsRoot = settingsRoot==null?Root:Path.GetFullPath(settingsRoot);
-        directory = System.IO.Path.Combine(Root, "code-sessions"); Directory.CreateDirectory(directory);
+        // The sandbox reads each project's allowed folders, hidden paths and passed variables from here.
+        if(OperatingSystem.IsWindows())CodeSandboxProject.SettingsRoot = SettingsRoot;
+        directory =System.IO.Path.Combine(Root, "code-sessions"); Directory.CreateDirectory(directory);
         owner = new FileStream(System.IO.Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {

@@ -1649,7 +1649,7 @@ public sealed partial class MainWindow
             if (session == null || !input.StartsWith('/')) return false;
             int space = input.IndexOf(' ');
             string name = (space < 0 ? input : input[..space]).ToLowerInvariant(), rest = space < 0 ? "" : input[(space + 1)..].Trim();
-            if (name is not ("/access" or "/tools" or "/network" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
+            if (name is not ("/access" or "/tools" or "/network" or "/sandbox" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
             void Show(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)
             {
                 commandText.Text = text; commandNotice.Severity = severity; commandNotice.Title = input.Length > 60 ? input[..60] + "…" : input; commandNotice.IsOpen = true;
@@ -1688,6 +1688,7 @@ public sealed partial class MainWindow
                         if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change the network after the current run.");
                         Show(CodeNetworkSettings.SessionCommand(rest, owner, Store.Root)); ShowAccess(); Enable(); Save();
                         break;
+                    case "/sandbox": Show(CodeSandboxRoots.Command(rest, Store.Root, owner.Workspace)); break;
                     case "/policy": Show(CodeProjectPolicy.Command(rest, Store.Root, owner.Workspace)); CountTools(); break;
                     case "/bundle" or "/bundles": Show(CodeBundles.Command(rest, Store.Root)); CountTools(); break;
                     case "/languages" or "/language":

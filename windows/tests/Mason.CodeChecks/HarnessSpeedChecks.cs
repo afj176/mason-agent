@@ -114,8 +114,18 @@ static class HarnessSpeedChecks
         var write = CodeSandboxFailure.Detect("npm install -g x", "Error: EACCES: permission denied, mkdir 'C:\\Program Files\\nodejs\\x'", @"C:\work");
         check(write is { Network: false, Title: "This was blocked by the sandbox" }, "a write outside the project from the sandbox is found as a sandbox block");
         check(CodeSandboxFailure.Detect("npm test", "Error: expected 2 but got 3", @"C:\work") == null && CodeSandboxFailure.Detect("x", "Access to the path 'C:\\work\\obj\\a' is denied.", @"C:\work") == null, "an ordinary failure or a write inside the project is not a sandbox finding");
-        check(CodeSandboxFailure.NetworkChoices.SequenceEqual(["Run outside the sandbox", "Allow internet for this project", "Keep blocked"]), "the sandbox question offers three choices");
+        check(CodeSandboxFailure.NetworkChoices.SequenceEqual(["Allow internet for this project", "Run outside the sandbox", "Keep blocked"]), "the sandbox question offers three choices, the project allowance first");
+        check(CodeSandboxFailure.Choices(net!, false)[0] == "Allow api.nuget.org for this project" && CodeSandboxFailure.AllowsNetwork(CodeSandboxFailure.Choices(net!, false)[0]) && CodeSandboxFailure.Choices(net!, true).SequenceEqual(CodeSandboxFailure.BlockedChoices), "the network question names the host, and only when commands do not already ask per host");
+        var toolCache = Path.Combine(root, "tool-cache", "v1"); Directory.CreateDirectory(toolCache);
+        var refusedWrite = CodeSandboxFailure.Detect("tool --cache", "failed", Path.Combine(root, "project"), refused: [Path.Combine(toolCache, "a.bin")]);
+        var firstChoice = refusedWrite == null ? "" : CodeSandboxFailure.Choices(refusedWrite, false)[0];
+        check(refusedWrite?.Folder is { } offered && firstChoice == "Allow writing to " + offered + " for this project" && CodeSandboxFailure.AllowedFolder(firstChoice) == offered && !CodeSandboxFailure.AllowsNetwork(firstChoice), "a write the sandbox refused asks to allow writing to its folder for this project: " + firstChoice);
 
+        // §8 run_shell/run_command take timeout_seconds (1–600, 120 by default) like Linux and macOS; timeout_ms is accepted too.
+        static TimeSpan T(string json) => CodeCommand.Timeout(System.Text.Json.JsonDocument.Parse(json).RootElement);
+        static bool Refused(string json) { try { T(json); return false; } catch (ArgumentException) { return true; } }
+        check(T("{}") == TimeSpan.FromSeconds(120) && T("{\"timeout_seconds\":5}") == TimeSpan.FromSeconds(5) && T("{\"timeout_ms\":2500}") == TimeSpan.FromSeconds(2.5) && T("{\"timeout_seconds\":600}") == TimeSpan.FromMinutes(10)
+            && Refused("{\"timeout_seconds\":0}") && Refused("{\"timeout_seconds\":601}"), "commands take timeout_seconds from 1 to 600, 120 when left out, and timeout_ms");
         // §6 a nonzero exit is a completed step for the model with "exit N" first, and the exit code for the UI.
         var exits = Fresh("exits", new() { ["x.txt"] = "x\n" });
         exits.Permission = CodePermission.Auto;

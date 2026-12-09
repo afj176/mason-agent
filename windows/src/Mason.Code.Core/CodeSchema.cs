@@ -148,6 +148,8 @@ public static class CodeSchema
             var properties = fields.ToDictionary(f => f.Key, f => f.Value);
             properties["outside_sandbox"] = new { type = "boolean" };
             properties["reason"] = new { type = "string", maxLength = CodeStepOut.ReasonLimit };
+            // Shared with Linux and macOS: seconds, 1 to 600, 120 when left out (§8).
+            properties["timeout_seconds"] = new { type = "integer", minimum = 1, maximum = CodeCommand.MaxTimeoutSeconds };
             return new { type = "object", properties, required = fields.Select(f => f.Key).ToArray(), additionalProperties = false };
         }
         tools.Add(Tool("run_command", StepOut(("executable", Text()), ("arguments", new { type = "array", items = Text(), maxItems = 40 }), ("directory", existingDirectory))));

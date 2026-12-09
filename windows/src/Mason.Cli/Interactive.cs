@@ -781,6 +781,7 @@ internal sealed partial class Interactive
             case "/access": Access(rest); return true;
             case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
+            case "/sandbox": Lines(CodeSandboxRoots.Command(rest, host, scope.Root)); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
@@ -1014,7 +1015,7 @@ internal sealed partial class Interactive
 
     void Rules(string rest)
     {
-        var rules = CodeApprovalRules.Load(host, scope.Root);
+        var rules = CodeApprovalRules.Load(host, scope.Root).Where(r => !CodeApprovalRules.IsSandboxChoice(r)).ToList();
         if (rest.StartsWith("revoke", StringComparison.OrdinalIgnoreCase))
         {
             if (!int.TryParse(rest[6..].Trim(), out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");

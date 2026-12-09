@@ -1574,7 +1574,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // one command outside the sandbox, the way a reviewed command runs.
                 bool stepOutAsked = a.ValueKind == JsonValueKind.Object && (a.TryGetProperty("outside_sandbox", out _) || a.TryGetProperty("reason", out _));
                 string[] commandFields = tool == "run_shell" ? ["command", "directory"] : ["executable", "arguments", "directory"];
-                CodeProtocol.Exact(a, stepOutAsked ? [.. commandFields, "outside_sandbox", "reason"] : commandFields);
+                string[] timeoutFields = a.ValueKind == JsonValueKind.Object ? new[] { "timeout_seconds", "timeout_ms" }.Where(f => a.TryGetProperty(f, out _)).ToArray() : [];
+                CodeProtocol.Exact(a, [.. commandFields, .. timeoutFields, .. stepOutAsked ? new[] { "outside_sandbox", "reason" } : []]);
+                var commandTimeout = CodeCommand.Timeout(a);
                 bool outside = stepOutAsked && CodeStepOut.Wanted(a, session.Permission);
                 bool sandboxed = session.Permission == CodePermission.Auto && !outside;
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, call request_access with the reason.");
@@ -1599,8 +1601,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host))return true;
                     async Task<bool> Ask()
                     {
-                        session.State="Awaiting review";session.Detail="Network access · "+host+":443";store.Save(session);Changed();
-                        try{return await approve(new("network", "Allow "+host+":443 for this command?",CodeCommand.CommandLine(executable,arguments)+"\n\nThe command remains inside the workspace sandbox. This allows sending data to this destination for this command only; it does not grant access to other hosts, local services or files."),token);}
+                        session.State="Awaiting review";session.Detail="Network access · "+(host.Contains(':')?host:host+":443");store.Save(session);Changed();
+                        try{return await approve(new("network", "Allow "+(host.Contains(':')?host:host+":443")+" for this command?",CodeCommand.CommandLine(executable,arguments)+"\n\nThe command remains inside the workspace sandbox. This allows sending data to this destination for this command only; it does not grant access to other hosts, local services or files."),token);}
                         finally{session.State="Running";session.Detail="Running sandboxed command";Changed();}
                     }
                     if(context==null)return await Ask();
@@ -1611,7 +1613,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var networking=sandboxed&&CodeNetworkSettings.CommandsAsk(session.Network)?new CodeNetworkAccess(NetworkApproval):null;
                 string? sandboxHost = null;
                 CodeCommandResult command;
-                try { command = await CodeCommand.Run(executable, arguments, directory, ct, sandboxed ? scope.Root : null,networking); }
+                try { command = await CodeCommand.Run(executable, arguments, directory, ct, sandboxed ? scope.Root : null,networking,commandTimeout); }
                 catch (UnauthorizedAccessException refused) when (sandboxed)
                 {
                     // harness-speed §6: the sandbox refused to start the program, so the harness asks the user.
@@ -1620,7 +1622,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     throw new UnauthorizedAccessException(refused.Message + " " + CodeStepOut.Hint + (sandboxAnswered.Contains(commandSubject) ? " " + CodeSandboxFailure.KeptBlocked : ""), refused);
                 }
                 if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                if (sandboxed && command.ExitCode != 0 && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode)) is { } finding && await SandboxQuestion(finding) is { } choice)
+                if (sandboxed && (command.ExitCode != 0 || command.Refused is { Count: > 0 }) && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode), refused: command.Refused) is { } finding && await SandboxQuestion(finding) is { } choice)
                 {
                     if (choice != CodeSandboxFailure.KeptBlocked) return await Rerun(choice);
                     return Finished(command, true, CodeSandboxFailure.KeptBlocked);
@@ -1641,11 +1643,20 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if (run.Failure != null) return new(said, Failed: true, RuntimeFailure: run.Failure) { ModelContent = text.ToString() };
                     return new(said, RuntimeFailure: run.Failure) { ModelContent = text.ToString(), ExitCode = run.ExitCode };
                 }
-                // The user's answer to the sandbox question: run once outside, or allow internet and run again through the relay.
+                // The user's answer to the sandbox question: allow the folder for the project and run again in the sandbox,
+                // run once outside, or allow internet and run again through the relay.
                 async Task<CodeToolResult> Rerun(string answer)
                 {
                     session.State = "Running"; activity.State = "Running"; Changed();
-                    if (answer == CodeSandboxFailure.NetworkChoices[1])
+                    if (CodeSandboxFailure.AllowedFolder(answer) is { } folder)
+                    {
+                        // Remembered with the project's other choices, listed in Settings and /sandbox, removable there.
+                        CodeSandboxRoots.AllowFolder(store.SettingsRoot, scope.Root, folder);
+                        var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, networking, commandTimeout);
+                        activity.Authorization = "Auto · workspace sandbox · " + folder + " writable for this project";
+                        return Finished(again, true);
+                    }
+                    if (CodeSandboxFailure.AllowsNetwork(answer))
                     {
                         // Commands go through the network relay, and the host the command needed is on the project's list.
                         // The project keeps it: its new sessions start with internet set to Ask, like this one (as on macOS and Linux).
@@ -1654,11 +1665,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { }
                         if (sandboxHost is { Length: > 0 } host) CodeNetworkSettings.Allow(store.SettingsRoot, scope.Root, host);
                         var relay = new CodeNetworkAccess(NetworkApproval);
-                        var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, relay);
+                        var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, relay, commandTimeout);
                         activity.Authorization = "Auto · workspace sandbox · internet allowed for this project · " + string.Join("; ", relay.Receipts);
                         return Finished(again, true);
                     }
-                    var outsideRun = await CodeCommand.Run(executable, arguments, directory, ct, null, null);
+                    var outsideRun = await CodeCommand.Run(executable, arguments, directory, ct, null, null, commandTimeout);
                     activity.Authorization = CodeStepOut.Receipt("Allowed once");
                     return Finished(outsideRun, false);
                 }
@@ -1667,13 +1678,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 {
                     if (!sandboxAnswered.Add(commandSubject)) return null;
                     sandboxHost = finding.Host;
-                    var choices = finding.Network && !CodeNetworkSettings.CommandsAsk(session.Network) ? CodeSandboxFailure.NetworkChoices : CodeSandboxFailure.BlockedChoices;
+                    var choices = CodeSandboxFailure.Choices(finding, CodeNetworkSettings.CommandsAsk(session.Network));
                     var question = new CodeApproval("sandbox", finding.Title, finding.Detail) { Subject = commandSubject, Title = finding.Title, Choices = choices };
                     session.State = "Awaiting review"; session.Detail = "Review required · " + finding.Title; store.Save(session); Changed();
                     bool yes = await approve(question, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
                     // Only a picked choice runs anything; a bare yes never means Run outside the sandbox.
                     int picked = yes && question.Chosen >= 0 && question.Chosen < choices.Length ? question.Chosen : choices.Length - 1;
-                    return choices[picked] == "Keep blocked" ? CodeSandboxFailure.KeptBlocked : choices[picked];
+                    return choices[picked] == CodeSandboxFailure.KeepBlocked ? CodeSandboxFailure.KeptBlocked : choices[picked];
                 }
             }
             default: throw new ArgumentException("Unsupported coding tool: " + tool);

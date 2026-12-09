@@ -27,8 +27,8 @@ public sealed partial class MainWindow
         void RenderRules()
         {
             rulesHost.Children.Clear();
-            var rules = CodeApprovalRules.Load(Store.Root, scope.Root);
-            if (rules.Count == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved approvals", "Choose Always allow on an approval to stop being asked for that command, folder or MCP tool in this project.")); return; }
+            var rules = CodeApprovalRules.Load(Store.Root, scope.Root).Where(r => !CodeApprovalRules.IsSandboxChoice(r)).ToArray();
+            if (rules.Length == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved approvals", "Choose Always allow on an approval to stop being asked for that command, folder or MCP tool in this project.")); return; }
             foreach (var rule in rules)
             {
                 var revoke = SubtleButton("Revoke", (_, _) => { try { CodeApprovalRules.Remove(Store.Root, scope.Root, rule); RenderRules(); Say("Rule revoked."); } catch (Exception e) { Fail(e); } }, "\uE711");
@@ -215,6 +215,7 @@ public sealed partial class MainWindow
         var (skillActions, skillsHost) = SkillsSection(scope, message => Say(message), Fail);
         var toolsHost = ToolCatalogSection(scope, message => Say(message), Fail);
         var internetHost = InternetSection(scope, message => Say(message), Fail);
+        var sandboxHost = SandboxSection(scope, message => Say(message), Fail);
         var mcpHeading = new TextBlock { Text = "MCP servers", Style = Token("MasonBodyStrong"), Margin = new Thickness(1, 12, 0, 2) };
 
         var page = SettingsPage(
@@ -226,6 +227,7 @@ public sealed partial class MainWindow
             SettingsGroup("Tools"), Muted("Switch a tool off and Mason will not use it in this project.", 12), toolsHost,
             mcpHeading, Row(IconButton("\uE710", "Add server", async (_, _) => { await ShowAddTools(scope.Root, AddToolsSection.Connectors); RenderMcp(); }, true)), mcpHost,
             SettingsGroup("Internet"), internetHost,
+            SettingsGroup("Sandbox"), sandboxHost,
             SettingsGroup("Background runs"), SettingsCard("\uE8F1", "Background", "Runs working in their own worktree for this project: their state, what they need from you, and their Done cards to apply.", Button("Open the Background list", (_, _) => openBackgroundList?.Invoke())),
             SettingsGroup("Scheduled runs"), Row(IconButton("\uE710", "Schedule a run", async (_, _) => await AddSchedule(), true)), schedulesHost,
             SettingsGroup("Project policy"), policyForm,

@@ -33,11 +33,12 @@ public sealed partial class CodeSandbox : IDisposable
     readonly string[] runtimeRoots,runtimePath;
     readonly SecurityIdentifier identity;
     readonly SecurityIdentifier writeIdentity;
-    readonly string profileName = "Mason.Code." + Guid.NewGuid().ToString("N");
-    readonly List<string> grants = [];
+    readonly string profileName;
+    readonly CodeSandboxProject project;
+    readonly HashSet<string> protectedBefore;
+    static readonly HashSet<string> validatedRuntimes = new(StringComparer.OrdinalIgnoreCase);
     [System.Diagnostics.Conditional("MASON_HANDOFF_QA")]
     void TraceSetup(string stage){if(Environment.GetEnvironmentVariable("MASON_SETUP_TRACE")=="1")Console.Error.WriteLine("QA_SETUP "+Environment.TickCount64+" "+profileName+" "+stage);}
-    readonly HashSet<string> metadataGrants=new(StringComparer.OrdinalIgnoreCase);
     public CodeSandbox(string workspace, string executable, CancellationToken cancellation)
     {
         TraceSetup("constructor begin");
@@ -46,18 +47,21 @@ public sealed partial class CodeSandbox : IDisposable
             throw new UnauthorizedAccessException("Auto requires a project folder, not a drive, user-profile or Windows root.");
         if(ContainsHost(Root,AppContext.BaseDirectory))throw new UnauthorizedAccessException("Auto workspace cannot contain the running harness binaries. Choose a project outside the application folder.");
         if(ContainsHost(Root,CodeHostCoordination.Root))throw new UnauthorizedAccessException("Auto workspace cannot contain trusted host coordination files. Choose a project outside that directory.");
-        // ACL propagation must never grant this identity access through an existing link/hard link.
-        ValidateTree(Root, cancellation);
-        TraceSetup("workspace validated");
+        // Links in the project are allowed (§6): inherited grants do not follow junctions or symbolic links, and the
+        // access check happens where a link leads. Hard links are handled once, when the project is first granted.
+        project=CodeSandboxProject.For(Root);profileName=project.ProfileName;
         var tools=CodeSandboxTools.Prepare(executable,Root,cancellation);Executable=tools.Executable;runtimeRoots=tools.Roots;runtimePath=tools.SearchPath;Handoff=tools.Handoff;
         TraceSetup("runtime prepared");
-        Scratch = Path.Combine(Root, CodeWorkspace.SandboxFolder, Guid.NewGuid().ToString("N"));
+        // Per-command files (output log, runtime adapters) live in the project's sandbox home, not in the project.
+        Scratch = Path.Combine(project.Runs, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Scratch);
         cancellation.ThrowIfCancellationRequested();
-        int hr = CreateAppContainerProfile(profileName, "Mason Agent isolated command", "Ephemeral coding command sandbox", IntPtr.Zero, 0, out var sid);
+        // One AppContainer profile per project, created the first time and reused (§6).
+        int hr = CreateAppContainerProfile(profileName, "Mason Agent project sandbox", "Coding command sandbox for one project", IntPtr.Zero, 0, out var sid);
+        if(hr==unchecked((int)0x800700B7))hr=DeriveAppContainerSidFromAppContainerName(profileName,out sid);
         if(hr<0)throw new InvalidOperationException("Windows could not establish the Auto sandbox. No unrestricted fallback was run.",Marshal.GetExceptionForHR(hr)); Sid = sid; identity = new SecurityIdentifier(sid);
-        var random=System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
-        writeIdentity=new SecurityIdentifier($"S-1-5-21-{BitConverter.ToUInt32(random,0)}-{BitConverter.ToUInt32(random,4)}-{BitConverter.ToUInt32(random,8)}-{BitConverter.ToUInt32(random,12)}");
+        writeIdentity=project.WriteIdentity;
+        protectedBefore=project.ProtectedPresent();
         WriteSid=Marshal.AllocHGlobal(writeIdentity.BinaryLength);var sidBytes=new byte[writeIdentity.BinaryLength];writeIdentity.GetBinaryForm(sidBytes,0);Marshal.Copy(sidBytes,0,WriteSid,sidBytes.Length);
         try
         {
@@ -109,8 +113,12 @@ public sealed partial class CodeSandbox : IDisposable
                 var folder = new DirectoryInfo(Marshal.PtrToStringUni(profilePath)!);
                 var acl = folder.GetAccessControl(AccessControlSections.Access);
                 // Windows needs a registered profile, but agent file writes there are prohibited.
-                acl.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Deny));
-                folder.SetAccessControl(acl);
+                var denied=FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+                if(!acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(r=>r.AccessControlType==AccessControlType.Deny&&r.IdentityReference==identity&&(r.FileSystemRights&denied)==denied))
+                {
+                    CodeAcl.Add(acl,new FileSystemAccessRule(identity, denied, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Deny));
+                    folder.SetAccessControl(acl);
+                }
             }
             finally { Marshal.FreeCoTaskMem(profilePath); }
             // Resolve only our private desktop; do not grant station clipboard/screen/desktop-creation rights.
@@ -131,11 +139,17 @@ public sealed partial class CodeSandbox : IDisposable
                 DesktopName=stationName+"\\"+name;
             }
             finally { Marshal.FreeHGlobal(descriptorMemory); }
-            GrantAncestorMetadata();
-            TraceSetup("identity desktop ancestors ready");
-            Grant(Root, FileSystemRights.Modify | FileSystemRights.Synchronize);
-            TraceSetup("workspace granted");
-            foreach(var runtime in runtimeRoots){TraceSetup("validate runtime "+Path.GetFileName(runtime));ValidateTree(runtime,cancellation);TraceSetup("grant runtime "+Path.GetFileName(runtime));GrantRuntimeRead(runtime);TraceSetup("granted runtime "+Path.GetFileName(runtime));}
+            TraceSetup("identity desktop ready");
+            // The project, its sandbox home and its allowed folders: granted once, then only checked (§1, §6, §9).
+            project.Ensure(identity,(area,_)=>GrantAncestorMetadata(area),cancellation);
+            TraceSetup("project granted");
+            foreach(var runtime in runtimeRoots)
+            {
+                // Runtime snapshots are Mason's own copies; one validation per snapshot per process is enough.
+                bool validated;lock(validatedRuntimes)validated=validatedRuntimes.Contains(runtime);
+                if(!validated){ValidateTree(runtime,cancellation);lock(validatedRuntimes)validatedRuntimes.Add(runtime);}
+                GrantRuntimeRead(runtime);TraceSetup("granted runtime "+Path.GetFileName(runtime));
+            }
             TraceSetup("constructor complete");
 
         }
@@ -151,6 +165,8 @@ public sealed partial class CodeSandbox : IDisposable
             if(!GetUserObjectSecurity(handle,ref information,buffer,required,out _))throw new Win32Exception();
             var bytes=new byte[required];Marshal.Copy(buffer,bytes,0,bytes.Length);
             var descriptor=new RawSecurityDescriptor(bytes,0);var acl=descriptor.DiscretionaryAcl!;
+            bool present=acl.Cast<GenericAce>().Any(a=>a is CommonAce ace&&ace.SecurityIdentifier==writeIdentity&&ace.AccessMask==0x00020003);
+            if(!remove&&present)return;
             for(int i=acl.Count-1;i>=0;i--)if(acl[i] is CommonAce ace&&ace.SecurityIdentifier==writeIdentity)acl.RemoveAce(i);
             if(!remove)acl.InsertAce(acl.Count,new CommonAce(AceFlags.None,AceQualifier.AccessAllowed,0x00020003,writeIdentity,false,null));
             bytes=new byte[descriptor.BinaryLength];descriptor.GetBinaryForm(bytes,0);
@@ -212,9 +228,9 @@ public sealed partial class CodeSandbox : IDisposable
             }
         }
     }
-    void GrantAncestorMetadata()
+    void GrantAncestorMetadata(string folder)
     {
-        using var handle=OpenDirectory(Root,0x80,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
+        using var handle=OpenDirectory(folder,0x80,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
         if(handle.IsInvalid)throw new Win32Exception();
         var path=new System.Text.StringBuilder(32768);uint length=GetFinalPathNameByHandle(handle,path,(uint)path.Capacity,0);
         if(length==0||length>=path.Capacity)throw new Win32Exception();
@@ -230,7 +246,8 @@ public sealed partial class CodeSandbox : IDisposable
             var acl=new DirectoryInfo(parent).GetAccessControl(AccessControlSections.Access);
             var rules=acl.GetAccessRules(true,true,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
             bool publicMetadata=!rules.Any(r=>r.AccessControlType==AccessControlType.Deny)&&rules.Any(r=>r.AccessControlType==AccessControlType.Allow&&(r.PropagationFlags&PropagationFlags.InheritOnly)==0&&r.IdentityReference.Value=="S-1-1-0"&&(r.FileSystemRights&rights)==rights);
-            if(!publicMetadata)Grant(parent,rights,inherit:false);
+            bool Has(SecurityIdentifier sid)=>rules.Any(r=>r.AccessControlType==AccessControlType.Allow&&r.IdentityReference==sid&&(r.FileSystemRights&rights)==rights);
+            if(!publicMetadata&&!(Has(identity)&&Has(writeIdentity)))Grant(parent,rights,inherit:false);
         }
     }
     void Grant(string directory, FileSystemRights rights,bool inherit=true)
@@ -240,11 +257,13 @@ public sealed partial class CodeSandbox : IDisposable
         using var coordination=CodeHostCoordination.Acquire();
         var folder = new DirectoryInfo(directory); var acl = folder.GetAccessControl(AccessControlSections.Access);
         var inheritance=inherit?InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit:InheritanceFlags.None;
-        acl.AddAccessRule(new FileSystemAccessRule(identity, rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
-        acl.AddAccessRule(new FileSystemAccessRule(writeIdentity, rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
-        grants.Add(directory);
+        var existing=acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
+        bool Has(SecurityIdentifier sid)=>existing.Any(r=>r.AccessControlType==AccessControlType.Allow&&r.IdentityReference==sid&&(r.FileSystemRights&rights)==rights&&r.InheritanceFlags==inheritance);
+        if(Has(identity)&&Has(writeIdentity))return;
+        CodeAcl.Add(acl,new FileSystemAccessRule(identity, rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
+        CodeAcl.Add(acl,new FileSystemAccessRule(writeIdentity, rights, inheritance, PropagationFlags.None, AccessControlType.Allow));
         if(inherit)folder.SetAccessControl(acl);
-        else { metadataGrants.Add(directory);SetDirectoryAclOnly(directory,acl); }
+        else SetDirectoryAclOnly(directory,acl);
         }
     }
     static void SetDirectoryAclOnly(string directory,DirectorySecurity security)
@@ -286,7 +305,7 @@ public sealed partial class CodeSandbox : IDisposable
         var reader=new SecurityIdentifier(registryReadSid);var folder=new DirectoryInfo(directory);var acl=folder.GetAccessControl(AccessControlSections.Access);
         var rights=FileSystemRights.ReadAndExecute|FileSystemRights.Synchronize;
         if(acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(r=>r.IdentityReference==reader&&r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&rights)==rights))return;
-        acl.AddAccessRule(new FileSystemAccessRule(reader,rights,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));folder.SetAccessControl(acl);
+        CodeAcl.Add(acl,new FileSystemAccessRule(reader,rights,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));folder.SetAccessControl(acl);
         }
     }
     string? networkPipe,networkPreload;
@@ -301,7 +320,8 @@ public sealed partial class CodeSandbox : IDisposable
     {
         using(var python=typeof(CodeSandbox).Assembly.GetManifestResourceStream("Mason.Code.CodeNetworkPython.py")??throw new IOException("Python runtime adapter is missing."))
         using(var pythonOutput=File.Create(Path.Combine(Scratch,"sitecustomize.py")))python.CopyTo(pythonOutput);
-        string home = Path.Combine(Scratch, "home"), temp = Path.Combine(Scratch, "tmp"); Directory.CreateDirectory(home); Directory.CreateDirectory(temp);
+        // The project's persistent sandbox home (§1): caches and temp files survive between commands, outside the project.
+        string home = project.Profile, temp = project.Temp; Directory.CreateDirectory(home); Directory.CreateDirectory(temp);
         Directory.CreateDirectory(Path.Combine(home,"Packages",profileName.ToLowerInvariant(),"AC","Temp"));
         // Windows constructs an AppContainer temp path beneath LOCALAPPDATA when a
         // child process starts. Its legacy MAX_PATH handling can leave the child
@@ -320,8 +340,13 @@ public sealed partial class CodeSandbox : IDisposable
         }
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var toolDirectory = Path.GetDirectoryName(Executable)!;
-        var values = new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase)
+        // §5: the user's environment minus secret-looking names and agent sockets (unless the project passes one through),
+        // without variables that would load startup code into a runtime, then the sandbox's own values on top.
+        var values = new SortedDictionary<string,string>(CodeSandboxSecrets.Environment(CodeSandboxRoots.PassedVariables(CodeSandboxProject.SettingsRoot,Root)),StringComparer.OrdinalIgnoreCase);
+        foreach(var name in values.Keys.Where(StartupInjection).ToArray())values.Remove(name);
+        foreach(var (name,value) in new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase)
         {
+            ["HOMEDRIVE"] = Path.GetPathRoot(home)!.TrimEnd('\\'), ["HOMEPATH"] = home[Path.GetPathRoot(home)!.TrimEnd('\\').Length..],
             ["SystemRoot"] = windows, ["WINDIR"] = windows, ["SystemDrive"] = Path.GetPathRoot(windows)!.TrimEnd('\\'),
             ["COMSPEC"] = Path.Combine(windows,"System32","cmd.exe"), ["PATH"] = string.Join(';',runtimePath.Prepend(toolDirectory).Append(Path.Combine(windows,"System32")).Distinct(StringComparer.OrdinalIgnoreCase)),
             // PowerShell uses PATHEXT even for a fully qualified executable. Never inherit host associations.
@@ -338,13 +363,20 @@ public sealed partial class CodeSandbox : IDisposable
             ["DOTNET_CLI_TELEMETRY_OPTOUT"]="1",["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"]="1",["DOTNET_NOLOGO"]="1",["DOTNET_MULTILEVEL_LOOKUP"]="0",["DOTNET_EnableDiagnostics"]="0",["MSBUILDDISABLENODEREUSE"]="1",["MSBuildEnableWorkloadResolver"]="false",["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"]="true",
             ["DOTNET_CLI_HOME"] = home, ["NUGET_PACKAGES"] = Path.Combine(home,"nuget"), ["PIP_CACHE_DIR"] = Path.Combine(home,"pip"),
             ["XDG_CACHE_HOME"] = Path.Combine(home,"cache"), ["GIT_CONFIG_NOSYSTEM"] = "1", ["GIT_CONFIG_GLOBAL"] = Path.Combine(home,"gitconfig")
-        };
+        })values[name]=value;
         var dotnetRoot=runtimePath.FirstOrDefault(p=>File.Exists(Path.Combine(p,"dotnet.exe")));
         if(dotnetRoot!=null){values["DOTNET_ROOT"]=dotnetRoot;values["DOTNET_ROOT_X64"]=dotnetRoot;}
         values["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"]="false";
         if(networkPipe!=null){values["MASON_NETWORK_PIPE"]=networkPipe;values["NODE_OPTIONS"]+=" --require \""+networkPreload!.Replace('\\','/')+"\"";values["PYTHONPATH"]=Scratch;values["DOTNET_STARTUP_HOOKS"]=Path.Combine(Scratch,"Mason.NetworkHook.dll");values["PIP_DISABLE_PIP_VERSION_CHECK"]="1";values["PIP_CONFIG_FILE"]="NUL";}
         return Marshal.StringToHGlobalUni(string.Join('\0', values.Select(p=>p.Key+"="+p.Value))+"\0\0");
     }
+    /// <summary>Variables that make a runtime or shell load code or another configuration at startup, or point git at
+    /// another repository. The sandbox sets its own where it needs one.</summary>
+    static bool StartupInjection(string name)=>name.ToUpperInvariant() is "PYTHONHOME" or "PYTHONSTARTUP" or "PYTHONPATH" or "PYTHONUSERBASE" or "NODE_OPTIONS" or "NODE_PATH" or
+        "BASH_ENV" or "ENV" or "PROMPT_COMMAND" or "DOTNET_STARTUP_HOOKS" or "DOTNET_ADDITIONAL_DEPS" or "DOTNET_SHARED_STORE" or "CORECLR_ENABLE_PROFILING" or "COR_ENABLE_PROFILING" or
+        "GIT_DIR" or "GIT_WORK_TREE" or "GIT_EXEC_PATH" or "GIT_CONFIG" or "GIT_CONFIG_PARAMETERS" or "GIT_CONFIG_COUNT" or "GIT_SSH" or "GIT_SSH_COMMAND" or "GIT_ASKPASS" or "SSH_ASKPASS"
+        || name.StartsWith("GIT_CONFIG_KEY_",StringComparison.OrdinalIgnoreCase)||name.StartsWith("GIT_CONFIG_VALUE_",StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("MSYS",StringComparison.OrdinalIgnoreCase)||name.StartsWith("PSModule",StringComparison.OrdinalIgnoreCase);
     public void VerifyToken(IntPtr process)=>VerifyToken(process,true);
     internal void VerifyIdentity(IntPtr process)=>VerifyToken(process,false);
     void VerifyToken(IntPtr process,bool prepareObjects)
@@ -399,10 +431,14 @@ public sealed partial class CodeSandbox : IDisposable
             try
             {
                 var bytes=new byte[(ushort)Marshal.ReadInt16(dacl,2)];Marshal.Copy(dacl,bytes,0,bytes.Length);var acl=new RawAcl(bytes,0);
-                acl.InsertAce(acl.Count,new CommonAce(AceFlags.ContainerInherit|AceFlags.ObjectInherit,AceQualifier.AccessAllowed,0x10000000,writeIdentity,false,null));
-                bytes=new byte[acl.BinaryLength];acl.GetBinaryForm(bytes,0);var memory=Marshal.AllocHGlobal(bytes.Length);
-                try { Marshal.Copy(bytes,0,memory,bytes.Length);error=SetSecurityInfo(handle,6,4,IntPtr.Zero,IntPtr.Zero,memory,IntPtr.Zero);if(error!=0)throw new Win32Exception((int)error); }
-                finally { Marshal.FreeHGlobal(memory); }
+                // The namespace belongs to the project's stable identity: add the write SID once.
+                if(!acl.Cast<GenericAce>().Any(a=>a is CommonAce ace&&ace.SecurityIdentifier==writeIdentity&&ace.AccessMask==0x10000000))
+                {
+                    acl.InsertAce(acl.Count,new CommonAce(AceFlags.ContainerInherit|AceFlags.ObjectInherit,AceQualifier.AccessAllowed,0x10000000,writeIdentity,false,null));
+                    bytes=new byte[acl.BinaryLength];acl.GetBinaryForm(bytes,0);var memory=Marshal.AllocHGlobal(bytes.Length);
+                    try { Marshal.Copy(bytes,0,memory,bytes.Length);error=SetSecurityInfo(handle,6,4,IntPtr.Zero,IntPtr.Zero,memory,IntPtr.Zero);if(error!=0)throw new Win32Exception((int)error); }
+                    finally { Marshal.FreeHGlobal(memory); }
+                }
             }
             finally { LocalFree(descriptor); }
         }
@@ -410,30 +446,39 @@ public sealed partial class CodeSandbox : IDisposable
         finally { Marshal.FreeHGlobal(unicodeMemory);Marshal.FreeHGlobal(nameMemory); }
         ObjectDirectory=handle;ObjectDirectoryName=name;
     }
+    /// <summary>After the command: undoes protected paths it created (§3) and gives back grants to project files it was
+    /// refused (moved in with their own ACL). Returns a note for the command's output, or null.</summary>
+    public string? AfterCommand(IEnumerable<string> refusedInside)
+    {
+        var notes=new List<string>();
+        try { if(project.UndoCreatedProtected(protectedBefore,identity,undoneProtected) is {} undone)notes.Add(undone); }
+        catch(Exception error) when (error is IOException or UnauthorizedAccessException) { notes.Add("[Sandbox: a protected path the command created could not be removed: "+error.Message+"]"); }
+        try { int repaired=project.Repair(refusedInside,identity);if(repaired>0)notes.Add("[Sandbox: "+repaired+" project path"+(repaired==1?"":"s")+" had no write access for commands and now do. Run the command again.]"); }
+        catch(Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return notes.Count==0?null:string.Join("\n",notes);
+    }
+    internal CodeSandboxProject Project=>project;
+    readonly List<string> undoneProtected=[];
+    /// <summary>§3: protected paths Mason removed after the command, and those a failed command tried to write.</summary>
+    public IReadOnlyList<string> ProtectedTouched(IEnumerable<string> writesInside)=>
+        undoneProtected.Concat(writesInside.Where(project.IsProtected)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     public void Dispose()
     {
         TraceSetup("dispose begin");
         var errors = new List<Exception>();
-        foreach (var directory in grants.AsEnumerable().Reverse())
-            try { lock(fileAclLock) { using var coordination=CodeHostCoordination.Acquire();if (Directory.Exists(directory)) { var folder = new DirectoryInfo(directory); var acl = folder.GetAccessControl(AccessControlSections.Access); acl.PurgeAccessRules(identity); acl.PurgeAccessRules(writeIdentity);if(metadataGrants.Contains(directory))SetDirectoryAclOnly(directory,acl);else folder.SetAccessControl(acl); } } } catch(Exception error) { errors.Add(error); }
-        grants.Clear();
-        TraceSetup("ACL cleanup complete");
+        // Grants stay on the project for its own identity (§6); nothing else is undone per command.
+        try { if(Directory.Exists(Scratch))Directory.Delete(Scratch,true); } catch(IOException) { } catch(UnauthorizedAccessException) { }
         if(ObjectDirectory!=IntPtr.Zero){CloseHandle(ObjectDirectory);ObjectDirectory=IntPtr.Zero;}
         if(privateDesktop!=IntPtr.Zero){if(!CloseDesktop(privateDesktop))errors.Add(new Win32Exception());privateDesktop=IntPtr.Zero;}
-        if(windowStation!=IntPtr.Zero){try { lock(desktopAclLock)UpdateObjectGrant(windowStation,remove:true); }catch(Exception error){errors.Add(error);}windowStation=IntPtr.Zero;}
+        windowStation=IntPtr.Zero;
         if(WriteSid!=IntPtr.Zero){Marshal.FreeHGlobal(WriteSid);WriteSid=IntPtr.Zero;}
         if(loggingSid!=IntPtr.Zero){Marshal.FreeHGlobal(loggingSid);loggingSid=IntPtr.Zero;}
         if(loggingGroupSid!=IntPtr.Zero){Marshal.FreeHGlobal(loggingGroupSid);loggingGroupSid=IntPtr.Zero;}
         if(RestrictedToken!=IntPtr.Zero){CloseHandle(RestrictedToken);RestrictedToken=IntPtr.Zero;}
         if(Capabilities!=IntPtr.Zero){Marshal.FreeHGlobal(Capabilities);Capabilities=IntPtr.Zero;}
         if(registryReadSid!=IntPtr.Zero){LocalFree(registryReadSid);registryReadSid=IntPtr.Zero;}
-        if (Sid != IntPtr.Zero)
-        {
-            FreeSid(Sid); Sid = IntPtr.Zero; int result=0;
-            for(int attempt=0;attempt<10;attempt++) { result=DeleteAppContainerProfile(profileName);if(result>=0)break;Thread.Sleep(20); }
-            if(result<0)errors.Add(Marshal.GetExceptionForHR(result)!);
-        }
-        if(errors.Count>0)throw new IOException("Sandbox cleanup failed; inspect the workspace ACL/profile before retrying. No unsandboxed fallback was used.",new AggregateException(errors));
+        if (Sid != IntPtr.Zero) { FreeSid(Sid); Sid = IntPtr.Zero; }
+        if(errors.Count>0)throw new IOException("Sandbox cleanup failed. No unsandboxed fallback was used.",new AggregateException(errors));
         TraceSetup("dispose complete");
     }
     [StructLayout(LayoutKind.Sequential)] struct UnicodeString { public ushort Length,MaximumLength;public IntPtr Buffer; }
@@ -470,7 +515,7 @@ public sealed partial class CodeSandbox : IDisposable
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(IntPtr file,out FileInformation information);
     [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int CreateAppContainerProfile(string name, string display, string description, IntPtr capabilities, uint count, out IntPtr sid);
     [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int GetAppContainerFolderPath(string sid, out IntPtr path);
-    [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int DeleteAppContainerProfile(string name);
+    [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
     [DllImport("advapi32.dll")] static extern IntPtr FreeSid(IntPtr sid);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool CreateRestrictedToken(IntPtr original,uint flags,uint disabledCount,IntPtr disabled,uint removedCount,IntPtr removed,uint restrictedCount,IntPtr restricted,out IntPtr token);

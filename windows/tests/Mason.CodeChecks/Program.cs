@@ -23,6 +23,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
+if(args.Length==2 && args[0]=="--shell-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await ShellSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" shell checks ran.");return;}
 if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
@@ -600,6 +601,7 @@ try
     await CodingPanelChecks.Run(root, workspace, Check);
     await CodingShellChecks.Run(root, workspace, Check);
     await CodingSandboxChecks.Run(root, Check);
+    await ShellSandboxChecks.Run(root, Check);
     await CodingDeputyChecks.Run(root, Check);
     if(OperatingSystem.IsWindows())
     {
@@ -607,7 +609,12 @@ try
         var quotedCommand=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/d","/s","/c","echo quoted-ok>\"quoted file.txt\" & type \"quoted file.txt\""],quotedRoot,default,quotedRoot);
         Check(quotedCommand.ExitCode==0&&File.Exists(Path.Combine(quotedRoot,"quoted file.txt"))&&quotedCommand.Output.Contains("quoted-ok"),"Auto CMD preserves literal quotes and file paths with spaces: "+JsonSerializer.Serialize(quotedCommand));
         File.WriteAllText(Path.Combine(quotedRoot,"tool with spaces.cmd"),"@echo off\r\nif \"%~1\"==\"arg with spaces\" (echo arg-ok&exit /b 0)\r\nexit /b 2\r\n");
-        var quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default,quotedRoot);
+        // Commands get the user's environment (sandbox spec §5); a NoDefaultCurrentDirectoryInExePath set by the shell
+        // running these checks would stop cmd finding the script in the current folder, so this check runs without it.
+        var noCurrentFolder=Environment.GetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath");Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",null);
+        CodeCommandResult quotedTool;
+        try { quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default,quotedRoot); }
+        finally { Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",noCurrentFolder); }
         Check(quotedTool.ExitCode==0&&quotedTool.Output.Trim()=="arg-ok","CMD preserves a quoted script filename and argument while disabling AutoRun");
         Reject(()=>CodeCommand.CommandLine(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","echo safe\0ignored"]),"NUL command arguments are rejected rather than silently truncated");
     }

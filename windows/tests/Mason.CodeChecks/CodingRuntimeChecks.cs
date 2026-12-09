@@ -166,7 +166,7 @@ static class CodingRuntimeChecks
             runtime_read_only=denied(lambda:pathlib.Path(sys.executable).with_name('agent-created.tmp').write_text('bad')),
             child_isolated=subprocess.run([sys.executable,'-c',child,ambient],capture_output=True).returncode==0,
             network_blocked=network,host_pipe_denied=host_denied,pipe_client_cannot_impersonate_host=anonymous,secret_env_removed='MASON_TEST_SECRET' not in os.environ,
-            workspace_home=pathlib.Path(os.environ['HOME']).is_relative_to(pathlib.Path.cwd()),
+            home_outside_project=not pathlib.Path(os.environ['HOME']).is_relative_to(pathlib.Path.cwd()) and pathlib.Path(os.environ['HOME'],'.mason-probe').write_text('x')==1,
             local_appdata_in_private_home=any(os.path.samestat(os.stat(parent),os.stat(os.environ['HOME'])) for parent in pathlib.Path(os.environ['LOCALAPPDATA']).parents))
         print(json.dumps(report))
         """;
@@ -180,7 +180,7 @@ static class CodingRuntimeChecks
         crypto:crypto.createHash('sha256').update('hello').digest('hex').startsWith('2cf24dba'),inside_write:fs.readFileSync('node-inside.txt','utf8')==='inside',
         outside_overwrite:denied(()=>fs.writeFileSync(outside,'bad')),ambient_append:denied(()=>fs.appendFileSync(ambient,'bad')),outside_delete:denied(()=>fs.unlinkSync(outside)),
         outside_rename:denied(()=>fs.renameSync('node-inside.txt',outside+'.moved')),runtime_read_only:denied(()=>fs.writeFileSync(path.join(path.dirname(process.execPath),'agent-created.tmp'),'bad')),
-        child_isolated:child.status===0,secret_env_removed:!('MASON_TEST_SECRET' in process.env),workspace_home:process.env.HOME.toLowerCase().startsWith(process.cwd().toLowerCase()+path.sep)};
+        child_isolated:child.status===0,secret_env_removed:!('MASON_TEST_SECRET' in process.env),home_outside_project:!process.env.HOME.toLowerCase().startsWith(process.cwd().toLowerCase()+path.sep)&&(()=>{try{fs.writeFileSync(path.join(process.env.HOME,'.mason-probe'),'x');return true}catch{return false}})()};
         const socket=net.connect({host:'127.0.0.1',port:Number(port)});socket.setTimeout(1000);let done=false;
         const finish=blocked=>{if(done)return;done=true;socket.destroy();report.network_blocked=blocked;console.log(JSON.stringify(report))};
         socket.on('connect',()=>finish(false));socket.on('error',error=>finish(['EACCES','EPERM'].includes(error.code)));socket.on('timeout',()=>finish(false));

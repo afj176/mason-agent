@@ -24,6 +24,17 @@ public static class CodeSandboxTools
         }
     }
     static readonly object gate=new();
+    static readonly Dictionary<string,(string Marker,string[] Files,string Stamp,DateTime Taken)> inventories=new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>A cheap sign that an installed runtime changed: its program, its folder and the folders one level down
+    /// (a new SDK, Python package or Node module folder changes them).</summary>
+    static string Marker(string source,string program)
+    {
+        var text=new StringBuilder();
+        void Add(string path){try{var info=new FileInfo(path);text.Append(path).Append(':').Append(info.Exists?info.Length:-1).Append(':').Append((info.Exists?info.LastWriteTimeUtc:Directory.GetLastWriteTimeUtc(path)).Ticks).Append('\n');}catch(Exception e) when (e is IOException or UnauthorizedAccessException){text.Append(path).Append(":?\n");}}
+        Add(program);Add(source);
+        try{foreach(var folder in Directory.EnumerateDirectories(source))Add(folder);}catch(Exception e) when (e is IOException or UnauthorizedAccessException){text.Append("?\n");}
+        return text.ToString();
+    }
 #if MASON_GIT_BASH_QA
     public static bool GitBashAutoAvailable=>true; // Isolated probe build only; never set by the agent's environment.
 #else
@@ -52,8 +63,17 @@ public static class CodeSandboxTools
                 var source=Path.GetDirectoryName(entry)!;if(kind=="git")source=Path.GetDirectoryName(source)!;
                 if(CodeSandbox.ContainsHost(workspace,source))throw new UnauthorizedAccessException("Installed Auto runtimes must be outside the workspace.");
                 string relative=kind=="git"?"usr/bin/bash.exe":Path.GetFileName(entry);
-                var files=Inventory(source,kind,cancellation).OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray();
-                var stamp=string.Join('\n',files.Select(p=>{var file=new FileInfo(p);return Path.GetRelativePath(source,p)+":"+file.Length+":"+file.LastWriteTimeUtc.Ticks;}));
+                // The full inventory walks thousands of runtime files. It is redone when the runtime's folders or its
+                // program change, and at least every ten minutes; otherwise the last one is used (docs/design/sandbox.md §9).
+                var marker=Marker(source,entry);
+                string[] files;string stamp;
+                if(inventories.TryGetValue(kind+"|"+source,out var known)&&known.Marker==marker&&DateTime.UtcNow-known.Taken<TimeSpan.FromMinutes(10)){files=known.Files;stamp=known.Stamp;}
+                else
+                {
+                    files=Inventory(source,kind,cancellation).OrderBy(p=>p,StringComparer.OrdinalIgnoreCase).ToArray();
+                    stamp=string.Join('\n',files.Select(p=>{var file=new FileInfo(p);return Path.GetRelativePath(source,p)+":"+file.Length+":"+file.LastWriteTimeUtc.Ticks;}));
+                    inventories[kind+"|"+source]=(marker,files,stamp,DateTime.UtcNow);
+                }
                 using var currentIdentity=System.Security.Principal.WindowsIdentity.GetCurrent();
                 var userSid=currentIdentity.User!.Value;
                 // MSYS has writable shared PE sections. Different workspaces must use physically different DLL images.

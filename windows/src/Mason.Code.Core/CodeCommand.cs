@@ -10,6 +10,9 @@ public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncat
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CodeCommandFailure? Failure {get;init;}
+    /// <summary>Paths outside the writable areas a sandboxed command tried to write (docs/design/sandbox.md §2).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Refused {get;init;}
 }
 
 /// <summary>Noninteractive Windows commands, assigned to a kill-on-close job before the first instruction runs.</summary>
@@ -63,7 +66,8 @@ public static class CodeCommand
         try
         {
             using var job = CreateJobObject(IntPtr.Zero, null); if (job.IsInvalid) throw new Win32Exception();
-            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = 0x2000 } };
+            // Kill the whole tree when the job closes; a sandboxed command may run at most ProcessLimit processes at once (§8).
+            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = sandbox==null ? 0x2000u : SandboxLimitFlags, Active = ProcessLimit } };
             if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>())) throw new Win32Exception();
             using var relay=sandbox!=null&&network!=null?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
             if(relay!=null)sandbox!.ConfigureNetwork(relay.Path);
@@ -131,12 +135,14 @@ public static class CodeCommand
             var duration=timeout??TimeSpan.FromSeconds(120);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation); deadline.CancelAfter(duration);
             bool truncated = false; uint nativeExit = 0;string nativeDiagnostics="";
+            IReadOnlyCollection<string> refusedOutside=[],writesInside=[];
             try
             {
                 if(sandbox!=null)
                 {
                     using var broker=new CodeRuntimeBroker(sandbox,job.DangerousGetHandle(),input);
                     (nativeExit,truncated)=broker.Pump(info.Id,log,deadline.Token);
+                    refusedOutside=broker.RefusedOutside.ToArray();writesInside=broker.WritesInside.ToArray();
                     if(Environment.GetEnvironmentVariable("MASON_SANDBOX_DIAGNOSTICS") is "1" or "2")nativeDiagnostics=broker.Diagnostics;
                 }
                 else
@@ -157,11 +163,33 @@ public static class CodeCommand
             var (text, clipped) = await ReadHeadAndTail(read, cancellation);
             if(nativeDiagnostics.Length>0)text+="\n[Owned runtime diagnostics]\n"+nativeDiagnostics;
             if (sandbox != null && exit is unchecked((int)0xC0000022) or unchecked((int)0xC0000142)) text += "\nThe selected runtime could not initialize under Auto isolation. No unrestricted fallback was run.";
+            // §3: protected paths the command created are undone; §6: project files it was refused get the grant back.
+            if (sandbox?.AfterCommand(exit != 0 ? writesInside : []) is { } note) text += "\n" + note;
+            var touchedProtected = sandbox == null ? [] : sandbox.ProtectedTouched(exit != 0 ? writesInside : []);
+            string[] refused = [.. (exit != 0 ? refusedOutside : []), .. touchedProtected];
             return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated)
-                {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null)};
+                {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null),Refused=refused.Length>0?refused:null};
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
     }
+    /// <summary>How many processes a sandboxed command may run at once (docs/design/sandbox.md §8).</summary>
+    public const uint ProcessLimit = 512;
+    public const int DefaultTimeoutSeconds = 120, MaxTimeoutSeconds = 600;
+    /// <summary>The model's timeout_seconds (or timeout_ms) for run_shell/run_command: 1 to 600 seconds, 120 when absent.</summary>
+    public static TimeSpan Timeout(System.Text.Json.JsonElement arguments)
+    {
+        double seconds = DefaultTimeoutSeconds;
+        if (arguments.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (arguments.TryGetProperty("timeout_seconds", out var s) && s.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = s.GetDouble();
+            else if (arguments.TryGetProperty("timeout_ms", out var ms) && ms.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = ms.GetDouble() / 1000;
+        }
+        if (double.IsNaN(seconds) || seconds < 1 || seconds > MaxTimeoutSeconds) throw new ArgumentException($"timeout_seconds must be from 1 to {MaxTimeoutSeconds}.");
+        return TimeSpan.FromSeconds(seconds);
+    }
+    /// <summary>Kill on close and the process limit. No breakaway flag: no process leaves the job, whatever group or
+    /// session it starts, so the whole tree ends with the command (§8).</summary>
+    public const uint SandboxLimitFlags = 0x2008;
     /// <summary>How much of a command's output the model sees from each end: the first and the last 32 KiB.</summary>
     internal const int OutputEnd = 32 * 1024;
     /// <summary>All of a short output; for a longer one the first and last 32 KiB with "[… N KiB omitted …]" between, so a

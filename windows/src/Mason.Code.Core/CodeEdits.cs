@@ -239,14 +239,32 @@ public static class CodeGlob
     }
 }
 
-/// <summary>Signs in a sandboxed command's output that the sandbox, not the project, made it fail (harness-speed §6).
-/// The harness then asks the user: run it outside the sandbox, allow internet for the project, or keep it blocked.</summary>
+/// <summary>What the sandbox refused, from the paths it recorded (docs/design/sandbox.md §2) or, as a fallback, from signs in
+/// the output (harness-speed §6). The harness then asks the user, with only the choices that apply: allow writing to the
+/// folder for this project, allow the host for this project, run this command outside the sandbox, or keep it blocked.</summary>
 public static class CodeSandboxFailure
 {
-    public sealed record Finding(bool Network, string? Host, string Title, string Detail);
-    public static readonly string[] NetworkChoices = ["Run outside the sandbox", "Allow internet for this project", "Keep blocked"];
+    /// <summary>Folder: the folder to offer for a refused write, when there is a sensible one.</summary>
+    public sealed record Finding(bool Network, string? Host, string Title, string Detail) { public string? Folder { get; init; } }
+    public static readonly string[] NetworkChoices = ["Allow internet for this project", "Run outside the sandbox", "Keep blocked"];
     public static readonly string[] BlockedChoices = ["Run outside the sandbox", "Keep blocked"];
     public const string KeptBlocked = "The user kept this blocked.";
+    public const string RunOutside = "Run outside the sandbox", KeepBlocked = "Keep blocked";
+    const string AllowWritingPrefix = "Allow writing to ", ForThisProject = " for this project";
+
+    /// <summary>The choices for a finding, in order, the last one keeping it blocked. A network finding offers its host
+    /// (or the internet) only when commands do not already ask per host.</summary>
+    public static string[] Choices(Finding finding, bool commandsAsk)
+    {
+        if (finding.Folder is { } folder) return [AllowWritingPrefix + folder + ForThisProject, RunOutside, KeepBlocked];
+        if (finding.Network && !commandsAsk) return [finding.Host is { Length: > 0 } host ? "Allow " + host + ForThisProject : NetworkChoices[0], RunOutside, KeepBlocked];
+        return BlockedChoices;
+    }
+    /// <summary>The folder a picked "Allow writing to … for this project" names, or null.</summary>
+    public static string? AllowedFolder(string choice) =>
+        choice.StartsWith(AllowWritingPrefix, StringComparison.Ordinal) && choice.EndsWith(ForThisProject, StringComparison.Ordinal) ? choice[AllowWritingPrefix.Length..^ForThisProject.Length] : null;
+    /// <summary>Whether a picked choice allows the internet or a host for this project.</summary>
+    public static bool AllowsNetwork(string choice) => AllowedFolder(choice) == null && choice.StartsWith("Allow ", StringComparison.Ordinal) && choice.EndsWith(ForThisProject, StringComparison.Ordinal);
 
     static readonly Regex NetworkSigns = new(@"Unable to load the service index|ENOTFOUND|EAI_AGAIN|Failed to establish a new connection|Could not resolve host|Temporary failure in name resolution|No such host is known|Network is unreachable|getaddrinfo failed|Name or service not known|ECONNREFUSED|Could not connect to|Unable to connect to the remote server",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -259,10 +277,23 @@ public static class CodeSandboxFailure
     /// (0xC0000022) and a DLL that could not initialise (0xC0000142).</summary>
     public static bool CouldNotStart(int exitCode) => exitCode is unchecked((int)0xC0000022) or unchecked((int)0xC0000142);
 
-    public static Finding? Detect(string command, string output, string workspaceRoot, bool refusedToStart = false)
+    public static Finding? Detect(string command, string output, string workspaceRoot, bool refusedToStart = false, IReadOnlyList<string>? refused = null)
     {
         string shown = command.Length > 120 ? command[..119] + "…" : command;
         if (refusedToStart) return new(false, null, "This was blocked by the sandbox", $"The sandbox would not start `{shown}`.");
+        // §2: the paths the sandbox itself recorded come first; the output is only a fallback.
+        if (refused is { Count: > 0 })
+        {
+            var outside = refused.Where(p => !CodeSandboxProject.Within(workspaceRoot, p)).ToArray();
+            if (outside.Length == 0)
+                // §3: a protected project path (.git/hooks, .vscode, ...); only running outside the sandbox can change it.
+                return new(false, null, "This was blocked by the sandbox", $"`{shown}` couldn't change {Path.GetRelativePath(workspaceRoot, refused[0])}, which commands in the sandbox may not change.");
+            refused = outside;
+            var first = refused[0];
+            var folder = CodeSandboxRoots.Suggest(first, workspaceRoot);
+            var more = refused.Count > 1 ? $" (and {refused.Count - 1} more)" : "";
+            return new(false, null, "This was blocked by the sandbox", $"`{shown}` couldn't write {first}{more} outside the project from the sandbox.") { Folder = folder };
+        }
         if (NetworkSigns.IsMatch(output))
         {
             var host = Hosts.Matches(output).Select(m => m.Groups["host"].Value).FirstOrDefault(h => !h.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && !h.Equals("localhost", StringComparison.OrdinalIgnoreCase));
@@ -275,7 +306,7 @@ public static class CodeSandboxFailure
             string full;
             try { full = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(workspaceRoot, path)); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
             if (!full.StartsWith(Path.TrimEndingDirectorySeparator(workspaceRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                return new(false, null, "This was blocked by the sandbox", $"`{shown}` couldn't write {path} outside the project from the sandbox.");
+                return new(false, null, "This was blocked by the sandbox", $"`{shown}` couldn't write {path} outside the project from the sandbox.") { Folder = CodeSandboxRoots.Suggest(full, workspaceRoot) };
         }
         return null;
     }

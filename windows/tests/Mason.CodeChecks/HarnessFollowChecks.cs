@@ -28,9 +28,9 @@ static class HarnessFollowChecks
         var shown = CodeApprovalChoices.Of(network);
         check(shown.Length == 3 && CodeApprovalChoices.Title(network) == "This needs the internet", "the app and CLI show the engine's title and three choices");
         bool outside = CodeApprovalChoices.Choose(network, 0, shown.Length);
-        check(outside && network.Chosen == 0, "Run outside the sandbox records choice 0 and allows");
+        check(outside && network.Chosen == 0 && shown[0] == "Allow internet for this project", "Allow internet for this project records choice 0 and allows");
         bool internet = CodeApprovalChoices.Choose(network, 1, shown.Length);
-        check(internet && network.Chosen == 1, "Allow internet records choice 1 and allows");
+        check(internet && network.Chosen == 1 && shown[1] == CodeSandboxFailure.RunOutside, "Run outside the sandbox records choice 1 and allows");
         bool kept = CodeApprovalChoices.Choose(network, 2, shown.Length);
         check(!kept && network.Chosen == 2, "Keep blocked records the last choice and declines");
         var blocked = new CodeApproval("sandbox", "This was blocked by the sandbox", "") { Title = "This was blocked by the sandbox", Choices = CodeSandboxFailure.BlockedChoices };
@@ -310,7 +310,7 @@ static class HarnessFollowChecks
             return (await waiting.WaitAsync(TimeSpan.FromSeconds(10)), question, refusal);
         }
         var picked = await Background((id, p) => { CodeBackground.Answer(tasks, id, p, true, "2", "/bg allow 1"); return null; });
-        check(picked.Allowed && picked.Question.Chosen == 1, "/bg allow N 2 answers a background run's sandbox question with Allow internet");
+        check(picked.Allowed && picked.Question.Chosen == 1, "/bg allow N 2 answers a background run's sandbox question with its second choice");
         var bare = await Background((id, p) =>
         {
             string? said = null;
@@ -318,7 +318,7 @@ static class HarnessFollowChecks
             tasks.Decide(id, p.Id, true);
             return said;
         });
-        check(bare.Refusal?.Contains("1) Run outside the sandbox") == true && !bare.Allowed && bare.Question.Chosen == 2,
+        check(bare.Refusal?.Contains("1) Allow internet for this project") == true && bare.Refusal.Contains("2) Run outside the sandbox") && !bare.Allowed && bare.Question.Chosen == 2,
             "a bare allow of the sandbox question asks for a choice, and never means Run outside the sandbox");
     }
 }

@@ -18,6 +18,7 @@ internal sealed partial class Interactive
         ("/tools add [KIND]", "Add a skill, connector, extension or language (KIND), or list them"),
         ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
         ("/network [default|ask|off]", CodeNetworkSettings.Help),
+        ("/sandbox [allow|hide|env|remove]", "What this project's commands may write, may not read, and which secret variables they get"),
         ("/mcp", "List your MCP servers and the tools Mason may call"),
         ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
         ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
