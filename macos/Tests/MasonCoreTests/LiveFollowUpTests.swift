@@ -33,6 +33,8 @@ final class LiveFollowUpTests: XCTestCase {
             DerivedCheck(unit: 2, feature: "b", kind: "browser_click", path: "stuck.html", target: "Add", expected: "2"),
         ])
         let results = try await Derived.verify(plan, workspace: workspace)
+        XCTAssertEqual(results.count, 2)
+        guard results.count == 2 else { return }
         XCTAssertEqual(results[0].state, "passed", results[0].detail)
         XCTAssertEqual(results[1].state, "failed")
         XCTAssertEqual(results[1].detail, "Clicked 'Add' 2 times and the page does not show “2”.")

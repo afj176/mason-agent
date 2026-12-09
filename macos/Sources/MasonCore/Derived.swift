@@ -154,6 +154,12 @@ public enum Derived {
         return String(request[..<fence.lowerBound])
     }
 
+    /// Whether the request asks for checks: the words Linux reads (derived::asks_for_checks), plus asking Mason to
+    /// check it itself.
+    static func asksForChecks(_ request: String) -> Bool {
+        prose(request).range(of: #"\bacceptance (checks?|tests?|scenarios?|criteria)\b|\b(check|verify|test|confirm) (it|this|that|the (page|result|site|app))( works)? (in|with) (a|the) (real )?browser\b|\bverify (it|this|that|the (page|result|site))\b|\bmason,? check\b|\b(check|verify|test) (it|this|that|the (page|result|change)s?) (yourself|for me)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// The separate requirements of a request: its clauses, with quoted text kept whole.
     public static func units(_ request: String) -> [String] {
         let input = prose(request)
@@ -246,7 +252,8 @@ public enum Derived {
             }
             return plan
         }
-        plan.units = Array(units(request).prefix(64))
+        // "Check it in the browser" asks for the checks; it is not a requirement of its own.
+        plan.units = Array(units(request).filter { !asksForChecks($0) }.prefix(64))
         // A requirement the project names a test for is checked by that test. A request that is one such requirement
         // as a whole stays whole.
         let named = (try? ProjectTests.load(workspace)) ?? []

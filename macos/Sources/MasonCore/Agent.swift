@@ -157,8 +157,9 @@ public final class Agent {
     /// Whether acceptance checks are planned for this request: only when the project defines them
     /// (mason.acceptance.json) or the user asks for them (agent-loop.md §1).
     static func wantsAcceptance(_ request: String, workspace: Workspace) -> Bool {
+        if request.contains("```mason.acceptance.json") { return true }
         if FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent("mason.acceptance.json").path) { return true }
-        return request.range(of: #"\bacceptance (checks?|tests?|criteria)\b|\b(check|verify|test) (it|this|that|the (page|result|change)s?) (yourself|for me)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return Derived.asksForChecks(request)
     }
 
     /// The command a run_shell or run_command call ran.
@@ -1016,11 +1017,9 @@ public final class Agent {
                     persist(session)
                     return
                 }
-                // Planning the checks is a model call of its own: it shows as a named row, not as silence.
-                emit(.check(LiveWords.planning))
-                emit(.modelCallStarted("planning"))
-                let made = await ModelPurpose.$current.withValue("plan") { await Derived.prepare(input, workspace: workspace, model: model, requireSandbox: true) }
-                emit(.checkFinished(passed: true))
+                // No model call plans the checks before the request (agent-loop.md §1): they come from the request's
+                // own words, a contract given with it, or the project's mason.acceptance.json, as on Linux.
+                let made = await Derived.prepare(input, workspace: workspace, model: nil, requireSandbox: true)
                 if !made.checks.isEmpty {
                     plan = made
                     session.messages[session.messages.count - 1].content += "\n\n" + made.brief
@@ -1204,7 +1203,7 @@ public final class Agent {
                                     caught("script_error", result.detail, session: &session)
                                 }
                                 caught("check_failed", failing.map(\.check.description).joined(separator: "; "), session: &session)
-                                findings.append("These acceptance checks do not hold yet:\n" + failing.map { "- \($0.check.description): \($0.detail)" }.joined(separator: "\n"))
+                                findings.append("Mason ran the acceptance checks and this does not hold yet:" + failing.map { "\n- \($0.check.description): \($0.detail)" }.joined())
                             } else if !looked, let page = Agent.visualPage(receipt) {
                                 // Every check of a page passed: a model that reads images looks at it, once a request.
                                 looked = true

@@ -1,11 +1,29 @@
 import XCTest
 @testable import MasonCore
 
+/// The conversations a scripted model was sent. Reading a call that never happened fails the test instead of
+/// crashing the whole run: it reports the miss and returns blank messages, so the assertions after it fail too.
+struct SeenCalls: RandomAccessCollection, ExpressibleByArrayLiteral {
+    var calls: [[ChatMessage]]
+    init(arrayLiteral elements: [ChatMessage]...) { calls = elements }
+    var startIndex: Int { 0 }
+    var endIndex: Int { calls.count }
+    subscript(index: Int) -> [ChatMessage] {
+        guard calls.indices.contains(index) else {
+            XCTFail("The model was called \(calls.count) time(s); the test read call \(index + 1).")
+            return Array(repeating: ChatMessage(role: "", content: ""), count: 8)
+        }
+        return calls[index]
+    }
+    mutating func append(_ messages: [ChatMessage]) { calls.append(messages) }
+    mutating func removeAll() { calls.removeAll() }
+}
+
 /// Replays fixed replies, like a model that always makes the same decisions.
 final class ScriptedModel: ChatModel {
     let name = "scripted"
     var replies: [ModelReply]
-    var seen: [[ChatMessage]] = []
+    var seen: SeenCalls = []
     /// The names of the tools offered with each request.
     var seenTools: [[String]] = []
     var window: Int?
@@ -1103,6 +1121,8 @@ final class MasonCoreTests: XCTestCase {
             XCTAssertEqual(outcome.answer, "The cart shows 1 tea for Ada.")
             XCTAssertEqual(outcome.steps.count, 2, "the step that did not work was taken back")
             let prompts = model.seen.map { $0.last?.content ?? "" }
+            XCTAssertEqual(prompts.count, 4, "one model call per step")
+            guard prompts.count >= 4 else { return }
             XCTAssertTrue(prompts[0].contains("Nothing in the cart.") && prompts[0].contains("#add"), "the model is shown the page and its controls")
             XCTAssertTrue(prompts[1].contains("did not work"), "a failed step is reported back")
             XCTAssertTrue(prompts[3].contains("1 tea in the cart for Ada."), "the model sees what its steps really led to")
@@ -1821,7 +1841,7 @@ final class BrowserTests: XCTestCase {
         let missing = try await BrowserCheck.run(workspace, page: "index.html", steps: [["action": "click", "text": "Checkout"], ["action": "expect_text", "text": "never reached"]])
         XCTAssertFalse(missing.passed)
         XCTAssertEqual(missing.steps.count, 1)
-        XCTAssertTrue(missing.steps[0].detail.contains("nothing on the page matches"))
+        XCTAssertTrue(missing.steps.first?.detail.contains("nothing on the page matches") == true)
 
         // A script error on the page fails the check even with no steps.
         let broken = try await BrowserCheck.run(workspace, page: "broken.html")
@@ -2640,9 +2660,14 @@ final class DerivedTests: XCTestCase {
         let wrong = "<!doctype html><h1>Order</h1><button onclick=\"document.getElementById('o').textContent='Added'\">Add</button><p id=o></p>"
         let right = wrong.replacingOccurrences(of: "<h1>Order</h1>", with: "<h1>Orders</h1>")
         let model = ScriptedModel([call("write_file", ["path": "index.html", "content": wrong]), ModelReply(text: "Done."), call("write_file", ["path": "index.html", "content": right]), ModelReply(text: "Fixed the heading.")])
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: #"In index.html show a heading "Orders"; clicking "Add" must show "Added""#)
-        XCTAssertTrue(model.seen[0].last!.content.contains("Mason will check these itself"), "the model is told what will be checked")
-        XCTAssertTrue(model.seen[2].last!.content.contains("this does not hold yet:\n- index.html shows a heading that reads “Orders”"), model.seen[2].last!.content)
+        // Checks run only when the request asks for them (agent-loop.md §1), and no model call plans them first.
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: #"In index.html show a heading "Orders"; clicking "Add" must show "Added". Check it in the browser."#)
+        XCTAssertEqual(model.seen.count, 4, "write, answer, the one hand-back, the fixed answer")
+        guard model.seen.count == 4, session.turns.count == 1 else { return }
+        XCTAssertTrue(model.seen[0].last?.content.contains("Mason will check these itself") == true, "the model is told what will be checked")
+        let handed = model.seen[2].last?.content ?? ""
+        XCTAssertTrue(handed.contains("this does not hold yet:\n- index.html shows a heading that reads “Orders”"), handed)
+        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
         let receipt = try XCTUnwrap(session.turns[0].checks)
         XCTAssertEqual(receipt.results.map(\.state), ["passed", "passed"])
         XCTAssertEqual(receipt.repairs, 1)
@@ -2651,8 +2676,9 @@ final class DerivedTests: XCTestCase {
 
         // Outside Auto nothing is derived or run.
         var reviewed = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
-        await Agent(store: store, model: ScriptedModel([ModelReply(text: "Ok.")]), approve: { _ in true }, emit: { _ in }).run(&reviewed, request: #"In index.html show a heading "Nope""#)
-        XCTAssertNil(reviewed.turns[0].checks)
+        await Agent(store: store, model: ScriptedModel([ModelReply(text: "Ok.")]), approve: { _ in true }, emit: { _ in }).run(&reviewed, request: #"In index.html show a heading "Nope". Check it in the browser."#)
+        XCTAssertEqual(reviewed.turns.count, 1)
+        XCTAssertNil(reviewed.turns.first?.checks)
     }
 }
 

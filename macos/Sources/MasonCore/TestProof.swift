@@ -170,14 +170,30 @@ public enum TestProof {
                 try? FileManager.default.removeItem(at: tree)
                 _ = try? await git(["worktree", "prune"])
             }
-            if (try? await git(["worktree", "add", "--detach", tree.path, "HEAD"])) != nil {
+            // A worktree Git could not make is said on each suite, never a before run that silently didn't happen.
+            var added = true
+            do { _ = try await git(["worktree", "add", "--detach", tree.path, "HEAD"]) } catch {
+                added = false
+                let said = lastLine(String(describing: error))
+                for (index, _) in suites.enumerated() where afterRuns[index]!.usable {
+                    beforeRuns[index] = TestRun(usable: false, problem: "Git could not make the temporary worktree" + (said.isEmpty ? "" : ": " + said), results: [], exitCode: -1)
+                }
+                await removeTree()
+            }
+            if added {
                 do {
                     try await fillBefore(c, tree: tree, start: start, sourceFiles: sourceFiles, testFiles: testFiles, git: git)
                     swapped = start
                     for (index, suite) in suites.enumerated() where afterRuns[index]!.usable {
                         try Task.checkCancellation()
+                        let there = moved(suite, from: root, to: tree.path)
+                        // The before run happens only inside the worktree, never in the user's files.
+                        guard there.folder == tree.path || there.folder.hasPrefix(tree.path + "/") else {
+                            beforeRuns[index] = TestRun(usable: false, problem: "its folder is not inside the temporary worktree", results: [], exitCode: -1)
+                            continue
+                        }
                         c.progress?("Running \(suite.framework.name) on the code before your change")
-                        beforeRuns[index] = try await runSuite(c, moved(suite, from: root, to: tree.path), scratch.appendingPathComponent("before-" + suite.framework.key), root: tree.path)
+                        beforeRuns[index] = try await runSuite(c, there, scratch.appendingPathComponent("before-" + suite.framework.key), root: tree.path)
                     }
                 } catch {
                     await removeTree()
@@ -255,7 +271,16 @@ public enum TestProof {
     /// The same suite in another copy of the project.
     static func moved(_ suite: TestSuite, from root: String, to tree: String) -> TestSuite {
         var copy = suite
-        func move(_ path: String) -> String { path == root ? tree : path.hasPrefix(root + "/") ? tree + String(path.dropFirst(root.count)) : path }
+        // Suites' folders are standardized, which on macOS drops "/private" from /private/var and /private/tmp, while
+        // the workspace root is the real path: either spelling of the root moves.
+        let roots = Array(Set([root, TestFrameworks.trimmed(root), realPath(root)])).sorted { $0.count > $1.count }
+        func move(_ path: String) -> String {
+            for r in roots {
+                if path == r { return tree }
+                if path.hasPrefix(r + "/") { return tree + String(path.dropFirst(r.count)) }
+            }
+            return path
+        }
         copy.folder = move(suite.folder)
         copy.buildDir = suite.buildDir.map(move)
         return copy

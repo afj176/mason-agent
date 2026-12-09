@@ -208,7 +208,7 @@ final class TestProofTests: XCTestCase {
         proof = try await TestProof.prove(self.proofContext(workspace, home, start.id, run))
         XCTAssertTrue(proof?.blocking.contains { $0.id.hasSuffix("test_total") && $0.verdict == TestVerdicts.broke } == true, "\(String(describing: proof))")
         XCTAssertEqual(counter.runs, 3, "a break is confirmed by one more run")
-        XCTAssertTrue(TestProof.handback(proof!)?.contains("passed before your change and fails now") == true)
+        XCTAssertTrue(proof.flatMap { TestProof.handback($0) }?.contains("passed before your change and fails now") == true)
 
         // 3. Stopped while the original code is back: the change is restored anyway.
         start = try StoredSnapshots.capture(home: home, workspace: workspace)

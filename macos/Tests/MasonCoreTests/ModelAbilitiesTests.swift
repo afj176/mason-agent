@@ -129,8 +129,8 @@ final class ModelAbilitiesTests: XCTestCase {
     func testCheckPageDescriptionListsHeadingAndCanvasSteps() throws {
         let description = Agent.extraTools(session: Session(workspace: folder.path), workspace: try Workspace(path: folder.path)).first { $0.name == "check_page" }?.description
         try XCTSkipIf(description == nil, "check_page is offered only where a browser is installed")
-        XCTAssertTrue(description!.contains("expect_heading"))
-        XCTAssertTrue(description!.contains("expect_canvas"))
+        XCTAssertTrue(description?.contains("expect_heading") == true)
+        XCTAssertTrue(description?.contains("expect_canvas") == true)
     }
 
     // MARK: B1 declared abilities
@@ -353,9 +353,8 @@ final class ModelAbilitiesTests: XCTestCase {
     func testAJudgeThatSaysNoHandsThePageBackOnce() async throws {
         guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
         var (store, session) = try session(.auto)
+        // No model call plans checks first (agent-loop.md §1); the request asks for them.
         let coder = ScriptedModel([
-            // Mason first asks the model to propose checks for the requirement it cannot check exactly.
-            ModelReply(text: #"{"checks": []}"#),
             call("write_file", ["path": "index.html", "content": "<!doctype html><html><body><h1>Orders</h1></body></html>\n"]),
             ModelReply(text: "Done."),
             ModelReply(text: "Done, with a table now."),
@@ -365,17 +364,20 @@ final class ModelAbilitiesTests: XCTestCase {
         ])
         let agent = Agent(store: store, model: coder, approve: { _ in true }, emit: { _ in })
         agent.visualJudge = judge
-        await agent.run(&session, request: #"Show a heading "Orders" and list the orders in a table"#)
+        await agent.run(&session, request: #"Show a heading "Orders" and list the orders in a table. Check it in the browser."#)
         let looked = session.activities.filter { $0.tool == "visual_check" }
         guard looked.count == 1 else {
-            return XCTFail("the page is looked at once a request: \(session.state) \(session.detail) \(session.activities.map { "\($0.tool) \($0.state) \($0.result.prefix(300))" }) \(String(describing: session.turns.last?.checks))")
+            return XCTFail("the page is looked at once a request: \(session.state) \(session.detail) after \(coder.seen.count) call(s), answer “\(session.turns.last?.answer ?? "")” \(session.activities.map { "\($0.tool) \($0.state) \($0.result.prefix(300))" }) \(String(describing: session.turns.last?.checks))")
         }
         XCTAssertTrue(looked[0].result.hasPrefix("Verdict: no"))
         let picture = try XCTUnwrap(looked[0].screenshot)
         XCTAssertTrue(FileManager.default.fileExists(atPath: picture))
         XCTAssertEqual(judge.seen.first?.first?.content, VisualJudge.system)
         XCTAssertTrue(judge.seen.first?.last?.images?.first?.hasPrefix("data:image/png;base64,") == true)
-        XCTAssertTrue(coder.seen[3].last!.content.hasPrefix("A model that looked at the page says it does not match yet: Only a heading is shown. Missing: The list of orders"))
+        XCTAssertEqual(coder.seen.count, 3, "write, answer, the one hand-back")
+        let handed = coder.seen.count == 3 ? coder.seen[2].last?.content ?? "" : ""
+        XCTAssertTrue(handed.contains("A model that looked at the page says it does not match yet: Only a heading is shown. Missing: The list of orders"), handed)
+        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
         XCTAssertTrue((session.caught ?? []).contains { $0.kind == "visual_no" })
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.jobs.visual.no, 1)
     }
