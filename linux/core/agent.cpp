@@ -1770,8 +1770,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         else note(session, "check_failed", std::to_string(failing) + (failing == 1 ? " check failed." : " checks failed."));
                         if (scripts) note(session, "script_error", "The page raised a JavaScript error while Mason checked it.");
                         findings.push_back("Mason ran the acceptance checks and this does not hold yet:" + failed);
-                    } else if (visual_checks && may_hand_back) {
-                        // Every check of a page passed: a model that reads images looks at it against the request.
+                    } else if (visual_checks) {
+                        // Every check of a page passed: a model that reads images looks at it against the request. After
+                        // the one hand-back its verdict is still recorded; it only goes to the model while it may.
                         const std::string said = look_at_pages(session, *workspace, input, cancel);
                         store_.save(session);
                         if (!said.empty()) findings.push_back(said);

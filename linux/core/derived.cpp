@@ -322,6 +322,8 @@ DerivedPlan prepare(const std::string& request, const Workspace& workspace, Chat
         return plan;
     }
     plan.units = units(request);
+    // "Check it in the browser" asks for the checks; it is not a requirement of its own.
+    plan.units.erase(std::remove_if(plan.units.begin(), plan.units.end(), [](const std::string& unit) { return asks_for_checks(unit); }), plan.units.end());
     if (plan.units.size() > 64) plan.units.resize(64);
     // A requirement the project names a test for is checked by that test. A request that is one such requirement as a
     // whole stays whole.

@@ -3009,13 +3009,14 @@ static void test_derived() {
         std::cout << "  (no browser on this computer: the checks were not run in one)\n";
         return;
     }
-    // In Auto a failed check goes back to the model, and the receipt says what Mason found.
+    // In Auto, when the user asks for checks (agent-loop.md §1), a failed one goes back to the model once, and the
+    // receipt says what Mason found.
     SessionStore store(box.home);
     Session session = store.create(workspace.root(), Permission::Auto);
     const std::string wrong = "<!doctype html><h1>Order</h1><button onclick=\"document.getElementById('o').textContent='Added'\">Add</button><p id=o></p>";
     ScriptedModel model;
     model.replies = {call("write_file", {{"path", "index.html"}, {"content", wrong}}), say("Done."), call("write_file", {{"path", "index.html"}, {"content", replace_all(wrong, "<h1>Order</h1>", "<h1>Orders</h1>")}}), say("Fixed the heading.")};
-    Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, R"(In index.html show a heading "Orders"; clicking "Add" must show "Added")");
+    Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, R"(In index.html show a heading "Orders"; clicking "Add" must show "Added". Check it in the browser.)");
     CHECK(model.seen[0].back().content.find("Mason will check these itself") != std::string::npos);  // the model is told what will be checked
     CHECK(model.seen.size() == 4 && model.seen[2].back().content.find("this does not hold yet:\n- index.html shows a heading that reads “Orders”") != std::string::npos);
     CHECK(session.turns[0].checks && session.turns[0].checks->results.size() == 2 && derived::passed(*session.turns[0].checks) && session.turns[0].checks->repairs == 1);
@@ -5687,21 +5688,23 @@ static void test_visual_judgement() {
     Sandbox box;
     SessionStore store(box.home);
     const auto allow = [](const ApprovalRequest&) { return true; };
-    const std::string request = R"(In index.html show a heading "Orders". Make it look calm)";
+    // The user asks for checks (agent-loop.md §1); no model call plans them before the request.
+    const std::string request = R"(In index.html show a heading "Orders". Make it look calm. Check it in the browser.)";
     const std::string page = "<!doctype html><h1>Orders</h1>";
     {
         // The judge says no, then yes: the model is handed the reason once, and the unverified requirement is checked by looking.
         Session session = store.create(box.project.string(), Permission::Auto);
         ScriptedModel model, judge;
-        // The first reply answers the planner, which asks whether any requirement without an exact check can be checked.
-        model.replies = {say(R"({"checks": []})"), call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done."),
+        model.replies = {call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done."),
                          call("write_file", {{"path", "index.html"}, {"content", "<!doctype html><body style=\"background:#eef\"><h1>Orders</h1></body>"}}), say("Calmer now.")};
         judge.replies = {say(R"({"verdict":"no","reason":"The page is plain white.","missing":"A calm colour"})"), say(R"({"verdict":"yes","reason":"Calm blue page with the heading.","missing":""})")};
         Agent agent(store, model, allow, [](const AgentEvent&) {});
         agent.set_judge(&judge, "judge-model");
         agent.run(session, request);
-        CHECK(session.state == "Completed" && model.seen.size() == 5 && judge.seen.size() == 2);
-        CHECK(model.seen[3].back().content == "A model that looked at the page says it does not match yet: The page is plain white. Missing: A calm colour");
+        // One hand-back (agent-loop.md §2); the second look is still recorded.
+        CHECK(session.state == "Completed" && model.seen.size() == 4 && judge.seen.size() == 2);
+        CHECK(starts_with(model.seen[2].back().content, "A model that looked at the page says it does not match yet: The page is plain white. Missing: A calm colour") &&
+              ends_with(model.seen[2].back().content, "Fix what is real, then answer again."));
         CHECK(judge.seen[0][0].content == Agent::kJudgeSystem && judge.seen[0][1].images.size() == 1 && starts_with(judge.seen[0][1].images[0], "data:image/png;base64,"));
         CHECK(judge.seen[0][1].content.find("Make it look calm") != std::string::npos);
         std::vector<const Activity*> looks;
@@ -5719,7 +5722,7 @@ static void test_visual_judgement() {
         // No model that reads images: the page is not looked at, and the run says so.
         Session session = store.create(box.project.string(), Permission::Auto);
         ScriptedModel model;
-        model.replies = {say(R"({"checks": []})"), call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done.")};
+        model.replies = {call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done.")};
         Agent(store, model, allow, [](const AgentEvent&) {}).run(session, request);
         CHECK(session.state == "Completed" && session.activities.back().tool == "visual_check" && session.activities.back().result == Agent::kNoJudge && session.activities.back().state == "skipped");
         CHECK(session.turns.back().checks && session.turns.back().checks->unverified == (std::vector<std::string>{"Make it look calm"}));
