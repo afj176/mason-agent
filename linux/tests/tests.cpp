@@ -8232,7 +8232,13 @@ static void test_step_out() {
         agent.run(automatic, "Run it.");
         bool told = false;
         for (const ChatMessage& message : automatic.messages) told = told || (message.role == "tool" && message.content.find("run the same command again with outside_sandbox true") != std::string::npos);
-        CHECK(!told);  // an ordinary failure gets no outside-sandbox note (agent-loop.md §13)
+        if (shell::sandbox_available()) {
+            CHECK(!told);  // an ordinary failure gets no outside-sandbox note (agent-loop.md §13)
+        } else {
+            // Where the sandbox cannot start at all (bubblewrap missing, or user namespaces forbidden as on some CI
+            // runners), the failure is the sandbox's own, so the model is told the way out.
+            CHECK(told && !automatic.activities.empty() && automatic.activities[0].result.find("The sandbox (bubblewrap) is unavailable") != std::string::npos);
+        }
     }
 
     // The internet default: with nothing set, commands ask before each new site.

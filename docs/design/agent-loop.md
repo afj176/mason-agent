@@ -79,7 +79,7 @@ In `mason exec`, and in a scheduled or background run with no one watching, a qu
 
 ## 13. Sandbox hints only for real sandbox refusals
 
-The note that offers to run a command outside the sandbox is added only when the sandbox reported a refusal for that command. An ordinary failure, such as a failing test or a missing command, gets no such note.
+The note that offers to run a command outside the sandbox is added only when the sandbox reported a refusal for that command. An ordinary failure, such as a failing test or a missing command, gets no such note. A sandbox that cannot start at all counts as a sandbox refusal too, so the note is added. Examples are bubblewrap missing, user namespaces forbidden, or the Windows sandbox setup absent.
 
 ## 14. Commands
 
