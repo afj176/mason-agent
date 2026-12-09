@@ -1208,7 +1208,23 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
     // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
     // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
-    const std::string prepared = customization::prepare(store_.home(), session, input);
+    std::string prepared = customization::prepare(store_.home(), session, input);
+    // The files the user referenced (@path in a request) go with it, read as they are now.
+    if (depth_ == 0 && !session.references.empty()) {
+        std::string listed;
+        for (const std::string& path : session.references) {
+            try {
+                std::string content = workspace->read(path);
+                constexpr size_t kShown = 64 * 1024;
+                const bool cut = content.size() > kShown && utf8_length(content) > kShown;
+                if (cut) content = utf8_prefix(content, kShown);
+                listed += "\n--- " + path + " ---\n" + content + (cut ? "\n(cut at 64 KB; read_file shows the rest)" : "") + "\n";
+            } catch (const std::exception& error) {
+                listed += "\n--- " + path + " ---\n(" + error.what() + ")\n";
+            }
+        }
+        prepared += "\n\nFiles the user referenced, as they are now:\n" + listed;
+    }
     session.messages.push_back({"user", (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + prepared, {}, ""});
     session.pending_note.clear();
     // A suggestion belongs to the answer it came with; a new request leaves an undecided one behind.

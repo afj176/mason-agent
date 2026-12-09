@@ -65,10 +65,16 @@ GtkWidget* project_web_view(WebKitUserContentManager* manager) {
 void MainWindow::refresh_files() {
     const Session* session = controller_.session();
     const std::string fingerprint = "files|" + (session ? session->id : "") + "|" + file_open_ + "|" + std::to_string(file_line_) + (file_preview_ ? "|preview" : "") + (file_finding_ ? "|find" : "");
-    if (fingerprint == changes_shown_) return;
+    if (fingerprint == changes_shown_) {
+        // The tree follows the project and the session's changes without rebuilding the filter box.
+        if (session && file_open_.empty()) fill_file_rows(false);
+        return;
+    }
     changes_shown_ = fingerprint;
     clear(changes_);
     if (!session) return;
+    // The filter box stays at the top, over the tree and over a file being read.
+    changes_.append(files_filter_);
     std::optional<Workspace> workspace;
     try {
         workspace.emplace(session->workspace);
@@ -77,49 +83,8 @@ void MainWindow::refresh_files() {
         return;
     }
     if (file_open_.empty()) {
-        auto paths = std::make_shared<std::vector<std::string>>();
-        bool clipped = false;
-        try {
-            const auto listing = workspace->files(".", 2000);
-            *paths = listing.paths;
-            clipped = listing.truncated;
-        } catch (const std::exception& error) {
-            changes_.append(*dim_label(error.what()));
-            return;
-        }
-        auto* search = Gtk::make_managed<Gtk::SearchEntry>();
-        search->set_placeholder_text("Filter files");
-        auto* list = Gtk::make_managed<Gtk::ListBox>();
-        list->set_selection_mode(Gtk::SelectionMode::NONE);
-        list->set_activate_on_single_click(true);
-        list->add_css_class("navigation-sidebar");
-        for (const std::string& path : *paths) {
-            auto* row = Gtk::make_managed<Gtk::Label>(path);
-            row->set_xalign(0);
-            row->set_ellipsize(Pango::EllipsizeMode::START);
-            row->add_css_class("monospace");
-            list->append(*row);
-        }
-        list->set_filter_func([search, paths](Gtk::ListBoxRow* row) {
-            const std::string needle = to_lower(search->get_text());
-            const int index = row->get_index();
-            return needle.empty() || (index >= 0 && static_cast<size_t>(index) < paths->size() && to_lower((*paths)[static_cast<size_t>(index)]).find(needle) != std::string::npos);
-        });
-        search->signal_search_changed().connect([list] { list->invalidate_filter(); });
-        list->signal_row_activated().connect([this, paths](Gtk::ListBoxRow* row) {
-            const int index = row->get_index();
-            if (index < 0 || static_cast<size_t>(index) >= paths->size()) return;
-            file_open_ = (*paths)[static_cast<size_t>(index)];
-            file_line_ = 1;
-            file_preview_ = false;
-            file_finding_ = false;
-            // Rebuilding the panel removes this list, so it happens after the click is over.
-            Glib::signal_idle().connect_once([this] { refresh_changes(); });
-        });
-        changes_.append(*search);
-        if (paths->empty()) changes_.append(*dim_label("This project has no files yet."));
-        changes_.append(*list);
-        if (clipped) changes_.append(*dim_label("The first 2,000 files are listed."));
+        changes_.append(files_rows_);
+        fill_file_rows(true);
         return;
     }
 

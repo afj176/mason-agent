@@ -65,6 +65,7 @@
 #include "models_view.hpp"
 #include "model_test.hpp"
 #include "downloads.hpp"
+#include "file_mentions.hpp"
 
 using namespace mason;
 
@@ -8126,6 +8127,83 @@ static void test_step_out() {
     CHECK(std::string(model_words::kNoModelTitle) == "Choose a model first" && std::string(model_words::kNoModel) == "This session has no model to run. Add or start one in Models, then send again.");
 }
 
+// Files access, option C: the same rules as Windows CodeFileMentions (Typing, Insert, Find, Suggest, Tree, Attach, Marks).
+static void test_file_mentions() {
+    namespace fm = file_mentions;
+    CHECK(std::string(fm::kFilterHint) == "Filter files (Ctrl+P)" && std::string(fm::kButtonTip) == "Browse the project's files (Ctrl+Shift+E)" && fm::kReferenceLimit == 6);
+
+    // Typing: the partial after an @ the caret is in; not inside a word (an email address), not after a space.
+    CHECK(fm::typing("see @src/ap", 11) == std::optional<std::string>("src/ap"));
+    CHECK(fm::typing("see @src/ap", 7) == std::optional<std::string>("sr"));
+    CHECK(fm::typing("@", 1) == std::optional<std::string>(""));
+    CHECK(!fm::typing("mail a@b.c", 10));
+    CHECK(!fm::typing("@app.js done", 12));
+    CHECK(!fm::typing("hi @x", 2));
+    CHECK(!fm::typing("", 0) && !fm::typing("plain words", 50));
+
+    // Insert: the partial becomes @path and a space, a path with spaces in quotes; the caret lands after it.
+    CHECK(fm::insert("see @ap", 7, "src/app.js") == std::make_pair(std::string("see @src/app.js "), size_t(16)));
+    CHECK(fm::insert("see @ap more", 7, "src/app.js") == std::make_pair(std::string("see @src/app.js more"), size_t(16)));
+    CHECK(fm::insert("@my", 3, "docs/my file.md") == std::make_pair(std::string("@\"docs/my file.md\" "), size_t(19)));
+    CHECK(fm::insert("hi ", 3, "a.js") == std::make_pair(std::string("hi @a.js "), size_t(9)));
+    CHECK(fm::insert("@ap.x tail", 3, "app.js") == std::make_pair(std::string("@app.js tail"), size_t(8)));
+
+    // Find: @path and @"path with spaces", case-insensitive when not exact, trailing punctuation dropped, no repeats.
+    const std::vector<std::string> files = {"src/app.js", "README.md", "docs/my file.md", "index.html"};
+    CHECK(fm::find("look at @src/app.js, then @readme.md and @\"docs/my file.md\". Also mail@index.html and @src/app.js again", files) ==
+          std::vector<std::string>({"src/app.js", "README.md", "docs/my file.md"}));
+    CHECK(fm::find("@./src\\app.js", files) == std::vector<std::string>({"src/app.js"}));
+    CHECK(fm::find("@missing.js @ @\"unclosed", files).empty());
+    CHECK(fm::find("(@index.html)", files).empty());
+    CHECK(fm::find("open @index.html)", files) == std::vector<std::string>({"index.html"}));
+
+    // Suggest: name starts with it, then name contains it, then path contains it, then the letters in order;
+    // shorter paths first within each.
+    const std::vector<std::string> project = {"src/app.js", "src/lib/apply.ts", "app.css", "docs/map.md", "test/happy.js", "zebra.txt"};
+    CHECK(fm::suggest("app", project) == std::vector<std::string>({"app.css", "src/app.js", "src/lib/apply.ts", "test/happy.js"}));
+    CHECK(fm::suggest("APP", project) == fm::suggest("app", project));
+    CHECK(fm::suggest("app", project, 2) == std::vector<std::string>({"app.css", "src/app.js"}));
+    CHECK(fm::suggest("sapp", project) == std::vector<std::string>({"src/app.js", "test/happy.js", "src/lib/apply.ts"}));
+    CHECK(fm::suggest("src\\app", project) == std::vector<std::string>({"src/app.js", "src/lib/apply.ts"}));
+    CHECK(fm::suggest("  ", project, 3) == std::vector<std::string>({"app.css", "zebra.txt", "src/app.js"}));
+    CHECK(fm::suggest("qqq", project).empty());
+
+    // Tree: folders before files at each level, then by name; folders end in /, changed files carry their mark.
+    fm::Marks marks;
+    marks["src/app.js"] = "M";
+    marks["readme.md"] = "A";
+    const std::vector<fm::TreeRow> rows = fm::tree({"src/app.js", "README.md", "src/lib/b.ts", "docs/a.md", "src/a.css"}, marks);
+    std::vector<std::string> shown;
+    for (const fm::TreeRow& row : rows) shown.push_back(std::to_string(row.depth) + "|" + row.name + "|" + (row.folder ? "F" : "f") + "|" + row.mark);
+    CHECK(shown == std::vector<std::string>({"0|docs/|F|", "1|a.md|f|", "0|src/|F|", "1|lib/|F|", "2|b.ts|f|", "1|a.css|f|", "1|app.js|f|M", "0|README.md|f|A"}));
+    CHECK(fm::tree({}, marks).empty());
+
+    // Attach: the named files join the references once each, up to six; the request is not changed.
+    Session session;
+    CHECK(fm::attach(session, "fix @src/app.js and @README.md", files) == std::vector<std::string>({"src/app.js", "README.md"}));
+    CHECK(fm::attach(session, "again @src/app.js", files).empty() && session.references.size() == 2);
+    session.references = {"1", "2", "3", "4", "5", "6"};
+    CHECK(fm::attach(session, "@index.html", files).empty() && session.references.size() == 6);
+    session.references = {"src/app.js"};
+    Session reread = session_from_json(to_json(session));
+    CHECK(reread.references == std::vector<std::string>({"src/app.js"}));
+    CHECK(!to_json(Session{}).contains("references"));
+
+    // Marks: A when the latest request that changed a file created it, M otherwise; undone requests and undone files left out.
+    Session changed;
+    Turn first, second, dropped;
+    first.changes = {FileChange{"a.js", std::nullopt, "x"}, FileChange{"b.js", std::string("old"), "new"}};
+    second.changes = {FileChange{"a.js", std::string("x"), "y"}, FileChange{"d.js", std::nullopt, "d"}};
+    dropped.changes = {FileChange{"c.js", std::nullopt, "c"}};
+    dropped.undone = true;
+    changed.turns = {first, second, dropped};
+    const fm::Marks all = fm::marks(changed);
+    CHECK(all.size() == 3 && all.at("a.js") == "M" && all.at("b.js") == "M" && all.at("d.js") == "A" && !all.count("c.js"));
+    CHECK(all.count("A.JS") == 1);
+    const fm::Marks kept = fm::marks(changed, {"b.js"});
+    CHECK(kept.size() == 2 && !kept.count("b.js"));
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -8136,7 +8214,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

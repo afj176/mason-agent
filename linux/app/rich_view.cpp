@@ -120,7 +120,10 @@ Gtk::Label* table_words(const std::string& text, const char* css, bool number, b
     auto* label = words("", css);
     // A header reads as one plain name in the header's own weight: its words without Markdown markers.
     if (header) label->set_text(visuals::plain_inline(text));
-    else label->set_markup(inline_markup(text));
+    else {
+        label->set_markup(inline_markup(text));
+        follow_file_links(*label);
+    }
     label->set_valign(Gtk::Align::START);
     if (number) {
         label->set_xalign(1);

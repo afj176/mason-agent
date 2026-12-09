@@ -245,6 +245,44 @@ void Controller::set_session_reasoning(const std::string& level) {
     notice.emit("Reasoning: " + (wanted.empty() ? std::string("the server's default") : wanted));
 }
 
+const std::vector<std::string>& Controller::project_files() {
+    const Session* current = session();
+    const std::string root = current ? current->workspace : "";
+    const auto now = std::chrono::steady_clock::now();
+    if (root != project_files_root_ || now - project_files_read_ > std::chrono::seconds(5)) {
+        project_files_root_ = root;
+        project_files_read_ = now;
+        project_files_.clear();
+        if (!root.empty()) {
+            try {
+                project_files_ = Workspace(root).files(".", 2000).paths;
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    return project_files_;
+}
+
+mason::file_mentions::Marks Controller::file_marks() {
+    const Session* current = session();
+    if (!current) return {};
+    std::vector<std::string> undone;
+    for (const mason::keep::File& file : changed_files()) {
+        if (file.state == "undone") undone.push_back(file.path);
+    }
+    return mason::file_mentions::marks(*current, undone);
+}
+
+void Controller::remove_reference(const std::string& path) {
+    const Session* current = session();
+    if (!current || !store_ || running) return;
+    Session updated = *current;
+    const auto found = std::find(updated.references.begin(), updated.references.end(), path);
+    if (found == updated.references.end()) return;
+    updated.references.erase(found);
+    keep(updated);
+}
+
 void Controller::fork_into_worktree(const std::string& name) {
     const Session* current = session();
     if (!current || !store_ || running) return;
@@ -774,6 +812,13 @@ void Controller::send(const std::string& text) {
     live_progress = RunProgress{};
     // Show the request at once; the engine's copy replaces it when the run ends.
     Session working = *current;
+    // Files named as @path join the session's references, so the model gets their contents (at most six).
+    if (!mason::file_mentions::attach(working, input, project_files()).empty()) {
+        try {
+            store_->save(working);
+        } catch (const std::exception&) {
+        }
+    }
     {
         Session shown = working;
         Turn turn;

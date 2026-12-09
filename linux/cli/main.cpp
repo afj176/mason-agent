@@ -47,6 +47,7 @@
 #include "live.hpp"
 #include "models_view.hpp"
 #include "model_test.hpp"
+#include "file_mentions.hpp"
 
 using namespace mason;
 using term::paint;
@@ -740,6 +741,15 @@ private:
             term::line(paint(term::yellow, "  " + endpoint_name + " is not answering at " + endpoint->url + ". Start it again or choose another with /model."));
             return;
         }
+        // Files named as @path join the session's references, so the model gets their contents (at most six).
+        if (input.find('@') != std::string::npos) {
+            try {
+                const std::vector<std::string> added = file_mentions::attach(session_, input, workspace_.files(".", 2000).paths);
+                for (const std::string& path : added) term::line(paint(term::dim, "  Attached @" + path));
+                if (!added.empty()) store_.save(session_);
+            } catch (const std::exception&) {
+            }
+        }
         OpenAIClient model(*endpoint);
         // The Thinking choice from Models › In use (or /thinking), kept per model, the same as the app.
         Agent::apply_thinking(models_view::thinking_for(models_view::thinking_choice_for(*endpoint, model_in_use(), store_.home()), session_.permission, session_.ask_only), model);
@@ -1193,6 +1203,7 @@ private:
         if (name == "/status") { status(); return true; }
         if (name == "/theme") { theme_command(rest); return true; }
         if (name == "/diff") { diff(rest); return true; }
+        if (name == "/files" || name == "/file") { files_command(rest); return true; }
         if (name == "/changes") {
             // Review changes when done, the commit switch, and keeping or undoing what it changed (docs/design/access.md).
             const std::string said = keep::command(rest, session_, store_.home());
@@ -1480,6 +1491,8 @@ private:
             {"/ask · /build", "Older words: /ask picks Plan; /build leaves Plan for the level it had (Ask before changes if none)"},
             {"/permission read|review|edits|auto", "Older words for /access plan|ask|edits|auto (also /read, /review, /edits, /auto)"},
             {"/diff [path]", "Show what this session changed"},
+            {"/files [text]", "The project's files as a tree, or the ones matching text; @path in a request attaches one"},
+            {"/files show PATH|N [line]", "Print a file with line numbers"},
             {"/undo · /redo", "Put back, or reapply, everything the latest request changed"},
             {"/changes review|keep", "Review changes when done, or keep them automatically (every run can still be undone)"},
             {"/changes commit on|off", "Also commit after each run"},
@@ -1753,6 +1766,117 @@ private:
         if (session_.prompt_tokens > 0) row("Context", std::to_string(session_.prompt_tokens) + " tokens in the last request");
         if (session_.compactions > 0) row("Compacted", std::to_string(session_.compactions) + (session_.compactions == 1 ? " time; " : " times; ") + std::to_string(session_.archived.size()) + " messages archived");
         row("Stored in", store_.folder().string());
+    }
+
+    // ---- /files: the project's files, the ones matching text, and one file with line numbers ----------------------
+
+    /// The latest numbered list from /files TEXT, for /files show N.
+    std::vector<std::string> last_files_;
+
+    file_mentions::Marks file_marks() {
+        std::vector<std::string> undone;
+        try {
+            for (const keep::File& file : keep::files(session_, store_.home())) {
+                if (file.state == "undone") undone.push_back(file.path);
+            }
+        } catch (const std::exception&) {
+        }
+        return file_mentions::marks(session_, undone);
+    }
+
+    void files_command(const std::string& rest) {
+        const std::vector<std::string> files = workspace_.files(".", 2000).paths;
+        const file_mentions::Marks marks = file_marks();
+        const auto marked = [&](const std::string& path) {
+            const auto found = marks.find(path);
+            return found == marks.end() ? std::string() : paint(term::yellow, found->second) + " ";
+        };
+        const std::vector<std::string> words = split(rest, ' ', false);
+        if (!words.empty() && to_lower(words[0]) == "show") {
+            show_file(std::vector<std::string>(words.begin() + 1, words.end()));
+            return;
+        }
+        if (rest.empty()) {
+            const std::vector<file_mentions::TreeRow> rows = file_mentions::tree(files, marks);
+            const std::string folder = fs::path(workspace_.root()).filename().string();
+            term::line(paint(term::dim, "  " + std::to_string(files.size()) + (files.size() == 1 ? " file in " : " files in ") + folder));
+            const size_t shown = std::min<size_t>(rows.size(), 200);
+            for (size_t i = 0; i < shown; i++) {
+                const file_mentions::TreeRow& row = rows[i];
+                const std::string mark = row.mark.empty() ? "" : paint(term::yellow, row.mark) + " ";
+                term::line("  " + std::string(static_cast<size_t>(row.depth) * 2, ' ') + mark + (row.folder ? paint(term::dim, row.name) : row.name));
+            }
+            if (rows.size() > shown) term::line(paint(term::dim, "  … " + std::to_string(rows.size() - shown) + " more. /files TEXT finds a file."));
+            return;
+        }
+        const std::vector<std::string> found = file_mentions::suggest(rest, files, 20);
+        if (found.empty()) {
+            term::line(paint(term::dim, "  No file matches " + rest + "."));
+            return;
+        }
+        last_files_ = found;
+        for (size_t i = 0; i < found.size(); i++) term::line(term::left_pad(std::to_string(i + 1), 3) + "  " + marked(found[i]) + found[i]);
+    }
+
+    /// /files show PATH|N [LINE]: 200 lines from LINE, with dim line numbers.
+    void show_file(std::vector<std::string> words) {
+        if (words.empty()) {
+            term::line(paint(term::dim, "  Use /files show PATH or /files show N (a number from /files TEXT), and a line to start at."));
+            return;
+        }
+        const auto number = [](const std::string& text) { return !text.empty() && text.size() <= 9 && std::all_of(text.begin(), text.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }); };
+        int from = 1;
+        if (words.size() > 1 && number(words.back())) {
+            from = std::max(1, std::atoi(words.back().c_str()));
+            words.pop_back();
+        }
+        std::string path = join(words, " ");
+        if (path.size() >= 2 && path.front() == '"' && path.back() == '"') path = path.substr(1, path.size() - 2);
+        if (number(path) && !workspace_.exists(path)) {
+            const size_t index = static_cast<size_t>(std::atoi(path.c_str()));
+            if (index < 1 || index > last_files_.size()) {
+                term::line(paint(term::yellow, "  There is no file " + path + " in the last list.") + paint(term::dim, " /files TEXT numbers the files that match."));
+                return;
+            }
+            path = last_files_[index - 1];
+        }
+        if (starts_with(path, "@")) path = path.substr(1);
+        std::string content;
+        try {
+            const fs::path full = workspace_.resolve(path);
+            std::error_code failure;
+            if (fs::is_regular_file(full, failure) && fs::file_size(full, failure) > Workspace::kMaxFileBytes) {
+                term::line(paint(term::yellow, "  " + path + " is too large to print (over 2 MiB)."));
+                return;
+            }
+            const std::optional<std::string> bytes = workspace_.data(path);
+            if (bytes && fs::is_regular_file(full, failure) && (!is_valid_utf8(*bytes) || bytes->find('\0') != std::string::npos)) {
+                term::line(paint(term::yellow, "  " + path + " is a binary file, so it is not printed."));
+                return;
+            }
+            content = workspace_.read(path);
+        } catch (const std::exception& error) {
+            term::line(paint(term::yellow, std::string("  ") + error.what()));
+            return;
+        }
+        std::vector<std::string> lines = split(content, '\n');
+        if (!lines.empty() && lines.back().empty()) lines.pop_back();
+        if (lines.empty()) {
+            term::line(paint(term::dim, "  " + path + " is empty."));
+            return;
+        }
+        const size_t total = lines.size();
+        const size_t first = std::min<size_t>(static_cast<size_t>(from), total);
+        const size_t last = std::min(total, first + 199);
+        for (size_t i = first; i <= last; i++) {
+            std::string text = replace_all(lines[i - 1], "\t", "    ");
+            if (!text.empty() && text.back() == '\r') text.pop_back();
+            term::line(paint(term::dim, term::left_pad(std::to_string(i), 5)) + "  " + text);
+        }
+        if (last < total) {
+            const std::string shown_path = path.find(' ') != std::string::npos ? "\"" + path + "\"" : path;
+            term::line(paint(term::dim, "  … lines " + std::to_string(first) + "–" + std::to_string(last) + " of " + std::to_string(total) + ". /files show " + shown_path + " " + std::to_string(last + 1) + " for more."));
+        }
     }
 
     void diff(const std::string& filter) {
