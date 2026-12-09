@@ -137,6 +137,10 @@ final class FileMentionsTests: XCTestCase {
         let opened = FileMentions.opened(URL(string: spaced)!)
         XCTAssertEqual(opened?.path, "docs/my notes.md")
         XCTAssertEqual(opened?.line, 3)
+        // Apple's Foundation can return the # encoded; the line must still come back.
+        let encodedHash = FileMentions.opened(URL(string: "mason-file:docs/my%20notes.md%23L3")!)
+        XCTAssertEqual(encodedHash?.path, "docs/my notes.md")
+        XCTAssertEqual(encodedHash?.line, 3)
         XCTAssertNil(FileMentions.opened(URL(string: "https://example.com")!))
     }
 }

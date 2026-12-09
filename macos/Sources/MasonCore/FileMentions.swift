@@ -219,10 +219,14 @@ public enum FileMentions {
     /// The file and line a mason-file link points at.
     public static func opened(_ url: URL) -> (path: String, line: Int)? {
         guard url.scheme == linkScheme else { return nil }
-        var rest = String(url.absoluteString.dropFirst(linkScheme.count + 1))
+        // Apple's URL may hand the # back encoded as %23, so decode first and then read a trailing #L and digits.
+        let raw = String(url.absoluteString.dropFirst(linkScheme.count + 1))
+        guard var path = raw.removingPercentEncoding else { return nil }
         var line = 1
-        if let hash = rest.range(of: "#L") { line = Int(rest[hash.upperBound...]) ?? 1; rest = String(rest[..<hash.lowerBound]) }
-        guard let path = rest.removingPercentEncoding, !path.isEmpty else { return nil }
+        if let hash = path.range(of: "#L", options: .backwards), let number = Int(path[hash.upperBound...]), number > 0 {
+            line = number; path = String(path[..<hash.lowerBound])
+        }
+        guard !path.isEmpty else { return nil }
         return (path, line)
     }
 
