@@ -244,6 +244,14 @@ private:
     std::string header_shown_;
     void refresh_header();
     void rename_session();
+    /// The ⋯ menu's More: pick a request to fork before, and fork into a sibling Git worktree.
+    void choose_fork();
+    void choose_worktree_fork();
+    /// "Choose a model first", with Open Models (model_words), when a send finds no model to run.
+    void show_no_model();
+    bool no_model_open_ = false;
+    /// ⋯ › More › Reasoning: a radio whose state is the session's level ("default" for the server's own).
+    Glib::RefPtr<Gio::SimpleAction> reasoning_action_;
     /// The thread and request box columns: 720 px, 520 px while the side panel is open.
     GtkWidget* thread_clamp_ = nullptr;
     GtkWidget* composer_clamp_ = nullptr;

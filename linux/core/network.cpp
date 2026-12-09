@@ -146,19 +146,60 @@ bool is_public(std::vector<uint8_t> b) {
 
 namespace network_settings {
 
+const char* const kHelp = "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off";
+
 std::string mode(const fs::path& home) {
     std::error_code failure;
-    if (!fs::exists(home / "network.json", failure)) return "";
-    const json value = json::parse(read_file(home / "network.json"), nullptr, false);
-    const std::string saved = value.is_object() ? value.value("mode", "") : "";
-    return saved == "ask" ? "ask" : saved == "offline" ? "off" : "";
+    if (!fs::exists(home / "network.json", failure)) return "ask";
+    try {
+        const json value = json::parse(read_file(home / "network.json"), nullptr, false);
+        const json saved = value.is_object() && value.contains("mode") ? value["mode"] : json();
+        const std::string word = saved.is_string() ? saved.get<std::string>() : "";
+        return word == "offline" ? "off" : word == "web" ? "web" : "ask";
+    } catch (const std::exception&) {
+        return "ask";
+    }
+}
+
+std::string mode(const Session& session, const fs::path& home) {
+    // "default" is what the access picker saved for web only before 2.19.
+    if (session.network == "ask" || session.network == "off" || session.network == "web") return session.network;
+    if (session.network == "default") return "web";
+    return home.empty() ? "ask" : mode(home);
+}
+
+const std::array<const char*, 3>& modes() {
+    static const std::array<const char*, 3> list = {"ask", "web", "off"};
+    return list;
+}
+
+const std::array<const char*, 3>& labels() {
+    static const std::array<const char*, 3> list = {"Default: commands and web ask", "Web only: commands offline, web asks", "Off: no internet"};
+    return list;
+}
+
+std::string describe(const std::string& mode) {
+    if (mode == "ask") return "Commands in Auto and web_fetch/web_search ask before each new host.";
+    if (mode == "off") return "No internet: commands in Auto are offline and web_fetch/web_search are not offered.";
+    return "Web only: commands in Auto are offline; web_fetch/web_search ask before each new host.";
+}
+
+void set_computer(const fs::path& home, const std::string& mode) {
+    if (mode == "ask" || mode == "default") {
+        std::error_code ignored;
+        fs::remove(home / "network.json", ignored);
+        return;
+    }
+    if (mode != "web" && mode != "off") throw Error("Use ask, web, off or default.");
+    fs::create_directories(home);
+    write_file_atomic(home / "network.json", json{{"mode", mode == "web" ? "web" : "offline"}}.dump());
 }
 
 bool asks(const fs::path& home) { return mode(home) == "ask"; }
 
 bool web(const fs::path& home) { return mode(home) != "off"; }
 
-bool web(const Session& session, const fs::path& home) { return session.network.empty() ? web(home) : session.network != "off"; }
+bool web(const Session& session, const fs::path& home) { return mode(session, home) != "off"; }
 
 void forget(const fs::path& home, const std::string& workspace, const std::string& host) {
     ApprovalRules saved(home, workspace);
@@ -199,7 +240,7 @@ void forget_in_chat(const fs::path& home, const std::string& host) {
     save_chat_hosts(home, hosts);
 }
 
-bool asks(const Session& session, const fs::path& home) { return session.network.empty() ? asks(home) : session.network == "ask"; }
+bool asks(const Session& session, const fs::path& home) { return mode(session, home) == "ask"; }
 
 std::set<std::string> always_allowed(const fs::path& home, const std::string& workspace) {
     std::set<std::string> hosts;
@@ -213,15 +254,23 @@ std::set<std::string> always_allowed(const fs::path& home, const std::string& wo
 std::string session_command(const std::string& rest, Session& session, const fs::path& home) {
     const std::vector<std::string> words = split(to_lower(trim(rest)), ' ', false);
     if (!words.empty()) {
-        if (words[0] == "ask" || words[0] == "off") session.network = words[0];
+        if (words[0] == "ask" || words[0] == "off" || words[0] == "web") session.network = words[0];
+        // default: this computer's setting, followed as it changes.
         else if (words[0] == "default") session.network.clear();
-        else if (words[0] == "computer") return command(words.size() > 1 ? words[1] : "", home);
-        else return "/network                 Internet for commands in Auto and for web_fetch/web_search in this session\n/network ask             Commands and the web tools ask before each host over HTTPS\n/network off             No internet: commands have no network and the web tools are not offered\n/network default         Follow the computer's setting\n/network computer ask    Change the computer's setting (or: computer off, computer default)";
+        else if (words[0] == "computer") return command(words.size() > 1 ? join(std::vector<std::string>(words.begin() + 1, words.end()), " ") : "", home);
+        else {
+            return std::string("/network                      ") + kHelp + "\n" +
+                   "/network ask                  Commands in Auto and web_fetch/web_search ask before each new host\n"
+                   "/network web                  Commands in Auto are offline; web_fetch/web_search ask before each new host\n"
+                   "/network off                  No internet: commands are offline and the web tools are not offered\n"
+                   "/network default              This computer's setting\n"
+                   "/network computer ask|web|off|default   The setting new sessions and Chat start with (default: ask)";
+        }
     }
-    const std::string source = session.network.empty() ? "the computer's setting" : "this session's own choice";
-    std::string said = asks(session, home) ? "Internet in this session: ask before each host (" + source + "). Sandboxed commands in Auto and web_fetch/web_search reach public hosts over HTTPS only after you allow each one. An answer lasts for that request; Always Allow keeps a host for this project."
-                     : web(session, home) ? "Internet in this session: the default (" + source + "). Sandboxed commands in Auto have no network; web_fetch and web_search ask before each host. /network ask lets commands ask too."
-                                          : "Internet in this session: off (" + source + "). Sandboxed commands have no network and the web tools are not offered.";
+    const std::string now = mode(session, home);
+    std::string said = "This session: " + describe(now);
+    if (now != "off") said += " An answer lasts for that request; Always keeps a host for this project.";
+    said += "\nThe computer's setting is " + mode(home) + ".";
     const std::set<std::string> allowed = always_allowed(home, session.workspace);
     if (!allowed.empty()) said += "\nAlways allowed in this project: " + join(std::vector<std::string>(allowed.begin(), allowed.end()), ", ");
     return said;
@@ -229,19 +278,16 @@ std::string session_command(const std::string& rest, Session& session, const fs:
 
 std::string command(const std::string& rest, const fs::path& home) {
     const std::string word = to_lower(trim(rest));
-    if (word == "ask" || word == "off") {
-        // Off is saved as such, so it is told apart from the default.
-        fs::create_directories(home);
-        write_file_atomic(home / "network.json", json{{"mode", word == "ask" ? "ask" : "offline"}}.dump());
-    } else if (word == "default") {
-        std::error_code ignored;
-        fs::remove(home / "network.json", ignored);
-    } else if (!word.empty()) {
-        return "/network          Internet for commands in Auto and for web_fetch/web_search\n/network ask      Commands and the web tools ask before each host over HTTPS; an answer lasts for that request\n/network off      No internet for commands or the web tools\n/network default  Commands have no network; the web tools ask before each host";
+    if (word == "ask" || word == "web" || word == "off" || word == "default") set_computer(home, word);
+    else if (!word.empty()) {
+        return "/network computer ask       New sessions: commands and web tools ask (the default). Chat: web tools ask\n"
+               "/network computer web       New sessions: commands offline, web tools ask. Chat: web tools ask\n"
+               "/network computer off       New sessions and Chat have no internet\n"
+               "/network computer default   Back to ask";
     }
-    if (asks(home)) return "Internet: ask before each host. Sandboxed commands in Auto and web_fetch/web_search reach a public host over HTTPS only after you allow it. Nothing else is reachable: not this computer, not your local network, not plain HTTP.";
-    if (web(home)) return "Internet: the default. Sandboxed commands in Auto have no network; web_fetch and web_search ask before each host. /network ask lets commands ask too; /network off turns both off.";
-    return "Internet: off. Sandboxed commands have no network and the web tools are not offered. /network ask lets both ask for a host over HTTPS.";
+    const std::string now = mode(home);
+    return "On this computer, new sessions start with: " + describe(now) + (now == "off" ? " Chat has no web tools." : " In Chat, web_fetch/web_search ask before each new host.") +
+           "\nOnly HTTPS to public hosts is reachable: not this computer, not your local network, not plain HTTP.";
 }
 
 }  // namespace network_settings

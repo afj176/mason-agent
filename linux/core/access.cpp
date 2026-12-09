@@ -93,12 +93,12 @@ std::string prompt_line(const Session& session) {
 int changes_index(const Session& session) { return static_cast<int>(level_of(session)); }
 
 int internet_index(const Session& session, const fs::path& home) {
-    const std::string mode = !session.network.empty() ? session.network : home.empty() ? "" : network_settings::mode(home);
+    const std::string mode = network_settings::mode(session, home);
     return mode == "off" ? 0 : mode == "ask" ? 2 : 1;
 }
 
 // "Web asks" is stored as the session's own choice, so it holds even when this computer's setting is Off or Ask (as on Windows and macOS).
-std::string network_value(int index) { return index == 0 ? "off" : index == 2 ? "ask" : "default"; }
+std::string network_value(int index) { return index == 0 ? "off" : index == 2 ? "ask" : "web"; }
 
 std::string label(const Session& session, const fs::path& home) {
     return std::string(choice(level_of(session)).short_label) + " · " + internet()[internet_index(session, home)].short_label;

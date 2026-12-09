@@ -2,6 +2,7 @@
 
 #include "rich_view.hpp"
 #include "window.hpp"
+#include "step_out.hpp"
 
 #include <cctype>
 
@@ -324,6 +325,9 @@ LiveView::Row LiveView::make(const live::Item& item) {
             row.body->add_css_class("caption");
         }
         row.expander->set_child(*row.body);
+        // The model's thinking is in front: open from the start, live and finished (Codex and Claude show it in the
+        // conversation). Clicking its header folds it.
+        if (item.kind == live::ItemKind::Thinking) row.expander->set_expanded(true);
         row.root = row.expander;
     } else {
         row.root = header;
@@ -337,7 +341,7 @@ void LiveView::times(Row& row, const live::Item& item) {
     const int seconds = item.seconds();
     std::string shown;
     if (item.kind == live::ItemKind::Thinking) {
-        row.label->set_text(item.running() ? "Thinking · " + live::elapsed(seconds) : "Thought for " + live::elapsed(std::max(1, seconds)));
+        row.label->set_text(item.running() ? "Thinking · " + live::elapsed(seconds) : item.replayed ? std::string(reasoning::kCaption) : "Thought for " + live::elapsed(std::max(1, seconds)));
     } else if (item.running() || seconds > 0) {
         shown = "· " + live::elapsed(seconds);
     }

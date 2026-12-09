@@ -16,11 +16,13 @@
 #include "access.hpp"
 #include "updates.hpp"
 #include "model_test.hpp"
+#include "step_out.hpp"
 
 #include <gio/gio.h>
 #include <set>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 
 namespace mason::app {
@@ -225,6 +227,55 @@ void Controller::fork_session(const std::string& turn_id, bool restore_files) {
         forked_request = made.request;
         if (restore_files) restored_at = std::chrono::steady_clock::now();
         notice.emit(made.session.detail);
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
+    changed.emit();
+}
+
+void Controller::set_session_reasoning(const std::string& level) {
+    const Session* current = session();
+    if (!current || !store_ || running) return;
+    const std::string wanted = level == "default" ? "" : level;
+    if (wanted != "" && wanted != "off" && wanted != "low" && wanted != "medium" && wanted != "high") return;
+    if (current->reasoning == wanted) return;
+    Session updated = *current;
+    updated.reasoning = wanted;
+    keep(updated);
+    notice.emit("Reasoning: " + (wanted.empty() ? std::string("the server's default") : wanted));
+}
+
+void Controller::fork_into_worktree(const std::string& name) {
+    const Session* current = session();
+    if (!current || !store_ || running) return;
+    try {
+        const std::string slug = trim(name);
+        if (slug.empty() || slug.size() > 49 || !std::isalnum(static_cast<unsigned char>(slug[0])) ||
+            std::any_of(slug.begin(), slug.end(), [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_'; })) {
+            throw Error("Use a short task name with letters, digits, hyphens or underscores.");
+        }
+        const Experiment made = experiments::fork(Workspace(current->workspace), slug, store_->home());
+        Session fork = store_->create(made.path, current->permission);
+        fork.ask_only = current->ask_only;
+        fork.network = current->network;
+        fork.reasoning = current->reasoning;
+        fork.messages = current->messages;
+        for (const Turn& turn : current->turns) {
+            if (turn.undone) continue;
+            Turn copied;
+            copied.request = turn.request;
+            copied.answer = turn.answer;
+            copied.started = turn.started;
+            copied.finished = turn.finished;
+            copied.notes = turn.notes;
+            copied.first_activity = 0;
+            fork.turns.push_back(std::move(copied));
+        }
+        fork.title = slug;
+        store_->save(fork);
+        replace(fork);
+        selection = fork.id;
+        notice.emit("Continuing in " + made.path + " on " + made.branch + ".");
     } catch (const std::exception& error) {
         notice.emit(error.what());
     }
@@ -701,7 +752,7 @@ void Controller::send(const std::string& text) {
         return;
     }
     if (!endpoint) {
-        notice.emit("No model is running. Open Models to start one, or start your own local server.");
+        no_model.emit();
         return;
     }
     // A background run's session can be continued here once it has finished, not while its worker still writes it.
@@ -952,7 +1003,7 @@ void Controller::send_chat(const std::string& text) {
         return;
     }
     if (!endpoint) {
-        notice.emit("No model is running. Open Models to start one, or start your own local server.");
+        no_model.emit();
         return;
     }
     if (chat_thread_.joinable()) chat_thread_.join();
@@ -1227,7 +1278,7 @@ void Controller::run_in_background(const std::string& text, const std::string& g
     const std::string input = trim(text);
     if (!current || !store_ || input.empty()) return;
     if (!endpoint) {
-        notice.emit("No model is running. Open Models to start one, or start your own local server.");
+        no_model.emit();
         return;
     }
     const fs::path home = store_->home();
@@ -1581,6 +1632,9 @@ void Controller::refresh_models(bool start_last_if_needed) {
             if (adopted) {
                 endpoint = adopted->endpoint;
                 endpoint_name = adopted->name.empty() ? adopted->endpoint.model : adopted->endpoint.model + " (" + adopted->name + ")";
+                // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
+                const bool recent = preferences.last_endpoint && *preferences.last_endpoint == adopted->endpoint;
+                notice.emit(model_words::picked(endpoint_name, recent ? model_words::kPickRecent : model_words::kPickRunning));
                 return;
             }
             endpoint.reset();

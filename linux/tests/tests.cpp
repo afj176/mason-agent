@@ -60,6 +60,7 @@
 #include "abilities.hpp"
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
+#include "step_out.hpp"
 #include "test_proof.hpp"
 #include "models_view.hpp"
 #include "model_test.hpp"
@@ -1725,14 +1726,20 @@ static void test_extra_tools() {
                                                                                      {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}) {
             CHECK(!network_policy::is_public(address));  // not on the public internet
         }
-        // By default commands have no network and the web tools ask; ask lets both ask; off (saved as such) is neither.
-        CHECK(network_settings::mode(box.home).empty() && !network_settings::asks(box.home) && network_settings::web(box.home));
-        CHECK(network_settings::command("", box.home).find("Sandboxed commands in Auto have no network; web_fetch and web_search ask before each host") != std::string::npos);
-        CHECK(network_settings::command("off", box.home).find("Internet: off") != std::string::npos && !network_settings::asks(box.home) && !network_settings::web(box.home));
+        // With nothing set, commands in Auto and the web tools both ask (since 2.19); web only keeps commands offline;
+        // off (saved as such) is neither.
+        CHECK(network_settings::mode(box.home) == "ask" && network_settings::asks(box.home) && network_settings::web(box.home));
+        CHECK(network_settings::command("", box.home).find("On this computer, new sessions start with: Commands in Auto and web_fetch/web_search ask before each new host.") != std::string::npos);
+        CHECK(network_settings::command("off", box.home).find("No internet: commands in Auto are offline") != std::string::npos && !network_settings::asks(box.home) && !network_settings::web(box.home));
         CHECK(network_settings::mode(box.home) == "off");
-        CHECK(network_settings::command("ask", box.home).find("ask before each host") != std::string::npos && network_settings::asks(box.home) && network_settings::web(box.home));
+        CHECK(network_settings::command("web", box.home).find("Web only: commands in Auto are offline; web_fetch/web_search ask before each new host.") != std::string::npos &&
+              !network_settings::asks(box.home) && network_settings::web(box.home) && network_settings::mode(box.home) == "web");
+        CHECK(read_file(box.home / "network.json").find("\"web\"") != std::string::npos);  // web only is saved as such
+        CHECK(network_settings::command("ask", box.home).find("ask before each new host") != std::string::npos && network_settings::asks(box.home) && !fs::exists(box.home / "network.json"));
+        network_settings::command("off", box.home);
         network_settings::command("default", box.home);
-        CHECK(network_settings::mode(box.home).empty() && !network_settings::asks(box.home) && network_settings::web(box.home));
+        CHECK(network_settings::mode(box.home) == "ask" && network_settings::asks(box.home) && network_settings::web(box.home));  // default is back to ask
+        CHECK(network_settings::command("everything", box.home).find("/network computer web") != std::string::npos);
 
         // A stand-in for a site: the project's page server on this computer. The test's resolver points names at it.
         box.write("index.html", "<h1>upstream</h1>");
@@ -2078,14 +2085,23 @@ static void test_extra_tools() {
         Sandbox box;
         SessionStore store(box.home);
         Session session = store.create(Workspace(box.project.string()).root(), Permission::Auto);
-        CHECK(!network_settings::asks(session, box.home));
-        CHECK(network_settings::session_command("ask", session, box.home).find("this session's own choice") != std::string::npos);
+        CHECK(network_settings::asks(session, box.home));  // with nothing set, commands in Auto ask before each new site
+        network_settings::command("web", box.home);
+        CHECK(!network_settings::asks(session, box.home));  // a session with no choice of its own follows the computer
+        CHECK(network_settings::session_command("ask", session, box.home).rfind("This session: Commands in Auto and web_fetch/web_search ask before each new host. An answer lasts for that request", 0) == 0);
         CHECK(network_settings::asks(session, box.home) && !network_settings::asks(box.home));  // one session asking does not change the computer's setting
+        CHECK(network_settings::session_command("", session, box.home).find("The computer's setting is web.") != std::string::npos);
+        network_settings::session_command("web", session, box.home);
+        CHECK(session.network == "web" && network_settings::session_command("", session, box.home).rfind("This session: Web only: commands in Auto are offline", 0) == 0);  // /network web says plainly what it means
         network_settings::session_command("computer ask", session, box.home);
         network_settings::session_command("off", session, box.home);
         CHECK(!network_settings::asks(session, box.home));  // a session can stay offline while the computer's setting asks
         network_settings::session_command("default", session, box.home);
-        CHECK(network_settings::asks(session, box.home));
+        CHECK(session.network.empty() && network_settings::asks(session, box.home));  // /network default takes the computer's setting
+        CHECK(network_settings::session_command("help", session, box.home).find("/network computer ask|web|off|default   The setting new sessions and Chat start with (default: ask)") != std::string::npos);
+        session.network = "default";  // what the access picker saved for web only before 2.19 still reads as web only
+        CHECK(network_settings::mode(session, box.home) == "web" && !network_settings::asks(session, box.home) && network_settings::web(session, box.home));
+        session.network.clear();
         store.save(session);
         ApprovalRules rules(box.home, session.workspace);
         rules.add("network", "registry.npmjs.org");
@@ -3584,10 +3600,12 @@ static void test_web() {
             }
             return false;
         };
-        // The default: sandboxed commands stay offline, but the web group is offered and asks per host.
-        CHECK(network_settings::mode(box.home).empty() && offers_web());
+        // The default: sandboxed commands and the web group both ask per host.
+        CHECK(network_settings::mode(box.home) == "ask" && offers_web());
+        // Web only: sandboxed commands stay offline, but the web group is offered and asks per host.
+        network_settings::command("web", box.home);
         Session automatic = store.create(workspace.root(), Permission::Auto);
-        CHECK(!network_settings::asks(automatic, box.home) && agent.relay_for(automatic) == nullptr);
+        CHECK(offers_web() && !network_settings::asks(automatic, box.home) && agent.relay_for(automatic) == nullptr);
         network_settings::command("off", box.home);
         CHECK(!offers_web());
         network_settings::session_command("ask", session, box.home);
@@ -4543,22 +4561,22 @@ static void test_access_and_tools() {
     const Workspace workspace(box.project.string());
     Session session = store.create(workspace.root(), Permission::Auto);
     // The level and Internet: the chip's label, and /access as text with the level first (docs/design/access.md).
-    CHECK(access_tools::label(session, box.home) == "Auto · Internet asks");
+    CHECK(access_tools::label(session, box.home) == "Auto · All ask");
     const std::string shown = access_tools::command("", session, box.home);
-    CHECK(shown.rfind("Auto · Internet asks\nEdits and runs commands in a sandbox limited to this project.\n", 0) == 0);
+    CHECK(shown.rfind("Auto · All ask\nEdits and runs commands in a sandbox limited to this project.\n", 0) == 0);
     CHECK(shown.find("\n  Level     ○ plan   ○ ask   ○ edits   ● auto\n") != std::string::npos);
-    CHECK(shown.find("\n  Internet  ○ off    ● web asks   ○ all ask\n") != std::string::npos);
+    CHECK(shown.find("\n  Internet  ○ off    ○ web asks   ● all ask\n") != std::string::npos);
     CHECK(shown.find("\n  Review changes when done: on · Also commit after each run: off\n") != std::string::npos);
     CHECK(shown.find("\n  Shell     " + shell::path() + "\n") != std::string::npos);
     CHECK(ends_with(shown, "\n/access plan|ask|edits|auto · /access internet off|web|all · /changes review|keep"));
     // Plan is ask-only and leaves the permission as it was; look is the old word for it.
-    CHECK(access_tools::command("plan", session, box.home) == "Plan · Internet asks\nReads and answers. Changes nothing, runs nothing.");
+    CHECK(access_tools::command("plan", session, box.home) == "Plan · All ask\nReads and answers. Changes nothing, runs nothing.");
     CHECK(session.ask_only && session.permission == Permission::Auto && access_tools::level_of(session) == access_tools::Level::Plan);
     access_tools::command("EDITS", session, box.home);
-    CHECK(!session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Edit files · Internet asks");
+    CHECK(!session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Edit files · All ask");
     access_tools::command("look", session, box.home);
-    CHECK(session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Plan · Internet asks");
-    CHECK(access_tools::command("ask", session, box.home) == "Ask before changes · Internet asks\nYou OK each edit and each command.");
+    CHECK(session.ask_only && session.permission == Permission::WorkspaceEdits && access_tools::label(session, box.home) == "Plan · All ask");
+    CHECK(access_tools::command("ask", session, box.home) == "Ask before changes · All ask\nYou OK each edit and each command.");
     CHECK(!session.ask_only && session.permission == Permission::ReviewEdits);
     CHECK_THROWS(access_tools::command("ask now", session, box.home));
     {
@@ -4661,7 +4679,7 @@ static void test_access_and_tools() {
     access_tools::command("internet all", session, box.home);
     CHECK(session.network == "ask" && access_tools::label(session, box.home) == "Ask before changes · All ask");
     access_tools::command("internet web", session, box.home);
-    CHECK(session.network == "default" && access_tools::internet_index(session, box.home) == 1);
+    CHECK(session.network == "web" && access_tools::internet_index(session, box.home) == 1);
     CHECK(network_settings::web(session, box.home) && !network_settings::asks(session, box.home));
     // The effective mode: the session's own choice, which holds over the computer's setting, or else the computer's.
     network_settings::command("off", box.home);
@@ -4741,7 +4759,7 @@ static void test_access_and_tools() {
     const access_tools::ToolsSaid connector = access_tools::tools_command("add Connector files /usr/bin/server --stdio", session, box.home);
     CHECK(connector.add == "connector" && connector.add_rest == "files /usr/bin/server --stdio" && connector.text.empty());
     CHECK_THROWS(access_tools::tools_command("add gadget", session, box.home));
-    CHECK(access_tools::status(session, box.home).rfind("Auto · Internet asks · Tools ", 0) == 0);
+    CHECK(access_tools::status(session, box.home).rfind("Auto · All ask · Tools ", 0) == 0);
 }
 
 static void test_update_notices() {
@@ -7956,6 +7974,158 @@ static void test_live_runs() {
     }
 }
 
+// Stepping out of the Auto sandbox for one command (step_out), the network default that asks, the model's thinking
+// kept with each reply, and the no-model words; the same checks as Windows (StepOutChecks).
+static void test_step_out() {
+    const auto quiet = [](const AgentEvent&) {};
+    Sandbox box;
+    SessionStore store(box.home);
+    const Workspace workspace(box.project.string());
+    box.write("README.md", "# Avixar\n");
+    const auto rejects = [](const std::string& arguments) {
+        try {
+            step_out::wanted(json::parse(arguments), Permission::Auto);
+            return false;
+        } catch (const Error&) {
+            return true;
+        }
+    };
+
+    // The two fields: together, with a short reason; outside Auto they change nothing.
+    CHECK(step_out::wanted(json::parse(R"({"outside_sandbox": true, "reason": "npm install needs the registry."})"), Permission::Auto));
+    CHECK(!step_out::wanted(json::parse(R"({"outside_sandbox": true, "reason": "npm install needs the registry."})"), Permission::ReviewEdits));
+    CHECK(!step_out::wanted(json::parse(R"({"outside_sandbox": false, "reason": ""})"), Permission::Auto));
+    CHECK(!step_out::asked(json::parse(R"({"command": "ls"})")) && step_out::asked(json::parse(R"({"reason": "why"})")));
+    CHECK(rejects(R"({"outside_sandbox": true, "reason": " "})") && rejects(R"({"outside_sandbox": true})") && rejects(R"({"reason": "why"})") &&
+          rejects(R"({"outside_sandbox": "yes", "reason": "why"})") && rejects(json{{"outside_sandbox", true}, {"reason", std::string(301, 'x')}}.dump()));
+    // A sandboxed failure keeps its JSON and adds the way out; plain output gets it on its own line.
+    const json hinted = json::parse(step_out::with_hint(json{{"ExitCode", 1}, {"Output", "npm ERR! network"}}.dump()));
+    CHECK(hinted["ExitCode"] == 1 && hinted["sandbox"].get<std::string>().find("outside_sandbox true") != std::string::npos);
+    CHECK(step_out::with_hint("exit 1\nnpm ERR!").rfind("exit 1\nnpm ERR!\nThis ran inside the Auto sandbox", 0) == 0);
+    CHECK(step_out::detail(" Needs the registry. ", "/work").rfind("Why: Needs the registry.\n\nWorking directory: /work\n\nThis one command runs outside the Auto sandbox, with your Linux account", 0) == 0);
+
+    // The tools offer the fields without requiring them.
+    {
+        Session session = store.create(workspace.root(), Permission::Auto);
+        std::vector<ToolSpec> offered = Agent::tools();
+        const std::vector<ToolSpec> extra = Agent::extra_tools(session, workspace, false, false, box.home);
+        offered.insert(offered.end(), extra.begin(), extra.end());
+        int seen = 0;
+        for (const ToolSpec& tool : offered) {
+            if (tool.name != "run_shell" && tool.name != "run_command") continue;
+            seen++;
+            const json& required = tool.parameters["required"];
+            CHECK(tool.parameters["properties"].contains("outside_sandbox") && tool.parameters["properties"]["reason"]["maxLength"] == 300);
+            CHECK(std::find(required.begin(), required.end(), "outside_sandbox") == required.end() && std::find(required.begin(), required.end(), "reason") == required.end());
+            CHECK(tool.description.find("outside_sandbox") != std::string::npos);
+        }
+        CHECK(seen == 2);
+    }
+
+    // In Auto the user is asked first; allowed, the one command runs outside the sandbox and says so. The instructions
+    // say to step out instead of giving up, and that a framework is a package, not a workload.
+    {
+        Session automatic = store.create(workspace.root(), Permission::Auto);
+        automatic.network = "off";
+        std::vector<ApprovalRequest> asked;
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "echo stepped-out"}, {"outside_sandbox", true}, {"reason", "The restore needs registry.npmjs.org."}}),
+                         call("run_command", {{"program", "sh"}, {"arguments", json::array({"-c", "echo command-out"})}, {"directory", "."}, {"outside_sandbox", true}, {"reason", "The compiler is refused."}}), say("Done.")};
+        Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, quiet);
+        agent.derives_checks = false;
+        agent.run(automatic, "Restore the packages.");
+        CHECK(asked.size() == 2);
+        if (asked.size() == 2) {
+            CHECK(starts_with(asked[0].title, step_out::kTitle) && asked[0].detail.rfind("Why: The restore needs registry.npmjs.org.", 0) == 0 && asked[0].subject == "echo stepped-out");
+            CHECK(starts_with(asked[1].title, step_out::kTitle) && asked[1].detail.rfind("Why: The compiler is refused.", 0) == 0);
+        }
+        CHECK(automatic.activities.size() >= 2);
+        if (automatic.activities.size() >= 2) {
+            CHECK(automatic.activities[0].state == "completed" && automatic.activities[0].result.find("stepped-out") != std::string::npos && starts_with(automatic.activities[0].subject, "Outside the sandbox · "));
+            CHECK(automatic.activities[1].state == "completed" && automatic.activities[1].result.find("command-out") != std::string::npos && starts_with(automatic.activities[1].subject, "Outside the sandbox · "));
+        }
+        CHECK(!model.seen.empty() && model.seen[0][0].content.find("outside_sandbox") != std::string::npos && model.seen[0][0].content.find("Microsoft.WindowsAppSDK") != std::string::npos &&
+              model.seen[0][0].content.find("never offer that as the way forward") != std::string::npos);
+    }
+
+    // Declined, nothing runs; a saved rule for the command answers the way it does for a reviewed command.
+    {
+        Session declined = store.create(workspace.root(), Permission::Auto);
+        declined.network = "off";
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "touch should-not-run"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Stopped.")};
+        Agent agent(store, model, [](const ApprovalRequest&) { return false; }, quiet);
+        agent.derives_checks = false;
+        agent.run(declined, "Restore the packages.");
+        CHECK(!declined.activities.empty() && declined.activities[0].state == "denied" && !fs::exists(box.project / "should-not-run"));
+
+        ApprovalRules(box.home, declined.workspace).add("run_shell", "echo ruled");
+        Session ruled = store.create(workspace.root(), Permission::Auto);
+        ruled.network = "off";
+        int questions = 0;
+        ScriptedModel again;
+        again.replies = {call("run_shell", {{"command", "echo ruled out"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Done.")};
+        Agent ruled_agent(store, again, [&](const ApprovalRequest&) { questions++; return false; }, quiet);
+        ruled_agent.derives_checks = false;
+        ruled_agent.run(ruled, "Restore the packages.");
+        CHECK(questions == 0 && !ruled.activities.empty() && ruled.activities[0].state == "completed" && ruled.activities[0].result.find("ruled out") != std::string::npos);
+    }
+
+    // Outside Auto the fields change nothing: the command is reviewed as usual.
+    {
+        Session reviewed = store.create(workspace.root(), Permission::ReviewEdits);
+        std::vector<ApprovalRequest> asked;
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "echo reviewed"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Done.")};
+        Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, quiet);
+        agent.derives_checks = false;
+        agent.run(reviewed, "Run it.");
+        CHECK(asked.size() == 1 && !asked.empty() && asked[0].title == "echo reviewed" && !reviewed.activities.empty() && !starts_with(reviewed.activities[0].subject, "Outside the sandbox"));
+    }
+
+    // A sandboxed command that fails (or a sandbox that refuses it) tells the model the way out.
+    {
+        Session automatic = store.create(workspace.root(), Permission::Auto);
+        automatic.network = "off";
+        ScriptedModel model;
+        model.replies = {call("run_shell", {{"command", "exit 3"}}), say("Failed.")};
+        Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
+        agent.derives_checks = false;
+        agent.run(automatic, "Run it.");
+        bool told = false;
+        for (const ChatMessage& message : automatic.messages) told = told || (message.role == "tool" && message.content.find("run the same command again with outside_sandbox true") != std::string::npos);
+        CHECK(told);
+    }
+
+    // The internet default: with nothing set, commands ask before each new site.
+    CHECK(network_settings::mode(box.home) == "ask" && network_settings::asks(store.create(workspace.root(), Permission::Auto), box.home));
+
+    // The model's thinking stays with its reply, trimmed, and shows open as "Thought" when drawn again.
+    {
+        Session thinking = store.create(workspace.root(), Permission::ReadOnly);
+        thinking.ask_only = true;
+        ScriptedModel model;
+        ModelReply reply = say("The README names the app.");
+        reply.reasoning = "  The user asks what the app is called; README.md says Avixar.  ";
+        model.replies = {reply};
+        Agent agent(store, model, [](const ApprovalRequest&) { return false; }, quiet);
+        agent.derives_checks = false;
+        agent.run(thinking, "What is the app called?");
+        const Turn& turn = thinking.turns.back();
+        const auto thought = std::find_if(turn.notes.begin(), turn.notes.end(), [](const TurnNote& note) { return note.kind == "thinking"; });
+        CHECK(thought != turn.notes.end() && thought->text == "The user asks what the app is called; README.md says Avixar.");
+        const live::Turn shown = live::replay(turn, {});
+        CHECK(!shown.items.empty() && shown.items.front().kind == live::ItemKind::Thinking && shown.items.front().replayed);
+    }
+    const std::string long_thought = std::string(reasoning::kLimit, 'a') + "the end";
+    CHECK(ends_with(reasoning::keep(long_thought), "the end") && utf8_length(reasoning::keep(long_thought)) == reasoning::kLimit + 1 && starts_with(reasoning::keep(long_thought), "…") && reasoning::keep("").empty());
+    CHECK(std::string(reasoning::kCaption) == "Thought");
+
+    // No model, or one Mason picked: said in words.
+    CHECK(model_words::picked("Qwen4", model_words::kPickRunning) == "Using Qwen4 · this session had no model, so Mason picked it because it is the model running now. Change it under ⋯ › More › Model.");
+    CHECK(std::string(model_words::kNoModelTitle) == "Choose a model first" && std::string(model_words::kNoModel) == "This session has no model to run. Add or start one in Models, then send again.");
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -7966,7 +8136,7 @@ int main(int argc, char** argv) {
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
-        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies},
+        {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out},
     };
     for (const auto& [name, function] : tests) {
         const int before = failures;

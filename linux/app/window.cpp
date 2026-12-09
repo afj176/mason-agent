@@ -6,6 +6,8 @@
 #include "network.hpp"
 #include "shell.hpp"
 #include "visuals.hpp"
+#include "step_out.hpp"
+#include "experiments.hpp"
 
 #include <array>
 
@@ -683,8 +685,10 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     gtk_accessible_update_property(GTK_ACCESSIBLE(header_more_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "More", -1);
     {
         auto menu = Gio::Menu::create();
-        // Rename · Notes · — · Show full step details · — · Session settings · Delete session (board S1). The session's
-        // other tools (plan, files, review, undo, compaction, export) stay one level down, under More.
+        // Rename · Notes · — · Show full step details · — · Session settings · Delete session (board S1). Under More, only
+        // what Codex and Claude Code also offer for a session (follow-codex-claude), as on Windows: background tasks,
+        // commit and pull request, the model and its reasoning, undo, fork and export. Mason's other pages and actions
+        // stay reachable from the command palette and the slash commands.
         auto first = Gio::Menu::create();
         first->append("Rename", "session.rename");
         first->append("Notes", "session.notes");
@@ -693,19 +697,24 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
         steps->append("Show full step details", "session.full-steps");
         menu->append_section(steps);
         auto more = Gio::Menu::create();
+        auto pages = Gio::Menu::create();
+        pages->append("Background tasks", "session.tasks");
+        pages->append("Commit & pull request", "session.delivery");
+        more->append_section(pages);
+        auto model = Gio::Menu::create();
+        model->append("Model", "session.model");
+        auto levels = Gio::Menu::create();
+        for (const auto& [label, level] : std::vector<std::pair<const char*, const char*>>{{"Server's default", "default"}, {"Off", "off"}, {"Low", "low"}, {"Medium", "medium"}, {"High", "high"}}) {
+            levels->append(label, std::string("session.reasoning::") + level);
+        }
+        model->append_submenu("Reasoning", levels);
+        more->append_section(model);
         auto work = Gio::Menu::create();
-        work->append("Plan", "session.plan");
-        work->append("Files", "session.files");
-        work->append("Ask Mason to review the changes", "session.review");
-        work->append("Undo the latest run", "session.undo");
-        work->append("Redo what was undone", "session.redo");
-        work->append("Compact conversation", "session.compact");
+        work->append("Undo last request", "session.undo");
+        work->append("Fork from a request…", "session.fork");
+        work->append("Fork into a worktree…", "session.worktree");
+        work->append("Export session…", "session.export");
         more->append_section(work);
-        auto files = Gio::Menu::create();
-        files->append("Export session…", "session.export");
-        files->append("Export a sanitized copy…", "session.sanitized");
-        files->append("Import a session into this project…", "session.import");
-        more->append_section(files);
         auto last = Gio::Menu::create();
         last->append_submenu("More", more);
         last->append("Session settings", "session.settings");
@@ -724,16 +733,28 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             Glib::signal_idle().connect_once([this, on] { set_full_steps(!on); });
         });
         actions->add_action(full);
-        actions->add_action("plan", later([this] { open_panel("plan"); }));
         actions->add_action("notes", later([this] { open_notes(true); }));
-        actions->add_action("files", later([this] { open_panel("files"); }));
-        actions->add_action("review", later([this] { controller_.review_changes(); }));
+        actions->add_action("tasks", later([this] {
+            adw_view_stack_set_visible_child_name(stack_, "settings");
+            settings_.show_section("background");
+        }));
+        actions->add_action("delivery", later([this] {
+            adw_view_stack_set_visible_child_name(stack_, "settings");
+            settings_.show_section("pull-request");
+        }));
+        actions->add_action("model", later([this] { show_center("models"); }));
+        // The session's reasoning level, the same choices as /reasoning; its state follows the session (refresh_header).
+        reasoning_action_ = Gio::SimpleAction::create_radio_string("reasoning", "default");
+        reasoning_action_->signal_activate().connect([this](const Glib::VariantBase& value) {
+            const std::string level = Glib::VariantBase::cast_dynamic<Glib::Variant<Glib::ustring>>(value).get();
+            reasoning_action_->change_state(value);
+            Glib::signal_idle().connect_once([this, level] { controller_.set_session_reasoning(level); });
+        });
+        actions->add_action(reasoning_action_);
         actions->add_action("undo", later([this] { controller_.undo(); }));
-        actions->add_action("redo", later([this] { controller_.undo(true); }));
-        actions->add_action("compact", later([this] { controller_.compact(); }));
+        actions->add_action("fork", later([this] { choose_fork(); }));
+        actions->add_action("worktree", later([this] { choose_worktree_fork(); }));
         actions->add_action("export", later([this] { if (const Session* s = controller_.session()) choose_export(s->id, s->title, false); }));
-        actions->add_action("sanitized", later([this] { if (const Session* s = controller_.session()) choose_export(s->id, s->title, true); }));
-        actions->add_action("import", later([this] { if (const Session* s = controller_.session()) choose_import(s->workspace); }));
         actions->add_action("settings", later([this] { show_center("settings"); }));
         actions->add_action("delete", later([this] { if (const Session* s = controller_.session()) controller_.remove_session(s->id); }));
         header_more_.set_menu_model(menu);
@@ -929,6 +950,8 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     adw_application_window_set_content(window_, GTK_WIDGET(toasts_));
 
     controller_.changed.connect([this] { refresh(); });
+    // With no model to run, say so in a dialog that leads to Models, not in a toast where it is easy to miss.
+    controller_.no_model.connect([this] { show_no_model(); });
     // The live turn: only its rows, at most once a frame (16 ms), whatever the stream's pace.
     controller_.stream_changed.connect([this] {
         if (frame_pending_) return;
@@ -1278,6 +1301,12 @@ void MainWindow::fill_project_list() {
 
 void MainWindow::refresh_header() {
     const Session* session = controller_.session();
+    if (reasoning_action_) {
+        const Glib::ustring level = session && !session->reasoning.empty() ? session->reasoning : "default";
+        Glib::ustring shown;
+        reasoning_action_->get_state(shown);
+        if (shown != level) reasoning_action_->change_state(level);
+    }
     int added = 0, files = 0;
     for (const keep::File& file : controller_.changed_files()) {
         if (file.state == "undone") continue;
@@ -1344,6 +1373,139 @@ void MainWindow::rename_session() {
     entry->grab_focus();
 }
 
+void MainWindow::choose_fork() {
+    const Session* session = controller_.session();
+    if (!session || controller_.running) return;
+    if (session->turns.empty()) {
+        controller_.notice.emit("There is no request to fork from yet.");
+        return;
+    }
+    // The latest request first, as on Windows.
+    std::vector<std::string> ids;
+    std::vector<Glib::ustring> names;
+    for (auto turn = session->turns.rbegin(); turn != session->turns.rend(); ++turn) {
+        const std::string text = replace_all(trim(turn->request), "\n", " ");
+        ids.push_back(turn->id);
+        names.push_back(utf8_length(text) > 80 ? utf8_prefix(text, 80) + "…" : text);
+    }
+    auto* dialog = new Gtk::Window();
+    dialog->set_transient_for(*Glib::wrap(GTK_WINDOW(window_), true));
+    dialog->set_modal(true);
+    dialog->set_title("Fork this session");
+    dialog->set_default_size(460, -1);
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
+    box->set_margin(16);
+    auto* words = Gtk::make_managed<Gtk::Label>("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.");
+    words->set_wrap(true);
+    words->set_xalign(0);
+    words->set_max_width_chars(52);
+    words->add_css_class("dim-label");
+    auto* heading = Gtk::make_managed<Gtk::Label>("Fork before");
+    heading->set_xalign(0);
+    auto* picker = Gtk::make_managed<Gtk::DropDown>(Gtk::StringList::create(names));
+    gtk_accessible_update_property(GTK_ACCESSIBLE(picker->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Fork before", -1);
+    auto* restore_row = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    auto* restore_words = Gtk::make_managed<Gtk::Label>("Also return the files to how they were before it");
+    restore_words->set_xalign(0);
+    restore_words->set_hexpand(true);
+    restore_words->set_wrap(true);
+    auto* restore = Gtk::make_managed<Gtk::Switch>();
+    restore->set_valign(Gtk::Align::CENTER);
+    restore_row->append(*restore_words);
+    restore_row->append(*restore);
+    auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    buttons->set_halign(Gtk::Align::END);
+    auto* cancel = Gtk::make_managed<Gtk::Button>("Cancel");
+    auto* fork = Gtk::make_managed<Gtk::Button>("Fork");
+    fork->add_css_class("suggested-action");
+    buttons->append(*cancel);
+    buttons->append(*fork);
+    for (Gtk::Widget* widget : std::vector<Gtk::Widget*>{words, heading, picker, restore_row, buttons}) box->append(*widget);
+    dialog->set_child(*box);
+    fork->signal_clicked().connect([this, dialog, picker, restore, ids] {
+        const guint chosen = picker->get_selected();
+        const bool files = restore->get_active();
+        dialog->close();
+        if (chosen >= ids.size()) return;
+        const std::string id = ids[chosen];
+        Glib::signal_idle().connect_once([this, id, files] { controller_.fork_session(id, files); });
+    });
+    cancel->signal_clicked().connect([dialog] { dialog->close(); });
+    dialog->signal_hide().connect([dialog] { Glib::signal_idle().connect_once([dialog] { delete dialog; }); });
+    dialog->present();
+}
+
+void MainWindow::choose_worktree_fork() {
+    const Session* session = controller_.session();
+    if (!session || controller_.running) return;
+    auto* dialog = new Gtk::Window();
+    dialog->set_transient_for(*Glib::wrap(GTK_WINDOW(window_), true));
+    dialog->set_modal(true);
+    dialog->set_title("Create a Git worktree");
+    dialog->set_default_size(420, -1);
+    auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 12);
+    box->set_margin(16);
+    auto* words = Gtk::make_managed<Gtk::Label>("Fork the current checkout, including pending file edits, and continue in a sibling worktree.");
+    words->set_wrap(true);
+    words->set_xalign(0);
+    words->set_max_width_chars(48);
+    words->add_css_class("dim-label");
+    auto* entry = Gtk::make_managed<Gtk::Entry>();
+    entry->set_placeholder_text("Task name");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(entry->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Task name", -1);
+    auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+    buttons->set_halign(Gtk::Align::END);
+    auto* cancel = Gtk::make_managed<Gtk::Button>("Cancel");
+    auto* create = Gtk::make_managed<Gtk::Button>("Create");
+    create->add_css_class("suggested-action");
+    buttons->append(*cancel);
+    buttons->append(*create);
+    box->append(*words);
+    box->append(*entry);
+    box->append(*buttons);
+    dialog->set_child(*box);
+    const auto done = [this, dialog, entry] {
+        const std::string name = entry->get_text();
+        dialog->close();
+        Glib::signal_idle().connect_once([this, name] { controller_.fork_into_worktree(name); });
+    };
+    entry->signal_activate().connect(done);
+    create->signal_clicked().connect(done);
+    cancel->signal_clicked().connect([dialog] { dialog->close(); });
+    dialog->signal_hide().connect([dialog] { Glib::signal_idle().connect_once([dialog] { delete dialog; }); });
+    dialog->present();
+    entry->grab_focus();
+}
+
+void MainWindow::show_no_model() {
+    if (no_model_open_) return;
+    no_model_open_ = true;
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* window = static_cast<MainWindow*>(data);
+        window->no_model_open_ = false;
+        if (std::string(response) == "models") window->show_center("models");
+    };
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(model_words::kNoModelTitle, model_words::kNoModel);
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "models", "Open Models");
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "models", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "models");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    g_signal_connect(dialog, "response", G_CALLBACK(respond), this);
+    adw_dialog_present(dialog, GTK_WIDGET(window_));
+#else
+    GtkWidget* dialog = adw_message_dialog_new(GTK_WINDOW(window_), model_words::kNoModelTitle, model_words::kNoModel);
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Cancel");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "models", "Open Models");
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "models", ADW_RESPONSE_SUGGESTED);
+    adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "models");
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    g_signal_connect(dialog, "response", G_CALLBACK(respond), this);
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
+}
+
 void MainWindow::open_panel(const std::string& panel) {
     // A panel saved as Moments (which is gone) opens on Changes.
     panel_ = keep::panel_from_saved(panel);
@@ -1408,7 +1570,7 @@ void MainWindow::refresh_sidebar() {
             dot->set_tooltip_text("Working");
             box->append(*dot);
         } else if (asks) {
-            auto* pill = Gtk::make_managed<Gtk::Label>("Asks");
+            auto* pill = Gtk::make_managed<Gtk::Label>("Needs you");
             pill->add_css_class("asks-pill");
             pill->set_valign(Gtk::Align::CENTER);
             pill->set_tooltip_text("Waiting on your answer");
@@ -1609,6 +1771,26 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         return box;
     }
     if (!activities.empty() || !turn.notes.empty()) box->append(*worked_line(turn, activities, false));
+    // The thinking that led to the reply stays in the conversation, open above it, headed "Thought" (as Codex and
+    // Claude show it, and Windows). Its header folds it.
+    for (const TurnNote& note : turn.notes) {
+        if (note.kind != "thinking" || note.at < turn.first_activity + activities.size() || trim(note.text).empty()) continue;
+        auto* thought = Gtk::make_managed<Gtk::Expander>();
+        auto* header = Gtk::make_managed<Gtk::Label>(reasoning::kCaption);
+        header->add_css_class("dim-label");
+        thought->set_label_widget(*header);
+        auto* words = Gtk::make_managed<Gtk::Label>(trim(note.text));
+        words->set_xalign(0);
+        words->set_wrap(true);
+        words->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        words->set_selectable(true);
+        words->add_css_class("dim-label");
+        thought->set_child(*words);
+        thought->set_expanded(true);
+        thought->add_css_class("thinking-row");
+        gtk_accessible_update_property(GTK_ACCESSIBLE(thought->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Thought. Fold or show the thinking", -1);
+        box->append(*thought);
+    }
     if (!turn.answer.empty()) {
         auto* answer = answer_widget(turn.answer);
         answer->add_css_class("answer");

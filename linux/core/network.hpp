@@ -5,6 +5,7 @@
 #include "session.hpp"
 #include "workspace.hpp"
 
+#include <array>
 #include <set>
 
 #include <cstdint>
@@ -22,12 +23,24 @@ std::string host(const std::string& value, int port);
 bool is_public(std::vector<uint8_t> address);
 }  // namespace network_policy
 
-/// Internet for sandboxed commands in Auto and for the web tools. Unset (the default): commands have no network and
-/// the web tools ask before each host. "ask": both ask before each host. "off" (saved as such): neither, and the web
-/// tools are not offered. Saved for this computer; a session can choose its own.
+/// Internet for sandboxed commands in Auto and for the web tools, the same as Windows (CodeNetworkSettings). Unset, the
+/// default since 2.19: commands in Auto and web_fetch/web_search both ask before each host, so a package restore asks
+/// instead of failing. "web" (saved as such): only the web tools ask and commands stay offline, the default before
+/// 2.19. "off" (saved as "offline"): neither, and the web tools are not offered. Saved for this computer; a session can
+/// choose its own ("ask", "web" or "off"; empty follows the computer, and an older "default" reads as web).
 namespace network_settings {
-/// "", "ask" or "off".
+extern const char* const kHelp;
+/// "ask", "web" or "off".
 std::string mode(const fs::path& home);
+/// This session's setting: its own choice when it has made one, otherwise the computer's.
+std::string mode(const Session& session, const fs::path& home);
+/// The settings in the order the app lists them, and their labels.
+const std::array<const char*, 3>& modes();
+const std::array<const char*, 3>& labels();
+/// What a setting means, in one plain sentence.
+std::string describe(const std::string& mode);
+/// Saves the computer's setting: ask or default removes it, web and off are saved.
+void set_computer(const fs::path& home, const std::string& mode);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
 /// Whether this session's commands ask: its own choice when it has made one, otherwise the computer's.
@@ -43,8 +56,8 @@ void forget(const fs::path& home, const std::string& workspace, const std::strin
 std::set<std::string> chat_hosts(const fs::path& home);
 void allow_in_chat(const fs::path& home, const std::string& host);
 void forget_in_chat(const fs::path& home, const std::string& host);
-/// /network in a session: ask and off choose for this session, default goes back to the computer's setting, and
-/// "computer ask" or "computer off" changes that setting.
+/// /network in a session: ask, web and off choose for this session, default goes back to the computer's setting, and
+/// "computer ask|web|off|default" changes that setting.
 std::string session_command(const std::string& rest, Session& session, const fs::path& home);
 /// The /network command for the computer's setting.
 std::string command(const std::string& rest, const fs::path& home);

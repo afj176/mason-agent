@@ -293,6 +293,8 @@ private:
     std::atomic<bool> timed_out_{false};
     /// Set by perform when the latest tool call failed on a path the project does not allow.
     bool last_invalid_path_ = false;
+    /// Set by run_command when the user allowed it to run outside the Auto sandbox (step_out), for its step's receipt.
+    bool stepped_out_ = false;
     /// Set by perform when it read a path such as "/workspace/app.js" as the project path it means: "given → relative".
     std::string last_corrected_;
 };
