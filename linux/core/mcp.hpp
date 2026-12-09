@@ -21,6 +21,8 @@ struct McpServer {
     /// may take, set per server.
     std::map<std::string, std::string> headers;
     double timeout_seconds = 20;
+    /// Mason's data folder the registration was read from: where an OAuth sign-in for it is kept. Not saved.
+    std::string token_home;
 
     bool is_program() const { return !executable.empty(); }
     /// How the server is reached, for display and approvals.
@@ -72,6 +74,11 @@ std::vector<std::string> importable(const std::string& project, const fs::path& 
 /// Registers the project's .mcp.json servers that are not registered yet, with no tools allowed until the user chooses.
 /// Returns what was done, for the user.
 std::string import_project(const std::string& project, const fs::path& home);
+/// Whether the user already let Mason start this stdio server, as it is registered now (name, program and arguments).
+/// HTTP servers need no such approval. A changed command needs it again.
+bool start_approved(const McpServer& server, const fs::path& home);
+/// Remembers that the user let Mason start this stdio server.
+void remember_start(const McpServer& server, const fs::path& home);
 /// Ends every stdio server kept running.
 void stop_all();
 

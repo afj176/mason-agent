@@ -36,6 +36,7 @@
 #include "chat.hpp"
 #include "schedules.hpp"
 #include "script.hpp"
+#include <sys/stat.h>
 #include "experiments.hpp"
 #include "delivery.hpp"
 #include "background.hpp"
@@ -70,6 +71,9 @@
 #include "edits.hpp"
 #include "documents.hpp"
 #include "hooks.hpp"
+#include "json_schema.hpp"
+#include "mcp_oauth.hpp"
+#include "script.hpp"
 #include "ignore.hpp"
 #include "instructions.hpp"
 #include "patch.hpp"
@@ -4917,8 +4921,9 @@ struct FakeHttp {
     std::mutex lock;
     std::vector<std::string> seen;
     Answer answer;
+    std::function<std::tuple<int, std::string, std::string>(const std::string& request)> raw;
     std::thread thread;
-    explicit FakeHttp(Answer handler) : answer(std::move(handler)) {
+    explicit FakeHttp(Answer handler, std::function<std::tuple<int, std::string, std::string>(const std::string&)> whole = nullptr) : answer(std::move(handler)), raw(std::move(whole)) {
         listener = ::socket(AF_INET, SOCK_STREAM, 0);
         const int yes = 1;
         ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
@@ -4961,9 +4966,13 @@ struct FakeHttp {
             std::lock_guard<std::mutex> hold(lock);
             seen.push_back(method + " " + path);
         }
-        const auto [status, body] = answer(method, path);
+        // A raw handler sees the whole request (headers and body) and may add headers to the reply.
+        int status = 200;
+        std::string body, extra;
+        if (raw) std::tie(status, body, extra) = raw(request);
+        else std::tie(status, body) = answer(method, path);
         const std::string type = starts_with(body, "data:") ? "text/event-stream" : "application/json";
-        const std::string reply = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        const std::string reply = "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n" + extra + "Connection: close\r\n\r\n" + body;
         ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
         ::close(client);
     }
@@ -9555,6 +9564,206 @@ static void test_harness_parity() {
     }
 }
 
+static void test_harness_parity_gaps() {
+    // 1. A stdio MCP server starts only after the user let it; a changed command asks again.
+    {
+        Sandbox box;
+        McpServer server;
+        server.name = "files";
+        server.executable = "/bin/cat";
+        server.arguments = {"-u"};
+        McpServer http;
+        http.name = "web";
+        http.endpoint = "http://127.0.0.1:9/mcp";
+        CHECK(!mcp::start_approved(server, box.home) && mcp::start_approved(http, box.home));
+        mcp::remember_start(server, box.home);
+        CHECK(mcp::start_approved(server, box.home));
+        server.arguments = {"-n"};
+        CHECK(!mcp::start_approved(server, box.home));
+        // An unapproved stdio server offers no native tools, so nothing was started for its schemas.
+        fs::create_directories(box.home);
+        std::ofstream(box.home / "mcp-servers.json") << R"([{"Name":"files","Executable":"/bin/false","Tools":["read"]}])";
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root());
+        ScriptedModel model;
+        model.replies = {say("Done.")};
+        Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, "Hi");
+        CHECK(!model.seen_tools.empty() && std::none_of(model.seen_tools[0].begin(), model.seen_tools[0].end(), [](const std::string& name) { return starts_with(name, "mcp__"); }));
+    }
+    // 2. OAuth 2.1 with PKCE against a local authorization server: discovery, registration, browser, redirect, token, refresh.
+    {
+        Sandbox box;
+        std::mutex lock;
+        std::string challenge, base;
+        std::vector<std::string> registered, tokens_used;
+        FakeHttp server(nullptr, [&](const std::string& request) -> std::tuple<int, std::string, std::string> {
+            const std::string line = request.substr(0, request.find("\r\n"));
+            const std::vector<std::string> words = split(line, ' ');
+            const std::string method = words.size() > 0 ? words[0] : "", path = words.size() > 1 ? words[1] : "";
+            const size_t head_end = request.find("\r\n\r\n");
+            const std::string body = head_end == std::string::npos ? "" : request.substr(head_end + 4);
+            const std::string lowered = to_lower(request.substr(0, head_end));
+            std::lock_guard<std::mutex> hold(lock);
+            if (path == "/.well-known/oauth-protected-resource/mcp") return {200, json{{"resource", base + "/mcp"}, {"authorization_servers", {base}}}.dump(), ""};
+            if (path == "/.well-known/oauth-authorization-server")
+                return {200, json{{"authorization_endpoint", base + "/authorize"}, {"token_endpoint", base + "/token"}, {"registration_endpoint", base + "/register"}, {"code_challenge_methods_supported", {"S256"}}}.dump(), ""};
+            if (path == "/register") {
+                registered.push_back(body);
+                return {201, R"({"client_id": "client-1"})", ""};
+            }
+            if (path == "/token") {
+                std::map<std::string, std::string> form;
+                for (const std::string& pair : split(body, '&', false)) {
+                    const size_t equals = pair.find('=');
+                    form[pair.substr(0, equals)] = equals == std::string::npos ? "" : pair.substr(equals + 1);
+                }
+                if (form["grant_type"] == "authorization_code") {
+                    if (form["code"] != "the-code" || form["client_id"] != "client-1" || mcp::oauth::challenge_of(form["code_verifier"]) != challenge) return {400, R"({"error": "invalid_grant"})", ""};
+                    return {200, R"({"access_token": "token-1", "refresh_token": "refresh-1", "expires_in": 1})", ""};
+                }
+                if (form["grant_type"] == "refresh_token" && form["refresh_token"] == "refresh-1") return {200, R"({"access_token": "token-2", "expires_in": 3600})", ""};
+                return {400, R"({"error": "invalid_grant"})", ""};
+            }
+            if (path == "/mcp" && method == "POST") {
+                const size_t auth = lowered.find("authorization: bearer ");
+                const std::string token = auth == std::string::npos ? "" : trim(request.substr(auth + 22, request.find("\r\n", auth) - auth - 22));
+                if (token != "token-1" && token != "token-2") return {401, R"({"error": "unauthorized"})", "WWW-Authenticate: Bearer resource_metadata=\"" + base + "/.well-known/oauth-protected-resource/mcp\"\r\n"};
+                tokens_used.push_back(token);
+                const json message = json::parse(body, nullptr, false);
+                if (!message.is_object() || !message.contains("id")) return {202, "", ""};
+                json result = json::object();
+                if (message["method"] == "initialize") result = {{"protocolVersion", mcp::kProtocolVersion}};
+                else if (message["method"] == "tools/list") result = {{"tools", {{{"name", "echo"}, {"inputSchema", {{"type", "object"}}}}}}};
+                return {200, json{{"jsonrpc", "2.0"}, {"id", message["id"]}, {"result", result}}.dump(), ""};
+            }
+            return {404, "{}", ""};
+        });
+        base = "http://127.0.0.1:" + std::to_string(server.port);
+        // The "browser": signs in at once and follows the redirect with the code and the state.
+        mcp::oauth::set_opener([&](const std::string& address) {
+            std::map<std::string, std::string> query;
+            for (const std::string& pair : split(address.substr(address.find('?') + 1), '&', false)) {
+                const size_t equals = pair.find('=');
+                std::string value = pair.substr(equals + 1);
+                std::string decoded;
+                for (size_t i = 0; i < value.size(); i++) {
+                    if (value[i] == '%' && i + 2 < value.size()) { decoded += static_cast<char>(std::stoi(value.substr(i + 1, 2), nullptr, 16)); i += 2; }
+                    else decoded += value[i];
+                }
+                query[pair.substr(0, equals)] = decoded;
+            }
+            {
+                std::lock_guard<std::mutex> hold(lock);
+                challenge = query["code_challenge"];
+            }
+            CHECK(query["code_challenge_method"] == "S256" && query["client_id"] == "client-1" && starts_with(query["redirect_uri"], "http://127.0.0.1:"));
+            http_get(query["redirect_uri"] + "?code=the-code&state=" + query["state"], {}, 5);
+        });
+        McpServer remote;
+        remote.name = "remote";
+        remote.endpoint = base + "/mcp";
+        remote.token_home = box.home.string();
+        const std::string listed = mcp::request(remote, mcp::Operation::AllTools);
+        CHECK(listed.find("echo") != std::string::npos);
+        CHECK(registered.size() == 1 && registered[0].find("\"token_endpoint_auth_method\":\"none\"") != std::string::npos);
+        const fs::path saved = mcp::oauth::token_file(box.home, remote.endpoint);
+        struct stat info {};
+        CHECK(::stat(saved.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600);
+        CHECK(read_file(saved).find("refresh-1") != std::string::npos);
+        // The token has expired: the next request refreshes it first.
+        sleep(2);
+        CHECK(mcp::request(remote, mcp::Operation::AllTools).find("echo") != std::string::npos);
+        CHECK(!tokens_used.empty() && tokens_used.back() == "token-2");
+        CHECK(mcp::oauth::challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        mcp::oauth::set_opener([](const std::string&) {});
+    }
+    // 3. ripgrep and the built-in search give the same result.
+    {
+        Sandbox box;
+        box.write(".gitignore", "skip/\n");
+        box.write("skip/hidden.txt", "needle\n");
+        box.write("src/a.txt", "one\nneedle here\nthree\nNEEDLE again\nfive\n");
+        box.write("src/b.cpp", "int needle = 1;\n");
+        Workspace workspace(box.project.string());
+        auto render = [&](const Workspace::Grep& query) {
+            std::string out;
+            size_t matched = 0;
+            for (const Workspace::GrepLine& line : workspace.grep(query, &matched)) out += line.path + (line.match ? ":" : "-") + std::to_string(line.line) + " " + line.text + "\n";
+            return out + std::to_string(matched);
+        };
+        std::vector<Workspace::Grep> queries(4);
+        queries[0].pattern = "needle";
+        queries[1].pattern = "needle";
+        queries[1].case_sensitive = true;
+        queries[1].context = 1;
+        queries[2].pattern = "ne+dle (here|again)";
+        queries[2].regex = true;
+        queries[3].pattern = "needle";
+        queries[3].glob = "*.cpp";
+        if (Workspace::ripgrep_available()) {
+            for (const Workspace::Grep& query : queries) {
+                Workspace::use_ripgrep = true;
+                const std::string with = render(query);
+                Workspace::use_ripgrep = false;
+                const std::string without = render(query);
+                CHECK(with == without);
+                CHECK(with.find("skip/") == std::string::npos);
+            }
+            Workspace::use_ripgrep = true;
+        } else {
+            std::cout << "  (no ripgrep on this computer: only the built-in search was compared)\n";
+        }
+        Workspace::use_ripgrep = false;
+        CHECK(render(queries[0]) == "src/a.txt:2 needle here\nsrc/a.txt:4 NEEDLE again\nsrc/b.cpp:1 int needle = 1;\n3");
+        Workspace::use_ripgrep = true;
+    }
+    // 4. Chat-template markers from Ollama's /api/show, and from the GGUF named by /props.
+    {
+        Sandbox box;
+        const fs::path gguf = box.base / "m.gguf";
+        GgufHeader().text("general.architecture", "llama").text("tokenizer.chat_template", "{% for call in tool_calls %}<|tool_call_start|>{{ call }}<|tool_call_end|>{% endfor %}").write(gguf, 100);
+        FakeHttp llama([&](const std::string&, const std::string& path) -> std::pair<int, std::string> {
+            if (path == "/props") return {200, json{{"model_path", gguf.string()}}.dump()};
+            return {404, "{}"};
+        });
+        OpenAIClient from_file(ModelEndpoint{"http://127.0.0.1:" + std::to_string(llama.port), "m", ""});
+        CHECK(from_file.chat_template_text().find("<|tool_call_start|>") != std::string::npos);
+        const auto markers = from_file.template_markers();
+        CHECK(std::find(markers.begin(), markers.end(), std::make_pair(std::string("<|tool_call_start|>"), std::string("<|tool_call_end|>"))) != markers.end());
+        FakeHttp ollama([&](const std::string&, const std::string& path) -> std::pair<int, std::string> {
+            if (path == "/api/show") return {200, R"({"template": "{{ if .ToolCalls }}<tool_call>{{ . }}</tool_call>{{ end }}"})"};
+            return {404, "{}"};
+        });
+        OpenAIClient from_ollama(ModelEndpoint{"http://127.0.0.1:" + std::to_string(ollama.port), "qwen", ""});
+        CHECK(from_ollama.chat_template_text().find("<tool_call>") != std::string::npos);
+    }
+    // 5. --output-schema: the answer is checked against the schema, with one request to fix it.
+    {
+        const json schema = json::parse(R"({"type": "object", "required": ["count", "kind"], "additionalProperties": false,
+            "properties": {"count": {"type": "integer"}, "kind": {"enum": ["a", "b"]}, "tags": {"type": "array", "items": {"type": "string"}}}})");
+        CHECK(json_schema::problems(json::parse(R"({"count": 2, "kind": "a", "tags": ["x"]})"), schema).empty());
+        const auto wrong = json_schema::problems(json::parse(R"({"count": "2", "kind": "c", "tags": [1], "extra": true})"), schema);
+        CHECK(wrong.size() == 4);
+        CHECK(json_schema::problems(json::parse(R"({"count": 1})"), schema) == std::vector<std::string>{"$: missing kind"});
+        CHECK(json_schema::parse_answer("Here:\n```json\n{\"count\": 1}\n```").is_object() && json_schema::parse_answer("no json").is_discarded());
+
+        Sandbox box;
+        std::ofstream(box.base / "schema.json") << schema.dump();
+        ScriptedModel model;
+        model.replies = {say(R"({"count": "three", "kind": "a"})"), say(R"({"count": 3, "kind": "a"})")};
+        std::vector<std::string> lines;
+        const int code = script::run({"exec", "--workspace", box.project.string(), "--prompt", "Count", "--output-schema", (box.base / "schema.json").string(), "-o", (box.base / "out.json").string(), "--profile", (box.base / "journal").string()},
+                                     [&](const std::string& line) { lines.push_back(line); }, &model);
+        CHECK(code == 0);
+        CHECK(std::any_of(lines.begin(), lines.end(), [](const std::string& line) { return line.find("output.retry") != std::string::npos; }));
+        CHECK(json::parse(read_file(box.base / "out.json")) == json::parse(R"({"count": 3, "kind": "a"})"));
+        ScriptedModel stubborn;
+        stubborn.replies = {say("not json"), say("still not")};
+        CHECK(script::run({"exec", "--workspace", box.project.string(), "--prompt", "Count", "--output-schema", (box.base / "schema.json").string(), "--profile", (box.base / "journal2").string()},
+                          [](const std::string&) {}, &stubborn) == 2);
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -9566,7 +9775,7 @@ int main(int argc, char** argv) {
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
-        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity},
+        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

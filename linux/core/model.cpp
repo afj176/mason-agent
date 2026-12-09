@@ -1,6 +1,8 @@
 #include "model.hpp"
 #include "gpu_lock.hpp"
 #include "generation.hpp"
+#include "model_memory.hpp"
+#include "models.hpp"
 
 #include <algorithm>
 #include <array>
@@ -932,13 +934,43 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
 std::vector<std::pair<std::string, std::string>> OpenAIClient::template_markers() {
     if (markers_) return *markers_;
     markers_.emplace();
+    *markers_ = tool_call_markers(chat_template_text());
+    return *markers_;
+}
+
+std::string OpenAIClient::chat_template_text() {
+    // docs/design/harness-parity.md §3: llama.cpp's /props, then Ollama's /api/show, then the GGUF file's own
+    // tokenizer.chat_template (the file /props names, else the one Mason last started).
+    std::string model_path;
     try {
         const HttpResponse response = http_get(base_ + "props", {}, 3);
         const json object = response.status == 200 ? json::parse(response.body, nullptr, false) : json();
-        if (object.is_object() && object.contains("chat_template") && object["chat_template"].is_string()) *markers_ = tool_call_markers(object["chat_template"].get<std::string>());
+        if (object.is_object() && object.contains("chat_template") && object["chat_template"].is_string() && !object["chat_template"].get<std::string>().empty()) return object["chat_template"].get<std::string>();
+        if (object.is_object() && object.contains("model_path") && object["model_path"].is_string()) model_path = object["model_path"].get<std::string>();
     } catch (const std::exception&) {
     }
-    return *markers_;
+    try {
+        const HttpResponse shown = http_send("POST", base_ + "api/show", {"Content-Type: application/json"}, json{{"model", endpoint_.model}}.dump(), 3, 4 * 1024 * 1024);
+        const json object = shown.status == 200 ? json::parse(shown.body, nullptr, false) : json();
+        if (object.is_object() && object.contains("template") && object["template"].is_string() && !object["template"].get<std::string>().empty()) return object["template"].get<std::string>();
+    } catch (const std::exception&) {
+    }
+    // A GGUF on this computer only: a remote server's path means nothing here.
+    if (is_remote_url(base_)) return "";
+    std::error_code failure;
+    if (model_path.empty() || !fs::is_regular_file(model_path, failure)) {
+        try {
+            model_path = Preferences::load().last_model_path;
+        } catch (const std::exception&) {
+            model_path.clear();
+        }
+    }
+    if (model_path.empty() || to_lower(fs::path(model_path).extension().string()) != ".gguf" || !fs::is_regular_file(model_path, failure)) return "";
+    try {
+        return read_gguf_profile(model_path).chat_template;
+    } catch (const std::exception&) {
+        return "";
+    }
 }
 
 int OpenAIClient::context_window() {

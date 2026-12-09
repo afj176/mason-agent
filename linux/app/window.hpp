@@ -298,6 +298,9 @@ private:
     Gtk::MenuButton plus_;
     Gtk::Popover plus_popover_;
     Gtk::MenuButton comments_pill_;
+    /// Pictures attached to the next request; clicking the pill removes them.
+    Gtk::Button images_pill_;
+    void choose_images();
     Gtk::Popover comments_popover_;
     Gtk::Box comments_list_{Gtk::Orientation::VERTICAL, 4};
     // ---- the review panel (review_panel.cpp, docs/design/thread-first.md §3) ----

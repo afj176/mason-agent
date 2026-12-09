@@ -4,6 +4,7 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "controller.hpp"
+#include "documents.hpp"
 #include "roles.hpp"
 #include "background.hpp"
 #include "gpu_lock.hpp"
@@ -866,6 +867,9 @@ void Controller::send(const std::string& text) {
     live_progress = RunProgress{};
     // Show the request at once; the engine's copy replaces it when the run ends.
     Session working = *current;
+    // Pictures from Attach image go with this request, as @image.png does.
+    for (const auto& image : request_images) working.pending_images.push_back(image.second);
+    request_images.clear();
     // Files named as @path join the session's references, so the model gets their contents (at most six).
     if (!mason::file_mentions::attach(working, input, project_files()).empty()) {
         try {
@@ -1089,6 +1093,23 @@ void Controller::remove_chat(const std::string& id) {
     chats_ = chat_store_->conversations();
     if (chat_selection == id) chat_selection = chats_.empty() ? "" : chats_.front().id;
     changed.emit();
+}
+
+void Controller::attach_image(const std::string& path) {
+    if (request_images.size() >= 5) { notice.emit("Attach at most 5 images to one request."); return; }
+    try {
+        if (documents::kind_of(path) != "image") throw Error(fs::path(path).filename().string() + " is not an image Mason can send (png, jpg, gif or webp).");
+        std::error_code failure;
+        if (fs::file_size(path, failure) > 10 * 1024 * 1024) throw Error(fs::path(path).filename().string() + " is larger than 10 MB.");
+        const std::string name = fs::path(path).filename().string();
+        for (const auto& existing : request_images) {
+            if (existing.first == name) return;
+        }
+        request_images.emplace_back(name, documents::data_url(path, read_file(path)));
+        changed.emit();
+    } catch (const std::exception& error) {
+        notice.emit(error.what());
+    }
 }
 
 void Controller::attach_to_chat(const std::string& path) {

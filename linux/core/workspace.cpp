@@ -2,6 +2,10 @@
 #include "edits.hpp"
 #include "ignore.hpp"
 
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <regex>
 
 #include <algorithm>
@@ -164,6 +168,64 @@ FileListing Workspace::files(const std::string& under, size_t limit) const {
     return listing;
 }
 
+bool Workspace::ripgrep_available() {
+    static const bool found = [] {
+        const char* path = std::getenv("PATH");
+        for (const std::string& folder : split(path ? path : "", ':', false)) {
+            if (::access((fs::path(folder) / "rg").c_str(), X_OK) == 0) return true;
+        }
+        return false;
+    }();
+    return found;
+}
+
+std::map<std::string, std::set<int>> Workspace::ripgrep_matches(const Grep& query, const std::vector<std::string>& paths) const {
+    std::map<std::string, std::set<int>> found;
+    // In batches of files, so a large project stays within the argument limit. Run directly, without a shell.
+    for (size_t from = 0; from < paths.size(); from += 400) {
+        std::vector<std::string> arguments = {"rg", "--json", "--no-config", "--no-ignore", "--hidden", "--no-messages", "--line-number", query.case_sensitive ? "--case-sensitive" : "--ignore-case"};
+        if (!query.regex) arguments.push_back("--fixed-strings");
+        arguments.push_back("--regexp");
+        arguments.push_back(query.pattern);
+        arguments.push_back("--");
+        for (size_t i = from; i < paths.size() && i < from + 400; i++) arguments.push_back(paths[i]);
+        std::vector<char*> argv;
+        for (std::string& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        int out[2];
+        if (::pipe2(out, O_CLOEXEC) != 0) throw Error("ripgrep could not be started.");
+        const pid_t child = ::fork();
+        if (child == 0) {
+            ::dup2(out[1], 1);
+            const int null = ::open("/dev/null", O_WRONLY);
+            if (null >= 0) ::dup2(null, 2);
+            if (::chdir(root_.c_str()) != 0) ::_exit(126);
+            ::execvp("rg", argv.data());
+            ::_exit(127);
+        }
+        ::close(out[1]);
+        std::string text;
+        char buffer[65536];
+        ssize_t count;
+        while ((count = ::read(out[0], buffer, sizeof buffer)) > 0) text.append(buffer, static_cast<size_t>(count));
+        ::close(out[0]);
+        int status = 0;
+        if (child > 0) ::waitpid(child, &status, 0);
+        // 0: matches, 1: none, anything else: ripgrep failed (a pattern it reads differently, say).
+        if (child < 0 || !WIFEXITED(status) || WEXITSTATUS(status) > 1) throw Error("ripgrep could not run this search: check the pattern.");
+        for (const std::string& line : split(text, '\n', false)) {
+            const json event = json::parse(line, nullptr, false);
+            if (!event.is_object() || event.value("type", "") != "match" || !event.contains("data")) continue;
+            const json& data = event["data"];
+            if (!data.contains("path") || !data["path"].contains("text") || !data.contains("line_number") || !data["line_number"].is_number()) continue;
+            std::string path = data["path"]["text"].get<std::string>();
+            if (starts_with(path, "./")) path = path.substr(2);
+            found[path].insert(data["line_number"].get<int>());
+        }
+    }
+    return found;
+}
+
 std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matched_lines) const {
     if (query.pattern.empty() || query.pattern.size() > 400) throw Error("Search for a pattern of 1–400 characters.");
     std::optional<std::regex> pattern;
@@ -187,10 +249,22 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
         paths = files(start, 20000).paths;
         if (start != ".") prefix = start + "/";
     }
+    if (!query.glob.empty()) {
+        paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const std::string& path) { return !edits::glob_match(query.glob, starts_with(path, prefix) ? path.substr(prefix.size()) : path); }), paths.end());
+    }
+    // docs/design/harness-parity.md §7: ripgrep finds the matching lines when it is installed. It is handed exactly the
+    // files the ignore rules leave, so both ways search the same files and give the same result.
+    std::optional<std::map<std::string, std::set<int>>> found_by_rg;
+    if (use_ripgrep && ripgrep_available()) found_by_rg = ripgrep_matches(query, paths);
     std::vector<GrepLine> out;
     size_t seen = 0;
     for (const std::string& path : paths) {
-        if (!query.glob.empty() && !edits::glob_match(query.glob, starts_with(path, prefix) ? path.substr(prefix.size()) : path)) continue;
+        const std::set<int>* rg_lines = nullptr;
+        if (found_by_rg) {
+            const auto hits = found_by_rg->find(path);
+            if (hits == found_by_rg->end()) continue;
+            rg_lines = &hits->second;
+        }
         std::string content;
         try {
             content = read(path);
@@ -199,12 +273,18 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
         }
         std::vector<std::string> lines = split(content, '\n');
         if (!lines.empty() && lines.back().empty()) lines.pop_back();
+        for (std::string& line : lines) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+        }
+        auto matches = [&](size_t index) {
+            if (rg_lines) return rg_lines->count(static_cast<int>(index) + 1) > 0;
+            const std::string& text = lines[index];
+            return pattern ? std::regex_search(text, *pattern) : (query.case_sensitive ? text : to_lower(text)).find(needle) != std::string::npos;
+        };
         int shown_to = -1;  // the last line index already in `out` for this file
         for (size_t i = 0; i < lines.size(); i++) {
-            std::string& line = lines[i];
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const bool hit = pattern ? std::regex_search(line, *pattern) : (query.case_sensitive ? line : to_lower(line)).find(needle) != std::string::npos;
-            if (!hit) continue;
+            const std::string& line = lines[i];
+            if (!matches(i)) continue;
             if (++seen <= query.skip) continue;
             const int from = std::max(static_cast<int>(i) - context, shown_to + 1);
             for (int j = from; j < static_cast<int>(i); j++) out.push_back({path, j + 1, utf8_prefix(lines[static_cast<size_t>(j)], 300), false});
@@ -212,8 +292,7 @@ std::vector<Workspace::GrepLine> Workspace::grep(const Grep& query, size_t* matc
             shown_to = static_cast<int>(i);
             // Context after: lines that are not matches themselves (a match there is reported as one).
             for (size_t j = i + 1; j < lines.size() && j <= i + static_cast<size_t>(context); j++) {
-                const bool next_hit = pattern ? std::regex_search(lines[j], *pattern) : (query.case_sensitive ? lines[j] : to_lower(lines[j])).find(needle) != std::string::npos;
-                if (next_hit) break;
+                if (matches(j)) break;
                 out.push_back({path, static_cast<int>(j) + 1, utf8_prefix(lines[j], 300), false});
                 shown_to = static_cast<int>(j);
             }

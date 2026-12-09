@@ -180,6 +180,9 @@ public:
     int context_window() override;
     /// From the chat template llama.cpp reports at /props (chat_template), asked once per client.
     std::vector<std::pair<std::string, std::string>> template_markers() override;
+    /// The model's chat template from wherever the server or the model file says it: llama.cpp's /props, Ollama's
+    /// /api/show, or the GGUF's tokenizer.chat_template. Empty when nothing says.
+    std::string chat_template_text();
     /// Model IDs the server lists, or nothing when it does not answer.
     static std::optional<std::vector<std::string>> models(const std::string& url, const std::string& key = "", double timeout_seconds = 2);
 private:

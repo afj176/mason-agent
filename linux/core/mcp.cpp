@@ -1,4 +1,5 @@
 #include "mcp.hpp"
+#include "mcp_oauth.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -85,11 +86,27 @@ struct HttpLink : Link {
         json message = {{"jsonrpc", "2.0"}, {"method", method}, {"params", parameters}};
         if (id) message["id"] = id;
         std::vector<std::string> headers = {"Content-Type: application/json", "Accept: application/json, text/event-stream"};
-        for (const auto& [header, value] : server.headers) headers.push_back(header + ": " + value);
+        bool authorized = false;
+        for (const auto& [header, value] : server.headers) {
+            headers.push_back(header + ": " + value);
+            authorized = authorized || to_lower(header) == "authorization";
+        }
         if (!session.empty()) headers.push_back("Mcp-Session-Id: " + session);
         if (method != "initialize") headers.push_back(std::string("MCP-Protocol-Version: ") + kProtocolVersion);
+        // OAuth (§11): a token from an earlier sign-in goes with every request; a 401 starts the sign-in once.
+        const bool signs_in = !authorized && !server.token_home.empty();
+        std::optional<std::string> token = signs_in ? oauth::access_token(server.token_home, server.endpoint) : std::nullopt;
         std::map<std::string, std::string> reply_headers;
-        const HttpResponse response = http_send("POST", server.endpoint, headers, message.dump(), server.timeout_seconds, kReplyLimit, &reply_headers, cancel);
+        std::vector<std::string> sent = headers;
+        if (token) sent.push_back("Authorization: Bearer " + *token);
+        HttpResponse response = http_send("POST", server.endpoint, sent, message.dump(), server.timeout_seconds, kReplyLimit, &reply_headers, cancel);
+        if (response.status == 401 && signs_in) {
+            const oauth::Token signed_in = oauth::sign_in(server.token_home, server.endpoint, reply_headers["www-authenticate"], 300, cancel);
+            sent = headers;
+            sent.push_back("Authorization: Bearer " + signed_in.access_token);
+            reply_headers.clear();
+            response = http_send("POST", server.endpoint, sent, message.dump(), server.timeout_seconds, kReplyLimit, &reply_headers, cancel);
+        }
         if (response.status < 200 || response.status >= 300) throw Error(server.name + " answered " + method + " with HTTP " + std::to_string(response.status) + ".");
         if (method == "initialize" && reply_headers.count("mcp-session-id")) session = reply_headers["mcp-session-id"];
         if (!id) return nullptr;
@@ -356,7 +373,45 @@ std::string import_project(const std::string& project, const fs::path& home) {
     return said;
 }
 
-std::vector<McpServer> all(const fs::path& home) { return read_list(file(home)); }
+std::vector<McpServer> all(const fs::path& home) {
+    std::vector<McpServer> servers = read_list(file(home));
+    for (McpServer& server : servers) server.token_home = home.string();
+    return servers;
+}
+
+namespace {
+std::string start_key(const McpServer& server) {
+    std::string text = server.executable;
+    for (const std::string& argument : server.arguments) text += "\x1f" + argument;
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    char out[17];
+    std::snprintf(out, sizeof out, "%016llx", static_cast<unsigned long long>(hash));
+    return out;
+}
+fs::path started_file(const fs::path& home) { return home / "mcp-started.json"; }
+}  // namespace
+
+bool start_approved(const McpServer& server, const fs::path& home) {
+    if (!server.is_program()) return true;
+    std::error_code failure;
+    if (!fs::is_regular_file(started_file(home), failure)) return false;
+    const json saved = json::parse(read_file(started_file(home)), nullptr, false);
+    return saved.is_object() && saved.contains(server.name) && saved[server.name] == start_key(server);
+}
+
+void remember_start(const McpServer& server, const fs::path& home) {
+    if (!server.is_program()) return;
+    std::error_code failure;
+    json saved = fs::is_regular_file(started_file(home), failure) ? json::parse(read_file(started_file(home)), nullptr, false) : json::object();
+    if (!saved.is_object()) saved = json::object();
+    saved[server.name] = start_key(server);
+    fs::create_directories(home);
+    write_file_atomic(started_file(home), saved.dump(1));
+}
 
 std::vector<McpServer> read_list(const fs::path& path) {
     std::error_code failure;

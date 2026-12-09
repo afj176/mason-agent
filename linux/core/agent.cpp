@@ -475,7 +475,12 @@ std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspa
     if (const std::vector<McpServer> servers = mcp::enabled(store_.home()); !servers.empty()) {
         offered.insert(offered.end(), mcp_tools().begin(), mcp_tools().end());
         // docs/design/harness-parity.md §11: each allowed MCP tool is also a native function with the server's schema.
-        for (const auto& [server, tool] : mcp::native_tools(servers)) {
+        // A stdio server is started for its schemas only when the user already let Mason start it (§11).
+        std::vector<McpServer> startable;
+        for (const McpServer& server : servers) {
+            if (mcp::start_approved(server, store_.home())) startable.push_back(server);
+        }
+        for (const auto& [server, tool] : mcp::native_tools(startable)) {
             json schema = tool.schema.is_object() && !tool.schema.empty() ? tool.schema : json{{"type", "object"}, {"properties", json::object()}};
             if (!schema.contains("type")) schema["type"] = "object";
             offered.push_back({mcp::native_name(server.name, tool.name), utf8_prefix(tool.description.empty() ? "A tool of the MCP server " + server.name + "." : tool.description, 1000) + " (MCP server " + server.name + "; the user is asked first.)", schema});
@@ -2961,7 +2966,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
         }
         if (starts_with(call.name, "mcp__")) {
             const std::vector<McpServer> servers = mcp::enabled(store_.home());
-            for (const auto& [server, tool] : mcp::native_tools(servers, cancel)) {
+            std::vector<McpServer> startable;
+            for (const McpServer& server : servers) {
+                if (mcp::start_approved(server, store_.home())) startable.push_back(server);
+            }
+            for (const auto& [server, tool] : mcp::native_tools(startable, cancel)) {
                 if (mcp::native_name(server.name, tool.name) != call.name) continue;
                 if (const std::string host = mcp::remote_host(server); !host.empty() && !mcp_hosts_.count(host)) {
                     if (!allowed({"mcp_host", "Let Mason talk to " + host, "The MCP server " + server.name + " is on another computer: " + server.endpoint, host}, session)) {
@@ -3001,6 +3010,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed({call.name, "Call " + server->name + " / " + tool, server->transport() + "\n" + parsed_arguments.dump(2), server->name + "/" + tool}, session)) {
                     return finish("denied", "The user declined this MCP call. Do not retry it; ask what they want instead.");
                 }
+                mcp::remember_start(*server, store_.home());
                 emit_({AgentEvent::Kind::Status, "Calling " + server->name + " / " + tool, {}});
                 return finish("completed", mcp::request(*server, mcp::Operation::Call, tool, parsed_arguments, cancel));
             }
@@ -3012,6 +3022,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 if (!allowed({call.name, title, server->transport(), server->name + (uri ? "/" + *uri : "")}, session)) {
                     return finish("denied", "The user declined. Do not retry it; ask what they want instead.");
                 }
+                mcp::remember_start(*server, store_.home());
             }
             const mcp::Operation operation = call.name == "mcp_read" ? mcp::Operation::Read : call.name == "mcp_resources" ? mcp::Operation::Resources : mcp::Operation::Tools;
             return finish("completed", mcp::request(*server, operation, uri.value_or(""), json::object(), cancel));

@@ -303,6 +303,10 @@ public:
     void configure_chat(const std::string& reasoning, int max_tokens, const std::string& reference);
     void remove_chat(const std::string& id);
     void attach_to_chat(const std::string& path);
+    /// Pictures that go with the next coding request (the request box's Attach image), as name and data: address — the
+    /// same as @image.png (docs/design/harness-parity.md §13). At most five.
+    std::vector<std::pair<std::string, std::string>> request_images;
+    void attach_image(const std::string& path);
     void detach_from_chat(const std::string& name);
     void send_chat(const std::string& text);
     void stop_chat();

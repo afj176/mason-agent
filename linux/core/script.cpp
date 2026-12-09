@@ -13,6 +13,7 @@
 #include "shell.hpp"
 
 #include "documents.hpp"
+#include "json_schema.hpp"
 #include "models.hpp"
 
 #include <unistd.h>
@@ -377,19 +378,29 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             agent.set_vision(std::make_shared<ModelVision>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
         }
         agent.run(*session, prompt, cancel);
-        const std::string answer = session->turns.empty() ? "" : session->turns.back().answer;
-        json finished = {{"id", session->id}, {"state", session->state}, {"detail", session->detail}, {"answer", answer}};
+        std::string answer = session->turns.empty() ? "" : session->turns.back().answer;
         bool follows = true;
+        json output;
+        std::vector<std::string> wrong;
         if (schema) {
-            // The final answer is read as JSON: the whole answer, else the first fenced or bare JSON value in it.
-            json parsed = json::parse(trim(answer), nullptr, false);
-            if (parsed.is_discarded()) {
-                const size_t open = answer.find_first_of("{["), close = answer.find_last_of("}]");
-                if (open != std::string::npos && close != std::string::npos && close > open) parsed = json::parse(answer.substr(open, close - open + 1), nullptr, false);
+            // The final answer is checked against the schema; a wrong one gets one request to fix it.
+            auto judge = [&] {
+                output = json_schema::parse_answer(answer);
+                wrong = output.is_discarded() ? std::vector<std::string>{"the final answer is not JSON"} : json_schema::problems(output, *schema);
+                return wrong.empty();
+            };
+            follows = judge();
+            if (!follows && session->state == "Completed") {
+                event("output.retry", {{"problems", wrong}});
+                agent.run(*session, "Your final answer does not follow the JSON Schema: " + join(wrong, "; ") + ". Reply with only the corrected JSON value.", cancel);
+                answer = session->turns.empty() ? "" : session->turns.back().answer;
+                follows = judge();
             }
-            follows = !parsed.is_discarded();
-            if (follows) finished["output"] = parsed;
-            else finished["output_error"] = "The final answer is not JSON.";
+        }
+        json finished = {{"id", session->id}, {"state", session->state}, {"detail", session->detail}, {"answer", answer}};
+        if (schema) {
+            if (follows) finished["output"] = output;
+            else finished["output_error"] = "The final answer does not follow the schema: " + join(wrong, "; ");
         }
         if (values.count("output-last-message")) {
             std::ofstream file(values["output-last-message"], std::ios::binary | std::ios::trunc);

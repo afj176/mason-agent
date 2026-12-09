@@ -551,6 +551,28 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             Glib::signal_idle().connect_once([this] { open_notes(true); });
         });
         menu->append(*notes);
+        // Attach image: a picture for the next request, the same as @image.png (docs/design/harness-parity.md §13).
+        auto* image = Gtk::make_managed<Gtk::Button>();
+        {
+            auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+            auto* icon = Gtk::make_managed<Gtk::Image>();
+            icon->set_from_icon_name("image-x-generic-symbolic");
+            icon->set_pixel_size(14);
+            auto* words = Gtk::make_managed<Gtk::Label>("Attach image…");
+            words->set_xalign(0);
+            words->set_hexpand(true);
+            content->append(*icon);
+            content->append(*words);
+            image->set_child(*content);
+        }
+        image->add_css_class("flat");
+        image->add_css_class("plus-row");
+        image->set_tooltip_text("Send pictures with the next request (png, jpg, gif or webp, up to 5)");
+        image->signal_clicked().connect([this] {
+            plus_popover_.popdown();
+            Glib::signal_idle().connect_once([this] { choose_images(); });
+        });
+        menu->append(*image);
         for (Gtk::MenuButton* chip : {&tools_button_, &window_button_}) {
             chip->add_css_class("plus-row");
             chip->set_direction(Gtk::ArrowType::RIGHT);
@@ -643,6 +665,15 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     pill_row->set_margin_start(10);
     pill_row->set_margin_top(8);
     pill_row->append(comments_pill_);
+    images_pill_.add_css_class("comments-pill");
+    images_pill_.set_halign(Gtk::Align::START);
+    images_pill_.set_visible(false);
+    images_pill_.set_tooltip_text("Remove the attached images");
+    images_pill_.signal_clicked().connect([this] {
+        controller_.request_images.clear();
+        refresh_composer();
+    });
+    pill_row->append(images_pill_);
     references_.set_visible(false);
     pill_row->append(references_);
     // While a model loads: the held-message line and Cancel, in a box of their own above the request box
@@ -2296,7 +2327,37 @@ void MainWindow::scroll_to_latest() {
     jump_.set_visible(false);
 }
 
+void MainWindow::choose_images() {
+    auto dialog = Gtk::FileDialog::create();
+    dialog->set_title("Attach images");
+    auto filter = Gtk::FileFilter::create();
+    filter->set_name("Images");
+    for (const char* type : {"image/png", "image/jpeg", "image/gif", "image/webp"}) filter->add_mime_type(type);
+    auto filters = Gio::ListStore<Gtk::FileFilter>::create();
+    filters->append(filter);
+    dialog->set_filters(filters);
+    dialog->set_default_filter(filter);
+    auto done = [this, dialog](const Glib::RefPtr<Gio::AsyncResult>& result) {
+        try {
+            for (const Glib::RefPtr<Gio::File>& file : dialog->open_multiple_finish(result)) controller_.attach_image(file->get_path());
+        } catch (const Glib::Error&) {
+            // The dialog was closed without a choice.
+        }
+        refresh_composer();
+    };
+    dialog->open_multiple(*Glib::wrap(GTK_WINDOW(window_)), done);
+}
+
 void MainWindow::refresh_composer() {
+    {
+        const size_t pictures = controller_.request_images.size();
+        images_pill_.set_visible(pictures > 0);
+        if (pictures > 0) {
+            std::vector<std::string> names;
+            for (const auto& image : controller_.request_images) names.push_back(image.first);
+            images_pill_.set_label("🖼 " + join(names, ", ") + "  ✕");
+        }
+    }
     const Session* session = controller_.session();
     const bool was_updating = updating_;
     updating_ = true;
