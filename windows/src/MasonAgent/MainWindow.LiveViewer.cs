@@ -227,7 +227,8 @@ public sealed partial class MainWindow
             var command = CodeActivityText.Command(call);
             var line = CodeBadge(command.Length > 160 ? command[..159] + "…" : command);
             var pills = PillRow(
-                summary.ExitCode is { } exit ? Pill("exit " + exit, exit == 0 ? Tone.Good : Tone.Bad) : Pill(StateWords(call.State), StateTone(call.State)),
+                // A nonzero exit is a normal result (harness-speed §6): "Exit N", not a broken step.
+                summary.ExitCode is { } exit ? Pill("Exit " + exit, exit == 0 ? Tone.Good : Tone.Warn) : Pill(StateWords(call.State), StateTone(call.State)),
                 summary.Passed is { } passed ? Pill(passed + " passed", Tone.Good) : null,
                 summary.Failed is { } failedCount && failedCount > 0 ? Pill(failedCount + " failed", Tone.Bad) : null,
                 summary.Truncated ? Pill("output clipped", Tone.Warn) : null,

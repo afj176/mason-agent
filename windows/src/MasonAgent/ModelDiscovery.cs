@@ -12,6 +12,10 @@ public sealed record LocalModel(string Name, string Path, string Source, string 
     public string? AdapterPath {get;init;}
     /// <summary>GGUF general.architecture or Transformers model_type.</summary>
     public string Architecture {get;init;}="";
+    /// <summary>GGUF general.file_type as llama.cpp names it ("IQ1_S", "Q4_K_M"); null when not declared.</summary>
+    public string? FileType {get;init;}
+    /// <summary>GGUF general.parameter_count; null when the converter did not write it (never estimated).</summary>
+    public long? Parameters {get;init;}
     AgentRole? role;
     /// <summary>The job this file can do for the agent. Older saved launch recipes predate roles.</summary>
     public AgentRole Role {get=>role??Task switch{"Chat"=>AgentRole.Implementer,"Embeddings"=>AgentRole.CodeSearch,"Reranking"=>AgentRole.Reranker,"Draft"=>AgentRole.Draft,"Adapter"=>AgentRole.Adapter,"Projector"=>AgentRole.Projector,_=>AgentRole.NotUsed};init=>role=value;}
@@ -164,7 +168,7 @@ public static partial class ModelDiscovery
                 AgentRole.Vision => "Chat with image input · llama.cpp loads the projector in this folder.",
                 _ => split.Success ? "Split GGUF · llama.cpp loads all shards from the first file." : "Chat model · runs in llama.cpp."
             };
-            models.TryAdd(resolved, new(name, path, source, "GGUF", LocalModel.TaskFor(role), bytes, support) { Role = role, Architecture = header?.Architecture ?? "" });
+            models.TryAdd(resolved, new(name, path, source, "GGUF", LocalModel.TaskFor(role), bytes, support) { Role = role, Architecture = header?.Architecture ?? "", FileType = header?.FileType, Parameters = header?.Parameters });
         }
         void AddTransformers(string folder, string source)
         {

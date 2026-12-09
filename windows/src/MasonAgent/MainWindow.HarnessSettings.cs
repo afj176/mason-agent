@@ -62,7 +62,9 @@ public sealed partial class MainWindow
             if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = agent ? "New agent" : "New command", Content = new ScrollViewer { Content = content, MaxHeight = 460 }, PrimaryButtonText = "Create", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
             try
             {
-                var path = await Task.Run(() => CodeCustomization.Create(scope.Root, agent, name.Text, description.Text, body.Text, askOnly.IsOn));
+                // Read the boxes on the UI thread; only the file work runs on the worker (a TextBox read off-thread throws).
+                string nameText = name.Text, descriptionText = description.Text, bodyText = body.Text; bool askOnlyOn = askOnly.IsOn;
+                var path = await Task.Run(() => CodeCustomization.Create(scope.Root, agent, nameText, descriptionText, bodyText, askOnlyOn));
                 RenderDefinitions(); Say("Created " + Path.GetRelativePath(scope.Root, path) + ".");
             }
             catch (Exception e) { Fail(e); }

@@ -7,6 +7,19 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
 {
     /// <summary>general.parameter_count when the converter wrote it; null otherwise (never estimated).</summary>
     public long? Parameters { get; init; }
+    /// <summary>general.file_type in llama.cpp's words ("IQ1_S", "Q4_K_M", "BF16"); null when absent or unknown.</summary>
+    public string? FileType { get; init; }
+    /// <summary>llama.cpp's llama_ftype numbers (general.file_type) and their names. Retired numbers are left out.</summary>
+    public static string? FileTypeName(long value) => value switch
+    {
+        0 => "F32", 1 => "F16", 2 => "Q4_0", 3 => "Q4_1", 7 => "Q8_0", 8 => "Q5_0", 9 => "Q5_1", 10 => "Q2_K", 11 => "Q3_K_S", 12 => "Q3_K_M",
+        13 => "Q3_K_L", 14 => "Q4_K_S", 15 => "Q4_K_M", 16 => "Q5_K_S", 17 => "Q5_K_M", 18 => "Q6_K", 19 => "IQ2_XXS", 20 => "IQ2_XS", 21 => "Q2_K_S",
+        22 => "IQ3_XS", 23 => "IQ3_XXS", 24 => "IQ1_S", 25 => "IQ4_NL", 26 => "IQ3_S", 27 => "IQ3_M", 28 => "IQ2_S", 29 => "IQ2_M", 30 => "IQ4_XS",
+        31 => "IQ1_M", 32 => "BF16", 36 => "TQ1_0", 37 => "TQ2_0", 38 => "MXFP4_MOE",
+        _ => null
+    };
+    /// <summary>Bits per weight: the bytes of every shard × 8 / general.parameter_count. Null without a parameter count.</summary>
+    public static double? BitsPerWeight(long bytes, long? parameters) => parameters is > 0 && bytes > 0 ? bytes * 8d / parameters.Value : null;
     /// <summary>tokenizer.chat_template, read only when asked for (it follows the tokenizer arrays); empty otherwise.</summary>
     public string ChatTemplate { get; init; } = "";
     const long HeaderLimit = 16 * 1024 * 1024;
@@ -53,7 +66,7 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
             {
                 var key = Text(true); var type = reader.ReadUInt32();
                 if (template && key == "tokenizer.chat_template" && type == 8) { chatTemplate = Text(true, TemplateLimit); break; }
-                bool keep = key is "general.architecture" or "general.type" or "general.name" or "adapter.type" or "general.parameter_count" || key.EndsWith(".pooling_type", StringComparison.Ordinal) || key.EndsWith(".context_length", StringComparison.Ordinal);
+                bool keep = key is "general.architecture" or "general.type" or "general.name" or "adapter.type" or "general.parameter_count" or "general.file_type" || key.EndsWith(".pooling_type", StringComparison.Ordinal) || key.EndsWith(".context_length", StringComparison.Ordinal);
                 var value = Value(type, keep); if (keep && value != null) values[key] = value;
                 // Everything the classifier needs precedes the tokenizer arrays in practice; stop once it is known.
                 if (!template && values.ContainsKey("general.architecture") && key.StartsWith("tokenizer.", StringComparison.Ordinal)) break;
@@ -64,6 +77,6 @@ public sealed record GgufHeader(string Architecture, string Type, string Name, i
         long? Number(string key) => values.GetValueOrDefault(key) is { } v and not string and not bool ? Convert.ToInt64(v) : null;
         var pooling = Number(architecture + ".pooling_type");
         return new(architecture, values.GetValueOrDefault("general.type") as string ?? "", values.GetValueOrDefault("general.name") as string ?? "",
-            pooling is { } p ? (int)p : null, Number(architecture + ".context_length"), values.GetValueOrDefault("adapter.type") as string ?? "") { Parameters = Number("general.parameter_count") is > 0 and var n ? n : null, ChatTemplate = chatTemplate };
+            pooling is { } p ? (int)p : null, Number(architecture + ".context_length"), values.GetValueOrDefault("adapter.type") as string ?? "") { Parameters = Number("general.parameter_count") is > 0 and var n ? n : null, FileType = Number("general.file_type") is { } ft ? FileTypeName(ft) : null, ChatTemplate = chatTemplate };
     }
 }

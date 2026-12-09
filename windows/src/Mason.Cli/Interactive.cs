@@ -531,6 +531,7 @@ internal sealed partial class Interactive
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
         else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
+        if (CodeContinue.Offered(session)) Explain(CodeContinue.Hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
         ShowAsk(session.Ask);
     }
@@ -593,8 +594,9 @@ internal sealed partial class Interactive
     bool Approve(CodeApproval request, CancellationToken cancellation)
     {
         string tool = request.Tool.Replace('_', ' '), bar = Term.Paint(Term.Yellow, "  ▌ ");
+        var choices = CodeApprovalChoices.Of(request);
         Term.Line();
-        Term.Line(bar + Term.Paint(Term.Bold, "Review " + tool));
+        Term.Line(bar + Term.Paint(Term.Bold, choices.Length >= 2 && CodeApprovalChoices.Title(request) is { } title ? title : "Review " + tool));
         foreach (var line in request.Description.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
         var detail = request.Detail.ReplaceLineEndings("\n").Split('\n');
         foreach (var line in detail.Take(40))
@@ -604,7 +606,17 @@ internal sealed partial class Interactive
         }
         if (detail.Length > 40) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - 40} more lines"));
         if (request.Jpeg != null) Term.Line(bar + Term.Paint(Term.Dim, "A screenshot is attached to this request; it can be viewed in the desktop app."));
-        if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return false; }
+        if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return choices.Length >= 2 ? CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length) : false; }
+        // A question with named choices (the sandbox question): the same choices as the app, numbered; Esc keeps the last.
+        if (choices.Length >= 2)
+        {
+            var keys = string.Concat(Enumerable.Range(1, Math.Min(9, choices.Length)).Select(n => (char)('0' + n))) + "\x1b";
+            Term.Write("  " + string.Join("   ", choices.Take(9).Select((c, i) => Term.Paint(Term.Accent, (i + 1).ToString()) + " " + c)) + "  › ");
+            char picked = Choose(keys, cancellation);
+            int index = picked is >= '1' and <= '9' ? picked - '1' : choices.Length - 1;
+            Term.Line(picked == '\0' ? "cancelled" : choices[index]);
+            return CodeApprovalChoices.Choose(request, index, choices.Length);
+        }
         while (true)
         {
             Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} always for this project…   {Term.Paint(Term.Accent, "n")} decline  › ");
@@ -734,6 +746,11 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  " + (session.Detail.Length > 0 ? session.Detail : "Compacted.")));
                 return true;
             case "/queue": return null;
+            // The same request, resumed with a fresh step budget (harness-speed §8), through the normal send path.
+            case CodeContinue.Command:
+                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  Nothing is paused at the step limit.")); return true; }
+                await Send(CodeContinue.Request);
+                return true;
             case "/skills": Skills(rest); return true;
             case "/skill":
                 if (SkillRequest(rest) is { } skillRequest) await Send(skillRequest);
@@ -828,6 +845,7 @@ internal sealed partial class Interactive
             ("/agent [name|none]", "Use a custom agent from .mason/agents"),
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
             ("/queue", "Resume input queued before a stop"),
+            ("/continue", "Resume a request paused at the step limit with a fresh step budget"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),

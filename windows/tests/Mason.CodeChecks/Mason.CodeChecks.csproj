@@ -31,6 +31,8 @@
     <Compile Include="../../src/MasonAgent/ChatTools.cs" Link="ChatTools.cs" />
     <Compile Include="../../src/MasonAgent/ModelsPage.cs" Link="ModelsPage.cs" />
     <Compile Include="../../src/MasonAgent/ModelCodingTest.cs" Link="ModelCodingTest.cs" />
+    <Compile Include="../../src/MasonAgent/CodeContinue.cs" Link="CodeContinue.cs" />
+    <Compile Include="../../src/MasonAgent/CodeApprovalChoices.cs" Link="CodeApprovalChoices.cs" />
     <EmbeddedResource Include="../../../shared/model-test/*" Exclude="../../../shared/model-test/README.md" LogicalName="Mason.ModelTest.%(Filename)%(Extension)" />
     <EmbeddedResource Include="../../scripts/ModelAdapters.json" LogicalName="Mason.ModelAdapters.json" />
   </ItemGroup>

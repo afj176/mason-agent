@@ -93,7 +93,7 @@ public sealed partial class MainWindow
     }
 
     static string? RepositoryOf(LocalModel model) => ModelLadder.Repository(model);
-    static string? QuantOf(LocalModel model) => ModelLadder.Quant(model);
+    static string? QuantOf(LocalModel model) => ModelLadder.QuantLabel(model);
 
     /// <summary>Every file a model occupies on disk: split GGUF parts, or the Transformers folder.</summary>
     static string[] ModelFiles(LocalModel model)
