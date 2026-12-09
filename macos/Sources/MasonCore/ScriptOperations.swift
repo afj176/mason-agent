@@ -323,6 +323,8 @@ public enum ScriptOperations {
                         event("tool.result", ["tool": activity.tool, "subject": activity.subject, "state": "\(activity.state)", "result": activity.result])
                     }
                 })
+                // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
+                agent.unattended = true
                 if let visual = values["visual-model"] {
                     agent.vision = ModelVision(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
                 }

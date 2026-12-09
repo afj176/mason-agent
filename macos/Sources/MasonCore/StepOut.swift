@@ -17,7 +17,7 @@ public enum StepOut {
 
     /// What the tool guide says about the two fields.
     public static let fields = " In Auto, add outside_sandbox: true with a short reason to ask the user to run this one command outside the sandbox, " +
-        "only when the sandbox blocks a step the request needs (a package restore, a compiler the sandbox does not admit). Leave both out otherwise."
+        "only when the sandbox reported that it blocked a step the request needs (a package restore, a write outside the project). Leave both out otherwise."
 
     /// The two fields as the tool schemas list them: optional, never required.
     public static let properties: [String: [String: Any]] = [
@@ -120,7 +120,14 @@ public enum SandboxBlock: Equatable {
     }
 
     /// The block a failed run shows: the refusal log first, the output's words as the fallback.
+    /// A command that ran while the sandbox's log was read is judged by that log alone (agent-loop.md §13): its output
+    /// (a failing test's "Permission denied", a missing host) never counts as a refusal the sandbox did not report.
     public static func find(_ result: CommandResult?, output: String, workspace: String, data: String = DataHome.url.path) -> SandboxBlock? {
+        if let result, result.logged {
+            var host: String?
+            if case .internet(let named)? = detect(output, workspace: workspace) { host = named }
+            return from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data)
+        }
         let fromText = detect(output, workspace: workspace)
         var host: String?
         if case .internet(let named)? = fromText { host = named }
@@ -169,16 +176,23 @@ public enum SandboxBlock: Equatable {
 
 extension Agent {
     /// The user's answer to the sandbox question, by the words of the choice; Keep blocked when nobody answers.
+    /// A command kept blocked once in a run is not asked about again in that run (agent-loop.md §12).
     func askSandbox(_ question: ApprovalRequest, session: inout Session) async -> String {
+        let key = "sandbox\n" + question.subject
+        if runAnswers[key] == false { return SandboxBlock.keepBlocked }
         session.state = "Awaiting review"
         persist(session)
         defer { session.state = "Running" }
+        let picked: String
         if let choose {
-            guard let picked = await waitingForUser({ await choose(question) }), question.choices.indices.contains(picked) else { return SandboxBlock.keepBlocked }
-            return question.choices[picked]
+            if let index = await waitingForUser({ await choose(question) }), question.choices.indices.contains(index) { picked = question.choices[index] }
+            else { picked = SandboxBlock.keepBlocked }
+        } else {
+            // Without a chooser the question is a plain approval: allowing runs it outside the sandbox once.
+            picked = await waitingForUser { await approve(question) } ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
         }
-        // Without a chooser the question is a plain approval: allowing runs it outside the sandbox once.
-        return await waitingForUser { await approve(question) } ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
+        if picked == SandboxBlock.keepBlocked { runAnswers[key] = false }
+        return picked
     }
 
     /// A sandboxed command that failed: when the sandbox's refusals (or, without them, its output or the error it

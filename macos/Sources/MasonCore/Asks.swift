@@ -46,6 +46,8 @@ public enum Asks {
 
     public static let askDescription = "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). Give 2–4 short answers in options when the choice has clear answers; mark the one you suggest with recommended. The request stops and their reply continues it. Do not use it for things you can find out yourself."
     public static let accessDescription = "The access level is Plan, so you cannot change files or run commands. When the request needs that, call this with a short reason. The request stops; the user picks a level and their choice continues it."
+    /// ask_user and request_access in `mason exec` and in background or scheduled runs (agent-loop.md §12).
+    public static let nobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed."
     public static let askedResult = "Asked the user. The request stops here; their reply will come as the next message."
     public static let accessResult = "Asked the user for more access. The request stops here; their choice will come as the next message."
 

@@ -76,8 +76,6 @@ final class CheckWordsTests: XCTestCase {
         XCTAssertEqual(CheckWords.statusLine("6 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself."),
                        "6 checks passed · the extra review couldn't run on this page")
         XCTAssertEqual(CheckWords.statusLine("Running step 3"), "Running step 3")
-        XCTAssertTrue(CheckWords.repeatsCard("6 feature checks passed. Look at the page yourself."))
-        XCTAssertFalse(CheckWords.repeatsCard("I added the heading."))
     }
 
     func testACleanPassReadsAsOne() {

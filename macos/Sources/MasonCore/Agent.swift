@@ -102,12 +102,16 @@ public final class Agent {
     public static let timeRange = 1...1440
     /// The user's time limit in seconds, or nil for none.
     public static func savedTimeLimit() -> TimeInterval? {
-        Preferences.load().timeLimitMinutes.map { TimeInterval(min(timeRange.upperBound, max(timeRange.lowerBound, $0)) * 60) }
+        timeLimit(minutes: Preferences.load().timeLimitMinutes)
+    }
+    /// timeLimitMinutes in preferences.json, as on every platform: absent or 0 is no limit.
+    public static func timeLimit(minutes: Int?) -> TimeInterval? {
+        minutes.flatMap { $0 > 0 ? TimeInterval(min(timeRange.upperBound, $0) * 60) : nil }
     }
     /// Saves the time limit for later requests (Settings and the CLI's /time); nil removes it.
     public static func saveTimeLimit(minutes: Int?) {
         var preferences = Preferences.load()
-        preferences.timeLimitMinutes = minutes.map { min(timeRange.upperBound, max(timeRange.lowerBound, $0)) }
+        preferences.timeLimitMinutes = minutes.flatMap { $0 > 0 ? min(timeRange.upperBound, $0) : nil }
         preferences.save()
     }
     /// The words for the time limit, for Settings and the CLI.
@@ -137,8 +141,12 @@ public final class Agent {
 
     /// The one message Mason's checks hand back with (agent-loop.md §2): facts, not orders.
     static func handBack(_ findings: [String]) -> String {
-        "Mason checked your work and found this:\n\n" + findings.joined(separator: "\n\n") + "\n\nDeal with what matters for the request, then answer again. If something here is not worth changing, say why."
+        "Mason checked your work and found this:\n\n" + findings.joined(separator: "\n\n") + "\n\nFix what is real, then answer again."
     }
+    /// What the model sees before a message the user sent while it worked (agent-loop.md §7), the same on every platform.
+    public static let steerLead = "The user added this while you were working:\n"
+    /// The caption over such a message in the thread.
+    public static let steeredCaption = "Steered while working"
 
     /// Whether the request, or the session's recent ones, is about a web page: then the browser check is offered.
     static func aboutAPage(_ request: String, session: Session) -> Bool {
@@ -341,6 +349,12 @@ public final class Agent {
     /// A question the model asked with ask_user, or the access it asked for with request_access. The request stops
     /// there and waits for the user's next message.
     var pendingAsk: OpenAsk?
+    /// Set for `mason exec` and background or scheduled runs, where nobody is watching: ask_user and request_access
+    /// get Asks.nobodyToAsk and the run carries on (docs/design/agent-loop.md §12).
+    public var unattended = false
+    /// What was answered for a command or host during this run (agent-loop.md §12): a refusal always, an approval
+    /// when nobody is watching, so a tool that retries is not asked about again.
+    let runAnswers = RunAnswers()
     /// Whether the model already suggested a note in this request; it may suggest one per request.
     var noteSuggested = false
     /// The reviewer that reads a request's changes before it may finish. Normally the model chosen with /roles; a test supplies its own.
@@ -418,11 +432,14 @@ public final class Agent {
     func relay(_ session: Session) -> NetworkRelay? {
         guard session.permission == .auto, !session.askOnly, NetworkSettings.asks(session, home: home) else { return nil }
         if network == nil {
-            let ask = approve
+            let ask = approve, remembered = runAnswers, remembersAllowed = unattended
             let always = NetworkSettings.alwaysAllowed(home: home, workspace: session.workspace)
             network = try? NetworkRelay(approve: { host in
                 // A host the user chose to always allow for this project is not asked about again. The rule names it exactly.
                 if always.contains(host) { return true }
+                // A host refused earlier in this run is not asked about again (agent-loop.md §12).
+                let key = "network\n" + host
+                if let known = remembered[key] { return known }
                 // The relay's thread waits here while the user is asked on the agent's side.
                 let answered = DispatchSemaphore(value: 0)
                 let answer = Answer()
@@ -436,12 +453,28 @@ public final class Agent {
                     answered.signal()
                 }
                 answered.wait()
+                if !answer.allowed || remembersAllowed { remembered[key] = answer.allowed }
                 return answer.allowed
             })
         }
         return network
     }
     final class Answer: @unchecked Sendable { var allowed = false }
+
+    /// Answers given during one run for a tool and its subject (a command, a host), safe to read from the relay's thread.
+    final class RunAnswers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [String: Bool] = [:]
+        /// The key for a plain yes/no approval that names its subject; nil for a question with named answers.
+        static func key(_ request: ApprovalRequest) -> String? {
+            request.choices.isEmpty && !request.subject.isEmpty ? request.tool + "\n" + request.subject : nil
+        }
+        subscript(key: String) -> Bool? {
+            get { lock.lock(); defer { lock.unlock() }; return answers[key] }
+            set { lock.lock(); answers[key] = newValue; lock.unlock() }
+        }
+        func clear() { lock.lock(); answers = [:]; lock.unlock() }
+    }
 
     /// What the relay let through or refused since `count` lines ago, as a note for a command's result.
     func networkNote(since count: Int) -> String {
@@ -973,6 +1006,7 @@ public final class Agent {
             var handedBack = false
             pendingAsk = nil
             noteSuggested = false
+            runAnswers.clear()
             // In Auto, Mason works out what it can check for itself before the work starts.
             var plan: DerivedPlan?
             if !resuming, derivesChecks, session.permission == .auto, !session.askOnly, Agent.wantsAcceptance(input, workspace: workspace) {
@@ -1036,10 +1070,15 @@ public final class Agent {
                 // Messages the user sent while the model worked go in before this call (agent-loop.md §7).
                 let steering = takeSteering()
                 if !steering.isEmpty {
-                    let said = steering.map(\.text).joined(separator: "\n\n")
-                    if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
-                    else { session.messages.append(ChatMessage(role: "user", content: "The user added while you worked:\n" + said)) }
-                    for message in steering { emit(.steered(message.text)) }
+                    for message in steering {
+                        // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
+                        let said = Agent.steerLead + message.text
+                        if session.messages.last?.role == "user", session.messages.last?.images == nil { session.messages[session.messages.count - 1].content += "\n\n" + said }
+                        else { session.messages.append(ChatMessage(role: "user", content: said)) }
+                        // The thread shows it under the request with "Steered while working".
+                        if !session.turns.isEmpty { session.turns[session.turns.count - 1].steering = (session.turns[session.turns.count - 1].steering ?? []) + [message.text] }
+                        emit(.steered(message.text))
+                    }
                     persist(session)
                 }
                 let offered = Agent.offered(allowed, enabled: enabledGroups)
@@ -1767,14 +1806,15 @@ public final class Agent {
                     guard sandboxed, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
                         _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                         // Without a sandbox on this computer Auto refuses the command; the model hears the way out.
-                        if sandboxed, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                        if sandboxed, !Shell.sandboxAvailable, let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                         throw error
                     }
                     let answer = try await resolveSandboxBlock(runnable, output: refused.description, workspace: workspace, timeout: limit, session: &session, onOutput: show)
-                    // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
+                    // Only a refusal the sandbox caused asks the user; any other start error (a missing program, say)
+                    // goes back to the model as it is, with no note about the sandbox (agent-loop.md §13).
                     if answer == nil {
                         _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-                        throw MasonError(refused.description + " " + StepOut.hint)
+                        throw refused
                     }
                     guard let answer, let rerun = answer.result else {
                         _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
@@ -1872,10 +1912,13 @@ public final class Agent {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
                                 project: URL(fileURLWithPath: session.workspace), sessionId: session.id.uuidString)
         }
+        let key = RunAnswers.key(request)
+        if let key, let known = runAnswers[key] { return known }
         session.state = "Awaiting review"
         persist(session)
         let answer = await waitingForUser { await approve(request) }
         session.state = "Running"
+        if let key, !answer || unattended { runAnswers[key] = answer }
         return answer
     }
 

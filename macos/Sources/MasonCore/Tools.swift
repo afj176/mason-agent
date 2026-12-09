@@ -510,11 +510,14 @@ extension Agent {
             // Never refused for its length (agent-loop.md §6); the app shortens a long one for display.
             guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty else { throw MasonError("ask_user needs a question.") }
             let answers = try Asks.options(arguments["options"], recommended: arguments["recommended"])
+            // Nobody watches this run: the model decides and says what it assumed (agent-loop.md §12).
+            if unattended { return (.completed, Asks.nobodyToAsk) }
             pendingAsk = OpenAsk(kind: .question, question: question, options: answers.options, recommended: answers.recommended)
             return (.completed, Asks.askedResult)
 
         case "request_access":
             guard readOnly else { throw MasonError("request_access is only for Plan; this session can already change files.") }
+            if unattended { _ = try Asks.reason(arguments["reason"]); return (.completed, Asks.nobodyToAsk) }
             pendingAsk = OpenAsk(kind: .access, question: try Asks.reason(arguments["reason"]))
             return (.completed, Asks.accessResult)
 
@@ -700,14 +703,15 @@ extension Agent {
                 guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
                     _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
                     // Without a sandbox on this computer Auto refuses the command; the model hears the way out.
-                    if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                    if confined, !Shell.sandboxAvailable, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
                     throw error
                 }
                 let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, timeout: limit, session: &session)
-                // Only a refusal the sandbox caused asks the user; any other start error goes back to the model with the way out.
+                // Only a refusal the sandbox caused asks the user; any other start error goes back to the model as it
+                // is, with no note about the sandbox (agent-loop.md §13).
                 if answer == nil {
                     _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-                    throw MasonError(refused.description + " " + StepOut.hint)
+                    throw refused
                 }
                 guard let answer, let rerun = answer.result else {
                     _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)

@@ -117,6 +117,20 @@ struct ThreadTurn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             RequestBubble(turn: turn)
+            // Messages sent to steer the request while it ran, each its own bubble under the request (agent-loop.md §7).
+            ForEach(Array((turn.steering ?? []).enumerated()), id: \.offset) { _, steered in
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(Agent.steeredCaption).font(.system(size: 11)).foregroundStyle(Brand.muted)
+                    Text(steered)
+                        .font(.system(size: Size.chat)).lineSpacing(3)
+                        .foregroundStyle(Brand.ink)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 12))
+                        .frame(maxWidth: 520, alignment: .trailing)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
             if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty || !(turn.reasoning ?? "").isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     // While the run goes its items stay open, in order (docs/design/live-runs.md); once it is done the
@@ -130,7 +144,8 @@ struct ThreadTurn: View {
                     if !live, let thought = turn.reasoning, !thought.isEmpty {
                         ThoughtView(text: thought)
                     }
-                    if !live, !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
+                    // The model's final message is the answer, always; a status is shown beside it, never in its place (agent-loop.md §11).
+                    if !live, !turn.answer.isEmpty {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)
                     }
                     // Pages, PDFs, pictures and CSV files the reply made or names, each with Open (rich-replies.md §5).

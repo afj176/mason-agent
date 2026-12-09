@@ -194,6 +194,15 @@ public enum BackgroundTasks {
             + (task.branch.map { "Works in its own copy of the project (a worktree) on \($0). You review and apply its changes when it's done." } ?? (task.warning ?? "It works in this project folder."))
     }
 
+    /// A finished run's line in /task show and open: the model's final answer, with the run's state beside it when
+    /// it did not end Done; the state alone only when there is no answer (agent-loop.md §11).
+    public static func finishedLine(_ data: [String: Any]) -> String {
+        let state = data["state"] as? String ?? ""
+        let answer = (data["answer"] as? String).map { String($0.prefix(1200)) } ?? ""
+        if answer.isEmpty { return "finished: " + state }
+        return state.isEmpty || state == "Done" ? answer : "[" + state + "] " + answer
+    }
+
     // MARK: reading and answering
 
     /// A run's state. A worker that has gone without finishing is reported as such.
@@ -392,6 +401,8 @@ public enum BackgroundTasks {
                     default: break
                     }
                 })
+                // Nobody watches a background or scheduled run: a question gets Asks.nobodyToAsk (agent-loop.md §12).
+                agent.unattended = true
                 await agent.run(&session, request: task.prompt)
                 let stopped = FileManager.default.fileExists(atPath: cancelFile)
                 let state = stopped ? "Stopped" : session.state == "Completed" ? "Done" : session.state == "Failed" ? "Failed" : "Stopped"
@@ -585,7 +596,7 @@ public enum BackgroundTasks {
                 switch type {
                 case "tool.result": lines.append("  \(data["tool"] as? String ?? "") \(data["subject"] as? String ?? "")  →  \(data["state"] as? String ?? "")")
                 case "caught": lines.append("  ◈ " + CaughtKinds.label(data["kind"] as? String ?? ""))
-                case "task.finished": lines.append("  " + ((data["answer"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(1200)) } ?? "finished: \(data["state"] as? String ?? "")"))
+                case "task.finished": lines.append("  " + finishedLine(data))
                 default: break
                 }
             }
@@ -673,7 +684,7 @@ public enum BackgroundTasks {
                 guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let type = object["type"] as? String, let data = object["data"] as? [String: Any] else { continue }
                 switch type {
                 case "tool.result": lines.append("  \(data["tool"] as? String ?? "") \(data["subject"] as? String ?? "")  →  \(data["state"] as? String ?? "")")
-                case "task.finished": lines.append("  " + ((data["answer"] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(1200)) } ?? "finished: \(data["state"] as? String ?? "")"))
+                case "task.finished": lines.append("  " + finishedLine(data))
                 default: break
                 }
             }

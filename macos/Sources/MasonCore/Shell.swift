@@ -13,6 +13,8 @@ public struct CommandResult: Equatable {
     /// What the sandbox refused during the run, read from its violation log (docs/design/sandbox.md §2). Filled only
     /// for a sandboxed command that failed.
     public var denials: [SandboxDenial] = []
+    /// Whether the sandbox's violation log was read for this run, so `denials` is the whole story (agent-loop.md §13).
+    public var logged = false
 }
 
 /// What one sandboxed run may do (docs/design/sandbox.md): the folders it writes, what it may not read, its network.
@@ -110,6 +112,9 @@ public enum SandboxProfile {
             "(deny default\(tag))",
             "(allow process-fork)",
             "(allow process-exec)",
+            // The user's own programs load their native modules (Python user-site extensions, Node addons, build
+            // scripts' libraries) from wherever they are installed (sandbox.md §1a).
+            "(allow file-map-executable)",
             "(deny process-exec " + launchers.map { "(literal \(quoted($0)))" }.joined(separator: " ") + tag + ")",
             "(allow signal (target same-sandbox))",
             "(allow process-info* (target same-sandbox))",
@@ -298,7 +303,7 @@ public enum Shell {
         try Task.checkCancellation()
         // Clipped output is not a failure: only the exit code (and the time limit) says that.
         return CommandResult(exitCode: process.terminationStatus, output: text + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
-                             truncated: truncated, timedOut: timedOut, denials: denials)
+                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log != nil)
     }
 
     /// The longest a model may ask a command to run, and what it gets when it does not ask (§8).

@@ -267,6 +267,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var confirmed: [String]?
     /// What the model said before its tool calls, each at the call it came before (docs/design/live-runs.md).
     public var notes: [TurnNote]?
+    /// Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).
+    public var steering: [String]?
     /// How long the model thought during this request, in seconds.
     public var thought: Double?
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude

@@ -489,7 +489,7 @@ public struct Preferences: Codable {
     public var llamaServer: String?
     /// The steps a request may take before it pauses, 1–500; nil is the default of 200 (Agent.actionLimit).
     public var stepLimit: Int?
-    /// The minutes a request may run before it pauses; nil is no limit (docs/design/agent-loop.md §8).
+    /// The minutes a request may run before it pauses, saved as timeLimitMinutes; absent or 0 is no limit (docs/design/agent-loop.md §8).
     public var timeLimitMinutes: Int?
     /// Settings › Prove changes with tests: the before-and-after test proof, off unless the user turns it on (agent-loop.md §2).
     public var proveChangesWithTests: Bool?

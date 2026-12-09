@@ -69,7 +69,7 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertLessThanOrEqual(handed.count, 1, "all checks together hand back at most once")
         XCTAssertFalse(session.activities.contains { $0.tool == "test_proof" }, "the test proof is off unless the user turns it on")
         XCTAssertEqual(session.state, "Completed")
-        XCTAssertTrue(Agent.handBack(["x"]).contains("If something here is not worth changing, say why."))
+        XCTAssertTrue(Agent.handBack(["x"]).hasSuffix("Fix what is real, then answer again."))
         XCTAssertTrue(Agent.isTestCommand("swift test --filter X") && Agent.isTestCommand("npm test") && Agent.isTestCommand("python -m pytest -q"))
         XCTAssertFalse(Agent.isTestCommand("ls tests"))
     }
@@ -180,6 +180,10 @@ final class AgentLoopTests: XCTestCase {
         await agent.run(&session, request: "Read a.txt")
         XCTAssertEqual(model.seen.count, 2)
         XCTAssertTrue(model.seen[1].map(\.content).joined().contains("Use tabs, please."), "added before the next model call")
+        XCTAssertTrue(model.seen[1].map(\.content).joined().contains(Agent.steerLead + "Use tabs, please."), "with the same lead as Linux and Windows")
+        XCTAssertEqual(Agent.steerLead, "The user added this while you were working:" + String(UnicodeScalar(10)))
+        XCTAssertEqual(Agent.steeredCaption, "Steered while working")
+        XCTAssertEqual(session.turns.last?.steering, ["Use tabs, please."], "the thread shows it under the request")
         XCTAssertEqual(session.activities.first?.state, .completed, "what was running was not cancelled")
         XCTAssertEqual(session.ending?.code, "done")
     }
