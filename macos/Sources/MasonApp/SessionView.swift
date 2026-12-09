@@ -35,7 +35,7 @@ struct EndingCard: View {
                 if let hint = RunEnding.hint(ending.code, terminal: false) {
                     Text(hint).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 }
-                if ["step_limit", "time_limit"].contains(ending.code), Agent.continuable(session) {
+                if Agent.continuable(session) {
                     Button("Continue") { model.continueRequest() }
                         .buttonStyle(ShellButtonStyle(primary: true, size: 13))
                         .disabled(model.running)

@@ -163,7 +163,7 @@ public enum ModelRecords {
     public static func family(_ tool: String) -> String {
         switch tool {
         case "search_files", "search_next", "semantic_search": return "search"
-        case "edit_file", "write_file", "apply_edits": return "edit"
+        case "edit_file", "write_file", "apply_edits", "apply_patch": return "edit"
         case "check_page", "open_preview", "verify_acceptance": return "page"
         case "web_fetch", "web_search": return "web"
         default:

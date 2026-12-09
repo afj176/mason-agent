@@ -147,7 +147,7 @@ public struct RunEnding: Codable, Equatable {
         case "model_loop": return RepeatStop.origin + " Send another message to continue, or " + larger
         case "model_stuck": return RepeatStop.origin + " Try rephrasing, or " + larger
         case "step_limit", "time_limit": return terminal ? "/continue goes on from here with a fresh budget, or send another message." : "Continue goes on from here with a fresh budget, or send another message."
-        case "model_unavailable": return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model."
+        case "model_unavailable": return terminal ? "/continue tries the step again. Start the server again with /models, or choose another with /model." : "Continue tries the step again. Start the server again in Models, or choose another model."
         default: return nil
         }
     }
@@ -155,6 +155,35 @@ public struct RunEnding: Codable, Equatable {
     public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_unavailable", "blocked"]
     /// "1 file kept", "3 files kept".
     public static func keptText(_ count: Int) -> String { "\(count) file\(count == 1 ? "" : "s") kept" }
+}
+
+/// One step of the model's working plan from update_plan: pending, in_progress or completed (harness-parity §10).
+public struct PlanStep: Codable, Equatable, Sendable {
+    public var step: String
+    public var status: String
+    public init(step: String, status: String) { self.step = step; self.status = status }
+    public static let statuses = ["pending", "in_progress", "completed"]
+    /// [ ] pending, [~] in progress, [x] completed, as Linux and Windows show it.
+    public var mark: String { status == "completed" ? "[x]" : status == "in_progress" ? "[~]" : "[ ]" }
+    public static func text(_ steps: [PlanStep]) -> String { steps.map { $0.mark + " " + $0.step }.joined(separator: "\n") }
+
+    /// The steps from update_plan's arguments. "done" and "in progress" are read as completed and in_progress.
+    public static func parse(_ arguments: [String: Any]) throws -> [PlanStep] {
+        guard let items = arguments["plan"] as? [Any], (1...30).contains(items.count) else { throw MasonError("update_plan needs plan: 1 to 30 steps, each {step, status}.") }
+        var steps: [PlanStep] = []
+        for item in items {
+            guard let object = item as? [String: Any], let step = (object["step"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !step.isEmpty else {
+                throw MasonError("Each plan step needs step (text) and status.")
+            }
+            var status = ((object["status"] as? String) ?? "pending").lowercased()
+            if status == "in progress" || status == "in-progress" { status = "in_progress" }
+            if status == "done" { status = "completed" }
+            guard statuses.contains(status) else { throw MasonError("A step's status is pending, in_progress or completed.") }
+            steps.append(PlanStep(step: String(step.prefix(200)), status: status))
+        }
+        guard steps.filter({ $0.status == "in_progress" }).count <= 1 else { throw MasonError("At most one step is in_progress at a time.") }
+        return steps
+    }
 }
 
 /// One file as it was before a request first touched it, so the request can be undone.
@@ -298,6 +327,10 @@ public struct Session: Codable, Identifiable {
     public var references: [String]?
     /// The saved plan, if the user made one.
     public var milestones: [Milestone]?
+    /// The model's working plan from update_plan (docs/design/harness-parity.md §10). Kept through compaction and Continue.
+    public var planSteps: [PlanStep]?
+    /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
+    public var pendingImages: [String]?
     /// The window of another app the user attached, which Mason may read and, with approval, operate.
     public var desktop: DesktopWindow?
     /// A note the model suggested with suggest_note, until the user remembers or dismisses it.

@@ -230,14 +230,15 @@ public enum SandboxPaths {
 
 /// The environment a sandboxed command gets (§5): the user's, minus secrets and agent sockets.
 public enum SandboxEnvironment {
-    static let secretWords = ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH", "SESSION"]
+    /// A name part (split on `_`, any case) that marks a secret: GITHUB_TOKEN goes, GIT_AUTHOR_NAME and KEYBOARD stay.
+    static let secretWords: Set<String> = ["KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PASS", "CREDENTIAL", "CREDENTIALS", "AUTH", "SESSION"]
     static let sockets: Set<String> = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS"]
     /// Proxy settings the user had: replaced by Mason's relay, and they can carry a password.
     static let proxies: Set<String> = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"]
 
     public static func secret(_ name: String) -> Bool {
         let upper = name.uppercased()
-        return sockets.contains(upper) || proxies.contains(upper) || secretWords.contains { upper.contains($0) }
+        return sockets.contains(upper) || proxies.contains(upper) || upper.split(separator: "_").contains { secretWords.contains(String($0)) }
     }
 
     public static func validName(_ name: String) -> Bool {

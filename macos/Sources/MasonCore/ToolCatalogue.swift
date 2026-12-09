@@ -30,6 +30,8 @@ public enum ToolCatalogue {
         tool("edit_file", "core", "Replaces one passage in a file", changes: true),
         tool("apply_edits", "core", "Makes several replacements in one file", changes: true),
         tool("write_file", "core", "Creates or replaces a file", changes: true),
+        tool("apply_patch", "core", "Applies a patch to files: add, update, delete, move", changes: true),
+        tool("update_plan", "core", "Keeps the plan of the request's steps, shown live"),
         tool("run_shell", "core", "Runs a shell command in the project", changes: true),
         tool("run_command", "core", "Runs one program with exact arguments", changes: true),
         tool("ask_user", "core", "Asks you a question and waits for the answer"),

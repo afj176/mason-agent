@@ -24,14 +24,27 @@ public struct MasonError: Error, CustomStringConvertible, LocalizedError {
     public static func http(_ status: Int, _ description: String) -> MasonError { var error = unavailable(description); error.httpStatus = status; return error }
     /// True when a path was rejected: outside the project, absolute, or naming excluded content.
     public var invalidPath = false
+    /// The model server's connection went away mid-reply (harness-parity §2).
+    public var connectionLost = false
+    /// The reply stream stopped before it said it was done.
+    public var incomplete = false
+    /// The server's Retry-After, in seconds.
+    public var retryAfter: TimeInterval?
+    /// The step was retried and the server still dropped it: the run pauses with Continue instead of failing.
+    public var dropped = false
     static func rejected(_ description: String) -> MasonError { var error = MasonError(description); error.invalidPath = true; return error }
     public var errorDescription: String? { description }
 }
 
 public struct SearchMatch: Equatable {
     public let path: String
+    /// The line number; in files and count output, the number of matching lines.
     public let line: Int
     public let text: String
+    /// Context lines before and after, when asked for.
+    public var before: [String] = []
+    public var after: [String] = []
+    public init(path: String, line: Int, text: String) { self.path = path; self.line = line; self.text = text }
 }
 
 /// A project folder. Every file tool goes through `resolve`, which keeps paths inside the folder,
@@ -39,10 +52,9 @@ public struct SearchMatch: Equatable {
 public struct Workspace {
     public let root: URL
 
-    static let excludedFolders: Set<String> = [
-        ".git", ".svn", ".hg", ".ssh", ".aws", ".azure", ".gnupg", "node_modules", ".build", "build", "DerivedData", "Pods",
-        "vendor", ".venv", "venv", "dist", "target", ".cache", "__pycache__", ".mason-sandbox",
-    ]
+    /// The only names refused by name are secrets: git's internals, private keys and .env files (harness-parity §1).
+    /// What a listing or search leaves out comes from the project's ignore files (IgnoreRules), never from a list.
+    static let excludedFolders: Set<String> = [".git"]
     static let secretSuffixes = [".pem", ".key", ".pfx", ".p12", ".kdbx", ".keychain", ".keychain-db", ".mobileprovision"]
     public static let maxFileBytes = 2 * 1024 * 1024
 
@@ -147,8 +159,10 @@ public struct Workspace {
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
 
-    /// Project-relative file paths in a stable order, skipping excluded folders. `truncated` is true when the limit cut the listing.
+    /// Project-relative file paths in a stable order, skipping what the project's ignore files ignore and other version
+    /// control folders. `truncated` is true when the limit cut the listing.
     public func files(under relative: String = ".", limit: Int = 2000) throws -> (paths: [String], truncated: Bool) {
+        let ignore = IgnoreRules(root: root)
         let named = alias(relative) ?? relative
         let start = named == "." || named.isEmpty ? root : try resolve(named)
         var found: [String] = []
@@ -160,10 +174,12 @@ public struct Workspace {
             let entries = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                 let name = entry.lastPathComponent
-                if Workspace.forbidden(name) || name == ".DS_Store" { continue }
+                if Workspace.forbidden(name) || name == ".DS_Store" || name == ".svn" || name == ".hg" { continue }
                 let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 if values?.isSymbolicLink == true { continue }
-                if values?.isDirectory == true { pending.append((entry, prefix + name + "/")); continue }
+                let folder = values?.isDirectory == true
+                if ignore.ignored(prefix + name, isFolder: folder, parentsChecked: true) { continue }
+                if folder { pending.append((entry, prefix + name + "/")); continue }
                 if found.count >= limit { truncated = true; break }
                 found.append(prefix + name)
             }
@@ -189,32 +205,6 @@ public struct Workspace {
     /// files over 2 MiB are skipped. `from` resumes at a file and line a previous page stopped at, instead of counting
     /// `skip` matches again; `next` is where this page stopped when it filled up.
     public func search(_ query: String, in paths: [String], limit: Int = 100, skip: Int = 0, from: (file: Int, line: Int)? = nil) throws -> (matches: [SearchMatch], next: (file: Int, line: Int)?) {
-        guard !query.isEmpty, query.count <= 400 else { throw MasonError("Search for 1–400 characters.") }
-        let needle = query.lowercased()
-        var matches: [SearchMatch] = []
-        var seen = 0
-        let first = from?.file ?? 0
-        guard first < paths.count else { return ([], nil) }
-        for index in first..<paths.count {
-            let path = paths[index]
-            guard let url = try? resolve(path), let data = try? Data(contentsOf: url), data.count <= Workspace.maxFileBytes,
-                  !data.prefix(8192).contains(0) else { continue }
-            let text = String(decoding: data, as: UTF8.self)
-            // Most files hold no match: one look at the whole file first.
-            guard text.lowercased().contains(needle) else { continue }
-            let startLine = index == first ? (from?.line ?? 0) : 0
-            var number = 0
-            for line in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }) {
-                number += 1
-                if number <= startLine { continue }
-                if line.lowercased().contains(needle) {
-                    seen += 1
-                    if seen <= skip { continue }
-                    matches.append(SearchMatch(path: path, line: number, text: String(line.prefix(300))))
-                    if matches.count >= limit { return (matches, (index, number)) }
-                }
-            }
-        }
-        return (matches, nil)
+        try search(SearchQuery(query), in: paths, limit: limit, skip: skip, from: from)
     }
 }

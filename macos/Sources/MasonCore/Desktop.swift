@@ -111,7 +111,7 @@ public struct ModelVision: DesktopVision {
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
+        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
         let content: [[String: Any]] = [["type": "text", "text": Vision.prompt(task, frame: frame)], ["type": "image_url", "image_url": ["url": "data:image/png;base64," + frame.png.base64EncodedString()]]]
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": endpoint.model, "stream": false, "temperature": 0, "max_tokens": 400, "messages": [["role": "user", "content": content]]] as [String: Any])
         let data: Data

@@ -149,12 +149,14 @@ final class CLI {
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let chosen = ["auto": AccessLevel.auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
             if let url = values["endpoint"], let model = values["model"] {
-                _ = try ModelEndpoint.validated(url)
+                // A server on the local network is added by naming it here, and marked remote (harness-parity §15).
+                let checked = try Connections.explicitlyAdded(url)
                 // Remembered, so the next plain "mason" and the app use the same server while it is running.
-                cli.use(ModelEndpoint(url: try ModelEndpoint.validated(url).absoluteString, model: model), name: model)
+                cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model)
             }
             await cli.loop(resumed: flags.contains("resume"))
             cli.server?.stop()
+            await Mcp.stopAll()
             await KeptLanguageServers.stop()
             return 0
         } catch {
@@ -208,9 +210,12 @@ final class CLI {
     func banner(resumed: Bool) {
         var lines = [
             Term.paint(Term.bold + Term.accent, "Mason Agent") + Term.paint(Term.dim, "  ·  " + workspace.root.path),
-            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
+            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName + (endpoint?.isRemote == true ? Term.paint(Term.dim, " · remote") : "")) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
         ]
         if resumed { lines.append(Term.paint(Term.dim, "resumed ") + session.title + Term.paint(Term.dim, "  ·  \(session.turns.count) requests  ·  \(session.state)")) }
+        // A project's .mcp.json is offered for import, never used by itself (harness-parity §11).
+        let importable = Mcp.importable(workspace.root, home: home)
+        if !importable.isEmpty { lines.append(Term.paint(Term.dim, "This project's .mcp.json lists " + importable.map(\.name).joined(separator: ", ") + ". /mcp import adds them.")) }
         Term.line()
         let picture = Term.picture()
         if picture.isEmpty { for line in lines { Term.line("  " + line) }; return }
@@ -1329,14 +1334,32 @@ final class CLI {
             }
             Term.line()
             for server in servers {
-                Term.line("  \(Term.paint(server.enabled ? Term.accent : Term.dim, server.name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(Term.clip(server.transport, max(20, Term.width - 44)))" + Term.paint(Term.dim, server.enabled ? "" : "  off"))
+                Term.line("  \(Term.paint(server.enabled ? Term.accent : Term.dim, server.name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(Term.clip(server.transport, max(20, Term.width - 44)))" + Term.paint(Term.dim, (server.enabled ? "" : "  off") + (McpOAuth.signedIn(server, home: home) ? "  signed in" : "") + (server.timeoutSeconds.map { "  \(Int($0)) s limit" } ?? "")))
                 Term.line(Term.paint(Term.dim, "    " + (server.tools.isEmpty ? "no tools allowed yet" : "may call: " + server.tools.joined(separator: ", "))))
             }
-            Term.line(Term.paint(Term.dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."))
+            Term.line(Term.paint(Term.dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers; /mcp login NAME signs in to one that asks."))
         case "add":
-            guard words.count >= 3 else { throw MasonError("Use /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments].") }
+            guard words.count >= 3 else { throw MasonError("Use /mcp add NAME https://HOST/mcp [--header NAME:VALUE] [--timeout SECONDS], or /mcp add NAME /full/path/to/program [arguments].") }
             guard !servers.contains(where: { $0.name.lowercased() == words[1].lowercased() }) else { throw MasonError("An MCP server named \(words[1]) is already registered.") }
-            let server = words[2].hasPrefix("/") ? McpServer(name: words[1], executable: words[2], arguments: Array(words.dropFirst(3))) : McpServer(name: words[1], endpoint: words[2])
+            var server = words[2].hasPrefix("/") ? McpServer(name: words[1], executable: words[2], arguments: Array(words.dropFirst(3))) : McpServer(name: words[1], endpoint: words[2])
+            if server.executable == nil {
+                // Headers (an API key, say) and the time one request may take, for an HTTP server.
+                var rest = Array(words.dropFirst(3))
+                while let option = rest.first {
+                    rest.removeFirst()
+                    guard let value = rest.first else { throw MasonError("\(option) needs a value.") }
+                    rest.removeFirst()
+                    switch option {
+                    case "--header":
+                        guard let colon = value.firstIndex(of: ":") else { throw MasonError("Write a header as NAME:VALUE.") }
+                        server.headers = (server.headers ?? [:]).merging([String(value[..<colon]): String(value[value.index(after: colon)...])]) { $1 }
+                    case "--timeout":
+                        guard let seconds = Double(value), (1...600).contains(seconds) else { throw MasonError("--timeout takes 1 to 600 seconds.") }
+                        server.timeoutSeconds = seconds
+                    default: throw MasonError("Unknown option \(option). Use --header or --timeout.")
+                    }
+                }
+            }
             try Mcp.validate(server)
             servers.append(server); try Mcp.save(servers, home: home)
             Term.line("  Registered " + Term.paint(Term.bold, server.name) + Term.paint(Term.dim, "  ·  \(server.transport)  ·  no tools allowed yet"))
@@ -1365,8 +1388,30 @@ final class CLI {
             let removed = servers.remove(at: try index(words.dropFirst().first))
             try Mcp.save(servers, home: home)
             Term.line(Term.paint(Term.dim, "  Removed \(removed.name)."))
+        case "import":
+            // The servers this project's .mcp.json lists, registered with no tools allowed yet.
+            let found = Mcp.importable(workspace.root, home: home)
+            guard !found.isEmpty else { Term.line(Term.paint(Term.dim, "  This project has no .mcp.json servers to import.")); return }
+            let done = try Mcp.importServers(found, home: home)
+            if !done.added.isEmpty { Term.line("  Imported " + done.added.joined(separator: ", ") + Term.paint(Term.dim, "  ·  no tools allowed yet; /mcp tools NAME shows what each offers.")) }
+            if !done.skipped.isEmpty { Term.line(Term.paint(Term.yellow, "  Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", "))) }
+        case "login":
+            let server = servers[try index(words.dropFirst().first)]
+            Term.line(Term.paint(Term.dim, "  Signing in to \(server.name) in your browser…"))
+            try await McpOAuth.login(server, home: home) { url in
+                Term.line(Term.paint(Term.dim, "  If no browser opened, go to: ") + url.absoluteString)
+                let opener = Process()
+                opener.executableURL = URL(fileURLWithPath: FileManager.default.isExecutableFile(atPath: "/usr/bin/open") ? "/usr/bin/open" : "/usr/bin/xdg-open")
+                opener.arguments = [url.absoluteString]
+                try? opener.run()
+            }
+            Term.line("  Signed in to " + Term.paint(Term.bold, server.name) + ".")
+        case "logout":
+            let server = servers[try index(words.dropFirst().first)]
+            McpOAuth.signOut(server, home: home)
+            Term.line(Term.paint(Term.dim, "  Signed out of \(server.name)."))
         default:
-            throw MasonError("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off or /mcp remove.")
+            throw MasonError("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off, /mcp remove, /mcp import, /mcp login or /mcp logout.")
         }
     }
 
@@ -1375,7 +1420,7 @@ final class CLI {
         Term.line()
         row("Project", workspace.root.path)
         row("Session", session.title + Term.paint(Term.dim, "  \(session.id.uuidString.prefix(8)) · \(session.state)"))
-        row("Model", endpoint.map { endpointName + Term.paint(Term.dim, "  " + $0.url) } ?? Term.paint(Term.yellow, "none running"))
+        row("Model", endpoint.map { endpointName + Term.paint(Term.dim, ($0.isRemote ? "  remote · " : "  ") + $0.url) } ?? Term.paint(Term.yellow, "none running"))
         row("Access", accessLine)
         row("Shell", Shell.path + (Shell.sandboxAvailable ? Term.paint(Term.dim, "  ·  sandbox available for Auto") : Term.paint(Term.yellow, "  ·  no sandbox: Auto refuses commands")))
         if let agent = session.agent { row("Agent", agent) }

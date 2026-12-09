@@ -121,7 +121,9 @@ final class ModelAbilitiesTests: XCTestCase {
         var (store2, session2) = try self.session(.reviewEdits)
         let again = ScriptedModel([call("read_file", ["path": "huge.txt"]), ModelReply(text: "Done.")])
         await Agent(store: store2, model: again, approve: { _ in true }, emit: { _ in }).run(&session2, request: "Read")
-        XCTAssertEqual(again.seen[1].last!.content, "Error: huge.txt is larger than 2 MiB. Read the rest with read_file offset=1 limit=200.")
+        // Larger than 2 MiB is paged, not refused (harness-parity §5).
+        XCTAssertTrue(again.seen[1].last!.content.hasPrefix("[huge.txt is larger than 2 MiB, so it is shown a page at a time.]"), String(again.seen[1].last!.content.prefix(200)))
+        XCTAssertLessThan(again.seen[1].last!.content.count, 200_000)
     }
 
     func testCheckPageDescriptionListsHeadingAndCanvasSteps() throws {

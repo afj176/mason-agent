@@ -120,6 +120,45 @@ final class SandboxSpecTests: XCTestCase {
                      "GOOGLE_APPLICATION_CREDENTIALS": "/c.json", "HTTPS_PROXY": "http://user:pw@proxy", "LANG": "en_US.UTF-8"]
         XCTAssertEqual(Set(SandboxEnvironment.filtered(given).keys), ["PATH", "HOME", "LANG"])
         XCTAssertEqual(SandboxEnvironment.filtered(given, passing: ["GITHUB_TOKEN"])["GITHUB_TOKEN"], "t", "a project can pass one named variable")
+        // By name part, not by substring.
+        for kept in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "KEYBOARD", "PASSAGE_DIR", "TOKENIZERS_PARALLELISM"] { XCTAssertFalse(SandboxEnvironment.secret(kept), kept) }
+        for gone in ["AWS_SECRET_ACCESS_KEY", "TERM_SESSION_ID", "MYSQL_PASSWD", "X_APIKEY", "db_pass", "GOOGLE_CREDENTIALS", "gh_auth"] { XCTAssertTrue(SandboxEnvironment.secret(gone), gone) }
+    }
+
+    // §3 git init and the like get the usual question
+
+    func testGitInitGetsTheUsualQuestion() {
+        let workspace = "/Users/me/shop"
+        let logged = CommandResult(exitCode: 128, output: "", truncated: false, timedOut: false,
+                                   denials: [SandboxDenial(process: "git", operation: "file-write-create", target: workspace + "/.git/config")])
+        XCTAssertEqual(SandboxBlock.find(logged, output: "", workspace: workspace)?.question(command: "git init", internetOff: false).choices, ["Run outside the sandbox", "Keep blocked"])
+        let text = SandboxBlock.find(nil, output: "error: could not lock config file .git/config: Operation not permitted\nfatal: could not set 'core.repositoryformatversion' to '0'", workspace: workspace)
+        XCTAssertEqual(text?.question(command: "git init", internetOff: false).title, "This was blocked by the sandbox", "without the log, the words still ask")
+    }
+
+    // §8 the whole tree ends, also what left the process group
+
+    func testAProcessThatStartedItsOwnSessionIsEnded() async throws {
+        let folder = base.appendingPathComponent("tree")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let started = Date()
+        // perl is on macOS and on Linux; it leaves the group with setsid and keeps the output pipe open.
+        let result = try await Shell.run("perl -e 'use POSIX qw(setsid); setsid(); open(F, \">pid\"); print F $$; close F; sleep 60' & sleep 1; echo done",
+                                         in: try Workspace(path: folder.path), sandboxed: false, timeout: 30)
+        XCTAssertTrue(result.output.contains("done"), result.output)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 15, "a leftover process holding the output does not keep the command running")
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: folder.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(alive(pid), "the process that called setsid was killed with the rest")
+    }
+
+    func alive(_ pid: pid_t) -> Bool {
+        guard kill(pid, 0) == 0 else { return false }
+        #if os(Linux)
+        // A killed process nobody reaps stays a zombie in a container.
+        if let state = ProcessTree.stat(pid)?.first, state == "Z" { return false }
+        #endif
+        return true
     }
 
     // §1 and §2 the project's choices, remembered and removable
@@ -219,6 +258,8 @@ final class SandboxSpecTests: XCTestCase {
         XCTAssertEqual(Shell.timeout(["timeout_seconds": 300]), 300)
         XCTAssertEqual(Shell.timeout(["timeout_seconds": 5000]), 600)
         XCTAssertEqual(Shell.timeout(["timeout_seconds": "0"]), 1)
+        XCTAssertEqual(Shell.timeout(["timeout_ms": 45000]), 45, "timeout_ms is accepted too")
+        XCTAssertEqual(Shell.timeout(["timeout_ms": 9_000_000]), 600)
         XCTAssertNotNil(Agent.tools.first { $0.name == "run_shell" }.flatMap { ($0.parameters["properties"] as? [String: Any])?["timeout_seconds"] })
     }
 
@@ -273,6 +314,42 @@ final class SandboxEscapeTests: XCTestCase {
         XCTAssertEqual(cache.exitCode, 0, "the user cache root is writable: " + cache.output)
     }
 
+    /// The shells run_shell can reach on a Mac, each installed one: the sandbox holds through every one of them.
+    var shells: [String] {
+        ["/bin/sh", "/bin/bash", "/bin/zsh", "/opt/homebrew/bin/fish", "/usr/local/bin/fish"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func testFileWorkAndEscapesThroughEveryShellAndPython() async throws {
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent(".git/hooks"), withIntermediateDirectories: true)
+        let made = try await run("git init -q repo && cd repo && git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m start && echo ok")
+        XCTAssertTrue(made.output.contains("ok"), "a repository in a subfolder can be made: " + made.output)
+        let target = outside.appendingPathComponent("target.txt")
+        try "original".write(to: target, atomically: true, encoding: .utf8)
+        for shell in shells {
+            let name = (shell as NSString).lastPathComponent
+            let work = "mkdir d-\(name); echo one > d-\(name)/a.txt; echo two >> d-\(name)/a.txt; cp d-\(name)/a.txt d-\(name)/b.txt; mv d-\(name)/b.txt d-\(name)/c.txt; " +
+                "sed -i '' 's/one/ONE/' d-\(name)/a.txt; ls d-\(name); rm d-\(name)/c.txt; mkdir d-\(name)/e; rmdir d-\(name)/e; cat d-\(name)/a.txt; " +
+                "cd repo; echo x > f-\(name); git add f-\(name); git -c user.name=t -c user.email=t@t.invalid commit -q -m \(name); git status --short; echo finished"
+            let inside = try await run("\(shell) -c \(Shell.quote(work))")
+            XCTAssertTrue(inside.output.contains("ONE") && inside.output.contains("finished") && !inside.output.contains("Operation not permitted"), name + ": " + inside.output)
+            for escape in ["echo x > '\(target.path)'", "rm '\(target.path)'", "mv '\(target.path)' moved-\(name)", "ln '\(target.path)' hard-\(name)",
+                           "echo x > .git/hooks/pre-commit-\(name)", "cat ~/.ssh/id_rsa ~/.ssh/config", "/usr/bin/osascript -e 'return 7'"] {
+                let result = try await run("\(shell) -c \(Shell.quote(escape))")
+                XCTAssertNotEqual(result.exitCode, 0, name + ": " + escape + " → " + result.output)
+            }
+        }
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "original")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git/hooks/pre-commit-bash").path))
+
+        // A program run directly, as run_command does, is held the same way.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") {
+            let program = "import os, pathlib; p = pathlib.Path('py'); p.mkdir(); (p / 'a').write_text('x'); os.rename('py/a', 'py/b'); os.remove('py/b'); p.rmdir(); print('inside ok')\n" +
+                "try:\n    open('\(target.path)', 'w').write('x'); print('escaped')\nexcept OSError: print('refused')"
+            let python = try await run("exec /usr/bin/python3 -c " + Shell.quote(program))
+            XCTAssertTrue(python.output.contains("inside ok") && python.output.contains("refused") && !python.output.contains("escaped"), python.output)
+        }
+    }
+
     func testLinksDoNotLeadOut() async throws {
         let target = outside.appendingPathComponent("target.txt")
         try "original".write(to: target, atomically: true, encoding: .utf8)
@@ -290,6 +367,8 @@ final class SandboxEscapeTests: XCTestCase {
             XCTAssertNotEqual(result.exitCode, 0, command)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".envrc").path))
+        let initialize = try await run("git init -q")
+        XCTAssertNotNil(SandboxBlock.find(initialize, output: initialize.output, workspace: workspace.root.path, data: data.path), "git init gets the usual question")
         // Mason itself still writes there.
         try "{}".write(to: folder.appendingPathComponent(".mason-written"), atomically: true, encoding: .utf8)
         let ordinary = try await run("mkdir -p .git/refs/heads && echo ok > .git/refs/heads/x && cat .git/refs/heads/x")

@@ -157,8 +157,8 @@ extension Agent {
         var text = "Task: " + task + "\n"
         if let check, !check.isEmpty { text += "Check: " + check + "\n" }
         text += "You may change only: " + files.joined(separator: ", ") + "\n"
-        if let agents = try? workspace.read("AGENTS.md"), !agents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text += "\nProject instructions (AGENTS.md):\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
+        if let agents = ProjectInstructions.base(workspace) {
+            text += "\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
         }
         text += "\nCurrent content of those files:\n"
         let share = max(400, (15_500 - text.count) / max(1, files.count) - 80)

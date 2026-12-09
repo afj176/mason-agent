@@ -368,9 +368,21 @@ struct McpSection: View {
     @State private var asking: String?
     @State private var newName = ""
     @State private var newAddress = ""
+    @State private var importable: [McpServer] = []
+    @State private var signingIn: String?
+
+    /// The open project's folder, whose .mcp.json is offered for import.
+    var project: URL? { model.session.map { URL(fileURLWithPath: $0.workspace) } }
 
     var body: some View {
             Section {
+                if !importable.isEmpty {
+                    HStack {
+                        Text("This project's .mcp.json lists " + importable.map(\.name).joined(separator: ", ") + ".").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Import") { importProject() }
+                    }
+                }
                 if servers.isEmpty { Text("No MCP servers.").foregroundStyle(.secondary) }
                 ForEach(servers, id: \.name) { server in
                     VStack(alignment: .leading, spacing: 6) {
@@ -381,6 +393,13 @@ struct McpSection: View {
                                 Text(server.tools.isEmpty ? "No tools allowed yet" : "May call: " + server.tools.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
+                            if server.executable == nil {
+                                if McpOAuth.signedIn(server, home: DataHome.url) {
+                                    Button("Sign Out") { McpOAuth.signOut(server, home: DataHome.url); load() }
+                                } else {
+                                    Button(signingIn == server.name ? "Signing In…" : "Sign In") { signIn(server) }.disabled(signingIn != nil)
+                                }
+                            }
                             Button(asking == server.name ? "Asking…" : "Discover Tools") { discover(server) }.disabled(asking != nil)
                             Button("Remove", role: .destructive) { change { $0.removeAll { $0.name == server.name } } }
                             Toggle("Use \(server.name)", isOn: Binding(get: { server.enabled }, set: { on in change { all in for index in all.indices where all[index].name == server.name { all[index].enabled = on } } }))
@@ -404,19 +423,41 @@ struct McpSection: View {
                 }
                 HStack {
                     TextField("Name", text: $newName).frame(width: 110)
-                    TextField("http://127.0.0.1:PORT/mcp, or the full path of a program and its arguments", text: $newAddress)
+                    TextField("https://HOST/mcp, http://127.0.0.1:PORT/mcp, or the full path of a program and its arguments", text: $newAddress)
                     Button("Add") { add() }.disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newAddress.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             } header: {
                 Text("MCP servers")
             } footer: {
-                Text("Servers on this Mac whose tools Mason may call. Every call shows its arguments and asks first. Registered for all projects, in Mason's data folder.")
+                Text("Servers whose tools Mason may call. Every call shows its arguments and asks first, and a server on another computer asks before Mason first talks to it. Registered for all projects, in Mason's data folder.")
             }
             .onAppear(perform: load)
+            .onChange(of: model.selection) { _, _ in load() }
     }
 
     func load() {
         do { servers = try Mcp.all(home: DataHome.url) } catch { model.notice = model.describe(error) }
+        importable = project.map { Mcp.importable($0, home: DataHome.url) } ?? []
+    }
+
+    /// Registers the project's .mcp.json servers, with no tools allowed yet.
+    func importProject() {
+        do {
+            let done = try Mcp.importServers(importable, home: DataHome.url)
+            if !done.skipped.isEmpty { model.notice = "Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", ") }
+        } catch { model.notice = model.describe(error) }
+        load()
+    }
+
+    /// Signs in to an HTTPS server in the browser (OAuth with PKCE).
+    func signIn(_ server: McpServer) {
+        signingIn = server.name
+        Task {
+            do { try await McpOAuth.login(server, home: DataHome.url) { url in DispatchQueue.main.async { NSWorkspace.shared.open(url) } } }
+            catch { model.notice = "\(server.name): " + model.describe(error) }
+            signingIn = nil
+            load()
+        }
     }
 
     /// Applies a change to the saved registrations and shows the result.

@@ -86,7 +86,7 @@ public enum ModelReadiness {
         guard let base = try? ModelEndpoint.validated(endpoint.url) else { return nil }
         var request = URLRequest(url: base.appendingPathComponent(path))
         request.timeoutInterval = timeout
-        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
+        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
         return request
     }
 

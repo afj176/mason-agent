@@ -172,13 +172,13 @@ struct ModelsEngines: View {
     var addSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(ModelsWords.addServer.replacingOccurrences(of: "…", with: "")).font(.system(size: 15, weight: .semibold))
-            Text("An OpenAI-compatible server on this computer. Only this computer can be reached.").font(.system(size: 12)).foregroundStyle(Brand.muted)
+            Text("An OpenAI-compatible server on this computer, or on another computer of your local network (shown as remote).").font(.system(size: 12)).foregroundStyle(Brand.muted)
             TextField("http://127.0.0.1:8080", text: $address).textFieldStyle(.roundedBorder).frame(width: 320)
             HStack {
                 Spacer()
                 Button("Cancel") { adding = false }.keyboardShortcut(.cancelAction)
                 Button("Add") { model.addServer(address); adding = false }.keyboardShortcut(.defaultAction)
-                    .disabled(ConnectionRow.loopback(address) == nil)
+                    .disabled(ConnectionRow.addable(address) == nil)
             }
         }
         .padding(20)

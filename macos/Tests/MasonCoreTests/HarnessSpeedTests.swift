@@ -205,7 +205,7 @@ final class HarnessSpeedTests: XCTestCase {
         let transcript = Compaction.transcript(messages[...])
         XCTAssertTrue(transcript.contains("[read big.swift, 3 lines]"), transcript)
         XCTAssertFalse(transcript.contains("secret body"))
-        XCTAssertEqual(Compaction.summaryTokens, 700)
+        XCTAssertEqual(Compaction.summaryTokens, 3000, "about 3K tokens (harness-parity §9)")
     }
 
     func testRequestsSayWhatTheyAreForAndTheDigestIsShortWithoutThinking() async throws {

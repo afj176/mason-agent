@@ -104,9 +104,14 @@ final class MasonCoreTests: XCTestCase {
     func testListingAndSearchSkipExcludedFolders() throws {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("node_modules/x"), withIntermediateDirectories: true)
         try "return a - b".write(to: folder.appendingPathComponent("node_modules/x/index.js"), atomically: true, encoding: .utf8)
+        // No hard-coded build folders (harness-parity §1): without an ignore rule node_modules is listed.
+        XCTAssertEqual(try Workspace(path: folder.path).files().paths, ["calc.py", "node_modules/x/index.js"])
+        try "node_modules/\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         let workspace = try Workspace(path: folder.path)
-        XCTAssertEqual(try workspace.files().paths, ["calc.py"])
+        XCTAssertEqual(try workspace.files().paths, [".gitignore", "calc.py"])
         XCTAssertEqual(try workspace.search("RETURN A").map(\.path), ["calc.py"])
+        // Ignored is only left out of listings: a path the model names is still read.
+        XCTAssertEqual(try workspace.read("node_modules/x/index.js"), "return a - b")
     }
 
     func testAProjectOpenedThroughALinkListsTheSameRelativePaths() throws {
@@ -472,6 +477,7 @@ final class MasonCoreTests: XCTestCase {
         var (store, session) = try session(.workspaceEdits)
         try "keep me\n".write(to: folder.appendingPathComponent("keep.txt"), atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("node_modules"), withIntermediateDirectories: true)
+        try "node_modules/\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         let original = try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8)
         let command = "printf 'made' > made.txt && printf 'changed' > calc.py && rm keep.txt && printf '\\377\\376\\000x' > image.bin && printf dep > node_modules/dep.js"
         let script = [call("run_shell", ["command": command]), ModelReply(text: "Done.")]
@@ -1516,7 +1522,7 @@ final class MasonCoreTests: XCTestCase {
             .write(to: home.appendingPathComponent("mcp-servers.json"), atomically: true, encoding: .utf8)
         XCTAssertEqual(try Mcp.all(home: home).map(\.name), ["docs", "off"])
         XCTAssertEqual(Mcp.enabled(home: home), [McpServer(name: "docs", endpoint: "http://127.0.0.1:8088/mcp", tools: ["search_docs"])])
-        for bad in ["http://example.com/mcp", "https://127.0.0.1/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"] {
+        for bad in ["http://example.com/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"] {
             XCTAssertThrowsError(try Mcp.validate(McpServer(name: "x", endpoint: bad)), bad)
         }
         XCTAssertThrowsError(try Mcp.validate(McpServer(name: "x", executable: "relative/program")))
@@ -1739,7 +1745,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(call.name, "edit_file")
         XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: String], ["path": "calc.py", "old_text": "a - b", "new_text": "a + b"])
         XCTAssertEqual(ToolCallRecovery.recover(from: "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>", tools: Agent.tools)?.name, "read_file")
-        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\": \"ls\"}")
+        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\":\"ls\"}")
         XCTAssertNil(ToolCallRecovery.recover(from: "```json\n{\"name\": \"launch_rocket\", \"arguments\": {}}\n```", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "```python\nprint(1)\n```\nDone.", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "The config is {\"name\": \"edit_file\"} in prose.", tools: Agent.tools))

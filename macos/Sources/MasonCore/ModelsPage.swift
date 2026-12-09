@@ -682,9 +682,19 @@ public struct ConnectionRow: Equatable {
     public var answered: Double?
 
     /// "127.0.0.1:8099 · Qwen3 Coder 30B", "127.0.0.1:11434 · 3 models".
-    public var line: String { address + (models.isEmpty ? "" : " · " + (models.count == 1 ? models[0] : "\(models.count) models")) }
+    public var line: String { address + (remote ? " · remote" : "") + (models.isEmpty ? "" : " · " + (models.count == 1 ? models[0] : "\(models.count) models")) }
+    /// On another computer of the local network (harness-parity §15).
+    public var remote: Bool { !ModelEndpoint.isLoopback(address.split(separator: ":").dropLast().joined(separator: ":")) }
     public var state: String { answered.map { "● Answered in \(ModelsWords.seconds($0)) s" } ?? ModelsWords.notRunning }
     public var action: String? { answered == nil ? nil : models.count > 1 ? ModelsWords.showModels : ModelsWords.useForCode }
+
+    /// A server the user may add: on this computer, or on the local network (marked remote).
+    public static func addable(_ text: String) -> URL? {
+        if let url = loopback(text) { return url }
+        guard let url = URL(string: text.trimmingCharacters(in: .whitespaces)), ["http", "https"].contains(url.scheme ?? ""), let host = url.host,
+              ModelEndpoint.isLocalNetwork(host), url.user == nil, url.query == nil else { return nil }
+        return url
+    }
 
     /// Only this computer can be reached: a server is added only at a loopback address.
     public static func loopback(_ text: String) -> URL? {
@@ -696,7 +706,7 @@ public struct ConnectionRow: Equatable {
     /// The common servers and the ones the user added, each asked for its models now.
     public static func read(added: [String] = Connections.load()) async -> [ConnectionRow] {
         var targets = LocalServers.ports.filter { $0.name != "Mason" }.map { (name: $0.name, url: "http://127.0.0.1:\($0.port)") }
-        targets += added.compactMap { text in loopback(text).map { (name: "Added", url: $0.absoluteString) } }
+        targets += added.compactMap { text in addable(text).map { (name: loopback(text) == nil ? "Remote" : "Added", url: $0.absoluteString) } }
         return await withTaskGroup(of: (Int, ConnectionRow).self) { group in
             for (index, target) in targets.enumerated() {
                 group.addTask {
@@ -713,14 +723,24 @@ public struct ConnectionRow: Equatable {
     }
 }
 
-/// Servers the user added on Engines (loopback only), kept in model-connections.json.
+/// Servers the user added on Engines or with mason --endpoint, kept in model-connections.json: on this computer, or
+/// on the local network (harness-parity §15).
 public enum Connections {
     static func file(_ home: URL) -> URL { home.appendingPathComponent("model-connections.json") }
+
+    /// An address the user typed for a model server (mason --endpoint, mason exec --endpoint): one on the local
+    /// network is added explicitly by that, then the address is checked as usual.
+    public static func explicitlyAdded(_ text: String, home: URL = DataHome.url) throws -> URL {
+        if let host = URLComponents(string: text.trimmingCharacters(in: .whitespaces))?.host, !ModelEndpoint.isLoopback(host), ModelEndpoint.isLocalNetwork(host) {
+            try add(text, home: home)
+        }
+        return try ModelEndpoint.validated(text, added: load(home: home))
+    }
     public static func load(home: URL = DataHome.url) -> [String] {
         (try? Data(contentsOf: file(home))).flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
     }
     public static func add(_ text: String, home: URL = DataHome.url) throws {
-        guard let url = ConnectionRow.loopback(text) else { throw MasonError("Only this computer can be reached: use an address such as http://127.0.0.1:8080.") }
+        guard let url = ConnectionRow.addable(text) else { throw MasonError("Use a server on this computer or the local network, such as http://127.0.0.1:8080 or http://192.168.1.4:8080.") }
         var all = load(home: home)
         guard !all.contains(url.absoluteString) else { return }
         all.append(url.absoluteString)

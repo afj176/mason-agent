@@ -277,6 +277,8 @@ public enum Shell {
             throw MasonError("The command could not start: \(error.localizedDescription)")
         }
         try? input?.close()
+        // Every process the command starts is followed, so one that left the group is still ended (§8).
+        let tree = ProcessTree(root: process.processIdentifier)
 
         let stop: @Sendable () -> Void = { try? FileManager.default.removeItem(at: runFile) }
         let deadline = Task {
@@ -286,6 +288,8 @@ public enum Shell {
         await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }
         deadline.cancel()
         stop()
+        // Before the rest of the output is read: a leftover process holding the pipe would keep it open.
+        tree.killAll()
         pipe.fileHandleForReading.readabilityHandler = nil
         if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest); onOutput?(rest) }
         let (text, truncated, timedOut) = collected.snapshot()
@@ -304,11 +308,26 @@ public enum Shell {
     public static let timeoutProperty: [String: Any] = ["type": "integer", "minimum": 1, "maximum": Int(longestTimeout),
                                                         "description": "Optional: seconds before the command is stopped; default 120, at most 600."]
 
+    /// The same limit in milliseconds, accepted beside timeout_seconds (harness-parity §8).
+    public static let timeoutMsProperty: [String: Any] = ["type": "integer", "minimum": 1000, "maximum": Int(longestTimeout) * 1000,
+                                                          "description": "Optional: the same limit in milliseconds."]
+
+    /// A command to run in `directory`, a folder inside the project written relative to it; the command itself when
+    /// there is none or it is the project folder.
+    public static func inDirectory(_ command: String, _ directory: String?, workspace: Workspace) throws -> String {
+        guard let directory = directory?.trimmingCharacters(in: .whitespaces), !directory.isEmpty, directory != "." else { return command }
+        guard !directory.hasPrefix("/"), !directory.split(separator: "/").contains(".."), let folder = try? workspace.resolve(directory),
+              (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw MasonError("directory must be a folder inside the project, written relative to it.")
+        }
+        return "cd -- " + quote(directory) + " || exit 1\n" + command
+    }
+
     /// The time limit a tool call asked for, kept within 1 s and 10 minutes; 120 s when it did not ask.
     public static func timeout(_ arguments: [String: Any]) -> TimeInterval {
-        let value = arguments["timeout_seconds"]
-        let asked = (value as? Int).map(Double.init) ?? (value as? Double) ?? (value as? String).flatMap(Double.init)
-        guard let asked, asked.isFinite else { return defaultTimeout }
+        func number(_ value: Any?) -> Double? { (value as? Int).map(Double.init) ?? (value as? Double) ?? (value as? String).flatMap(Double.init) }
+        // timeout_ms is accepted too, the way Codex names it.
+        guard let asked = number(arguments["timeout_seconds"]) ?? number(arguments["timeout_ms"]).map({ $0 / 1000 }), asked.isFinite else { return defaultTimeout }
         return min(longestTimeout, max(1, asked.rounded()))
     }
 

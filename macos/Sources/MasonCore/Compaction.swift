@@ -5,9 +5,13 @@ import Foundation
 public enum Compaction {
     /// Compaction starts by itself when the last request used this share of the model's context.
     public static let threshold = 0.75
+    /// The transcript a chunk may hold when the server does not say its context size.
     static let transcriptLimit = 48_000
-    /// The most tokens the summary may take.
-    public static let summaryTokens = 700
+    /// The most tokens the summary may take (harness-parity §9: about 3K).
+    public static let summaryTokens = 3000
+    /// The summary's fixed outline (harness-parity §9).
+    public static let outline = ["The request", "Decisions", "Files touched", "Commands and their results", "Errors", "What's left"]
+    public static let heading = "Summary of the earlier conversation (the original messages are archived):"
 
     public static func needed(_ session: Session, window: Int?) -> Bool { needed(promptTokens: session.promptTokens, window: window) }
 
@@ -62,7 +66,10 @@ public enum Compaction {
         return kept.joined(separator: "\n") + "\n[\(count) numbered lines of \(path) left out]"
     }
 
-    static func transcript(_ messages: ArraySlice<ChatMessage>) -> String {
+    static func transcript(_ messages: ArraySlice<ChatMessage>) -> String { transcriptParts(messages).joined(separator: "\n\n") }
+
+    /// One part per message, file bodies left out and long results clipped in the middle.
+    static func transcriptParts(_ messages: ArraySlice<ChatMessage>) -> [String] {
         var lines: [String] = []
         var calls: [String: ToolCall] = [:]
         for message in messages { for call in message.toolCalls ?? [] { calls[call.id] = call } }
@@ -72,37 +79,84 @@ public enum Compaction {
             for call in message.toolCalls ?? [] { text += (text.isEmpty ? "" : "\n") + "calls \(call.name) \(call.arguments.prefix(600))" }
             lines.append("\(message.role.uppercased()): \(text)")
         }
-        let joined = lines.joined(separator: "\n\n")
-        guard joined.count > transcriptLimit else { return joined }
-        return String(joined.prefix(transcriptLimit / 3)) + "\n\n[… the middle of the conversation is omitted …]\n\n" + String(joined.suffix(transcriptLimit * 2 / 3))
+        return lines
+    }
+
+    /// The whole history in chunks sized to the context: each leaves room for the summary so far and the new one.
+    static func chunks(_ messages: ArraySlice<ChatMessage>, window: Int?) -> [String] {
+        let size = chunkSize(window)
+        var chunks: [String] = []
+        var current = ""
+        for part in transcriptParts(messages) {
+            if !current.isEmpty, current.count + part.count + 2 > size { chunks.append(current); current = "" }
+            current += (current.isEmpty ? "" : "\n\n") + (part.count > size ? String(part.prefix(size)) : part)
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    /// Characters of transcript per chunk: the context less the summary so far, the new summary and the instructions,
+    /// at about three characters a token.
+    static func chunkSize(_ window: Int?) -> Int {
+        guard let window, window > 0 else { return transcriptLimit }
+        return max(6_000, min(400_000, (window - summaryTokens * 2 - 1_000) * 3))
+    }
+
+    /// The files the summarized part read or changed, and those the session's requests changed, for attaching again.
+    static func filesTouched(_ messages: ArraySlice<ChatMessage>, session: Session) -> [String] {
+        var found: [String] = []
+        func add(_ path: String) { if !path.isEmpty, !found.contains(path) { found.append(path) } }
+        for message in messages {
+            for call in message.toolCalls ?? [] {
+                guard let arguments = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] else { continue }
+                if let path = arguments["path"] as? String, ["read_file", "read_lines", "edit_file", "write_file", "apply_edits"].contains(call.name) { add(path) }
+                if call.name == "apply_patch", let patch = arguments["input"] as? String ?? arguments["patch"] as? String {
+                    for op in (try? ApplyPatch.parse(patch)) ?? [] { add(op.moveTo ?? op.path) }
+                }
+            }
+        }
+        for turn in session.turns { for change in turn.changes { add(change.path) } }
+        return Array(found.prefix(60))
     }
 
     /// Summarises everything before the most recent `keep` messages. Returns false when there was nothing to compact.
     @discardableResult
-    public static func compact(_ session: inout Session, model: ChatModel, keep: Int) async throws -> Bool {
+    public static func compact(_ session: inout Session, model: ChatModel, keep: Int, window: Int? = nil) async throws -> Bool {
         guard session.messages.count > 1, session.messages[0].role == "system" else { return false }
         let start = cut(session.messages, keep: keep)
         let older = session.messages[1..<start]
         guard older.count >= 2 else { return false }
-        let ask = [
-            ChatMessage(role: "system", content: "You condense a coding session so the same agent can continue it with less text. Reply with the summary only."),
-            ChatMessage(role: "user", content: """
-                Summarise the session below for the agent that will continue it. Keep: what the user asked for and any constraints they set; \
-                decisions made; each file read or changed and its current state; commands run and what they showed; what is still to do. \
-                Use exact paths, names and values. Do not invent anything. At most 400 words.
-
-                \(transcript(older))
-                """),
-        ]
-        // One short tool-less call: the summary is at most 400 words, written without thinking.
-        let reply = try await ModelPurpose.$current.withValue("digest") {
-            try await ModelPurpose.$maxTokens.withValue(Compaction.summaryTokens) {
-                try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
+        // The whole history, in chunks sized to the context, each folded into the summary so far (harness-parity §9).
+        let headings = outline.map { "## " + $0 }.joined(separator: "\n")
+        var summary = ""
+        for chunk in chunks(older, window: window) {
+            let ask = [
+                ChatMessage(role: "system", content: "You condense a coding session so the same agent can continue it with less text. Reply with the summary only."),
+                ChatMessage(role: "user", content: """
+                    Summarise the session for the agent that will continue it, under exactly these headings, in this order:
+                    \(headings)
+                    Keep what the user asked for and the constraints they set, decisions made, each file read or changed and its current state, \
+                    commands run and what they showed, errors met, and what is still to do. Use exact paths, names and values. Do not invent anything. \
+                    Stay under about 2,000 words.
+                    \(summary.isEmpty ? "" : "\nThe summary so far, of the earlier part:\n" + summary + "\n\nFold the next part of the session into it:\n")
+                    \(chunk)
+                    """),
+            ]
+            // A tool-less call without thinking, up to about 3K tokens.
+            let reply = try await ModelPurpose.$current.withValue("digest") {
+                try await ModelPurpose.$maxTokens.withValue(Compaction.summaryTokens) {
+                    try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
+                }
             }
+            let written = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !written.isEmpty { summary = written }
         }
-        let summary = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !summary.isEmpty else { throw MasonError("The model returned no summary, so the conversation was left as it is.") }
-        let block = "Summary of the earlier conversation (the original messages are archived):\n\(summary)"
+        // Mason attaches the files touched and the current plan itself, so they never depend on the summary.
+        var block = heading + "\n" + summary
+        let touched = filesTouched(older, session: session)
+        if !touched.isEmpty { block += "\n\nFiles touched so far: " + touched.joined(separator: ", ") }
+        if let plan = session.planSteps, !plan.isEmpty { block += "\n\nThe current plan (update it with update_plan):\n" + PlanStep.text(plan) }
         session.archived = (session.archived ?? []) + Array(older)
         var tail = Array(session.messages[start...])
         if tail.isEmpty {
