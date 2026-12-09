@@ -331,6 +331,9 @@ public struct Session: Codable, Identifiable {
     public var milestones: [Milestone]?
     /// The model's working plan from update_plan (docs/design/harness-parity.md §10). Kept through compaction and Continue.
     public var planSteps: [PlanStep]?
+    /// The files the model has seen in this session, by project path, with a hash of the text it saw. It carries across
+    /// requests and is dropped for a file that changed outside the model's own tools (agent-loop.md §9).
+    public var seenFiles: [String: String]?
     /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
     public var pendingImages: [String]?
     /// The window of another app the user attached, which Mason may read and, with approval, operate.

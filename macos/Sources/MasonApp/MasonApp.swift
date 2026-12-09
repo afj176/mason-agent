@@ -193,7 +193,22 @@ struct GeneralPane: View {
                         in: Agent.stepRange, step: 10) {
                     Text("A request pauses after \(Agent.savedStepLimit()) steps")
                 }
-                Text("Continue on the pause card goes on with a fresh budget. Helpers keep 16 steps; a request still stops after 30 minutes.")
+                Text("Continue on the pause card goes on with a fresh budget. Helpers keep 16 steps.")
+                    .font(.callout).foregroundStyle(.secondary)
+                // No time limit by default; time waiting for you never counts (agent-loop.md §8).
+                Toggle("Time limit", isOn: Binding(get: { Agent.savedTimeLimit() != nil }, set: { on in
+                    Agent.saveTimeLimit(minutes: on ? 30 : nil); model.objectWillChange.send()
+                }))
+                if let limit = Agent.savedTimeLimit() {
+                    Stepper(value: Binding(get: { Int(limit / 60) }, set: { Agent.saveTimeLimit(minutes: $0); model.objectWillChange.send() }),
+                            in: Agent.timeRange, step: 5) {
+                        Text(Agent.timeLimitWords(limit))
+                    }
+                }
+                Text("Time spent waiting for your answer never counts.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Toggle(Agent.proveSettingTitle, isOn: Binding(get: { Agent.provesChanges() }, set: { Agent.saveProvesChanges($0); model.objectWillChange.send() }))
+                Text(Agent.proveSettingDetail)
                     .font(.callout).foregroundStyle(.secondary)
                 Text("New sessions start at " + AccessLevel.ask.name + ". "
                      + (model.changesDefaults.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail)

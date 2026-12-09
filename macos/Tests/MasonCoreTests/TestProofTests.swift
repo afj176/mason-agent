@@ -155,7 +155,20 @@ final class TestProofTests: XCTestCase {
         let workspace = try Workspace(path: project.path)
         let unittest = try XCTUnwrap(TestFrameworks.catalog.first { $0.key == "unittest" })
         try XCTSkipIf(TestFrameworks.findProgram(unittest, folder: workspace.root.path) == nil, "no Python on this computer")
+        // The run on the code before the change happens in a temporary Git worktree, so the project is a repository.
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        git.arguments = ["sh", "-c", "git init -q && git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m start"]
+        git.currentDirectoryURL = project
+        try git.run(); git.waitUntilExit()
+        try XCTSkipIf(git.terminationStatus != 0, "git is not available")
         return workspace
+    }
+
+    func proofContext(_ workspace: Workspace, _ home: URL, _ start: UUID, _ run: @escaping (String, String, TimeInterval) async throws -> TestCommandResult) -> TestProofContext {
+        var context = TestProofContext(workspace: workspace, home: home, startSnapshot: start, run: run)
+        context.git = { arguments in try await Experiments.git(workspace, arguments, identity: false) }
+        return context
     }
 
     func write(_ text: String, _ path: String, in workspace: Workspace) throws { try workspace.write(path, text) }
@@ -178,7 +191,7 @@ final class TestProofTests: XCTestCase {
         var start = try StoredSnapshots.capture(home: home, workspace: workspace)
         try write(Self.calc("return sum(xs)"), "calc.py", in: workspace)
         try write(Self.newTests, "test_calc.py", in: workspace)
-        var proof = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: start.id, run: run))
+        var proof = try await TestProof.prove(self.proofContext(workspace, home, start.id, run))
         XCTAssertEqual(proof?.tests.count, 1, "\(String(describing: proof))")
         XCTAssertTrue(proof?.tests.contains { $0.id.hasSuffix("test_total") && $0.verdict == TestVerdicts.proven && $0.before == "failed" } == true)
         XCTAssertEqual(proof?.suites.first?.stillPassing, 1)
@@ -192,7 +205,7 @@ final class TestProofTests: XCTestCase {
         start = try StoredSnapshots.capture(home: home, workspace: workspace)
         try write(Self.calc("return sum(xs) * 2"), "calc.py", in: workspace)
         counter.runs = 0
-        proof = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: start.id, run: run))
+        proof = try await TestProof.prove(self.proofContext(workspace, home, start.id, run))
         XCTAssertTrue(proof?.blocking.contains { $0.id.hasSuffix("test_total") && $0.verdict == TestVerdicts.broke } == true, "\(String(describing: proof))")
         XCTAssertEqual(counter.runs, 3, "a break is confirmed by one more run")
         XCTAssertTrue(TestProof.handback(proof!)?.contains("passed before your change and fails now") == true)
@@ -208,11 +221,11 @@ final class TestProofTests: XCTestCase {
         }
         let startId = start.id
         let stopped = await Task { () -> Bool in
-            do { _ = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: startId, run: stopping)); return false }
+            do { _ = try await TestProof.prove(self.proofContext(workspace, home, startId, stopping)); return false }
             catch is CancellationError { return true } catch { return false }
         }.value
         XCTAssertTrue(stopped)
-        XCTAssertEqual(try read("calc.py", in: workspace), Self.calc("return sum(xs) + 0"), "stopping during the run on the original code still puts the change back")
+        XCTAssertEqual(try read("calc.py", in: workspace), Self.calc("return sum(xs) + 0"), "stopping during the run on the original code leaves the change in place")
 
         // 4. A crash while the original code is back: the next run's recovery puts the change back.
         let after = try StoredSnapshots.capture(home: home, workspace: workspace)
@@ -238,7 +251,7 @@ final class TestProofTests: XCTestCase {
         start = try StoredSnapshots.capture(home: home, workspace: workspace)
         try write(Self.oldTests + "\n    def test_empty(self):\n        self.assertEqual(total([]), 0)\n", "test_calc.py", in: workspace)
         counter.runs = 0
-        proof = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: start.id, run: run))
+        proof = try await TestProof.prove(self.proofContext(workspace, home, start.id, run))
         XCTAssertEqual(proof?.onlyTestsChanged, true)
         XCTAssertEqual(counter.runs, 1, "when only tests changed they run once, with nothing to compare")
         XCTAssertEqual(proof?.suites.first?.stillPassing, 2)
@@ -247,7 +260,7 @@ final class TestProofTests: XCTestCase {
         start = try StoredSnapshots.capture(home: home, workspace: workspace)
         try write(Self.calc("return sum(xs) + 1"), "calc.py", in: workspace)
         let silent: (String, String, TimeInterval) async throws -> TestCommandResult = { _, _, _ in TestCommandResult(exitCode: 139, output: "", timedOut: false, truncated: false) }
-        proof = try await TestProof.prove(TestProofContext(workspace: workspace, home: home, startSnapshot: start.id, run: silent))
+        proof = try await TestProof.prove(self.proofContext(workspace, home, start.id, silent))
         XCTAssertEqual(proof?.suites.first?.problem, "it stopped without printing anything", "a silent failure says so instead of reading as no checks")
         XCTAssertEqual(proof?.tests.count, 0)
     }
@@ -268,6 +281,7 @@ final class TestProofTests: XCTestCase {
         ])
         let asking = Asked()
         let agent = Agent(store: store, model: model, approve: { request in asking.add(request.tool); return request.tool == "test_proof" }, emit: { _ in })
+        agent.provesChangesOverride = true   // Settings › Prove changes with tests, off by default
         // Python runs the tests four times; a stalled interpreter fails here within the bound instead of holding the job.
         agent.timeLimit = 180
         let starting = session

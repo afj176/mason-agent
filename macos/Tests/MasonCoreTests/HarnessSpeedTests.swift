@@ -59,7 +59,7 @@ final class HarnessSpeedTests: XCTestCase {
         let system = try XCTUnwrap(model.seen.first?.first?.content)
         XCTAssertTrue(system.contains("You may call several independent tools in one response (for example reading three files); they run in order."))
         XCTAssertFalse(system.contains("call one tool at a time"))
-        XCTAssertTrue(system.contains("Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask."))
+        XCTAssertFalse(system.contains("Never stop to ask the user in prose"), "sandbox text comes with the access level, at Auto only")
         XCTAssertEqual(results.count, 3)
         XCTAssertTrue(results[0].contains("1\ta") && results[1].contains("1\tb") && results[2].contains("1\tc"), "the three calls ran in order")
         XCTAssertEqual(model.seen.count, 2, "one model call for the three reads")
@@ -171,18 +171,18 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertTrue(results[3].contains("[Listing clipped at 1 files."), results[3])
     }
 
-    func testTheBuildNoteComesOnceAfterAChangeToSourceWithNothingRun() async throws {
-        let model = ScriptedModel([reply(call("write_file", ["path": "main.c", "content": "int main(void) { return 0; }\n"])), ModelReply(text: "Done."), ModelReply(text: "No compiler here.")])
+    func testAFinishedAnswerIsAcceptedWithoutABuildNote() async throws {
+        // agent-loop.md §1: the model decides when it is done; Mason never asks for a build or tests it was not asked for.
+        let model = ScriptedModel([reply(call("write_file", ["path": "main.c", "content": "int main(void) { return 0; }\n"])), ModelReply(text: "Done.")])
         model.answersBuildNote = false
         var (store, session) = try session()
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
         agent.derivesChecks = false
         await agent.run(&session, request: "Write main.c")
-        XCTAssertEqual(Agent.buildFirstNote, "You changed files but did not build or run anything since. Build or run the tests now, or say why that is not possible here.")
-        XCTAssertEqual(model.seen.count, 3)
-        XCTAssertEqual(model.seen[2].last?.content, Agent.buildFirstNote)
-        XCTAssertEqual(session.messages.filter { $0.content == Agent.buildFirstNote }.count, 1, "once per request")
-        XCTAssertTrue(session.turns.last?.answer.contains("No compiler here.") == true)
+        XCTAssertEqual(model.seen.count, 2)
+        XCTAssertFalse(session.messages.contains { $0.content == Agent.buildFirstNote })
+        XCTAssertEqual(session.turns.last?.answer, "Done.")
+        XCTAssertEqual(session.ending?.code, "done")
     }
 
     // MARK: §4 launch flags and the default context
@@ -283,7 +283,7 @@ final class HarnessSpeedTests: XCTestCase {
         // The last edit's check is still out when the model answers: its findings go back before the request ends.
         let note = try XCTUnwrap(model.seen.last?.last)
         XCTAssertEqual(note.role, "user")
-        XCTAssertTrue(note.content.hasPrefix("Mason checked your last edits:") && note.content.contains("reports 1 error in sum.c"), note.content)
+        XCTAssertTrue(note.content.hasPrefix("Mason checked your work and found this:") && note.content.contains("reports 1 error in sum.c"), note.content)
         XCTAssertEqual(session.turns.last?.answer.contains("Fixed now."), true)
     }
 

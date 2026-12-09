@@ -168,9 +168,9 @@ final class RichBlocksTests: XCTestCase {
         XCTAssertTrue(Chat.systemPrompt.contains("```chart"))
         var session = Session(workspace: "/tmp/p")
         session.askOnly = true
-        XCTAssertTrue(Agent.systemPrompt(session).contains("```chart"))
+        XCTAssertTrue(Agent.levelContext(session).contains("```chart"))
         session.askOnly = false
         session.permission = .auto
-        XCTAssertFalse(Agent.systemPrompt(session).contains("```chart"))
+        XCTAssertFalse(Agent.levelContext(session).contains("```chart"))
     }
 }

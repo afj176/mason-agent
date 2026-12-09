@@ -53,7 +53,7 @@ final class AsksTests: XCTestCase {
         }
         XCTAssertNoThrow(try Asks.options(["a", String(repeating: "x", count: 80)], recommended: nil), "80 characters is allowed")
         XCTAssertThrowsError(try Asks.reason("  "))
-        XCTAssertThrowsError(try Asks.reason(String(repeating: "x", count: 301)))
+        XCTAssertEqual(try Asks.reason(String(repeating: "x", count: 301)).count, 301, "a long reason is never refused (agent-loop.md §6)")
         XCTAssertEqual(try Asks.reason(" Edit calc.py to fix add "), "Edit calc.py to fix add")
     }
 

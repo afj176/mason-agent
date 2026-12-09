@@ -22,7 +22,7 @@ public enum StepOut {
     /// The two fields as the tool schemas list them: optional, never required.
     public static let properties: [String: [String: Any]] = [
         "outside_sandbox": ["type": "boolean"],
-        "reason": ["type": "string", "maxLength": reasonLimit],
+        "reason": ["type": "string"],
     ]
 
     /// Whether the call names either field: then both must come together.
@@ -35,17 +35,19 @@ public enum StepOut {
         }
         guard let reason = arguments["reason"] as? String else { throw MasonError("reason must be a short sentence, together with outside_sandbox.") }
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        if flag, trimmed.isEmpty || trimmed.count > reasonLimit {
-            throw MasonError("outside_sandbox needs a nonblank reason of at most \(reasonLimit) characters saying what the sandbox blocks.")
+        // A long reason is shortened for the approval only; it is never refused for its length (agent-loop.md §6).
+        if flag, trimmed.isEmpty {
+            throw MasonError("outside_sandbox needs a nonblank reason saying what the sandbox blocks.")
         }
         return flag && permission == .auto
     }
 
     /// The approval's detail: the model's reason, then what allowing it means.
-    public static func detail(_ reason: String, directory: String) -> String {
-        "Why: " + reason.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\nWorking directory: " + directory +
+    public static func detail(_ reason: String, directory: String, limit: TimeInterval = 120) -> String {
+        let said = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Why: " + (said.count > reasonLimit ? String(said.prefix(reasonLimit - 1)) + "…" : said) + "\n\nWorking directory: " + directory +
             "\n\nThis one command runs outside the Auto sandbox, with your macOS account, internet and environment, like a reviewed command. " +
-            "Later commands go back into the sandbox. Deadline: 120 seconds. Interactive input is unavailable."
+            "Later commands go back into the sandbox. Deadline: \(Int(limit)) seconds. Interactive input is unavailable."
     }
 
     /// The step's receipt after the user's answer, so the step says it ran outside the sandbox.
@@ -172,11 +174,11 @@ extension Agent {
         persist(session)
         defer { session.state = "Running" }
         if let choose {
-            guard let picked = await choose(question), question.choices.indices.contains(picked) else { return SandboxBlock.keepBlocked }
+            guard let picked = await waitingForUser({ await choose(question) }), question.choices.indices.contains(picked) else { return SandboxBlock.keepBlocked }
             return question.choices[picked]
         }
         // Without a chooser the question is a plain approval: allowing runs it outside the sandbox once.
-        return await approve(question) ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
+        return await waitingForUser { await approve(question) } ? SandboxBlock.runOutside : SandboxBlock.keepBlocked
     }
 
     /// A sandboxed command that failed: when the sandbox's refusals (or, without them, its output or the error it

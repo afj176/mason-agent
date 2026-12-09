@@ -310,6 +310,42 @@ public final class OpenAIClient: ChatModel {
     public let endpoint: ModelEndpoint
     public var name: String { endpoint.model }
     let base: URL
+    /// Set when this server refused a request because of `tools`: later requests describe the tools in the system
+    /// message and the model answers with JSON calls (agent-loop.md §4). Every server gets `tools[]` until then.
+    public private(set) var toolsRejected = false
+
+    /// Whether an error is the server refusing the `tools` field, not something else wrong with the request.
+    static func rejectsTools(_ error: MasonError) -> Bool {
+        guard let status = error.httpStatus, [400, 422, 500, 501].contains(status) else { return false }
+        let said = error.description.lowercased()
+        return said.contains("tool") || said.contains("function")
+    }
+
+    /// The conversation for a server that does not take `tools`: the tools are described in the system message, the
+    /// model's earlier calls are shown as the JSON it is asked to write, and tool results as user messages.
+    static func jsonToolMessages(_ messages: [ChatMessage], tools: [ToolSpec]) -> [ChatMessage] {
+        func json(_ value: Any) -> String { (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
+        let listed = tools.map { "- \($0.name): \($0.description) Parameters: " + json($0.parameters) }.joined(separator: "\n")
+        let guide = "\n\nThis server does not take tool definitions. To call a tool, reply with only a JSON object {\"name\": \"TOOL\", \"arguments\": {...}}, or a JSON array of such objects for several calls. The tools:\n" + listed
+        var converted: [ChatMessage] = []
+        for message in messages {
+            switch message.role {
+            case "system" where converted.isEmpty:
+                var system = message; system.content += guide; converted.append(system)
+            case "assistant" where !(message.toolCalls ?? []).isEmpty:
+                let calls = (message.toolCalls ?? []).map { call -> [String: Any] in
+                    ["name": call.name, "arguments": (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) ?? [String: Any]()]
+                }
+                converted.append(ChatMessage(role: "assistant", content: (message.content.isEmpty ? "" : message.content + "\n") + json(calls.count == 1 ? calls[0] : calls)))
+            case "tool":
+                converted.append(ChatMessage(role: "user", content: "Result of your call:\n" + message.content))
+            default:
+                converted.append(message)
+            }
+        }
+        if converted.first?.role != "system" { converted.insert(ChatMessage(role: "system", content: String(guide.dropFirst(2))), at: 0) }
+        return converted
+    }
 
     public init(_ endpoint: ModelEndpoint) throws {
         self.endpoint = endpoint
@@ -435,7 +471,8 @@ public final class OpenAIClient: ChatModel {
     }
 
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
-        let request = try chatRequest(messages: messages, tools: tools)
+        var request = toolsRejected && !tools.isEmpty ? try chatRequest(messages: OpenAIClient.jsonToolMessages(messages, tools: tools), tools: [])
+                                                      : try chatRequest(messages: messages, tools: tools)
         // A server still loading its model answers 503; that is retried for up to two minutes instead of failing.
         // A dropped connection, a cut-off stream, another 5xx or a 429 retries the same step with backoff
         // (harness-parity §2): the partial reply is thrown away and the step asked again.
@@ -448,6 +485,10 @@ public final class OpenAIClient: ChatModel {
                     let stream = EventStream(onDelta: onDelta)
                     return try await stream.run(request)
                 }
+            } catch let error as MasonError where !toolsRejected && !tools.isEmpty && OpenAIClient.rejectsTools(error) {
+                // The server refused `tools`: from now on the tools go in the system message and calls come back as JSON.
+                toolsRejected = true
+                request = try chatRequest(messages: OpenAIClient.jsonToolMessages(messages, tools: tools), tools: [])
             } catch let error as MasonError where OpenAIClient.isLoading(error) && Date().timeIntervalSince(started) < ModelReadiness.loadingRetry {
                 try await Task.sleep(nanoseconds: OpenAIClient.loadingPause)
             } catch let error as MasonError where OpenAIClient.isDrop(error) {

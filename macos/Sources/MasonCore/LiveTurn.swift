@@ -182,7 +182,7 @@ public struct LiveTurn: Equatable {
             // The step in progress is the run line's phrase (harness-parity §10).
             plan = steps
             if let running = steps.first(where: { $0.status == "in_progress" }) { status = running.step }
-        case .followUp, .caught, .progress:
+        case .followUp, .caught, .progress, .steered:
             break
         }
     }

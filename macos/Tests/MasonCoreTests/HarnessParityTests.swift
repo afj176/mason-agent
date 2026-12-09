@@ -534,7 +534,8 @@ final class HarnessParityTests: XCTestCase {
         let next = ScriptedModel([ModelReply(text: "Done.")])
         var again = reloaded
         await Agent(store: store, model: next, approve: { _ in true }, emit: { _ in }).run(&again, request: "/continue")
-        XCTAssertTrue(next.seen[0][0].content.contains("Your plan so far"), "the next request carries the plan")
+        XCTAssertTrue(next.seen[0].last!.content.contains("Your plan so far"), "the next request's message carries the plan")
+        XCTAssertFalse(next.seen[0][0].content.contains("Your plan so far"), "the system message stays the same")
 
         XCTAssertThrowsError(try PlanStep.parse(["plan": [["step": "a", "status": "in_progress"], ["step": "b", "status": "in_progress"]]]))
         XCTAssertThrowsError(try PlanStep.parse(["plan": [["step": "a", "status": "maybe"]]]))

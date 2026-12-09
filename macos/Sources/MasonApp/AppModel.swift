@@ -780,6 +780,9 @@ final class AppModel: ObservableObject {
             live.end(); live.begin(started: next.started ?? Date())
             liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
+        case .steered:
+            // A steering message went in before the model's next call; it no longer waits.
+            waitingFollowUps = max(0, waitingFollowUps - 1)
         case .caught(let entry): liveCaught.append(entry)
         case .helper(let activity):
             // The helper's card follows it step by step.

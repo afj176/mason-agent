@@ -386,7 +386,7 @@ final class Jobs: @unchecked Sendable {
 
 extension Agent {
     /// Tools beyond the basic file and shell ones. Which of them a request is offered depends on the session and the project.
-    static func extraTools(session: Session, workspace: Workspace, semantic: Bool = false, presents: Bool = false, home: URL = DataHome.url) -> [ToolSpec] {
+    static func extraTools(session: Session, workspace: Workspace, semantic: Bool = false, presents: Bool = false, home: URL = DataHome.url, aboutPage: Bool = true) -> [ToolSpec] {
         func schema(_ properties: [String: Any], required: [String]) -> [String: Any] {
             ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
         }
@@ -408,7 +408,7 @@ extension Agent {
         // At Plan the model asks for more access instead of telling the user to change it (docs/design/asks.md §2).
         if session.askOnly || session.permission == .readOnly {
             tools.append(ToolSpec(name: "request_access", description: Asks.accessDescription,
-                                  parameters: schema(["reason": ["type": "string", "minLength": 1, "maxLength": Asks.reasonLimit, "description": "What the request needs to change and why."] as [String: Any]], required: ["reason"])))
+                                  parameters: schema(["reason": ["type": "string", "minLength": 1, "description": "What the request needs to change and why."] as [String: Any]], required: ["reason"])))
         }
         tools.append(ToolSpec(name: "suggest_note", description: "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                               parameters: schema(["text": ["type": "string", "minLength": 1, "maxLength": ProjectNotes.textLimit] as [String: Any]], required: ["text"])))
@@ -456,7 +456,8 @@ extension Agent {
             tools.append(ToolSpec(name: "semantic_search", description: "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
                                   parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
-        if BrowserCheck.findBrowser() != nil {
+        // The browser check is offered only when the request is about a page (agent-loop.md §5).
+        if aboutPage, BrowserCheck.findBrowser() != nil {
             tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                                   parameters: schema(["path": text, "steps_json": text], required: ["path", "steps_json"])))
         }
@@ -506,7 +507,8 @@ extension Agent {
             return (.completed, "Showing \(path) at line \(line) to the user.")
 
         case "ask_user":
-            guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty, question.count <= 2000 else { throw MasonError("ask_user needs a question of up to 2,000 characters.") }
+            // Never refused for its length (agent-loop.md §6); the app shortens a long one for display.
+            guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty else { throw MasonError("ask_user needs a question.") }
             let answers = try Asks.options(arguments["options"], recommended: arguments["recommended"])
             pendingAsk = OpenAsk(kind: .question, question: question, options: answers.options, recommended: answers.recommended)
             return (.completed, Asks.askedResult)
@@ -672,7 +674,7 @@ extension Agent {
             }
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
-                let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path)
+                let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
                 if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }

@@ -81,6 +81,10 @@ public struct TestProofContext {
     public var run: (_ line: String, _ folder: String, _ limit: TimeInterval) async throws -> TestCommandResult
     /// Runs one of the project's workflows by name (the verify workflow).
     public var workflow: ((String) async throws -> TestCommandResult)?
+    /// Runs one of the project's workflows by name from another folder: the "before" worktree.
+    public var workflowIn: ((String, String) async throws -> TestCommandResult)?
+    /// Runs git with these arguments in the project and returns what it printed; nil leaves out the "before" run.
+    public var git: (([String]) async throws -> String)?
     public var hasWorkflow: ((String) -> Bool)?
     public var limit: TimeInterval = 600
     /// Told before each run, for the status line: "Running pytest on the code before your change".
@@ -155,20 +159,32 @@ public enum TestProof {
             afterRuns[index] = try await runSuite(c, suite, scratch.appendingPathComponent("after-" + suite.framework.key))
         }
 
+        // The "before" run happens in a temporary Git worktree holding the original source with the current tests,
+        // never in the user's files (docs/design/agent-loop.md §2). Outside a Git repository there is no before run.
         var beforeRuns: [Int: TestRun] = [:]
         var swapped: StoredSnapshots.Manifest?
-        if !sourceFiles.isEmpty, afterRuns.values.contains(where: { $0.usable }) {
-            do {
-                swapped = try putBack(c, start: start, sourceFiles: sourceFiles, after: after)
-                for (index, suite) in suites.enumerated() where afterRuns[index]!.usable {
-                    c.progress?("Running \(suite.framework.name) on the code before your change")
-                    beforeRuns[index] = try await runSuite(c, suite, scratch.appendingPathComponent("before-" + suite.framework.key))
-                }
-            } catch {
-                result.conflicts = recover(home: c.home, workspace: c.workspace)
-                throw error
+        if !sourceFiles.isEmpty, afterRuns.values.contains(where: { $0.usable }), let git = c.git {
+            let tree = scratch.appendingPathComponent("before")
+            func removeTree() async {
+                _ = try? await git(["worktree", "remove", "--force", tree.path])
+                try? FileManager.default.removeItem(at: tree)
+                _ = try? await git(["worktree", "prune"])
             }
-            result.conflicts = recover(home: c.home, workspace: c.workspace)
+            if (try? await git(["worktree", "add", "--detach", tree.path, "HEAD"])) != nil {
+                do {
+                    try await fillBefore(c, tree: tree, start: start, sourceFiles: sourceFiles, testFiles: testFiles, git: git)
+                    swapped = start
+                    for (index, suite) in suites.enumerated() where afterRuns[index]!.usable {
+                        try Task.checkCancellation()
+                        c.progress?("Running \(suite.framework.name) on the code before your change")
+                        beforeRuns[index] = try await runSuite(c, moved(suite, from: root, to: tree.path), scratch.appendingPathComponent("before-" + suite.framework.key), root: tree.path)
+                    }
+                } catch {
+                    await removeTree()
+                    throw error
+                }
+                await removeTree()
+            }
         }
 
         // A test that passed before and fails now is run once more, so a flaky one is not taken for a break.
@@ -201,8 +217,53 @@ public enum TestProof {
         return result
     }
 
+    /// Makes the worktree (checked out at HEAD) the project as it was before the change, with the current tests: each
+    /// changed source file as it was at the start of the request, every other file that differs from HEAD as it is now.
+    static func fillBefore(_ c: TestProofContext, tree: URL, start: StoredSnapshots.Manifest, sourceFiles: Set<String>, testFiles: Set<String>,
+                           git: ([String]) async throws -> String) async throws {
+        let root = c.workspace.root.path
+        let listed = try await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        var paths = sourceFiles.union(testFiles)
+        var fields = listed.split(separator: "\u{0}", omittingEmptySubsequences: true).map(String.init)[...]
+        while let entry = fields.popFirst() {
+            guard entry.count > 3 else { continue }
+            let code = entry.prefix(2), path = String(entry.dropFirst(3))
+            paths.insert(path)
+            if code.contains("R") || code.contains("C"), let old = fields.popFirst() { paths.insert(old) }
+        }
+        for path in paths.sorted() where !path.hasPrefix(".mason-sandbox/") {
+            try Task.checkCancellation()
+            let target = tree.appendingPathComponent(path)
+            var data: Data?
+            if sourceFiles.contains(path) {
+                if let hash = start.hash(path) {
+                    guard let saved = StoredSnapshots.content(home: c.home, root: root, hash: hash) else { throw MasonError("The saved copy of \(path) is missing.") }
+                    data = saved
+                }
+            } else {
+                data = FileManager.default.contents(atPath: c.workspace.root.appendingPathComponent(path).path)
+            }
+            if let data {
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: target)
+            } else {
+                try? FileManager.default.removeItem(at: target)
+            }
+        }
+    }
+
+    /// The same suite in another copy of the project.
+    static func moved(_ suite: TestSuite, from root: String, to tree: String) -> TestSuite {
+        var copy = suite
+        func move(_ path: String) -> String { path == root ? tree : path.hasPrefix(root + "/") ? tree + String(path.dropFirst(root.count)) : path }
+        copy.folder = move(suite.folder)
+        copy.buildDir = suite.buildDir.map(move)
+        return copy
+    }
+
     /// Writes the original version of each changed source file (removing ones the change added), keeps the current
-    /// tests, and journals the swap so an interrupted run can be put back.
+    /// tests, and journals the swap so an interrupted run can be put back. Kept for recovering older runs; the proof
+    /// now runs the "before" side in a worktree.
     static func putBack(_ c: TestProofContext, start: StoredSnapshots.Manifest, sourceFiles: Set<String>, after: StoredSnapshots.Manifest) throws -> StoredSnapshots.Manifest {
         let root = c.workspace.root.path
         let path = journal(c.home, root)
@@ -237,15 +298,21 @@ public enum TestProof {
             .replacingOccurrences(of: "{reportDir}", with: reportDir).replacingOccurrences(of: "{buildDir}", with: suite.buildDir.map(quote) ?? "")
     }
 
-    static func runSuite(_ c: TestProofContext, _ suite: TestSuite, _ folder: URL) async throws -> TestRun {
+    static func runSuite(_ c: TestProofContext, _ suite: TestSuite, _ folder: URL, root: String? = nil) async throws -> TestRun {
         let reportDir = folder.appendingPathComponent("reports")
         try FileManager.default.createDirectory(at: reportDir, withIntermediateDirectories: true)
         let report = folder.appendingPathComponent("report.xml").path
         let started = Date().addingTimeInterval(-2)
         let run: TestCommandResult
         if suite.program.hasPrefix("workflow:") {
-            guard let workflow = c.workflow else { return TestRun(usable: false, problem: "The project's workflows can't run here.", results: [], exitCode: -1) }
-            run = try await workflow(String(suite.program.dropFirst("workflow:".count)))
+            let name = String(suite.program.dropFirst("workflow:".count))
+            if let root {
+                guard let workflowIn = c.workflowIn else { return TestRun(usable: false, problem: "The project's workflows can't run there.", results: [], exitCode: -1) }
+                run = try await workflowIn(name, root)
+            } else {
+                guard let workflow = c.workflow else { return TestRun(usable: false, problem: "The project's workflows can't run here.", results: [], exitCode: -1) }
+                run = try await workflow(name)
+            }
         } else {
             run = try await c.run(command(suite, report: quote(report), reportDir: quote(reportDir.path)), suite.folder, c.limit)
         }
@@ -526,8 +593,8 @@ extension Agent {
         if preview.isEmpty { return nil }
         if !auto {
             if approved == nil {
-                let detail = "Mason runs the tests on your change, then puts back the original source for a moment (keeping the new tests), runs them again, "
-                    + "and restores your change. A test that fails before and passes after proves the change works.\n\n"
+                let detail = "Mason runs the tests on your change, then on the original source with the new tests in a temporary Git worktree; "
+                    + "your files are not touched. A test that fails before and passes after proves the change works.\n\n"
                     + preview.map { $0.label + ": " + TestProof.command($0, report: "<report>", reportDir: "<reports>") }.joined(separator: "\n")
                 approved = await allowed(ApprovalRequest(tool: "test_proof", title: "Run the project's tests before and after the change?", detail: detail,
                                                          subject: "test_proof " + preview.map(\.framework.key).joined(separator: " ")), session: &session)
@@ -554,6 +621,12 @@ extension Agent {
             return TestCommandResult(exitCode: Int(run.exitCode), output: run.output, timedOut: run.timedOut, truncated: run.truncated)
         }
         context.hasWorkflow = hasWorkflow
+        context.git = { arguments in try await Experiments.git(workspace, arguments, identity: false) }
+        context.workflowIn = { name, folder in
+            guard let workflow = workflows[name] else { throw MasonError("The project has no \(name) workflow.") }
+            let run = try await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, timeout: 600, folder: URL(fileURLWithPath: folder), network: through)
+            return TestCommandResult(exitCode: Int(run.exitCode), output: run.output, timedOut: run.timedOut, truncated: run.truncated)
+        }
         context.workflow = { name in
             guard let workflow = workflows[name] else { throw MasonError("The project has no \(name) workflow.") }
             let run = try await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: sandboxed, timeout: 600, network: through)

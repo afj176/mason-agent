@@ -57,6 +57,12 @@ func bounded<T>(_ seconds: UInt64, _ what: String, _ work: @escaping () async th
     }
 }
 
+/// A user message as the user wrote it, without the per-request context Mason puts first (agent-loop.md §3).
+func withoutContext(_ content: String) -> String {
+    guard content.hasPrefix("[Context for this request]"), let end = content.range(of: "[End of context]\n\n") else { return content }
+    return String(content[end.upperBound...])
+}
+
 func call(_ name: String, _ arguments: [String: String], id: String = UUID().uuidString) -> ModelReply {
     let json = String(decoding: try! JSONSerialization.data(withJSONObject: arguments), as: UTF8.self)
     return ModelReply(toolCalls: [ToolCall(id: id, name: name, arguments: json)])
@@ -438,7 +444,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(stopped.state, "Stopped")
         XCTAssertEqual(stopped.ending, RunEnding(code: "stopped", kept: 0))
         XCTAssertEqual(stopped.detail, "Stopped. Completed edits are kept.")
-        XCTAssertEqual(Agent(store: store2, model: slower, approve: { _ in true }, emit: { _ in }).timeLimit, 30 * 60)
+        XCTAssertEqual(Agent(store: store2, model: slower, approve: { _ in true }, emit: { _ in }).timeLimit, Agent.savedTimeLimit(), "no limit unless the user set one")
     }
 
     func testStoppingAnUnreachableModelAndOtherErrorsEachHaveTheirEnding() async throws {
@@ -993,14 +999,15 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(session.turns.last?.answer, "Fixed.")
 
-        // A gate that keeps failing blocks completion.
+        // A gate that keeps failing hands back once; the model's next answer is final (agent-loop.md §2).
         var (store2, stuck) = try self.session(.auto)
-        let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "Done."), ModelReply(text: "Done."), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in })
+        let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "The gate needs a fix I can't make.")]), approve: { _ in true }, emit: { _ in })
         giving.hooksNeedSandbox = false
         giving.derivesChecks = false
         await giving.run(&stuck, request: "Fix add")
-        XCTAssertEqual(stuck.state, "Stopped")
-        XCTAssertTrue(stuck.detail.contains("hook still fails"), stuck.detail)
+        XCTAssertEqual(stuck.state, "Completed")
+        XCTAssertEqual(stuck.messages.filter { $0.role == "user" && $0.content.contains("beforeVerify") }.count, 1)
+        XCTAssertEqual(stuck.turns.last?.answer, "The gate needs a fix I can't make.")
 
         _ = try Policies.command("clear", workspace: workspace, home: home)
         XCTAssertNil(Policies.load(home: home, workspace: folder.path))
@@ -1370,7 +1377,7 @@ final class MasonCoreTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "EUR")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(session.turns[1].answer, "Using EUR.")
-        XCTAssertEqual(model.seen[1].last?.content, "EUR")
+        XCTAssertEqual(withoutContext(model.seen[1].last?.content ?? ""), "EUR")
         XCTAssertTrue(model.seen[1].contains { $0.role == "tool" && $0.content.hasPrefix("Asked the user") }, "the conversation stays valid for the model")
     }
 
@@ -1416,7 +1423,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(receipt.repairs, 1)
         XCTAssertEqual(receipt.baselineExitCode, 0)
         XCTAssertEqual(session.turns[0].answer, "Kept the name and fixed the sum.")
-        XCTAssertTrue(model.seen[2].last!.content.contains("It passed before your changes and fails now"), "the model is told what Mason found")
+        XCTAssertTrue(model.seen[2].last!.content.contains("passed before your changes and fails now"), "the model is told what Mason found")
         XCTAssertEqual(statuses.filter { $0 == "Verifying" }.count, 3, "a Verifying row once before the first change, and once after each answer")
         XCTAssertEqual(receipt.summary, "verify passed")
     }
@@ -1437,12 +1444,12 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.turns.last?.verification?.verdict, .fixed)
         XCTAssertEqual(session.turns.last?.verification?.summary, "verify passes now; it failed before this request")
 
-        // A regression the model cannot repair is recorded as one, after two attempts.
+        // A regression the model cannot repair is recorded as one, after the single hand-back.
         (store, session) = try verifying("a + b")
         let stubborn = ScriptedModel((1...3).flatMap { number in [call("write_file", ["path": "calc.py", "content": "broken \(number)\n"]), ModelReply(text: "Attempt \(number).")] })
         await Agent(store: store, model: stubborn, approve: { _ in true }, emit: { _ in }).run(&session, request: "Break it")
         XCTAssertEqual(session.turns.last?.verification?.verdict, .regression)
-        XCTAssertEqual(session.turns.last?.verification?.repairs, 2)
+        XCTAssertEqual(session.turns.last?.verification?.repairs, 1)
         XCTAssertEqual(session.state, "Completed")
     }
 
@@ -1494,20 +1501,20 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.detail, "No messages are queued.")
     }
 
-    func testSteeringInterruptsTheRequestAndIsHandledNext() async throws {
+    func testSteeringGoesInAtTheNextModelCallWithoutCancelling() async throws {
         var (store, session) = try session(.readOnly)
-        // The first request is interrupted while the model is still working, so it never takes a reply from the script.
-        let model = ScriptedModel([ModelReply(text: "Steered answer.")])
+        // agent-loop.md §7: the message joins the same request before the next model call; nothing is cancelled.
+        let model = ScriptedModel([call("list_files", [:]), ModelReply(text: "Steered answer.")])
         model.delay = 300_000_000
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
         model.onRequest = { number in if number == 1 { try? agent.sendWhileRunning("actually, do this instead", steer: true) } }
         let started = Date()
         await agent.run(&session, request: "long task")
-        XCTAssertEqual(session.turns.map(\.request), ["long task", "actually, do this instead"])
-        XCTAssertEqual(session.turns[0].answer, "", "the interrupted request has no answer")
-        XCTAssertEqual(session.turns[1].answer, "Steered answer.")
+        XCTAssertEqual(session.turns.map(\.request), ["long task"], "the same request goes on")
+        XCTAssertEqual(session.turns[0].answer, "Steered answer.")
         XCTAssertEqual(session.state, "Completed")
-        XCTAssertEqual(model.seen[1].filter { $0.role == "user" }.count, 2, "the model sees both requests in order")
+        XCTAssertEqual(session.activities.first?.state, .completed, "the running step finished")
+        XCTAssertTrue(model.seen[1].contains { $0.role == "user" && $0.content.contains("actually, do this instead") }, "the model sees the steer at its next call")
         XCTAssertLessThan(Date().timeIntervalSince(started), 5)
     }
 
@@ -2028,7 +2035,7 @@ final class PlanningTests: XCTestCase {
 
         let model = ScriptedModel([ModelReply(text: "Fixed."), ModelReply(text: "Again.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Fix it")
-        let sent = model.seen[0].last!.content
+        let sent = withoutContext(model.seen[0].last!.content)
         XCTAssertTrue(sent.hasPrefix("Fix it\ncalc.py · updated line 2 (return a - b) — This subtracts.\ncalc.py · original line 7 (old()) — Why was this removed?"), sent)
         XCTAssertNil(session.comments, "sent comments are not sent twice")
         XCTAssertEqual(session.turns[0].request, sent)
@@ -2043,7 +2050,7 @@ final class PlanningTests: XCTestCase {
         session.comments = [try Review.comment(workspace, path: "calc.py", line: 1, note: "Rename it.")]
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: " ")
         XCTAssertEqual(session.state, "Completed")
-        XCTAssertTrue(model.seen[1].last!.content.hasPrefix("Address these review comments.\ncalc.py · updated line 1"))
+        XCTAssertTrue(withoutContext(model.seen[1].last!.content).hasPrefix("Address these review comments.\ncalc.py · updated line 1"))
     }
 
     func testMilestonesFollowTheFilesTheyCover() async throws {
@@ -2086,7 +2093,7 @@ final class PlanningTests: XCTestCase {
         session.milestones = plan
         let model = ScriptedModel([ModelReply(text: "Ok.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "What is next?")
-        XCTAssertTrue(model.seen[0][0].content.contains("The user's saved milestones") && model.seen[0][0].content.contains("- Docs [Ready]"))
+        XCTAssertTrue(model.seen[0].last!.content.contains("The user's saved milestones") && model.seen[0].last!.content.contains("- Docs [Ready]"), "with the request")
         XCTAssertEqual(try SessionStore(home: home).sessions.first?.milestones?.first?.title, "Docs", "the plan is saved with the session")
     }
 
@@ -2240,7 +2247,7 @@ final class DesktopTests: XCTestCase {
         let agent = Agent(store: store, model: model, approve: { asked.append($0.title); return answers.removeFirst() }, emit: { _ in })
         agent.desktop = desktop
         await agent.run(&session, request: "Add milk to the list")
-        XCTAssertTrue(model.seen[0][0].content.contains("The user attached a window of another app: Notes — Shopping."))
+        XCTAssertTrue(model.seen[0].last!.content.contains("The user attached a window of another app: Notes — Shopping."), "with the request, not in the system message")
         XCTAssertEqual(session.activities.map(\.state), [.failed, .completed, .completed, .completed, .failed, .denied], "an action needs an observation first, a control that accepts it, and the user's yes")
         XCTAssertTrue(session.activities[1].result.contains("c1 · textfield · Item  [set]") && session.activities[1].result.contains("c2 · button · Save  [invoke]"), session.activities[1].result)
         XCTAssertEqual(asked, ["Set textfield “Item” to “Milk” in Notes — Shopping", "Press button “Save” in Notes — Shopping", "Press button “Save” in Notes — Shopping"], "it asks every time, even in Auto")
@@ -2704,7 +2711,9 @@ final class CatalogTests: XCTestCase {
         let store = try SessionStore(home: base.appendingPathComponent("home"))
         var session = try store.create(workspace: workspace.root.path, permission: .auto)
         let model = ScriptedModel([ModelReply(text: extraction), ModelReply(text: design)])
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: request)
+        // The catalog path checks its page with acceptance checks, so it runs only when the user asks for them (agent-loop.md §1).
+        XCTAssertFalse(Agent.wantsAcceptance(request, workspace: workspace))
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: request + " Run acceptance checks.")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(model.seen.count, 2, "the model read the offers and wrote the copy; Mason wrote the page")
         XCTAssertTrue(try workspace.read("index.html").contains("The Bear Market"))
@@ -2801,7 +2810,7 @@ final class ProjectNotesTests: XCTestCase {
         var session = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
         let model = ScriptedModel([ModelReply(text: "Noted.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Hello")
-        XCTAssertTrue(model.seen[0][0].content.contains("- The API lives under /v2."))
+        XCTAssertTrue(model.seen[0].last!.content.contains("- The API lives under /v2."), "with the request, not in the system message")
 
         // Once its file changes, a note about that file is out of date and is no longer sent.
         try "PORT = 9090\n".write(to: folder.appendingPathComponent("config.py"), atomically: true, encoding: .utf8)

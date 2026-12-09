@@ -73,8 +73,9 @@ public enum Asks {
 
     /// Reads request_access's reason.
     public static func reason(_ given: Any?) throws -> String {
-        guard let text = (given as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty, text.count <= reasonLimit else {
-            throw MasonError("request_access needs a reason of up to \(reasonLimit) characters: what the request needs to change and why.")
+        guard let text = (given as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+            // Never refused for its length (agent-loop.md §6); the card shortens it for display.
+            throw MasonError("request_access needs a reason: what the request needs to change and why.")
         }
         return text
     }

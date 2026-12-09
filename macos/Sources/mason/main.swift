@@ -872,6 +872,26 @@ final class CLI {
                 Agent.saveStepLimit(number)
                 Term.line(Term.paint(Term.dim, "  Requests now pause after \(number) steps."))
             } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound).")) }
+        case "/time":
+            // No time limit by default; time waiting for you never counts (agent-loop.md §8).
+            if rest.isEmpty {
+                Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ". /time MINUTES sets one (\(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound)); /time off removes it. Time waiting for you never counts."))
+            } else if rest.lowercased() == "off" {
+                Agent.saveTimeLimit(minutes: nil)
+                Term.line(Term.paint(Term.dim, "  No time limit."))
+            } else if let minutes = Int(rest), Agent.timeRange.contains(minutes) {
+                Agent.saveTimeLimit(minutes: minutes)
+                Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ", not counting time waiting for you."))
+            } else { Term.line(Term.paint(Term.yellow, "  Give minutes from \(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound), or off.")) }
+        case "/prove":
+            // Settings › Prove changes with tests (agent-loop.md §2), off by default.
+            switch rest.lowercased() {
+            case "on": Agent.saveProvesChanges(true)
+            case "off": Agent.saveProvesChanges(false)
+            case "": break
+            default: Term.line(Term.paint(Term.yellow, "  Use /prove on or /prove off.")); return true
+            }
+            Term.line(Term.paint(Term.dim, "  " + Agent.proveSettingTitle + ": " + (Agent.provesChanges() ? "on" : "off") + ". " + Agent.proveSettingDetail))
         case "/ask":
             // Plan: the old /ask.
             setLevel(.plan)
@@ -1233,6 +1253,8 @@ final class CLI {
             ("/queue", "Run the messages you queued, after a stop or a failure"),
             ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
             ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
+            ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
+            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),
             ("/agent new NAME", "Make .mason/agents/NAME.md and open it"),
