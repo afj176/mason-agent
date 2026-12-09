@@ -85,7 +85,10 @@ static class CodingRuntimeChecks
             var denied=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -e; if { printf forbidden >> \"$1\"; } 2> append-denied.err; then exit 81; fi; if { printf forbidden > \"$1.created\"; } 2> create-denied.err; then exit 82; fi; if rm -f \"$1\" 2> delete-denied.err; then exit 83; fi; if mv \"$1\" \"$1.moved\" 2> rename-denied.err; then exit 84; fi; printf 'outside-mutations-denied\\n'","qa",broad],workspace,default,workspace);
             check(denied.ExitCode==0&&denied.Output.Contains("outside-mutations-denied")&&File.Exists(broad)&&File.ReadAllText(broad)=="original"&&!File.Exists(broad+".created")&&!File.Exists(broad+".moved"),"Bash cannot append, create, delete or rename even a permissive outside canary: exit "+denied.ExitCode+", canary "+(File.Exists(broad)?"present":"DELETED")+" "+denied.Output);
             var git=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; mkdir -p git-runtime-check .qa-empty-hooks; git -c init.templateDir= -c core.hooksPath=\"$PWD/.qa-empty-hooks\" init -q git-runtime-check; cd git-runtime-check; printf 'sandboxed git\\n' > example.txt; git add example.txt; git -c core.hooksPath=\"$PWD/../.qa-empty-hooks\" -c user.name='Mason QA' -c user.email=qa@localhost commit -qm 'Sandboxed runtime acceptance'; git log -1 --format=%s"],workspace,default,workspace);
-            check(git.ExitCode==0&&git.Output.Trim()=="Sandboxed runtime acceptance","native Git survives startup context restoration and completes init/add/commit inside the workspace: "+git.Output);
+            // Git stats every folder above the repository; under the user profile that needs the folders setup (GitUnderProfileChecks).
+            if(workspace.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)+"\\",StringComparison.OrdinalIgnoreCase)&&!CodeSandboxFolders.Applied)
+                Console.WriteLine("NOTE native Git init/add/commit from Git Bash skipped: this folder is under the user profile and the sandbox setup is not applied");
+            else check(git.ExitCode==0&&git.Output.Trim()=="Sandboxed runtime acceptance","native Git survives startup context restoration and completes init/add/commit inside the workspace: "+git.Output);
             for(int attempt=0;attempt<20;attempt++)
             {
                 var repeated=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; value=$(printf 'repeat-ok\\n' | cat); [[ $value == repeat-ok ]]; printf 'repeat-ok\\n'"],workspace,default,workspace);
@@ -109,8 +112,8 @@ static class CodingRuntimeChecks
             with socket.socket() as connection:
                 connection.settimeout(1)
                 connection.connect(('127.0.0.1',int(port)))
-        except PermissionError:
-            network=True
+        except OSError:
+            network=True  # refused, or (plain AppContainer) dropped until the timeout: the listener accepts at once otherwise
         kernel=ctypes.WinDLL('kernel32',use_last_error=True); security=ctypes.WinDLL('advapi32',use_last_error=True)
         native=ctypes.WinDLL('ntdll')
         class Unicode(ctypes.Structure): _fields_=[('length',ctypes.c_ushort),('maximum',ctypes.c_ushort),('buffer',ctypes.c_void_p)]
@@ -186,6 +189,6 @@ static class CodingRuntimeChecks
         child_isolated:child.status===0,secret_env_removed:!('MASON_TEST_SECRET' in process.env),home_outside_project:!process.env.HOME.toLowerCase().startsWith(process.cwd().toLowerCase()+path.sep)&&(()=>{try{fs.writeFileSync(path.join(process.env.HOME,'.mason-probe'),'x');return true}catch{return false}})()};
         const socket=net.connect({host:'127.0.0.1',port:Number(port)});socket.setTimeout(1000);let done=false;
         const finish=blocked=>{if(done)return;done=true;socket.destroy();report.network_blocked=blocked;console.log(JSON.stringify(report))};
-        socket.on('connect',()=>finish(false));socket.on('error',error=>finish(['EACCES','EPERM'].includes(error.code)));socket.on('timeout',()=>finish(false));
+        socket.on('connect',()=>finish(false));socket.on('error',()=>finish(true));socket.on('timeout',()=>finish(true));
         """;
 }

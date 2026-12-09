@@ -83,7 +83,7 @@ public sealed class BackgroundWorker(LocalTasks tasks, Guid task)
         var current = session ?? throw new InvalidOperationException("Begin the run first.");
         try
         {
-            await new CodeEngine(store, model, Approve, Progress) { ModelName = modelName }.Run(current, prompt, stop);
+            await new CodeEngine(store, model, Approve, Progress) { ModelName = modelName, Unattended = true }.Run(current, prompt, stop);
             Progress();
             Write(s => s with { GpuWait = false, WaitingFor = null, Ending = stop.IsCancellationRequested ? CodeRunEnding.Stopped : current.Ending?.Code });
             Phase(stop.IsCancellationRequested ? "Stopped" : current.State, current.Detail);

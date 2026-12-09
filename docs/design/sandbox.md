@@ -1,6 +1,6 @@
 # Sandbox: what every platform does
 
-Auto runs each command in the platform's own sandbox: Windows LPAC AppContainer, macOS sandbox-exec, Linux bubblewrap with seccomp. The rules below are the same on all three, in the app and in `mason`. Nothing here names a particular tool, package manager or language: the sandbox works from OS categories and from what it actually blocked.
+Auto runs each command in the platform's own sandbox: a Windows AppContainer under a restricted token, macOS sandbox-exec, Linux bubblewrap with seccomp. The rules below are the same on all three, in the app and in `mason`. Nothing here names a particular tool, package manager or language: the sandbox works from OS categories and from what it actually blocked.
 
 ## 1. Where commands may write
 
@@ -49,6 +49,10 @@ Commands get the user's environment minus secrets: any variable with a name part
 - macOS: only the system services a build needs are reachable; no launching apps, no Apple Events, no launchctl; hard links to files outside the writable roots are refused.
 - Linux: `--clearenv` with the filtered environment, `--cap-drop ALL`, `/run/user/<uid>` and other host sockets hidden, and a seccomp filter that blocks connecting to Unix sockets other than Mason's relay, `ptrace`, `unshare`, `mount`, `setns`, `keyctl` and `TIOCSTI`.
 - Windows: one stable AppContainer identity per project, granted once and checked again only where files changed; links in the project are allowed and access is checked where they lead; a crash never leaves grants behind beyond that identity.
+  - The AppContainer is a plain one, not a less-privileged (LPAC) one, so programs can create sockets. Its token carries no network capability, so what leaves still goes only through Mason's relay (§7).
+  - The token is write-restricted: a write also needs a grant to the project's write SID, so writes land only where Mason granted it. Files only the user may read, such as SSH keys, have no entry for app containers and stay unreadable.
+  - Windows PowerShell 5.1 runs under a fully restricted token instead: every access, reads and deletes included, also needs a grant to the write SID, Mason's reader SID or one of Windows' broad groups (Everyone, Users, Authenticated Users, Interactive, RESTRICTED). Its .NET Framework runtime cannot start under the write-restricted token, and the kernel then also refuses its deletes outside the writable roots. MSYS programs (Git Bash, git's hooks and aliases) cannot start under that token, so it is not the default.
+  - Deletes and renames outside the writable roots are refused by the runtime broker. A write-restricted token does not cover them: the parent folder's delete-child right is not a write right.
 
 ## 7. Network
 

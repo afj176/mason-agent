@@ -12,10 +12,12 @@ public static class CodeSandboxTools
 {
     public static bool PowerShellAutoAvailable=>CodePowerShellLogging.AutoAllowed;
     /// <summary>Windows PowerShell, part of Windows like cmd.exe: it runs from System32 without a runtime snapshot.</summary>
-    /// <summary>Measured: .NET Framework's runtime starts by creating a private kernel namespace (its debugger block), which
-    /// Windows refuses inside an app container even with the container's SID in the boundary; ICLRRuntimeHost::Start
-    /// returns E_ACCESSDENIED and powershell.exe reports "Starting the CLR failed with HRESULT 80070005".</summary>
-    public const string WindowsPowerShellRefusal="Windows PowerShell 5.1 cannot start inside the Auto sandbox: its .NET Framework runtime needs a private kernel namespace that Windows refuses to sandboxed processes. Use PowerShell 7 (pwsh) or Command Prompt in Auto, or run this command outside the sandbox.";
+    /// <summary>Measured: .NET Framework's runtime starts by creating a private kernel namespace (its debugger block).
+    /// Under a write-restricted token Windows refused every boundary (CLR start 80070005); the fully restricted token
+    /// starts it. PowerShell 5.1 then registers its event log provider at startup, which the sandbox may do only once
+    /// the administrator setup has granted it (CodePowerShellLogging; `mason sandbox-setup` installs it).</summary>
+    public const string WindowsPowerShellRefusal="Windows PowerShell 5.1 needs the one-time sandbox setup to run in Auto: it registers PowerShell's event log at startup, which the sandbox may do only after that setup (mason sandbox-setup, or Settings › Sandbox). Use PowerShell 7 (pwsh) or Command Prompt meanwhile, or run this command outside the sandbox.";
+    public static bool WindowsPowerShellAutoAvailable=>CodePowerShellLogging.Provisioned;
     public static string WindowsPowerShell=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
     internal static readonly bool ProductionGitBashReady=true; // Exact OS/MSYS/payload admission still applies; RC8 forced-continuation gate passed 1,000 fresh identities.
     public sealed record Prepared(string Executable,string[] Roots,string[] SearchPath){internal CodeHandoffPlan? Handoff {get;init;}}
@@ -60,16 +62,22 @@ public static class CodeSandboxTools
         bool Is(string? path)=>path!=null&&Path.GetFullPath(path).Equals(executable,StringComparison.OrdinalIgnoreCase);
         if(Is(bash)&&!GitBashAutoAvailable)throw new UnauthorizedAccessException(GitBashAutoUnavailableReason+" Use direct Python/Node or Command Prompt in Auto. No unrestricted fallback was run.");
         bool windowsPowerShell=executable.Equals(WindowsPowerShell,StringComparison.OrdinalIgnoreCase);
-        if(windowsPowerShell)throw new UnauthorizedAccessException(WindowsPowerShellRefusal+" No unrestricted fallback was run.");
-        if(!native&&!Is(python)&&!Is(node)&&!Is(bash)&&!Is(dotnet)&&!Is(pwsh)&&!executable.Equals(cmd,StringComparison.OrdinalIgnoreCase))
-            throw new UnauthorizedAccessException("This executable has not been admitted to Auto. Available runtime families are x64 .NET, Python, Node, Command Prompt, validated Git Bash and compatible workspace-built programs. Preserve the project's language; no unrestricted fallback was run.");
+        if(windowsPowerShell&&!WindowsPowerShellAutoAvailable)throw new UnauthorizedAccessException(WindowsPowerShellRefusal+" No unrestricted fallback was run.");
+        // §1a: there is no list of admitted programs; the token restricts what any program can write and reach.
+        // PowerShell 7 still needs the logging setup where policy turns PowerShell logging on.
+        if(Path.GetFileName(executable).Equals("pwsh.exe",StringComparison.OrdinalIgnoreCase)&&!PowerShellAutoAvailable)throw new UnauthorizedAccessException(CodePowerShellLogging.SetupNeeded+" No unrestricted fallback was run.");
         var roots=new List<string>();var paths=new List<string>();var selected=executable;CodeHandoffPlan? handoff=null;
         lock(gate)
         {
+            // Git Bash is always prepared: MSYS keeps writable state in shared PE sections, so each workspace needs its own
+            // physical copy of those images. Every other program runs from where it is installed (§1a). The exception is a
+            // runtime whose install folder app containers cannot read and only an administrator could open (Node under
+            // Program Files, C:\Python314): until the one-time setup grants it, that runtime is copied as before.
             foreach(var (kind,entry) in new[]{("python",python),("node",node),("git",bash),("dotnet",dotnet),("pwsh",pwsh)})
             {
                 if(entry==null||kind=="git"&&!GitBashAutoAvailable)continue;
                 var source=Path.GetDirectoryName(entry)!;if(kind=="git")source=Path.GetDirectoryName(source)!;
+                if(kind!="git"&&(CodeSandboxPrograms.Ensure([source]).Count>0||CodeSandboxPrograms.Readable(source)))continue;
                 if(CodeSandbox.ContainsHost(workspace,source))throw new UnauthorizedAccessException("Installed Auto runtimes must be outside the workspace.");
                 string relative=kind=="git"?"usr/bin/bash.exe":Path.GetFileName(entry);
                 // The full inventory walks thousands of runtime files. It is redone when the runtime's folders or its
@@ -152,7 +160,12 @@ public static class CodeSandboxTools
                     // another profile must still be able to update/clean its ACLs.
                     using(var coordination=CodeHostCoordination.Acquire(cancellation))
                     {
-                        if(!Directory.Exists(target))Directory.Move(stage,target);
+                        // A scanner may still hold a just-copied program open: the rename is retried briefly before it fails.
+                        for(int attempt=0;!Directory.Exists(target);attempt++)
+                        {
+                            try{Directory.Move(stage,target);}
+                            catch(Exception e)when(e is IOException or UnauthorizedAccessException&&attempt<20&&!Directory.Exists(target)){Thread.Sleep(250);}
+                        }
                     }
                     // A peer may have published the same validated cache first.
                     // Remove only our unpublished stage; preparation errors still

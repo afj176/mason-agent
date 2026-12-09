@@ -338,6 +338,30 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
         };
         coding.Children.Add(commit);
+        // agent-loop.md §2 and §8: Prove changes with tests (off by default) and a time limit per request (none by default).
+        var loop = CodeLoopSettings.Read(settingsRoot);
+        void SaveLoop(CodeLoopSettings next) { try { CodeLoopSettings.Write(settingsRoot, next); loop = next; } catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { _ = Notice("The setting could not be saved", e.Message); } }
+        var prove = new ToggleSwitch { Header = CodeLoopSettings.ProveTitle, IsOn = loop.ProveChanges };
+        prove.Toggled += (_, _) => SaveLoop(loop with { ProveChanges = prove.IsOn });
+        coding.Children.Add(prove);
+        coding.Children.Add(Muted(CodeLoopSettings.ProveDetail, 12));
+        var limitWords = Muted(CodeLoopSettings.Words(loop.TimeLimit), 12);
+        var limited = new ToggleSwitch { Header = "Time limit per request", IsOn = loop.TimeLimitMinutes > 0 };
+        var minutes = new NumberBox { Minimum = 1, Maximum = CodeLoopSettings.MaxMinutes, Value = loop.TimeLimitMinutes > 0 ? loop.TimeLimitMinutes : 30, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+            Header = "Minutes", Width = 160, HorizontalAlignment = HorizontalAlignment.Left, Visibility = limited.IsOn ? Visibility.Visible : Visibility.Collapsed };
+        void ApplyLimit()
+        {
+            int value = limited.IsOn && !double.IsNaN(minutes.Value) ? (int)Math.Clamp(Math.Round(minutes.Value), 1, CodeLoopSettings.MaxMinutes) : 0;
+            minutes.Visibility = limited.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            SaveLoop(loop with { TimeLimitMinutes = value });
+            limitWords.Text = CodeLoopSettings.Words(loop.TimeLimit) + " · time waiting for you never counts";
+        }
+        limitWords.Text = CodeLoopSettings.Words(loop.TimeLimit) + " · time waiting for you never counts";
+        limited.Toggled += (_, _) => ApplyLimit();
+        minutes.ValueChanged += (_, _) => { if (limited.IsOn) ApplyLimit(); };
+        coding.Children.Add(limited);
+        coding.Children.Add(minutes);
+        coding.Children.Add(limitWords);
 
         var general = GeneralSettings(); general.Margin = new Thickness(0, 16, 0, 0);
         var page = SettingsPage(PageHeader("Settings", "Appearance, how Mason changes files, and updates"), appearance, coding, general);

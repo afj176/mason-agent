@@ -46,8 +46,8 @@ static BOOL identity(HANDLE process,IDENTITY *out) {
        &&token_field(token,TokenCapabilities,&out->capabilities)&&token_field(token,TokenPrivileges,&out->privileges)
        &&token_field(token,TokenIntegrityLevel,&out->integrity)&&token_field(token,TokenUser,&out->user);
     out->lpac=lpac_attribute(token)?1:0;
-    if(out->lpac!=1)printf("{\"stage\":\"lpac-attribute\",\"present\":false,\"error\":%lu}\n",GetLastError());
-    ok=ok&&out->lpac==1;
+    if(out->lpac!=0)printf("{\"stage\":\"lpac-attribute\",\"present\":true}\n"); /* a plain AppContainer: no LPAC policy */
+    ok=ok&&out->lpac==0;
     CloseHandle(token);
     if(!ok||((TOKEN_GROUPS*)out->restricted.data)->GroupCount!=1)return FALSE;
     PROCESS_MITIGATION_ASLR_POLICY aslr={0};PROCESS_MITIGATION_DEP_POLICY dep={0};

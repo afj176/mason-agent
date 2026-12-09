@@ -261,8 +261,11 @@ static class HarnessParityModelChecks
         var resumed = new DroppingModel(0, () => new Exception(), Done("It says a."));
         var continueModel = new StepModel((_, _) => Done("It says a."));
         await Engine(continueModel).Continue(planned, default);
-        check(planned.State == "Completed" && continueModel.Systems[0].Contains("Your plan so far (update it with update_plan):\n[x] Look at a.txt\n[~] Explain it"),
-            "Continue goes on with the plan in the model's instructions");
+        // agent-loop.md §3: the plan travels with the request, at the start of its user message, not in the system message.
+        var continued = planned.Messages.Last(m => m.Role == "user" && CodeProtocol.IsRequest(m.Content));
+        using var continuedJson = JsonDocument.Parse(continued.Content);
+        check(planned.State == "Completed" && continuedJson.RootElement.GetProperty("context").GetString()!.Contains("Your plan so far (update it with update_plan):\n[x] Look at a.txt\n[~] Explain it"),
+            "Continue goes on with the plan at the start of the request");
         var again = Fresh("plan-continue-live", mode: "ask"); again.ActionLimit = 1;
         await Engine(new StepModel((_, _) => Tool("update_plan", new { plan = new[] { new { step = "Only step", status = "in_progress" } } }))).Run(again, "Plan it.", default);
         await Engine(resumed).Continue(again, default);

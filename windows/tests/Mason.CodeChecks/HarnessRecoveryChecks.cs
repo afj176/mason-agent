@@ -68,8 +68,9 @@ static class HarnessRecoveryChecks
 
         await new CodeEngine(store, new Actions(_ => Tool("create_directory", new { path = "." }), _ => Done(), _ => Done(), _ => Done()),
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Add an about page.", default);
-        check(session.State == "Failed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
-            !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory and an earlier run's files cannot satisfy Build completion");
+        // agent-loop.md §1: no completion gate; the model's answer ends the run and the failed step stays visible.
+        check(session.State == "Completed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
+            !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory is reported to the model and its answer ends the run: " + session.State);
         check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with write_file"),
             "creating the open project folder tells the model there is nothing to create and to write the files next");
         await new CodeEngine(store, new Actions(
@@ -84,8 +85,9 @@ static class HarnessRecoveryChecks
             (_, _) => throw new Exception("Creating the open project folder must not ask for review"), () => { }).Run(reviewed, "Add a contact page.", default);
         check(reviewed.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create"),
             "review mode answers a root directory call without an approval prompt");
-        check(session.Turns.Last().Text.Contains("completion was rejected") && session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("Finished.")),
-            "a rejected completion is labeled in the visible transcript and its raw response retained in the journal");
+        // agent-loop.md §11: no completion is rejected; the answer shown is the model's own and it is kept in the journal.
+        check(session.Turns.Last().Text.Contains("Finished.") && !session.Turns.Last().Text.Contains("completion was rejected") && session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("Finished.")),
+            "the model's answer is shown as written and its raw response retained in the journal");
 
         await new CodeEngine(store, new Actions(_ => Tool("create_file", new { path = "about.html", content = "<h1>About</h1>" }), _ => Done()),
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "/new Create about.html.", default);
@@ -163,7 +165,7 @@ static class HarnessRecoveryChecks
         const string page = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><h1>Honey Shop</h1><button onclick=\"document.querySelector('output').textContent='Cart updated'\">Add honey</button><output></output>";
         var specs = new AcceptanceCheck[] { new(1,"Store heading","browser_heading","./index.html","","Honey Shop"), new(2,"Add honey to cart","browser_click","index.html","Add honey","Cart updated") };
         var model = new AcceptanceFixture(specs,Tool("create_file",new { path="index.html",content=page }),Done());
-        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart.",default);
+        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart. Check it yourself.",default);
         var plan = task.Turns[0].Acceptance!;
         check(task.State=="Completed" && plan.Results.Count==2 && plan.Results.All(r=>r.Passed && r.Detail.Contains("390px and 1280px")),"Auto observes the heading and a real click on two viewport sizes before completing");
         var broken = page.Replace("document.querySelector('output').textContent='Cart updated'","void 0");
@@ -176,7 +178,8 @@ static class HarnessRecoveryChecks
         File.WriteAllText(Path.Combine(root,"index.html"),broken.Replace("<output></output>","<output>Cart updated</output>"));
         var resume = new AcceptanceFixture([],Tool("create_file",new { path="notes.txt",content="delivery" }),Done(),Done(),Done());
         await new CodeEngine(store,resume,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"continue",default);
-        check(task.State=="Needs verification" && resume.Plans==0 && task.Activities.Last().Result.Contains("already visible") && !task.Turns.Last().Text.Contains("Finished."),"resume rechecks the pinned interaction and rejects a pre-rendered result despite an unrelated file write");
+        // agent-loop.md §11: the model's answer stays its answer; the status says the check still fails.
+        check(task.State=="Needs verification" && resume.Plans==0 && task.Activities.Last(a=>a.Tool=="acceptance_checks").Result.Contains("already visible"),"resume rechecks the pinned interaction and rejects a pre-rendered result despite an unrelated file write");
         var missing = await CodeAcceptance.Prepare("Show the store heading and calculate sales tax.",new AcceptanceFixture([specs[0]]),scope,scope.Files(),default);
         check(missing.Checks.Count==2 && missing.Checks[1].Kind=="unverified","an omitted request clause fails closed");
         File.WriteAllText(Path.Combine(root,"index.html"),page.Replace("</button>", "</button><script src='broken.js'></script>"));
@@ -268,7 +271,8 @@ static class HarnessRecoveryChecks
         check(session.State == "Completed" && session.Turns.Last().Text == "The file contains one.", "explicit finish returns a normal final answer");
         session.Mode = "build";
         await new CodeEngine(store, new Actions(_ => finish, _ => finish, _ => finish), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Implement something new.", default);
-        check(session.State == "Failed" && session.Detail.Contains("No work is claimed complete"), "explicit finish cannot bypass Build delivery evidence");
+        // agent-loop.md §1: a Build answer with no change ends the run with that answer; nothing claims work was done.
+        check(session.State == "Completed" && session.Turns.Last().Text == "The file contains one.", "an explicit finish in Build ends with the model's answer and no change: " + session.Detail);
         if (OperatingSystem.IsWindows())
         {
             session.Mode = "build";
@@ -276,9 +280,10 @@ static class HarnessRecoveryChecks
             CodeAction Run(string script) => Tool("run_command", new { executable = cmd, arguments = new[] { "/d", "/c", script }, directory = "." });
             var verify = Run("if not exist verified.txt exit /b 7");
             await new CodeEngine(store, new Actions(_ => verify, _ => Run("exit /b 0"), _ => Done()), (_, _) => Task.FromResult(true), () => { }).Run(session, "/new Verify the verified.txt file.", default);
-            check(session.State == "Needs verification" && session.Turns.Last().Text.Contains("failed"), "an unrelated successful command cannot clear a failed check");
+            // agent-loop.md §1: a failed command no longer gates the end of the run; the model decides what it means.
+            check(session.State == "Completed" && session.Activities.Any(a => a.Tool == "run_command" && a.ExitCode == 7), "a failed command is reported to the model and does not gate the end of the run");
             await new CodeEngine(store, new Actions(_ => verify, _ => Tool("create_file", new { path = "verified.txt", content = "ready" }), _ => verify, _ => Done()), (_, _) => Task.FromResult(true), () => { }).Run(session, "Correct the file and rerun its check.", default);
-            check(session.State == "Completed", "a successful rerun of the failed command clears the outstanding check");
+            check(session.State == "Completed", "a corrected file and a passing rerun end the run");
         }
     }
 

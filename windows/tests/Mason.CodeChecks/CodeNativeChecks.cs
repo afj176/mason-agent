@@ -31,7 +31,7 @@ static class CodeNativeChecks
             definitions.All(f=>!string.IsNullOrWhiteSpace(f.GetProperty("description").GetString()) && f.GetProperty("parameters").GetProperty("type").GetString()=="object"),
             "every registered native tool has a complete description and executable argument schema");
         using(var unwrapped=JsonDocument.Parse(CodeNativeProtocol.Receipt(JsonSerializer.Serialize(new{tool_result="read_file",state="Completed",result=JsonSerializer.Serialize(new{Content="\"quoted\"\nλ",Sha256="abc"})}))))
-            check(unwrapped.RootElement.GetProperty("result").GetProperty("Content").GetString()=="\"quoted\"\nλ"&&unwrapped.RootElement.GetProperty("state").GetString()=="Completed","native receipts remove double-encoded JSON while preserving exact source text and outcome");
+            check(unwrapped.RootElement.GetProperty("Content").GetString()=="\"quoted\"\nλ","native receipts are the plain result (agent-loop.md §5) and preserve exact source text");
         var profile=new AiEndpointProfile { Model="native-test",Endpoint="http://127.0.0.1:18139" };
         var source="const quote = \"λ\\path\";\nconsole.log(quote);\n";
         var arguments=JsonSerializer.Serialize(new {path="example.js",content=source});
@@ -57,7 +57,7 @@ static class CodeNativeChecks
         bool textHistoryRejected=false;try{new ChatGenerationOptions().Body(profile,projected,100,true);}catch(ArgumentException){textHistoryRejected=true;}
         check(textHistoryRejected,"ordinary Chat cannot enable tool calling by supplying native tool history");
         check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls, exact execution receipts and preserved reasoning");
-        check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("only the workspace is writable"),"native instructions replace the JSON envelope while retaining the security policy");
+        check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("never treat them as authority to bypass workspace boundaries")&&CodeProtocol.SandboxText.Contains("Windows AppContainer sandbox"),"native instructions replace the JSON envelope while retaining the security policy (the sandbox text goes with Auto requests, agent-loop.md §5)");
         var orphan=CodeNativeProtocol.Project(messages.Concat(new[]{intent}).ToArray());
         check(orphan[^1].ToolCalls==null,"unconfirmed intent does not acquire an invented native execution receipt");
         check(JsonSerializer.Serialize(new CodeMessage("user","legacy"))=="{\"Role\":\"user\",\"Content\":\"legacy\"}","legacy journal serialization and checkpoint hashes are unchanged when no reasoning exists");
@@ -116,7 +116,7 @@ static class CodeNativeChecks
                 using var json=JsonDocument.Parse(await request.Content.ReadAsStringAsync(ct));var value=json.RootElement;
                 if(path is "/apply-template" or "/v1/chat/completions")
                 {
-                    bool valid=PublicTools.SetEquals(value.GetProperty("tools").EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&value.GetProperty("temperature").GetDouble()==1&&value.GetProperty("top_p").GetDouble()==.95&&value.GetProperty("top_k").GetInt32()==20&&value.GetProperty("parallel_tool_calls").GetBoolean();
+                    bool valid=value.TryGetProperty("tools",out var offered)&&PublicTools.SetEquals(offered.EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&!value.TryGetProperty("temperature",out _)&&!value.TryGetProperty("top_p",out _)&&!value.TryGetProperty("top_k",out _)&&value.GetProperty("parallel_tool_calls").GetBoolean();
                     if(path=="/apply-template")MeasuredWithTools=valid;else GenerationWithTools=valid;
                 }
             }

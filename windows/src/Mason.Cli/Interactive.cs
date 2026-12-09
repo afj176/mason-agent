@@ -45,6 +45,9 @@ internal sealed partial class Interactive
           --resume continues the latest one.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]
           Lists the theme families, or chooses one (or light, dark or system) for the CLI and Mason Agent.
+        mason sandbox-setup [status]
+          The one-time administrator setup for Auto: every program reaches the internet through Mason, and
+          Git works in projects under your user folder. status shows what is in place.
         mason --run-due
           Starts every scheduled request that is due as a background task, then exits (for Task Scheduler).
         """;
@@ -716,6 +719,15 @@ internal sealed partial class Interactive
             case "/changes" when rest.Trim().Length == 0 || rest.Trim().Split(' ')[0].ToLowerInvariant() is "ask" or "review" or "keep" or "commit":
                 Lines(CodeChangesSettings.Command(rest, session, host)); store.Save(session); return true;
             case "/diff" or "/changes": Diff(rest); return true;
+            // agent-loop.md §8 and §2, the same commands as Linux: a time limit per request, and Prove changes with tests.
+            case "/timelimit":
+                try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.TimeCommand(rest, store.SettingsRoot))); }
+                catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
+                return true;
+            case "/prove":
+                try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.ProveCommand(rest, store.SettingsRoot))); }
+                catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
+                return true;
             case "/files" or "/file": Files(rest); return true;
             case "/keep": Keep(rest.Trim()); return true;
             case "/undo" when rest.Trim().Length > 0: UndoFile(rest.Trim()); return true;
@@ -861,6 +873,8 @@ internal sealed partial class Interactive
             ("/diff [path]", "Show what this session changed"),
             ("/changes review|keep", "Review changes when done, or keep them automatically"),
             ("/changes commit on|off", "Also commit after each run"),
+            ("/timelimit [MINUTES|off]", "Pause a request after this long (no limit by default; waiting for you never counts)"),
+            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
             ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),

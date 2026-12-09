@@ -5,17 +5,28 @@ using System.Security.Principal;
 using Mason.Code;
 using Microsoft.Win32;
 
-if(args.Length!=1||args[0] is not ("install-powershell-logging" or "remove-powershell-logging" or "install-network" or "remove-network" or "status"))throw new ArgumentException("Use install-network, remove-network, install-powershell-logging, remove-powershell-logging or status.");
+if(args.Length!=1||args[0] is not ("install" or "install-powershell-logging" or "remove-powershell-logging" or "install-network" or "remove-network" or "install-folders" or "remove-folders" or "status"))throw new ArgumentException("Use install (network and folders), install-network, remove-network, install-folders, remove-folders, install-powershell-logging, remove-powershell-logging or status.");
 if(args[0]=="status")
 {
     Console.WriteLine("PowerShell logging: "+(CodePowerShellLogging.Provisioned?"Installed":"Not installed"));
     var rules=CodeSandboxNetwork.Rules();
     Console.WriteLine("Network: "+CodeSandboxNetwork.State()+" ("+CodeSandboxFirewall.InstalledFilters(rules.Count)+" of "+rules.Count+" filters)");
+    var missing=CodeSandboxFolders.Missing();
+    Console.WriteLine("Folders above the profile: "+(missing.Count==0?"Current ("+string.Join(", ",CodeSandboxFolders.Folders())+")":"Missing on "+string.Join(", ",missing)));
     return;
 }
 using var identity=WindowsIdentity.GetCurrent();
 if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new UnauthorizedAccessException("This optional setup requires administrator approval.");
-if(args[0] is "install-network" or "remove-network")
+if(args[0] is "install-folders" or "remove-folders" or "install")
+{
+    // The folders above the user profile: read attributes for Mason's folder capability, this folder only.
+    var changed=args[0]=="remove-folders"?CodeSandboxFolders.Remove():CodeSandboxFolders.Install();
+    var left=CodeSandboxFolders.Missing();
+    if(args[0]!="remove-folders"&&left.Count>0)throw new IOException("The folder entries did not all install: "+string.Join(", ",left));
+    Console.WriteLine((args[0]=="remove-folders"?"Folder entries removed from: ":"Folder entries in place on: ")+(changed.Count==0?"(nothing to change)":string.Join(", ",changed)));
+    if(args[0]!="install")return;
+}
+if(args[0] is "install-network" or "remove-network" or "install")
 {
     // §7: the filters first, then the record the app reads to know the setup is current.
     using var networkMutex=new Mutex(false,@"Global\Mason.SandboxNetwork.Setup");
@@ -29,7 +40,9 @@ if(args[0] is "install-network" or "remove-network")
     if(CodeSandboxFirewall.InstalledFilters(rules.Count)!=rules.Count){record.SetValue("State","Failed");throw new IOException("The network rules did not all install.");}
     record.SetValue("Revision",CodeSandboxNetwork.Revision,RegistryValueKind.DWord);record.SetValue("Capability",CodeSandboxNetwork.CapabilitySid(CodeSandboxNetwork.NetworkCapability));
     record.SetValue("State","Installed");record.DeleteValue("LastError",false);record.Flush();
-    Console.WriteLine("Network rules installed ("+rules.Count+").");return;
+    Console.WriteLine("Network rules installed ("+rules.Count+").");
+    // `install` goes on to the PowerShell logging setup: Windows PowerShell 5.1 needs it to start in Auto.
+    if(args[0]!="install")return;
 }
 // Name kept: it is registered machine-wide together with CodePowerShellLogging.SetupKey.
 using var mutex=new Mutex(false,@"Global\DbCowboy.PowerShellLoggingV1.Setup");

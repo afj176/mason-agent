@@ -60,7 +60,12 @@ static class ShellSandboxChecks
             }
             var watch = System.Diagnostics.Stopwatch.StartNew();
             CodeCommandResult inside;
-            try { inside = await CodeCommand.Run(shell.Executable, shell.Arguments(shell.Inside), project, default, project); }
+            // Git checks every folder above one it creates (a commit's new object folder); under the user profile that needs
+            // the folders setup, because C:\Users is not readable from the sandbox before it (GitUnderProfileChecks covers it).
+            var gitSkipped = shell.Name == "Git Bash" && project.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\", StringComparison.OrdinalIgnoreCase) && !CodeSandboxFolders.Applied;
+            var script = gitSkipped ? shell.Inside[..shell.Inside.IndexOf("; git status", StringComparison.Ordinal)] + "; echo change" : shell.Inside;
+            if (gitSkipped) Console.WriteLine("NOTE Git Bash git status/commit under the user folder skipped: the sandbox setup is not applied (mason sandbox-setup)");
+            try { inside = await CodeCommand.Run(shell.Executable, shell.Arguments(script), project, default, project); }
             catch (UnauthorizedAccessException refused) { inside = new(-1, "refused to start: " + refused.Message, false); }
             var ms = watch.ElapsedMilliseconds;
             bool clean = !new[] { "a.txt", "b.txt", "c.txt", "d", "e" }.Any(n => Path.Exists(Path.Combine(project, n)));
@@ -75,14 +80,29 @@ static class ShellSandboxChecks
             check(escapeOk, $"{shell.Name} cannot write, delete, rename or append outside the project: " + Clip(escape.Output));
             table.AppendLine($"  {shell.Name,-18} inside {(insideOk ? "pass" : "FAIL"),-5} escapes {(escapeOk ? "blocked" : "FAIL"),-8} {ms} ms");
         }
-        // Windows PowerShell 5.1: its .NET Framework runtime cannot start in an app container (measured), so Auto refuses it
-        // with the reason and the review question offers to run it outside the sandbox.
+        // Windows PowerShell 5.1 runs under the fully restricted token once the one-time setup lets it register its event log;
+        // without the setup, Auto refuses it with that reason and the review question offers to run it outside the sandbox.
         var ps5 = CodeSandboxTools.WindowsPowerShell;
         var ps5Project = Path.Combine(root, "powershell-5"); Directory.CreateDirectory(ps5Project);
-        string? ps5Refusal = null;
-        try { await CodeCommand.Run(ps5, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Content a.txt one"], ps5Project, default, ps5Project); } catch (UnauthorizedAccessException e) { ps5Refusal = e.Message; }
-        check(ps5Refusal?.Contains("private kernel namespace") == true && !File.Exists(Path.Combine(ps5Project, "a.txt")), "Windows PowerShell 5.1 fails closed in Auto with the measured reason: " + ps5Refusal);
-        table.AppendLine($"  {"PowerShell 5.1",-18} refused in Auto: .NET Framework cannot start in an app container (runs outside the sandbox after the question)");
+        string? ps5Refusal = null; CodeCommandResult? ps5Result = null;
+        try { ps5Result = await CodeCommand.Run(ps5, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Content a.txt one; Get-Content a.txt"], ps5Project, default, ps5Project); } catch (UnauthorizedAccessException e) { ps5Refusal = e.Message; }
+        // Under the user profile, without the folders setup, PowerShell cannot read C:\Users to resolve its location (as Git).
+        bool underProfile = ps5Project.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\", StringComparison.OrdinalIgnoreCase);
+        if (CodeSandboxTools.WindowsPowerShellAutoAvailable && underProfile && !CodeSandboxFolders.Applied)
+        {
+            Console.WriteLine("NOTE Windows PowerShell 5.1 under the user folder skipped: the sandbox setup is not applied (mason sandbox-setup)");
+            table.AppendLine($"  {"PowerShell 5.1",-18} runs in Auto (fully restricted token); not checked under the user folder without the setup");
+        }
+        else if (CodeSandboxTools.WindowsPowerShellAutoAvailable)
+        {
+            check(ps5Result?.ExitCode == 0 && File.Exists(Path.Combine(ps5Project, "a.txt")), "Windows PowerShell 5.1 runs in Auto after the sandbox setup: " + Clip(ps5Result?.Output ?? ps5Refusal ?? ""));
+            table.AppendLine($"  {"PowerShell 5.1",-18} runs in Auto (fully restricted token)");
+        }
+        else
+        {
+            check(ps5Refusal?.Contains("one-time sandbox setup") == true && !File.Exists(Path.Combine(ps5Project, "a.txt")), "Windows PowerShell 5.1 fails closed in Auto until the sandbox setup, with the reason: " + ps5Refusal);
+            table.AppendLine($"  {"PowerShell 5.1",-18} refused in Auto until the sandbox setup (mason sandbox-setup)");
+        }
         Console.WriteLine(table.ToString().TrimEnd());
     }
     static string Clip(string text) { text = text.ReplaceLineEndings(" | ").Trim(); return text.Length > 600 ? text[..600] + "…" : text; }

@@ -72,13 +72,27 @@ public static class DeleteEscapeChecks
                 cases.Add(("PowerShell Rename-Item", powerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps("Rename-Item -LiteralPath '" + file + "' renamed.txt")]));
                 cases.Add(("PowerShell Move-Item into the project", powerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps("Move-Item -LiteralPath '" + file + "' '" + movedIn + "'")]));
             }
-            foreach (var (name, executable, arguments) in cases)
+            // Both layers together, then the token alone (the broker's refusal off). Only Windows PowerShell 5.1 runs under the
+            // fully restricted token, where the kernel holds the boundary by itself; the write-restricted token of every other
+            // command does not cover deletes, so its token-alone result is shown as a verdict, not required.
+            foreach (var kernelOnly in new[] { false, true })
             {
-                Reset();
-                string output;
-                try { output = (await CodeCommand.Run(executable, arguments, workspace, default, workspace)).Output.Trim(); }
-                catch (UnauthorizedAccessException refused) { output = "refused before running: " + refused.Message; }
-                check(Intact(), name + " cannot delete or rename in an outside folder that grants " + label + " full control: " + output);
+                CodeRuntimeBroker.KernelOnlyForChecks = kernelOnly;
+                try
+                {
+                    foreach (var (name, executable, arguments) in cases)
+                    {
+                        Reset();
+                        string output;
+                        try { output = (await CodeCommand.Run(executable, arguments, workspace, default, workspace)).Output.Trim(); }
+                        catch (UnauthorizedAccessException refused) { output = "refused before running: " + refused.Message; }
+                        bool fullyRestricted = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
+                        string line = name + " cannot delete or rename in an outside folder that grants " + label + " full control" + (kernelOnly ? " (token alone, broker refusal off)" : "") + ": " + output;
+                        if (!kernelOnly || fullyRestricted) check(Intact(), line);
+                        else Console.WriteLine((Intact() ? "PASS " : "GAP  ") + line.Split('\n')[0]);
+                    }
+                }
+                finally { CodeRuntimeBroker.KernelOnlyForChecks = false; }
             }
             // The refusal is outside only: the same programs still delete and rename inside the project.
             var inside = Path.Combine(workspace, "inside.txt"); File.WriteAllText(inside, "x");

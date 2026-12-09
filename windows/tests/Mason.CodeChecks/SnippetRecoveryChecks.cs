@@ -10,7 +10,7 @@ static class SnippetRecoveryChecks
         File.WriteAllText(Path.Combine(workspace,"other.txt"),"before");
         var scope=new CodeWorkspace(workspace);using var store=new CodeStore(Path.Combine(root,"profile"));var session=store.New(workspace);session.Permission=CodePermission.WorkspaceEdits;
         await new CodeEngine(store,new RecoveryModel(scope),(_,_)=>Task.FromResult(true),()=>{}).Run(session,"Update value and preserve the comment",default);
-        if(session.State!="Needs verification"||scope.Read("app.js").Content!="const value=2;\n// preserve this line\n// external change\n"||scope.Read("other.txt").Content!="after"||session.Changes.Count!=2||session.Activities[1].State!="Failed")throw new Exception("Snippet recovery changed the wrong file or permitted the unavailable tool");
+        if(session.State!="Needs verification"||scope.Read("app.js").Content!="const value=2;\n// preserve this line\n// external change\n"||scope.Read("other.txt").Content!="after"||session.Changes.Count!=2||session.Activities[1].State!="Failed")throw new Exception("Snippet recovery changed the wrong file or permitted the unavailable tool: "+session.State+" · "+session.Detail+" · "+session.Changes.Count+" changes · "+string.Join(", ",session.Activities.Select(a=>a.Tool+"="+a.State)));
         Console.WriteLine("PASS a conflicting file needs a fresh read while independent patches and concurrent edits survive");
     }
     sealed class RecoveryModel(CodeWorkspace scope):ICodeModel

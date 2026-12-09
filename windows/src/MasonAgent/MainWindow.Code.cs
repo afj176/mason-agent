@@ -175,7 +175,7 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(localServers, "Local servers");
         localServers.Toggled += (_, _) => { if (!updating && session != null) { try { CodeLocalServers.Set(store.SettingsRoot, session.Workspace, localServers.IsOn); } catch (IOException) { } } };
         var networkSetupNote = CodeNote("", 11); networkSetupNote.TextWrapping = TextWrapping.Wrap;
-        var networkSetup = Button("Set up sandbox network…", (_, _) => { });
+        var networkSetup = Button("Set up sandbox…", (_, _) => { });
         networkSetup.Click += async (_, _) =>
         {
             networkSetup.IsEnabled = false;
@@ -183,23 +183,27 @@ public sealed partial class MainWindow
             {
                 var helper = Path.Combine(AppContext.BaseDirectory, "sandbox-setup", "Mason.SandboxSetup.exe");
                 if (!File.Exists(helper)) throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
-                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper, "install-network") { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }) ?? throw new IOException("The setup did not start.");
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper, "install") { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }) ?? throw new IOException("The setup did not start.");
                 await process.WaitForExitAsync();
-                networkSetupNote.Text = CodeSandboxNetwork.Ready ? "Sandbox network is ready: every program reaches the internet through Mason, and Local servers can be turned on." : "Setup did not complete. Commands keep using Mason's relay for Node, Python and .NET.";
+                CodeSandboxFolders.Forget();
+                networkSetupNote.Text = CodeSandboxNetwork.Ready && CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned ? "Sandbox setup is ready: every program reaches the internet through Mason, Local servers can be turned on, Git works in projects under your user folder, and Windows PowerShell runs in Auto." : "Setup did not complete. Commands keep using Mason's relay for Node, Python and .NET, and Git cannot run in projects under your user folder.";
             }
-            catch (Exception error) { networkSetupNote.Text = "Sandbox network setup · " + error.Message; }
+            catch (Exception error) { networkSetupNote.Text = "Sandbox setup · " + error.Message; }
             finally { networkSetup.IsEnabled = true; ShowNetworkSetup(); }
         };
         void ShowNetworkSetup()
         {
-            var state = CodeSandboxNetwork.State();
-            networkSetup.Visibility = state == CodeSandboxNetwork.SetupState.Current ? Visibility.Collapsed : Visibility.Visible;
-            networkSetup.Content = state == CodeSandboxNetwork.SetupState.Outdated ? "Update sandbox network…" : "Set up sandbox network…";
-            if (state != CodeSandboxNetwork.SetupState.Current && !networkSetupNote.Text.StartsWith("Setup", StringComparison.Ordinal) && !networkSetupNote.Text.StartsWith("Sandbox network setup", StringComparison.Ordinal))
+            var state = CodeSandboxNetwork.State(); bool folders = CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned;
+            bool current = state == CodeSandboxNetwork.SetupState.Current && folders;
+            networkSetup.Visibility = current ? Visibility.Collapsed : Visibility.Visible;
+            networkSetup.Content = state == CodeSandboxNetwork.SetupState.Outdated || state == CodeSandboxNetwork.SetupState.Current && !folders ? "Update sandbox setup…" : "Set up sandbox…";
+            if (!current && !networkSetupNote.Text.StartsWith("Setup", StringComparison.Ordinal) && !networkSetupNote.Text.StartsWith("Sandbox setup ·", StringComparison.Ordinal))
                 networkSetupNote.Text = state == CodeSandboxNetwork.SetupState.Outdated
-                    ? "The sandbox network setup is from an older Mason. Run it again (one administrator prompt)."
-                    : "Sandboxed commands reach the internet only from Node, Python and .NET. A one-time administrator setup lets every program use Mason's proxy and enables Local servers.";
-            networkSetupNote.Visibility = networkSetupNote.Text.Length == 0 || state == CodeSandboxNetwork.SetupState.Current && !networkSetupNote.Text.StartsWith("Sandbox network is ready", StringComparison.Ordinal) ? Visibility.Collapsed : Visibility.Visible;
+                    ? "The sandbox setup is from an older Mason. Run it again (one administrator prompt)."
+                    : state == CodeSandboxNetwork.SetupState.Current
+                    ? "Git cannot run in projects under your user folder, or Windows PowerShell cannot start, until the setup runs again (one administrator prompt)."
+                    : "Sandboxed commands reach the internet only from Node, Python and .NET, and Git cannot run in projects under your user folder. A one-time administrator setup fixes both and enables Local servers.";
+            networkSetupNote.Visibility = networkSetupNote.Text.Length == 0 || current && !networkSetupNote.Text.StartsWith("Sandbox setup is ready", StringComparison.Ordinal) ? Visibility.Collapsed : Visibility.Visible;
             localServers.IsEnabled = state == CodeSandboxNetwork.SetupState.Current && session != null;
             bool was = updating; updating = true;
             try { localServers.IsOn = session != null && CodeLocalServers.Enabled(store.SettingsRoot, session.Workspace); } finally { updating = was; }

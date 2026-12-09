@@ -28,8 +28,8 @@ static class StepOutChecks
               !CodeStepOut.Wanted(JsonSerializer.SerializeToElement(new { outside_sandbox = false, reason = "" }), CodePermission.Auto),
             "outside_sandbox with a reason steps out in Auto only");
         check(Rejects(new { outside_sandbox = true, reason = " " }) && Rejects(new { outside_sandbox = true }) && Rejects(new { reason = "why" }) &&
-              Rejects(new { outside_sandbox = "yes", reason = "why" }) && Rejects(new { outside_sandbox = true, reason = new string('x', 301) }),
-            "outside_sandbox needs a nonblank reason of at most 300 characters, and the two come together");
+              Rejects(new { outside_sandbox = "yes", reason = "why" }) && !Rejects(new { outside_sandbox = true, reason = new string('x', 301) }),
+            "outside_sandbox needs a nonblank reason (never refused for its length, agent-loop.md §6), and the two come together");
         var hinted = CodeStepOut.WithHint(JsonSerializer.Serialize(new CodeCommandResult(1, "error NU1301: Unable to load the service index", false)));
         using (var parsed = JsonDocument.Parse(hinted))
             check(parsed.RootElement.GetProperty("ExitCode").GetInt32() == 1 && parsed.RootElement.GetProperty("sandbox").GetString()!.Contains("outside_sandbox true"),

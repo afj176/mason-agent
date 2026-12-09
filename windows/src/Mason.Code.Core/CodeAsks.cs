@@ -27,6 +27,9 @@ public static class CodeAsks
     public const int OptionLimit = 80, ReasonLimit = 300, TitleLimit = 90;
     public const string AccessTitle = "Let Mason change files?", StayMessage = "Stay in Plan: describe it instead, without changing files.";
     public const string OwnWords = "Or answer in your own words…";
+    /// <summary>What ask_user and request_access get in `mason exec` and in background or scheduled runs, where nobody is
+    /// watching (docs/design/agent-loop.md §12). The run carries on; the same words on every platform.</summary>
+    public const string NobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
 
     public const string AskDescription = "Ask the user one question when you cannot continue without their answer (a choice only they can make, or a missing fact). " +
         "Give 2–4 short answers in options when the choice has clear answers; mark the one you suggest with recommended. " +
@@ -40,16 +43,17 @@ public static class CodeAsks
         string Raw() => arguments.ValueKind == JsonValueKind.Undefined ? "" : arguments.GetRawText();
         if (arguments.ValueKind != JsonValueKind.Object || arguments.EnumerateObject().Any(p => p.Name is not ("question" or "options" or "recommended")) ||
             !arguments.TryGetProperty("question", out var value) || value.ValueKind != JsonValueKind.String ||
-            value.GetString() is not { Length: <= 4000 } question || string.IsNullOrWhiteSpace(question))
-            throw new CodeResponseException("ask_user requires one nonblank question of at most 4,000 characters.", Raw());
+            value.GetString() is not { } question || string.IsNullOrWhiteSpace(question))
+            // Never refused for its length (docs/design/agent-loop.md §6); a long question is shortened for display only.
+            throw new CodeResponseException("ask_user requires one nonblank question.", Raw());
         var options = new List<string>();
         if (arguments.TryGetProperty("options", out var list) && list.ValueKind != JsonValueKind.Null)
         {
             if (list.ValueKind != JsonValueKind.Array) throw new CodeResponseException("ask_user options must be a list of 2–4 short answers.", Raw());
             foreach (var item in list.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.String || item.GetString()!.Trim() is not { Length: > 0 and <= OptionLimit } answer)
-                    throw new CodeResponseException($"Each ask_user option must be a nonblank answer of at most {OptionLimit} characters.", Raw());
+                if (item.ValueKind != JsonValueKind.String || item.GetString()!.Trim() is not { Length: > 0 } answer)
+                    throw new CodeResponseException("Each ask_user option must be a nonblank answer.", Raw());
                 if (options.Contains(answer, StringComparer.OrdinalIgnoreCase)) throw new CodeResponseException("ask_user options must all be different.", Raw());
                 options.Add(answer);
             }
@@ -69,9 +73,9 @@ public static class CodeAsks
     {
         if (arguments.ValueKind == JsonValueKind.Object && arguments.EnumerateObject().Count() == 1 &&
             arguments.TryGetProperty("reason", out var value) && value.ValueKind == JsonValueKind.String &&
-            value.GetString()!.Trim() is { Length: > 0 and <= ReasonLimit } reason)
+            value.GetString()!.Trim() is { Length: > 0 } reason)
             return new CodeAsk { Kind = CodeAsk.AccessKind, Text = reason };
-        throw new CodeResponseException($"request_access requires one nonblank reason of at most {ReasonLimit} characters.",
+        throw new CodeResponseException("request_access requires one nonblank reason.",
             arguments.ValueKind == JsonValueKind.Undefined ? "" : arguments.GetRawText());
     }
 

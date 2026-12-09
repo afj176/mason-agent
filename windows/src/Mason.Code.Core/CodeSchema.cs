@@ -79,7 +79,7 @@ public static class CodeSchema
         "mcp_call"=>"Request individual user approval to call a specific registered MCP tool with JSON object arguments.",
         "list_files"=>"List the project's files recursively. path is a folder (default '.'), glob filters the files (for example *.csproj or src/**/*.ts), limit is 1–1000 (default 200). Use the supplied inventory first.",
         "search_files"=>"Search the project's files (the ones .gitignore and .masonignore do not hide). The pattern is text unless regex is true; case-insensitive unless case_sensitive. Returns up to 100 matches and, when there may be more, a cursor for search_next.",
-        "write_file"=>"Create a file, or replace its whole content. Missing parent folders are created. An existing file is overwritten only when you have read or written it in this request. Supply complete working source text, not a draft or shell-escaped string. Returns the changed lines, numbered.",
+        "write_file"=>"Create a file, or replace its whole content. Missing parent folders are created. An existing file is overwritten only when you have read or written it in this session. Supply complete working source text, not a draft or shell-escaped string. Returns the changed lines, numbered.",
         "search_text"=>"Search literal text in allowed workspace files. Use focused queries to locate existing behavior before reading and editing the relevant files.",
         "read_file"=>"Read a UTF-8 text file with line numbers (\"12\\ttext\"). offset is the first line (1-based) and limit the number of lines, to read part of a long file. An image comes back as a picture when the model reads images; PDFs and notebooks come back as text. AGENTS.md instructions from folders below the root come with it.",
         "search_next"=>"Continue the preceding search with its returned cursor, including later files and matches.",
@@ -129,7 +129,8 @@ public static class CodeSchema
         if (!requireTool)
         {
             tools.Add(new { type = "null" });
-            tools.Add(Tool("finish", Fields(("summary", new { type = "string", minLength = 1, maxLength = maxMessageChars }))));
+            // agent-loop.md §6: an answer is never refused for its length.
+            tools.Add(Tool("finish", Fields(("summary", new { type = "string", minLength = 1 }))));
         }
         object existingDirectory = rootIsOnlyDirectory ? new { type = "string", @const = "." } : Text();
         tools.Add(Tool("list_files", Optional([], ("path", existingDirectory), ("glob", Text()), ("limit", new { type = "integer", minimum = 1, maximum = 1000 }))));
@@ -159,10 +160,11 @@ public static class CodeSchema
         {
             var properties = fields.ToDictionary(f => f.Key, f => f.Value);
             properties["outside_sandbox"] = new { type = "boolean" };
-            properties["reason"] = new { type = "string", maxLength = CodeStepOut.ReasonLimit };
+            properties["reason"] = new { type = "string" };
             // Shared with Linux and macOS: seconds, 1 to 600, 120 when left out (§8).
             properties["timeout_seconds"] = new { type = "integer", minimum = 1, maximum = CodeCommand.MaxTimeoutSeconds };
-            return new { type = "object", properties, required = fields.Select(f => f.Key).ToArray(), additionalProperties = false };
+            // agent-loop.md §14: directory is optional (the workspace root when left out).
+            return new { type = "object", properties, required = fields.Select(f => f.Key).Where(k => k != "directory").ToArray(), additionalProperties = false };
         }
         tools.Add(Tool("run_command", StepOut(("executable", Text()), ("arguments", new { type = "array", items = Text(), maxItems = 40 }), ("directory", existingDirectory))));
         tools.Add(Tool("run_shell", StepOut(("command", Text()), ("directory", existingDirectory))));
@@ -173,10 +175,10 @@ public static class CodeSchema
         tools.Add(Tool("ask_user", new { type = "object", properties = new Dictionary<string, object>
         {
             ["question"] = Text(),
-            ["options"] = new { type = "array", minItems = 2, maxItems = 4, items = new { type = "string", minLength = 1, maxLength = CodeAsks.OptionLimit } },
+            ["options"] = new { type = "array", minItems = 2, maxItems = 4, items = new { type = "string", minLength = 1 } },
             ["recommended"] = new { type = "integer", minimum = 1, maximum = 4 }
         }, required = new[] { "question" }, additionalProperties = false }));
-        tools.Add(Tool("request_access", Fields(("reason", new { type = "string", minLength = 1, maxLength = CodeAsks.ReasonLimit }))));
+        tools.Add(Tool("request_access", Fields(("reason", new { type = "string", minLength = 1 }))));
         // The same schema as Linux and macOS: plan is required, explanation optional; status pending, in_progress or completed.
         tools.Add(Tool(CodePlanStep.Tool, Optional([("plan", new { type = "array", items = Fields(("step", Text()), ("status", new { type = "string", @enum = CodePlanStep.Statuses })) })], ("explanation", Text()))));
         tools.Add(Tool("suggest_note", Fields(("text", new { type = "string", minLength = 1, maxLength = CodeNotes.TextLimit }))));
@@ -220,6 +222,6 @@ public static class CodeSchema
             var name = item.GetProperty("properties").GetProperty("name").GetProperty("const").GetString()!;
             return name == "finish" || available.Contains(name);
         }).ToList();
-        return JsonSerializer.SerializeToElement(Fields(("version", new { type = "integer", @const = 1 }), ("message", new { type = "string", maxLength = maxMessageChars }), ("tool", new { anyOf = tools })));
+        return JsonSerializer.SerializeToElement(Fields(("version", new { type = "integer", @const = 1 }), ("message", new { type = "string" }), ("tool", new { anyOf = tools })));
     }
 }

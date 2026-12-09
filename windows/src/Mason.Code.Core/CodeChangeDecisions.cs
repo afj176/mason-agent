@@ -335,8 +335,10 @@ public static class CodeChangeDecisions
         return (files, added, removed);
     }
 
-    /// <summary>"Also commit after each run": commits the files this run changed (and the user has not undone) with Git,
-    /// as one local commit on the current branch. Returns a plain sentence, or null when there was nothing to commit.</summary>
+    /// <summary>"Also commit after each run" (agent-loop.md §10): one local commit on the current branch of the files this run
+    /// changed and the user has not undone, in Mason's versions, so edits the user made meanwhile stay out of it. The commit
+    /// is made with a private index holding HEAD plus those files, and with the user's own Git settings (signing included).
+    /// Returns a plain sentence, or null when there was nothing to commit.</summary>
     public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct)
     {
         var scope = new CodeWorkspace(session.Workspace);
@@ -345,12 +347,56 @@ public static class CodeChangeDecisions
         if (paths.Length == 0) return null;
         try { await CodeExperiment.Git(scope, ["rev-parse", "--is-inside-work-tree"], ct); }
         catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return "Not committed: this project isn't a Git repository."; }
-        string title = request.Text.ReplaceLineEndings(" ").Trim();
-        if (title.Length > 72) title = title[..71].TrimEnd() + "…";
-        if (title.Length == 0) title = "Changes by Mason";
-        await CodeExperiment.Git(scope, ["add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"], ct, string.Join('\0', paths) + "\0", snapshotIdentity: false);
-        await CodeExperiment.Git(scope, ["-c", "commit.gpgsign=false", "commit", "-m", title, "--", .. paths], ct, snapshotIdentity: false);
+        var latest = paths.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
+        int requestAt = session.Turns.IndexOf(request);
+        var answer = session.Turns.Skip(requestAt + 1).LastOrDefault(t => t.Role == "assistant" && t.Text.Trim().Length > 0)?.Text ?? "";
+        var added = latest.Where(c => session.Changes.First(f => f.Path.Equals(c.Path, StringComparison.OrdinalIgnoreCase) && !f.Restored).Before == null).Select(c => c.Path).ToArray();
+        string message = CommitMessage(answer, latest.Select(c => c.Path).ToArray(), added);
+        bool hasHead;
+        try { await CodeExperiment.Git(scope, ["rev-parse", "--verify", "--quiet", "HEAD"], ct, snapshotIdentity: false); hasHead = true; }
+        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { hasHead = false; }
+        string index = Path.Combine(Path.GetTempPath(), "mason-commit-index-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            if (hasHead) await CodeExperiment.Git(scope, ["read-tree", "HEAD"], ct, index: index, snapshotIdentity: false);
+            foreach (var change in latest)
+            {
+                if (change.AfterMissing) { await CodeExperiment.Git(scope, ["rm", "--cached", "--quiet", "--ignore-unmatch", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
+                bool unchanged;
+                try { unchanged = scope.Read(change.Path).Sha256 == change.AfterHash; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { unchanged = false; }
+                if (unchanged) { await CodeExperiment.Git(scope, ["add", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
+                // The user changed the file after Mason did: Mason's version is committed, theirs stays in the working tree.
+                var blob = (await CodeExperiment.Git(scope, ["hash-object", "-w", "--stdin", "--path=" + change.Path], ct, change.After, snapshotIdentity: false)).Trim();
+                await CodeExperiment.Git(scope, ["update-index", "--add", "--cacheinfo", "100644," + blob + "," + change.Path], ct, index: index, snapshotIdentity: false);
+            }
+            if (hasHead && (await CodeExperiment.Git(scope, ["diff", "--cached", "--name-only", "HEAD"], ct, index: index, snapshotIdentity: false)).Trim().Length == 0)
+                return "Nothing to commit: the files already match the last commit.";
+            await CodeExperiment.Git(scope, ["commit", "--quiet", "-m", message], ct, index: index, snapshotIdentity: false);
+        }
+        finally { foreach (var file in new[] { index, index + ".lock" }) if (File.Exists(file)) File.Delete(file); }
+        // The real index follows the new commit for these files only; anything else the user staged stays staged.
+        await CodeExperiment.Git(scope, ["reset", "--quiet", "--", .. latest.Select(c => c.Path)], ct, snapshotIdentity: false);
         foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null)) change.Decision = Kept;
         return paths.Length == 1 ? "Committed 1 file." : $"Committed {paths.Length} files.";
+    }
+
+    /// <summary>The commit message (agent-loop.md §10), the same on every platform: the first sentence of the run's answer
+    /// when it says something (at least three words), else "Update a, b; add c"; at most 72 characters, then the files.</summary>
+    public static string CommitMessage(string answer, IReadOnlyList<string> files, IReadOnlyCollection<string> added)
+    {
+        var sentence = System.Text.RegularExpressions.Regex.Match(answer.ReplaceLineEndings(" ").Trim(), @"^.*?(?:[.!?](?=\s|$)|$)").Value.Trim().TrimEnd('.', '!', '?');
+        sentence = System.Text.RegularExpressions.Regex.Replace(sentence, @"^(?:I've|I have|I)\s+", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        string title;
+        if (sentence.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 3) title = char.ToUpperInvariant(sentence[0]) + sentence[1..];
+        else
+        {
+            var updated = files.Where(f => !added.Contains(f)).Select(Path.GetFileName).ToArray();
+            var created = files.Where(added.Contains).Select(Path.GetFileName).ToArray();
+            title = string.Join("; ", new[] { updated.Length > 0 ? "update " + string.Join(", ", updated) : "", created.Length > 0 ? "add " + string.Join(", ", created) : "" }.Where(p => p.Length > 0));
+            title = title.Length == 0 ? "Changes by Mason" : char.ToUpperInvariant(title[0]) + title[1..];
+        }
+        if (title.Length > 72) title = title[..71].TrimEnd() + "…";
+        return title + "\n\nChanged by Mason:\n" + string.Join("\n", files.Select(f => "- " + f));
     }
 }

@@ -168,7 +168,7 @@ static class AgentRunChecks
         var built = store.New(reviewed);
         built.Mode = "build"; built.Permission = CodePermission.Auto;
         await new CodeEngine(store, new BadReviewer("<!doctype html><title>Hello</title><h1>Hello</h1><button>Wave</button>"), (_, _) => throw new Exception("Unexpected approval"), () => { })
-            .Run(built, "show a heading \"Hello\"", default);
+            .Run(built, "show a heading \"Hello\". Check it yourself.", default);
         check(built.State == "Needs verification" && built.Detail.Contains("could not design valid independent browser tests") &&
               built.Activities.Any(a => a.Tool == "independent_review" && a.State == "Failed"),
             "an invalid independent test design leaves passing work as needing verification instead of failing the run: " + built.State + " · " + built.Detail);
@@ -182,7 +182,7 @@ static class AgentRunChecks
             var still = store.New(Directory.CreateDirectory(Path.Combine(area, "still-" + design[0].Op)).FullName);
             still.Mode = "build"; still.Permission = CodePermission.Auto;
             await new CodeEngine(store, new BadReviewer("<!doctype html><title>Hello</title><h1>Hello</h1><p>Made with Mason</p>", design), (_, _) => throw new Exception("Unexpected approval"), () => { })
-                .Run(still, "show a heading \"Hello\"", default);
+                .Run(still, "show a heading \"Hello\". Check it yourself.", default);
             check(still.State == "Completed" && still.Activities.Any(a => a.Tool == "independent_review" && a.State == "Completed" && a.Result.StartsWith("No buttons")),
                 $"a page with no controls completes when the reviewer's design ({design[0].Op} {design[0].Target}) does not fit it: " + still.State + " · " + still.Detail);
         }

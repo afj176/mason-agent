@@ -476,7 +476,10 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
         var attributesPointer=Marshal.ReadIntPtr(context,184);bool inherit=false;
         if(attributesPointer!=IntPtr.Zero)
         {
-            var attributes=Read(target.Handle,attributesPointer,24);if(BitConverter.ToInt32(attributes)!=24)throw new InvalidDataException("Invalid anonymous pipe security attributes.");inherit=BitConverter.ToInt32(attributes,16)!=0;
+            // Like CreatePipe itself, read only bInheritHandle (offset 16 of the x64 SECURITY_ATTRIBUTES) and never trust
+            // nLength: programs pass 0, 12 (a 32-bit size) or larger values, and Windows accepts them all. The caller's
+            // own descriptor is never applied: the buffer always gets the private one below.
+            var attributes=TryRead(target.Handle,attributesPointer,24)??throw new InvalidDataException("Unreadable anonymous pipe security attributes.");inherit=BitConverter.ToInt32(attributes,16)!=0;
         }
         var logical="anonymous-"+Guid.NewGuid().ToString("N");var pipeName="Mason.Code."+Guid.NewGuid().ToString("N");var path=@"\\.\pipe\"+pipeName;
         // Only NEW local buffers. SECURITY_ANONYMOUS prevents the sandboxed server from impersonating the host.

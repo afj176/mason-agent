@@ -134,15 +134,16 @@ static class HarnessSpeedChecks
         var exitAct = exits.Activities.FirstOrDefault(a => a.Tool == "run_command");
         check(exitAct is { ExitCode: 3 } && exitModel.Lasts.Skip(1).Any(l => l.Contains("exit 3")), "a nonzero exit reaches the model as \"exit N\" and the activity keeps the exit code" + (exitAct is { ExitCode: 3 } && exitModel.Lasts.Skip(1).Any(l => l.Contains("exit 3")) ? "" : $" (saw exit {exitAct?.ExitCode}, state {exitAct?.State}: {exitAct?.Result?[..Math.Min(300, exitAct.Result.Length)]} | {exitModel.Lasts.Skip(1).FirstOrDefault()?[..Math.Min(300, exitModel.Lasts.Skip(1).First().Length)]})"));
 
-        // §6 build before finishing: once per request, after a source change with no run since.
+        // agent-loop.md §2 replaced the build-first note: the prompt never asks for tests the user didn't request, and a
+        // finished change is not sent back to build when nothing found a problem.
         var build = Fresh("build", new() { ["app.js"] = "const v = 1;\n" });
         await Engine(new StepModel((messages, step) => step switch
         {
             0 => Tool("read_file", new { path = "app.js" }),
             1 => Tool("edit_file", new { path = "app.js", old_text = "const v = 1;", new_text = "const v = 2;" }),
-            _ => Done(messages.Any(m => m.Content == CodeProtocol.BuildFirstNote) ? "There is no build or test runner in this project, so I could not run one." : "Changed v to 2.")
+            _ => Done("Changed v to 2.")
         })).Run(build, "Set v to 2.", default);
-        check(build.Messages.Count(m => m.Content == CodeProtocol.BuildFirstNote) == 1, "finishing after a source change with nothing run since gets the build-first note once");
+        check(build.State == "Completed" && build.Turns.Last().Text == "Changed v to 2." && !build.Messages.Any(m => m.Content.Contains("did not build or run anything", StringComparison.Ordinal)), "finishing after a source change ends with the model's answer and no build-first note");
 
         // §8 the step limit pauses; Continue resumes the same request with a fresh budget.
         var limit = Fresh("limit", new() { ["a.txt"] = "a\n", ["b.txt"] = "b\n" }, "ask");

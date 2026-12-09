@@ -41,7 +41,7 @@ public static class CodeShells
         if(session.Permission==CodePermission.Auto&&kind==CodeShellKind.PowerShell)
         {
             var selected=session.Shell==CodeShellKind.Recommended?Find(kind):session.ShellExecutable;
-            if(selected!=null&&Path.GetFullPath(selected).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase))return CodeSandboxTools.WindowsPowerShellRefusal;
+            if(selected!=null&&Path.GetFullPath(selected).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase)&&!CodeSandboxTools.WindowsPowerShellAutoAvailable)return CodeSandboxTools.WindowsPowerShellRefusal;
             if(!CodeSandboxTools.PowerShellAutoAvailable)return CodePowerShellLogging.SetupNeeded;
         }
         if(session.Permission==CodePermission.Auto&&kind==CodeShellKind.GitBash&&!CodeSandboxTools.GitBashAutoAvailable)return "Git Bash has not passed local Auto compatibility checks.";

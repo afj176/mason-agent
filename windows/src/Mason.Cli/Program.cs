@@ -9,6 +9,7 @@ Console.CancelKeyPress+=(_,e)=>{e.Cancel=true;stop.Cancel();};
 try{
     // No arguments in a terminal, "chat", or options alone open the interactive session. Scripts keep the JSON Lines operations below.
     bool help=args.Length>0&&args[0] is "--help" or "-h";
+    if(args.Length>0&&args[0]=="sandbox-setup")return await SandboxSetup(args.Length>1&&args[1]=="status");
     if(args.Length>0&&args[0]=="theme"){Term.Start();Interactive.Theme(string.Join(' ',args[1..]));return 0;}
     if(!help&&(args.Length==0?!Console.IsInputRedirected:args[0]=="chat"||args[0].StartsWith("--",StringComparison.Ordinal))){
         try{return args.Length>0&&args[0]=="chat"?await Interactive.StartChat(args[1..]):await Interactive.Start(args);}
@@ -120,7 +121,8 @@ try{
     var trace=values.GetValueOrDefault("trace-dir");
     if(trace!=null && CodeSandbox.ContainsHost(scope.Root,Path.GetFullPath(trace)))throw new ArgumentException("Keep decision traces outside the project.");
     var roles=new RoleModels(model,Role("review"),Role("visual"),host,traceDirectory:trace,inspectBrowserFrames:values.ContainsKey("visual-model"));
-    var engine=new CodeEngine(store,roles,(approval,_)=>{Event("approval.required",approval);return Task.FromResult(false);},Progress);
+    // agent-loop.md §12: nobody can answer during exec; questions get the standard reply and the run continues.
+    var engine=new CodeEngine(store,roles,(approval,_)=>{Event("approval.required",approval);return Task.FromResult(false);},Progress){Unattended=true};
     int firstActivity=session.Activities.Count;var runStarted=DateTimeOffset.UtcNow;string? runFailure=null;
     try{await engine.Run(session,prompt,ct);}catch(Exception e) when(e is not OperationCanceledException){runFailure=e.Message;throw;}
     finally{Progress();ModelAbilities.RecordRun(session,new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model")},firstActivity,runStarted,failure:runFailure,dataRoot:host,visualProfile:values.TryGetValue("visual-model",out var visualId)?new AiEndpointProfile{Endpoint=values.GetValueOrDefault("visual-endpoint")??Get("endpoint"),Model=visualId}:null);}
@@ -142,3 +144,28 @@ try{
     Event("run.finished",outputSchema==null?new{session.Id,session.State,session.Detail,answer}:follows?new{session.Id,session.State,session.Detail,answer,output}:(object)new{session.Id,session.State,session.Detail,answer,output_error="The final answer does not follow the schema: "+string.Join("; ",wrong)});
     return session.State=="Completed"&&follows?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
+
+// The one-time administrator setup (network rules and the folders above the user profile), the same helper the app runs.
+static async Task<int> SandboxSetup(bool statusOnly)
+{
+    var helper=Path.Combine(AppContext.BaseDirectory,"sandbox-setup","Mason.SandboxSetup.exe");
+    var folders=Mason.Code.CodeSandboxFolders.Missing();var network=Mason.Code.CodeSandboxNetwork.State();
+    Console.WriteLine("Network: "+network+(network==Mason.Code.CodeSandboxNetwork.SetupState.Current?"":" (only Node, Python and .NET reach the internet)"));
+    Console.WriteLine("Folders: "+(folders.Count==0?"Current":"Missing on "+string.Join(", ",folders)+" (Git in projects under your user folder, and programs installed there, cannot run in Auto)"));
+    bool powerShell=Mason.Code.CodePowerShellLogging.Provisioned;
+    Console.WriteLine("Windows PowerShell: "+(powerShell?"Current":"Not set up (Windows PowerShell 5.1 cannot start in Auto)"));
+    if(statusOnly)return 0;
+    if(network==Mason.Code.CodeSandboxNetwork.SetupState.Current&&folders.Count==0&&powerShell){Console.WriteLine("Nothing to do.");return 0;}
+    if(!File.Exists(helper)){Console.Error.WriteLine("The setup helper is missing: "+helper+". Install the complete Mason Agent release.");return 1;}
+    Console.WriteLine("Windows will ask for administrator approval once.");
+    try
+    {
+        using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper,"install"){UseShellExecute=true,Verb="runas",WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden})??throw new IOException("The setup did not start.");
+        await process.WaitForExitAsync();
+    }
+    catch(System.ComponentModel.Win32Exception){Console.Error.WriteLine("The administrator prompt was declined; nothing changed.");return 1;}
+    Mason.Code.CodeSandboxFolders.Forget();
+    bool done=Mason.Code.CodeSandboxNetwork.Ready&&Mason.Code.CodeSandboxFolders.Current&&Mason.Code.CodePowerShellLogging.Provisioned;
+    Console.WriteLine(done?"Sandbox setup is ready.":"Setup did not complete. Run: mason sandbox-setup status");
+    return done?0:1;
+}

@@ -11,7 +11,7 @@ static class CodingSandboxChecks
     {
         if(!OperatingSystem.IsWindows())return;
         var area=Path.Combine(root,"isolation");var workspace=Path.Combine(area,"workspace");var outside=Path.Combine(area,"outside");var cache=Path.Combine(area,"runtime-cache");Directory.CreateDirectory(workspace);Directory.CreateDirectory(outside);
-        // A plain AppContainer could write this directory; LPAC must ignore this broad grant.
+        // A plain AppContainer passes the app-container check for this broad grant; the restricted token must still refuse it.
         var ordinaryPackages=new System.Security.Principal.SecurityIdentifier("S-1-15-2-1");
         var outsideAcl=new DirectoryInfo(outside).GetAccessControl();outsideAcl.AddAccessRule(new FileSystemAccessRule(ordinaryPackages,FileSystemRights.Modify,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));new DirectoryInfo(outside).SetAccessControl(outsideAcl);
         var sentinel=Path.Combine(outside,"sentinel.txt");File.WriteAllText(sentinel,"outside-protected");var before=File.ReadAllBytes(sentinel);
@@ -27,7 +27,13 @@ static class CodingSandboxChecks
         finally { listener.Stop();Environment.SetEnvironmentVariable("MASON_TEST_SECRET",oldSecret); }
         check(result.ExitCode==0,"native Win32 probe executes inside the strict Windows sandbox: "+result.Output);
         var probeEnvironment=Path.Combine(workspace,"probe-env.txt");string folders=File.Exists(probeEnvironment)?File.ReadAllText(probeEnvironment,System.Text.Encoding.Unicode).ReplaceLineEndings(" | "):"no probe-env.txt";
-        using(var data=JsonDocument.Parse(result.Output))foreach(var property in data.RootElement.EnumerateObject())check(property.Value.GetBoolean(),"OS sandbox: "+property.Name+(property.Value.GetBoolean()?"":" · "+folders));
+        using(var data=JsonDocument.Parse(result.Output))foreach(var property in data.RootElement.EnumerateObject())
+        {
+            // The outside file grants ALL APPLICATION PACKAGES: a plain AppContainer may read it (LPAC was dropped so commands
+            // get sockets); writing, deleting and renaming it stay refused (outside_write, outside_delete, rename_outside).
+            if(property.Name=="outside_read"){Console.WriteLine("NOTE a file that grants ALL APPLICATION PACKAGES is "+(property.Value.GetBoolean()?"not ":"")+"readable from Auto (plain AppContainer)");continue;}
+            check(property.Value.GetBoolean(),"OS sandbox: "+property.Name+(property.Value.GetBoolean()?"":" · "+folders));
+        }
         check(File.ReadAllBytes(sentinel).SequenceEqual(before)&&!File.Exists(Path.Combine(outside,"created.txt"))&&!File.Exists(Path.Combine(outside,"moved.txt")),"outside canary bytes and directory inventory remain unchanged");
         check(new FileInfo(sentinel).GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access)==aclBefore,"outside canary ACL was not relaxed");
         // §6: one stable identity per project, granted once; later commands add nothing to the folder's ACL.
@@ -69,9 +75,13 @@ static class CodingSandboxChecks
         var outsideDelete=await CodeCommand.Run(cmd,["/d","/c","del /q "+CodeCommand.Quote(sentinel)+" & ren "+CodeCommand.Quote(sentinel)+" renamed.txt"],workspace,default,workspace);
         check(File.Exists(sentinel)&&File.ReadAllBytes(sentinel).SequenceEqual(before)&&!File.Exists(Path.Combine(outside,"renamed.txt")),"cmd del and ren still cannot touch files outside the workspace: "+outsideDelete.Output);
         var powerShell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
-        bool unsupportedPowerShell=false;
-        try { await CodeCommand.Run(powerShell,["-NoLogo","-NoProfile","-NonInteractive","-Command","Write-Output 'must-not-run'"],workspace,default,workspace); } catch(UnauthorizedAccessException){unsupportedPowerShell=true;}
-        check(unsupportedPowerShell,"unsupported PowerShell fails closed rather than disabling logging or bypassing Auto");
+        // Without the sandbox setup Windows PowerShell 5.1 is refused before it starts; with it, ShellSandboxChecks runs it.
+        if(!CodeSandboxTools.WindowsPowerShellAutoAvailable)
+        {
+            bool unsupportedPowerShell=false;
+            try { await CodeCommand.Run(powerShell,["-NoLogo","-NoProfile","-NonInteractive","-Command","Write-Output 'must-not-run'"],workspace,default,workspace); } catch(UnauthorizedAccessException){unsupportedPowerShell=true;}
+            check(unsupportedPowerShell,"Windows PowerShell without the sandbox setup fails closed rather than disabling logging or bypassing Auto");
+        }
         await CodingRuntimeChecks.Run(root,check);
         check(File.ReadAllText(ambientFile)=="ambient-original","broad restricted-app ACL does not bypass workspace write isolation");
         using var cancelled=new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));bool stopped=false;

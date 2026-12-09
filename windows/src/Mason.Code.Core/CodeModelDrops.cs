@@ -9,6 +9,10 @@ public class CodeModelHttpException(string message, HttpStatusCode status, TimeS
     public TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
+/// <summary>The server refused a request because of its tools[] (docs/design/agent-loop.md §4): the coding agent asks again in
+/// its JSON format and keeps using that format with this server and model. Never retried as a dropped connection.</summary>
+public sealed class CodeToolsRejectedException(string message) : Exception(message);
+
 /// <summary>The model's reply stopped before it ended: the connection went away mid-stream or the stream was cut off.</summary>
 public sealed class CodeModelStreamCutException(string message, Exception? inner = null) : IOException(message, inner);
 

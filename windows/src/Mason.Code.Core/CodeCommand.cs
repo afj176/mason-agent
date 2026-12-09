@@ -58,6 +58,10 @@ public static class CodeCommand
         using var sandbox = sandboxWorkspace == null ? null : new CodeSandbox(sandboxWorkspace,executable,cancellation);
         cancellation.ThrowIfCancellationRequested();
         if (sandbox != null) executable = sandbox.Executable;
+        // Windows PowerShell 5.1 defaults to a single-threaded COM apartment, whose waits go through COM and fail under the
+        // fully restricted token (E_FAIL in the pipeline thread); the multithreaded apartment waits on the kernel directly.
+        if (sandbox is { FullyRestricted: true } && !arguments.Any(a => a.Equals("-MTA", StringComparison.OrdinalIgnoreCase) || a.Equals("-STA", StringComparison.OrdinalIgnoreCase)))
+            arguments = ["-MTA", .. arguments];
         if(sandbox?.Handoff is {} launch&&executable.Equals(launch.LogicalShell,StringComparison.OrdinalIgnoreCase))
         {
             arguments=[launch.LogicalShell,CommandLine(executable,arguments)];executable=launch.Bootstrap;
@@ -78,6 +82,8 @@ public static class CodeCommand
             if(proxy!=null)sandbox!.ConfigureProxy(proxy.Url,localServers);
             if(relay!=null)sandbox!.ConfigureNetwork(relay.Path);
             if(localServers)sandbox!.AllowLocalServers();
+            // The folders above the user profile (C:\Users, C:\) are readable only once the administrator setup granted them.
+            if(sandbox!=null&&CodeSandboxFolders.Applied)sandbox.AddCapability(CodeSandboxFolders.CapabilitySid);
             var security = new Security { Length = Marshal.SizeOf<Security>(), Inherit = true };
             var nativeLog=log.StartsWith(@"\\",StringComparison.Ordinal) ? @"\\?\UNC\"+log[2..] : @"\\?\"+log;
             using var output = CreateFile(nativeLog, 0x40000000, 3, ref security, 2, 0x80, IntPtr.Zero);
@@ -111,9 +117,9 @@ public static class CodeCommand
                 {
                     capabilities = Marshal.AllocHGlobal(Marshal.SizeOf<Capabilities>());
                     Marshal.StructureToPtr(new Capabilities { Sid = sandbox.Sid, CapabilitySids = sandbox.Capabilities, Count = sandbox.CapabilityCount }, capabilities, false);
-                    policy = Marshal.AllocHGlobal(4); Marshal.WriteInt32(policy, 1);
                     if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20009, capabilities, (IntPtr)Marshal.SizeOf<Capabilities>(), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-                    if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000f, policy, (IntPtr)4, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+                    // A plain AppContainer, not LPAC (no PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY): LPAC cannot open the
+                    // Winsock driver, so no socket at all. The fully restricted token (CodeSandbox) bounds reads, writes and deletes.
                     environment = sandbox.EnvironmentBlock();
                 }
                 var startup = new StartupEx { Startup = new Startup { Size = Marshal.SizeOf<StartupEx>(), Desktop = sandbox?.DesktopName, Flags = 0x100, Input = stdin, Output = standardOutput.DangerousGetHandle(), Error = standardOutput.DangerousGetHandle() }, Attributes = attributes };

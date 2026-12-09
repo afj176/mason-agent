@@ -169,12 +169,15 @@ public sealed class CodeSandboxProject
     public int Repair(IEnumerable<string> paths, SecurityIdentifier package)
     {
         int repaired = 0; var areas = WritableAreas();
+        // A hidden path has no grant on purpose: a refused write there is what the sandbox is for, never a moved-in file to
+        // give the grant back to (that re-opened it to every later command).
+        var hidden = CodeSandboxRoots.Hidden(SettingsRoot, Root).Select(p => Path.GetFullPath(Path.Combine(Root, p))).ToArray();
         lock (gate)
         {
             using var coordination = CodeHostCoordination.Acquire();
             foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                if (!areas.Any(a => Within(a, path)) || Protected.Any(p => Within(Path.Combine(Root, p), path))) continue;
+                if (!areas.Any(a => Within(a, path)) || Protected.Any(p => Within(Path.Combine(Root, p), path)) || hidden.Any(h => Within(h, path))) continue;
                 var target = Path.Exists(path) ? path : Path.GetDirectoryName(path);
                 // The parent of a path that is gone may be the folder above the project: only paths inside an area qualify.
                 if (target == null || !areas.Any(a => Within(a, target)) || !Path.Exists(target) || Granted(target, package, explicitOnly: false)) continue;
@@ -229,12 +232,17 @@ public sealed class CodeSandboxProject
         if (security is DirectorySecurity folder) new DirectoryInfo(path).SetAccessControl(folder);
         else new FileInfo(path).SetAccessControl((FileSecurity)security);
     }
+    /// <summary>ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES: a plain AppContainer matches both, so a
+    /// hidden path keeps neither, or an entry the project folder passed down (common on other drives) would re-open it.</summary>
+    static readonly SecurityIdentifier[] AllPackages = [new("S-1-15-2-1"), new("S-1-15-2-2")];
     bool IsHidden(string path, SecurityIdentifier package) =>
-        Security(path).AreAccessRulesProtected && !Rules(path, includeInherited: true).Any(r => r.AccessControlType == AccessControlType.Allow && (r.IdentityReference == package || r.IdentityReference == WriteIdentity));
+        Security(path).AreAccessRulesProtected && !Rules(path, includeInherited: true).Any(r => r.AccessControlType == AccessControlType.Allow && (r.IdentityReference == package || r.IdentityReference == WriteIdentity || AllPackages.Contains(r.IdentityReference)));
     void Hide(string path, SecurityIdentifier package)
     {
         var security = Security(path); security.SetAccessRuleProtection(true, true); Store(path, security);
-        security = Security(path); CodeAcl.Purge(security, package); CodeAcl.Purge(security, WriteIdentity); Store(path, security);
+        security = Security(path); CodeAcl.Purge(security, package); CodeAcl.Purge(security, WriteIdentity);
+        foreach (var everyPackage in AllPackages) CodeAcl.Purge(security, everyPackage);
+        Store(path, security);
     }
     /// <summary>Gives a path the project no longer hides its inherited access back.</summary>
     public static void Unhide(string path, string root)
@@ -453,6 +461,9 @@ public static class CodeSandboxSecrets
             if (entry.Key is string name && entry.Value is string value && name.Length > 0 && !name.StartsWith('=') && (!Secret(name) || through.Contains(name))) values[name] = value;
         return values;
     }
+
+    /// <summary>Whether a folder is, is inside or holds a credential folder.</summary>
+    public static bool CredentialFolder(string folder) => Folders().Any(credential => CodeSandboxProject.Within(credential, folder) || CodeSandboxProject.Within(folder, credential));
 
     /// <summary>Credential folders in the home folder. On Windows the sandbox cannot read the home folder at all;
     /// these are also refused as writable roots.</summary>

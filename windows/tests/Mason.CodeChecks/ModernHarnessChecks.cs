@@ -79,8 +79,12 @@ internal static class ModernHarnessChecks
         var engine=new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{});
         model.Interrupt=()=>{engine.SendWhileRunning(chat,"later question",false);engine.SendWhileRunning(chat,"change direction",true);};
         await engine.Run(chat,"original question",default);
+        // agent-loop.md §7: a steering message joins the running request before the next model call; nothing is cancelled.
+        // A queued follow-up is still its own request afterwards.
         Require(chat.State=="Completed" && chat.PendingInput.Count==0 && chat.Turns.Where(t=>t.Role=="user").Select(t=>t.Text)
-            .SequenceEqual(["original question","change direction","later question"]) && !chat.Activities.Any(a=>a.Tool=="create_file"),"Steering drops a superseded model action and drains follow-ups in order");
+            .SequenceEqual(["original question","later question"]) && chat.Turns[0].Steering is ["change direction"] &&
+            chat.Messages.Any(m=>m.Role=="user" && m.Content==CodeEngine.SteerLead+"change direction") && !File.Exists(Path.Combine(work,"obsolete")),
+            "Steering joins the running request before the next model call and queued follow-ups still run in order");
         chat.PendingInput.Add(new(Guid.NewGuid(),"saved follow-up",false));store.Save(chat);
         await engine.Run(chat,"/queue",default);
         Require(chat.PendingInput.Count==0 && chat.Turns.Any(t=>t.Text=="saved follow-up"),"Explicit resume consumes a saved follow-up");

@@ -17,6 +17,8 @@ internal sealed partial class CodeRuntimeBroker
     const uint WriteIntent = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000;
     const int RefusalLimit = 64, InsideLimit = 256;
     readonly HashSet<string> refusedOutside = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Checks only: turns the broker's delete refusal off, so a check can prove the token's boundary alone.</summary>
+    internal static bool KernelOnlyForChecks;
     readonly HashSet<string> writesInside = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<(uint, long), string?> rootPaths = [];
     IReadOnlyList<string>? writableAreas;
@@ -66,13 +68,13 @@ internal sealed partial class CodeRuntimeBroker
     /// <summary>
     /// docs/design/sandbox.md §1: a command never deletes or renames anything outside the project, its sandbox home and its
     /// allowed folders. The write-restricted token covers writes only: DELETE and the parent's FILE_DELETE_CHILD are not write
-    /// rights, so a folder that grants ALL RESTRICTED APPLICATION PACKAGES delete rights would let a delete through. Every
+    /// rights, so this refusal is the boundary for deletes (Windows PowerShell 5.1's fully restricted token adds the kernel's). Every
     /// rename needs a DELETE handle on its source too, so refusing such opens outside the writable areas stops both. Names
     /// that cannot be resolved to a path (other than devices and pipes) are refused as outside.
     /// </summary>
     bool RefuseOutsideDelete(Target target, IntPtr context, int function, byte[] attributes, string name, uint access)
     {
-        if (!DeleteIntent(target, context, function, access)) return false;
+        if (KernelOnlyForChecks || !DeleteIntent(target, context, function, access)) return false;
         var path = Resolve(target, attributes, name);
         if (path == null)
         {

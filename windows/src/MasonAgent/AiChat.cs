@@ -95,7 +95,7 @@ public sealed class ChatGenerationOptions
     {
         Validate();
         if (ResponseSchema.HasValue && !llama) throw new ArgumentException("Schema-constrained output requires a verified llama.cpp connection.");
-        if(ToolDefinitions.HasValue&&(!llama||restrictedTextAdapter))throw new ArgumentException("Native coding tools require a verified llama.cpp connection.");
+        if(ToolDefinitions.HasValue&&restrictedTextAdapter)throw new ArgumentException("Native coding tools are not available through the Transformers text adapter.");
         if(!ToolDefinitions.HasValue&&messages.Any(m=>m.Role=="tool"||m.ToolCalls is { Count:>0 }))throw new ArgumentException("Native tool history requires explicit tool definitions; ordinary Chat cannot enable tool calling through its history.");
         if (maxTokens < 1) throw new ArgumentException("Maximum output tokens must be a positive whole number.");
         if(restrictedTextAdapter&&(TopP.HasValue||TopK.HasValue||MinP.HasValue||TypicalP.HasValue||RepeatPenalty.HasValue||PresencePenalty.HasValue||FrequencyPenalty.HasValue||Seed.HasValue||Stop.Length>0||JsonOutput))
@@ -281,7 +281,7 @@ public sealed partial class LocalAiClient
                 throw new InvalidDataException("The Transformers server reported invalid context windows. Restart the model before sending.");
             return new(false, verified, Positive(meta, "n_ctx"), Positive(meta, "n_ctx_train"), false,
                 textAdapter ? "Transformers text adapter · temperature and output tokens; " + (counter ? "exact context counting and automatic compaction available." : "restart this managed model to enable exact context counting and automatic compaction.")
-                : "Server context/control discovery unavailable; standard chat options remain available.", textAdapter, counter, counter ? decoder : null) { CallMarkers = markers };
+                : "Server context/control discovery unavailable; standard chat options remain available.", textAdapter, counter, counter ? decoder : null) { CallMarkers = markers, NativeTools = !textAdapter };
         }
         var root = props.RootElement;
         bool llama = root.TryGetProperty("build_info", out _) && root.TryGetProperty("chat_template", out var template);
@@ -290,7 +290,8 @@ public sealed partial class LocalAiClient
         var context = root.TryGetProperty("default_generation_settings", out var settings) ? Positive(settings, "n_ctx") : null;
         return new(llama, verified, context ?? Positive(meta, "n_ctx"), Positive(meta, "n_ctx_train"), reasoning, llama ? "llama.cpp · model identity checked; reasoning support detected from the chat template." : "Standard chat connection; llama.cpp controls unavailable.")
         { Vision=root.TryGetProperty("modalities",out var modalities) && modalities.ValueKind==JsonValueKind.Object && modalities.TryGetProperty("vision",out var vision) && vision.ValueKind==JsonValueKind.True,
-          NativeTools=llama&&root.TryGetProperty("chat_template_caps",out var caps)&&caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_tool_calls",out var toolCalls)&&toolCalls.ValueKind==JsonValueKind.True,
+          // agent-loop.md §4: tools[] for every OpenAI-compatible server, unless it declares it has no tool calls.
+          NativeTools=!(root.TryGetProperty("chat_template_caps",out var caps)&&caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_tool_calls",out var toolCalls)&&toolCalls.ValueKind==JsonValueKind.False),
           CallMarkers=ToolCallRecovery.Markers(TemplateOf(root)) };
     }
     /// <summary>The chat template from llama.cpp's /props, else the GGUF's tokenizer.chat_template at its model_path.</summary>
@@ -399,6 +400,12 @@ public sealed partial class LocalAiClient
         try
         {
             using var response = await SendWhileLoading(Request, timeout.Token).ConfigureAwait(false);
+            // agent-loop.md §4: a server that rejects tools[] says so in its error; the coding agent then uses its JSON format.
+            if (!response.IsSuccessStatusCode && options?.ToolDefinitions.HasValue == true && (int)response.StatusCode is 400 or 422 or 500 or 501)
+            {
+                string said; try { said = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false); } catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException) { said = ""; }
+                if (said.Contains("tool", StringComparison.OrdinalIgnoreCase)) throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {(int)response.StatusCode}).");
+            }
             if (!response.IsSuccessStatusCode) throw new Mason.Code.CodeModelHttpException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
                 response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")

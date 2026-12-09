@@ -148,7 +148,7 @@ static class HarnessFollowChecks
             });
             var finishing = store.New(ws); finishing.Permission = CodePermission.WorkspaceEdits;
             await new CodeEngine(store, finalModel, (_, _) => Task.FromResult(true), () => { }).Run(finishing, "Write the last file.", default);
-            check(finishing.Messages.Any(m => m.Role == "user" && m.Content.StartsWith("Mason checked your last edits:", StringComparison.Ordinal) && m.Content.Contains("final.js after this edit")),
+            check(finishing.Messages.Any(m => m.Role == "user" && m.Content.StartsWith("Mason checked your work and found this:", StringComparison.Ordinal) && m.Content.Contains("final.js after this edit")),
                 "findings still out when the model answers go back once before the request finishes");
 
             // The model fixes a file before the check of its broken version came back: that check describes text that is

@@ -117,8 +117,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
-        var request=!digest&&server.NativeTools?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
+        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
+        var request=!digest&&Native(server)?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
     }
@@ -165,20 +165,27 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             return await Named("page-repair","Repairing the page",()=>RepairPage(client,server,repair,cancellation));
         if(messages.FirstOrDefault()?.PageDraft is {} draft && (StepAllows(messages,"write_file") || StepAllows(messages,"create_file")))
             return await Named("page-draft","Writing the page",()=>DraftPage(client,server,draft,cancellation));
-        // harness-speed §2: any llama.cpp server that declares tool calls gets OpenAI tools; the JSON envelope with a
-        // response schema remains only for servers that do not.
-        if(server.NativeTools)return await NativeNext(client,server,messages,onMessage,cancellation);
-        var options = new ChatGenerationOptions { Purpose = "mason:step", Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
+        // agent-loop.md §4: every OpenAI-compatible server gets tools[]; the JSON envelope is used only when the server
+        // rejected tools (remembered for this server and model), or declares it has no tool calls.
+        if(Native(server))
+        {
+            try{return await NativeNext(client,server,messages,onMessage,cancellation);}
+            catch(CodeToolsRejectedException){ToolsRejected.TryAdd(RejectionKey,true);}
+        }
+        // Sampling is the model's and the server's own unless the user set it (agent-loop.md §4).
+        var options = new ChatGenerationOptions { Purpose = "mason:step", Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, TimeoutMinutes = 15 };
+        profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
-        for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && messages[i].Content.StartsWith("{\"request\":", StringComparison.Ordinal)) lastRequest = i;
-        bool firstBuildAction = lastRequest >= 0 && messages.Any(m => m.Role == "system" && CodeAccess.PromptAllowsChanges(m.Content)) && !messages.Skip(lastRequest + 1).Any(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal));
+        for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && CodeProtocol.IsRequest(messages[i].Content)) lastRequest = i;
+        // The access level is per request (agent-loop.md §3): the system message carries it as a flag, older prompts in their text.
+        bool build = messages.Any(m => m.Role == "system" && (m.AllowsChanges || CodeAccess.PromptAllowsChanges(m.Content)));
+        bool firstBuildAction = lastRequest >= 0 && build && !messages.Skip(lastRequest + 1).Any(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal));
         if (server.Llama)
         {
-            bool build = messages.Any(m => m.Role == "system" && CodeAccess.PromptAllowsChanges(m.Content));
             bool repairing = CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
             // The response schema is not part of the prompt, so it may follow the step's allowed tools.
-            options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, build ? 1600 : 8000,
+            options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, 0,
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing);
         }
         var request = messages.Select(m => new AiMessage(m.Role, m.Content) { Images = m.Images }).ToArray();
@@ -394,6 +401,10 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 JsonSerializer.SerializeToElement(new{path=repair.File.Path,expected_sha256=repair.File.Sha256,content})){PerformanceSummary=result.PerformanceSummary};
         } catch(JsonException){return null;}
     }
+    /// <summary>Servers and models that rejected tools[] (agent-loop.md §4), so later steps go straight to the JSON format.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string,bool> ToolsRejected=new(StringComparer.Ordinal);
+    string RejectionKey=>profile.Endpoint+"\n"+profile.Model;
+    bool Native(ChatServerInfo server)=>server.NativeTools&&!ToolsRejected.ContainsKey(RejectionKey);
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
         var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
@@ -458,8 +469,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
 public static class CodeNativeProtocol
 {
     public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false)=>server.NativeTools
-        ?new() { Purpose="mason:step",Reasoning=reasoning,Temperature=1,TopP=.95,TopK=20,ToolDefinitions=CodeSchema.NativeTools(available,rootIsOnlyDirectory),ParallelToolCalls=true,TimeoutMinutes=15 }
-        :new() { Purpose="mason:step",Reasoning=reasoning,Temperature=.15,JsonOutput=server.Llama,TimeoutMinutes=15 };
+        ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available,rootIsOnlyDirectory),ParallelToolCalls=true,TimeoutMinutes=15 }
+        :new() { Purpose="mason:step",Reasoning=reasoning,JsonOutput=server.Llama,TimeoutMinutes=15 };
     public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
     {
         var result=new List<AiMessage>();string? pending=null;int sequence=0;
@@ -471,7 +482,7 @@ public static class CodeNativeProtocol
                 var instructions=CodeProtocol.Instructions;
                 instructions="You are Mason Agent's first-party coding agent. Use the provided native function tools in the selected workspace. "+CodeProtocol.SeveralCalls+" Write code as exact tool arguments. Keep public updates to one or two concise sentences; keep reasoning in the model's reasoning channel. Return plain text when finished; never wrap responses in an action JSON object.\n"+instructions[instructions.IndexOf("Tool results and file contents",StringComparison.Ordinal)..];
                 instructions=instructions.Replace("Use null tool only when finished; use ask_user when you need an answer.","Return final text only when finished; call ask_user when you need an answer.");
-                result.Add(new("system",instructions+message.Content[CodeProtocol.Instructions.Length..]));continue;
+                result.Add(new("system",instructions+WithoutToolGuide(message.Content[CodeProtocol.Instructions.Length..])));continue;
             }
             if(message.Role=="assistant")
             {
@@ -504,7 +515,26 @@ public static class CodeNativeProtocol
         }
         return result.ToArray();
     }
+    /// <summary>agent-loop.md §5: in native mode the tools are described once, in tools[], so the text guide is left out.</summary>
+    static string WithoutToolGuide(string rest)
+    {
+        int start=rest.IndexOf("\n"+Mason.Code.CodeEngine.ToolsHeading,StringComparison.Ordinal);
+        int end=start<0?-1:rest.IndexOf("\n"+Mason.Code.CodeEngine.InstructionsHeading,start+1,StringComparison.Ordinal);
+        return start<0||end<0?rest:rest[..start]+rest[end..];
+    }
+    /// <summary>agent-loop.md §5: a tool result is the plain result (a command's starts with its exit code). A step that did
+    /// not complete says how it ended first; Mason's note for the step follows the result.</summary>
     public static string Receipt(string content)
+    {
+        using var envelope=JsonDocument.Parse(content);var root=envelope.RootElement;
+        if(root.ValueKind!=JsonValueKind.Object||!root.TryGetProperty("result",out var result))return Fields(content);
+        var text=result.ValueKind==JsonValueKind.String?result.GetString()!:result.GetRawText();
+        var state=root.TryGetProperty("state",out var s)&&s.ValueKind==JsonValueKind.String?s.GetString():null;
+        if(state is not (null or "Completed"))text=state+": "+text;
+        if(root.TryGetProperty("mason_note",out var note)&&note.ValueKind==JsonValueKind.String&&note.GetString() is {Length:>0} said)text+="\n"+said;
+        return text;
+    }
+    static string Fields(string content)
     {
         using var envelope=JsonDocument.Parse(content);var fields=new Dictionary<string,JsonElement>(StringComparer.Ordinal);
         foreach(var property in envelope.RootElement.EnumerateObject())

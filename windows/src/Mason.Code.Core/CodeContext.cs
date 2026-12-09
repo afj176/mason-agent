@@ -91,7 +91,7 @@ public static class CodeContext
         var requests = new List<object>();
         foreach (var (message, index) in session.Messages.Take(through).Select((m, i) => (m, i)))
         {
-            if (message.Role != "user" || !message.Content.StartsWith("{\"request\":", StringComparison.Ordinal)) continue;
+            if (message.Role != "user" || !CodeProtocol.IsRequest(message.Content)) continue;
             using var doc = JsonDocument.Parse(message.Content);
             requests.Add(new { message_index = index, request = doc.RootElement.GetProperty("request").GetString() });
         }

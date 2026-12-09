@@ -9,7 +9,9 @@ using System.Runtime.Versioning;
 
 namespace Mason.Code;
 
-/// <summary>Fresh Windows LPAC identity, workspace-only writes, isolated environment and no network capabilities.</summary>
+/// <summary>A per-project AppContainer identity under a fully restricted token: workspace-only writes, no deletes outside,
+/// reads limited to what Windows grants its broad groups and what Mason grants its reader, an isolated environment and no
+/// network capabilities.</summary>
 [SupportedOSPlatform("windows")]
 public sealed partial class CodeSandbox : IDisposable
 {
@@ -39,6 +41,13 @@ public sealed partial class CodeSandbox : IDisposable
         for(int i=0;i<capabilitySids.Count;i++)Marshal.StructureToPtr(new SidAttributes { Sid=capabilitySids[i], Attributes=4 },Capabilities+i*Marshal.SizeOf<SidAttributes>(),false);
     }
     IntPtr registryReadSid,loggingSid,loggingGroupSid;
+    /// <summary>Everyone, Users, Authenticated Users, Interactive and RESTRICTED: the groups Windows grants read on its own
+    /// folders, Program Files and HKCU. A folder that grants one of these delete as well as app containers full control
+    /// still passes both checks; the broker's refusal (CodeRuntimeRefusals) stays as the second layer for that.</summary>
+    internal static readonly string[] BroadReaders=["S-1-1-0","S-1-5-32-545","S-1-5-11","S-1-5-4","S-1-5-12"];
+    readonly List<IntPtr> restrictingSids=[],ownedRestrictingSids=[];
+    /// <summary>Whether this command's token is fully restricted (Windows PowerShell 5.1) rather than write-restricted.</summary>
+    internal bool FullyRestricted { get; private set; }
     public string Root { get; }
     public string Scratch { get; }
     public string Executable { get; }
@@ -100,13 +109,24 @@ public sealed partial class CodeSandbox : IDisposable
             finally { LocalFree(groups);LocalFree(capabilities); }
             if(!OpenProcessToken(GetCurrentProcess(),0x008b,out var currentToken))throw new Win32Exception();
 
-            uint restrictionCount=loggingSid==IntPtr.Zero?1u:2u;
+            // Every command: a write-restricted token, so writes need the project's write SID (docs/design/sandbox.md §6).
+            // Windows PowerShell 5.1: a fully restricted token instead, where every access, reads and deletes included, also
+            // needs one of these SIDs. Its .NET Framework runtime cannot start under a write-restricted token (its private
+            // namespace is refused), and deletes outside the project are then refused by the kernel as well. It is not the
+            // default because MSYS programs (Git Bash, git's hooks and aliases) cannot start under it: msys-2.0 is refused
+            // its shared object directory. Windows' broad read groups keep system and Program Files readable; Mason's own
+            // grants name the write SID or the reader SID (programs, runtime snapshots). App-package and capability SIDs
+            // cannot be restricting SIDs (CreateProcessAsUser fails with "The parameter is incorrect").
+            FullyRestricted=Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase);
+            restrictingSids.Add(WriteSid);
+            if(FullyRestricted)foreach(var value in BroadReaders.Append(CodeSandboxPrograms.ReaderSid)){var id=new SecurityIdentifier(value);var b=new byte[id.BinaryLength];id.GetBinaryForm(b,0);var m=Marshal.AllocHGlobal(b.Length);Marshal.Copy(b,0,m,b.Length);ownedRestrictingSids.Add(m);restrictingSids.Add(m);}
+            if(loggingGroupSid!=IntPtr.Zero)restrictingSids.Add(loggingGroupSid);
+            uint restrictionCount=(uint)restrictingSids.Count;
             var restriction=Marshal.AllocHGlobal(Marshal.SizeOf<SidAttributes>()*(int)restrictionCount);
             try
             {
-                Marshal.StructureToPtr(new SidAttributes { Sid=WriteSid,Attributes=0 },restriction,false);
-                if(loggingGroupSid!=IntPtr.Zero)Marshal.StructureToPtr(new SidAttributes { Sid=loggingGroupSid,Attributes=0 },restriction+Marshal.SizeOf<SidAttributes>(),false);
-                if(!CreateRestrictedToken(currentToken,9,0,IntPtr.Zero,0,IntPtr.Zero,restrictionCount,restriction,out var restricted))throw new Win32Exception();
+                for(int i=0;i<restrictingSids.Count;i++)Marshal.StructureToPtr(new SidAttributes { Sid=restrictingSids[i],Attributes=0 },restriction+i*Marshal.SizeOf<SidAttributes>(),false);
+                if(!CreateRestrictedToken(currentToken,FullyRestricted?1u:9u,0,IntPtr.Zero,0,IntPtr.Zero,restrictionCount,restriction,out var restricted))throw new Win32Exception();
                 RestrictedToken=restricted;
                 GetTokenInformationBuffer(restricted,6,IntPtr.Zero,0,out int daclSize);var defaultDacl=Marshal.AllocHGlobal(daclSize);
                 try
@@ -165,6 +185,11 @@ public sealed partial class CodeSandbox : IDisposable
                 if(!validated){ValidateTree(runtime,cancellation);lock(validatedRuntimes)validatedRuntimes.Add(runtime);}
                 GrantRuntimeRead(runtime);TraceSetup("granted runtime "+Path.GetFileName(runtime));
             }
+            // §1a: the user's own programs from their PATH, Python's user site and their git settings, read-only.
+            CodeSandboxPrograms.Ensure(CodeSandboxPrograms.Folders(Executable,CodeSandboxPrograms.SearchPath(),CodeSandboxPrograms.PythonUserBase()));
+            if(CodeSandboxPrograms.GitConfig() is string gitConfig)CodeSandboxPrograms.EnsureFile(gitConfig);
+            AddCapability(CodeSandboxPrograms.CapabilitySid);
+            TraceSetup("programs readable");
             TraceSetup("constructor complete");
 
         }
@@ -319,8 +344,9 @@ public sealed partial class CodeSandbox : IDisposable
         using var coordination=CodeHostCoordination.Acquire();
         var reader=new SecurityIdentifier(registryReadSid);var folder=new DirectoryInfo(directory);var acl=folder.GetAccessControl(AccessControlSections.Access);
         var rights=FileSystemRights.ReadAndExecute|FileSystemRights.Synchronize;
-        if(acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(r=>r.IdentityReference==reader&&r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&rights)==rights))return;
-        CodeAcl.Add(acl,new FileSystemAccessRule(reader,rights,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));folder.SetAccessControl(acl);
+        if(acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(r=>r.IdentityReference==reader&&r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&rights)==rights)&&acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().Any(r=>r.IdentityReference.Value==CodeSandboxPrograms.ReaderSid&&r.AccessControlType==AccessControlType.Allow&&(r.FileSystemRights&rights)==rights))return;
+        CodeAcl.Add(acl,new FileSystemAccessRule(reader,rights,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+        CodeAcl.Add(acl,new FileSystemAccessRule(new SecurityIdentifier(CodeSandboxPrograms.ReaderSid),rights,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));folder.SetAccessControl(acl);
         }
     }
     string? networkPipe,networkPreload;
@@ -373,7 +399,7 @@ public sealed partial class CodeSandbox : IDisposable
         {
             ["HOMEDRIVE"] = Path.GetPathRoot(home)!.TrimEnd('\\'), ["HOMEPATH"] = home[Path.GetPathRoot(home)!.TrimEnd('\\').Length..],
             ["SystemRoot"] = windows, ["WINDIR"] = windows, ["SystemDrive"] = Path.GetPathRoot(windows)!.TrimEnd('\\'),
-            ["COMSPEC"] = Path.Combine(windows,"System32","cmd.exe"), ["PATH"] = string.Join(';',runtimePath.Prepend(toolDirectory).Append(Path.Combine(windows,"System32")).Distinct(StringComparer.OrdinalIgnoreCase)),
+            ["COMSPEC"] = Path.Combine(windows,"System32","cmd.exe"), ["PATH"] = string.Join(';',runtimePath.Prepend(toolDirectory).Concat(CodeSandboxPrograms.SearchPath()).Append(Path.Combine(windows,"System32")).Distinct(StringComparer.OrdinalIgnoreCase)),
             // PowerShell uses PATHEXT even for a fully qualified executable. Never inherit host associations.
             ["PATHEXT"] = ".COM;.EXE;.BAT;.CMD",
             // Node otherwise realpaths every ancestor up to the drive root before loading a workspace script.
@@ -382,14 +408,16 @@ public sealed partial class CodeSandbox : IDisposable
             ["HOME"] = home, ["USERPROFILE"] = home, ["LOCALAPPDATA"] = localAppData, ["APPDATA"] = home,
             ["ALLUSERSPROFILE"] = home, ["ProgramData"] = home,
             ["ProgramFiles"] = Path.Combine(home,"programs"), ["ProgramFiles(x86)"] = Path.Combine(home,"programs"),
-            ["TEMP"] = temp, ["TMP"] = temp, ["PYTHONNOUSERSITE"] = "1", ["PYTHONDONTWRITEBYTECODE"] = "1", ["PYTHONUTF8"] = "1",["PYTHONPATH"]=Scratch,
+            ["TEMP"] = temp, ["TMP"] = temp, ["PYTHONDONTWRITEBYTECODE"] = "1", ["PYTHONUTF8"] = "1",["PYTHONPATH"]=Scratch,
             ["TMPDIR"]=temp,["BASH_ENV"]="",["ENV"]="",["MSYS2_PATH_TYPE"]="strict",
             ["_NO_DEBUG_HEAP"]="1",
             ["DOTNET_CLI_TELEMETRY_OPTOUT"]="1",["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"]="1",["DOTNET_NOLOGO"]="1",["DOTNET_MULTILEVEL_LOOKUP"]="0",["DOTNET_EnableDiagnostics"]="0",["MSBUILDDISABLENODEREUSE"]="1",["MSBuildEnableWorkloadResolver"]="false",["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"]="true",
             ["DOTNET_CLI_HOME"] = home, ["NUGET_PACKAGES"] = Path.Combine(home,"nuget"), ["PIP_CACHE_DIR"] = Path.Combine(home,"pip"),
-            ["XDG_CACHE_HOME"] = Path.Combine(home,"cache"), ["GIT_CONFIG_NOSYSTEM"] = "1", ["GIT_CONFIG_GLOBAL"] = Path.Combine(home,"gitconfig")
+            ["XDG_CACHE_HOME"] = Path.Combine(home,"cache"), ["GIT_CONFIG_NOSYSTEM"] = "1", ["GIT_CONFIG_GLOBAL"] = CodeSandboxPrograms.GitConfig() ?? Path.Combine(home,"gitconfig")
         })values[name]=value;
-        var dotnetRoot=runtimePath.FirstOrDefault(p=>File.Exists(Path.Combine(p,"dotnet.exe")));
+        // Python's user site (pip install --user) is where the user put it, read-only (§1a).
+        if(CodeSandboxPrograms.PythonUserBase() is string userBase)values["PYTHONUSERBASE"]=userBase;
+        var dotnetRoot=runtimePath.Concat(CodeSandboxPrograms.SearchPath()).FirstOrDefault(p=>File.Exists(Path.Combine(p,"dotnet.exe")));
         if(dotnetRoot!=null){values["DOTNET_ROOT"]=dotnetRoot;values["DOTNET_ROOT_X64"]=dotnetRoot;}
         values["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"]="false";
         if(networkPipe!=null){values["MASON_NETWORK_PIPE"]=networkPipe;values["NODE_OPTIONS"]+=" --require \""+networkPreload!.Replace('\\','/')+"\"";values["PYTHONPATH"]=Scratch;values["DOTNET_STARTUP_HOOKS"]=Path.Combine(Scratch,"Mason.NetworkHook.dll");values["PIP_DISABLE_PIP_VERSION_CHECK"]="1";values["PIP_CONFIG_FILE"]="NUL";}
@@ -426,7 +454,7 @@ public sealed partial class CodeSandbox : IDisposable
             try
             {
                 if(!GetTokenInformationBuffer(token,11,data,required,out _))throw new Win32Exception();
-                VerifySidSet(data,WriteSid,loggingGroupSid,"Workspace write restriction was not preserved; Auto was stopped before execution.");
+                VerifyExactSids(data,restrictingSids,"Sandbox restriction was not preserved; Auto was stopped before execution.");
             }
             finally { Marshal.FreeHGlobal(data); }
             VerifyPermanentPolicy(token);
@@ -460,9 +488,14 @@ public sealed partial class CodeSandbox : IDisposable
             {
                 var bytes=new byte[(ushort)Marshal.ReadInt16(dacl,2)];Marshal.Copy(dacl,bytes,0,bytes.Length);var acl=new RawAcl(bytes,0);
                 // The namespace belongs to the project's stable identity: add the write SID once.
-                if(!acl.Cast<GenericAce>().Any(a=>a is CommonAce ace&&ace.SecurityIdentifier==writeIdentity&&ace.AccessMask==0x10000000))
+                // The generic entry reaches what is created inside; the fully restricted token also checks the directory
+                // itself (query, traverse, create) against its restricting SIDs, which needs the specific rights.
+                bool generic=acl.Cast<GenericAce>().Any(a=>a is CommonAce ace&&ace.SecurityIdentifier==writeIdentity&&ace.AccessMask==0x10000000);
+                bool own=acl.Cast<GenericAce>().Any(a=>a is CommonAce ace&&ace.SecurityIdentifier==writeIdentity&&(ace.AceFlags&AceFlags.InheritOnly)==0&&(ace.AccessMask&0xF000F)==0xF000F);
+                if(!generic||!own)
                 {
-                    acl.InsertAce(acl.Count,new CommonAce(AceFlags.ContainerInherit|AceFlags.ObjectInherit,AceQualifier.AccessAllowed,0x10000000,writeIdentity,false,null));
+                    if(!generic)acl.InsertAce(acl.Count,new CommonAce(AceFlags.ContainerInherit|AceFlags.ObjectInherit|AceFlags.InheritOnly,AceQualifier.AccessAllowed,0x10000000,writeIdentity,false,null));
+                    if(!own)acl.InsertAce(acl.Count,new CommonAce(AceFlags.None,AceQualifier.AccessAllowed,0xF000F,writeIdentity,false,null));
                     bytes=new byte[acl.BinaryLength];acl.GetBinaryForm(bytes,0);var memory=Marshal.AllocHGlobal(bytes.Length);
                     try { Marshal.Copy(bytes,0,memory,bytes.Length);error=SetSecurityInfo(handle,6,4,IntPtr.Zero,IntPtr.Zero,memory,IntPtr.Zero);if(error!=0)throw new Win32Exception((int)error); }
                     finally { Marshal.FreeHGlobal(memory); }
@@ -502,6 +535,7 @@ public sealed partial class CodeSandbox : IDisposable
         if(WriteSid!=IntPtr.Zero){Marshal.FreeHGlobal(WriteSid);WriteSid=IntPtr.Zero;}
         if(loggingSid!=IntPtr.Zero){Marshal.FreeHGlobal(loggingSid);loggingSid=IntPtr.Zero;}
         if(loggingGroupSid!=IntPtr.Zero){Marshal.FreeHGlobal(loggingGroupSid);loggingGroupSid=IntPtr.Zero;}
+        foreach(var sid in ownedRestrictingSids)Marshal.FreeHGlobal(sid);ownedRestrictingSids.Clear();restrictingSids.Clear();
         if(RestrictedToken!=IntPtr.Zero){CloseHandle(RestrictedToken);RestrictedToken=IntPtr.Zero;}
         if(Capabilities!=IntPtr.Zero){Marshal.FreeHGlobal(Capabilities);Capabilities=IntPtr.Zero;}
         foreach(var extra in extraCapabilities)Marshal.FreeHGlobal(extra);extraCapabilities.Clear();capabilitySids.Clear();
