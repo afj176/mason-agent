@@ -48,6 +48,8 @@ struct ThreadView: View {
     var narrow = false
     /// Whether the reader is at the bottom; only then does the thread follow what streams in.
     @State private var pinned = true
+    /// The project's files, so the paths a reply names open in the side panel.
+    @State private var known: Set<String> = []
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -73,6 +75,9 @@ struct ThreadView: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
+            .environment(\.projectFiles, known)
+            .environment(\.openURL, OpenURLAction { url in model.openLinked(url) })
+            .task(id: "\(session.workspace)|\(session.turns.count)") { known = Set(await ProjectFiles.list(session.workspace)) }
             // The stream is followed once per frame by a view of its own, so a token never redraws the thread.
             .background { if model.runningHere { LiveFollower(live: model.live, proxy: proxy, pinned: pinned) } }
             .overlay(alignment: .bottom) {
@@ -550,6 +555,50 @@ struct ThreadComposer: View {
     /// Esc Esc in an empty composer opens the rewind picker (docs/design/steps-and-rewind.md §4).
     @State private var lastEscape = Date.distantPast
     @State private var pickingRewind = false
+    /// The project's files for the @ picker, and the row chosen in it.
+    @State private var projectFiles: [String] = []
+    @State private var mentionChoice = 0
+    /// The draft the picker was closed on with Esc; it stays closed until the draft changes.
+    @State private var mentionClosedOn: String?
+
+    /// The @partial at the end of the message, where typing happens (FileMentions.typing). SwiftUI does not report the
+    /// caret, so the end of the text stands for it.
+    var mention: String? { FileMentions.typing(model.draft, caret: model.draft.count) }
+
+    /// Up to 8 files for the @partial being typed.
+    var mentionPicks: [String] {
+        guard let typed = mention, mentionClosedOn != model.draft, !projectFiles.isEmpty else { return [] }
+        return FileMentions.suggest(typed, files: projectFiles)
+    }
+
+    /// Up/Down in the picker.
+    func moveMention(_ by: Int) -> KeyPress.Result {
+        let picks = mentionPicks
+        guard !picks.isEmpty else { return .ignored }
+        mentionChoice = (min(mentionChoice, picks.count - 1) + by + picks.count) % picks.count
+        return .handled
+    }
+
+    /// Return or Tab in the picker: the chosen file replaces the @partial.
+    func pickMention() -> Bool {
+        let picks = mentionPicks
+        guard !picks.isEmpty else { return false }
+        pickMention(picks[min(mentionChoice, picks.count - 1)])
+        return true
+    }
+
+    func pickMention(_ path: String) {
+        model.draft = FileMentions.insert(model.draft, caret: model.draft.count, path: path).text
+        mentionChoice = 0
+        focused = true
+    }
+
+    /// Esc in the picker closes it.
+    func closeMention() -> Bool {
+        guard !mentionPicks.isEmpty else { return false }
+        mentionClosedOn = model.draft
+        return true
+    }
 
     /// The second Esc within 0.6 s, in an empty box with nothing waiting, opens the picker of your messages.
     func escapeTwice() -> KeyPress.Result {
@@ -562,7 +611,7 @@ struct ThreadComposer: View {
 
     /// Shift+Tab in the message box moves to the next access level; a plain Tab is left to the box.
     func shiftTab(_ press: KeyPress) -> KeyPress.Result {
-        guard press.modifiers.contains(.shift) || press.key == KeyEquivalent("\u{19}") else { return .ignored }
+        guard press.modifiers.contains(.shift) || press.key == KeyEquivalent("\u{19}") else { return pickMention() ? .handled : .ignored }
         guard !model.running else { return .handled }
         model.nextLevel()
         return .handled
@@ -588,6 +637,9 @@ struct ThreadComposer: View {
             if asking, let ask = session.ask {
                 AskPanel(session: session, ask: ask).id(model.askKey(session))
             }
+            if case let picks = mentionPicks, !picks.isEmpty {
+                MentionPicker(paths: picks, marks: FileMentions.marks(session), chosen: min(mentionChoice, picks.count - 1)) { pickMention($0) }
+            }
             Group {
                 if compact { oneLine } else { full }
             }
@@ -606,6 +658,8 @@ struct ThreadComposer: View {
         .padding(.horizontal, newSession ? 0 : compact ? 16 : 24).padding(.top, newSession ? 0 : compact ? 10 : 12).padding(.bottom, newSession ? 0 : compact ? 16 : 18)
         .onAppear { focused = true }
         .onChange(of: model.approval == nil) { _, answered in focused = answered }
+        .onChange(of: mention) { mentionChoice = 0 }
+        .task(id: "\(session.workspace)|\(session.turns.count)") { projectFiles = await ProjectFiles.list(session.workspace) }
     }
 
     /// One line: the message, the comments going with it, and Send.
@@ -619,12 +673,15 @@ struct ThreadComposer: View {
                 .accessibilityLabel("Message")
                 .onKeyPress(.return) {
                     if let pending = model.approval { model.answer(pending, allow: true); return .handled }
-                    return .ignored
+                    return pickMention() ? .handled : .ignored
                 }
                 .onKeyPress(.escape) {
                     if let pending = model.approval { model.answer(pending, allow: false); return .handled }
+                    if closeMention() { return .handled }
                     return escapeTwice()
                 }
+                .onKeyPress(.upArrow) { moveMention(-1) }
+                .onKeyPress(.downArrow) { moveMention(1) }
                 .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
@@ -641,6 +698,9 @@ struct ThreadComposer: View {
     /// The full composer: the message field, then +, the access chip, `Shift+Tab to switch`, the context and Send.
     var full: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if !newSession, let references = session.references, !references.isEmpty {
+                ReferenceChips(references: references).padding(.horizontal, 12).padding(.top, 10)
+            }
             TextEditor(text: $model.draft)
                 .font(.system(size: Size.chat))
                 .focused($focused)
@@ -657,15 +717,18 @@ struct ThreadComposer: View {
                 .accessibilityLabel("Message")
                 // While an approval waits, Return allows once and Escape declines, even from the request box.
                 .onKeyPress(.return) {
-                    guard let pending = model.approval else { return .ignored }
+                    guard let pending = model.approval else { return pickMention() ? .handled : .ignored }
                     model.answer(pending, allow: true)
                     return .handled
                 }
                 .onKeyPress(.escape) {
                     if let pending = model.approval { model.answer(pending, allow: false); return .handled }
+                    if closeMention() { return .handled }
                     if model.notesOpen { model.closeNotes(); return .handled }
                     return escapeTwice()
                 }
+                .onKeyPress(.upArrow) { moveMention(-1) }
+                .onKeyPress(.downArrow) { moveMention(1) }
                 .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             HStack(spacing: 6) {

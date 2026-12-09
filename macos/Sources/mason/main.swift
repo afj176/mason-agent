@@ -69,6 +69,8 @@ final class CLI {
     /// Whether the model server answered the last request, so the next one need not ask it first.
     var modelAnswered = false
     let lastInterrupt = Box<Date>(.distantPast)
+    /// The files the last "/files TEXT" listed, for "/files show N".
+    var fileMatches: [String] = []
 
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
 
@@ -441,6 +443,11 @@ final class CLI {
         if !modelAnswered, await OpenAIClient.models(at: endpoint.url) == nil {
             Term.line(Term.paint(Term.yellow, "  \(endpointName) is not answering at \(endpoint.url). Start it again or choose another with /model."))
             return
+        }
+        // Files named with @path go with the request (FileMentions.attach); the request itself is unchanged.
+        if input.contains("@"), let listing = try? workspace.files() {
+            for path in FileMentions.attach(&session, request: input, files: listing.paths) { Term.line(Term.paint(Term.dim, "  Attached @" + path)) }
+            try? store.save(session)
         }
         let started = Date()
         let feed = RunFeed(started: started), box = Box(session)
@@ -849,6 +856,7 @@ final class CLI {
             Term.line(Term.paint(Term.dim, "  /changes review | keep  ·  /changes commit on | off  ·  /diff shows the changes"))
             showKeeping()
         case "/diff", "/changes": diff(rest)
+        case "/files": try files(rest)
         case "/keep":
             // Keep(file) / KeepAll(): the change is decided; nothing on disk changes.
             let outcome = rest.isEmpty || rest.lowercased() == "all" ? try Keeping.keepAll(&session, store: store) : try Keeping.keep(&session, path: try changedPath(rest), store: store)
@@ -1159,6 +1167,8 @@ final class CLI {
             ("/access plan|ask|edits|auto", "Plan, Ask before changes, Edit files, or Auto in the sandbox (look still means plan)"),
             ("/access internet off|web|all", "Internet: off, web tools ask, or web tools and commands both ask"),
             ("/diff [path]", "Show what this session changed"),
+            ("/files [text]", "The project's files as a tree, or the ones matching text; @path in a request attaches one"),
+            ("/files show PATH|N [line]", "Print a file with line numbers"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
             ("/rewind [N] [files|conversation|both]", "Go back to before one of your messages (Esc Esc then Enter on an empty prompt)"),
             ("/changes review|keep", "Review changes when done (on), or keep them automatically (off)"),
@@ -1322,6 +1332,71 @@ final class CLI {
         if let tokens = session.promptTokens { row("Context", "\(tokens) tokens in the last request") }
         if let compactions = session.compactions { row("Compacted", "\(compactions) time\(compactions == 1 ? "" : "s"); \(session.archived?.count ?? 0) messages archived") }
         row("Stored in", store.folder.path)
+    }
+
+    /// /files: the project as a tree; /files TEXT: numbered matches; /files show PATH|N [LINE]: a file with line numbers.
+    func files(_ rest: String) throws {
+        let listing = try workspace.files()
+        let marks = FileMentions.marks(session)
+        let words = rest.split(separator: " ").map(String.init)
+        if words.first?.lowercased() == "show" {
+            guard words.count >= 2 else { throw MasonError("Use /files show PATH or /files show N [LINE].") }
+            var line = 1
+            var named = Array(words.dropFirst())
+            if named.count >= 2, let given = Int(named[named.count - 1]) { line = max(1, given); named.removeLast() }
+            let target = named.joined(separator: " ")
+            let path: String
+            if let number = Int(target) {
+                guard number >= 1, number <= fileMatches.count else {
+                    throw MasonError(fileMatches.isEmpty ? "List files with /files TEXT first, then show one by its number." : "Choose a number from 1 to \(fileMatches.count).")
+                }
+                path = fileMatches[number - 1]
+            } else {
+                let cleaned = target.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "\"@"))
+                path = listing.paths.first { $0 == cleaned } ?? listing.paths.first { $0.lowercased() == cleaned.lowercased() } ?? cleaned
+            }
+            showFile(path, from: line)
+            return
+        }
+        if !rest.isEmpty {
+            fileMatches = FileMentions.suggest(rest, files: listing.paths, limit: 20)
+            guard !fileMatches.isEmpty else { Term.line(Term.paint(Term.dim, "  No file matches \(rest).")); return }
+            Term.line()
+            for (index, path) in fileMatches.enumerated() {
+                let mark = marks[path].map { Term.paint(Term.yellow, $0) + " " } ?? ""
+                Term.line(String(index + 1).leftPad(3) + "  " + mark + path)
+            }
+            return
+        }
+        let rows = FileMentions.tree(listing.paths, marks: marks)
+        Term.line()
+        let count = listing.paths.count
+        Term.line(Term.paint(Term.dim, "\(count)\(listing.truncated ? "+" : "") file\(count == 1 ? "" : "s") in \(workspace.root.lastPathComponent)"))
+        for row in rows.prefix(200) {
+            let indent = String(repeating: "  ", count: row.depth + 1)
+            if row.folder { Term.line(indent + Term.paint(Term.dim, row.name)) }
+            else { Term.line(indent + (row.mark.isEmpty ? "" : Term.paint(Term.yellow, row.mark) + " ") + row.name) }
+        }
+        if rows.count > 200 { Term.line(Term.paint(Term.dim, "  … \(rows.count - 200) more. /files TEXT finds a file.")) }
+    }
+
+    /// 200 lines of a project file from a line on, numbered.
+    func showFile(_ path: String, from start: Int) {
+        let text: String
+        do { text = try workspace.read(path) } catch {
+            Term.line(Term.paint(Term.yellow, "  " + ((error as? MasonError)?.description ?? error.localizedDescription))); return
+        }
+        if text.contains("\u{0}") { Term.line(Term.paint(Term.yellow, "  \(path) is a binary file.")); return }
+        var lines = text.components(separatedBy: "\n")
+        if lines.count > 1, lines.last == "" { lines.removeLast() }
+        guard start <= lines.count else { Term.line(Term.paint(Term.dim, "  \(path) has \(lines.count) line\(lines.count == 1 ? "" : "s").")); return }
+        let end = min(lines.count, start + 199)
+        Term.line()
+        Term.line("  " + Term.paint(Term.bold, path))
+        for number in start...end {
+            Term.line(Term.paint(Term.dim, String(number).leftPad(5)) + "  " + lines[number - 1].replacingOccurrences(of: "\t", with: "    "))
+        }
+        if end < lines.count { Term.line(Term.paint(Term.dim, "  … lines \(start)–\(end) of \(lines.count). /files show \(path) \(end + 1) for more.")) }
     }
 
     /// The changed file a /keep or /undo names: its path, or the one changed file whose path ends with the name.

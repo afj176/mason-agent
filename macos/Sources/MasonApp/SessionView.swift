@@ -177,19 +177,23 @@ struct MarkdownBlockView: View, Equatable {
 /// quotes and plain lines.
 struct ProseView: View {
     let lines: [ProseLine]
+    /// In a session's thread, the project's files: the paths a line names become links that open in the side panel.
+    @Environment(\.projectFiles) private var projectFiles
+
+    func styled(_ text: String) -> AttributedString { MarkdownBlockView.inline(FileMentions.linkPaths(text, known: projectFiles)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 switch line.kind {
                 case .text:
-                    Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                    Text(styled(line.text)).fixedSize(horizontal: false, vertical: true)
                 case .heading(let level):
-                    Text(MarkdownBlockView.inline(line.text))
+                    Text(styled(line.text))
                         .font(.system(size: level <= 1 ? Size.chat + 5 : level == 2 ? Size.chat + 3 : Size.chat + 1, weight: .semibold))
                         .padding(.top, 4)
                 case .quote:
-                    Text(MarkdownBlockView.inline(line.text)).foregroundStyle(Brand.muted)
+                    Text(styled(line.text)).foregroundStyle(Brand.muted)
                         .padding(.leading, 10)
                         .overlay(alignment: .leading) { Rectangle().fill(Brand.seam).frame(width: 2) }
                 case .item(let depth, let marker):
@@ -198,7 +202,7 @@ struct ProseView: View {
                             .monospacedDigit()
                             .foregroundStyle(Brand.muted)
                             .frame(minWidth: 14, alignment: .trailing)
-                        Text(MarkdownBlockView.inline(line.text)).fixedSize(horizontal: false, vertical: true)
+                        Text(styled(line.text)).fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(depth) * 18)
                 }

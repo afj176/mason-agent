@@ -54,6 +54,8 @@ final class AppModel: ObservableObject {
     /// The file being read in the Files panel, and the line the model pointed at.
     @Published var fileShown: String?
     @Published var fileLine = 1
+    /// Set by ⌘P: the Files panel puts focus in its filter box (selecting what is in it) and clears this.
+    @Published var focusFilesFilter = false
     /// A page the model asked to show; the Website panel opens it and clears this.
     @Published var pageShown: String?
     /// The Website panel's web view, kept so its page stays loaded while another panel is shown.

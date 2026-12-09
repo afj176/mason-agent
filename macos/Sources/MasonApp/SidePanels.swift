@@ -4,47 +4,141 @@ import MasonCore
 
 // The Files and Website panels of the side panel.
 
-/// The project's files, and one of them to read. The model can point at a line with open_file.
+/// The project's files, and one of them to read. The filter box stays at the top (⌘P puts focus in it); below it the
+/// folder tree, folders first, with an A or M on the files this session added or changed (FileMentions), or the
+/// files matching the filter. The model can point at a line with open_file.
 struct FilesPanel: View {
     @EnvironmentObject var model: AppModel
     let session: Session
     @State private var filter = ""
     @State private var paths: [String] = []
     @State private var clipped = false
+    /// The folders opened in the tree, by path.
+    @State private var opened: Set<String> = []
+    @FocusState private var filterFocused: Bool
 
-    var shown: [String] {
-        let needle = filter.trimmingCharacters(in: .whitespaces).lowercased()
-        return needle.isEmpty ? paths : paths.filter { $0.lowercased().contains(needle) }
+    var marks: [String: String] { FileMentions.marks(session) }
+
+    /// The tree rows inside open folders.
+    var treeRows: [FileMentions.TreeRow] {
+        var rows: [FileMentions.TreeRow] = []
+        var closedAt: Int?
+        for row in FileMentions.tree(paths, marks: marks) {
+            if let depth = closedAt { if row.depth > depth { continue } else { closedAt = nil } }
+            rows.append(row)
+            if row.folder, !opened.contains(row.path) { closedAt = row.depth }
+        }
+        return rows
     }
 
     var body: some View {
-        if let open = model.fileShown {
-            FileReader(session: session, path: open, pointed: model.fileLine).id(open)
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                TextField("Filter files", text: $filter).textFieldStyle(.roundedBorder).padding(12)
-                if paths.isEmpty {
-                    ContentUnavailableView("No files", systemImage: "folder", description: Text("This project has no files yet."))
-                } else {
-                    List(shown, id: \.self) { path in
-                        Button {
-                            model.fileLine = 1
-                            model.fileShown = path
-                        } label: {
-                            Text(path).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.head)
-                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 0) {
+            TextField(FileMentions.filterHint, text: $filter)
+                .textFieldStyle(.roundedBorder)
+                .focused($filterFocused)
+                .padding(12)
+                .accessibilityLabel("Filter files")
+                .onSubmit { if !filter.trimmingCharacters(in: .whitespaces).isEmpty, let first = matches.first { show(first) } }
+            if let open = model.fileShown {
+                FileReader(session: session, path: open, pointed: model.fileLine).id(open)
+            } else if paths.isEmpty {
+                ContentUnavailableView("No files", systemImage: "folder", description: Text("This project has no files yet."))
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if filter.trimmingCharacters(in: .whitespaces).isEmpty {
+                            ForEach(treeRows, id: \.path) { row in treeRow(row) }
+                        } else if matches.isEmpty {
+                            Text("No file matches \(filter).").font(.system(size: 12)).foregroundStyle(Brand.muted).padding(12)
+                        } else {
+                            ForEach(matches, id: \.self) { path in matchRow(path) }
                         }
-                        .buttonStyle(.plain)
                     }
-                    if clipped { Text("The first 2,000 files are listed.").font(.system(size: 11)).foregroundStyle(.secondary).padding(12) }
+                    .padding(.horizontal, 8).padding(.bottom, 8)
                 }
-            }
-            .task(id: session.workspace) {
-                let listing = try? Workspace(path: session.workspace).files(limit: 2000)
-                paths = listing?.paths ?? []
-                clipped = listing?.truncated ?? false
+                if clipped { Text("The first 2,000 files are listed.").font(.system(size: 11)).foregroundStyle(.secondary).padding(12) }
             }
         }
+        .task(id: "\(session.workspace)|\(session.turns.count)") {
+            let workspace = session.workspace
+            let listing = await Task.detached(priority: .userInitiated) { try? Workspace(path: workspace).files(limit: 2000) }.value
+            paths = listing?.paths ?? []
+            clipped = listing?.truncated ?? false
+            // The folders holding a changed file start open, so its mark shows.
+            for path in marks.keys {
+                var parts = path.split(separator: "/").map(String.init)
+                parts.removeLast()
+                var key = ""
+                for part in parts { key = key.isEmpty ? part : key + "/" + part; opened.insert(key) }
+            }
+        }
+        .onChange(of: filter) { _, text in if !text.isEmpty { model.fileShown = nil } }
+        .onAppear { if model.focusFilesFilter { DispatchQueue.main.async { takeFocus() } } }
+        .onChange(of: model.focusFilesFilter) { _, now in if now { takeFocus() } }
+    }
+
+    /// ⌘P: focus in the filter box; the field selects what is in it as it takes focus.
+    func takeFocus() {
+        filterFocused = true
+        model.focusFilesFilter = false
+    }
+
+    var matches: [String] { FileMentions.suggest(filter, files: paths, limit: 200) }
+
+    func show(_ path: String) {
+        model.fileLine = 1
+        model.fileShown = path
+    }
+
+    func treeRow(_ row: FileMentions.TreeRow) -> some View {
+        Button {
+            if row.folder { if opened.contains(row.path) { opened.remove(row.path) } else { opened.insert(row.path) } } else { show(row.path) }
+        } label: {
+            HStack(spacing: 6) {
+                if row.folder {
+                    Image(systemName: opened.contains(row.path) ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Brand.muted).frame(width: 10)
+                    Image(systemName: "folder").font(.system(size: 11)).foregroundStyle(Brand.muted)
+                    Text(String(row.name.dropLast())).foregroundStyle(Brand.ink)
+                } else {
+                    Color.clear.frame(width: 10)
+                    Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Brand.muted)
+                    Text(row.name).foregroundStyle(Brand.ink)
+                }
+                Spacer(minLength: 6)
+                if !row.mark.isEmpty { mark(row.mark) }
+            }
+            .font(.system(size: 12.5))
+            .lineLimit(1)
+            .padding(.leading, CGFloat(row.depth) * 14 + 4).padding(.trailing, 8)
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(row.path)
+        .accessibilityLabel(row.folder ? "Folder \(row.path)" : row.path + (row.mark == "A" ? ", added" : row.mark == "M" ? ", modified" : ""))
+    }
+
+    func matchRow(_ path: String) -> some View {
+        Button { show(path) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "doc").font(.system(size: 11)).foregroundStyle(Brand.muted)
+                Text((path as NSString).lastPathComponent).foregroundStyle(Brand.ink).lineLimit(1)
+                Text(path).font(.system(size: 11.5)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.head)
+                Spacer(minLength: 6)
+                if let found = marks[path] { mark(found) }
+            }
+            .font(.system(size: 12.5))
+            .padding(.horizontal, 4)
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(path)
+    }
+
+    /// A or M in the warning colour.
+    func mark(_ text: String) -> some View {
+        Text(text).font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(Brand.caution)
     }
 }
 

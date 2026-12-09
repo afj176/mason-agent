@@ -273,6 +273,9 @@ public struct Session: Codable, Identifiable {
     public var pendingInput: [FollowUp]?
     /// Comments on lines of the project, sent with the next request.
     public var comments: [ReviewComment]?
+    /// Project files named with @ in a request (at most FileMentions.referenceLimit); their contents go with each
+    /// request until removed.
+    public var references: [String]?
     /// The saved plan, if the user made one.
     public var milestones: [Milestone]?
     /// The window of another app the user attached, which Mason may read and, with approval, operate.
