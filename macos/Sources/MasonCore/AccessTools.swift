@@ -111,7 +111,7 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
 /// (the session network setting). The words are the same in the app's access chip and menu and in /access.
 public enum Access {
     public struct Internet: Equatable {
-        /// The value NetworkSettings uses: "off", "default" or "ask".
+        /// The value NetworkSettings uses: "off", "web" or "ask".
         public let mode: String
         public let name: String
         public let detail: String
@@ -123,7 +123,7 @@ public enum Access {
 
     public static let internets: [Internet] = [
         Internet(mode: "off", name: "Off", detail: "No internet. Web tools are off and commands stay offline.", short: "Offline", word: "off", printed: "off"),
-        Internet(mode: "default", name: "Web asks", detail: "Web search and page reading ask before each new site. Commands stay offline.", short: "Internet asks", word: "web", printed: "web asks"),
+        Internet(mode: "web", name: "Web asks", detail: "Web search and page reading ask before each new site. Commands stay offline.", short: "Internet asks", word: "web", printed: "web asks"),
         Internet(mode: "ask", name: "All ask", detail: "Web tools and commands both ask before each new site, HTTPS only.", short: "All ask", word: "all", printed: "all ask"),
     ]
 
@@ -152,12 +152,12 @@ public enum Access {
         AccessLevel.apply(level, to: &session)
     }
 
-    /// Sets the Internet choice, stored as the session network setting. "default" goes back to the computer's
-    /// setting when that already is "default"; otherwise it is kept as the session's own choice so it takes effect.
+    /// Sets the Internet choice, stored as the session network setting. "ask" goes back to the computer's setting
+    /// when that already is "ask" (the default); otherwise it is kept as the session's own choice so it takes effect.
     public static func setInternet(_ mode: String, session: inout Session, home: URL = DataHome.url) {
         switch mode {
-        case "off", "ask": session.network = mode
-        default: session.network = NetworkSettings.mode(home: home) == "default" ? nil : "default"
+        case "off", "web": session.network = mode
+        default: session.network = NetworkSettings.mode(home: home) == "ask" ? nil : "ask"
         }
     }
 

@@ -8,7 +8,7 @@ namespace Mason;
 
 /// <summary>
 /// The live turn on screen (live-runs.md). Each item of a <see cref="CodeLiveTurn"/> gets one row, created once and then
-/// updated in place: thinking as a collapsed "Thinking · 12s" row, text as append-only Markdown (closed blocks are
+/// updated in place: thinking as an open "Thinking · 12s" row, text as append-only Markdown (closed blocks are
 /// frozen, only the open tail is re-parsed), tool and check rows with a spinner, their words and their time. Nothing
 /// here is cleared or rebuilt while the run streams.
 /// </summary>
@@ -16,6 +16,31 @@ public sealed partial class MainWindow
 {
     /// <summary>How often the live views rebuilt a container (should stay 0 while streaming) and how many rows they made.</summary>
     internal static class LiveStats { public static int ThreadRebuilds, RowsCreated, TailRenders, Flushes; }
+
+    /// <summary>The model's thinking, in front: a quiet "Thinking · 12s" / "Thought for 12s" header over the thinking itself,
+    /// open from the start (Codex and Claude show it in the conversation). The header folds it.</summary>
+    static (FrameworkElement View, Action<string, string> Update) ReasoningView()
+    {
+        var chevron = Glyph("", 10);
+        var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
+        var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0) };
+        string latest = "";
+        button.Click += (_, _) =>
+        {
+            bool open = words.Visibility != Visibility.Visible;
+            words.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chevron.Glyph = open ? "" : "";
+            if (open && words.Text != latest) words.Text = latest;
+        };
+        var stack = new StackPanel(); stack.Children.Add(button); stack.Children.Add(words);
+        return (stack, (caption, text) =>
+        {
+            if (label.Text != caption) { label.Text = caption; AutomationProperties.SetName(button, caption + ". Fold or show the thinking"); }
+            latest = text;
+            // Folded thinking is not laid out until it is shown again.
+            if (words.Visibility == Visibility.Visible && words.Text != latest) words.Text = latest;
+        });
+    }
 
     sealed class LiveTurnView(Func<string, FrameworkElement> markdown, Func<Guid, (string Key, Func<FrameworkElement> Build)?>? detail = null, Func<bool>? full = null)
     {
@@ -57,25 +82,8 @@ public sealed partial class MainWindow
 
         (FrameworkElement, Action<CodeLiveView>) Thinking()
         {
-            var chevron = Glyph("", 10);
-            var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
-            var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0), Visibility = Visibility.Collapsed };
-            string shown = ""; string latest = "";
-            button.Click += (_, _) =>
-            {
-                bool open = words.Visibility != Visibility.Visible;
-                words.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chevron.Glyph = open ? "" : "";
-                if (open && shown != latest) { words.Text = latest; shown = latest; }
-            };
-            var stack = new StackPanel(); stack.Children.Add(button); stack.Children.Add(words);
-            return (stack, item =>
-            {
-                if (label.Text != item.Caption) { label.Text = item.Caption; AutomationProperties.SetName(button, item.Caption + ". Show the thinking"); }
-                latest = item.Text;
-                // Reasoning text is only laid out while the row is open.
-                if (words.Visibility == Visibility.Visible && shown != latest) { words.Text = latest; shown = latest; }
-            });
+            var (view, update) = ReasoningView();
+            return (view, item => update(item.Caption, item.Text));
         }
 
         (FrameworkElement, Action<CodeLiveView>) TextRow(int id)
@@ -192,22 +200,11 @@ public sealed partial class MainWindow
         return removed;
     }
 
-    /// <summary>A finished reply's "Thought for 8s" line: folded, opening to the reasoning.</summary>
+    /// <summary>A finished reply's thinking, open like the live row (Chat).</summary>
     static FrameworkElement ThoughtRow(string caption, string reasoning)
     {
-        var chevron = Glyph("", 10);
-        var label = new TextBlock { Text = caption, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-        var button = new Button { Content = Row(chevron, label), Style = Token("MasonWorkedButton") };
-        AutomationProperties.SetName(button, caption + ". Show the thinking");
-        var words = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, Opacity = .75, Margin = new Thickness(18, 2, 0, 0), Visibility = Visibility.Collapsed };
-        button.Click += (_, _) =>
-        {
-            bool open = words.Visibility != Visibility.Visible;
-            if (open && words.Text.Length == 0) words.Text = reasoning;
-            words.Visibility = open ? Visibility.Visible : Visibility.Collapsed; chevron.Glyph = open ? "" : "";
-        };
-        var stack = new StackPanel(); stack.Children.Add(button); stack.Children.Add(words);
-        return stack;
+        var (view, show) = ReasoningView(); show(caption, reasoning);
+        return view;
     }
 
     /// <summary>Runs on the UI thread: directly when already there, otherwise queued.</summary>

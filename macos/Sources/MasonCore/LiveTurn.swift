@@ -235,6 +235,8 @@ public struct LiveTranscript {
         case raw(String)
         /// `Thought for 8s`.
         case thought(Int)
+        /// What the model thought, printed after its `Thought for 8s` line and before the reply.
+        case reasoning(String)
         /// A finished tool or check row, or one still running in the live area.
         case row(LiveItem)
         /// The unfinished last line of the answer, in the live area.
@@ -291,6 +293,8 @@ public struct LiveTranscript {
             case .thinking:
                 guard !item.open else { return out }
                 out.append(.thought(max(1, item.elapsed(now: now))))
+                let thought = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !thought.isEmpty { out.append(.reasoning(Reasoning.keep(thought))) }
             case .tool, .check:
                 guard !item.open else { return out }
                 out.append(.row(item))

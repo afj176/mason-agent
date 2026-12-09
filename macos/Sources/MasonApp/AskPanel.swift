@@ -205,7 +205,7 @@ struct AskRow: View {
     var fill: Color { highlighted ? Brand.accent.opacity(0.08) : Color.clear }
 }
 
-/// The sidebar's `Asks` pill (10 point semibold, accent tint) for a session waiting on an ask.
+/// The sidebar's `Needs you` pill (10 point semibold, accent tint) for a session waiting on an ask.
 struct AsksPill: View {
     var body: some View {
         Text(Asks.pill)

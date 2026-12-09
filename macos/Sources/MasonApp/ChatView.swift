@@ -72,6 +72,7 @@ struct ChatView: View {
                         } else if message.role == "assistant", let calls = message.toolCalls, !calls.isEmpty {
                             // A round of tools shows as compact steps: the host, query or tool, and how it ended.
                             VStack(alignment: .leading, spacing: 4) {
+                                if let thought = message.reasoning, !thought.isEmpty { ThoughtView(text: thought) }
                                 if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)
                                 }
@@ -81,8 +82,11 @@ struct ChatView: View {
                             }
                         } else if message.role == "assistant" {
                             // A table in the answer is laid out as a grid, with a chart of each numeric column, where it
-                            // stands in the text: the same view the reply streamed into.
-                            MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)
+                            // stands in the text: the same view the reply streamed into. Its thinking stays open above it.
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let thought = message.reasoning, !thought.isEmpty { ThoughtView(text: thought) }
+                                MarkdownText(text: message.content).font(.system(size: Size.chat)).lineSpacing(5)
+                            }
                         }
                     }
                     if model.chatRunning {

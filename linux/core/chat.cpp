@@ -1,5 +1,6 @@
 #include "chat.hpp"
 #include "visuals.hpp"
+#include "step_out.hpp"
 
 #include "mcp.hpp"
 #include "shell.hpp"
@@ -498,7 +499,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         thought.state = "completed";
         const int seconds = thinking_from ? static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(*thinking_to - *thinking_from).count()) : 0;
         thought.subject = std::to_string(std::max(1, seconds));
-        thought.result = utf8_length(reply.reasoning) > 20000 ? utf8_prefix(reply.reasoning, 20000) : reply.reasoning;
+        thought.result = ::mason::reasoning::keep(reply.reasoning);
         conversation.steps.push_back(thought);
         thinking_from.reset();
         thinking_to.reset();

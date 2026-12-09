@@ -61,6 +61,8 @@ public:
     sigc::signal<void()> stream_changed;
     /// A short message for the user (a toast).
     sigc::signal<void(const std::string&)> notice;
+    /// A send with no model to run: the window says so in a dialog that leads to Models (model_words::kNoModel).
+    sigc::signal<void()> no_model;
     /// The model asks to show the user a file at a line ("file") or one of the project's pages ("page").
     sigc::signal<void(const std::string& kind, const std::string& path, int line)> present;
 
@@ -227,6 +229,11 @@ public:
     /// A for-you-to-try item the user tried and says looks right.
     void looks_right(const std::string& turn_id, const std::string& item);
     void rename_session(const std::string& id, const std::string& title);
+    /// The session's reasoning level: "" for the server's default, or off, low, medium, high (as /reasoning).
+    void set_session_reasoning(const std::string& level);
+    /// Forks the current checkout, pending edits included, into a sibling Git worktree `PROJECT-NAME` on the branch
+    /// `mason/NAME`, and continues the conversation there in a new session.
+    void fork_into_worktree(const std::string& name);
 
     // ---- comments and milestones ----
     /// Pins a note to a line of a diff. It is sent with the next request. Returns false when it could not be added.

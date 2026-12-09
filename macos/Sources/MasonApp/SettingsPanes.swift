@@ -98,7 +98,7 @@ struct AgentsPane: View {
 struct ToolsPane: View {
     @EnvironmentObject var model: AppModel
     @State private var off: Set<String> = []
-    @State private var internet = "default"
+    @State private var internet = "ask"
     @State private var projectHosts: [String] = []
     @State private var chatHosts: [String] = []
 
@@ -126,9 +126,9 @@ struct ToolsPane: View {
             McpSection()
             Section {
                 Picker("Internet", selection: Binding(get: { internet }, set: { setInternet($0) })) {
-                    Text("Web tools ask; commands have no network").tag("default")
-                    Text("Web tools and commands ask").tag("ask")
-                    Text("Off").tag("off")
+                    ForEach(Array(NetworkSettings.modes.enumerated()), id: \.offset) { index, mode in
+                        Text(NetworkSettings.modeLabels[index]).tag(mode)
+                    }
                 }
                 Text(NetworkSettings.describe(internet)).font(.caption).foregroundStyle(.secondary)
                 if projectHosts.isEmpty && chatHosts.isEmpty {

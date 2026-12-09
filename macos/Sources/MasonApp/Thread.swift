@@ -111,7 +111,7 @@ struct ThreadTurn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             RequestBubble(turn: turn)
-            if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty {
+            if !activities.isEmpty || live || !turn.answer.isEmpty || !turn.changes.isEmpty || !(turn.reasoning ?? "").isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     // While the run goes its items stay open, in order (docs/design/live-runs.md); once it is done the
                     // "Worked …" line folds the ones above the answer.
@@ -119,6 +119,10 @@ struct ThreadTurn: View {
                         LiveTurnView(live: model.live)
                     } else if !activities.isEmpty || !(turn.notes ?? []).isEmpty || (turn.thought ?? 0) > 0 {
                         WorkFold(turn: turn, activities: activities, live: false)
+                    }
+                    // The thinking stays in the conversation, open, above the reply it led to.
+                    if !live, let thought = turn.reasoning, !thought.isEmpty {
+                        ThoughtView(text: thought)
                     }
                     if !live, !turn.answer.isEmpty, !(turn.checks != nil && CheckWords.repeatsCard(turn.answer)) {
                         MarkdownText(text: turn.answer).font(.system(size: Size.chat)).lineSpacing(5)

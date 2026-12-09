@@ -17,6 +17,7 @@
 #include "gpu_lock.hpp"
 #include "test_proof.hpp"
 #include "visuals.hpp"
+#include "step_out.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -101,8 +102,9 @@ const std::vector<ToolSpec>& Agent::tools() {
             {"edit_file", "Replace one exact passage in an existing file. old_text must match exactly once; include enough surrounding lines to make it unique.",
              schema({{"path", path}, {"old_text", {{"type", "string"}}}, {"new_text", {{"type", "string"}}}}, {"path", "old_text", "new_text"})},
             {"write_file", "Create a file, or replace its whole content.", schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
-            {"run_shell", "Run a shell command in the project folder and return its output. No interactive input; 120 second limit.",
-             schema({{"command", {{"type", "string"}}}}, {"command"})},
+            // outside_sandbox and reason are optional and come together (step_out).
+            {"run_shell", std::string("Run a shell command in the project folder and return its output. No interactive input; 120 second limit.") + step_out::kFields,
+             schema({{"command", {{"type", "string"}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
         };
     }();
     return specs;
@@ -115,7 +117,14 @@ std::string system_prompt(const Session& session) {
     return std::string("You are Mason Agent, a coding agent working in a project folder on Linux. Workspace root is '.': write every path relative to it, such as index.html or src/app.py.\n") +
            access_tools::prompt_line(session) + "\n"
            "Use the tools to inspect the project before changing it, and call one tool at a time. Read a file before editing it.\n"
-           "When the level allows changes, make the smallest change that does what was asked, then check your work when a quick check exists. Never change the access level yourself.\n" +
+           "When the level allows changes, make the smallest change that does what was asked, then check your work when a quick check exists. Never change the access level yourself.\n"
+           "Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. "
+           "Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). "
+           "When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first.\n"
+           "Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside a bubblewrap sandbox: only the project is writable, the rest of the system is read-only and credentials are hidden. "
+           "Commands have no network unless the session's internet setting asks; then HTTPS to a public host goes through Mason's relay once the user allows that host. "
+           "Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. "
+           "Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox.\n" +
            (plan ? "At Plan, answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
            "When you are done, reply in plain text with a short summary of what you did and anything the user should verify. "
@@ -354,8 +363,9 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
         list.push_back({"poll_job", "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                         schema({{"id", text}, {"wait_ms", {{"type", "integer"}, {"minimum", 0}, {"maximum", 10000}}}}, {"id", "wait_ms"})});
         list.push_back({"stop_job", "Stop a job and return its output.", schema({{"id", text}}, {"id"})});
-        list.push_back({"run_command", "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit.",
-                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}}, {"program", "arguments", "directory"})});
+        list.push_back({"run_command", std::string("Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit.") + step_out::kFields,
+                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}},
+                               {"program", "arguments", "directory"})});
         list.push_back({"start_terminal", "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                         schema({{"command", text}}, {"command"})});
         list.push_back({"terminal_input", "Send one line to a terminal started with start_terminal. Set eof to true to close its input after the line (use an empty text to only close it).",
@@ -613,6 +623,9 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (read_only) throw Error(access_tools::kPlanCommands);
         std::string command, title, subject;
         const bool background = call.name == "start_job" || call.name == "start_terminal";
+        // run_command's outside_sandbox and reason come together or not at all (step_out).
+        const bool stepping_out = call.name == "run_command" && step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
+        const bool sandboxed = session.permission == Permission::Auto && !stepping_out;
         if (call.name == "run_workflow") {
             const std::string name = text("name").value_or("");
             const std::map<std::string, ProjectWorkflow> known = workflows::load(workspace);
@@ -647,7 +660,12 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             title = (call.name == "start_terminal" ? "Start a terminal for: " : "Start in the background: ") + command;
             subject = command;
         }
-        if (!sandboxed) {
+        if (stepping_out) {
+            if (!allowed({call.name, std::string(step_out::kTitle) + " " + subject, step_out::detail(text("reason").value_or(""), workspace.root()), subject}, session)) {
+                return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
+            }
+            stepped_out_ = true;
+        } else if (!sandboxed) {
             const std::string detail = (call.name == "run_command" ? command + "\n" : std::string()) + "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed." +
                                        (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: 120 seconds.");
             if (!allowed({call.name, title, detail, subject}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
@@ -665,6 +683,11 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         try {
             result = shell::run(command, workspace, sandboxed, 120, cancel, nullptr, -1, through);
             result.output += network_note(heard);
+        } catch (const Error& refused) {
+            record_command_changes(before, workspace, session);
+            // A program the sandbox refuses tells the model the way out.
+            if (sandboxed && call.name == "run_command" && std::string(refused.what()).find("sandbox") != std::string::npos) throw Error(std::string(refused.what()) + " " + step_out::kHint);
+            throw;
         } catch (...) {
             record_command_changes(before, workspace, session);
             throw;
@@ -675,6 +698,8 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             const std::vector<std::string> shown(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
             output += std::string("\n[Files changed by this ") + (call.name == "run_command" ? "command" : "workflow") + ": " + join(shown, ", ") + "]";
         }
+        // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
+        if (sandboxed && call.name == "run_command" && result.exit_code != 0) output = step_out::with_hint(output);
         return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output};
     }
     if (call.name == "poll_job" || call.name == "stop_job" || call.name == "terminal_status" || call.name == "terminal_stop") {
@@ -2154,8 +2179,16 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (read_only) throw Error(access_tools::kPlanCommands);
             const auto command = text("command");
             if (!command) throw Error("run_shell needs a command.");
-            const bool sandboxed = session.permission == Permission::Auto;
-            if (!sandboxed) {
+            // outside_sandbox and reason come together or not at all (step_out): in Auto they ask the user to run this one
+            // command outside the sandbox, the way a reviewed command runs.
+            const bool outside = step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
+            const bool sandboxed = session.permission == Permission::Auto && !outside;
+            if (outside) {
+                if (!allowed({call.name, std::string(step_out::kTitle) + " " + *command, step_out::detail(text("reason").value_or(""), workspace.root()), *command}, session)) {
+                    return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
+                }
+                activity.subject = step_out::receipt(activity.subject);
+            } else if (!sandboxed) {
                 const std::string detail = "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed. Limit: 120 seconds.";
                 if (!allowed({call.name, *command, detail, *command}, session)) {
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
@@ -2170,6 +2203,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             try {
                 result = shell::run(*command, workspace, sandboxed, 120, cancel, nullptr, -1, through);
                 result.output += network_note(heard);
+            } catch (const Error& refused) {
+                record_command_changes(before, workspace, session);
+                // A program the sandbox refuses tells the model the way out.
+                if (sandboxed && std::string(refused.what()).find("sandbox") != std::string::npos) throw Error(std::string(refused.what()) + " " + step_out::kHint);
+                throw;
             } catch (...) {
                 record_command_changes(before, workspace, session);
                 throw;
@@ -2180,6 +2218,8 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 const std::vector<std::string> shown(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
                 output += "\n[Files changed by this command: " + join(shown, ", ") + (changed.size() > 12 ? " and " + std::to_string(changed.size() - 12) + " more" : "") + "]";
             }
+            // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
+            if (sandboxed && result.exit_code != 0) output = step_out::with_hint(output);
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {
@@ -2220,7 +2260,12 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const std::string said = perform_web(call, arguments, session, activity, cancel, state);
             return finish(state, said);
         }
-        if (const auto extra = perform_extra(call, arguments, workspace, session, cancel)) return finish(extra->first, extra->second);
+        stepped_out_ = false;
+        if (const auto extra = perform_extra(call, arguments, workspace, session, cancel)) {
+            // run_command that ran outside the sandbox with the user's OK says so on its step.
+            if (stepped_out_) activity.subject = step_out::receipt(activity.subject);
+            return finish(extra->first, extra->second);
+        }
         if (const auto window = perform_desktop(call, arguments, session, cancel)) return finish(window->first, window->second);
         throw Error("Unknown tool " + call.name + ". Use one of: " + join(offered_names_, ", "));
     } catch (const Cancelled&) {
@@ -2387,7 +2432,8 @@ ModelReply Agent::ask_model(Session& session, const std::vector<ToolSpec>& tools
     stop_thinking();
     if (!trim(reply.reasoning).empty()) {
         const int seconds = thinking_from ? static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(*thinking_to - *thinking_from).count()) : 0;
-        turn.notes.push_back({"thinking", utf8_length(reply.reasoning) > 20000 ? utf8_prefix(reply.reasoning, 20000) : reply.reasoning, session.activities.size(), std::max(1, seconds), ""});
+        // The thinking stays with the reply it led to (trimmed, its last 24,000 characters), shown open above it.
+        turn.notes.push_back({"thinking", ::mason::reasoning::keep(reply.reasoning), session.activities.size(), std::max(1, seconds), ""});
     }
     // Text the model wrote before its tool calls is kept where it was shown, ahead of the steps it led to.
     if (!reply.tool_calls.empty() && !trim(reply.text).empty()) turn.notes.push_back({"text", reply.text, session.activities.size(), 0, ""});

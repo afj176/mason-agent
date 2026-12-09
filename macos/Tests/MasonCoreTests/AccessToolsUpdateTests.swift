@@ -36,7 +36,7 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertEqual(Access.parse("ask before changes"), .level(.ask))
         XCTAssertEqual(Access.parse("Edit files"), .level(.edits))
         XCTAssertEqual(Access.parse("internet off"), .internet("off"))
-        XCTAssertEqual(Access.parse("internet web"), .internet("default"))
+        XCTAssertEqual(Access.parse("internet web"), .internet("web"))
         XCTAssertEqual(Access.parse("internet all"), .internet("ask"))
         XCTAssertEqual(Access.parse("internet"), .show)
         XCTAssertEqual(Access.parse("internet maybe"), .usage)
@@ -45,12 +45,12 @@ final class AccessToolsUpdateTests: XCTestCase {
 
     func testAccessPrintsAndSetsTheSession() throws {
         var (_, current) = try session(.auto)
-        XCTAssertEqual(Access.label(current, home: home), "Auto · Internet asks")
+        XCTAssertEqual(Access.label(current, home: home), "Auto · All ask")
         let shown = Access.command("", session: &current, home: home)
         XCTAssertEqual(shown.split(separator: "\n").map(String.init), [
-            "Auto · Internet asks",
+            "Auto · All ask",
             "  Level     ○ plan   ○ ask   ○ edits   ● auto",
-            "  Internet  ○ off    ● web asks   ○ all ask",
+            "  Internet  ○ off    ○ web asks   ● all ask",
             "  Shell     " + Shell.path,
             "  Review changes when done: on · Also commit after each run: off",
             "/access plan|ask|edits|auto · /access internet off|web|all",
@@ -59,11 +59,11 @@ final class AccessToolsUpdateTests: XCTestCase {
         _ = Access.command("plan", session: &current, home: home)
         XCTAssertEqual(current.permission, .auto)
         XCTAssertTrue(current.askOnly)
-        XCTAssertEqual(Access.label(current, home: home), "Plan · Internet asks")
+        XCTAssertEqual(Access.label(current, home: home), "Plan · All ask")
         _ = Access.command("ask", session: &current, home: home)
         XCTAssertEqual(current.permission, .reviewEdits)
         XCTAssertFalse(current.askOnly)
-        XCTAssertEqual(Access.command("", session: &current, home: home).split(separator: "\n").first, "Ask before changes · Internet asks")
+        XCTAssertEqual(Access.command("", session: &current, home: home).split(separator: "\n").first, "Ask before changes · All ask")
         _ = Access.command("look", session: &current, home: home)
         XCTAssertTrue(current.askOnly)
         XCTAssertEqual(current.permission, .reviewEdits)
@@ -74,18 +74,25 @@ final class AccessToolsUpdateTests: XCTestCase {
         _ = Access.command("internet off", session: &current, home: home)
         XCTAssertEqual(current.network, "off")
         XCTAssertEqual(Access.label(current, home: home), "Edit files · Offline")
-        _ = Access.command("internet all", session: &current, home: home)
-        XCTAssertEqual(current.network, "ask")
         _ = Access.command("internet web", session: &current, home: home)
-        XCTAssertNil(current.network, "web asks is the computer's default, so the session follows it")
-
-        // With the computer set to ask, the session keeps web asks as its own choice so the choice takes effect.
-        _ = try NetworkSettings.command("ask", home: home)
-        XCTAssertEqual(Access.internet(current, home: home).word, "all", "the effective mode is the computer's")
-        _ = Access.command("internet web", session: &current, home: home)
-        XCTAssertEqual(current.network, "default")
+        XCTAssertEqual(current.network, "web")
         XCTAssertEqual(Access.internet(current, home: home).word, "web")
         XCTAssertTrue(NetworkSettings.webAllowed(current, home: home))
+        XCTAssertFalse(NetworkSettings.asks(current, home: home))
+        _ = Access.command("internet all", session: &current, home: home)
+        XCTAssertNil(current.network, "all ask is the computer's default, so the session follows it")
+
+        // With the computer set to web only, the session keeps all ask as its own choice so the choice takes effect.
+        _ = try NetworkSettings.command("web", home: home)
+        XCTAssertEqual(Access.internet(current, home: home).word, "web", "the effective mode is the computer's")
+        _ = Access.command("internet all", session: &current, home: home)
+        XCTAssertEqual(current.network, "ask")
+        XCTAssertEqual(Access.internet(current, home: home).word, "all")
+        XCTAssertTrue(NetworkSettings.asks(current, home: home))
+
+        // A session saved with "default" before 2.19 chose web only, and still does.
+        current.network = "default"
+        XCTAssertEqual(Access.internet(current, home: home).word, "web")
         XCTAssertFalse(NetworkSettings.asks(current, home: home))
 
         // Ask mode from /ask counts as Plan.

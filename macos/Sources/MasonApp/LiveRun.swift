@@ -108,10 +108,10 @@ struct LiveItemView: View, Equatable {
     }
 }
 
-/// `Thinking · 12s` while the model thinks, `Thought for 12s` after; it opens to what the model thought.
+/// `Thinking · 12s` while the model thinks, `Thought for 12s` after; it is open from the start, and the header folds it.
 struct ThinkingRow: View {
     let item: LiveItem
-    @State private var open = false
+    @State private var open = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -132,6 +132,36 @@ struct ThinkingRow: View {
             .disabled(item.text.isEmpty)
             if open, !item.text.isEmpty {
                 Text(item.text)
+                    .font(.system(size: 12)).foregroundStyle(Brand.muted).lineSpacing(3)
+                    .textSelection(.enabled)
+                    .padding(.leading, 15)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// A finished reply's thinking, open above the reply under a quiet `Thought` header (Codex and Claude show it in the
+/// conversation). The header folds it.
+struct ThoughtView: View {
+    let text: String
+    @State private var open = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { open.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
+                    Text(Reasoning.caption)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(Brand.muted)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(open ? "Fold the thinking" : "Show the thinking")
+            if open {
+                Text(text)
                     .font(.system(size: 12)).foregroundStyle(Brand.muted).lineSpacing(3)
                     .textSelection(.enabled)
                     .padding(.leading, 15)

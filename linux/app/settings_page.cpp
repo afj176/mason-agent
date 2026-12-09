@@ -552,19 +552,22 @@ void SettingsPage::refresh() {
     // ---- internet ----
     AdwPreferencesGroup* internet_group = group(content_, "Internet", "Web pages are read over HTTPS from public hosts only. Every new host asks first.");
     {
-        // Three choices: the default (web tools ask, commands have no network), both ask, or off for both.
+        // Three choices, as on Windows: the default (commands and the web tools ask), web only, or off for both.
         GtkWidget* choice = adw_combo_row_new();
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(choice), "Internet access");
-        adw_action_row_set_subtitle(ADW_ACTION_ROW(choice), "Default: web_fetch and web_search ask before each host, in projects and in Chat; sandboxed commands in Auto have no network. "
-                                                            "Ask for both: commands ask too. Off: neither. A session can choose its own with /network.");
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(choice), "Internet for new sessions and Chat");
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(choice), (network_settings::describe(network_mode) + " Sandboxed commands in Auto and web_fetch/web_search. Each session can change its own with /network.").c_str());
         adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(choice), 4);
         GtkStringList* modes = gtk_string_list_new(nullptr);
-        for (const char* name : {"Default", "Ask for both", "Off"}) gtk_string_list_append(modes, name);
+        for (const char* name : network_settings::labels()) gtk_string_list_append(modes, name);
         adw_combo_row_set_model(ADW_COMBO_ROW(choice), G_LIST_MODEL(modes));
         g_object_unref(modes);
-        adw_combo_row_set_selected(ADW_COMBO_ROW(choice), network_mode == "ask" ? 1 : network_mode == "off" ? 2 : 0);
+        guint selected_mode = 0;
+        for (guint i = 0; i < network_settings::modes().size(); i++) {
+            if (network_mode == network_settings::modes()[i]) selected_mode = i;
+        }
+        adw_combo_row_set_selected(ADW_COMBO_ROW(choice), selected_mode);
         auto* chosen = new std::function<void(guint)>([report, home](guint selected) {
-            report([&] { network_settings::command(selected == 1 ? "ask" : selected == 2 ? "off" : "default", home); });
+            report([&] { network_settings::set_computer(home, network_settings::modes()[std::min<guint>(selected, 2)]); });
         });
         g_signal_connect_data(choice, "notify::selected", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer data) {
             const guint selected = adw_combo_row_get_selected(ADW_COMBO_ROW(row));

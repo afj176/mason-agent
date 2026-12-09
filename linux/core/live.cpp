@@ -250,6 +250,7 @@ Turn replay(const mason::Turn& turn, const std::vector<Activity>& activities) {
         item.text = note.text;
         item.state = note.state.empty() ? "completed" : note.state;
         item.closed = true;
+        item.replayed = true;
         item.started = now - std::chrono::seconds(note.seconds);
         item.ended = now;
         shown.add(std::move(item));

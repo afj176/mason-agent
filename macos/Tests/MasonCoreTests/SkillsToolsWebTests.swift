@@ -167,10 +167,17 @@ final class SkillsToolsWebTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: home.appendingPathComponent("network.json"), encoding: .utf8).contains("offline"), "off is stored explicitly")
     }
 
-    func testTheDefaultKeepsCommandsOfflineButOffersTheWebGroup() async throws {
+    func testTheDefaultAsksAndWebOnlyKeepsCommandsOffline() async throws {
         var (store, session) = try session(.auto)
-        XCTAssertEqual(NetworkSettings.mode(session, home: home), "default")
-        XCTAssertFalse(NetworkSettings.asks(session, home: home), "commands in Auto have no network by default")
+        XCTAssertEqual(NetworkSettings.mode(home: home), "ask", "with nothing set, commands in Auto ask before each new site")
+        XCTAssertTrue(NetworkSettings.asks(session, home: home) && NetworkSettings.webAllowed(session, home: home))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("network.json").path))
+
+        _ = try NetworkSettings.sessionCommand("web", session: &session, home: home)
+        XCTAssertEqual(session.network, "web")
+        XCTAssertTrue(try NetworkSettings.sessionCommand("", session: &session, home: home).hasPrefix("This session: Web only: commands in Auto are offline"), "/network web says plainly what it means")
+        XCTAssertEqual(NetworkSettings.mode(session, home: home), "web")
+        XCTAssertFalse(NetworkSettings.asks(session, home: home), "web only leaves commands in Auto offline")
         XCTAssertTrue(NetworkSettings.webAllowed(session, home: home))
         XCTAssertEqual(Agent.webTools(for: session, home: home).map(\.name), ["web_fetch", "web_search"])
         let model = ScriptedModel([ModelReply(text: "Hello.")])
@@ -178,15 +185,20 @@ final class SkillsToolsWebTests: XCTestCase {
         agent.derivesChecks = false
         await agent.run(&session, request: "Hi")
         XCTAssertTrue(model.seen[0][0].content.contains("web for reading a web page"), "the web group is offered")
-        XCTAssertNil(agent.relay(session), "no relay for commands while the setting is unset")
+        XCTAssertNil(agent.relay(session), "no relay for commands with web only")
 
-        _ = try NetworkSettings.command("ask", home: home)
+        _ = try NetworkSettings.sessionCommand("default", session: &session, home: home)
+        XCTAssertNil(session.network, "/network default takes the computer's setting")
         XCTAssertTrue(NetworkSettings.asks(session, home: home) && NetworkSettings.webAllowed(session, home: home), "ask covers both")
         _ = try NetworkSettings.command("off", home: home)
         XCTAssertFalse(NetworkSettings.asks(session, home: home) || NetworkSettings.webAllowed(session, home: home), "off covers both")
+        _ = try NetworkSettings.command("web", home: home)
+        XCTAssertEqual(NetworkSettings.mode(home: home), "web", "the web-only setting is saved and read back")
+        XCTAssertTrue(try String(contentsOf: home.appendingPathComponent("network.json"), encoding: .utf8).contains("web"))
+        XCTAssertTrue(try NetworkSettings.command("", home: home).contains("Web only: commands in Auto are offline; web_fetch/web_search ask"))
         _ = try NetworkSettings.command("default", home: home)
-        XCTAssertEqual(NetworkSettings.mode(home: home), "default")
-        XCTAssertTrue(try NetworkSettings.command("", home: home).contains("Commands in Auto have no network. web_fetch and web_search ask"))
+        XCTAssertEqual(NetworkSettings.mode(home: home), "ask")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("network.json").path), "default removes the setting: back to ask")
     }
 
     // MARK: web hosts and redirects

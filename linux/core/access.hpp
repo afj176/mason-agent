@@ -61,7 +61,7 @@ inline constexpr const char* kNeedsChanges = " needs an access level that can ch
 int changes_index(const Session& session);
 /// The session's effective Internet choice, an index into `internet()`: its own choice, or else the computer's setting.
 int internet_index(const Session& session, const fs::path& home);
-/// What `Session::network` holds for an Internet choice: "off", "" (the default) or "ask".
+/// What `Session::network` holds for an Internet choice: "off", "web" or "ask".
 std::string network_value(int index);
 /// The level and the Internet choice: "Ask before changes · Internet asks", as /access starts.
 std::string label(const Session& session, const fs::path& home);

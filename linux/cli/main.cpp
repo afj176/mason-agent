@@ -41,6 +41,7 @@
 #include "updates.hpp"
 #include "chat.hpp"
 #include "abilities.hpp"
+#include "step_out.hpp"
 #include "scenes.hpp"
 #include "terminal.hpp"
 #include "live.hpp"
@@ -67,7 +68,7 @@ const char* const kSpinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦",
 std::string label_of(const std::string& tool) { return replace_all(tool, "_", " "); }
 
 /// What a request prints while it runs (docs/design/live-runs.md): answer text goes into scrollback line by line as it
-/// arrives; thinking is the status `Thinking 8s`, then one dim line `Thought for 8s`; a tool row shows above the status
+/// arrives; thinking is the status `Thinking 8s`, then a dim `Thought for 8s` over the thinking itself; a tool row shows above the status
 /// line from the moment its call starts and is replaced by its ✓ / ✗ line when it ends. Used on the terminal loop only.
 class LivePrinter {
 public:
@@ -136,6 +137,8 @@ private:
                     if (!item.closed) break;
                     printed_.insert(item.id);
                     term::line(paint(term::dim, "  Thought for " + live::elapsed(std::max(1, item.seconds()))));
+                    // The thinking itself, dim, before the reply it led to (as Codex and Claude show it).
+                    for (const std::string& thought : split(::mason::reasoning::keep(item.text), '\n')) term::line(paint(term::dim, "    " + thought));
                     break;
                 case live::ItemKind::Text:
                     if (!item.closed || item.id != streaming_) break;
@@ -400,6 +403,8 @@ public:
             }
             std::thread([] { llama::check(data_home(), false, std::time(nullptr)); }).detach();
         }
+        // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
+        if (endpoint && !picked_.empty()) term::line("  " + paint(term::dim, picked_));
         if (!endpoint) first_run();
         announce_background();
         while (true) {
@@ -728,7 +733,7 @@ private:
 
     void send(const std::string& input) {
         if (!endpoint) {
-            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " /models list shows the ones on this computer; /models setup finds one to download."));
+            term::line(paint(term::yellow, std::string("  ") + model_words::kNoModelTitle + ". " + model_words::kNoModel) + paint(term::dim, " /models list shows the ones on this computer; /models setup finds one to download."));
             return;
         }
         if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {
@@ -1852,15 +1857,25 @@ private:
         if (number >= 1 && static_cast<size_t>(number) <= std::min<size_t>(candidates.size(), 9) && std::to_string(number) == answer) start(candidates[static_cast<size_t>(number) - 1].model);
     }
 
-    /// A model that is already answering: the one used last, else the first local server found.
+    /// A model that is already answering: the one used last, else the first local server found. Which one, and why, is
+    /// said under the banner, the same words as the app.
     void find_running_model() {
         if (const auto last = Preferences::load().last_endpoint) {
             const auto listed = OpenAIClient::models(last->url);
-            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) { endpoint = *last; endpoint_name = last->model; return; }
+            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) {
+                endpoint = *last;
+                endpoint_name = last->model;
+                picked_ = model_words::picked(endpoint_name, model_words::kPickRecent);
+                return;
+            }
         }
         const std::vector<RunningServer> servers = detect_servers();
-        if (!servers.empty()) use(servers[0].endpoint, servers[0].endpoint.model + " (" + servers[0].name + ")");
+        if (!servers.empty()) {
+            use(servers[0].endpoint, servers[0].endpoint.model + " (" + servers[0].name + ")");
+            picked_ = model_words::picked(endpoint_name, model_words::kPickRunning);
+        }
     }
+    std::string picked_;
 
     void choose_model(const std::string& rest) {
         const auto servers = busy<std::vector<RunningServer>>("Looking for running model servers", [](const auto&, const CancelToken&) { return detect_servers(); });
@@ -3207,7 +3222,7 @@ private:
 
     void send(const std::string& text) {
         if (!endpoint) {
-            term::line(paint(term::yellow, "  No model is running.") + paint(term::dim, " Start one with mason, then /models; or /model lists running servers."));
+            term::line(paint(term::yellow, std::string("  ") + model_words::kNoModelTitle + ". " + model_words::kNoModel) + paint(term::dim, " Start one with mason, then /models; or /model lists running servers."));
             return;
         }
         if (!answered_lately(*endpoint) && !OpenAIClient::models(endpoint->url)) {

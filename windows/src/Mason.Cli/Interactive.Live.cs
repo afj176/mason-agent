@@ -2,8 +2,8 @@ using Mason.Code;
 
 /// <summary>
 /// Prints a live turn into scrollback as it happens (live-runs.md): answer text line by line with the same Markdown
-/// styling, holding back only an unfinished line, an open code fence or an open table; "Thought for 8s" once thinking
-/// ends; tool and check rows as ✓ / ✗ lines when they finish. The row that is still working lives on the status line.
+/// styling, holding back only an unfinished line, an open code fence or an open table; "Thought for 8s" and the thinking
+/// itself, dim, once thinking ends; tool and check rows as ✓ / ✗ lines when they finish. The row that is still working lives on the status line.
 /// When output is not a terminal, text goes straight through as it arrives.
 /// </summary>
 internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Action<CodeActivity>? details = null)
@@ -28,7 +28,10 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                     closed.Add(item.Id); break;
                 case CodeLiveKind.Thinking:
                     if (!done) return;
+                    // The thinking itself is printed, dim, above the reply it led to (Codex and Claude show it too).
                     Term.Line(Term.Paint(Term.Dim, "  Thought for " + CodeLiveTurn.Elapsed(Math.Max(1, item.Seconds))));
+                    if (CodeReasoning.Keep(item.Text) is { Length: > 0 } thought)
+                        foreach (var line in thought.Split('\n')) Term.Line(Term.Paint(Term.Dim, "    " + line.TrimEnd('\r')));
                     closed.Add(item.Id); break;
                 case CodeLiveKind.Text:
                     var text = item.Text; int from = printed.GetValueOrDefault(item.Id);

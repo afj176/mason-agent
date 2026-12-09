@@ -23,6 +23,8 @@ struct Item {
     Clock::time_point started = Clock::now(), ended = {};
     /// Thinking and Text: no more words join it.
     bool closed = false;
+    /// Drawn again from a finished reply, not streamed: finished thinking is headed "Thought" (reasoning::kCaption).
+    bool replayed = false;
     /// Tool: the model call it came from and its index in that reply, while the call is still being written.
     int step = 0, call_index = -1;
     size_t bytes = 0, lines = 0;

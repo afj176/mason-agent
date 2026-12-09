@@ -430,6 +430,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 turn.Text = prematureCompletion ? "Build completion was rejected because this request has no delivery evidence yet." :
                     action.Tool == null && acceptance != null ? "Checking the requested features." : action.Message;
                 turn.PerformanceSummary = action.PerformanceSummary;
+                turn.Reasoning = CodeReasoning.Keep(action.ReasoningContent);
                 session.Turns.Add(turn);
                 session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = action.Message, tool = action.Tool == null ? null : new { name = action.Tool, arguments = action.Arguments } }, CodeProtocol.ModelJson)) { ReasoningContent=action.ReasoningContent });
                 Save();
@@ -1443,20 +1444,29 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 catch { if (created && change.AfterHash.Length == 0) session.Changes.Remove(change); throw; }
             case "run_shell":
             case "run_command":
-                if (tool == "run_shell") CodeProtocol.Exact(a, "command", "directory");
-                else CodeProtocol.Exact(a, "executable", "arguments", "directory");
+            {
+                // outside_sandbox and reason come together or not at all (CodeStepOut): in Auto they ask the user to run this
+                // one command outside the sandbox, the way a reviewed command runs.
+                bool stepOutAsked = a.ValueKind == JsonValueKind.Object && (a.TryGetProperty("outside_sandbox", out _) || a.TryGetProperty("reason", out _));
+                string[] commandFields = tool == "run_shell" ? ["command", "directory"] : ["executable", "arguments", "directory"];
+                CodeProtocol.Exact(a, stepOutAsked ? [.. commandFields, "outside_sandbox", "reason"] : commandFields);
+                bool outside = stepOutAsked && CodeStepOut.Wanted(a, session.Permission);
+                bool sandboxed = session.Permission == CodePermission.Auto && !outside;
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, call request_access with the reason.");
                 var directory = scope.Resolve(S(a, "directory"), true);
-                if (tool == "run_shell" && session.Permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } unavailable)
-                    throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run.");
+                if (tool == "run_shell" && sandboxed && CodeShells.Unavailable(session) is { } unavailable)
+                    throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run. " + CodeStepOut.Hint);
                 var shellCommand = tool == "run_shell" ? CodeShells.Command(session, S(a, "command")) : null;
                 var executable = shellCommand?.Executable ?? CodeCommand.ResolveExecutable(S(a, "executable"), scope.Root);
                 var arguments = shellCommand?.Arguments ?? a.GetProperty("arguments").EnumerateArray().Select(p => p.GetString() ?? throw new ArgumentException("Command arguments must be strings.")).ToArray();
                 if (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000) throw new ArgumentException("Command arguments exceed the resource bound.");
-                activity.Authorization = session.Permission == CodePermission.Auto ? "Auto · Windows LPAC workspace sandbox · "+(session.Network==CodeNetworkMode.Ask?"network asks per destination":"network offline") : "Review required";
-                if (session.Permission != CodePermission.Auto) await Review(new(tool, CodeCommand.CommandLine(executable, arguments), "Working directory: " + directory + "\n\nRuns with your Windows account and inherited environment. Workspace file restrictions do not isolate this command. Deadline: 120 seconds. Interactive input is unavailable."){Subject=tool=="run_shell"?S(a,"command").Trim():CodeCommand.CommandLine(executable, arguments)});
+                activity.Authorization = sandboxed ? "Auto · Windows LPAC workspace sandbox · "+(session.Network==CodeNetworkMode.Ask?"network asks per destination":"network offline") : "Review required";
+                var commandSubject = tool=="run_shell"?S(a,"command").Trim():CodeCommand.CommandLine(executable, arguments);
+                if (outside) await Review(new(tool, CodeStepOut.Title + " " + CodeCommand.CommandLine(executable, arguments), CodeStepOut.Detail(S(a, "reason"), directory)){Subject=commandSubject});
+                else if (!sandboxed) await Review(new(tool, CodeCommand.CommandLine(executable, arguments), "Working directory: " + directory + "\n\nRuns with your Windows account and inherited environment. Workspace file restrictions do not isolate this command. Deadline: 120 seconds. Interactive input is unavailable."){Subject=commandSubject});
+                if (outside) activity.Authorization = CodeStepOut.Receipt(activity.Authorization);
                 ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); Changed();
-                if (session.Permission == CodePermission.Auto) { session.Detail = "Preparing isolated Auto command · workspace writes only"; Changed(); }
+                if (sandboxed) { session.Detail = "Preparing isolated Auto command · workspace writes only"; Changed(); }
                 var context=SynchronizationContext.Current;
                 async Task<bool> NetworkApproval(string host,CancellationToken token)
                 {
@@ -1473,11 +1483,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     context.Post(async _=>{try{completion.TrySetResult(await Ask());}catch(Exception error){completion.TrySetException(error);}},null);
                     return await completion.Task.WaitAsync(token);
                 }
-                var networking=session.Permission==CodePermission.Auto&&CodeNetworkSettings.CommandsAsk(session.Network)?new CodeNetworkAccess(NetworkApproval):null;
-                var command = await CodeCommand.Run(executable, arguments, directory, ct, session.Permission == CodePermission.Auto ? scope.Root : null,networking);
+                var networking=sandboxed&&CodeNetworkSettings.CommandsAsk(session.Network)?new CodeNetworkAccess(NetworkApproval):null;
+                CodeCommandResult command;
+                try { command = await CodeCommand.Run(executable, arguments, directory, ct, sandboxed ? scope.Root : null,networking); }
+                catch (UnauthorizedAccessException refused) when (sandboxed) { throw new UnauthorizedAccessException(refused.Message + " " + CodeStepOut.Hint, refused); }
                 if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                // Clipped output is still output: only the exit code says whether the command failed.
-                return new(JsonSerializer.Serialize(command), Failed: command.ExitCode != 0,RuntimeFailure:command.Failure);
+                // Clipped output is still output: only the exit code says whether the command failed. A sandboxed failure
+                // tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
+                var said = JsonSerializer.Serialize(command);
+                if (sandboxed && command.ExitCode != 0) said = CodeStepOut.WithHint(said);
+                return new(said, Failed: command.ExitCode != 0,RuntimeFailure:command.Failure);
+            }
             default: throw new ArgumentException("Unsupported coding tool: " + tool);
         }
         // What the language's server says about a file this request just wrote. A server is not sandboxed here, so

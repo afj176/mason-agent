@@ -64,7 +64,7 @@ if(args.Length==2 && args[0]=="--cli-command-checks"){
 }
 if(args.Length==2 && args[0]=="--asks-checks"){
     var asksRoot=Path.GetFullPath(args[1]);Directory.CreateDirectory(asksRoot);Action<bool,string> asksCheck=(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);};
-    ThreadFirstChecks.Run(asksRoot,asksCheck);await AsksChecks.Run(asksRoot,asksCheck);await AccessToolsUpdateChecks.Run(asksRoot,asksCheck);return;
+    ThreadFirstChecks.Run(asksRoot,asksCheck);await AsksChecks.Run(asksRoot,asksCheck);await AccessToolsUpdateChecks.Run(asksRoot,asksCheck);await StepOutChecks.Run(asksRoot,asksCheck);return;
 }
 if(args.Length==2 && args[0]=="--access-tools-checks"){
     await AccessToolsUpdateChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
@@ -579,6 +579,7 @@ try
     CheckWordsChecks.Run(Check);
     ThreadFirstChecks.Run(root, Check);
     await AsksChecks.Run(root, Check);
+    await StepOutChecks.Run(root, Check);
     await TestProofChecks.Run(root, Check);
     ModelAbilityChecks.Run(root, Check);
     ModelsPageChecks.Run(root, Check);
