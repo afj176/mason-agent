@@ -218,7 +218,7 @@ final class AppModel: ObservableObject {
                 selection = shown.id
             }
             Task { @MainActor [weak self] in
-                let all = await Task.detached(priority: .userInitiated) { opened.sessions }.value
+                let all: [Session] = await Task.detached(priority: .userInitiated) { () -> [Session] in opened.sessions }.value
                 guard let self else { return }
                 let current = Dictionary(self.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 let read = Set(all.map(\.id))
