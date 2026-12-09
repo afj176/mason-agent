@@ -228,7 +228,7 @@ public sealed partial class MainWindow
         // asks.md §4: a session waiting on a question or on access shows an Asks pill instead of the review dot.
         else if (session.Ask != null)
         {
-            var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Asks", Style = Token("MasonAsksPillText") } };
+            var pill = new Border { Style = Token("MasonAsksPill"), Child = new TextBlock { Text = "Needs you", Style = Token("MasonAsksPillText") } };
             Grid.SetColumn(pill, 1); line.Children.Add(pill); meaning = session.Ask.Kind == CodeAsk.AccessKind ? "asking for access" : "asking you a question";
         }
         else if (review)

@@ -129,13 +129,17 @@ internal static class SkillsToolsWebChecks
         {
             var fresh = new CodeSession { Workspace = project, Mode = "build", Permission = CodePermission.Auto };
             services.Enable("web", fresh);
-            check(CodeNetworkSettings.Computer(Directory.CreateDirectory(Path.Combine(area, "unset")).FullName) == CodeNetworkMode.Default && fresh.Network == CodeNetworkMode.Default &&
-                  !CodeNetworkSettings.CommandsAsk(fresh.Network) && services.Enabled.IsSupersetOf(["web_fetch", "web_search"]),
-                "The default leaves commands in Auto offline and still offers the web group");
+            var unset = Directory.CreateDirectory(Path.Combine(area, "unset")).FullName;
+            check(CodeNetworkSettings.Computer(unset) == CodeNetworkMode.Ask && CodeNetworkSettings.CommandsAsk(CodeNetworkSettings.Computer(unset)),
+                "With nothing set, commands in Auto ask before each new site, so a package restore asks instead of failing");
+            check(fresh.Network == CodeNetworkMode.Default && !CodeNetworkSettings.CommandsAsk(fresh.Network) && services.Enabled.IsSupersetOf(["web_fetch", "web_search"]),
+                "Web only leaves commands in Auto offline and still offers the web group");
             check(CodeNetworkSettings.CommandsAsk(CodeNetworkMode.Ask) && !CodeNetworkSettings.CommandsAsk(CodeNetworkMode.Off) && !CodeNetworkSettings.WebOffered(CodeNetworkMode.Off),
                 "ask lets commands and the web tools ask; off gives neither");
+            CodeNetworkSettings.SessionCommand("web", fresh, profile);
+            check(fresh.Network == CodeNetworkMode.Default && CodeNetworkSettings.SessionCommand("", fresh, profile).StartsWith("This session: Web only: commands in Auto are offline"), "/network web says plainly what it means");
             CodeNetworkSettings.SessionCommand("default", fresh, profile);
-            check(fresh.Network == CodeNetworkMode.Default && CodeNetworkSettings.SessionCommand("", fresh, profile).StartsWith("This session: Default: commands in Auto are offline"), "/network default says plainly what it means");
+            check(fresh.Network == CodeNetworkSettings.Computer(profile), "/network default takes the computer's setting");
         }
         // A session saved before the web tools wrote Offline (0) only because it was the one default: it reads as Default.
         var legacyRoot = Path.Combine(area, "store-legacy"); Guid legacyId;
@@ -171,11 +175,13 @@ internal static class SkillsToolsWebChecks
             app.State.Conversations.Remove(fromApp); app.Save();
             using (var after = new ChatLibrary(shared)) check(after.State.Conversations.Select(c => c.Id).SequenceEqual([fromCli.Id]), "Deleting one conversation leaves the other writer's alone");
         }
-        using (var store = new CodeStore(Path.Combine(area, "store-default"), profile)) check(store.New(project).Network == CodeNetworkMode.Default, "With nothing set, a new session gets the default");
+        using (var store = new CodeStore(Path.Combine(area, "store-default"), profile)) check(store.New(project).Network == CodeNetworkMode.Ask, "With nothing set, a new session lets commands ask for the internet");
         CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Off);
         check(ChatTools.Offered(profile, new ChatToolSwitches()).All(t => !t.StartsWith("web_", StringComparison.Ordinal)), "When the computer's setting is off, Chat has no web tools");
         using (var store = new CodeStore(Path.Combine(area, "store-offline"), profile)) check(store.New(project).Network == CodeNetworkMode.Off, "A new session starts with the computer's setting");
         CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Default);
+        check(CodeNetworkSettings.Computer(profile) == CodeNetworkMode.Default, "The web-only setting is saved and read back");
+        CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Ask);
         check(!File.Exists(Path.Combine(profile, "network.json")) && ChatTools.Offered(profile, new ChatToolSwitches()).Contains("web_fetch") && !ChatTools.Offered(profile, new ChatToolSwitches { Web = false }).Contains("web_fetch"), "Chat offers the web per conversation when the computer allows it");
 
         // ── Web hosts and redirects ───────────────────────────────────────────────────────────────────

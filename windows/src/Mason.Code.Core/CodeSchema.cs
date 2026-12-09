@@ -82,8 +82,8 @@ public static class CodeSchema
         "replace_file"=>"Rewrite an EXISTING file with complete working content. Supply expected_sha256 from the most recent read_file. Stale hashes are rejected; existing BOM and line-ending style are preserved.",
         "edit_file"=>"Replace exactly one unique old_text occurrence in an existing file. Requires the current read_file byte hash. Re-read after stale/ambiguous failures; do not retry identical rejected edits.",
         "apply_edits"=>"Supply an array of 1–32 {old_text,new_text} replacements against one current read_file byte hash. All edits validate before any write.",
-        "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host.",
-        "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed.",
+        "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host."+CodeStepOut.Fields,
+        "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
         "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
         "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
@@ -127,8 +127,16 @@ public static class CodeSchema
         object content = compactNewFile ? new { type = "string", maxLength = 2400 } : Text();
         tools.Add(Tool("create_file", Fields(("path", newPath), ("content", content))));
         tools.Add(Tool("replace_file", Fields(("path", Text()), ("expected_sha256", hash), ("content", Text()))));
-        tools.Add(Tool("run_command", Fields(("executable", Text()), ("arguments", new { type = "array", items = Text(), maxItems = 40 }), ("directory", existingDirectory))));
-        tools.Add(Tool("run_shell", Fields(("command", Text()), ("directory", existingDirectory))));
+        // outside_sandbox and reason are optional and come together (CodeStepOut).
+        object StepOut(params (string Key, object Value)[] fields)
+        {
+            var properties = fields.ToDictionary(f => f.Key, f => f.Value);
+            properties["outside_sandbox"] = new { type = "boolean" };
+            properties["reason"] = new { type = "string", maxLength = CodeStepOut.ReasonLimit };
+            return new { type = "object", properties, required = fields.Select(f => f.Key).ToArray(), additionalProperties = false };
+        }
+        tools.Add(Tool("run_command", StepOut(("executable", Text()), ("arguments", new { type = "array", items = Text(), maxItems = 40 }), ("directory", existingDirectory))));
+        tools.Add(Tool("run_shell", StepOut(("command", Text()), ("directory", existingDirectory))));
         tools.Add(Tool("open_preview", Fields(("url", Text()))));
         tools.Add(Tool("verify_acceptance", Fields()));
         tools.Add(Tool("check_page", Fields(("path", Text()), ("steps_json", Text()))));
