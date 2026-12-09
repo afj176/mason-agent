@@ -117,7 +117,7 @@ public struct RunEnding: Codable, Equatable {
     }
 
     /// Every code, in the order of the table.
-    public static let codes = ["done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped", "model_unavailable", "failed"]
+    public static let codes = ["done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "blocked", "stopped", "model_unavailable", "failed"]
 
     /// The one table of endings: glyph, tone, headline and cause for a code, or nil for an unknown one (an older
     /// session), which then shows as its state did before.
@@ -130,6 +130,7 @@ public struct RunEnding: Codable, Equatable {
         case "model_stuck": return Style(glyph: "⊘", tone: .warning, headline: "Model stuck", cause: "model")
         case "step_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the step limit", cause: "Mason limit")
         case "time_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the time limit", cause: "Mason limit")
+        case "model_dropped": return Style(glyph: "⏸", tone: .warning, headline: "Paused: the model server dropped", cause: "model server")
         case "blocked": return Style(glyph: "⊘", tone: .warning, headline: "Blocked by checks", cause: "project")
         case "stopped": return Style(glyph: "■", tone: .neutral, headline: "Stopped by you", cause: "you")
         case "model_unavailable": return Style(glyph: "✗", tone: .danger, headline: "Model unavailable", cause: "model server")
@@ -147,12 +148,13 @@ public struct RunEnding: Codable, Equatable {
         case "model_loop": return RepeatStop.origin + " Send another message to continue, or " + larger
         case "model_stuck": return RepeatStop.origin + " Try rephrasing, or " + larger
         case "step_limit", "time_limit": return terminal ? "/continue goes on from here with a fresh budget, or send another message." : "Continue goes on from here with a fresh budget, or send another message."
-        case "model_unavailable": return terminal ? "/continue tries the step again. Start the server again with /models, or choose another with /model." : "Continue tries the step again. Start the server again in Models, or choose another model."
+        case "model_dropped": return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back."
+        case "model_unavailable": return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model."
         default: return nil
         }
     }
     /// The endings that get a card at the end of their request in the app.
-    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_unavailable", "blocked"]
+    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable", "blocked"]
     /// "1 file kept", "3 files kept".
     public static func keptText(_ count: Int) -> String { "\(count) file\(count == 1 ? "" : "s") kept" }
 }

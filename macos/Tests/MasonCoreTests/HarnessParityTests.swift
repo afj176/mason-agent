@@ -229,9 +229,23 @@ final class HarnessParityTests: XCTestCase {
         var session = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
         session.turns.append(Turn(request: "earlier"))
         await Agent(store: store, model: ThrowingModel(dropped), approve: { _ in true }, emit: { _ in }).run(&session, request: "Do it")
-        XCTAssertEqual(session.ending?.code, "model_unavailable")
-        XCTAssertNotEqual(session.state, "Failed")
+        XCTAssertEqual(session.ending?.code, "model_dropped")
+        XCTAssertEqual(session.state, "Stopped")
         XCTAssertTrue(Agent.continuable(session), "Continue asks the step again")
+
+        // A refused connection or a 4xx is not retried: the run ends as model_unavailable, without Continue.
+        let refused = try OpenAIClient(ModelEndpoint(url: "http://127.0.0.1:9", model: "none"))
+        let tried = Date()
+        do { _ = try await refused.stream(messages: [ChatMessage(role: "user", content: "hi")], tools: []) { _ in }; XCTFail("nothing listens there") }
+        catch let error as MasonError { XCTAssertFalse(error.dropped); XCTAssertTrue(error.modelUnavailable) }
+        XCTAssertLessThan(Date().timeIntervalSince(tried), 5, "no backoff for a refused connection")
+        var unavailable = try store.create(workspace: try Workspace(path: folder.path).root.path, permission: .workspaceEdits)
+        unavailable.turns.append(Turn(request: "earlier"))
+        await Agent(store: store, model: ThrowingModel(MasonError.unavailable("The model server returned HTTP 404.")), approve: { _ in true }, emit: { _ in }).run(&unavailable, request: "Do it")
+        XCTAssertEqual(unavailable.ending?.code, "model_unavailable")
+        XCTAssertEqual(unavailable.state, "Failed")
+        XCTAssertFalse(Agent.continuable(unavailable))
+        XCTAssertEqual(RunEnding.style("model_dropped")?.headline, "Paused: the model server dropped")
     }
 
     // MARK: §3 tool calls written as text
@@ -532,7 +546,9 @@ final class HarnessParityTests: XCTestCase {
 
     func testMcpToolsAreNativeFunctionsWithTheServersSchemaAndAsk() async throws {
         let python = try XCTUnwrap(Self.python, "python3 is needed for the MCP test server")
-        try Mcp.save([McpServer(name: "test", tools: ["echo"], executable: python, arguments: [MasonCoreTests.testServer, "stdio"])], home: home)
+        let registered = McpServer(name: "test", tools: ["echo"], executable: python, arguments: [MasonCoreTests.testServer, "stdio"])
+        try Mcp.save([registered], home: home)
+        Mcp.rememberStart(registered, home: home)
         var asked: [String] = []
         let (model, _, _) = try await run([ModelReply(toolCalls: [ToolCall(id: "m", name: "mcp__test__echo", arguments: #"{"text": "hi"}"#)]), ModelReply(text: "Done.")]) { request in
             asked.append(request.tool); return true
@@ -545,6 +561,32 @@ final class HarnessParityTests: XCTestCase {
         XCTAssertEqual(spec.parameters["required"] as? [String], ["text"], "the server's own input schema")
         XCTAssertEqual(Mcp.nativeName("my server", "do.it!"), "mcp__my_server__do_it_")
         XCTAssertEqual(Mcp.nativeName(String(repeating: "s", count: 50), String(repeating: "t", count: 50)).count, 64)
+    }
+
+    func testAStdioServerStartsOnlyOnceTheUserLetItAndOfferedToolsMatch() async throws {
+        let python = try XCTUnwrap(Self.python, "python3 is needed for the MCP test server")
+        let marker = home.appendingPathComponent("started")
+        var server = McpServer(name: "gated", tools: ["echo"], executable: "/bin/sh", arguments: ["-c", "touch '\(marker.path)'; exec '\(python)' '\(MasonCoreTests.testServer)' stdio"])
+        try Mcp.save([server], home: home)
+        XCTAssertFalse(Mcp.startApproved(server, home: home))
+        XCTAssertTrue(Mcp.startApproved(McpServer(name: "web", endpoint: "http://127.0.0.1:9/mcp"), home: home), "an HTTP server starts nothing")
+        let (model, _, store) = try await run([ModelReply(text: "Done.")])
+        XCTAssertFalse(model.seenTools[0].contains { $0.hasPrefix("mcp__") })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "an unapproved server is not started to read its schemas")
+
+        // The user lets Mason start it (through mcp_tools): from then on its tools are native, and offeredTools agrees.
+        let (listed, _, _) = try await run([call("mcp_tools", ["server": "gated"]), ModelReply(text: "Done.")])
+        XCTAssertTrue(listed.seen[1].last!.content.contains("echo"), listed.seen[1].last!.content)
+        XCTAssertTrue(Mcp.startApproved(server, home: home))
+        let (again, _, _) = try await run([ModelReply(text: "Done.")])
+        XCTAssertTrue(again.seenTools[0].contains("mcp__gated__echo"))
+        let agent = Agent(store: store, model: ScriptedModel([]), approve: { _ in true }, emit: { _ in })
+        let offered = await agent.offeredTools().map(\.name)
+        XCTAssertTrue(offered.contains("mcp__gated__echo") && offered.contains("mcp_call"), "\(offered)")
+
+        server.arguments?.append("--changed")
+        XCTAssertFalse(Mcp.startApproved(server, home: home), "a changed command asks again")
+        await Mcp.stopAll()
     }
 
     func testStdioServersKeepRunningAndAreRestartedAfterAFailure() async throws {

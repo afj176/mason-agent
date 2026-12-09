@@ -332,7 +332,7 @@ final class MasonCoreTests: XCTestCase {
     // MARK: run endings
 
     func testEveryEndingCodeHasAStyleAndAnUnknownOneHasNone() {
-        XCTAssertEqual(RunEnding.codes.count, 11)
+        XCTAssertEqual(RunEnding.codes.count, 12)
         for code in RunEnding.codes { XCTAssertNotNil(RunEnding.style(code), code) }
         XCTAssertNil(RunEnding.style("something_else"))
         XCTAssertNil(RunEnding.style(""))

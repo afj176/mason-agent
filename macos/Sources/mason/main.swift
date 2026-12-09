@@ -512,7 +512,7 @@ final class CLI {
         Term.raw(false)
         for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
-        modelAnswered = session.ending?.code != "model_unavailable"
+        modelAnswered = !["model_unavailable", "model_dropped"].contains(session.ending?.code ?? "")
         outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered)
         offerSuggestedNote(turnsBefore: turnsBefore)
     }
@@ -669,7 +669,7 @@ final class CLI {
             // The model looped, not Mason: said calmly, never as a failure.
             say(session.repeatStop?.explanation(kept: ending.kept > 0) ?? session.detail)
             say(RunEnding.hint(ending.code) ?? "")
-        case "model_stuck", "step_limit", "time_limit", "model_unavailable":
+        case "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable":
             say(session.detail)
             say(RunEnding.hint(ending.code) ?? "")
         case "failed", "blocked", "unverified":

@@ -118,7 +118,7 @@ public final class Agent {
     /// Whether a session's latest request paused at its step or time limit and can go on with a fresh budget.
     public static func continuable(_ session: Session) -> Bool {
         // A model server that kept dropping the step pauses too (harness-parity §2): Continue asks it again.
-        ["step_limit", "time_limit", "model_unavailable"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
+        ["step_limit", "time_limit", "model_dropped"].contains(session.ending?.code ?? "") && !session.turns.isEmpty
     }
     /// Whether write_file over an existing file needs its text seen first (§3). Scripted tests written before the rule
     /// turn it off; nothing else does.
@@ -416,7 +416,14 @@ public final class Agent {
     }()
 
     /// The tools for this request: the built-in ones, plus the MCP tools when a server is registered.
-    func offeredTools() -> [ToolSpec] { Mcp.enabled(home: home).isEmpty ? Agent.tools : Agent.tools + Agent.mcpTools }
+    /// Mason's tools and, with MCP servers registered, the mcp_* tools and each allowed tool as a native function: what
+    /// the model is offered. A stdio server is only started for its schemas once the user let Mason start it.
+    func offeredTools() async -> [ToolSpec] {
+        let servers = Mcp.enabled(home: home)
+        guard !servers.isEmpty else { return Agent.tools }
+        let native = await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
+        return Agent.tools + Agent.mcpTools + native.map { Mcp.spec($0.server, $0.tool) }
+    }
 
     /// The project's stack is the user's: a missing toolchain is never a reason to switch languages or frameworks.
     public static let stackInstructions = "Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload, and a SwiftUI app is a Package.swift or Xcode project you can write by hand). When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first."
@@ -712,7 +719,8 @@ public final class Agent {
         let servers = Mcp.enabled(home: home)
         policy = Policies.load(home: home, workspace: workspace.root.path)
         // Each allowed MCP tool is also a native function with the server's own schema (harness-parity §11).
-        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers)
+        // A stdio server is started for its schemas only when the user already let Mason start it (harness-parity §11).
+        let native = servers.isEmpty || helperScope != nil ? [] : await Mcp.nativeTools(servers.filter { Mcp.startApproved($0, home: home) })
         mcpNative = [:]
         for item in native { mcpNative[Mcp.nativeName(item.server.name, item.tool.name)] = item }
         let everything = native.map { Mcp.spec($0.server, $0.tool) } + Agent.tools + Agent.extraTools(session: session, workspace: workspace, semantic: semanticModels != nil, presents: present != nil, home: home)
@@ -1258,7 +1266,7 @@ public final class Agent {
             // Retried with backoff and still dropped: the run pauses with Continue, never ends as failed.
             session.state = "Stopped"
             session.detail = "The model server kept dropping this step (" + error.description + "). Continue asks it again."
-            end("model_unavailable", &session)
+            end("model_dropped", &session)
         } catch {
             session.state = "Failed"; session.detail = (error as? MasonError)?.description ?? error.localizedDescription
             end((error as? MasonError)?.modelUnavailable == true ? "model_unavailable" : "failed", &session)
@@ -1698,6 +1706,7 @@ public final class Agent {
                     if !(await allowed(ApprovalRequest(tool: call.name, title: "Call \(server.name) / \(tool)", detail: server.transport + "\n" + shown, subject: server.name + "/" + tool), session: &session)) {
                         return finish(.denied, "The user declined this MCP call. Do not retry it; ask what they want instead.")
                     }
+                    Mcp.rememberStart(server, home: home)
                     emit(.status("Calling \(server.name) / \(tool)"))
                     return finish(.completed, try await Mcp.request(server, .call(tool: tool, arguments: parsed), home: home))
                 }
@@ -1709,6 +1718,7 @@ public final class Agent {
                     if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: server.transport, subject: server.name + (uri.map { "/" + $0 } ?? "")), session: &session)) {
                         return finish(.denied, "The user declined. Do not retry it; ask what they want instead.")
                     }
+                    Mcp.rememberStart(server, home: home)
                 }
                 let operation: Mcp.Operation = call.name == "mcp_read" ? .read(uri: uri ?? "") : call.name == "mcp_resources" ? .resources(all: false) : .tools(all: false)
                 return finish(.completed, try await Mcp.request(server, operation, home: home))

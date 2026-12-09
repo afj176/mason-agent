@@ -121,6 +121,7 @@ public enum HelperWords {
         case "stopped": return "stopped"
         case "blocked": return "blocked by checks"
         case "model_unavailable": return "model unavailable"
+        case "model_dropped": return "model server dropped"
         default: return "failed"
         }
     }

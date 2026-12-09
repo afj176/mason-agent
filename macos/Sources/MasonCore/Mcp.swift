@@ -132,6 +132,33 @@ public enum Mcp {
         }
     }
 
+    // MARK: starting a program
+
+    /// What a stdio server's approval is tied to: its program and arguments (FNV-1a, as on Linux). A changed command asks again.
+    static func startKey(_ server: McpServer) -> String {
+        var hash: UInt64 = 1469598103934665603
+        for byte in ([server.executable ?? ""] + (server.arguments ?? [])).joined(separator: "\u{1f}").utf8 { hash ^= UInt64(byte); hash = hash &* 1099511628211 }
+        return String(format: "%016llx", hash)
+    }
+    static func startedFile(_ home: URL) -> URL { home.appendingPathComponent("mcp-started.json") }
+
+    /// Whether Mason may start this server by itself, to read its tools' schemas: an HTTP server always; a program once
+    /// the user let Mason start it with this command.
+    public static func startApproved(_ server: McpServer, home: URL) -> Bool {
+        guard server.executable != nil else { return true }
+        let saved = (try? Data(contentsOf: startedFile(home))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        return saved[server.name] == startKey(server)
+    }
+
+    /// Remembers that the user let Mason start this server with this command.
+    public static func rememberStart(_ server: McpServer, home: URL) {
+        guard server.executable != nil else { return }
+        var saved = (try? Data(contentsOf: startedFile(home))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        saved[server.name] = startKey(server)
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: saved, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: startedFile(home), options: .atomic) }
+    }
+
     // MARK: native tools
 
     /// A native tool's name: mcp__<server>__<tool>, with characters a function name cannot hold turned into _.

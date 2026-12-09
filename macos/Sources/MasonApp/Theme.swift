@@ -85,7 +85,7 @@ enum Brand {
         case "question": return "questionmark.circle"
         case "model_loop": return "arrow.triangle.2.circlepath"
         case "model_stuck", "blocked": return "nosign"
-        case "step_limit", "time_limit": return "pause.circle"
+        case "step_limit", "time_limit", "model_dropped": return "pause.circle"
         case "stopped": return "stop.circle"
         case "model_unavailable": return "powerplug"
         default: return "xmark.circle.fill"
