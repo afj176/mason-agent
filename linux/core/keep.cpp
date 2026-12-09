@@ -499,15 +499,16 @@ Outcome commit(const Session& session, const fs::path& home, const Turn& turn) {
     if (chosen.empty()) return outcome;
     const Workspace workspace(session.workspace);
     // A separate index holds HEAD plus Mason's version of each file, so an edit the user made meanwhile (in these files
-    // or any other, staged or not) is never committed. git commit itself runs, so signing and the user's other
-    // settings apply; the repository's hooks and file monitor are not started.
+    // or any other, staged or not) is never committed. git commit itself runs, so the repository's hooks, signing,
+    // identity and the user's other settings apply (sandboxed commands cannot plant .git/hooks); only the file monitor
+    // is not started.
     const fs::path scratch = home / "tmp" / ("commit-" + new_id().substr(0, 12));
     fs::create_directories(scratch);
     struct Cleanup {
         fs::path folder;
         ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
     } cleanup{scratch};
-    std::string script = "set -e\ng() { git -c core.hooksPath=/dev/null -c core.fsmonitor= \"$@\"; }\nexport GIT_INDEX_FILE=" + shell::quote((scratch / "index").string()) +
+    std::string script = "set -e\ng() { git -c core.fsmonitor= \"$@\"; }\nexport GIT_INDEX_FILE=" + shell::quote((scratch / "index").string()) +
                          "\ng read-tree HEAD 2>/dev/null || g read-tree --empty\n";
     std::vector<std::string> paths;
     for (size_t i = 0; i < chosen.size(); i++) {

@@ -113,6 +113,8 @@ public:
     bool unattended = false;
     /// Whether a command line runs a project's tests (pytest, npm test, go test, cargo test, ctest, …).
     static bool runs_tests(const std::string& command);
+    /// Whether the request, or the session's last three, is about a web page: only then is check_page offered (§5).
+    static bool about_a_page(const std::string& request, const Session& session);
     static constexpr const char* kNobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
     static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";

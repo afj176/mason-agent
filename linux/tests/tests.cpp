@@ -9915,6 +9915,19 @@ static void test_agent_loop() {
         CHECK(native.size() == 1 && json::parse(native[0]).contains("tools") && !json::parse(native[0]).contains("temperature") && !json::parse(native[0]).contains("top_p"));
     }
 
+    // §5 check_page is offered only when the request (or one of the last three) is about a page.
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
+        CHECK(Agent::about_a_page("Make the button bigger", session) && Agent::about_a_page("Fix index.html", session) && !Agent::about_a_page("Make add return the sum", session));
+        ScriptedModel model;
+        model.replies = {say("Done.")};
+        Agent(store, model, yes, quiet).run(session, "Make add return the sum");
+        CHECK(!model.seen_tools.empty() && std::find(model.seen_tools[0].begin(), model.seen_tools[0].end(), "check_page") == model.seen_tools[0].end());
+        CHECK(!Agent::about_a_page("Now rename it", session));
+    }
+
     // §6 Never refused for length: a long question, answer, reason or task is taken as it is.
     {
         CHECK(asks::question({{"question", std::string(5000, 'q')}, {"options", {std::string(200, 'a'), "b"}}}).text.size() == 5000);
@@ -9994,6 +10007,9 @@ static void test_agent_loop() {
         ScriptedModel model;
         model.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}),
                          call("run_shell", {{"command", "echo made > made.txt"}}), say("I fixed add so it returns the sum. Also made a file.")};
+        // The repository's own hooks run with the commit: the user's git settings are respected.
+        repo.write(".git/hooks/pre-commit", "#!/bin/sh\ntouch .git/hook-ran\n");
+        fs::permissions(repo.project / ".git/hooks/pre-commit", fs::perms::owner_all);
         // The user edits another file and the same file while Mason works: neither edit is committed.
         model.on_request = [&](size_t number) {
             if (number == 4) {
@@ -10007,6 +10023,7 @@ static void test_agent_loop() {
         const std::string committed = shell::run("git show HEAD:calc.py", workspace, false, 20).output;
         CHECK(trim(subject) == "Fixed add so it returns the sum");
         CHECK(files.find("calc.py") != std::string::npos && files.find("made.txt") != std::string::npos && files.find("other.txt") == std::string::npos);
+        CHECK(fs::exists(repo.project / ".git/hook-ran"));
         CHECK(committed == "def add(a, b):\n    return a + b\n" && repo.read("calc.py").find("the user's line") != std::string::npos && repo.read("other.txt") == "user edit\n");
         keep::File created;
         created.path = "hello.txt";

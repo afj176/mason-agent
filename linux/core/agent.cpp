@@ -994,6 +994,13 @@ void Agent::take_steering(Session& session) {
     store_.save(session);
 }
 
+bool Agent::about_a_page(const std::string& request, const Session& session) {
+    std::string recent = request;
+    for (size_t i = session.turns.size() > 3 ? session.turns.size() - 3 : 0; i < session.turns.size(); i++) recent += "\n" + session.turns[i].request;
+    static const std::regex page(R"re(\.html?\b|\b(web ?pages?|pages?|websites?|sites?|browsers?|css|html|front ?end|landing|dom|canvas|button|layout)\b)re", std::regex::icase);
+    return std::regex_search(recent, page);
+}
+
 bool Agent::runs_tests(const std::string& command) {
     static const std::regex tests(
         R"re(\b(pytest|py\.test|nose2|tox|jest|vitest|mocha|ctest|phpunit|rspec|bats)\b|python3?\s+-m\s+(pytest|unittest)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\b(go|cargo|dotnet|swift|mix|deno|zig|meson|ninja|flutter|dart)\s+test\b|\b(mvn|mvnw|gradle|gradlew)\b.*\btest\b|\bmake\s+(check|test)\b|\bmason-tests\b)re",
@@ -1394,6 +1401,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     if (session.title == "New session") session.title = utf8_length(input) > 55 ? utf8_prefix(input, 55) + "…" : input;
     policy_ = policies::load(store_.home(), workspace->root());
     std::vector<ToolSpec> offered = offered_tools(session, *workspace);
+    // The browser check only when the request is about a page (agent-loop.md §5), so its description is not in every request.
+    if (!about_a_page(input, session)) offered.erase(std::remove_if(offered.begin(), offered.end(), [](const ToolSpec& tool) { return tool.name == "check_page"; }), offered.end());
     // A tool the user's policy switches off is not offered at all.
     if (policy_) {
         offered.erase(std::remove_if(offered.begin(), offered.end(), [&](const ToolSpec& tool) { return std::find(policy_->disabled_tools.begin(), policy_->disabled_tools.end(), tool.name) != policy_->disabled_tools.end(); }),
