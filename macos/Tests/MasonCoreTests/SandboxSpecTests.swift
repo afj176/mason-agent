@@ -184,9 +184,11 @@ final class SandboxSpecTests: XCTestCase {
         let project = base.appendingPathComponent("shop").path
         let cache = base.appendingPathComponent("tool-cache").path
         try SandboxSettings.allowWriting(cache, home: home, workspace: project)
-        XCTAssertEqual(SandboxSettings.project(home: home, workspace: project).writable, [cache])
+        // Kept as the real path (/var is /private/var on a Mac), the spelling the sandbox matches.
+        let real = SandboxPaths.absolute(cache)
+        XCTAssertEqual(SandboxSettings.project(home: home, workspace: project).writable, [real])
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("project-sandbox.json").path), "kept in Mason's data, not in the project")
-        XCTAssertTrue(try SandboxSettings.command("", workspace: project, home: home).contains("Also writable: " + cache))
+        XCTAssertTrue(try SandboxSettings.command("", workspace: project, home: home).contains("Also writable: " + real))
         _ = try SandboxSettings.command("local on", workspace: project, home: home)
         _ = try SandboxSettings.command("pass NPM_TOKEN", workspace: project, home: home)
         _ = try SandboxSettings.command("hide " + base.appendingPathComponent("private").path, workspace: project, home: home)
