@@ -178,7 +178,15 @@ public enum SandboxPaths {
         var expanded = path.trimmingCharacters(in: .whitespaces)
         if expanded == "~" { expanded = NSHomeDirectory() } else if expanded.hasPrefix("~/") { expanded = NSHomeDirectory() + String(expanded.dropFirst()) }
         let standard = URL(fileURLWithPath: expanded).standardizedFileURL.path
-        return FileManager.default.fileExists(atPath: standard) ? realPath(standard) : standard
+        if FileManager.default.fileExists(atPath: standard) { return realPath(standard) }
+        // Not there yet: the nearest folder that is, resolved, so /var/x is still named as /private/var/x.
+        var parent = standard, rest: [String] = []
+        while parent != "/", !FileManager.default.fileExists(atPath: parent) {
+            rest.insert((parent as NSString).lastPathComponent, at: 0)
+            parent = (parent as NSString).deletingLastPathComponent
+        }
+        guard parent != "/" else { return standard }
+        return ([realPath(parent)] + rest).joined(separator: "/")
     }
 
     /// A path for people: the home folder as ~.
@@ -204,8 +212,23 @@ public enum SandboxPaths {
 
     /// The nearest sensible folder to offer for a refused write (§2): never the home folder or a drive root, nor a
     /// single file directly in the home folder (shell start files live there). Nil when none is sensible.
+    /// A path the sandbox reported, as the rest of Mason spells it. The kernel may name a file through the data
+    /// volume's firmlink (/System/Volumes/Data/Users/me/x for /Users/me/x).
+    public static func normalized(_ path: String) -> String {
+        let firmlink = "/System/Volumes/Data"
+        guard path.hasPrefix(firmlink + "/") else { return path }
+        return String(path.dropFirst(firmlink.count))
+    }
+
+    /// `..` and `.` resolved, keeping /private: Foundation's standardizing drops it from /private/var and /private/tmp,
+    /// while the sandbox, the workspace and the roots all use the real path.
+    static func standardized(_ path: String) -> String {
+        let plain = URL(fileURLWithPath: path).standardizedFileURL.path
+        return path.hasPrefix("/private/") && !plain.hasPrefix("/private/") ? "/private" + plain : plain
+    }
+
     public static func folder(for refused: String, workspace: String, data: String = DataHome.url.path, home: String = SandboxPaths.home) -> String? {
-        let path = URL(fileURLWithPath: refused).standardizedFileURL.path
+        let path = standardized(normalized(refused))
         if within(path, workspace) { return nil }
         var isFolder: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isFolder)
@@ -223,7 +246,7 @@ public enum SandboxPaths {
         } else {
             candidate = exists && isFolder.boolValue ? path : (path as NSString).deletingLastPathComponent
         }
-        candidate = URL(fileURLWithPath: candidate).standardizedFileURL.path
+        candidate = standardized(candidate)
         return writableRootAllowed(candidate, data: data, home: home) ? candidate : nil
     }
 }
@@ -269,7 +292,7 @@ public struct SandboxDenial: Equatable {
         let cleaned = message.replacingOccurrences(of: tag, with: "")
         guard let line = cleaned.split(whereSeparator: \.isNewline).first(where: { $0.contains("deny(") }),
               let match = Rx.matches(#"(?:Sandbox:\s*)?([^\s(]+)\(\d+\)\s+deny\(\d+\)\s+(\S+)\s*(.*)$"#, in: String(line)).first, match.count == 4 else { return nil }
-        let target = match[3].trimmingCharacters(in: .whitespaces)
+        let target = SandboxPaths.normalized(match[3].trimmingCharacters(in: .whitespaces))
         if noise.contains(where: { target.contains($0) }) { return nil }
         return SandboxDenial(process: match[1], operation: match[2], target: target)
     }
@@ -296,6 +319,9 @@ final class SandboxLog: @unchecked Sendable {
     private let process = Process()
     private let collected = OutputBuffer(limit: 256 * 1024)
     private var running = false
+    /// Whether the log could be read for this run: the stream was listening, or `log show` answered. When it could
+    /// not, the run's refusals are judged from the command's own output instead (SandboxBlock.find).
+    private(set) var read = false
 
     static var available: Bool {
         #if os(macOS)
@@ -322,6 +348,7 @@ final class SandboxLog: @unchecked Sendable {
             if data.isEmpty { handle.readabilityHandler = nil } else { buffer.append(data) }
         }
         running = (try? process.run()) != nil
+        read = running
     }
 
     /// Stops listening. With `failed`, waits a moment for late reports and returns what the run was refused.
@@ -360,6 +387,7 @@ final class SandboxLog: @unchecked Sendable {
         let deadline = Task { try? await Task.sleep(nanoseconds: 4_000_000_000); if show.isRunning { show.terminate() } }
         await done.wait()
         deadline.cancel()
+        if show.terminationReason == .exit, show.terminationStatus == 0 { read = true }
         if let rest = try? pipe.fileHandleForReading.readToEnd() { buffer.append(rest) }
         return SandboxDenial.parse(ndjson: buffer.snapshot().0, tag: tag)
     }

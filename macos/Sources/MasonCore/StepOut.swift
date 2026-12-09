@@ -84,8 +84,11 @@ public enum SandboxBlock: Equatable {
 
     /// What the sandbox's own refusals say, most useful first: a write (a folder may be offered), the network, a
     /// launch, a hidden read, any other refusal. Nil when there were none.
-    public static func from(_ denials: [SandboxDenial], workspace: String, host: String? = nil, data: String = DataHome.url.path) -> SandboxBlock? {
-        if let write = denials.first(where: { $0.operation.hasPrefix("file-write") || $0.operation == "file-link" }) {
+    /// `output` is the command's own output: of several refused writes, the one it names is the one it stopped on
+    /// (a shell's history file or a tool's own lock may be refused along the way).
+    public static func from(_ denials: [SandboxDenial], workspace: String, host: String? = nil, data: String = DataHome.url.path, output: String = "") -> SandboxBlock? {
+        let writes = denials.filter { $0.operation.hasPrefix("file-write") || $0.operation == "file-link" }
+        if let write = writes.first(where: { !$0.target.isEmpty && output.contains($0.target) }) ?? writes.first {
             let path = write.target
             if SandboxPaths.within(path, workspace) || SandboxPaths.within(path, "/private" + workspace) {
                 return .sandbox(line: "\(write.process) may not change \(path): commands may not change this part of the project")
@@ -126,13 +129,27 @@ public enum SandboxBlock: Equatable {
         if let result, result.logged {
             var host: String?
             if case .internet(let named)? = detect(output, workspace: workspace) { host = named }
-            return from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data)
+            return from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output)
         }
         let fromText = detect(output, workspace: workspace)
         var host: String?
         if case .internet(let named)? = fromText { host = named }
-        if let result, let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data) { return found }
+        if let result, let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output) { return found }
+        // Without the log, a write the output says was not permitted, to a folder that could be allowed, is offered.
+        if case .sandbox? = fromText, let refused = refusedWrite(output, workspace: workspace),
+           let folder = SandboxPaths.folder(for: refused, workspace: workspace, data: data) {
+            return .write(path: refused, folder: folder)
+        }
         return fromText
+    }
+
+    /// The path in an "Operation not permitted" or "Read-only file system" line, outside the project.
+    static func refusedWrite(_ output: String, workspace: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline) where line.contains("Operation not permitted") || line.contains("Read-only file system") {
+            let paths = line.split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "'" || $0 == "\"" || $0 == "‘" || $0 == "’" }).map(String.init).filter { $0.hasPrefix("/") }
+            if let path = paths.first(where: { !SandboxPaths.within($0, workspace) && !SandboxPaths.within($0, "/private" + workspace) }) { return path }
+        }
+        return nil
     }
 
     /// The first host a failure names: a URL's host, or the word after "resolve host".

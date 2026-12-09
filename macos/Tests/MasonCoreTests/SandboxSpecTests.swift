@@ -62,7 +62,24 @@ final class SandboxSpecTests: XCTestCase {
         }
         let visible = line(profile, "(allow file-read* (subpath \"/Users/me/shop\")")
         XCTAssertGreaterThan(visible, denied, "the project and its worktrees stay readable even inside Mason's data folder")
-        XCTAssertTrue(profile.components(separatedBy: "\n")[visible].contains("MasonAgent/language-servers"), "language servers Mason installed still run")
+        let rules = profile.components(separatedBy: "\n")
+        let servers = rules.lastIndex { $0.hasPrefix("(allow file-read*") && $0.contains("MasonAgent/language-servers") } ?? -1
+        let hiddenAgain = rules.lastIndex { $0.hasPrefix("(deny file-read*") && $0.contains("MasonAgent\")") } ?? -1
+        XCTAssertGreaterThan(hiddenAgain, visible, "a root that holds Mason's data (the temp folder, the caches) does not open it again")
+        XCTAssertGreaterThan(servers, hiddenAgain, "language servers Mason installed still run")
+        XCTAssertGreaterThan(rules.lastIndex { $0.hasPrefix("(deny file-write*") && $0.contains("MasonAgent\")") } ?? -1,
+                             line(profile, "(allow file-write* (subpath \"/Users/me/shop\")"), "nor can a command write it through a root")
+
+        // Mason's data inside the temp folder (a writable root) stays hidden; a project inside Mason's data stays open.
+        var nested = policy()
+        nested.data = "/private/var/folders/x/T/data"
+        nested.workspace = "/private/var/folders/x/T/data/worktrees/shop"
+        let inside = SandboxProfile.profile(nested).components(separatedBy: "\n")
+        let lastDeny = inside.lastIndex { $0.hasPrefix("(deny file-read*") && $0.contains("(subpath \"/private/var/folders/x/T/data\")") } ?? -1
+        XCTAssertGreaterThan(lastDeny, inside.firstIndex { $0.hasPrefix("(allow file-read* (subpath \"/private/var/folders/x/T/data/worktrees/shop\")") } ?? Int.max, "the temp root's allowance comes first")
+        let reopened = inside.lastIndex { $0.hasPrefix("(allow file-read*") && $0.contains("(subpath \"/private/var/folders/x/T/data/worktrees/shop\")") } ?? -1
+        XCTAssertGreaterThan(reopened, lastDeny, "the project inside the data folder is let back")
+        XCTAssertFalse(inside.count > reopened && reopened >= 0 && inside[reopened].contains("(subpath \"/private/var/folders/x/T\")"), "the temp folder is not let back whole")
         XCTAssertFalse(profile.contains("(deny file-read* (subpath \"/Users/me\")"), "home reads are open unless the setting blocks them")
 
         var blocked = policy()
@@ -232,6 +249,13 @@ final class SandboxSpecTests: XCTestCase {
         let write = SandboxBlock.find(result([SandboxDenial(process: "touch", operation: "file-write-create", target: tool.path + "/x")]), output: "", workspace: workspace, data: home.path)
         XCTAssertEqual(write, .write(path: tool.path + "/x", folder: tool.path))
         XCTAssertEqual(write?.question(command: "touch x", internetOff: true).choices, ["Allow writing to \(tool.path) for this project", "Run outside the sandbox", "Keep blocked"])
+        // The kernel may name the file through the data volume's firmlink; it is the same folder.
+        let firmlinked = SandboxDenial.parse("Sandbox: touch(812) deny(1) file-write-create /System/Volumes/Data" + tool.path + "/x mason-abc", tag: "mason-abc")
+        XCTAssertEqual(firmlinked?.target, tool.path + "/x")
+        // Without the log, a write the output says was not permitted still offers its folder.
+        let unlogged = SandboxBlock.find(CommandResult(exitCode: 1, output: "touch: \(tool.path)/x: Operation not permitted", truncated: false, timedOut: false),
+                                         output: "touch: \(tool.path)/x: Operation not permitted", workspace: workspace, data: home.path)
+        XCTAssertEqual(unlogged, .write(path: tool.path + "/x", folder: tool.path))
 
         let protected = SandboxBlock.find(result([SandboxDenial(process: "sh", operation: "file-write-create", target: workspace + "/.git/hooks/pre-commit")]), output: "", workspace: workspace, data: home.path)
         XCTAssertEqual(protected?.question(command: "x", internetOff: true).choices, ["Run outside the sandbox", "Keep blocked"], "a protected path is never offered")
@@ -429,7 +453,7 @@ final class SandboxEscapeTests: XCTestCase {
         XCTAssertTrue(blocked.denials.contains { $0.operation.hasPrefix("file-write") && $0.target.hasSuffix("/made") }, "the log names the refused path: \(blocked.denials)")
         let block = SandboxBlock.find(blocked, output: blocked.output, workspace: workspace.root.path, data: data.path)
         let question = try XCTUnwrap(block?.question(command: "touch", internetOff: true))
-        XCTAssertEqual(question.choices.first, SandboxBlock.allowWriting(realPath(outside.path)))
+        XCTAssertEqual(question.choices.first, SandboxBlock.allowWriting(realPath(outside.path)), "\(String(describing: block)) from \(blocked.denials)")
         try SandboxSettings.allowWriting(realPath(outside.path), home: data, workspace: workspace.root.path)
         let again = try await run("touch '\(outside.path)/made'")
         XCTAssertEqual(again.exitCode, 0, "after a yes the folder is writable for the project: " + again.output)

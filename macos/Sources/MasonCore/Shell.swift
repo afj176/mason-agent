@@ -141,16 +141,27 @@ public enum SandboxProfile {
             }
             if !above.isEmpty { lines.append("(allow file-read-metadata " + above.map { "(literal \(quoted($0)))" }.joined(separator: " ") + ")") }
         }
-        var hidden = SandboxPaths.credentials.map { home + "/" + $0 } + policy.unreadable
-        if let data = policy.data { hidden.append(data) }
+        // The sandbox matches resolved paths, so each hidden path is named as given and as its real path
+        // (/var is /private/var on macOS; a linked home or data folder resolves elsewhere).
+        var hidden: [String] = []
+        for path in SandboxPaths.credentials.map({ home + "/" + $0 }) + policy.unreadable + [policy.data].compactMap({ $0 }) {
+            for spelling in [path, realPath(path)] where !hidden.contains(spelling) { hidden.append(spelling) }
+        }
         lines.append("(deny file-read* " + subpaths(hidden) + tag + ")")
-        // The project, its worktrees and writable roots are readable even inside a hidden folder, and so are the
-        // language servers Mason installed.
-        var visible = roots
-        if let data = policy.data { visible.append(data + "/language-servers") }
-        lines.append("(allow file-read* " + subpaths(visible) + ")")
-        // Writes: the roots and the standard devices (§1), then the protected paths inside the project (§3).
+        // The project, its worktrees and writable roots are readable even inside a hidden folder (§4).
+        lines.append("(allow file-read* " + subpaths(roots) + ")")
+        // A root may hold a hidden folder (Mason's data inside the temp folder or the caches): hidden again, last match
+        // wins. Only roots that lie inside a hidden folder, and the language servers Mason installed, are let back.
+        lines.append("(deny file-read* " + subpaths(hidden) + tag + ")")
+        var inside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
+        if let data = policy.data { inside += [data, realPath(data)].map { $0 + "/language-servers" } }
+        if !inside.isEmpty { lines.append("(allow file-read* " + subpaths(inside) + ")") }
+        // Writes: the roots and the standard devices (§1), never a hidden folder inside a root except a root itself,
+        // then the protected paths inside the project (§3).
         lines.append("(allow file-write* " + subpaths(roots) + ")")
+        lines.append("(deny file-write* " + subpaths(hidden) + tag + ")")
+        let writableInside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
+        if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
         let protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
         lines.append("(deny file-write* " + subpaths(protected) + tag + ")")
@@ -303,7 +314,7 @@ public enum Shell {
         try Task.checkCancellation()
         // Clipped output is not a failure: only the exit code (and the time limit) says that.
         return CommandResult(exitCode: process.terminationStatus, output: text + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
-                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log != nil)
+                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log?.read ?? false)
     }
 
     /// The longest a model may ask a command to run, and what it gets when it does not ask (§8).
