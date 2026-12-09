@@ -32,7 +32,7 @@ Reading and editing work on text files up to 2 MiB on every platform; `read_file
 
 ## 8. Commands
 
-`run_shell` takes `command`, `directory` and `timeout_ms` (default 120 s, up to 600 s). Long work goes to background jobs.
+`run_shell` takes `command`, `directory` and `timeout_seconds` (default 120, up to 600; `timeout_ms` is accepted too). Long work goes to background jobs.
 
 ## 9. Compaction
 

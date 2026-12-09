@@ -60,4 +60,4 @@ Starting a sandboxed command costs well under 100 ms on every platform once the 
 
 ## 10. Tests
 
-The same escape list runs on every platform: write outside, delete and rename inside, symlink and hard link out, protected paths, secret reads, environment secrets, Unix sockets and D-Bus (Linux), launching apps (macOS), network off and per-host, local servers, and a denial turning into the right question.
+Every rule holds whatever shell or program runs the command. The file operations (create, edit, delete, rename, copy, make and remove folders, list) are tested through every shell the platform offers to `run_shell`: on Windows cmd, Windows PowerShell, PowerShell 7 and Git Bash when installed; on macOS and Linux sh, bash and zsh (and fish when installed); plus a direct program (Python or Node) on all three. The same escape list runs on every platform: write outside, delete and rename inside, symlink and hard link out, protected paths, secret reads, environment secrets, Unix sockets and D-Bus (Linux), launching apps (macOS), network off and per-host, local servers, and a denial turning into the right question.
