@@ -165,14 +165,16 @@ public sealed class ModelServing : IDisposable
             if (processReason != null) { embed = false; progress?.Invoke(processReason + " Starting it as a separate process."); }
         }
         else if (!ModelAdapters.UsesPython(model)) processReason = "Run GGUF models inside Mason is off.";
+        // Memory is measured, not estimated: the GPU's used memory before the load and after the server answers. The
+        // driver reading (nvidia-smi) runs while the CUDA check does; both finish before the server starts.
+        var beforeReading = gpu ? GpuMiB(ct) : Task.FromResult<(double? Used, double? Free)>(default);
         var cudaLibraries = !gpu || ModelAdapters.UsesPython(model) ? null
             : embed ? CheckEmbeddedCuda(runtime, settings.Python, progress)
             : await CheckCuda(runtime, settings.Python, folder, progress, ct);
         File.WriteAllText(Path.Combine(folder,"launch.json"),System.Text.Json.JsonSerializer.Serialize(new { Runtime=runtime, Host=embed?"embedded":"process", ProcessReason=processReason, Arguments=argv, CudaLibraries=cudaLibraries, Python=settings.Python, SettingsRead=SettingsReadDiagnostics(), AppVersion=typeof(ModelServing).Assembly.GetName().Version?.ToString() },new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));
         ct.ThrowIfCancellationRequested();
         phase(ModelStartupPhase.Loading);
-        // Memory is measured, not estimated: the GPU's used memory before the load and after the server answers.
-        var before = gpu ? await GpuMiB(ct) : default;
+        var before = await beforeReading;
         double? usedBefore = model.Task == "Chat" ? before.Used : null;
         string recordKey = Mason.Code.ModelRecords.Key(model.Path, "", ""); int recordContext = options.ContextTokens;
         IModelHost owner = embed ? EmbeddedLlamaServer.Start(runtime, argv, log, cudaLibraries) : OwnedModelProcess.Start(runtime, argv, log,cudaLibraries);
@@ -204,12 +206,14 @@ public sealed class ModelServing : IDisposable
             running.Add(served);phase(ModelStartupPhase.Ready);
             if(model.Task=="Chat")
             {
-                double? usedAfter = usedBefore != null ? (await GpuMiB(CancellationToken.None)).Used : null;
+                // The after reading and what llama.cpp declares (image input, tool calls, reasoning, trained context) are
+                // asked at the same time.
+                var afterReading = usedBefore != null ? GpuMiB(CancellationToken.None) : null;
+                var declaring = Declare(profile.Endpoint, alias, recordKey);
+                double? usedAfter = afterReading != null ? (await afterReading).Used : null;
                 double? memory = usedBefore is { } used && usedAfter is { } after && after > used ? (after - used) / 1024 : null;
                 Mason.Code.ModelRecords.RecordStart(Store.Root, recordKey, model.Name, recordContext, true, "", memory);
-                // What llama.cpp declares about the loaded model (image input, tool calls, reasoning, trained context).
-                try { using var http = new HttpClient(); if (await Mason.Code.ModelDeclaration.Fetch(http, profile.Endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
-                catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException) { }
+                await declaring;
             }
             return served;
         }
@@ -217,6 +221,11 @@ public sealed class ModelServing : IDisposable
         catch (OperationCanceledException) { owner.Dispose(); throw; }
         catch (ModelLoadException e) { owner.Dispose(); if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw new ModelLoadException(e.Message, log, ModelCompatibility.UnknownArchitecture(Tail(log)) ?? e.Architecture); }
         catch (Exception e) { owner.Dispose(); if(model.Task=="Chat")Mason.Code.ModelRecords.RecordStart(Store.Root,recordKey,model.Name,recordContext,false,FirstLine(e.Message)); throw; }
+    }
+    static async Task Declare(string endpoint, string alias, string recordKey)
+    {
+        try { using var http = new HttpClient(); if (await Mason.Code.ModelDeclaration.Fetch(http, endpoint, alias, CancellationToken.None) is { } declared) Mason.Code.ModelDeclarations.Save(Store.Root, recordKey, declared); }
+        catch (Exception e) when (e is HttpRequestException or IOException or UnauthorizedAccessException or InvalidOperationException or System.Text.Json.JsonException) { }
     }
     /// <summary>The last 16 KiB of a log, read while the server may still be writing it.</summary>
     static string Tail(string log)
@@ -254,7 +263,19 @@ public sealed class ModelServing : IDisposable
         if (devices.Contains("CUDA0")) return libraries;
         throw new ModelCudaUnavailableException("The selected GGUF runtime did not register CUDA0 inside Mason. Devices found: " + (devices.Count == 0 ? "none" : string.Join(", ", devices)) + ".");
     }
+    /// <summary>A passed CUDA device check per runtime file (path, size, write time) and Python, so later starts skip
+    /// the --list-devices run (a few hundred ms each). Failures are not kept: they are checked again.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> cudaChecked = new(StringComparer.OrdinalIgnoreCase);
+    static string RuntimeKey(string runtime, string python) { var file = new FileInfo(runtime); return file.FullName + "|" + file.Length + "|" + file.LastWriteTimeUtc.Ticks + "|" + python; }
     static async Task<string?> CheckCuda(string runtime, string python, string folder, Action<string>? progress, CancellationToken ct)
+    {
+        var key = RuntimeKey(runtime, python);
+        if (cudaChecked.TryGetValue(key, out var known)) return known;
+        var libraries = await CheckCudaNow(runtime, python, folder, progress, ct);
+        cudaChecked[key] = libraries;
+        return libraries;
+    }
+    static async Task<string?> CheckCudaNow(string runtime, string python, string folder, Action<string>? progress, CancellationToken ct)
     {
         progress?.Invoke("Checking whether the selected GGUF runtime can use CUDA…");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);

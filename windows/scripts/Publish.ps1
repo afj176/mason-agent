@@ -45,7 +45,7 @@ try {
 dotnet publish (Join-Path $appRoot 'src/MasonAgent/MasonAgent.csproj') -c Release -p:DebugType=None -r win-x64 --self-contained true -p:Platform=x64 -p:PlaywrightPlatform=win-x64 -p:UseSharedCompilation=false -p:NuGetAudit=false -p:Version=$Version -o $payload -m:1
 if($LASTEXITCODE -ne 0){throw 'App publish failed'}
 $cliOutput=Join-Path $appRoot '.cache/cli-publish'
-dotnet publish (Join-Path $appRoot 'src/Mason.Cli') -c Release -r win-x64 --self-contained true -p:Version=$Version -p:UseSharedCompilation=false -p:NuGetAudit=false -m:1 -o $cliOutput
+dotnet publish (Join-Path $appRoot 'src/Mason.Cli') -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -p:Version=$Version -p:UseSharedCompilation=false -p:NuGetAudit=false -m:1 -o $cliOutput
 if($LASTEXITCODE -ne 0){throw 'Headless CLI publish failed'}
 foreach($name in 'mason.exe','mason.dll','mason.deps.json','mason.runtimeconfig.json'){
     Copy-Item -LiteralPath (Join-Path $cliOutput $name) -Destination $payload

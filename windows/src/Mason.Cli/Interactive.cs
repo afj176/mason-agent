@@ -244,7 +244,10 @@ internal sealed partial class Interactive
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(LocalAiClient.ValidateEndpoint(candidate.Endpoint), "v1/models"));
+            var endpoint = LocalAiClient.ValidateEndpoint(candidate.Endpoint);
+            // A server that is down is known at once from the listener table; dialling a closed port waits about 2 s.
+            if (!LocalAiClient.Listening(endpoint)) return false;
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, "v1/models"));
             if (secret.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
             using var response = await Probe.SendAsync(request);
             if (!response.IsSuccessStatusCode) return false;
