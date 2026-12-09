@@ -41,8 +41,12 @@ public static class CodeApprovalRules
         File.Move(temp, path, true);
     }
 
-    public static void Add(string host, string workspace, CodeApprovalRule rule) =>
-        Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject)).Append(rule));
+    public static void Add(string host, string workspace, CodeApprovalRule rule)
+    {
+        // A rule is kept under the tool's current name, and replaces one saved under an older name for the same tool.
+        rule = rule with { Tool = CodeSchema.Canonical(rule.Tool) };
+        Save(host, workspace, Load(host, workspace).Where(r => !(CodeSchema.Canonical(r.Tool) == rule.Tool && r.Subject == rule.Subject)).Append(rule));
+    }
 
     public static void Remove(string host, string workspace, CodeApprovalRule rule) =>
         Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
@@ -50,7 +54,7 @@ public static class CodeApprovalRules
     /// <summary>The rule that decides this request, deny first, or null when the user must be asked.</summary>
     public static CodeApprovalRule? Match(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject)
     {
-        bool Applies(CodeApprovalRule r) => (r.Tool == tool || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
+        bool Applies(CodeApprovalRule r) => (CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
         return rules.FirstOrDefault(r => !r.Allow && Applies(r)) ?? rules.FirstOrDefault(r => r.Allow && Applies(r));
     }
 

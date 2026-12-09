@@ -84,7 +84,7 @@ static class HarnessSpeedChecks
         staleResult = editActs.Length > 1 ? editActs[1].Result : null;
         check(editActs.Length == 3 && editActs[0].State == "Completed" && editActs[0].Result.StartsWith("Edited app.js (+1 −1); old_text matched ignoring whitespace.", StringComparison.Ordinal), "edit_file needs no hash and matches ignoring indentation, saying so");
         check(editActs[0].Result.Contains("2\t    return 10;") && editActs[0].Result.Contains("1\tfunction f() {"), "an edit result shows the numbered changed region, reindented to the file");
-        check(staleResult != null && editActs[1].State == "Failed" && staleResult.Contains("changed on disk since you last saw it") && staleResult.Contains("5\t// user line"), "an edit to a file changed on disk since the model saw it is refused with the current text");
+        check(staleResult != null && editActs[1].State == "Failed" && staleResult.Contains("changed since you last read it") && staleResult.Contains("5\t// user line"), "an edit to a file changed on disk since the model saw it is refused with the current text");
         check(editActs[2].State == "Completed" && File.ReadAllText(Path.Combine(edits.Workspace, "app.js")) == "function f() {\n    return 10;\n}\nconst x = 3;\n// user line\n", "after a stale refusal the next edit applies and keeps the user's change");
 
         // CodeEdits directly: ambiguity and no match explain themselves.

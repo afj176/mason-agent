@@ -367,10 +367,25 @@ public sealed partial class MainWindow
                 using var bytes = new MemoryStream(Convert.FromBase64String(jpeg)); using var stream = bytes.AsRandomAccessStream();
                 var image = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(); await image.SetSourceAsync(stream); body.Children.Add(new Image { Source = image, MaxHeight = 220 });
             }
+            // The sandbox question offers its own choices (Run outside the sandbox, Allow internet for this project, Keep
+            // blocked), one button each, the same as a run in the foreground.
+            var choices = CodeApprovalChoices.Of(request.Approval);
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = tasks.Spec(id).Name + " needs your OK", Content = CodeScroll(body),
                 PrimaryButtonText = "Allow once", SecondaryButtonText = "Decline", CloseButtonText = "Later" };
+            if (choices.Length is 2 or 3)
+            {
+                dialog.Title = tasks.Spec(id).Name + ": " + (CodeApprovalChoices.Title(request.Approval) ?? "needs your OK");
+                dialog.PrimaryButtonText = choices[0];
+                if (choices.Length == 3) { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = choices[2]; }
+                else { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = "Later"; }
+            }
             var result = await dialog.ShowAsync();
-            if (result != ContentDialogResult.None) tasks.Decide(id, request.Id, result == ContentDialogResult.Primary);
+            if (choices.Length is 2 or 3)
+            {
+                int chosen = result switch { ContentDialogResult.Primary => 0, ContentDialogResult.Secondary => 1, _ => choices.Length == 3 ? 2 : -1 };
+                if (chosen >= 0) tasks.Decide(id, request.Id, chosen < choices.Length - 1, chosen);
+            }
+            else if (result != ContentDialogResult.None) tasks.Decide(id, request.Id, result == ContentDialogResult.Primary);
             refresh();
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException) { message.Text = e.Message; }

@@ -64,12 +64,12 @@ internal sealed partial class Interactive
         {
             case "": case "list": Lines(CodeBackground.ListText(tasks, projectScope.Root)); return;
             case "help": Lines(CodeBackground.Usage); return;
-            case "allow" or "deny" when words.Length == 2 && int.TryParse(words[1], out _):
+            case "allow" or "deny" when words.Length is 2 or 3 && int.TryParse(words[1], out _):
             {
                 var id = Numbered(); var status = tasks.Status(id);
                 if (status.Decision is not { } waiting || !status.Active) throw new ArgumentException("Run " + words[1] + " is not waiting for an OK.");
-                tasks.Decide(id, waiting.Id, verb == "allow");
-                Lines((verb == "allow" ? "Allowed: " : "Denied: ") + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 90));
+                var answered = CodeBackground.Answer(tasks, id, waiting, verb == "allow", words.Length == 3 ? words[2] : null, "/bg allow " + words[1]);
+                Lines(answered + ": " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 90));
                 return;
             }
             case "stop" when words.Length == 2 && int.TryParse(words[1], out _):

@@ -14,6 +14,9 @@ public sealed class CodeProject
     /// <summary>Notes saved by earlier versions. CodeNotes moves them to the data folder the first time they are read.</summary>
     public ProjectNote[] Notes { get; set; } = [];
     public CodeShellKind? PreferredShell { get; set; }
+    /// <summary>The project's internet for new sessions, once the user chose "Allow internet for this project"; null
+    /// follows the computer's setting.</summary>
+    public CodeNetworkMode? Internet { get; set; }
     [JsonIgnore] public string Name=>Path.GetFileName(Workspace) is {Length:>0} name?name:Workspace;
 }
 
@@ -49,6 +52,13 @@ public sealed partial class CodeStore
         if(!Enum.IsDefined(shell))throw new ArgumentException("Unknown shell.");
         var project=RequireProject(id);var previous=project.PreferredShell;project.PreferredShell=shell;
         try{SaveProjects();}catch{project.PreferredShell=previous;throw;}
+    }
+    /// <summary>Saves the project's internet setting, which new sessions in it start with.</summary>
+    public void SetProjectInternet(string workspace,CodeNetworkMode mode)
+    {
+        if(!Enum.IsDefined(mode))throw new ArgumentException("Unknown internet setting.");
+        var project=ProjectForWorkspace(workspace)??AddProject(workspace);var previous=project.Internet;project.Internet=mode;
+        try{SaveProjects();}catch{project.Internet=previous;throw;}
     }
     /// <summary>One project's sessions in full, newest first; loads only that project's sessions.</summary>
     public CodeSession[] SessionsFor(Guid projectId)=>SummariesFor(projectId).Select(r=>Find(r.Id)).OfType<CodeSession>().OrderByDescending(s=>s.Updated).ToArray();
@@ -136,6 +146,7 @@ public sealed partial class CodeStore
             {
                 if(project==null||project.Id==Guid.Empty||!ids.Add(project.Id)||!folders.Add(ProjectFolder(project.Workspace)))throw new InvalidDataException("Duplicate or invalid project identity.");
                 if(project.PreferredShell.HasValue&&!Enum.IsDefined(project.PreferredShell.Value))throw new InvalidDataException("Unknown project shell.");
+                if(project.Internet.HasValue&&!Enum.IsDefined(project.Internet.Value))throw new InvalidDataException("Unknown project internet setting.");
                 if(project.LastSessionId is Guid id&&SummaryOf(id) is {} session&&!SameProject(session.ListedUnder,project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
             }
             if(projectState.SelectedProjectId.HasValue && SelectedProject == null)throw new InvalidDataException("The saved selected project is not registered.");

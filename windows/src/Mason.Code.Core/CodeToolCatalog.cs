@@ -76,7 +76,7 @@ public static class CodeToolCatalog
     /// <summary>/tools: the tools by group with on or off, then MCP servers as "mcp: SERVER (N tools allowed)".</summary>
     public static string Describe(string settingsRoot, string workspace)
     {
-        var off = new HashSet<string>(CodeProjectPolicy.Load(settingsRoot, workspace)?.DisabledTools ?? [], StringComparer.Ordinal);
+        var off = CodeProjectPolicy.Off(CodeProjectPolicy.Load(settingsRoot, workspace)?.DisabledTools ?? []);
         var lines = new List<string>();
         foreach (var group in Groups)
         {

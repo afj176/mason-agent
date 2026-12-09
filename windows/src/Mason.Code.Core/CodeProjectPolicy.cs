@@ -16,6 +16,8 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
         if(stream.Length>32768)throw new InvalidDataException("Project policy is too large.");
         var p=JsonSerializer.Deserialize<CodeProjectPolicy>(stream)??throw new InvalidDataException("Invalid project policy.");
         Validate(p,workspace);
+        // Older names (create_file, replace_file, read_lines, search_text) are kept as the tool they now are.
+        p=p with{DisabledTools=Canonical(p.DisabledTools)};
         return !includeExpired && p.Expires<=DateTimeOffset.UtcNow?null:p;
     }
     static void Validate(CodeProjectPolicy p,string workspace)
@@ -75,10 +77,10 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
             case "disable":
                 if(args.Length==0)throw new ArgumentException("Name the tools to switch off.");
                 foreach(var tool in args)if(CodeToolCatalog.Find(tool)?.AlwaysOn==true)throw new InvalidOperationException(tool+" is always on: Mason cannot work without it.");
-                return Edit(host,root,p=>p with{DisabledTools=p.DisabledTools.Concat(args).Distinct().Order(StringComparer.Ordinal).ToArray()}).Described();
+                return Edit(host,root,p=>p with{DisabledTools=Canonical(p.DisabledTools.Concat(args))}).Described();
             case "enable":
                 if(args.Length==0)throw new ArgumentException("Name the tools to switch back on.");
-                return Edit(host,root,p=>p with{DisabledTools=p.DisabledTools.Where(t=>!args.Contains(t)).ToArray()}).Described();
+                return Edit(host,root,p=>p with{DisabledTools=p.DisabledTools.Where(t=>!args.Any(a=>CodeSchema.Canonical(a)==CodeSchema.Canonical(t))).ToArray()}).Described();
             case "workflows":
                 if(args.Length==0)throw new ArgumentException("Name the workflows that may run, or any.");
                 return Edit(host,root,p=>p with{Workflows=args.Length==1&&args[0].Equals("any",StringComparison.OrdinalIgnoreCase)?null:args}).Described();
@@ -105,11 +107,21 @@ public sealed record CodeProjectPolicy(string Name,string Workspace,string[] Dis
     {
         var info=CodeToolCatalog.Find(tool)??throw new ArgumentException("There is no tool named "+tool+". /tools lists them.");
         if(!on&&info.AlwaysOn)throw new InvalidOperationException(info.Name+" is always on: Mason cannot work without it.");
-        return Edit(host,workspace,p=>p with{DisabledTools=on?p.DisabledTools.Where(t=>t!=info.Name).ToArray():p.DisabledTools.Append(info.Name).Distinct().Order(StringComparer.Ordinal).ToArray()});
+        var name=CodeSchema.Canonical(info.Name);
+        return Edit(host,workspace,p=>p with{DisabledTools=on?p.DisabledTools.Where(t=>CodeSchema.Canonical(t)!=name).ToArray():Canonical(p.DisabledTools.Append(name))});
     }
+    /// <summary>Tool names as the tools they are now, each once, in order.</summary>
+    public static string[] Canonical(IEnumerable<string> tools)=>tools.Select(CodeSchema.Canonical).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+    /// <summary>Every catalog name that is off: a tool is off when the tool it now is was switched off, under either name.</summary>
+    public static HashSet<string> Off(IEnumerable<string> disabled)
+    {
+        var off=new HashSet<string>(disabled.Select(CodeSchema.Canonical),StringComparer.Ordinal);
+        return new(CodeToolCatalog.All.Select(t=>t.Name).Where(n=>off.Contains(CodeSchema.Canonical(n))).Concat(off),StringComparer.Ordinal);
+    }
+    public bool Disables(string tool)=>CodeToolCatalog.Find(tool)?.AlwaysOn!=true && DisabledTools.Any(t=>CodeSchema.Canonical(t)==CodeSchema.Canonical(tool));
     public void Check(string tool,string? workflow=null)
     {
-        if(DisabledTools.Contains(tool,StringComparer.Ordinal) && CodeToolCatalog.Find(tool)?.AlwaysOn!=true || tool=="run_workflow" && Workflows!=null && !Workflows.Contains(workflow,StringComparer.Ordinal))
+        if(Disables(tool) || tool=="run_workflow" && Workflows!=null && !Workflows.Contains(workflow,StringComparer.Ordinal))
             throw new UnauthorizedAccessException("The active project policy "+Name+" disallows "+(workflow??tool)+".");
     }
 }

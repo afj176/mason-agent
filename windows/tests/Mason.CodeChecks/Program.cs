@@ -24,6 +24,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     return;
 }
 if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
+if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==4 && args[0]=="--worker-check"){await ModernHarnessChecks.LiveWorker(args[1],args[2],Path.GetFullPath(args[3]));return;}

@@ -385,11 +385,29 @@ public static partial class CodeBackground
         "/bg                  This project's background runs, newest first\n" +
         "/bg REQUEST          Run a request in the background, in its own worktree\n" +
         "/bg --same-folder REQUEST   The same, editing the project folder directly\n" +
-        "/bg allow N          Allow what run N is waiting on (deny: /bg deny N)\n" +
+        "/bg allow N [C]      Allow what run N is waiting on, or pick choice C of its question (deny: /bg deny N)\n" +
         "/bg open N           Watch run N, or see what it did\n" +
         "/bg apply N          Review run N's files and apply all or some of them\n" +
         "/bg discard N        Remove run N's worktree and branch\n" +
         "/bg stop N           Stop run N";
+
+    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices (the sandbox
+    /// question) needs the choice's number to allow; deny picks its last choice (Keep blocked). Returns what was answered.</summary>
+    public static string Answer(LocalTasks tasks, Guid id, TaskDecision waiting, bool allow, string? choice, string example)
+    {
+        var choices = waiting.Approval.Choices;
+        int chosen = -1;
+        if (choices.Count > 0)
+        {
+            if (!allow) chosen = choices.Count - 1;
+            else if (choice != null && int.TryParse(choice, out var n) && n >= 1 && n <= choices.Count) chosen = n - 1;
+            else throw new ArgumentException((waiting.Approval.Title ?? "This needs your answer.") + " Pick one: " +
+                string.Join("  ", choices.Select((c, i) => (i + 1) + ") " + c)) + ". For example " + example + " 1.");
+            allow = chosen < choices.Count - 1;
+        }
+        tasks.Decide(id, waiting.Id, allow, chosen);
+        return chosen >= 0 ? choices[chosen] : allow ? "Allowed" : "Denied";
+    }
 
     /// <summary>This project's runs, newest first, as /bg numbers them.</summary>
     public static Guid[] List(LocalTasks tasks, string project) => tasks.All(project)

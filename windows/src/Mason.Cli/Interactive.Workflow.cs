@@ -312,10 +312,14 @@ internal sealed partial class Interactive
         }
         if (verb is "allow" or "deny")
         {
+            // /task allow ID [CHOICE]: the sandbox question's choice by number.
+            var parts = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            string? choice = parts.Length == 2 ? parts[1] : null;
+            if (parts.Length > 0) argument = parts[0];
             var id = Find(); var status = tasks.Status(id);
             if (status.Decision is not { } waiting || !status.Active) throw new ArgumentException("Task " + argument + " is not waiting for an approval.");
-            tasks.Decide(id, waiting.Id, verb == "allow");
-            Lines((verb == "allow" ? "Allowed: " : "Denied: ") + waiting.Approval.Tool.Replace('_', ' ') + "  ·  " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 80));
+            var answered = CodeBackground.Answer(tasks, id, waiting, verb == "allow", choice, "/task allow " + argument);
+            Lines(answered + ": " + waiting.Approval.Tool.Replace('_', ' ') + "  ·  " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 80));
             return;
         }
         if (verb == "cancel")

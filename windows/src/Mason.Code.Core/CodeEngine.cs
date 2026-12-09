@@ -231,6 +231,43 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         bool sourceChangedSinceRun = false, buildNoteSent = false;
         var pendingCalls = new Queue<CodeAction>();
         CodeTurn? batchTurn = null;
+        bool madeFolder = false;
+        // What the model last read stays its view of a file until something else changes it. Its own commands, helpers
+        // and after-edit hooks change files too: those changes become its view, so its next edit is not refused as stale.
+        Dictionary<string, (DateTime, long)> SeenStamps()
+        {
+            var stamps = new Dictionary<string, (DateTime, long)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in session.Seen.Keys)
+            {
+                try { var info = new FileInfo(scope.Resolve(path)); stamps[path] = info.Exists ? (info.LastWriteTimeUtc, info.Length) : (default, -1); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { }
+            }
+            return stamps;
+        }
+        void RefreshSeen(Dictionary<string, (DateTime, long)> before, IEnumerable<string> also)
+        {
+            var paths = also.Where(p => session.Seen.ContainsKey(p)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, stamp) in before)
+            {
+                try { var info = new FileInfo(scope.Resolve(path)); if ((info.Exists ? (info.LastWriteTimeUtc, info.Length) : (default, -1)) != stamp) paths.Add(path); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { paths.Add(path); }
+            }
+            foreach (var path in paths)
+            {
+                try { var file = scope.Read(path); session.Seen[file.Path] = file.Content; }
+                catch (Exception) { session.Seen.Remove(path); }
+            }
+        }
+        // Every call of a response gets a result: the ones that will not run are paired with a Not run receipt.
+        void NotRunQueued(string why)
+        {
+            foreach (var rest in pendingCalls)
+            {
+                session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "", tool = new { name = rest.Tool, arguments = rest.Arguments } }, CodeProtocol.ModelJson)) { Continues = true });
+                session.Messages.Add(new("user", CodeProtocol.ToolReceipt(rest.Tool!, Guid.NewGuid(), "Not run", why)));
+            }
+            pendingCalls.Clear();
+        }
         CodeMessage frozen = null!;
         string toolsKey = "";
         bool repairingAcceptance = false;
@@ -311,8 +348,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var offered=new HashSet<string>(CodeSchema.Available(session));
                 if(services.Skills.Length>0)offered.Add("read_skill");
                 var startPolicy=CodeProjectPolicy.Load(store.SettingsRoot,scope.Root);
-                if(startPolicy!=null)offered.ExceptWith(CodeToolCatalog.Removable(startPolicy.DisabledTools));
-                if(startPolicy?.DisabledTools.Contains("repository_map")!=true)
+                if(startPolicy!=null)offered.ExceptWith(CodeToolCatalog.Removable(CodeProjectPolicy.Off(startPolicy.DisabledTools)));
+                if(startPolicy?.Disables("repository_map")!=true)
                     mapContext=await Task.Run(()=>services.Map.PromptContext(acceptance?.Request??input,session.ContextTokens??4096,cancellation),cancellation);
                 var content=WorkspacePrompt(session,listing,instructions,offered).Content;
                 if(session.EditScope is {} helperFiles)content+="\n"+CodeHelpers.SystemNote(helperFiles);
@@ -330,7 +367,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             // Tools paused for the current step, with the refusal a call to one of them gets.
             var paused=new Dictionary<string,string>(StringComparer.Ordinal);
-            for (int step = 0; step < session.ActionLimit; step++)
+            // A response is one step: the calls it holds all run (or get a Not run result), even on the last step.
+            for (int step = 0; step < session.ActionLimit || pendingCalls.Count > 0; step++)
             {
                 cancellation.ThrowIfCancellationRequested();
                 CodeMessage system=frozen;
@@ -358,8 +396,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // Loading a tool group adds its tools: the one change to the tools array a request allows.
                 var key=string.Join(",",available.Order(StringComparer.Ordinal));
                 if(key!=toolsKey){frozen=frozen with{AvailableTools=available};toolsKey=key;}
-                // A flat root narrows list_files to "."; once a folder exists that narrowing ends (a schema setting, not text).
-                if(frozen.RootIsOnlyDirectory && !scope.Files().RootIsOnlyDirectory)frozen=frozen with{RootIsOnlyDirectory=false};
+                // A flat root narrows list_files to "." until this request makes a folder; then it widens once, like loading
+                // a tool group (harness-speed §1). Only a call that can make a folder looks; other steps never walk the workspace.
+                if(frozen.RootIsOnlyDirectory && madeFolder)frozen=frozen with{RootIsOnlyDirectory=false};
                 system=frozen;
                 // A tool not allowed for one step stays in the definitions; calling it gets a plain refusal.
                 var allowed=new HashSet<string>(available);
@@ -613,6 +652,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     session.Messages.Add(new("user", ask.Kind == CodeAsk.AccessKind
                         ? "The agent asked the user for more access: " + ask.Text + ". Wait for the next user message."
                         : "The agent requested user input: " + ask.Text + (ask.Options.Length > 0 ? " Offered answers: " + string.Join("; ", ask.Options) + "." : "") + " Wait for the next user message."));
+                    NotRunQueued(AfterAsk);
                     session.State = "Waiting for input"; session.Detail = "Waiting for your answer"; Save(); return;
                 }
                 var activity = new CodeActivity { Tool = action.Tool, Arguments = action.Arguments.GetRawText() }; session.Activities.Add(activity); turn.ActivityCount = session.Activities.Count - turn.FirstActivity;
@@ -668,14 +708,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         }
                     }
                     cancellation.ThrowIfCancellationRequested();
+                    var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "create_file" or "replace_file" ? SeenStamps() : null;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     result = await Execute(scope, session, action, activity, services, cancellation);
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     // Commands can create files even when they exit with an error.
                     refreshInventory = result.ChangedFile != null || result.CreatedDirectory || action.Tool is "run_command" or "run_shell";
+                    if (frozen.RootIsOnlyDirectory && !madeFolder)
+                        madeFolder = result.CreatedDirectory || result.ChangedFile is { } nested && nested.Replace('\\', '/').Contains('/') ||
+                            action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" && !scope.Files().RootIsOnlyDirectory;
                     if (refreshInventory || result.HelperChanged is { Length: > 0 } || action.Tool is "run_workflow" or "start_job") proofDirty = true;
                     activity.State = result.Failed ? "Failed" : "Completed"; activity.Result = result.Content; activity.ExitCode = result.ExitCode;
                     if(result.ChangedFile!=null)await RunHooks("afterEdit");
+                    if (seenBefore != null) RefreshSeen(seenBefore, [.. result.HelperChanged ?? [], .. result.ChangedFile is { } own ? [own] : Array.Empty<string>()]);
                     if (result.HelperChanged is { Length: > 0 } helped) { changedFiles.UnionWith(helped); delivered = true; refreshInventory = true; }
                     if (result.ChangedFile is { } path) {
                         changedFiles.Add(path);
@@ -772,18 +817,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     // Completed step for the model, and still an outstanding check here.
                     if ((activity.State == "Failed" || activity.ExitCode is not (null or 0)) && !CodeCommandProbe.Malformed(activity.Result)) failedCommands.Add(action);
                 }
+                // A check of a file this call changed again describes text that is gone; the new edit's own check replaces it.
+                if (carried.Count > 0) DropChecks(carried, [.. result.HelperChanged ?? [], .. result.ChangedFile is { } rewritten ? [rewritten] : Array.Empty<string>()]);
                 if (carried.Count > 0) modelReceipt += await CollectChecks(session, services, carried, cancellation);
                 session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, note)));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
                 if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
-                {
-                    foreach (var rest in pendingCalls)
-                    {
-                        session.Messages.Add(new("assistant", JsonSerializer.Serialize(new { version = 1, message = "", tool = new { name = rest.Tool, arguments = rest.Arguments } }, CodeProtocol.ModelJson)) { Continues = true });
-                        session.Messages.Add(new("user", CodeProtocol.ToolReceipt(rest.Tool!, Guid.NewGuid(), "Not run", NotRun)));
-                    }
-                    pendingCalls.Clear();
-                }
+                    NotRunQueued(NotRun);
                 if(system.SourceEdit!=null && activity.State=="Failed")failedSourceCheck=activity.Result;
                 if(result.ChangedFile!=null)repeatedPageRepairs=0;
                 if(attemptedPageRepair!=null && activity.State=="Failed" && action.Tool is "replace_file" or "write_file" && activity.Result.Contains("makes no change",StringComparison.Ordinal) && ++repeatedPageRepairs<3)
@@ -1276,6 +1316,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Source files whose change calls for a build or test run before finishing (harness-speed §6).</summary>
     internal static bool SourceFile(string path) => Path.GetExtension(path).ToLowerInvariant() is ".cs" or ".csproj" or ".xaml" or ".fs" or ".vb" or ".js" or ".mjs" or ".cjs" or ".ts" or ".tsx" or ".jsx"
         or ".py" or ".go" or ".rs" or ".java" or ".kt" or ".swift" or ".c" or ".cc" or ".cpp" or ".h" or ".hpp" or ".rb" or ".php" or ".dart" or ".scala" or ".sln" or ".slnx";
+    internal const string AfterAsk = "Not run: the same response asked the user first, so the rest of it waits for their answer. Call it again if it is still needed.";
     internal const string NotRun = "Not run: an earlier call in the same response was refused, declined or could not be read, so the rest of that response was stopped. Call it again if it is still needed.";
     static CodeMessage WorkspacePrompt(CodeSession session, CodeFiles listing, string instructions, IReadOnlySet<string> available)
     {
@@ -1579,7 +1620,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     throw new UnauthorizedAccessException(refused.Message + " " + CodeStepOut.Hint + (sandboxAnswered.Contains(commandSubject) ? " " + CodeSandboxFailure.KeptBlocked : ""), refused);
                 }
                 if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                if (sandboxed && command.ExitCode != 0 && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root) is { } finding && await SandboxQuestion(finding) is { } choice)
+                if (sandboxed && command.ExitCode != 0 && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode)) is { } finding && await SandboxQuestion(finding) is { } choice)
                 {
                     if (choice != CodeSandboxFailure.KeptBlocked) return await Rerun(choice);
                     return Finished(command, true, CodeSandboxFailure.KeptBlocked);
@@ -1596,6 +1637,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if (run.Failure != null) text.Append("\nfailure: " + JsonSerializer.Serialize(run.Failure, CodeProtocol.ModelJson));
                     if (inSandbox && run.ExitCode != 0) { said = CodeStepOut.WithHint(said); if (extra == null) text.Append("\n" + CodeStepOut.Hint); }
                     if (extra != null) text.Append("\n" + extra);
+                    // A command that could not run (a runtime the sandbox cannot load) has no exit code to show: it "didn't work".
+                    if (run.Failure != null) return new(said, Failed: true, RuntimeFailure: run.Failure) { ModelContent = text.ToString() };
                     return new(said, RuntimeFailure: run.Failure) { ModelContent = text.ToString(), ExitCode = run.ExitCode };
                 }
                 // The user's answer to the sandbox question: run once outside, or allow internet and run again through the relay.
@@ -1605,7 +1648,10 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if (answer == CodeSandboxFailure.NetworkChoices[1])
                     {
                         // Commands go through the network relay, and the host the command needed is on the project's list.
+                        // The project keeps it: its new sessions start with internet set to Ask, like this one (as on macOS and Linux).
                         session.Network = CodeNetworkMode.Ask;
+                        try { store.SetProjectInternet(scope.Root, CodeNetworkMode.Ask); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { }
                         if (sandboxHost is { Length: > 0 } host) CodeNetworkSettings.Allow(store.SettingsRoot, scope.Root, host);
                         var relay = new CodeNetworkAccess(NetworkApproval);
                         var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, relay);
@@ -1625,7 +1671,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var question = new CodeApproval("sandbox", finding.Title, finding.Detail) { Subject = commandSubject, Title = finding.Title, Choices = choices };
                     session.State = "Awaiting review"; session.Detail = "Review required · " + finding.Title; store.Save(session); Changed();
                     bool yes = await approve(question, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
-                    int picked = question.Chosen >= 0 && question.Chosen < choices.Length ? question.Chosen : yes ? 0 : choices.Length - 1;
+                    // Only a picked choice runs anything; a bare yes never means Run outside the sandbox.
+                    int picked = yes && question.Chosen >= 0 && question.Chosen < choices.Length ? question.Chosen : choices.Length - 1;
                     return choices[picked] == "Keep blocked" ? CodeSandboxFailure.KeptBlocked : choices[picked];
                 }
             }

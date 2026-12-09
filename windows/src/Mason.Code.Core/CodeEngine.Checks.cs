@@ -28,6 +28,13 @@ public sealed partial class CodeEngine
 
     List<PendingCheck> TakeChecks() { lock (checksLock) { var taken = pendingChecks.ToList(); pendingChecks.Clear(); return taken; } }
 
+    static void DropChecks(List<PendingCheck> checks, IEnumerable<string> paths)
+    {
+        foreach (var path in paths)
+            foreach (var stale in checks.Where(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase)).ToArray())
+            { stale.Stop.Cancel(); stale.Stop.Dispose(); checks.Remove(stale); }
+    }
+
     void CancelChecks() { foreach (var check in TakeChecks()) { check.Stop.Cancel(); check.Stop.Dispose(); } }
 
     /// <summary>Waits for checks started earlier and returns their notes, each on a line of its own; empty when they found

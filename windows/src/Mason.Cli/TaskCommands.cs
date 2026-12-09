@@ -40,7 +40,8 @@ internal static class TaskCommands
             case "task-show": emit("task",new {task,status=tasks.Status(task),events=tasks.Tail(task)});return 0;
             case "task-cancel": tasks.Cancel(task); emit("cancel.requested",task);return 0;
             case "task-allow": case "task-deny":
-                tasks.Decide(task,Guid.Parse(Get("request")),action=="task-allow"); emit("decision.recorded",task);return 0;
+                // --choice N (0-based) answers the sandbox question; a bare allow never means Run outside the sandbox.
+                tasks.Decide(task,Guid.Parse(Get("request")),action=="task-allow",args.TryGetValue("choice",out var choice)?int.Parse(choice):-1); emit("decision.recorded",task);return 0;
             case "task-worker": break;
             default: throw new ArgumentException("Unknown background task command.");
         }

@@ -116,7 +116,9 @@ public static partial class CodeScenes
             var root = json.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
+                // A command that could not run keeps its runtime failure and shows no exit code.
+                if (root.TryGetProperty("Failure", out var failure) && failure.ValueKind == JsonValueKind.Object) exit = null;
+                else if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
                 if (root.TryGetProperty("Truncated", out var clipped) && clipped.ValueKind is JsonValueKind.True) truncated = true;
                 output = CodeActivityText.Result(activity);
             }

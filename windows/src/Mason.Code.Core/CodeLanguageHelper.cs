@@ -116,9 +116,20 @@ public sealed class CodeLanguageHelper : IDisposable
                 reset = false;
                 foreach (var path in removed) held.Remove(path);
                 foreach (var (path, stamp) in stamps) held[path] = stamp;
-                // The file the check is about is always sent; its stamp lets a later check of another file skip it.
-                var mainInfo = new FileInfo(Path.Combine(scope.Root, main.Path));
-                if (mainInfo.Exists) held[main.Path] = (mainInfo.LastWriteTimeUtc, mainInfo.Length); else held.Remove(main.Path);
+                // The file the check is about is always sent; its stamp lets a later check of another file skip it. The
+                // text sent was captured at the edit, so the stamp is kept only while the disk still holds that text:
+                // a file changed since then goes over again next time.
+                held.Remove(main.Path);
+                try
+                {
+                    var mainInfo = new FileInfo(Path.Combine(scope.Root, main.Path));
+                    if (mainInfo.Exists)
+                    {
+                        var mainStamp = (mainInfo.LastWriteTimeUtc, mainInfo.Length);
+                        if (scope.Read(main.Path).Content == main.Content) held[main.Path] = mainStamp;
+                    }
+                }
+                catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { }
                 using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timer.CancelAfter(TimeSpan.FromSeconds(25));
                 while (true)

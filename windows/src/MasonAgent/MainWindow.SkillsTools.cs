@@ -82,7 +82,7 @@ public sealed partial class MainWindow
         {
             host.Children.Clear();
             HashSet<string> off;
-            try { off = new(CodeProjectPolicy.Load(Store.Root, scope.Root)?.DisabledTools ?? [], StringComparer.Ordinal); } catch (Exception e) { fail(e); return; }
+            try { off = CodeProjectPolicy.Off(CodeProjectPolicy.Load(Store.Root, scope.Root)?.DisabledTools ?? []); } catch (Exception e) { fail(e); return; }
             foreach (var group in CodeToolCatalog.Groups)
             {
                 var tools = CodeToolCatalog.InGroup(group).ToArray();

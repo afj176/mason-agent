@@ -57,7 +57,8 @@ public static class CodeEdits
     {
         loose = false;
         var exact = Occurrences(content, edit.OldText);
-        if (exact.Count > 0) return exact.Select(at => (at, edit.OldText.Length, edit.NewText)).ToList();
+        // new_text takes the file's line endings, so a CRLF file never gets LF lines (and the other way round).
+        if (exact.Count > 0) { var put = Lines(edit.NewText, newline); return exact.Select(at => (at, edit.OldText.Length, put)).ToList(); }
         // CRLF/LF normalised: the model writes "\n", Windows checkouts are often CRLF (and the other way round).
         string oldText = Lines(edit.OldText, newline), newText = Lines(edit.NewText, newline);
         var normalised = Occurrences(content, oldText);
@@ -83,8 +84,16 @@ public static class CodeEdits
             return starts.Select(s =>
             {
                 int start = lines[s].Start, end = lines[s + wanted.Count - 1].Start + lines[s + wanted.Count - 1].Length;
+                // Each match is re-indented from its own lines, so replace_all keeps every match's indentation.
                 string text = Reindent(Enumerable.Range(0, wanted.Count).Select(k => content.Substring(lines[s + k].Start, lines[s + k].Length)).ToList(), wanted, replacement);
-                return (start, end - start, trailingBreak && edit.NewText.Length == 0 ? "" : Lines(text, newline));
+                // Deleting whole lines takes their line break too, so no blank line is left where they were.
+                if (edit.NewText.Length == 0)
+                {
+                    if (end < content.Length && content[end] == '\r') end++;
+                    if (end < content.Length && content[end] == '\n') end++;
+                    return (start, end - start, "");
+                }
+                return (start, end - start, Lines(text, newline));
             }).ToList();
         }
         return [];
@@ -208,7 +217,7 @@ public static class CodeEdits
         if (lines.Length <= 200) text = Numbered(lines, 1, lines.Length);
         else text = Changes(seen, current).Region;
         if (text.Length > 60_000) text = text[..60_000] + "\n[clipped]";
-        return $"{path} changed on disk since you last saw it (the user or another program changed it), so nothing was written. " +
+        return $"{path} changed since you last read it, so nothing was written. " +
             (lines.Length <= 200 ? "Its current text:" : "The current text where it changed:") + "\n" + text + "\nMake your change against this text.";
     }
 }
@@ -246,6 +255,10 @@ public static class CodeSandboxFailure
     static readonly Regex Hosts = new(@"(?:https?://)(?<host>[A-Za-z0-9.-]+\.[A-Za-z]{2,})|(?:ENOTFOUND|EAI_AGAIN|resolve host:?|host '?|getaddrinfo \w+ )\s*'?(?<host>[A-Za-z0-9.-]+\.[A-Za-z]{2,})", RegexOptions.CultureInvariant);
 
     /// <summary>A finding for a failed sandboxed command's output, or null when nothing points at the sandbox.</summary>
+    /// <summary>Exit codes Windows gives a program the sandbox would not let start: access denied
+    /// (0xC0000022) and a DLL that could not initialise (0xC0000142).</summary>
+    public static bool CouldNotStart(int exitCode) => exitCode is unchecked((int)0xC0000022) or unchecked((int)0xC0000142);
+
     public static Finding? Detect(string command, string output, string workspaceRoot, bool refusedToStart = false)
     {
         string shown = command.Length > 120 ? command[..119] + "…" : command;
