@@ -44,6 +44,20 @@ void write_file_atomic(const fs::path& path, const std::string& content) {
     }
 }
 
+void StoppableThreads::start(std::function<void(const CancelToken&)> job) {
+    threads_.emplace_back([token = stop_, job = std::move(job)] {
+        try { job(token); } catch (...) {}
+    });
+}
+
+void StoppableThreads::stop() {
+    stop_->store(true);
+    for (std::thread& thread : threads_) {
+        if (thread.joinable()) thread.join();
+    }
+    threads_.clear();
+}
+
 std::string new_id() {
     static thread_local std::mt19937_64 generator{std::random_device{}()};
     static const char* digits = "0123456789abcdef";

@@ -99,8 +99,9 @@ struct CheckState {
     std::optional<Release> latest;
 };
 CheckState load_check(const fs::path& home);
-/// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws.
-CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get = nullptr);
+/// Checks when a day has passed (or `force`d). `get` stands in for GitHub in tests. Never throws. Once `cancel` is set
+/// the check gives up and records nothing, so the next start asks again.
+CheckState check(const fs::path& home, bool force, std::time_t now, const std::function<std::optional<Release>()>& get = nullptr, const CancelToken& cancel = nullptr);
 /// The newer release for this runtime: only for a managed build whose number is known.
 std::optional<Release> update_for(const std::string& runtime, const CheckState& state);
 }  // namespace llama

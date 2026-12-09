@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -30,6 +31,25 @@ using CancelToken = std::shared_ptr<std::atomic<bool>>;
 inline CancelToken make_cancel() { return std::make_shared<std::atomic<bool>>(false); }
 inline bool is_cancelled(const CancelToken& token) { return token && token->load(); }
 inline void check_cancel(const CancelToken& token) { if (is_cancelled(token)) throw Cancelled(); }
+
+/// Work that runs beside the caller (a daily check, say) and is stopped and waited for when the owner goes away,
+/// never left running: a detached thread still inside libcurl when the process exits meets curl_global_cleanup
+/// and crashes. Each job receives the shared token and must give up soon after it is set.
+class StoppableThreads {
+public:
+    StoppableThreads() = default;
+    StoppableThreads(const StoppableThreads&) = delete;
+    StoppableThreads& operator=(const StoppableThreads&) = delete;
+    ~StoppableThreads() { stop(); }
+    void start(std::function<void(const CancelToken&)> job);
+    /// Sets the token and waits for every job. Safe to call more than once.
+    void stop();
+    const CancelToken& token() const { return stop_; }
+
+private:
+    CancelToken stop_ = make_cancel();
+    std::vector<std::thread> threads_;
+};
 
 std::string read_file(const fs::path& path);
 /// Writes through a temporary file and a rename, so a reader never sees half a file.

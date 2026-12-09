@@ -396,13 +396,13 @@ public:
         {
             const updates::State cached = updates::load(store_.home());
             if (const std::string version = updates::notice(cached, false); !version.empty()) term::line("  " + paint(term::dim, "Mason " + version + " is available: " + cached.url));
-            std::thread([home = store_.home()] { updates::check(home, false, std::time(nullptr)); }).detach();
+            checks_.start([home = store_.home()](const CancelToken& stop) { updates::check(home, false, std::time(nullptr), nullptr, nullptr, stop); });
             // A newer llama.cpp for the build Mason manages, from the last daily check.
             const std::string runtime = llama::find();
             if (const auto newer = llama::update_for(runtime, llama::load_check(data_home()))) {
                 term::line("  " + paint(term::dim, "llama.cpp " + newer->tag + " is out (you have b" + std::to_string(llama::build_of(runtime)) + ") · /models runtime"));
             }
-            std::thread([] { llama::check(data_home(), false, std::time(nullptr)); }).detach();
+            checks_.start([](const CancelToken& stop) { llama::check(data_home(), false, std::time(nullptr), nullptr, stop); });
         }
         // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
         if (endpoint && !picked_.empty()) term::line("  " + paint(term::dim, picked_));
@@ -427,10 +427,15 @@ public:
 
     void shutdown() {
         term::raw(false);
+        // The daily checks may still be talking to GitHub: stop them and wait, before exit tears libcurl down.
+        checks_.stop();
         server_.reset();
     }
 
 private:
+    /// The daily update checks started with the prompt. Stopped and joined on the way out, also when an error
+    /// leaves the loop, so none is still inside libcurl when the process exits.
+    StoppableThreads checks_;
     SessionStore& store_;
     Workspace workspace_;
     Session session_;

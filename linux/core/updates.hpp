@@ -64,11 +64,12 @@ std::optional<std::pair<std::string, std::string>> read_release(const std::strin
 bool pinned(const std::string& url, const std::string& tag, const std::string& name);
 /// The SHA-256 a SHA256SUMS.txt lists for a file, or empty.
 std::string sum_for(const std::string& sums, const std::string& name);
-/// Asks GitHub for the latest release, with a ten-second limit. Throws Error when it cannot.
-std::string fetch();
+/// Asks GitHub for the latest release, with a ten-second limit. Throws Error when it cannot, Cancelled once `cancel` is set.
+std::string fetch(const CancelToken& cancel = nullptr);
 /// Checks when one is due (or `force`d), saving what it learns and when, and returns the state after. Never throws;
-/// `problem`, when given, receives why a check failed. `get` stands in for `fetch` in tests.
-State check(const fs::path& home, bool force, std::time_t now, const std::function<std::string()>& get = nullptr, std::string* problem = nullptr);
+/// `problem`, when given, receives why a check failed. `get` stands in for `fetch` in tests. Once `cancel` is set the
+/// check gives up and records nothing, so the next start asks again.
+State check(const fs::path& home, bool force, std::time_t now, const std::function<std::string()>& get = nullptr, std::string* problem = nullptr, const CancelToken& cancel = nullptr);
 /// The version to tell the user about, or empty: a newer one while checks are on (and, for the app, not dismissed).
 std::string notice(const State& state, bool respect_dismissed);
 

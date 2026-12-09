@@ -50,6 +50,11 @@ size_t collect(char* data, size_t size, size_t count, void* sink) {
     return size * count;
 }
 
+/// Ends the transfer once the token is set, so a check can be stopped when Mason is leaving.
+int stop_when_cancelled(void* token, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return is_cancelled(*static_cast<const CancelToken*>(token)) ? 1 : 0;
+}
+
 bool hex64(const std::string& text) { return std::regex_match(text, std::regex("[a-f0-9]{64}")); }
 
 /// The first line of release notes that says something, without Markdown marks.
@@ -261,7 +266,8 @@ std::optional<std::pair<std::string, std::string>> read_release(const std::strin
     return std::make_pair(release->version, release->url);
 }
 
-std::string fetch() {
+std::string fetch(const CancelToken& cancel) {
+    check_cancel(cancel);
     CURL* curl = curl_easy_init();
     if (!curl) throw Error("The update check could not start.");
     std::string body;
@@ -283,6 +289,11 @@ std::string fetch() {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
+    if (cancel) {
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stop_when_cancelled);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancel);
+    }
     const CURLcode result = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
@@ -293,13 +304,14 @@ std::string fetch() {
     return body;
 }
 
-State check(const fs::path& home, bool force, std::time_t now, const std::function<std::string()>& get, std::string* problem) {
+State check(const fs::path& home, bool force, std::time_t now, const std::function<std::string()>& get, std::string* problem, const CancelToken& cancel) {
     State state = load(home);
     if (!state.enabled || (!force && !due(state, now))) return state;
     // The attempt is recorded either way, so a failing network is not asked again until tomorrow.
     state.checked_at = now;
     try {
-        const std::string body = get ? get() : fetch();
+        check_cancel(cancel);
+        const std::string body = get ? get() : fetch(cancel);
         const auto release = parse_release(body);
         if (!release) throw Error("GitHub's answer had no release number.");
         state.latest = release->version;
@@ -309,6 +321,8 @@ State check(const fs::path& home, bool force, std::time_t now, const std::functi
     } catch (const std::exception& error) {
         if (problem) *problem = error.what();
     }
+    // Stopped on the way out: nothing was learned, so nothing is recorded and the next start asks again.
+    if (is_cancelled(cancel)) return load(home);
     try {
         // The settings may have changed while GitHub was asked: only what the check learned is written over them.
         State fresh = load(home);

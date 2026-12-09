@@ -4763,6 +4763,58 @@ static void test_access_and_tools() {
     CHECK(access_tools::status(session, box.home).rfind("Auto · All ask · Tools ", 0) == 0);
 }
 
+// The CLI's daily checks run beside the prompt. They used to be detached threads, still inside libcurl when /exit
+// returned from main, where curl_global_cleanup and the TLS library's exit handlers pulled the ground from under them
+// (an abort or a segfault on leaving, most often after a short session). Now they are stopped and joined on the way out.
+static void test_stoppable_checks() {
+    Sandbox box;
+    const CancelToken stopped = make_cancel();
+    stopped->store(true);
+    // A stopped check asks nobody, records nothing, and so asks again at the next start.
+    int asked = 0;
+    const updates::State before = updates::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::string("{}"); }, nullptr, stopped);
+    CHECK(asked == 0 && before.checked_at == 0 && !fs::exists(box.home / "update-check.json"));
+    CHECK(updates::due(updates::load(box.home), 1'900'000'000));
+    const llama::CheckState runtime = llama::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::optional<llama::Release>(); }, stopped);
+    CHECK(asked == 0 && runtime.checked_at == 0 && !fs::exists(box.home / "runtime-check.json"));
+    // The real fetch gives up before it opens a connection.
+    bool gave_up = false;
+    try { updates::fetch(stopped); } catch (const Cancelled&) { gave_up = true; } catch (const std::exception&) {}
+    CHECK(gave_up);
+    // An unstopped check still runs and records as before.
+    updates::check(box.home, false, 1'900'000'000, [&asked] { asked++; return std::string(R"({"tag_name": "v99.0.0"})"); }, nullptr, make_cancel());
+    CHECK(asked == 1 && updates::load(box.home).checked_at == 1'900'000'000);
+
+    // stop() sets the token and waits for every job, however long it would otherwise have run.
+    std::atomic<int> saw_stop{0};
+    const auto started = std::chrono::steady_clock::now();
+    {
+        StoppableThreads checks;
+        for (int i = 0; i < 2; i++) {
+            checks.start([&saw_stop](const CancelToken& stop) {
+                for (int waited = 0; waited < 3000 && !is_cancelled(stop); waited++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (is_cancelled(stop)) saw_stop++;
+            });
+        }
+        checks.start([](const CancelToken&) { throw Error("a failing check does not end the process"); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        checks.stop();
+        CHECK(saw_stop == 2);
+        checks.stop();
+    }
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    // Leaving the scope without stop() stops and joins too, so an error that ends the prompt is no different.
+    std::atomic<bool> finished{false};
+    {
+        StoppableThreads checks;
+        checks.start([&finished](const CancelToken& stop) {
+            while (!is_cancelled(stop)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            finished = true;
+        });
+    }
+    CHECK(finished);
+}
+
 static void test_update_notices() {
     Sandbox box;
     // The version comparison.
@@ -8210,7 +8262,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
