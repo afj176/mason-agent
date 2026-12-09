@@ -1,8 +1,11 @@
 #include "shell.hpp"
 
 #include "network.hpp"
+#include "sandbox.hpp"
 
 #include <algorithm>
+#include <sched.h>
+#include <sys/syscall.h>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -80,22 +83,9 @@ std::string sandbox_tool() {
 bool sandbox_available() { return !sandbox_tool().empty(); }
 
 std::vector<std::string> sandbox_arguments(const std::string& workspace, const std::string& relay_folder) {
-    std::vector<std::string> arguments = {
-        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
-        "--bind", workspace, workspace, "--unshare-net", "--unshare-ipc", "--unshare-pid", "--die-with-parent", "--new-session"};
-    // Credentials are hidden behind empty folders. Only folders that exist are covered; bubblewrap cannot mount onto a missing path in a read-only tree.
-    const std::string home = home_dir();
-    for (const char* secret : {".ssh", ".aws", ".azure", ".gnupg", ".config/gh", ".kube", ".docker", ".local/share/keyrings", ".password-store", ".netrc"}) {
-        const fs::path target = fs::path(home) / secret;
-        std::error_code failure;
-        if (starts_with(target.string(), workspace + "/")) continue;
-        if (fs::is_directory(target, failure)) { arguments.insert(arguments.end(), {"--tmpfs", target.string()}); }
-        else if (fs::is_regular_file(target, failure)) { arguments.insert(arguments.end(), {"--ro-bind", "/dev/null", target.string()}); }
-    }
-    // The relay's folder comes after the private /tmp, so it shows through when it lives there.
-    if (!relay_folder.empty()) arguments.insert(arguments.end(), {"--ro-bind", relay_folder, relay_folder});
-    arguments.insert(arguments.end(), {"--chdir", workspace, "--setenv", "TMPDIR", "/tmp"});
-    return arguments;
+    sandbox::Policy policy = sandbox::policy_for(workspace);
+    policy.relay_folder = relay_folder;
+    return sandbox::arguments(policy);
 }
 
 std::string quote(const std::string& argument) {
@@ -115,12 +105,60 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
     } input{input_fd};
     if (command.empty() || command.size() > 8000 || command.find('\0') != std::string::npos) throw Error("Use a shell command of 1–8,000 characters.");
     std::vector<std::string> arguments;
+    sandbox::Policy policy;
+    std::unique_ptr<sandbox::Placeholders> placeholders;
+    struct NamespaceFiles {
+        int user = -1, net = -1;
+        ~NamespaceFiles() { if (user >= 0) ::close(user); if (net >= 0) ::close(net); }
+    } shared;
+    // §2 the home folder's throwaway layer for this run, removed afterwards.
+    struct Layer {
+        fs::path base;
+        ~Layer() {
+            if (base.empty()) return;
+            std::error_code ignored;
+            for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, ignored); it != fs::recursive_directory_iterator(); it.increment(ignored)) {
+                if (it->is_directory(ignored)) ::chmod(it->path().c_str(), 0700);
+            }
+            ::chmod((base / "work" / "work").c_str(), 0700);
+            fs::remove_all(base, ignored);
+        }
+    } layer;
     if (sandboxed) {
         if (!sandbox_available()) throw Error("The sandbox (bubblewrap) is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.");
-        arguments = sandbox_arguments(workspace.root(), network ? network->folder().string() : "");
+        policy = sandbox::policy_for(workspace.root());
+        if (policy.executable.empty()) throw Error("The sandbox could not find Mason's own program to start the command with. No unrestricted fallback was run.");
+        if (network) {
+            policy.relay_folder = network->folder().string();
+            policy.relay_socket = network->socket_path().string();
+        }
+        // §7 Local servers: the command joins the project's long-lived network.
+        if (policy.project.local_servers) {
+            if (const int door = sandbox::shared_network(workspace.root(), policy.relay_socket); door > 0) {
+                shared.user = ::open(("/proc/" + std::to_string(door) + "/ns/user").c_str(), O_RDONLY | O_CLOEXEC);
+                shared.net = ::open(("/proc/" + std::to_string(door) + "/ns/net").c_str(), O_RDONLY | O_CLOEXEC);
+                policy.shared_network = shared.user >= 0 && shared.net >= 0;
+            }
+        }
+        if (!policy.project.hide_home && sandbox::overlay_supported()) {
+            layer.base = fs::temp_directory_path() / ("mason-layer-" + new_id().substr(0, 12));
+            std::error_code failure;
+            fs::create_directories(layer.base / "upper", failure);
+            fs::create_directories(layer.base / "work", failure);
+            ::chmod(layer.base.c_str(), 0700);
+            if (!failure) {
+                policy.overlay_upper = (layer.base / "upper").string();
+                policy.overlay_work = (layer.base / "work").string();
+            }
+        }
+        placeholders = std::make_unique<sandbox::Placeholders>(workspace.root());
+        arguments = sandbox::arguments(policy);
         arguments.insert(arguments.begin(), sandbox_tool());
+        const std::vector<std::string> inner = sandbox::inner_command(policy, path(), command);
+        arguments.insert(arguments.end(), inner.begin(), inner.end());
+    } else {
+        arguments.insert(arguments.end(), {path(), "-c", command});
     }
-    arguments.insert(arguments.end(), {path(), "-c", sandboxed && network ? network->wrap(command) : command});
 
     int pipe_ends[2];
     if (pipe2(pipe_ends, O_CLOEXEC) != 0) throw Error("The command could not start: no pipe.");
@@ -138,6 +176,18 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         const int standard_input = input.fd >= 0 ? input.fd : open("/dev/null", O_RDONLY);
         dup2(standard_input, 0); dup2(pipe_ends[1], 1); dup2(pipe_ends[1], 2);
         if (chdir(workspace.root().c_str()) != 0) _exit(126);
+        if (policy.shared_network && (setns(shared.user, CLONE_NEWUSER) != 0 || setns(shared.net, CLONE_NEWNET) != 0)) {
+            static const char said[] = "Mason: the project's shared network could not be joined, so the command was not run.\n";
+            if (write(2, said, sizeof said - 1) < 0) {}
+            _exit(126);
+        }
+        // Nothing of Mason's is handed on: no socket, file or pipe besides the three standard ones.
+        if (sandboxed) {
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3U, ~0U, 0U) != 0)
+#endif
+                for (int fd = 3; fd < 4096; fd++) ::close(fd);
+        }
         execv(argv[0], argv.data());
         _exit(127);
     }
@@ -192,6 +242,17 @@ CommandResult run(const std::string& command, const Workspace& workspace, bool s
         }
     }
     if (result.timed_out) result.output += "\n[Stopped: the command exceeded " + std::to_string(static_cast<int>(timeout_seconds)) + " seconds.]";
+    if (sandboxed) {
+        // §2 what the sandbox refused: exactly, from the throwaway layer, else from the failure's own words.
+        if (!policy.overlay_upper.empty()) {
+            result.refused = sandbox::overlay_writes(policy.overlay_upper, policy.home);
+            if (!result.refused.empty()) {
+                const std::vector<std::string> shown(result.refused.begin(), result.refused.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(8, result.refused.size())));
+                result.output += "\n[Sandbox: writes outside the writable folders were thrown away: " + join(shown, ", ") + (result.refused.size() > 8 ? " and more" : "") + "]";
+            }
+        }
+        if (result.refused.empty() && result.exit_code != 0) result.refused = sandbox::refused_paths(result.output, policy);
+    }
     return result;
 }
 

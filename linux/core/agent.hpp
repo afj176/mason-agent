@@ -347,7 +347,7 @@ private:
     /// internet for this project, Keep blocked) and returns what came of it; nothing when the sandbox was not the cause.
     /// `command` is what runs, `shown` what the user reads.
     std::optional<std::pair<std::string, std::string>> ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
-                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel);
+                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
     /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
     bool resuming_ = false;
     bool gate_ran_ = false;  // a beforeVerify hook ran at the latest answer: Mason built or ran something itself

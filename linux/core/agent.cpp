@@ -20,6 +20,7 @@
 #include "visuals.hpp"
 #include "step_out.hpp"
 #include "edits.hpp"
+#include "sandbox.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -89,7 +90,10 @@ std::string ApprovalRules::suggestion(const std::string& tool, const std::string
 // ---- agent -----------------------------------------------------------------------------------------------------
 
 Agent::Agent(SessionStore& store, ChatModel& model, Approve approve, Emit emit)
-    : store_(store), model_(model), approve_(std::move(approve)), emit_(std::move(emit)) {}
+    : store_(store), model_(model), approve_(std::move(approve)), emit_(std::move(emit)) {
+    // The sandbox reads each project's choices (writable folders, hidden paths, variables) from this store.
+    sandbox::use_home(store_.home());
+}
 
 const std::vector<ToolSpec>& Agent::tools() {
     static const std::vector<ToolSpec> specs = [] {
@@ -116,14 +120,24 @@ const std::vector<ToolSpec>& Agent::tools() {
             {"write_file", "Create a file (its folders are made), or overwrite one whose current text you have read or written in this request.",
              schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
             // outside_sandbox and reason are optional and come together (step_out).
-            {"run_shell", std::string("Run a shell command in the project folder and return its output. No interactive input; 120 second limit.") + step_out::kFields,
-             schema({{"command", {{"type", "string"}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
+            {"run_shell", std::string("Run a shell command in the project folder and return its output. No interactive input; 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
+             schema({{"command", {{"type", "string"}}}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
         };
     }();
     return specs;
 }
 
 namespace {
+
+/// A command's deadline (docs/design/sandbox.md §8): 120 seconds, or what the model asked for, at most 10 minutes.
+double command_seconds(const json& arguments) {
+    if (!arguments.is_object() || !arguments.contains("timeout_seconds")) return 120;
+    const json& given = arguments["timeout_seconds"];
+    if (!given.is_number()) throw Error("timeout_seconds must be a number of seconds from 1 to 600.");
+    const double seconds = given.get<double>();
+    if (!(seconds >= 1 && seconds <= 600)) throw Error("timeout_seconds must be a number of seconds from 1 to 600.");
+    return seconds;
+}
 
 std::string system_prompt(const Session& session) {
     const bool plan = access_tools::level_of(session) == access_tools::Level::Plan;
@@ -387,8 +401,8 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
         list.push_back({"poll_job", "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                         schema({{"id", text}, {"wait_ms", {{"type", "integer"}, {"minimum", 0}, {"maximum", 10000}}}}, {"id", "wait_ms"})});
         list.push_back({"stop_job", "Stop a job and return its output.", schema({{"id", text}}, {"id"})});
-        list.push_back({"run_command", std::string("Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit.") + step_out::kFields,
-                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}},
+        list.push_back({"run_command", std::string("Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
+                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}},
                                {"program", "arguments", "directory"})});
         list.push_back({"start_terminal", "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                         schema({{"command", text}}, {"command"})});
@@ -707,7 +721,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         NetworkRelay* through = sandboxed ? relay(session) : nullptr;
         const size_t heard = through ? through->receipts().size() : 0;
         try {
-            result = shell::run(command, workspace, sandboxed, 120, cancel, nullptr, -1, through);
+            result = shell::run(command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
             result.output += network_note(heard);
         } catch (const Error& refused) {
             record_command_changes(before, workspace, session);
@@ -727,11 +741,13 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
         if (sandboxed && result.exit_code != 0 && !result.timed_out) {
             Activity receipt;
-            if (const auto asked = ask_about_sandbox(command, subject, output, receipt, workspace, session, cancel)) {
+            if (const auto asked = ask_about_sandbox(command, subject, output, receipt, workspace, session, cancel, result.refused)) {
                 stepped_out_ = !receipt.subject.empty();
                 return *asked;
             }
         }
+        // A sandboxed failure Mason did not ask about tells the model the way out.
+        if (sandboxed && result.exit_code != 0) output += std::string("\n") + step_out::kHint;
         return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output};
     }
     if (call.name == "poll_job" || call.name == "stop_job" || call.name == "terminal_status" || call.name == "terminal_stop") {
@@ -1968,8 +1984,9 @@ NetworkRelay* Agent::relay(const Session& session) {
             const std::set<std::string> always = network_settings::always_allowed(store_.home(), session.workspace);
             network_ = std::make_unique<NetworkRelay>([this, always](const std::string& host) {
                 if (always.count(host)) return true;
-                return approve_ && approve_(ApprovalRequest{"network", "Let this request's commands reach " + host + " over HTTPS",
-                                                            "A sandboxed command is trying to connect to " + host + " on port 443. Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer, your local network and plain HTTP.",
+                const bool plain_port = host.find(':') != std::string::npos;
+                return approve_ && approve_(ApprovalRequest{"network", "Let this request's commands reach " + host,
+                                                            "A sandboxed command is trying to connect to " + host + (plain_port ? "" : " on port 443 (HTTPS)") + ". Allowing it lets commands in this request send and receive data there until the request ends. Everything else stays blocked: this computer and your local network.",
                                                             host});
             });
         } catch (const std::exception&) {
@@ -2267,9 +2284,9 @@ std::optional<std::string> Agent::stale(const Workspace& workspace, const std::s
 void Agent::see(const Workspace& workspace, const std::string& path, const std::string& text) { seen_[seen_key(workspace, path)] = text; }
 
 std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
-                                                                            const Workspace& workspace, Session& session, const CancelToken& cancel) {
+                                                                            const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused) {
     using Outcome = std::pair<std::string, std::string>;
-    const std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root());
+    const std::optional<step_out::Cause> found = step_out::cause(shown, output, workspace.root(), refused);
     if (!found) return std::nullopt;
     ApprovalRequest request{"sandbox", found->title, found->line, shown};
     request.choices = step_out::choices(*found, network_settings::asks(session, store_.home()));
@@ -2285,18 +2302,35 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
     const std::string picked = request.choices[static_cast<size_t>(index)];
     if (picked == step_out::kKeepBlocked) return Outcome{"failed", output + "\n" + step_out::kKeptBlocked};
     const bool outside = picked == step_out::kRunOutside;
-    if (!outside) {
-        // Allow internet: this project's internet becomes Ask (kept for its later sessions too), and the command runs
-        // again through the relay.
+    const bool writing = !found->folder.empty() && picked == step_out::allow_folder(found->folder);
+    std::string allowed_note;
+    if (writing) {
+        // Allow writing: the folder joins the project's writable folders (listed in Settings and /sandbox), and the
+        // command runs again in the sandbox.
+        try {
+            sandbox::allow_write(store_.home(), workspace.root(), found->folder);
+        } catch (const std::exception& error) {
+            return Outcome{"failed", output + "\n" + error.what()};
+        }
+        allowed_note = "\n[The user allowed writing to " + found->folder + " for this project; it ran again in the sandbox.]";
+    } else if (!outside) {
+        // Allow the host (or the internet): this project's internet becomes Ask (kept for its later sessions too), the
+        // host is kept with the project's allowed hosts, and the command runs again through the relay.
         try {
             network_settings::set_project(store_.home(), session.project.empty() ? session.workspace : session.project, "ask");
+            if (!found->host.empty() && picked == step_out::allow_host(found->host)) {
+                ApprovalRules(store_.home(), session.workspace).add("network", found->host);
+                if (network_) network_->allow(found->host);
+            }
         } catch (const std::exception&) {
             // Kept for this session at least.
         }
         session.network = "ask";
         store_.save(session);
+        allowed_note = found->host.empty() || picked != step_out::allow_host(found->host) ? "\n[The user allowed internet for this project; it ran again through Mason's relay.]"
+                                                                                          : "\n[The user allowed " + found->host + " for this project; it ran again through Mason's relay.]";
     }
-    emit_({AgentEvent::Kind::Status, outside ? "Running the command outside the sandbox" : "Running the command again with internet", {}});
+    emit_({AgentEvent::Kind::Status, outside ? "Running the command outside the sandbox" : writing ? "Running the command again" : "Running the command again with internet", {}});
     const snapshot::Map before = snapshot::capture(workspace, snapshot_);
     NetworkRelay* through = outside ? nullptr : relay(session);
     const size_t heard = through ? through->receipts().size() : 0;
@@ -2315,7 +2349,7 @@ std::optional<std::pair<std::string, std::string>> Agent::ask_about_sandbox(cons
         const std::vector<std::string> listed(changed.begin(), changed.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(12, changed.size())));
         said += "\n[Files changed by this command: " + join(listed, ", ") + (changed.size() > 12 ? " and " + std::to_string(changed.size() - 12) + " more" : "") + "]";
     }
-    said += outside ? "\n[The user ran this once outside the sandbox.]" : "\n[The user allowed internet for this project; it ran again through Mason's relay.]";
+    said += outside ? "\n[The user ran this once outside the sandbox.]" : allowed_note;
     return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", said};
 }
 
@@ -2565,7 +2599,7 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             NetworkRelay* through = sandboxed ? relay(session) : nullptr;
             const size_t heard = through ? through->receipts().size() : 0;
             try {
-                result = shell::run(*command, workspace, sandboxed, 120, cancel, nullptr, -1, through);
+                result = shell::run(*command, workspace, sandboxed, command_seconds(arguments), cancel, nullptr, -1, through);
                 result.output += network_note(heard);
             } catch (const Error& refused) {
                 record_command_changes(before, workspace, session);
@@ -2584,8 +2618,9 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             // A sandboxed failure the sandbox caused: Mason asks the user what to do, and the model gets what came of it.
             if (sandboxed && result.exit_code != 0 && !result.timed_out) {
-                if (const auto asked = ask_about_sandbox(*command, *command, output, activity, workspace, session, cancel)) return finish(asked->first, asked->second);
+                if (const auto asked = ask_about_sandbox(*command, *command, output, activity, workspace, session, cancel, result.refused)) return finish(asked->first, asked->second);
             }
+            if (sandboxed && result.exit_code != 0) output += std::string("\n") + step_out::kHint;
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
         if (call.name == "mcp_tools" || call.name == "mcp_resources" || call.name == "mcp_read" || call.name == "mcp_call") {

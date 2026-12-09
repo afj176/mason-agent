@@ -10,6 +10,7 @@
 #include "delivery.hpp"
 #include "experiments.hpp"
 #include "network.hpp"
+#include "sandbox.hpp"
 #include "policy.hpp"
 #include "roles.hpp"
 #include "updates.hpp"
@@ -391,6 +392,8 @@ void SettingsPage::refresh() {
     if (!workspace.empty() && rules.rules().empty()) row(approvals, "No saved rules", "Choose Always Allow… on an approval to save one for this project.");
     for (size_t index = 0; index < rules.rules().size(); index++) {
         const auto& rule = rules.rules()[index];
+        // The sandbox's own choices are listed under Sandbox.
+        if (starts_with(rule.tool, "sandbox_")) continue;
         AdwActionRow* line = row(approvals, "Allow " + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
         button(line, "Revoke", [report, home, workspace, index] {
             report([&] {
@@ -603,6 +606,35 @@ void SettingsPage::refresh() {
     for (const std::string& host : chat_hosts) {
         AdwActionRow* line = row(internet_group, host, "Always allowed in Chat, on this computer");
         button(line, "Remove", [report, home, host] { report([&] { network_settings::forget_in_chat(home, host); }); });
+    }
+
+    // ---- sandbox (docs/design/sandbox.md) ----
+    if (!workspace.empty()) {
+        const sandbox::ProjectSettings box = sandbox::load(home, workspace);
+        AdwPreferencesGroup* sandbox_group = group(content_, "Sandbox", "Commands in Auto write " + project + ", your cache folder and a private /tmp. Credential folders and Mason's data are hidden. When something is blocked, Mason asks and keeps your answer here.");
+        for (const std::string& folder : box.writable) {
+            AdwActionRow* line = row(sandbox_group, folder, "Commands may write here in " + project);
+            button(line, "Remove", [report, home, workspace, folder] { report([&] { sandbox::forget_write(home, workspace, folder); }); });
+        }
+        for (const std::string& path : box.deny_read) {
+            AdwActionRow* line = row(sandbox_group, path, "Hidden from commands in " + project);
+            button(line, "Remove", [report, home, workspace, path] { report([&] { sandbox::forget_deny_read(home, workspace, path); }); });
+        }
+        for (const std::string& name : box.env_pass) {
+            AdwActionRow* line = row(sandbox_group, name, "Passed through to commands although its name looks secret");
+            button(line, "Remove", [report, home, workspace, name] { report([&] { sandbox::forget_env(home, workspace, name); }); });
+        }
+        AdwActionRow* reads = row(sandbox_group, "Block reading outside the project", "Hides your whole home folder from commands, except the folders they may write.");
+        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, workspace](bool on) { report([&] { sandbox::set_hide_home(home, workspace, on); }); });
+        std::string servers_detail = "A server one command starts can be reached by later commands and by your browser at the same localhost port.";
+        if (box.local_servers) {
+            for (int port : sandbox::forwarded_ports(workspace)) servers_detail += "\nhttp://127.0.0.1:" + std::to_string(port);
+        }
+        AdwActionRow* servers = row(sandbox_group, "Local servers", servers_detail);
+        toggle(servers, box.local_servers, "Local servers", [report, home, workspace](bool on) { report([&] { sandbox::set_local_servers(home, workspace, on); }); });
+        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, workspace](const std::string& text) { report([&] { sandbox::allow_write(home, workspace, text); }); });
+        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, workspace](const std::string& text) { report([&] { sandbox::deny_read(home, workspace, text); }); });
+        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, workspace](const std::string& text) { report([&] { sandbox::pass_env(home, workspace, text); }); });
     }
 
     // ---- code search by meaning ----

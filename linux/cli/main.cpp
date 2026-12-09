@@ -42,6 +42,7 @@
 #include "chat.hpp"
 #include "abilities.hpp"
 #include "step_out.hpp"
+#include "sandbox.hpp"
 #include "scenes.hpp"
 #include "terminal.hpp"
 #include "live.hpp"
@@ -1410,6 +1411,10 @@ private:
             store_.save(session_);
             return true;
         }
+        if (name == "/sandbox") {
+            for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
+            return true;
+        }
         if (name == "/roles" || name == "/role") {
             // "/roles visual" alone: whether the model in use reads images, and the models here that do.
             if (to_lower(trim(rest)) == "visual") {
@@ -1607,6 +1612,7 @@ private:
             {"/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"},
             {"/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"},
             {"/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"},
+            {"/sandbox", "This project's sandbox: writable folders, hidden paths, variables, Local servers (see /sandbox help)"},
             {"/skills", "Every skill: on, off or hidden, where it comes from and what it is for"},
             {"/skills show NAME", "Print a skill's path and its SKILL.md"},
             {"/skills new NAME [description]", "Make a skill in .mason/skills"},

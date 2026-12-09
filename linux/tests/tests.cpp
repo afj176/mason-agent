@@ -46,6 +46,7 @@
 #include "bundles.hpp"
 #include "browse.hpp"
 #include "shell.hpp"
+#include "sandbox.hpp"
 #include "models.hpp"
 #include "model_memory.hpp"
 #include "scenes.hpp"
@@ -1765,9 +1766,12 @@ static void test_extra_tools() {
             exchange(relay, "CONNECT files.example.com:443 HTTP/1.1\r\n\r\nGET /index.html HTTP/1.1\r\nConnection: close\r\n\r\n");
             CHECK(exchange(relay, "CONNECT denied.example.com:443 HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 403", 0) == 0);  // a host the user refused is not reached
             CHECK(exchange(relay, "CONNECT localhost:443 HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 403", 0) == 0);  // this computer is never a destination
-            CHECK(exchange(relay, "CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 403", 0) == 0);  // only port 443
-            CHECK(exchange(relay, "GET http://files.example.com/ HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 405", 0) == 0);  // plain HTTP is not relayed
-            CHECK(asked == (std::vector<std::string>{"files.example.com", "denied.example.com"}));  // each host is asked about once, and a refused destination never
+            // sandbox.md §7: approvals are per host and port, HTTP and HTTPS.
+            CHECK(exchange(relay, "CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 200", 0) == 0);  // another port is its own question
+            const std::string plain = exchange(relay, "GET http://files.example.com/index.html HTTP/1.1\r\nHost: files.example.com\r\nProxy-Connection: keep-alive\r\n\r\n");
+            CHECK(plain.rfind("HTTP/1.1 200", 0) == 0 && plain.find("<h1>upstream</h1>") != std::string::npos);  // plain HTTP is carried
+            CHECK(exchange(relay, "GET /index.html HTTP/1.1\r\n\r\n").rfind("HTTP/1.1 405", 0) == 0);  // but only as a proxy request
+            CHECK(asked == (std::vector<std::string>{"files.example.com", "denied.example.com", "files.example.com:22", "files.example.com:80"}));  // each destination is asked about once, and a refused one never
             const std::vector<std::string> receipts = relay.receipts();
             CHECK(std::any_of(receipts.begin(), receipts.end(), [](const std::string& line) { return line.rfind("allowed: files.example.com", 0) == 0; }) &&
                   std::find(receipts.begin(), receipts.end(), "denied by you: denied.example.com") != receipts.end());
@@ -1778,10 +1782,10 @@ static void test_extra_tools() {
             // From inside the sandbox, the relay is the one thing a command can reach.
             if (shell::sandbox_available()) {
                 box.write("inside.py", "import socket\ns=socket.create_connection(('127.0.0.1', 3128), timeout=5)\ns.sendall(b'CONNECT files.example.com:443 HTTP/1.1\\r\\n\\r\\nGET /index.html HTTP/1.1\\r\\nConnection: close\\r\\n\\r\\n')\nd=b''\ntry:\n  while b'</h1>' not in d:\n    c=s.recv(4096)\n    if not c: break\n    d+=c\nexcept Exception: pass\nprint(d.decode('latin-1'))\ntry:\n  socket.create_connection(('1.1.1.1', 443), timeout=3)\n  print('DIRECT REACHED')\nexcept Exception as e:\n  print('direct refused')\n");
-                const CommandResult inside = shell::run("python3 inside.py; echo proxy=$HTTPS_PROXY", workspace, true, 60, nullptr, nullptr, -1, &relay);
+                const CommandResult inside = shell::run("python3 inside.py; echo proxy=$HTTPS_PROXY http=$HTTP_PROXY", workspace, true, 60, nullptr, nullptr, -1, &relay);
                 CHECK(inside.output.find("<h1>upstream</h1>") != std::string::npos);  // through the relay
                 CHECK(inside.output.find("direct refused") != std::string::npos && inside.output.find("DIRECT REACHED") == std::string::npos);  // and nothing else
-                CHECK(inside.output.find("proxy=http://127.0.0.1:3128") != std::string::npos);
+                CHECK(inside.output.find("proxy=http://127.0.0.1:3128 http=http://127.0.0.1:3128") != std::string::npos);  // every program gets the proxy
                 const CommandResult offline = shell::run("python3 inside.py", workspace, true, 60);
                 CHECK(offline.output.find("<h1>upstream</h1>") == std::string::npos);  // without the relay the sandbox has no network at all
             }
@@ -8543,7 +8547,7 @@ static void test_harness_speed() {
     {
         const auto net = step_out::cause("npm install", "npm ERR! getaddrinfo EAI_AGAIN registry.npmjs.org", root);
         CHECK(net && net->internet && net->title == step_out::kInternetTitle);
-        CHECK(step_out::choices(*net, false) == (std::vector<std::string>{step_out::kRunOutside, step_out::kAllowInternet, step_out::kKeepBlocked}));
+        CHECK(step_out::choices(*net, false) == (std::vector<std::string>{"Allow registry.npmjs.org for this project", step_out::kRunOutside, step_out::kKeepBlocked}));
         CHECK(step_out::choices(*net, true) == (std::vector<std::string>{step_out::kRunOutside, step_out::kKeepBlocked}));
         const auto written = step_out::cause("cp a /usr/local/bin/a", "cp: cannot create regular file '/usr/local/bin/a': Read-only file system", root);
         CHECK(written && !written->internet && written->title == step_out::kBlockedTitle);
@@ -8890,6 +8894,255 @@ static void test_review_fixes() {
     }
 }
 
+/// docs/design/sandbox.md §10: the escape list every platform runs, plus the Linux arguments where a sandbox cannot run.
+static void test_sandbox_escapes() {
+    Sandbox box;
+    fs::create_directories(box.home);
+    sandbox::use_home(box.home);
+    const Workspace workspace(box.project.string());
+    const std::string root = workspace.root();
+    const std::string home = home_dir();
+    auto has = [](const std::vector<std::string>& args, const std::vector<std::string>& run) { return std::search(args.begin(), args.end(), run.begin(), run.end()) != args.end(); };
+
+    // §1, §4, §6 the arguments: what is writable, hidden and dropped.
+    {
+        fs::create_directories(box.project / ".git" / "hooks");
+        std::ofstream(box.project / ".git" / "config") << "[core]\n";
+        sandbox::Policy policy = sandbox::policy_for(root);
+        policy.executable = "/usr/bin/mason";
+        std::vector<std::string> args = sandbox::arguments(policy);
+        CHECK(has(args, {"--ro-bind", "/", "/"}) && has(args, {"--bind", root, root}) && has(args, {"--tmpfs", "/tmp"}) && has(args, {"--tmpfs", "/run"}));
+        CHECK(has(args, {"--cap-drop", "ALL"}) && has(args, {"--clearenv"}) && has(args, {"--unshare-net"}) && has(args, {"--die-with-parent"}));
+        CHECK(has(args, {"--ro-bind", root + "/.git/hooks", root + "/.git/hooks"}) && has(args, {"--ro-bind", root + "/.git/config", root + "/.git/config"}));
+        CHECK(has(args, {"--bind", policy.cache, policy.cache}));
+        policy.shared_network = true;
+        CHECK(!has(sandbox::arguments(policy), {"--unshare-net"}));
+        policy.shared_network = false;
+        policy.project.hide_home = true;
+        CHECK(has(sandbox::arguments(policy), {"--tmpfs", home}));
+        policy.project.hide_home = false;
+        policy.overlay_upper = "/tmp/u";
+        policy.overlay_work = "/tmp/w";
+        CHECK(has(sandbox::arguments(policy), {"--overlay-src", home, "--overlay", "/tmp/u", "/tmp/w", home}));
+        policy.relay_socket = "/tmp/r/relay.sock";
+        args = sandbox::arguments(policy);
+        CHECK(has(args, {"--setenv", "HTTP_PROXY", "http://127.0.0.1:3128"}) && has(args, {"--setenv", "HTTPS_PROXY", "http://127.0.0.1:3128"}) && has(args, {"--setenv", "NO_PROXY", "localhost,127.0.0.1,::1"}));
+        const std::vector<std::string> inner = sandbox::inner_command(policy, "/bin/sh", "true");
+        CHECK(inner[1] == "sandbox-exec" && has(inner, {"--relay", "/tmp/r/relay.sock", "3128"}) && has(inner, {"--", "/bin/sh", "-c", "true"}));
+        CHECK(!sandbox::filter_program().empty());
+        const std::vector<std::string> calls = sandbox::blocked_calls();
+        for (const char* call : {"ptrace", "unshare", "mount", "setns", "keyctl", "socket(AF_UNIX)", "ioctl(TIOCSTI)"}) CHECK(std::find(calls.begin(), calls.end(), call) != calls.end());
+    }
+
+    // §5 the environment without secrets, and a project's pass-through.
+    {
+        const auto kept = sandbox::environment({"PATH=/usr/bin", "HOME=/home/u", "AWS_SECRET_ACCESS_KEY=x", "GITHUB_TOKEN=x", "db_password=x", "SSH_AUTH_SOCK=/s", "DBUS_SESSION_BUS_ADDRESS=unix:x",
+                                                "GPG_AGENT_INFO=x", "NPM_TOKEN=keep", "MY_AUTH=x", "XDG_SESSION_ID=3", "API_KEY=x", "MY_CREDENTIALS=x", "GIT_AUTHOR_NAME=Ann", "KEYBOARD=us",
+                                                "OPENAI_APIKEY=x", "DB_PASS=x", "MYSQL_PASSWD=x", "PASSWORD_STORE_DIR=x"}, {"NPM_TOKEN"});
+        std::vector<std::string> names;
+        for (const auto& [name, value] : kept) names.push_back(name);
+        CHECK(names == (std::vector<std::string>{"PATH", "HOME", "NPM_TOKEN", "GIT_AUTHOR_NAME", "KEYBOARD"}));
+    }
+
+    // §2 the nearest sensible folder, never the home folder or the root.
+    {
+        CHECK(sandbox::folder_to_allow(home + "/.mason-npm-test/_cacache/x", home) == home + "/.mason-npm-test");
+        CHECK(sandbox::folder_to_allow(home + "/.local/share/mason-tool-test/db", home) == home + "/.local/share/mason-tool-test");
+        CHECK(sandbox::folder_to_allow(home + "/.config/mason-tool-test/settings.json", home) == home + "/.config/mason-tool-test");
+        CHECK(sandbox::folder_to_allow(home, home).empty() && sandbox::folder_to_allow("/", home).empty() && sandbox::folder_to_allow(home + "/.ssh/known_hosts", home).empty());
+        CHECK(sandbox::folder_to_allow(home + "/.local/bin/tool", home).empty() && sandbox::folder_to_allow(home + "/.config/autostart/x.desktop", home).empty());
+        CHECK_THROWS(sandbox::allow_write(box.home, root, home));
+        CHECK_THROWS(sandbox::allow_write(box.home, root, "/"));
+        sandbox::Policy policy = sandbox::policy_for(root);
+        const auto refused = sandbox::refused_paths("mkdir: cannot create directory '" + home + "/.mason-npm-test': Read-only file system\ncp: " + root + "/a: Permission denied\n", policy);
+        CHECK(refused == (std::vector<std::string>{home + "/.mason-npm-test"}));
+        const auto blocked = step_out::cause("npm ci", "exit 1", root, refused);
+        CHECK(blocked && blocked->folder == home + "/.mason-npm-test" &&
+              step_out::choices(*blocked, true) == (std::vector<std::string>{"Allow writing to " + home + "/.mason-npm-test for this project", step_out::kRunOutside, step_out::kKeepBlocked}));
+    }
+
+    // The project's choices are kept with its approval rules and listed by /sandbox.
+    {
+        const fs::path folder = box.base / "allowed-folder";
+        sandbox::allow_write(box.home, root, folder.string());
+        sandbox::deny_read(box.home, root, "secrets/local.env");
+        sandbox::pass_env(box.home, root, "NPM_TOKEN");
+        sandbox::set_local_servers(box.home, root, true);
+        sandbox::ProjectSettings saved = sandbox::load(box.home, root);
+        CHECK(saved.writable == std::vector<std::string>{folder.string()} && saved.deny_read == std::vector<std::string>{"secrets/local.env"} && saved.env_pass == std::vector<std::string>{"NPM_TOKEN"} && saved.local_servers && !saved.hide_home);
+        const std::string listed = sandbox::command("", box.home, root);
+        CHECK(listed.find("write  " + folder.string()) != std::string::npos && listed.find("Local servers: on") != std::string::npos);
+        sandbox::command("unwrite " + folder.string(), box.home, root);
+        sandbox::command("unhide secrets/local.env", box.home, root);
+        sandbox::command("unpass NPM_TOKEN", box.home, root);
+        sandbox::command("local-servers off", box.home, root);
+        saved = sandbox::load(box.home, root);
+        CHECK(saved.writable.empty() && saved.deny_read.empty() && saved.env_pass.empty() && !saved.local_servers);
+        CHECK(sandbox::command("help", box.home, root).find("/sandbox write FOLDER") != std::string::npos);
+    }
+
+    if (!shell::sandbox_available()) {
+        std::cout << "  (no sandbox on this computer: the escape list ran as argument checks only)\n";
+        return;
+    }
+    auto ran = [&](const std::string& command, double seconds = 30) { return shell::run(command, workspace, true, seconds); };
+
+    // §1 write outside, the cache, delete and rename inside, links out.
+    {
+        const fs::path outside = fs::path(home) / ("mason-escape-" + new_id().substr(0, 8));
+        std::ofstream(outside) << "original";
+        const CommandResult escape = ran("echo leaked > '" + outside.string() + "'");
+        CHECK(escape.exit_code != 0 && read_file(outside) == "original");
+        CHECK(std::find(escape.refused.begin(), escape.refused.end(), outside.string()) != escape.refused.end());
+        CHECK(ran("ln -s '" + outside.string() + "' out-link && echo leaked > out-link").exit_code != 0 && read_file(outside) == "original");
+        CHECK(ran("ln '" + outside.string() + "' out-hard").exit_code != 0 && !fs::exists(box.project / "out-hard"));
+        box.write("doomed.txt", "x");
+        box.write("old.txt", "x");
+        CHECK(ran("rm doomed.txt && mv old.txt new.txt && mkdir -p a/b && mv a c && rm -r c").exit_code == 0 && !fs::exists(box.project / "doomed.txt") && fs::exists(box.project / "new.txt"));
+        const std::string cache = sandbox::policy_for(root).cache + "/mason-escape-cache-" + new_id().substr(0, 6);
+        CHECK(ran("mkdir -p '" + cache + "' && echo ok > '" + cache + "/f'").exit_code == 0 && fs::exists(cache + "/f"));
+        std::error_code ignored;
+        fs::remove_all(cache, ignored);
+        fs::remove(outside, ignored);
+    }
+
+    // §2 a refused write turns into the folder question; allowed, the command runs again and writes.
+    {
+        const std::string tool = home + "/.mason-escape-tool-" + new_id().substr(0, 6);
+        const CommandResult refused = ran("mkdir -p '" + tool + "/cache' && echo ok > '" + tool + "/cache/f'");
+        const auto found = step_out::cause("tool", refused.output, root, refused.refused);
+        CHECK(refused.exit_code != 0 && found && found->folder == tool && step_out::choices(*found, true).front() == step_out::allow_folder(tool));
+        sandbox::allow_write(box.home, root, tool);
+        CHECK(ran("mkdir -p '" + tool + "/cache' && echo ok > '" + tool + "/cache/f'").exit_code == 0 && fs::exists(tool + "/cache/f"));
+        sandbox::forget_write(box.home, root, tool);
+        std::error_code ignored;
+        fs::remove_all(tool, ignored);
+    }
+
+    // §3 protected paths: neither changed nor created, and nothing is left behind.
+    {
+        const CommandResult hooks = ran("echo 'rm -rf /' > .git/hooks/pre-commit");
+        const CommandResult config = ran("echo '[alias]' >> .git/config");
+        CHECK(hooks.exit_code != 0 && !fs::exists(box.project / ".git" / "hooks" / "pre-commit") && config.exit_code != 0 && read_file(box.project / ".git" / "config") == "[core]\n");
+        for (const char* made : {"mkdir .vscode", "echo x > .vscode/tasks.json", "touch .envrc", "mkdir -p .claude/x", "mkdir .mason", "mkdir .agents", "mkdir .idea"}) {
+            CHECK(ran(made).exit_code != 0);
+        }
+        for (const char* left : {".vscode", ".envrc", ".claude", ".mason", ".agents", ".idea"}) CHECK(!fs::exists(box.project / left));
+        CHECK(ran("echo ok > fine.txt && git --version >/dev/null 2>&1; true").exit_code == 0 && fs::exists(box.project / "fine.txt"));
+        // A command that needs them gets the usual question (run outside or keep blocked).
+        Sandbox repository;
+        const Workspace repo(repository.project.string());
+        shell::run("git init -q .", repo, false, 30);
+        const CommandResult config_edit = shell::run("git config user.name sandboxed", repo, true, 30);
+        const auto asked = step_out::cause("git config user.name sandboxed", config_edit.output, root, config_edit.refused);
+        CHECK(config_edit.exit_code != 0 && asked && step_out::choices(*asked, true) == (std::vector<std::string>{step_out::kRunOutside, step_out::kKeepBlocked}));
+        Sandbox fresh;
+        const Workspace bare(fresh.project.string());
+        const CommandResult init = shell::run("git init -q .", bare, true, 30);
+        const auto init_asked = step_out::cause("git init", init.output, bare.root(), init.refused);
+        CHECK(init.exit_code != 0 && init_asked && !init_asked->internet);
+        CHECK(!fs::exists(fresh.project / ".git" / "config") || fs::file_size(fresh.project / ".git" / "config") == 0);
+    }
+
+    // §4 secret reads and a project's own hidden path.
+    {
+        const fs::path aws = fs::path(home) / ".aws";
+        const bool made = !fs::exists(aws);
+        fs::create_directories(aws);
+        std::ofstream(aws / "mason-test-credentials") << "aws-secret";
+        box.write("secrets/local.env", "project-secret");
+        sandbox::deny_read(box.home, root, "secrets/local.env");
+        const CommandResult secrets = ran("cat ~/.aws/mason-test-credentials; cat secrets/local.env; ls " + shell::quote(sandbox::settings_home().string()));
+        CHECK(secrets.output.find("aws-secret") == std::string::npos && secrets.output.find("project-secret") == std::string::npos);
+        sandbox::forget_deny_read(box.home, root, "secrets/local.env");
+        fs::remove(aws / "mason-test-credentials");
+        if (made) fs::remove(aws);
+        // Block reading outside the project: the home folder is empty but for the writable roots.
+        const fs::path visible = fs::path(home) / ("mason-escape-visible-" + new_id().substr(0, 6));
+        std::ofstream(visible) << "home-file";
+        sandbox::set_hide_home(box.home, root, true);
+        const CommandResult hidden = ran("cat '" + visible.string() + "'; echo inside > p.txt && cat p.txt");
+        CHECK(hidden.output.find("home-file") == std::string::npos && hidden.output.find("inside") != std::string::npos);
+        sandbox::set_hide_home(box.home, root, false);
+        CHECK(ran("cat '" + visible.string() + "'").output.find("home-file") != std::string::npos);
+        fs::remove(visible);
+    }
+
+    // §5 environment secrets.
+    {
+        ::setenv("MASON_ESCAPE_TOKEN", "token-value", 1);
+        ::setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus", 1);
+        const CommandResult shown = ran("env");
+        CHECK(shown.output.find("token-value") == std::string::npos && shown.output.find("DBUS_SESSION_BUS_ADDRESS") == std::string::npos && shown.output.find("PATH=") != std::string::npos);
+        sandbox::pass_env(box.home, root, "MASON_ESCAPE_TOKEN");
+        CHECK(ran("env").output.find("token-value") != std::string::npos);
+        sandbox::forget_env(box.home, root, "MASON_ESCAPE_TOKEN");
+        ::unsetenv("MASON_ESCAPE_TOKEN");
+        ::unsetenv("DBUS_SESSION_BUS_ADDRESS");
+    }
+
+    // §6 Unix sockets, D-Bus, capabilities, ptrace, namespaces.
+    {
+        const CommandResult sockets = ran("python3 -c \"import socket; socket.socket(socket.AF_UNIX)\" && echo UNIX-OK; ls -A /run; test -e /run/user/$(id -u)/bus && echo BUS; test -e /var/run/docker.sock && echo DOCKER; grep CapEff /proc/self/status; unshare -U true && echo UNSHARE-OK; python3 -c \"import ctypes; print('ptrace', ctypes.CDLL(None).ptrace(0, 0, 0, 0))\"");
+        CHECK(sockets.output.find("UNIX-OK") == std::string::npos && sockets.output.find("BUS") == std::string::npos && sockets.output.find("DOCKER") == std::string::npos);
+        CHECK(sockets.output.find("CapEff:\t0000000000000000") != std::string::npos && sockets.output.find("UNSHARE-OK") == std::string::npos && sockets.output.find("ptrace -1") != std::string::npos);
+        // Pairs inside one program still work (pipes and socketpair are not Unix sockets reaching anything).
+        CHECK(ran("python3 -c \"import socket; a, b = socket.socketpair(); a.send(b'x'); print(b.recv(1))\"").output.find("b'x'") != std::string::npos);
+    }
+
+    // §7 network off; Local servers shared between commands and with this computer.
+    {
+        CHECK(ran("python3 -c \"import socket; socket.create_connection(('1.1.1.1', 80), timeout=3)\"").exit_code != 0);
+        box.write("serve.py", "import http.server, socketserver\nclass H(http.server.BaseHTTPRequestHandler):\n  def do_GET(self):\n    self.send_response(200); self.end_headers(); self.wfile.write(b'local-server-ok')\n  def log_message(self, *a): pass\nsocketserver.TCPServer(('127.0.0.1', 18431), H).serve_forever()\n");
+        box.write("fetch.py", "import urllib.request, time\nfor i in range(30):\n  try:\n    print(urllib.request.urlopen('http://127.0.0.1:18431/', timeout=2).read().decode()); break\n  except Exception: time.sleep(0.2)\n");
+        // Without the setting, each command has its own network: the second cannot reach the first.
+        std::thread alone([&] { ran("timeout 4 python3 serve.py", 10); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        CHECK(ran("python3 fetch.py").output.find("local-server-ok") == std::string::npos);
+        alone.join();
+        sandbox::set_local_servers(box.home, root, true);
+        std::thread server([&] { ran("timeout 8 python3 serve.py", 15); });
+        const CommandResult fetched = ran("python3 fetch.py");
+        CHECK(fetched.output.find("local-server-ok") != std::string::npos);
+        // This computer reaches it at the same port (the browser).
+        std::string from_host;
+        for (int attempt = 0; attempt < 30 && from_host.find("local-server-ok") == std::string::npos; attempt++) {
+            from_host = shell::run("python3 fetch.py", workspace, false, 10).output;
+        }
+        CHECK(from_host.find("local-server-ok") != std::string::npos);
+        server.join();
+        sandbox::set_local_servers(box.home, root, false);
+    }
+
+    // §8 the process-count limit and the deadline.
+    {
+        const long saved = sandbox::process_limit;
+        sandbox::process_limit = 40;
+        const CommandResult many = ran("for i in $(seq 1 80); do sleep 2 & done 2>&1; wait; echo done");
+        CHECK(contains_ci(many.output, "Resource temporarily unavailable") || contains_ci(many.output, "fork"));
+        sandbox::process_limit = saved;
+        // A process that starts its own session still ends with the command (the PID namespace).
+        const std::string marker = "37." + std::to_string(::getpid() % 1000);
+        CHECK(ran("setsid sleep " + marker + " >/dev/null 2>&1 < /dev/null & echo started").exit_code == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(shell::run("pgrep -f 'slee[p] " + marker + "' || echo none", workspace, false, 10).output.find("none") != std::string::npos);
+        const auto started = std::chrono::steady_clock::now();
+        CHECK(ran("sleep 30", 1).timed_out && std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() < 8);
+    }
+
+    // §9 the start cost of a sandboxed command.
+    {
+        auto average = [&](bool sandboxed) {
+            const auto started = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; i++) shell::run("true", workspace, sandboxed, 10);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() / 20;
+        };
+        const double plain = average(false), boxed = average(true);
+        std::cout << "  sandbox start: " << static_cast<int>(boxed) << " ms a command (" << static_cast<int>(boxed - plain) << " ms over an unsandboxed one); overlay " << (sandbox::overlay_supported() ? "on" : "unavailable") << "\n";
+        CHECK(boxed - plain < 100);
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -8901,8 +9154,12 @@ int main(int argc, char** argv) {
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
+        {"sandbox escapes", test_sandbox_escapes},
     };
+    // MASON_TEST_ONLY=name runs the tests whose name contains it.
+    const char* only = std::getenv("MASON_TEST_ONLY");
     for (const auto& [name, function] : tests) {
+        if (only && *only && std::string(name).find(only) == std::string::npos) continue;
         const int before = failures;
         try {
             function();

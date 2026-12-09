@@ -13,6 +13,9 @@ struct CommandResult {
     std::string output;
     bool truncated = false;
     bool timed_out = false;
+    /// A sandboxed run's refused writes (docs/design/sandbox.md §2): the exact paths from the home folder's throwaway
+    /// layer, or those the failure's EROFS/EACCES lines name.
+    std::vector<std::string> refused;
 };
 
 namespace shell {
@@ -40,8 +43,10 @@ std::string path();
 /// Path of bubblewrap (bwrap), which provides the Auto sandbox, or empty when it is missing or cannot create a sandbox here.
 std::string sandbox_tool();
 bool sandbox_available();
-/// The bubblewrap arguments for Auto: the whole system read-only, the project and a private /tmp writable,
-/// credential folders hidden, no network, and everything stopped when Mason exits.
+/// The bubblewrap arguments for Auto (docs/design/sandbox.md, built by sandbox::arguments): the whole system read-only,
+/// the project, the cache root, a private /tmp and the project's writable folders writable, protected project paths
+/// read-only, credentials and Mason's data hidden, host sockets hidden, a filtered environment, no capabilities, no
+/// network, and everything stopped when Mason exits.
 /// `relay_folder`, when given, is also visible inside: it holds the socket of Mason's network relay.
 std::vector<std::string> sandbox_arguments(const std::string& workspace, const std::string& relay_folder = "");
 

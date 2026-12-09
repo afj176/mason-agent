@@ -1,4 +1,5 @@
 #include "abilities.hpp"
+#include "sandbox.hpp"
 #include "generation.hpp"
 #include "notes.hpp"
 #include "language.hpp"
@@ -696,6 +697,15 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         changed.emit();
         return;
     }
+    if (name == "/sandbox") {
+        try {
+            notice.emit(sandbox::command(rest, home, folder));
+        } catch (const std::exception& error) {
+            notice.emit(error.what());
+        }
+        changed.emit();
+        return;
+    }
     if (name == "/access") {
         // Changes and Internet are this session's, like /network.
         Session updated = *current;
@@ -813,7 +823,7 @@ void Controller::send(const std::string& text) {
             else host_command(word, rest);
             return;
         }
-        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
+        static const std::set<std::string> hosted = {"/experiment", "/experiments", "/deliver", "/task", "/tasks", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/access", "/tools", "/skills"};
         if (hosted.count(word)) { host_command(word, space == std::string::npos ? "" : trim(input.substr(space))); return; }
     }
     if (lowered == "/agent" || starts_with(lowered, "/agent ")) { choose_agent(trim(input.substr(6))); return; }
