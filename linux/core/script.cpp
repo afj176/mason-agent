@@ -377,6 +377,13 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (values.count("visual-model")) {
             agent.set_vision(std::make_shared<ModelVision>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
         }
+        {
+            const Preferences chosen = Preferences::load();
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
+            agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
+            agent.prove_changes = chosen.prove_changes;
+            agent.unattended = true;
+        }
         agent.run(*session, prompt, cancel);
         std::string answer = session->turns.empty() ? "" : session->turns.back().answer;
         bool follows = true;

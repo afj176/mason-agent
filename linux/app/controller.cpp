@@ -172,6 +172,17 @@ void Controller::flush_feed() {
                 break;
             case AgentEvent::Kind::Caught: live_caught.push_back(event.caught); state = true; break;
             case AgentEvent::Kind::Progress: live_progress = event.progress; break;
+            case AgentEvent::Kind::Steered: {
+                // A steering message joined the running request: it shows under the request, which keeps running.
+                for (Session& item : sessions_) {
+                    if (item.turns.empty() || item.turns.back().id != live_turn_id) continue;
+                    item.turns.back().steering.push_back(event.text);
+                    session_versions_[item.id]++;
+                }
+                waiting_follow_ups = std::max(0, waiting_follow_ups - 1);
+                state = true;
+                break;
+            }
             case AgentEvent::Kind::FollowUp: {
                 // The previous request is finished: show it as it ended, and the follow-up as the request now running.
                 Session shown = *event.session;
@@ -919,8 +930,12 @@ void Controller::send(const std::string& text) {
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
-            // Settings › Step limit: 200 unless the user chose 1–500.
-            agent.action_limit = Agent::step_limit(Preferences::load().step_limit);
+            // Settings › Step limit: 200 unless the user chose 1–500. Settings › Time limit: none unless the user set
+            // one. Settings › Prove changes with tests: off unless the user turned it on.
+            const Preferences chosen = Preferences::load();
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
+            agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
+            agent.prove_changes = chosen.prove_changes;
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
             agent.run(working, input, cancel);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }

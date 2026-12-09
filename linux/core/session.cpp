@@ -286,6 +286,7 @@ json to_json(const Session& session) {
             if (!turn.checks->looked.empty()) saved["checks"]["looked"] = turn.checks->looked;
         }
         if (turn.planned_checks > 0) saved["plannedChecks"] = turn.planned_checks;
+        if (!turn.steering.empty()) saved["steering"] = turn.steering;
         if (turn.test_proof) saved["testProof"] = test_proof_json(*turn.test_proof);
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
@@ -456,6 +457,11 @@ Session session_from_json(const json& value) {
         turn.undone = item.value("undone", false);
         turn.first_activity = item.value("firstActivity", size_t{0});
         turn.planned_checks = item.value("plannedChecks", 0);
+        if (item.contains("steering") && item["steering"].is_array()) {
+            for (const json& text : item["steering"]) {
+                if (text.is_string()) turn.steering.push_back(text.get<std::string>());
+            }
+        }
         turn.caught = caught_from_json(item.value("caught", json::array()));
         turn.steps_saved = item.value("stepsSaved", 0);
         turn.compactions = item.value("compactions", 0);

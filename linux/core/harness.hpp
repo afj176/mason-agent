@@ -20,6 +20,12 @@ struct Entry {
     /// False when the file was written so close to the capture that it could change again without its
     /// modification time moving; such an entry is always read again.
     bool settled = true;
+    /// From Git (docs/design/agent-loop.md §9): in a repository a capture holds only the files that differ from HEAD,
+    /// and a file it leaves out is as HEAD has it. `base` is the file in HEAD (null when HEAD lacks it), `missing` a
+    /// file HEAD has that is deleted, and `head` the commit `base` came from.
+    bool git = false, missing = false;
+    std::shared_ptr<const std::string> base;
+    std::string head;
 };
 using Map = std::map<std::string, Entry>;
 
@@ -32,9 +38,16 @@ constexpr uintmax_t kMaxFileBytes = 8 * 1024 * 1024;
 constexpr uintmax_t kMaxTotalBytes = 256 * 1024 * 1024;
 constexpr size_t kMaxFiles = 5000;
 
-/// Reads the project. A file whose size and modification time match `previous` is taken from there instead of being
-/// read again. `complete` is set to false when a limit left some files out; those are not tracked.
+/// Reads the project. In a Git repository only the files that differ from HEAD are read (git status), so there is no
+/// walk of the whole tree; elsewhere every file is listed. A file whose size and modification time match `previous` is
+/// taken from there instead of being read again. `complete` is set to false when a limit left some files out; those
+/// are not tracked.
 Map capture(const Workspace& workspace, const Map& previous = {}, bool* complete = nullptr);
+/// Whether a capture came from Git: it then holds only the files that differ from HEAD.
+bool from_git(const Map& map);
+/// A file's content in a capture: its own entry, else (for a Git capture) as HEAD has it, taken from `other`'s base.
+/// Null when the file did not exist.
+std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other = {});
 /// What differs between two captures, in path order.
 std::vector<Change> changes(const Map& before, const Map& after);
 

@@ -1,6 +1,7 @@
-// The before-and-after test proof (docs/design/test-proof.md). Mason finds the project's own test suites from the
-// shared catalog, runs them on the change, puts back the original source for a moment (keeping the current tests),
-// runs them again, restores the change, and says what each test showed. The same rules as Windows' CodeTestProof.
+// The before-and-after test proof (docs/design/test-proof.md), the "Prove changes with tests" setting of
+// docs/design/agent-loop.md §2, off by default. Mason finds the project's own test suites from the shared catalog, runs
+// them on the change, runs them again on the code from before the change (with the current tests) in a temporary Git
+// worktree, never in the user's files, and says what each test showed. The same rules as Windows' CodeTestProof.
 #pragma once
 #include <chrono>
 #include <map>

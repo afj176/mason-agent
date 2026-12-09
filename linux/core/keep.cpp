@@ -448,23 +448,94 @@ Outcome undo_run(Session& session, const fs::path& home, const std::string& turn
     return outcome;
 }
 
+std::string commit_message(const std::string& answer, const std::vector<File>& files) {
+    // The subject: the answer's first sentence, as a short summary ("Fixed the total in calc.py"), when it says
+    // something; otherwise what happened to the files ("Add hello.txt").
+    std::string first;
+    for (const std::string& raw : split(answer, '\n')) {
+        std::string line = trim(raw);
+        while (!line.empty() && (line[0] == '#' || line[0] == '-' || line[0] == '*' || line[0] == '>')) line = trim(line.substr(1));
+        if (!line.empty()) { first = line; break; }
+    }
+    first = replace_all(replace_all(first, "**", ""), "`", "");
+    static const std::regex sentence_end(R"([.!?](\s|$))");
+    std::smatch end;
+    if (std::regex_search(first, end, sentence_end)) first = first.substr(0, static_cast<size_t>(end.position(0)));
+    static const std::regex speaker(R"(^(I've|I have|I)\s+)", std::regex::icase);
+    first = std::regex_replace(first, speaker, "");
+    if (!first.empty() && first[0] >= 'a' && first[0] <= 'z') first[0] = static_cast<char>(first[0] - 'a' + 'A');
+    const size_t words = split(trim(first), ' ', false).size();
+    std::string subject;
+    if (words >= 3) {
+        subject = first;
+    } else {
+        std::vector<std::string> added, removed, changed;
+        for (const File& file : files) (file.created ? added : file.deleted ? removed : changed).push_back(fs::path(file.path).filename().string());
+        std::vector<std::string> parts;
+        const auto said = [](const std::string& verb, const std::vector<std::string>& names) {
+            return verb + " " + (names.size() <= 3 ? join(names, ", ") : names[0] + ", " + names[1] + " and " + std::to_string(names.size() - 2) + " more");
+        };
+        if (!changed.empty()) parts.push_back(said("Update", changed));
+        if (!added.empty()) parts.push_back(said(parts.empty() ? "Add" : "add", added));
+        if (!removed.empty()) parts.push_back(said(parts.empty() ? "Remove" : "remove", removed));
+        subject = join(parts, "; ");
+    }
+    if (subject.empty()) subject = "Mason's changes";
+    subject = clip(subject, 72);
+    std::string body;
+    for (size_t i = 0; i < files.size() && i < 20; i++) body += "\n- " + files[i].path;
+    if (files.size() > 20) body += "\n- and " + std::to_string(files.size() - 20) + " more";
+    return subject + "\n\nChanged by Mason:" + body + "\n";
+}
+
 Outcome commit(const Session& session, const fs::path& home, const Turn& turn) {
     Outcome outcome;
     if (!is_repository(session)) { outcome.message = "Not committed: this project isn't a Git repository."; return outcome; }
-    std::vector<std::string> paths;
+    // The files this run changed, its commands' included, as the run left them (docs/design/agent-loop.md §10).
+    std::vector<File> chosen;
     for (const File& file : files_of(session, home, turn.id)) {
-        if (file.state != "undone") paths.push_back(file.path);
+        if (file.state != "undone") chosen.push_back(file);
     }
-    if (paths.empty()) return outcome;
+    if (chosen.empty()) return outcome;
     const Workspace workspace(session.workspace);
+    // A separate index holds HEAD plus Mason's version of each file, so an edit the user made meanwhile (in these files
+    // or any other, staged or not) is never committed. git commit itself runs, so signing and the user's other
+    // settings apply; the repository's hooks and file monitor are not started.
+    const fs::path scratch = home / "tmp" / ("commit-" + new_id().substr(0, 12));
+    fs::create_directories(scratch);
+    struct Cleanup {
+        fs::path folder;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
+    } cleanup{scratch};
+    std::string script = "set -e\ng() { git -c core.hooksPath=/dev/null -c core.fsmonitor= \"$@\"; }\nexport GIT_INDEX_FILE=" + shell::quote((scratch / "index").string()) +
+                         "\ng read-tree HEAD 2>/dev/null || g read-tree --empty\n";
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < chosen.size(); i++) {
+        const File& file = chosen[i];
+        const std::string path = shell::quote(file.path);
+        paths.push_back(file.path);
+        if (file.deleted || (!file.after && !file.opaque)) {
+            script += "g update-index --force-remove -- " + path + "\n";
+            continue;
+        }
+        std::string source = path;
+        if (file.after) {
+            const fs::path copy = scratch / ("file-" + std::to_string(i));
+            write_file_atomic(copy, *file.after);
+            source = shell::quote(copy.string());
+        }
+        script += "blob=$(g hash-object -w --path=" + path + " -- " + source + ")\n"
+                  "mode=$(g ls-files -s -- " + path + " | cut -c1-6)\n"
+                  "if [ -z \"$mode\" ]; then if [ -x " + path + " ]; then mode=100755; else mode=100644; fi; fi\n"
+                  "g update-index --add --cacheinfo \"$mode,$blob,\"" + path + "\n";
+    }
+    write_file_atomic(scratch / "message", commit_message(turn.answer, chosen));
     std::string quoted;
     for (const std::string& path : paths) quoted += " " + shell::quote(path);
-    std::string title = trim(replace_all(turn.request, "\n", " "));
-    if (utf8_length(title) > 72) title = trim(utf8_prefix(title, 71)) + "…";
-    if (title.empty()) title = "Mason's changes";
-    // The repository's own hooks and monitors are not started by this.
-    const std::string command = "git -c core.hooksPath=/dev/null -c core.fsmonitor= add -A --" + quoted + " && git -c core.hooksPath=/dev/null -c core.fsmonitor= commit -q -m " + shell::quote(title) + " --" + quoted;
-    const CommandResult result = shell::run(command, workspace, false, 60);
+    script += "g commit -q -F " + shell::quote((scratch / "message").string()) + "\nunset GIT_INDEX_FILE\ng reset -q --" + quoted + " >/dev/null 2>&1 || true\n";
+    const fs::path script_file = scratch / "commit.sh";
+    write_file_atomic(script_file, script);
+    const CommandResult result = shell::run("sh " + shell::quote(script_file.string()), workspace, false, 120);
     if (result.exit_code != 0) {
         outcome.conflicts = paths;
         const std::vector<std::string> said = plain_lines(result.output);

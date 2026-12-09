@@ -120,8 +120,8 @@ struct FileChange {
     bool deleted() const { return after_missing; }
 };
 
-/// A message sent while a request was running. A steering message interrupts the request and is handled next;
-/// a queued one waits until the request completes.
+/// A message sent while a request was running. A steering message joins the running request before its next model
+/// call, without cancelling anything; a queued one waits until the request completes.
 struct FollowUp {
     std::string id = new_id();
     std::string text;
@@ -219,6 +219,8 @@ struct TurnNote {
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
+    /// Messages the user sent to steer this request while it ran, in order (docs/design/agent-loop.md §7).
+    std::vector<std::string> steering;
     std::vector<FileChange> changes;
     bool undone = false;
     size_t first_activity = 0;

@@ -505,7 +505,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     };
     queue_.set_tooltip_text("Handle this message after the current request completes (Enter)");
     queue_.signal_clicked().connect([follow_up] { follow_up(false); });
-    steer_.set_tooltip_text("Interrupt what Mason is doing and handle this message next");
+    steer_.set_tooltip_text("Add this message before Mason's next step, without stopping what it is doing");
     steer_.signal_clicked().connect([follow_up] { follow_up(true); });
     run_queued_.set_tooltip_text("Run the messages that were waiting when the last request stopped");
     run_queued_.signal_clicked().connect([this] { controller_.run_queued(); });
@@ -1892,6 +1892,23 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         asked->append(*request);
         asked->append(*request_actions(turn));
         box->append(*asked);
+    }
+    // Messages sent to steer the request while it ran, each its own bubble under the request (agent-loop.md §7).
+    for (const std::string& steered : turn.steering) {
+        auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+        column->set_halign(Gtk::Align::END);
+        auto* caption = Gtk::make_managed<Gtk::Label>("Steered while working");
+        caption->add_css_class("caption");
+        caption->add_css_class("dim-label");
+        caption->set_halign(Gtk::Align::END);
+        auto* bubble = text_label(steered);
+        bubble->add_css_class("request-bubble");
+        bubble->set_halign(Gtk::Align::END);
+        bubble->set_max_width_chars(60);
+        bubble->set_xalign(0);
+        column->append(*caption);
+        column->append(*bubble);
+        box->append(*column);
     }
     if (!live) {
         // Right-click a request to start again from before it.

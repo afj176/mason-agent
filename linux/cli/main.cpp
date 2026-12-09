@@ -791,7 +791,10 @@ private:
         // With tracing on, every call to the model is written down.
         const std::unique_ptr<RoleModel> traced = roles::implementer(model, &workspace_, store_.home());
         Agent agent(store_, traced ? static_cast<ChatModel&>(*traced) : model, [&](const ApprovalRequest& request) { return feed.ask(request); }, [&](const AgentEvent& event) { feed.push(event); });
-        agent.action_limit = Agent::step_limit(Preferences::load().step_limit);  // /steps
+        const Preferences chosen = Preferences::load();
+        agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
+        agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
+        agent.prove_changes = chosen.prove_changes;                                 // /prove
         std::thread worker([&] {
             agent.run(session_, input, cancel);
             std::lock_guard<std::mutex> guard(feed.lock);
@@ -1294,6 +1297,31 @@ private:
             term::line("  Step limit: " + std::to_string(Agent::step_limit(preferences.step_limit)) + " model steps per request" + paint(term::dim, "  ·  /steps 1–500 · /continue resumes a paused request"));
             return true;
         }
+        if (name == "/timelimit") {
+            Preferences preferences = Preferences::load();
+            const std::string word = to_lower(trim(rest));
+            if (!word.empty()) {
+                if (word == "off" || word == "none" || word == "0") preferences.time_limit_minutes = 0;
+                else if (word.size() <= 4 && word.find_first_not_of("0123456789") == std::string::npos && std::stoi(word) >= 1 && std::stoi(word) <= 1440) preferences.time_limit_minutes = std::stoi(word);
+                else throw Error("Use /timelimit with minutes from 1 to 1440, or off.");
+                preferences.save();
+            }
+            term::line("  Time limit: " + (preferences.time_limit_minutes > 0 ? std::to_string(preferences.time_limit_minutes) + " minutes per request" : std::string("none")) +
+                       paint(term::dim, "  ·  time waiting for you never counts · /timelimit MINUTES|off"));
+            return true;
+        }
+        if (name == "/prove") {
+            Preferences preferences = Preferences::load();
+            const std::string word = to_lower(trim(rest));
+            if (word == "on" || word == "off") {
+                preferences.prove_changes = word == "on";
+                preferences.save();
+            } else if (!word.empty()) {
+                throw Error("Use /prove on or /prove off.");
+            }
+            term::line(std::string("  ") + Agent::kProveLabel + ": " + (preferences.prove_changes ? "on" : "off") + paint(term::dim, "  ·  tests run before and after a change, the before in a temporary Git worktree"));
+            return true;
+        }
         if (name == "/theme") { theme_command(rest); return true; }
         if (name == "/diff") { diff(rest); return true; }
         if (name == "/files" || name == "/file") { files_command(rest); return true; }
@@ -1603,6 +1631,8 @@ private:
             {"/queue", "Run the messages you queued, after a stop or a failure"},
             {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
             {"/steps [1-500]", "Show or set the step limit for one request (200 unless you choose)"},
+            {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
+            {"/prove on|off", "Prove changes with tests: run the tests before and after a change (off unless you choose)"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
             {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},
             {"/agent [name|none]", "List your custom agents, or use one for this session"},
@@ -1682,7 +1712,7 @@ private:
         for (const auto& [name, text] : rows) term::line("  " + paint(term::accent, term::pad(name, 36)) + " " + paint(term::dim, text));
         term::line();
         term::line(paint(term::dim, "  While Mason works: Esc or Ctrl+C stops the run. Type a message and press Enter to queue it for afterwards,"));
-        term::line(paint(term::dim, "  or start it with ! to interrupt and steer. End a line with \\ to continue on the next line."));
+        term::line(paint(term::dim, "  or start it with ! to steer it before its next step. End a line with \\ to continue on the next line."));
     }
 
     void compact() {

@@ -1,4 +1,5 @@
 #include "harness.hpp"
+#include "git_state.hpp"
 
 #include <algorithm>
 #include <map>
@@ -35,10 +36,100 @@ void keep_for(const std::string& root, const Map& map) {
 }
 }  // namespace
 
+namespace {
+/// The Git capture: git status names the files that differ from HEAD; only those are read.
+std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, bool* complete) {
+    const std::optional<git_state::Status> status = git_state::status(workspace);
+    if (!status) return std::nullopt;
+    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
+    Map entries;
+    bool all = true;
+    uintmax_t total = 0;
+    std::vector<std::string> need_base;
+    for (const git_state::Dirty& dirty : status->files) {
+        // Mason's own scratch space is never part of the project.
+        if (starts_with(dirty.path, ".mason-sandbox/") || starts_with(dirty.path, ".git/")) continue;
+        if (entries.size() >= kMaxFiles) { all = false; break; }
+        const fs::path file = fs::path(workspace.root()) / dirty.path;
+        Entry entry;
+        entry.git = true;
+        entry.head = status->head;
+        const auto known = previous.find(dirty.path);
+        const bool same_head = known != previous.end() && known->second.git && known->second.head == status->head;
+        if (same_head) entry.base = known->second.base;
+        else if (dirty.in_head) need_base.push_back(dirty.path);
+        std::error_code failure;
+        const fs::file_status kind = fs::symlink_status(file, failure);
+        if (failure || !fs::exists(kind)) {
+            entry.missing = true;
+            entries[dirty.path] = entry;
+            continue;
+        }
+        if (!fs::is_regular_file(kind)) continue;
+        const uintmax_t size = fs::file_size(file, failure);
+        if (failure) continue;
+        const fs::file_time_type modified = fs::last_write_time(file, failure);
+        if (failure) continue;
+        if (size > kMaxFileBytes || total + size > kMaxTotalBytes) {
+            all = false;
+            continue;
+        }
+        if (known != previous.end() && known->second.git && !known->second.missing && known->second.settled && known->second.size == size && known->second.modified == modified) {
+            entry.data = known->second.data;
+            entry.size = size;
+            entry.modified = modified;
+            entries[dirty.path] = entry;
+            total += size;
+            continue;
+        }
+        try {
+            auto data = std::make_shared<const std::string>(read_file(file));
+            total += data->size();
+            entry.size = data->size();
+            entry.modified = modified;
+            entry.settled = modified < settled_before;
+            entry.data = std::move(data);
+            entries[dirty.path] = entry;
+        } catch (const std::exception&) {
+        }
+    }
+    // What HEAD has of the files that changed since the last capture, in one git call.
+    std::vector<std::string> asked;
+    for (const std::string& path : need_base) {
+        if (entries.count(path)) asked.push_back(path);
+    }
+    const std::vector<std::optional<std::string>> bases = git_state::head_contents(workspace, asked);
+    for (size_t i = 0; i < asked.size(); i++) {
+        if (bases[i]) entries[asked[i]].base = std::make_shared<const std::string>(*bases[i]);
+    }
+    if (complete) *complete = all;
+    return entries;
+}
+}  // namespace
+
+bool from_git(const Map& map) {
+    return std::any_of(map.begin(), map.end(), [](const auto& item) { return item.second.git; });
+}
+
+std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other) {
+    const auto found = map.find(path);
+    if (found != map.end()) return found->second.missing ? nullptr : found->second.data;
+    if (!from_git(map) && !map.empty()) return nullptr;
+    const auto there = other.find(path);
+    if (there != other.end() && there->second.git) return there->second.base;
+    return nullptr;
+}
+
 Map capture(const Workspace& workspace, const Map& given, bool* complete) {
     // With nothing to go on, this project's last capture in this process; each entry is still checked by size and time.
     const Map remembered = given.empty() ? kept_for(workspace.root()) : Map{};
     const Map& previous = given.empty() ? remembered : given;
+    if (git_state::is_repository(workspace.root())) {
+        if (std::optional<Map> from = capture_git(workspace, previous, complete)) {
+            keep_for(workspace.root(), *from);
+            return *from;
+        }
+    }
     // A file written within this window of the capture is read again next time instead of trusted by size and time.
     const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     Map entries;
@@ -84,17 +175,39 @@ Map capture(const Workspace& workspace, const Map& given, bool* complete) {
 }
 
 std::vector<Change> changes(const Map& before, const Map& after) {
+    // A Git capture leaves out files as HEAD has them; a full one lists every file. An empty capture is either, so it
+    // takes the other side's kind. When the kinds differ (git init or a removed .git during a run), a file only one side
+    // can speak for is taken as unchanged.
+    const int before_kind = before.empty() ? -1 : from_git(before) ? 1 : 0;
+    const int after_kind = after.empty() ? -1 : from_git(after) ? 1 : 0;
+    const bool before_git = before_kind == 1 || (before_kind == -1 && after_kind == 1);
+    const bool after_git = after_kind == 1 || (after_kind == -1 && before_kind == 1);
+    std::set<std::string> paths;
+    for (const auto& item : before) paths.insert(item.first);
+    for (const auto& item : after) paths.insert(item.first);
     std::vector<Change> found;
-    for (const auto& [path, old] : before) {
-        const auto now = after.find(path);
-        if (now == after.end()) found.push_back({path, old.data, nullptr});
+    for (const std::string& path : paths) {
+        const auto b = before.find(path), a = after.find(path);
+        const Entry* old_entry = b == before.end() ? nullptr : &b->second;
+        const Entry* new_entry = a == after.end() ? nullptr : &a->second;
+        std::shared_ptr<const std::string> old_data, new_data;
+        if (old_entry) old_data = old_entry->missing ? nullptr : old_entry->data;
+        if (new_entry) new_data = new_entry->missing ? nullptr : new_entry->data;
+        if (!old_entry) {
+            if (!before_git) old_data = nullptr;
+            else if (new_entry->git) old_data = new_entry->base;
+            else continue;
+        }
+        if (!new_entry) {
+            if (!after_git) new_data = nullptr;
+            else if (old_entry->git) new_data = old_entry->base;
+            else continue;
+        }
+        if (!old_data && !new_data) continue;
         // The same shared data (taken over from the previous capture) is the same text: no comparison needed.
-        else if (now->second.data != old.data && *now->second.data != *old.data) found.push_back({path, old.data, now->second.data});
+        if (old_data && new_data && (old_data == new_data || *old_data == *new_data)) continue;
+        found.push_back({path, old_data, new_data});
     }
-    for (const auto& [path, now] : after) {
-        if (!before.count(path)) found.push_back({path, nullptr, now.data});
-    }
-    std::sort(found.begin(), found.end(), [](const Change& a, const Change& b) { return a.path < b.path; });
     return found;
 }
 

@@ -985,6 +985,8 @@ Preferences Preferences::load() {
         preferences.runtime = saved.value("runtime", "");
         preferences.full_step_details = saved.value("fullStepDetails", false);
         preferences.step_limit = saved.value("stepLimit", 0);
+        preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
+        preferences.prove_changes = saved.value("proveChangesWithTests", false);
         if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
@@ -1004,6 +1006,8 @@ void Preferences::save() const {
     if (!thinking.empty()) saved["thinking"] = thinking;
     if (full_step_details) saved["fullStepDetails"] = true;
     if (step_limit > 0) saved["stepLimit"] = step_limit;
+    if (time_limit_minutes > 0) saved["timeLimitMinutes"] = time_limit_minutes;
+    if (prove_changes) saved["proveChangesWithTests"] = true;
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}

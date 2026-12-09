@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "experiments.hpp"
 #include "gpu_lock.hpp"
+#include "models.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -579,6 +580,13 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                         log("tool.result", {{"tool", event.activity.tool}, {"subject", event.activity.subject}, {"state", event.activity.state},
                                             {"result", utf8_length(event.activity.result) > 2000 ? utf8_prefix(event.activity.result, 2000) : event.activity.result}});
                     });
+        {
+            const Preferences chosen = Preferences::load();
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
+            agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
+            agent.prove_changes = chosen.prove_changes;
+            agent.unattended = true;
+        }
         agent.run(session, spec->prompt, cancelling);
         const bool stopped = cancelling->load();
         const std::string state = stopped ? kStopped : session.state == "Completed" ? kDone : session.state == "Failed" ? kFailed : kStopped;

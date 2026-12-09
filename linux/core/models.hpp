@@ -211,6 +211,10 @@ struct Preferences {
     bool full_step_details = false;
     /// The step limit the user chose (1–500), or 0 for the default of 200 (Agent::step_limit).
     int step_limit = 0;
+    /// The time limit for one request in minutes (docs/design/agent-loop.md §8); 0, the default, is none.
+    int time_limit_minutes = 0;
+    /// "Prove changes with tests" (docs/design/agent-loop.md §2), off by default.
+    bool prove_changes = false;
     static Preferences load();
     void save() const;
 };

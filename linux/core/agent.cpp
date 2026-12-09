@@ -2,6 +2,7 @@
 #include <deque>
 #include "asks.hpp"
 #include "documents.hpp"
+#include "git_state.hpp"
 #include "hooks.hpp"
 #include "instructions.hpp"
 #include "patch.hpp"
@@ -130,7 +131,7 @@ const std::vector<ToolSpec>& Agent::tools() {
              schema({{"path", path}, {"content", {{"type", "string"}}}}, {"path", "content"})},
             // outside_sandbox and reason are optional and come together (step_out).
             {"run_shell", std::string("Run a shell command and return its output. It runs in the project folder, or in directory (a folder inside the project). No interactive input; 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
-             schema({{"command", {{"type", "string"}}}, {"directory", {{"type", "string"}, {"description", "Optional: the folder to run in, relative to the project."}}}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}}, {"command"})},
+             schema({{"command", {{"type", "string"}}}, {"directory", {{"type", "string"}, {"description", "Optional: the folder to run in, relative to the project."}}}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}}}}, {"command"})},
             {"apply_patch", patch::kDescription, schema({{"input", {{"type", "string"}, {"description", "The whole patch, from *** Begin Patch to *** End Patch."}}}}, {"input"})},
             {"update_plan", "Keep a short plan of the request's steps and their status. Send the whole list each time; at most one step is in_progress. The user sees it live.",
              schema({{"explanation", {{"type", "string"}}},
@@ -173,15 +174,17 @@ std::string system_prompt(const Session& session) {
            access_tools::prompt_line(session) + "\n"
            "Use the tools to inspect the project before changing it. You may call several independent tools in one response (for example reading three files); they run in order. "
            "Edit and write results show the changed lines, numbered, so there is no need to read a file again to see your edit.\n"
-           "When the level allows changes, make the smallest change that does what was asked, then check your work when a quick check exists. Never change the access level yourself.\n"
+           "When the level allows changes, make the smallest change that does what was asked. Never change the access level yourself.\n"
            "Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. "
-           "Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). "
-           "When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first.\n"
-           "Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside a bubblewrap sandbox: only the project is writable, the rest of the system is read-only and credentials are hidden. "
-           "Commands have no network unless the session's internet setting asks; then HTTPS to a public host goes through Mason's relay once the user allows that host. "
-           "Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. "
-           "Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox.\n"
-           "Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask.\n" +
+           "Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload).\n"
+           // The sandbox text only at Auto, where commands run in it (docs/design/agent-loop.md §5).
+           + (session.permission == Permission::Auto && !plan
+                ? std::string("Auto runs commands inside a bubblewrap sandbox: only the project is writable, the rest of the system is read-only and credentials are hidden. "
+                              "Commands have no network unless the session's internet setting asks; then HTTPS to a public host goes through Mason's relay once the user allows that host. "
+                              "Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. "
+                              "When the sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first. "
+                              "Never keep retrying an unsupported runtime inside the sandbox, and never stop to ask the user in prose because the sandbox blocked something.\n")
+                : std::string("Commands are reviewed by the user before they run, with the user's account.\n")) +
            (plan ? "At Plan, answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
            "When you are done, reply in plain text with a short summary of what you did and anything the user should verify. "
@@ -392,13 +395,13 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
                     schema({{"path", {{"type", "string"}, {"description", "Folder to map, relative to the project. Use . for the whole project."}}}, {"query", text}}, {"path", "query"})});
     list.push_back({"ask_user", asks::kQuestionDescription,
                     schema({{"question", text},
-                            {"options", {{"type", "array"}, {"items", {{"type", "string"}, {"maxLength", asks::kMaxOption}}}, {"minItems", asks::kMinOptions}, {"maxItems", asks::kMaxOptions},
+                            {"options", {{"type", "array"}, {"items", {{"type", "string"}}}, {"minItems", asks::kMinOptions}, {"maxItems", asks::kMaxOptions},
                                          {"description", "Optional: 2–4 short answers the user can pick."}}},
                             {"recommended", {{"type", "integer"}, {"minimum", 1}, {"maximum", asks::kMaxOptions}, {"description", "Optional: the 1-based number of the answer you suggest."}}}},
                            {"question"})});
     // At Plan the model cannot change anything; it asks for a level instead (docs/design/asks.md §2).
     if (session.ask_only || session.permission == Permission::ReadOnly) {
-        list.push_back({"request_access", asks::kAccessDescription, schema({{"reason", {{"type", "string"}, {"maxLength", asks::kMaxReason}}}}, {"reason"})});
+        list.push_back({"request_access", asks::kAccessDescription, schema({{"reason", {{"type", "string"}}}}, {"reason"})});
     }
     list.push_back({"suggest_note", "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                     schema({{"text", {{"type", "string"}, {"minLength", 1}, {"maxLength", 280}}}}, {"text"})});
@@ -420,9 +423,9 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
         list.push_back({"apply_edits", "Make several replacements in one existing file at once. Each old_text must match once. Nothing is written unless every edit applies. The result shows the changed lines, numbered.",
                         schema({{"path", text}, {"edits", {{"type", "array"}, {"minItems", 1}, {"maxItems", 32}, {"items", schema({{"old_text", text}, {"new_text", text}}, {"old_text", "new_text"})}}}}, {"path", "edits"})});
         list.push_back({"delegate_task", "Hand one self-contained task to a helper: the same model in a fresh context that sees only the task, the files you list and the project notes. It may read any file but edit only the files you list (1 to 12), runs commands at this run's access level, and has 16 steps. Returns a JSON report: done, summary, files_changed, checks, caught, steps. Use it for a separate piece of work whose files you can name, so this conversation stays short.",
-                        schema({{"task", {{"type", "string"}, {"minLength", 1}, {"maxLength", 2000}, {"description", "What to do and what done looks like."}}},
+                        schema({{"task", {{"type", "string"}, {"minLength", 1}, {"description", "What to do and what done looks like."}}},
                                 {"files", {{"type", "array"}, {"items", text}, {"minItems", 1}, {"maxItems", 12}, {"description", "Project paths the helper may edit (it may create them)."}}},
-                                {"check", {{"type", "string"}, {"maxLength", 500}, {"description", "Optional: how to verify the work, such as a page to check or a command to run."}}}},
+                                {"check", {{"type", "string"}, {"description", "Optional: how to verify the work, such as a page to check or a command to run."}}}},
                                {"task", "files"})});
         list.push_back({"start_job", "Start a long-running shell command (a server, a watcher, a long test run) and return at once with a job id. Read it with poll_job. Jobs stop when the request ends.",
                         schema({{"command", text}}, {"command"})});
@@ -430,7 +433,7 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
                         schema({{"id", text}, {"wait_ms", {{"type", "integer"}, {"minimum", 0}, {"maximum", 10000}}}}, {"id", "wait_ms"})});
         list.push_back({"stop_job", "Stop a job and return its output.", schema({{"id", text}}, {"id"})});
         list.push_back({"run_command", std::string("Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit unless timeout_seconds asks for longer (at most 600).") + step_out::kFields,
-                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}, {"maxLength", step_out::kReasonLimit}}}},
+                        schema({{"program", text}, {"arguments", {{"type", "array"}, {"items", text}, {"maxItems", 64}}}, {"directory", text}, {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 600}}}, {"outside_sandbox", {{"type", "boolean"}}}, {"reason", {{"type", "string"}}}},
                                {"program", "arguments", "directory"})});
         list.push_back({"start_terminal", "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                         schema({{"command", text}}, {"command"})});
@@ -555,12 +558,17 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         return Outcome{"completed", "Showing " + path + " at line " + std::to_string(line) + " to the user."};
     }
     if (call.name == "ask_user") {
-        pending_ask_ = asks::question(arguments);
+        const OpenAsk ask = asks::question(arguments);
+        // Nobody to ask (agent-loop.md §12): the run carries on with the model's own assumption.
+        if (unattended) return Outcome{"completed", kNobodyToAsk};
+        pending_ask_ = ask;
         return Outcome{"completed", "Asked the user. The request stops here; their reply will come as the next message."};
     }
     if (call.name == "request_access") {
         if (!read_only || depth_ > 0) throw Error("request_access is only for the Plan access level; this level can already change files.");
-        pending_ask_ = asks::access(arguments);
+        const OpenAsk ask = asks::access(arguments);
+        if (unattended) return Outcome{"completed", kNobodyToAsk};
+        pending_ask_ = ask;
         return Outcome{"completed", "Asked the user for an access level. The request stops here; their choice will come as the next message."};
     }
     if (call.name == "suggest_note") {
@@ -742,13 +750,14 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             subject = command;
         }
         if (stepping_out) {
-            if (!allowed({call.name, std::string(step_out::kTitle) + " " + subject, step_out::detail(text("reason").value_or(""), workspace.root()), subject}, session)) {
+            if (!allowed({call.name, std::string(step_out::kTitle) + " " + subject, step_out::detail(text("reason").value_or(""), workspace.root(), background ? 1800 : command_seconds(arguments)), subject}, session)) {
                 return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
             }
             stepped_out_ = true;
         } else if (!sandboxed) {
+            // The approval shows the real time limit (docs/design/agent-loop.md §11).
             const std::string detail = (call.name == "run_command" ? command + "\n" : std::string()) + "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed." +
-                                       (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: 120 seconds.");
+                                       (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: " + step_out::seconds_words(command_seconds(arguments)) + ".");
             if (!allowed({call.name, title, detail, subject}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
         }
         if (background) {
@@ -787,8 +796,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
                 return *asked;
             }
         }
-        // A sandboxed failure Mason did not ask about tells the model the way out.
-        if (sandboxed && result.exit_code != 0) output += std::string("\n") + step_out::kHint;
+        // An ordinary failure gets no sandbox note; only a refusal the sandbox reported does (agent-loop.md §13).
         return Outcome{result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output};
     }
     if (call.name == "poll_job" || call.name == "stop_job" || call.name == "terminal_status" || call.name == "terminal_stop") {
@@ -885,8 +893,8 @@ std::optional<TestProofResult> Agent::prove_with_tests(const Workspace& workspac
     if (sandboxed && hooks_need_sandbox_ && !shell::sandbox_available()) return std::nullopt;  // no unrestricted fallback
     if (!sandboxed) {
         if (!approved) {
-            std::string detail = "Mason runs the tests on your change, then puts back the original source for a moment (keeping the new tests), runs them again, "
-                                 "and restores your change. A test that fails before and passes after proves the change works.\n";
+            std::string detail = "Mason runs the tests on your change, then runs them again on the code from before it (with the new tests) in a temporary Git worktree. "
+                                 "Your files are never swapped. A test that fails before and passes after proves the change works.\n";
             for (const TestSuite& suite : preview) detail += "\n" + suite.label() + ": " + test_proof::command(suite, "<report>", "<reports>");
             detail += "\n\nThey run in " + workspace.root() + " with your account and environment. They are not sandboxed.";
             approved = allowed({"test_proof", "Run the project's tests before and after the change?", detail, "test_proof"}, session);
@@ -961,7 +969,36 @@ void Agent::send_while_running(const std::string& text, bool steer) {
     message.text = trimmed;
     message.steer = steer;
     inbox_.push_back(std::move(message));
-    if (steer && turn_cancel_) turn_cancel_->store(true);
+    // Steering never cancels what is running: it joins before the next model call (docs/design/agent-loop.md §7).
+}
+
+void Agent::take_steering(Session& session) {
+    std::vector<std::string> taken;
+    {
+        std::lock_guard<std::mutex> guard(inbox_lock_);
+        for (auto it = inbox_.begin(); it != inbox_.end();) {
+            if (!it->steer) { ++it; continue; }
+            taken.push_back(it->text);
+            it = inbox_.erase(it);
+        }
+    }
+    if (taken.empty()) return;
+    for (const std::string& text : taken) {
+        // Two user messages in a row confuse some chat templates, so a steer right after the request joins it.
+        if (!session.messages.empty() && session.messages.back().role == "user") session.messages.back().content += "\n\n" + std::string(kSteerLead) + text;
+        else session.messages.push_back({"user", std::string(kSteerLead) + text, {}, ""});
+        if (!session.turns.empty()) session.turns.back().steering.push_back(text);
+        emit_({AgentEvent::Kind::Steered, text, {}});
+    }
+    emit_({AgentEvent::Kind::Status, "Steering", {}});
+    store_.save(session);
+}
+
+bool Agent::runs_tests(const std::string& command) {
+    static const std::regex tests(
+        R"re(\b(pytest|py\.test|nose2|tox|jest|vitest|mocha|ctest|phpunit|rspec|bats)\b|python3?\s+-m\s+(pytest|unittest)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\b(go|cargo|dotnet|swift|mix|deno|zig|meson|ninja|flutter|dart)\s+test\b|\b(mvn|mvnw|gradle|gradlew)\b.*\btest\b|\bmake\s+(check|test)\b|\bmason-tests\b)re",
+        std::regex::icase);
+    return std::regex_search(command, tests);
 }
 
 namespace {
@@ -1035,19 +1072,23 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         {
             std::lock_guard<std::mutex> guard(inbox_lock_);
             turn_cancel_ = turn;
-            // A steering message that arrived between requests interrupts this one at once.
-            for (const FollowUp& item : inbox_) {
-                if (item.steer) turn->store(true);
-            }
         }
         std::atomic<bool> finished{false};
         timed_out_ = false;
-        // The caller's stop ends the request; so does its time limit, which stops it the same way but says why.
-        const auto deadline = std::chrono::steady_clock::now() + time_limit;
+        waited_ms_ = 0;
+        run_answers_.clear();
+        // The caller's stop ends the request; so does its time limit, when one is set, which stops it the same way but
+        // says why. Time spent waiting for the user moves the deadline (docs/design/agent-loop.md §8).
+        const auto began = std::chrono::steady_clock::now();
         std::thread relay([&] {
             while (!finished.load()) {
                 if (is_cancelled(cancel)) { turn->store(true); break; }
-                if (std::chrono::steady_clock::now() >= deadline) { timed_out_ = true; turn->store(true); break; }
+                if (time_limit.count() > 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const long long since = waiting_since_ms_.load();
+                    const long long waiting = since > 0 ? std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() - since : 0;
+                    if (now >= began + time_limit + std::chrono::milliseconds(waited_ms_.load() + waiting)) { timed_out_ = true; turn->store(true); break; }
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         });
@@ -1055,6 +1096,8 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
         run_turn(session, input, turn);
         finished.store(true);
         relay.join();
+        // What the model has read carries to the session's next request, even on a new agent.
+        if (depth_ == 0) seen_files::keep(session.id, seen_);
         // A resumed request (/continue) adds no turn, but it finishes the one it went on with.
         if (session.turns.size() > turns_before || (resuming_ && !session.turns.empty())) {
             Turn& ran = session.turns.back();
@@ -1164,28 +1207,6 @@ std::string call_subject(const json& arguments) {
     return subject;
 }
 
-/// A file whose change calls for a build or a test run: not prose or notes.
-bool source_file(const std::string& path) {
-    static const std::set<std::string> prose = {".md", ".markdown", ".txt", ".rst", ".adoc", ".log"};
-    return !path.empty() && !prose.count(to_lower(fs::path(path).extension().string()));
-}
-
-/// A project with something to build or test: a build or package manifest at its top.
-bool buildable(const Workspace& workspace) {
-    static const char* const manifests[] = {"package.json", "Makefile", "makefile", "CMakeLists.txt", "meson.build", "Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "pom.xml",
-                                            "build.gradle", "build.gradle.kts", "Package.swift", "composer.json", "Gemfile", "mason.workflows.json", "tox.ini", "pytest.ini"};
-    std::error_code failure;
-    const fs::path root(workspace.root());
-    for (const char* name : manifests) {
-        if (fs::exists(root / name, failure)) return true;
-    }
-    for (fs::directory_iterator it(root, failure), end; !failure && it != end; it.increment(failure)) {
-        const std::string kind = to_lower(it->path().extension().string());
-        if (kind == ".csproj" || kind == ".sln" || kind == ".fsproj" || kind == ".vcxproj" || kind == ".xcodeproj") return true;
-    }
-    return false;
-}
-
 /// The model's name as a person reads it: a file name without its folder or ".gguf".
 std::string model_display_name(const std::string& name) {
     std::string shown = name.substr(name.find_last_of("/\\") == std::string::npos ? 0 : name.find_last_of("/\\") + 1);
@@ -1221,6 +1242,13 @@ bool same_failure(const std::string& tool, const json& arguments, const std::str
     return result == prior_result && arguments.is_object() && prior_arguments.is_object() && arguments.contains("path") && prior_arguments.contains("path") && arguments["path"] == prior_arguments["path"];
 }
 
+/// A fingerprint of a request's changes so far, to tell whether a call changed anything.
+size_t change_print(const Turn& turn) {
+    size_t print = turn.changes.size();
+    for (const FileChange& change : turn.changes) print = print * 31 + std::hash<std::string>()(change.path) + std::hash<std::string>()(change.after) + std::hash<std::string>()(change.after_blob) + (change.after_missing ? 7 : 0);
+    return print;
+}
+
 /// A finished request whose checks failed, or whose verify workflow now fails, needs a check; otherwise it is done.
 std::string finished_code(const Turn& turn) {
     if (turn.checks && !derived::passed(*turn.checks)) return "unverified";
@@ -1247,6 +1275,37 @@ bool Agent::escaped_twice(const std::string& path, const std::string& text) {
     static const std::regex indented(R"(\\n(?:[ \t]{2,}|<))");
     return literal >= 3 && std::regex_search(text, indented);
 }
+
+namespace seen_files {
+namespace {
+std::mutex seen_lock;
+std::deque<std::pair<std::string, std::map<std::string, std::string>>> kept;  ///< newest last
+constexpr size_t kSessions = 8;
+constexpr size_t kBytes = 32 * 1024 * 1024;
+}  // namespace
+
+void keep(const std::string& session, const std::map<std::string, std::string>& seen) {
+    std::map<std::string, std::string> bounded;
+    size_t total = 0;
+    for (const auto& [key, text] : seen) {
+        if (total + text.size() > kBytes) continue;
+        total += text.size();
+        bounded.emplace(key, text);
+    }
+    std::lock_guard<std::mutex> guard(seen_lock);
+    kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const auto& item) { return item.first == session; }), kept.end());
+    kept.emplace_back(session, std::move(bounded));
+    while (kept.size() > kSessions) kept.pop_front();
+}
+
+std::optional<std::map<std::string, std::string>> find(const std::string& session) {
+    std::lock_guard<std::mutex> guard(seen_lock);
+    for (const auto& item : kept) {
+        if (item.first == session) return item.second;
+    }
+    return std::nullopt;
+}
+}  // namespace seen_files
 
 namespace request_starts {
 namespace {
@@ -1369,19 +1428,22 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         });
         if (outside) prompt += std::string("\n") + web::kUntrustedNote;
     }
-    if (const std::string notes = project_notes::context(store_.home(), *workspace); !notes.empty()) prompt += "\n" + notes;
     // AGENTS.md / CLAUDE.md, from the user's own file down to the project (docs/design/harness-parity.md §4). Deeper
     // folders' files join the first time the model works there.
     instructions_seen_.clear();
     if (const std::string layered = instructions::context(workspace->root(), home_dir(), &instructions_seen_); !layered.empty()) prompt += "\n\n" + layered;
-    // The plan survives compaction and Continue: it travels with the prompt.
-    if (!session.plan_steps.empty()) prompt += "\n\nYour plan so far (update it with update_plan):\n" + plan_text(session.plan_steps);
     if (std::find(offered_names_.begin(), offered_names_.end(), "verify_acceptance") != offered_names_.end()) {
         prompt += "\nThis project has acceptance scenarios in mason.acceptance.json. Run verify_acceptance after changing a page they cover, and do not edit that file unless asked.";
     }
-    if (session.desktop && desktop_automation()) prompt += "\nThe user attached a window of another app: " + desktop::label(*session.desktop) + ". Read it with desktop_observe; use desktop_visual for what its controls do not name. Acting on it asks the user each time.";
     last_observation_.clear();
-    if (!session.milestones.empty()) prompt += "\n" + milestones::context(*workspace, session.milestones);
+    // The system message stays the same for the whole session (docs/design/agent-loop.md §3), so a follow-up only
+    // processes its new message. What changes per request (notes, the plan, milestones, an attached window) goes at the
+    // start of that request's user message instead.
+    std::string request_context;
+    if (const std::string notes = project_notes::context(store_.home(), *workspace); !notes.empty()) request_context += notes + "\n";
+    if (!session.plan_steps.empty()) request_context += "Your plan so far (update it with update_plan):\n" + plan_text(session.plan_steps) + "\n";
+    if (!session.milestones.empty()) request_context += milestones::context(*workspace, session.milestones) + "\n";
+    if (session.desktop && desktop_automation()) request_context += "The user attached a window of another app: " + desktop::label(*session.desktop) + ". Read it with desktop_observe; use desktop_visual for what its controls do not name. Acting on it asks the user each time.\n";
     if (!session.messages.empty() && session.messages.front().role == "system") session.messages.front().content = prompt;
     else session.messages.insert(session.messages.begin(), ChatMessage{"system", prompt, {}, ""});
     // Hooks (docs/design/harness-parity.md §12): the user's run as they are; the project's are asked about once, and
@@ -1401,9 +1463,28 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // A note from undo or redo travels with the next request, so the conversation keeps alternating user and assistant turns.
     // A custom command is expanded and the selected agent's instructions are added; the session still shows what was typed.
     if (!resuming) {
-    // What the model has seen of each file belongs to one request.
-    seen_ = given_;
+    // What the model has read carries across the session's requests (docs/design/agent-loop.md §9). A file that changed
+    // outside the model's own tools since (the user, another program, an undo) is dropped, so it is read again first.
+    if (depth_ > 0) {
+        seen_ = given_;
+    } else {
+        if (std::optional<std::map<std::string, std::string>> kept = seen_files::find(session.id)) {
+            for (auto& [key, text] : *kept) seen_.emplace(key, std::move(text));
+        }
+        for (auto it = seen_.begin(); it != seen_.end();) {
+            std::error_code failure;
+            const bool same = fs::is_regular_file(it->first, failure) && fs::file_size(it->first, failure) == it->second.size() && !failure && [&] {
+                try {
+                    return read_file(it->first) == it->second;
+                } catch (const std::exception&) {
+                    return false;
+                }
+            }();
+            it = same ? std::next(it) : seen_.erase(it);
+        }
+    }
     std::string prepared = customization::prepare(store_.home(), session, input);
+    if (!request_context.empty()) prepared = "[Context for this request]\n" + request_context + "\n[Request]\n" + prepared;
     if (!hooks_.empty()) {
         if (session.turns.empty()) {
             const hooks::Outcome started = hooks::run(hooks_, "SessionStart", "", {{"source", "startup"}}, workspace->root(), session.id);
@@ -1470,7 +1551,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             request_start_complete_ = kept->second;
         }
     }
-    if (!resuming && depth_ == 0 && !session.ask_only && session.permission != Permission::ReadOnly) {
+    // Only for the test proof, and only in a Git repository, where it is git status rather than a walk of the tree
+    // (docs/design/agent-loop.md §9).
+    if (!resuming && depth_ == 0 && prove_changes && git_state::is_repository(workspace->root()) && !session.ask_only && session.permission != Permission::ReadOnly) {
         try {
             test_proof::recover(store_.home(), workspace->root());
             request_start_complete_ = true;
@@ -1484,12 +1567,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
 
     try {
         bool finished = false, asked = false, baseline_taken = false;
-        bool proof_dirty = true, weak_tests_told = false, proof_blocked = false;
+        bool proof_dirty = true, weak_tests_told = false;
         std::optional<bool> tests_approved;
         std::optional<CommandResult> baseline;
         int repairs = 0;
-        std::string blocked;
         bool reviewed = false;
+        tests_passed_since_change_ = false;
         // The previous tool call of this request, with its arguments parsed, how many times in a row it was asked for,
         // and what each of those runs returned.
         std::optional<std::pair<std::string, json>> previous_call;
@@ -1512,29 +1595,11 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         // Thinking "On for planning only" is decided once for the whole request, so the cached prompt stays valid
         // from step to step: the request's steps are tool-call steps and do not think; Mason's planning calls do.
         const RequestThinking thinking(false);
-        // Build before finishing: source files changed and nothing built or ran since. Told once per request.
-        bool changed_since_run = false, build_told = false;
-        const bool can_build = !session.ask_only && session.permission != Permission::ReadOnly && buildable(*workspace);
-        // In Auto, Mason works out what it can check for itself before the work starts.
+        // Acceptance checks only when the project defines them (mason.acceptance.json) or the user asks for them, and
+        // no model call plans them before the request (docs/design/agent-loop.md §1).
         std::optional<DerivedPlan> plan;
-        if (!resuming && derives_checks && session.permission == Permission::Auto && !session.ask_only) {
-            if (catalog::applies(input, *workspace) && build_catalog(input, *workspace, session, cancel)) {
-                session.state = "Completed";
-                session.detail.clear();
-                end_run(session, finished_code(session.turns.back()));
-                store_.save(session);
-                return;
-            }
-            emit_({AgentEvent::Kind::Status, "Planning checks", {}});
-            const std::string planning = begin_check("Planning checks");
-            DerivedPlan made;
-            try {
-                made = derived::prepare(input, *workspace, &model_, cancel, true);
-            } catch (...) {
-                end_check(&session, planning, "Planning checks", "failed");
-                throw;
-            }
-            end_check(&session, planning, made.checks.empty() ? "Planning checks" : "Planned " + std::to_string(made.checks.size()) + (made.checks.size() == 1 ? " check" : " checks"), "completed");
+        if (!resuming && derives_checks && session.permission == Permission::Auto && !session.ask_only && derived::wanted(input, *workspace)) {
+            DerivedPlan made = derived::prepare(input, *workspace, nullptr, cancel, true);
             if (!made.checks.empty()) {
                 session.messages.back().content += "\n\n" + made.brief();
                 session.turns.back().planned_checks = static_cast<int>(made.checks.size());
@@ -1549,6 +1614,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         report_progress(session);
         for (int step = 0; step < action_limit; step++) {
             check_cancel(cancel);
+            // A message the user sent while the model worked joins the conversation before the next model call.
+            if (depth_ == 0) take_steering(session);
             if (!session.automatic_compaction) {
                 // Off: never summarized by itself; a full context stops the run, with the originals kept.
                 if (compaction::full(session.prompt_tokens, window)) throw Error(compaction::kFullMessage);
@@ -1627,74 +1694,52 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         continue;
                     }
                 }
-                // A language check still running from the last edit is waited for: errors it found go back first.
+                // The model is done (docs/design/agent-loop.md §2). Mason reports what it already has or the project
+                // defines: language servers, the project's hooks and verify workflow, the test proof when "Prove changes
+                // with tests" is on, acceptance checks, and a reviewer when one is set up. Together they hand the work back
+                // at most once; the answer after that is accepted. Checks never end the run on the model's behalf.
+                const bool may_hand_back = repairs < kRepairLimit;
+                std::vector<std::string> findings;
+                // Errors a language server found in the last edit.
                 if (!pending_checks_.empty()) {
-                    if (const std::string found = collect_checks(session); !found.empty()) {
-                        session.messages.push_back({"user", "Mason checked your last edit." + found, {}, ""});
-                        store_.save(session);
-                        continue;
-                    }
+                    if (const std::string found = collect_checks(session); !found.empty()) findings.push_back("Mason checked your last edit." + found);
                 }
-                // The project's own gate comes first: a beforeVerify hook that fails goes back to the model, and blocks completion if it keeps failing.
+                // The project's beforeVerify hook.
                 gate_ran_ = false;
-                const std::string gate = run_hooks("beforeVerify", *workspace, session, cancel);
-                if (!gate.empty()) {
-                    if (repairs < kRepairLimit) {
-                        repairs++;
-                        note(session, "check_failed", "The project's beforeVerify hook failed.");
-                        session.messages.push_back({"user", "Before finishing, Mason ran the project's hooks and this failed:\n" + gate + "\nFix it, then answer again.", {}, ""});
-                        store_.save(session);
-                        continue;
-                    }
-                    blocked = "The project's hook still fails, so this is not finished.\n" + gate;
-                    break;
+                if (const std::string gate = run_hooks("beforeVerify", *workspace, session, cancel); !gate.empty()) {
+                    note(session, "check_failed", "The project's beforeVerify hook failed.");
+                    findings.push_back("The project's beforeVerify hook failed:\n" + gate);
                 }
-                // The model says it is done. If the project can be verified and files changed, Mason checks for itself.
+                // The project's verify workflow, before and after the change.
                 if (auto receipt = verify(*workspace, session, baseline, repairs, cancel)) {
                     session.turns.back().verification = receipt;
-                    if (receipt->verdict == "regression" && repairs < kRepairLimit) {
-                        repairs++;
+                    if (receipt->verdict == "regression") {
                         note(session, "check_failed", "The verify workflow passed before the changes and fails now.");
-                        session.messages.push_back({"user", "Mason ran the project's verify workflow (" + receipt->command + "). It passed before your changes and fails now:\n" + receipt->output +
-                                                                "\nFix what your changes broke, then answer again.", {}, ""});
-                        store_.save(session);
-                        continue;
+                        findings.push_back("Mason ran the project's verify workflow (" + receipt->command + "). It passed before your changes and fails now:\n" + receipt->output);
                     }
                 }
-                // Then the project's own tests, before and after the change (docs/design/test-proof.md). A test that
-                // broke, or a new one that fails, goes back to the model; one that proves nothing is mentioned once.
-                if (proof_dirty) {
+                // The before-and-after test proof, only when the user turned it on, and not when the model already ran
+                // tests that passed after its last change.
+                if (prove_changes && proof_dirty && !tests_passed_since_change_) {
                     proof_dirty = false;
-                    const std::optional<TestProofResult> proof = prove_with_tests(*workspace, session, tests_approved, cancel);
-                    if (proof) {
+                    if (const std::optional<TestProofResult> proof = prove_with_tests(*workspace, session, tests_approved, cancel)) {
                         if (const std::optional<std::string> back = test_proof::handback(*proof)) {
-                            if (repairs < kRepairLimit) {
-                                repairs++;
-                                const ProofTest first = proof->blocking().front();
-                                std::string activity_id;
-                                for (auto it = session.activities.rbegin(); it != session.activities.rend(); ++it) {
-                                    if (it->tool == "test_proof") { activity_id = it->id; break; }
-                                }
-                                note(session, first.verdict == "broke" ? "regression" : "check_failed", "Handed back: " + test_proof::display(first) + (first.verdict == "broke" ? " broke" : " fails"), activity_id);
-                                session.messages.push_back({"user", *back, {}, ""});
-                                store_.save(session);
-                                continue;
+                            const ProofTest first = proof->blocking().front();
+                            std::string activity_id;
+                            for (auto it = session.activities.rbegin(); it != session.activities.rend(); ++it) {
+                                if (it->tool == "test_proof") { activity_id = it->id; break; }
                             }
-                            proof_blocked = true;
-                            finished = true;
-                            break;
-                        }
-                        if (!weak_tests_told) {
+                            note(session, first.verdict == "broke" ? "regression" : "check_failed", "Handed back: " + test_proof::display(first) + (first.verdict == "broke" ? " broke" : " fails"), activity_id);
+                            findings.push_back(*back);
+                        } else if (!weak_tests_told) {
                             if (const std::optional<std::string> weak = test_proof::weak_tests(*proof)) {
                                 weak_tests_told = true;
-                                session.messages.push_back({"user", *weak, {}, ""});
-                                store_.save(session);
-                                continue;
+                                findings.push_back(*weak);
                             }
                         }
                     }
                 }
-                // Then the checks Mason worked out from the request itself. A failed one goes back to the model.
+                // Acceptance checks the project defines or the user asked for.
                 if (plan) {
                     emit_({AgentEvent::Kind::Status, "Checking the result", {}});
                     const std::string checking = begin_check("Checking the result");
@@ -1702,8 +1747,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     end_check(&session, checking, "Checked the result", derived::passed(receipt) ? "completed" : "failed");
                     session.turns.back().checks = receipt;
                     report_progress(session);
-                    if (!derived::passed(receipt) && repairs < kRepairLimit) {
-                        repairs++;
+                    if (!derived::passed(receipt)) {
                         std::string failed;
                         int failing = 0;
                         bool scripts = false;
@@ -1713,30 +1757,19 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                             failing++;
                             scripts = scripts || contains_ci(result.detail, "script error") || contains_ci(result.detail, "Error:");
                         }
-                        // Done with nothing changed is an early finish; otherwise a failed check goes back.
                         if (session.turns.back().changes.empty()) note(session, "early_finish", "The model said it was done before changing anything, and " + std::to_string(failing) + (failing == 1 ? " check fails." : " checks fail."));
-                        else note(session, "check_failed", std::to_string(failing) + (failing == 1 ? " check failed and was handed back." : " checks failed and were handed back."));
+                        else note(session, "check_failed", std::to_string(failing) + (failing == 1 ? " check failed." : " checks failed."));
                         if (scripts) note(session, "script_error", "The page raised a JavaScript error while Mason checked it.");
-                        session.messages.push_back({"user", "Mason checked the result itself and this does not hold yet:" + failed + "\nFix it, then answer again.", {}, ""});
-                        store_.save(session);
-                        continue;
-                    }
-                    // Every check of a page passed: a model that reads images looks at it against the request.
-                    if (derived::passed(receipt) && visual_checks && session.permission == Permission::Auto) {
+                        findings.push_back("Mason ran the acceptance checks and this does not hold yet:" + failed);
+                    } else if (visual_checks && may_hand_back) {
+                        // Every check of a page passed: a model that reads images looks at it against the request.
                         const std::string said = look_at_pages(session, *workspace, input, cancel);
                         store_.save(session);
-                        if (!said.empty() && repairs < kRepairLimit) {
-                            repairs++;
-                            session.turns.back().checks->repairs = repairs;
-                            session.messages.push_back({"user", said, {}, ""});
-                            store_.save(session);
-                            continue;
-                        }
+                        if (!said.empty()) findings.push_back(said);
                     }
                 }
-                // Last, when the user chose a separate reviewer: it reads what this session changed, once, and what it
-                // finds goes back to the model. A finding must quote the line it names.
-                if (depth_ == 0 && session.permission == Permission::Auto && !session.ask_only && !reviewed && repairs < kRepairLimit && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
+                // A separate reviewer, only when the user set one up. It reads what this session changed, once.
+                if (depth_ == 0 && session.permission == Permission::Auto && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
                     reviewed = true;
                     emit_({AgentEvent::Kind::Status, "Having the reviewer read the changes", {}});
                     emit_({AgentEvent::Kind::ModelCallStarted, "reviewer", {}});
@@ -1753,26 +1786,17 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     end_check(&session, reviewing, defects == 0 ? "The reviewer read the changes" : "The reviewer found " + std::to_string(defects) + (defects == 1 ? " defect" : " defects"),
                               defects == 0 ? "completed" : "failed");
                     if (!found.comments.empty()) {
-                        repairs++;
                         std::string listed;
                         for (const ReviewComment& item : found.comments) listed += "\n- " + item.path + ":" + std::to_string(item.line) + " “" + item.quote + "”: " + item.note;
-                        session.messages.push_back({"user", "A separate reviewer read your changes and reports these defects:" + listed + "\nFix the ones that are real, and say which you disagree with and why. Then answer again.", {}, ""});
-                        store_.save(session);
-                        continue;
+                        findings.push_back("A separate reviewer read your changes and reports these defects:" + listed + "\nSay which you disagree with and why.");
                     }
                 }
-                // Last of all: changed source files and nothing built or run since, by the model or by Mason's own
-                // checks above. The first such answer goes back once with a note.
-                {
-                    const Turn& turn = session.turns.back();
-                    const bool mason_ran = gate_ran_ || (turn.verification && turn.verification->verdict != "notRun") || turn.test_proof || turn.checks;
-                    if (changed_since_run && can_build && !build_told && !mason_ran) {
-                        build_told = true;
-                        session.messages.push_back({"user", kBuildNote, {}, ""});
-                        note(session, "early_finish", "The model answered after changing files without building or running anything since.");
-                        store_.save(session);
-                        continue;
-                    }
+                if (!findings.empty() && may_hand_back) {
+                    repairs++;
+                    if (session.turns.back().checks) session.turns.back().checks->repairs = repairs;
+                    session.messages.push_back({"user", join(findings, "\n\n") + "\n\nFix what is real, then answer again.", {}, ""});
+                    store_.save(session);
+                    continue;
                 }
                 finished = true;
                 break;
@@ -1827,6 +1851,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     break;
                 }
                 const auto started = std::chrono::steady_clock::now();
+                const size_t changes_before = change_print(session.turns.back());
                 // Before the first step that can change the project, note whether it verifies as it stands.
                 if (!baseline_taken && changing.count(call.name)) {
                     baseline_taken = true;
@@ -1877,12 +1902,24 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 // Anything that can change the project means the tests run again when the model next finishes.
                 if (changing.count(call.name)) proof_dirty = true;
                 {
-                    // Build before finishing: a changed source file needs a build or run after it.
+                    // Tests the model ran that passed after its last change make the test proof unnecessary (§2).
                     const Activity& made = session.activities.back();
                     static const std::set<std::string> edits_tools = {"edit_file", "write_file", "apply_edits", "apply_patch"};
-                    static const std::set<std::string> runs = {"run_shell", "run_command", "run_workflow", "start_job", "start_terminal", "verify_acceptance", "check_page"};
-                    if (edits_tools.count(call.name) && made.state == "completed" && source_file(made.subject)) changed_since_run = true;
-                    if (runs.count(call.name) && (made.state == "completed" || starts_with(made.result, "exit "))) changed_since_run = false;
+                    const json given = json::parse(call.arguments, nullptr, false);
+                    std::string line;
+                    if (given.is_object() && given.contains("command") && given["command"].is_string()) line = given["command"].get<std::string>();
+                    else if (call.name == "run_command" && given.is_object() && given.contains("program") && given["program"].is_string()) {
+                        line = given["program"].get<std::string>();
+                        if (given.contains("arguments") && given["arguments"].is_array()) {
+                            for (const json& part : given["arguments"]) {
+                                if (part.is_string()) line += " " + part.get<std::string>();
+                            }
+                        }
+                    }
+                    const bool command = call.name == "run_shell" || call.name == "run_command";
+                    if (command && runs_tests(line)) tests_passed_since_change_ = made.state == "completed";
+                    else if (edits_tools.count(call.name) && made.state == "completed") tests_passed_since_change_ = false;
+                    else if (changing.count(call.name) && changes_before != change_print(session.turns.back())) tests_passed_since_change_ = false;
                 }
                 {
                     // What Mason caught in this call goes on the ledger.
@@ -2009,14 +2046,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             if (const std::optional<TestProofResult>& proof = session.turns.back().test_proof) {
                 const size_t failing = proof->blocking().size();
                 const size_t files = session.turns.back().changes.size();
-                if (proof_blocked && failing > 0) session.detail = failing == 1 ? "1 test fails. See activity." : std::to_string(failing) + " tests fail. See activity.";
+                if (failing > 0) session.detail = failing == 1 ? "1 test fails. See activity." : std::to_string(failing) + " tests fail. See activity.";
                 else if (proof->proven() > 0) session.detail = std::to_string(files) + (files == 1 ? " file changed" : " files changed") + " · proven by " + std::to_string(proof->proven()) + (proof->proven() == 1 ? " test" : " tests");
             }
             end_run(session, finished_code(session.turns.back()));
-        } else if (!blocked.empty()) {
-            session.state = "Stopped";
-            session.detail = utf8_prefix(blocked, 600);
-            end_run(session, "blocked");
         } else {
             session.state = "Stopped";
             session.detail = "Mason paused after " + std::to_string(action_limit) + " steps, its limit for one request.";
@@ -2220,10 +2253,22 @@ bool Agent::allowed(const ApprovalRequest& request, Session& session) {
     if (hook_allows_ && request.choices.empty()) return true;
     if (ApprovalRules(store_.home(), session.workspace).allows(request.tool, request.subject)) return true;
     if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id);
+    // Within one run an answer for a command or host is remembered (agent-loop.md §12): a refusal always, an approval
+    // when nobody is watching, so a retry is not asked about again.
+    const std::string asked_key = request.tool + "\n" + request.subject;
+    if (request.choices.empty() && !request.subject.empty()) {
+        if (const auto known = run_answers_.find(asked_key); known != run_answers_.end()) return known->second;
+    }
     session.state = "Awaiting review";
     store_.save(session);
+    // Waiting for the user never counts toward the time limit.
+    const auto asked_at = std::chrono::steady_clock::now();
+    waiting_since_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(asked_at.time_since_epoch()).count();
     const bool answer = approve_ && approve_(request);
+    waited_ms_ += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked_at).count();
+    waiting_since_ms_ = 0;
     session.state = "Running";
+    if (request.choices.empty() && !request.subject.empty() && (!answer || unattended)) run_answers_[asked_key] = answer;
     return answer;
 }
 
@@ -2237,7 +2282,7 @@ std::string Agent::ask_readonly(const json& arguments, const Workspace& workspac
             if (!path.empty() && std::find(paths.begin(), paths.end(), path) == paths.end()) paths.push_back(path);
         }
     }
-    if (question.empty() || utf8_length(question) > 2000 || paths.empty() || paths.size() > 8) throw Error("delegate_readonly needs a question (up to 2,000 characters) and 1 to 8 paths.");
+    if (question.empty() || paths.empty() || paths.size() > 8) throw Error("delegate_readonly needs a question and 1 to 8 paths.");
     if (readonly_asked_ >= kReadOnlyBudget) throw Error("The read-only helper answers at most 4 questions per request, and this request has asked them. Read the files yourself.");
     readonly_asked_++;
     std::vector<std::string> contents;
@@ -2304,9 +2349,8 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     if (depth_ > 0) throw Error("A helper cannot start another helper.");
     if (session.ask_only || session.permission == Permission::ReadOnly) throw Error(std::string("Handing work to a helper") + access_tools::kNeedsChanges);
     const std::string task = arguments.contains("task") && arguments["task"].is_string() ? trim(arguments["task"].get<std::string>()) : "";
-    if (task.empty() || utf8_length(task) > helpers::kTaskLimit) throw Error("delegate_task needs a task of 1 to 2,000 characters: what to do and what done looks like.");
+    if (task.empty()) throw Error("delegate_task needs a task: what to do and what done looks like.");
     const std::string check = arguments.contains("check") && arguments["check"].is_string() ? trim(arguments["check"].get<std::string>()) : "";
-    if (utf8_length(check) > helpers::kCheckLimit) throw Error("Keep check to 500 characters.");
     std::vector<std::string> files;
     if (arguments.contains("files") && arguments["files"].is_array()) {
         for (const json& item : arguments["files"]) {
@@ -2923,12 +2967,12 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             const bool outside = step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
             const bool sandboxed = session.permission == Permission::Auto && !outside;
             if (outside) {
-                if (!allowed({call.name, std::string(step_out::kTitle) + " " + *command, step_out::detail(text("reason").value_or(""), workspace.root()), *command}, session)) {
+                if (!allowed({call.name, std::string(step_out::kTitle) + " " + *command, step_out::detail(text("reason").value_or(""), workspace.root(), command_seconds(arguments)), *command}, session)) {
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
                 activity.subject = step_out::receipt(activity.subject);
             } else if (!sandboxed) {
-                const std::string detail = "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed. Limit: 120 seconds.";
+                const std::string detail = "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed. Limit: " + step_out::seconds_words(command_seconds(arguments)) + ".";
                 if (!allowed({call.name, *command, detail, *command}, session)) {
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
@@ -2961,7 +3005,6 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             if (sandboxed && result.exit_code != 0 && !result.timed_out) {
                 if (const auto asked = ask_about_sandbox(*command, *command, output, activity, workspace, session, cancel, result.refused)) return finish(asked->first, asked->second);
             }
-            if (sandboxed && result.exit_code != 0) output += std::string("\n") + step_out::kHint;
             return finish(result.exit_code == 0 && !result.timed_out ? "completed" : "failed", output);
         }
         if (starts_with(call.name, "mcp__")) {

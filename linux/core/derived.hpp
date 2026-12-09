@@ -33,8 +33,13 @@ std::string report(const DerivedReceipt& receipt);
 std::string passed_receipt(const Session& session);
 /// The separate requirements of a request: its clauses, with quoted text kept whole.
 std::vector<std::string> units(const std::string& request);
+/// Whether acceptance checks run for a request (docs/design/agent-loop.md §1): the project defines them in
+/// mason.acceptance.json, the request carries a mason.acceptance.json block, or the user asks for checks in words.
+bool wanted(const std::string& request, const Workspace& workspace);
+/// The user asks for checks in so many words: "acceptance checks", "check it in the browser", "verify the page".
+bool asks_for_checks(const std::string& request);
 /// Works out what can be checked. `model` (may be null) is asked only when some requirement has no exact check and
-/// the request is about pages.
+/// the request is about pages. The agent passes none: no model call plans checks before the request.
 DerivedPlan prepare(const std::string& request, const Workspace& workspace, ChatModel* model, const CancelToken& cancel = nullptr, bool require_sandbox = false);
 /// Runs every check. Browser checks are marked not run where there is no browser.
 std::vector<DerivedResult> verify(const DerivedPlan& plan, const Workspace& workspace, bool require_sandbox = false, const CancelToken& cancel = nullptr);

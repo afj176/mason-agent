@@ -3,6 +3,7 @@
 #include "sandbox.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <regex>
 
 namespace mason::step_out {
@@ -26,16 +27,21 @@ bool wanted(const json& arguments, Permission permission) {
     if (!arguments.contains("reason") || !arguments["reason"].is_string()) throw Error("reason must be a short sentence, together with outside_sandbox.");
     const bool want = arguments["outside_sandbox"].get<bool>();
     const std::string reason = trim(arguments["reason"].get<std::string>());
-    if (want && (reason.empty() || utf8_length(reason) > kReasonLimit)) {
-        throw Error("outside_sandbox needs a nonblank reason of at most " + std::to_string(kReasonLimit) + " characters saying what the sandbox blocks.");
-    }
+    // Never refused for its length (docs/design/agent-loop.md §6); a long reason is shortened where it is shown.
+    if (want && reason.empty()) throw Error("outside_sandbox needs a nonblank reason saying what the sandbox blocks.");
     return want && permission == Permission::Auto;
 }
 
-std::string detail(const std::string& reason, const std::string& directory) {
+std::string seconds_words(double seconds) {
+    const long long whole = std::max(1LL, static_cast<long long>(std::ceil(seconds)));
+    if (whole % 60 == 0) return std::to_string(whole / 60) + (whole == 60 ? " minute" : " minutes");
+    return std::to_string(whole) + (whole == 1 ? " second" : " seconds");
+}
+
+std::string detail(const std::string& reason, const std::string& directory, double seconds) {
     return "Why: " + trim(reason) + "\n\nWorking directory: " + directory +
            "\n\nThis one command runs outside the Auto sandbox, with your Linux account, internet and environment, like a reviewed command. "
-           "Later commands go back into the sandbox. Deadline: 120 seconds. Interactive input is unavailable.";
+           "Later commands go back into the sandbox. Deadline: " + seconds_words(seconds) + ". Interactive input is unavailable.";
 }
 
 std::string receipt(const std::string& subject) { return "Outside the sandbox · " + subject; }

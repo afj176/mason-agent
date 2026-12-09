@@ -45,15 +45,16 @@ const std::vector<AccessAnswer>& access_answers() {
 OpenAsk question(const json& arguments) {
     OpenAsk ask;
     ask.text = trim(present(arguments, "question") && arguments["question"].is_string() ? arguments["question"].get<std::string>() : "");
-    if (ask.text.empty() || utf8_length(ask.text) > kMaxQuestion) throw Error("ask_user needs a question of up to 2,000 characters.");
-    const char* rule = "options must be 2–4 short answers, each a nonblank string of at most 80 characters, with no two the same.";
+    // The model is never refused for the length of what it writes (docs/design/agent-loop.md §6).
+    if (ask.text.empty()) throw Error("ask_user needs a question.");
+    const char* rule = "options must be 2–4 short answers, each a nonblank string, with no two the same.";
     if (present(arguments, "options")) {
         const json& options = arguments["options"];
         if (!options.is_array() || options.size() < kMinOptions || options.size() > kMaxOptions) throw Error(std::string("ask_user ") + rule);
         std::set<std::string> seen;
         for (const json& option : options) {
             const std::string answer = option.is_string() ? trim(option.get<std::string>()) : "";
-            if (answer.empty() || utf8_length(answer) > kMaxOption || !seen.insert(to_lower(answer)).second) throw Error(std::string("ask_user ") + rule);
+            if (answer.empty() || !seen.insert(to_lower(answer)).second) throw Error(std::string("ask_user ") + rule);
             ask.options.push_back(answer);
         }
     }
@@ -72,7 +73,7 @@ OpenAsk access(const json& arguments) {
     OpenAsk ask;
     ask.kind = "access";
     ask.text = trim(present(arguments, "reason") && arguments["reason"].is_string() ? arguments["reason"].get<std::string>() : "");
-    if (ask.text.empty() || utf8_length(ask.text) > kMaxReason) throw Error("request_access needs a reason of up to 300 characters: what the request needs to change and why.");
+    if (ask.text.empty()) throw Error("request_access needs a reason: what the request needs to change and why.");
     return ask;
 }
 

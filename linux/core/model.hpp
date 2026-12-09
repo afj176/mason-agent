@@ -191,6 +191,8 @@ private:
     json extra_body_ = json::object();
     bool thinking_for_planning_ = false;
     std::optional<int> window_;
+    /// Set once the server rejected tools[]: tools then go as text (docs/design/agent-loop.md §4).
+    bool tools_rejected_ = false;
     std::optional<std::vector<std::pair<std::string, std::string>>> markers_;
 };
 
@@ -242,6 +244,8 @@ private:
 /// The purpose of a request made now on this thread: the innermost RequestPurpose, else "plan" in a PlanningCall, else "step".
 std::string request_purpose();
 
+/// The tools as text, for a server that rejected tools[]: how to write a call as JSON, then each tool.
+std::string text_tools(const std::vector<ToolSpec>& tools);
 /// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
 /// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
 std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools);

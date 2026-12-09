@@ -828,6 +828,13 @@ ModelReply StreamAssembler::finish() {
     return reply_;
 }
 
+std::string text_tools(const std::vector<ToolSpec>& tools) {
+    std::string text = "To call a tool, reply with only a JSON object {\"name\": \"TOOL\", \"arguments\": {...}}, or a JSON array of such objects for several calls in order. "
+                       "Each result comes back in a message that starts with [Tool result]. To answer, reply in plain text. The tools:";
+    for (const ToolSpec& tool : tools) text += "\n- " + tool.name + ": " + tool.description + " Arguments: " + tool.parameters.dump();
+    return text;
+}
+
 OpenAIClient::OpenAIClient(ModelEndpoint endpoint) : endpoint_(std::move(endpoint)), base_(validated_endpoint(endpoint_.url)) {
     // The generation settings the user keeps for this connection go with every request, unless a caller sets its own.
     extra_body_ = generation::body(endpoint_);
@@ -843,8 +850,21 @@ ModelReply OpenAIClient::complete(const std::vector<ChatMessage>& messages, cons
 ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const StreamSink& sink, const CancelToken& cancel) {
     // One request at a time on the GPU, across every Mason on this computer: the turn is held until the reply is in.
     const gpu_lock::Turn turn(cancel);
+    // Every OpenAI-compatible server gets tools[] (docs/design/agent-loop.md §4). Only a server that rejected them is
+    // sent the tools as text, with calls written as JSON and read back by recover_tool_calls.
+    const bool native = tools.empty() || !tools_rejected_;
     json wire = json::array();
     for (const ChatMessage& message : messages) {
+        if (!native) {
+            std::string content = message.content;
+            if (&message == &messages.front() && message.role == "system") content += "\n\n" + text_tools(tools);
+            for (const ToolCall& call : message.tool_calls) {
+                const json arguments = json::parse(call.arguments, nullptr, false);
+                content += (content.empty() ? "" : "\n") + json{{"name", call.name}, {"arguments", arguments.is_discarded() ? json(call.arguments) : arguments}}.dump();
+            }
+            wire.push_back({{"role", message.role == "tool" ? "user" : message.role}, {"content", message.role == "tool" ? "[Tool result]\n" + content : content}});
+            continue;
+        }
         json item = {{"role", message.role}, {"content", message.content}};
         if (!message.images.empty()) {
             // Text and pictures travel as parts of one message.
@@ -876,7 +896,7 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
         kwargs["enable_thinking"] = think;
         body["chat_template_kwargs"] = kwargs;
     }
-    if (!tools.empty()) {
+    if (!tools.empty() && native) {
         body["tools"] = json::array();
         for (const ToolSpec& tool : tools) {
             body["tools"].push_back({{"type", "function"}, {"function", {{"name", tool.name}, {"description", tool.description}, {"parameters", tool.parameters}}}});
@@ -912,6 +932,11 @@ ModelReply OpenAIClient::stream(const std::vector<ChatMessage>& messages, const 
             check_cancel(cancel);
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+    }
+    if (status != 200 && native && !tools.empty() && (status == 400 || status == 422 || status == 500 || status == 501) && contains_ci(error_body, "tool")) {
+        // The server rejects tools[]: from now on this client sends them as text.
+        tools_rejected_ = true;
+        return stream(messages, tools, sink, cancel);
     }
     if (status != 200) {
         const std::string detail = trim(error_body);

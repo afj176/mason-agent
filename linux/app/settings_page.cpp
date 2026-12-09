@@ -228,6 +228,28 @@ void SettingsPage::build_changes() {
         preferences.save();
     }), nullptr);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), steps);
+    // No time limit by default; time spent waiting for you never counts (docs/design/agent-loop.md §8).
+    GtkWidget* minutes = adw_spin_row_new_with_range(0, 1440, 5);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(minutes), "Time limit");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(minutes), "Minutes one request may work before Mason pauses it. 0 is no limit. Time spent waiting for you never counts.");
+    adw_spin_row_set_value(ADW_SPIN_ROW(minutes), Preferences::load().time_limit_minutes);
+    g_signal_connect(minutes, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        preferences.time_limit_minutes = std::max(0, static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), minutes);
+    // The before-and-after test proof, off by default (docs/design/agent-loop.md §2).
+    GtkWidget* prove = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(prove), Agent::kProveLabel);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(prove), "When a run changes code, Mason runs the project's tests on the change and on the code before it, in a temporary Git worktree.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(prove), Preferences::load().prove_changes);
+    g_signal_connect(prove, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        preferences.prove_changes = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), prove);
     gtk_box_append(page_.gobj(), group);
 }
 
