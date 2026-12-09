@@ -1455,7 +1455,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, call request_access with the reason.");
                 var directory = scope.Resolve(S(a, "directory"), true);
                 if (tool == "run_shell" && sandboxed && CodeShells.Unavailable(session) is { } unavailable)
-                    throw new UnauthorizedAccessException(unavailable + " " + CodeStepOut.Hint);
+                    throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run. " + CodeStepOut.Hint);
                 var shellCommand = tool == "run_shell" ? CodeShells.Command(session, S(a, "command")) : null;
                 var executable = shellCommand?.Executable ?? CodeCommand.ResolveExecutable(S(a, "executable"), scope.Root);
                 var arguments = shellCommand?.Arguments ?? a.GetProperty("arguments").EnumerateArray().Select(p => p.GetString() ?? throw new ArgumentException("Command arguments must be strings.")).ToArray();
