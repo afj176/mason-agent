@@ -76,7 +76,7 @@ public static class CodeApprovalRules
             var words = Tokens(subject).Take(2).ToArray();
             return words.Length == 0 ? subject : string.Join(" ", words);
         }
-        if (tool is "edit_file" or "apply_edits" or "write_file" or "replace_file" or "create_file" or "create_directory")
+        if (tool is "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory")
         {
             var slash = subject.Replace('\\', '/').LastIndexOf('/');
             return slash > 0 ? subject[..(slash + 1)] : "";

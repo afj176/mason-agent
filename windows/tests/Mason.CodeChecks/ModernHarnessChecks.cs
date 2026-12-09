@@ -23,12 +23,16 @@ internal static class ModernHarnessChecks
         File.WriteAllText(Path.Combine(root,"z-last.cs"),string.Concat(Enumerable.Repeat("hit needle\n",230)));
         File.WriteAllText(Path.Combine(root,".env"),"hit needle");
         using var search=new CodeRepositorySearch(scope);
-        var page=search.Start("needle",".",default);
-        var expired=page.Cursor!;int pages=1;
-        var matches=page.Matches.ToList();
-        while(page.Cursor!=null){page=search.Next(page.Cursor,default);matches.AddRange(page.Matches);pages++;}
-        Require(pages>=3 && matches.Count==230 && matches.All(m=>m.Path=="z-last.cs") && matches.Last().Line==230,"Paged search reaches later files, resumes within a file and honors exclusions");
-        try{search.Next(expired,default);throw new Exception("Expired cursor accepted");}catch(ArgumentException){}
+        var page=search.Search(new CodeGrep("needle"),default);int pages=1;
+        var matches=new List<string>();
+        while(true){
+            matches.AddRange(page.Split('\n').Where(l=>l.StartsWith("z-last.cs:",StringComparison.Ordinal)||l.StartsWith(".env",StringComparison.Ordinal)));
+            var more=System.Text.RegularExpressions.Regex.Match(page,"cursor \"(\\d+)\"");
+            if(!more.Success)break;
+            page=search.Next(more.Groups[1].Value,default);pages++;
+        }
+        Require(pages>=3 && matches.Count==230 && matches.All(m=>m.StartsWith("z-last.cs:")) && matches.Last().StartsWith("z-last.cs:230:"),"Paged search reaches later files, resumes within a file and honors exclusions");
+        try{search.Next("x",default);throw new Exception("Invalid cursor accepted");}catch(ArgumentException){}
         File.WriteAllText(Path.Combine(root,"long.txt"),string.Concat(Enumerable.Repeat(new string('x',160)+"\n",1500))+"last line");
         var lines=JsonSerializer.SerializeToElement(CodeRepositorySearch.Range(scope,"long.txt",1500,2));
         Require(lines.GetProperty("lines")[1].GetProperty("text").GetString()=="last line","Line reads reach beyond the ordinary file-read budget");

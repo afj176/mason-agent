@@ -24,7 +24,7 @@ public sealed partial class MainWindow
     {
         CodeRunEnding.Done => "", CodeRunEnding.Unverified => "", CodeRunEnding.Question => "",
         CodeRunEnding.ModelLoop => "", CodeRunEnding.ModelStuck or CodeRunEnding.Blocked => "",
-        CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit => "", CodeRunEnding.Stopped => "", _ => ""
+        CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped =>"", CodeRunEnding.Stopped => "", _ => ""
     };
 
     /// <summary>The ending's pill for the status row, or null while running or for an ending this version does not know.</summary>

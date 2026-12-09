@@ -78,7 +78,7 @@ public sealed partial class MainWindow
             mcpHost.Children.Clear();
             List<McpRegistration> servers;
             try { servers = CodeMcpRegistry.ReadAll(Store.Root); } catch (Exception e) { Fail(e); return; }
-            if (servers.Count == 0) mcpHost.Children.Add(SettingsCard("\uE968", "No MCP servers", "Add a local stdio server (an .exe) or a streamable HTTP server on 127.0.0.1. Mason shows each call for approval unless a rule allows it."));
+            if (servers.Count == 0) mcpHost.Children.Add(SettingsCard("\uE968", "No MCP servers", "Add a local stdio server (an .exe), a streamable HTTP server on 127.0.0.1, or an HTTPS server. Mason shows each call for approval unless a rule allows it, and asks before it talks to a new host."));
             foreach (var server in servers)
             {
                 var enabled = Switch(server.Enabled, on =>
@@ -91,17 +91,20 @@ public sealed partial class MainWindow
                 {
                     try { CodeMcpRegistry.Save(Store.Root, CodeMcpRegistry.ReadAll(Store.Root).Where(s => s.Name != server.Name).ToList()); RenderMcp(); Say("Removed " + server.Name + "."); } catch (Exception e) { Fail(e); }
                 });
-                var transport = server.Executable != null ? "stdio · " + Path.GetFileName(server.Executable) : "HTTP · " + server.Endpoint;
+                var transport = server.Executable != null ? "stdio · " + Path.GetFileName(server.Executable) : CodeMcpRegistry.RemoteHost(server) is { Length: > 0 } remoteHost ? "HTTPS · " + remoteHost + " · remote" : "HTTP · " + server.Endpoint;
                 mcpHost.Children.Add(SettingsCard(server.Executable != null ? "\uE756" : "\uE774", server.Name, transport + " · " + server.Tools.Length + " allowed tools" + (server.Tools.Length > 0 ? ": " + string.Join(", ", server.Tools.Take(4)) + (server.Tools.Length > 4 ? "…" : "") : ""), Row(edit, remove, enabled)));
             }
         }
         async Task EditMcp(McpRegistration? existing)
         {
             var name = new TextBox { Header = "Name", Text = existing?.Name ?? "", PlaceholderText = "docs", IsEnabled = existing == null };
-            var kind = new Segmented("Transport", new (string Label, string? Glyph)[] { ("Local program (stdio)", "\uE756"), ("HTTP on this computer", "\uE774") }, existing?.Executable == null && existing != null ? 1 : 0);
+            var kind = new Segmented("Transport", new (string Label, string? Glyph)[] { ("Local program (stdio)", "\uE756"), ("HTTP or HTTPS", "\uE774") }, existing?.Executable == null && existing != null ? 1 : 0);
             var executable = new TextBox { Header = "Program", Text = existing?.Executable ?? "", PlaceholderText = @"C:\Tools\docs-mcp.exe" };
             var arguments = new TextBox { Header = "Arguments (one per line)", Text = string.Join("\n", existing?.Arguments ?? []), AcceptsReturn = true, MinHeight = 64 };
-            var endpoint = new TextBox { Header = "Endpoint", Text = existing?.Executable == null ? existing?.Endpoint ?? "" : "", PlaceholderText = "http://127.0.0.1:8088/mcp" };
+            var endpoint = new TextBox { Header = "Endpoint", Text = existing?.Executable == null ? existing?.Endpoint ?? "" : "", PlaceholderText = "http://127.0.0.1:8088/mcp or https://example.com/mcp" };
+            // docs/design/harness-parity.md §11: headers for an HTTPS server (an API key, say) and a time limit per server.
+            var headers = new TextBox { Header = "Headers (one per line, Name: value)", Text = CodeMcpRegistry.FormatHeaders(existing), AcceptsReturn = true, MinHeight = 48 };
+            var timeLimit = new TextBox { Header = "Time limit (seconds)", Text = existing == null || existing.TimeoutSeconds == 20 ? "" : existing.TimeoutSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), PlaceholderText = "20" };
             var browse = Button("Browse…", async (_, _) => { var picker = new FileOpenPicker(AppWindow.Id); picker.FileTypeFilter.Add(".exe"); var file = await picker.PickSingleFileAsync(); if (file != null) executable.Text = file.Path; });
             var tools = new StackPanel { Spacing = 2 };
             var toolNote = Muted("Choose which tools the agent may call. Discover lists what the server offers.", 12);
@@ -118,17 +121,17 @@ public sealed partial class MainWindow
             }
             ShowTools(chosen.Select(t => new McpToolInfo(t, "")));
             McpRegistration Draft() => kind.Selected == 0
-                ? new(name.Text.Trim(), "", chosen.ToArray(), executable.Text.Trim(), arguments.Text.Split('\r', '\n').Select(a => a.Trim()).Where(a => a.Length > 0).ToArray(), existing?.Resources, existing?.Enabled ?? true)
-                : new(name.Text.Trim(), endpoint.Text.Trim(), chosen.ToArray(), null, null, existing?.Resources, existing?.Enabled ?? true);
+                ? new(name.Text.Trim(), "", chosen.ToArray(), executable.Text.Trim(), arguments.Text.Split('\r', '\n').Select(a => a.Trim()).Where(a => a.Length > 0).ToArray(), existing?.Resources, existing?.Enabled ?? true, null, CodeMcpRegistry.ParseTimeout(timeLimit.Text))
+                : new(name.Text.Trim(), endpoint.Text.Trim(), chosen.ToArray(), null, null, existing?.Resources, existing?.Enabled ?? true, CodeMcpRegistry.ParseHeaders(headers.Text), CodeMcpRegistry.ParseTimeout(timeLimit.Text));
             var discover = IconButton("\uE721", "Discover tools", async (_, _) =>
             {
                 try { toolNote.Text = "Connecting…"; var found = await CodeMcpRegistry.Discover(Draft() with { Tools = [] }, entry.Cancellation.Token); ShowTools(found); toolNote.Text = found.Length + " tools offered."; }
                 catch (Exception e) { toolNote.Text = "Could not connect: " + e.Message; }
             });
             var stdioPanel = Stack(Row(executable, browse), arguments); executable.MinWidth = 320;
-            void Arrange() { stdioPanel.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; endpoint.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
+            void Arrange() { stdioPanel.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; endpoint.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
             kind.Changed += _ => Arrange(); Arrange();
-            var content = Stack(name, kind.View, stdioPanel, endpoint, Divider(), Row(new TextBlock { Text = "Allowed tools", Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center }, discover), toolNote, tools);
+            var content = Stack(name, kind.View, stdioPanel, endpoint, headers, timeLimit, Divider(), Row(new TextBlock { Text = "Allowed tools", Style = Token("MasonBodyStrong"), VerticalAlignment = VerticalAlignment.Center }, discover), toolNote, tools);
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = existing == null ? "Add MCP server" : "Edit " + existing.Name, Content = new ScrollViewer { Content = content, MaxHeight = 520 }, PrimaryButtonText = "Save", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
             try

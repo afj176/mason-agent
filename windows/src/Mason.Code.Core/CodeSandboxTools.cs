@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
 namespace Mason.Code;
@@ -9,7 +10,13 @@ namespace Mason.Code;
 [SupportedOSPlatform("windows")]
 public static class CodeSandboxTools
 {
-    public static bool PowerShellAutoAvailable=>CodePowerShellLogging.Provisioned;
+    public static bool PowerShellAutoAvailable=>CodePowerShellLogging.AutoAllowed;
+    /// <summary>Windows PowerShell, part of Windows like cmd.exe: it runs from System32 without a runtime snapshot.</summary>
+    /// <summary>Measured: .NET Framework's runtime starts by creating a private kernel namespace (its debugger block), which
+    /// Windows refuses inside an app container even with the container's SID in the boundary; ICLRRuntimeHost::Start
+    /// returns E_ACCESSDENIED and powershell.exe reports "Starting the CLR failed with HRESULT 80070005".</summary>
+    public const string WindowsPowerShellRefusal="Windows PowerShell 5.1 cannot start inside the Auto sandbox: its .NET Framework runtime needs a private kernel namespace that Windows refuses to sandboxed processes. Use PowerShell 7 (pwsh) or Command Prompt in Auto, or run this command outside the sandbox.";
+    public static string WindowsPowerShell=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
     internal static readonly bool ProductionGitBashReady=true; // Exact OS/MSYS/payload admission still applies; RC8 forced-continuation gate passed 1,000 fresh identities.
     public sealed record Prepared(string Executable,string[] Roots,string[] SearchPath){internal CodeHandoffPlan? Handoff {get;init;}}
     internal static bool HandoffCandidate {
@@ -52,6 +59,8 @@ public static class CodeSandboxTools
         string? dotnet=Find("dotnet.exe"),pwsh=PowerShellAutoAvailable?Find("pwsh.exe"):null;
         bool Is(string? path)=>path!=null&&Path.GetFullPath(path).Equals(executable,StringComparison.OrdinalIgnoreCase);
         if(Is(bash)&&!GitBashAutoAvailable)throw new UnauthorizedAccessException(GitBashAutoUnavailableReason+" Use direct Python/Node or Command Prompt in Auto. No unrestricted fallback was run.");
+        bool windowsPowerShell=executable.Equals(WindowsPowerShell,StringComparison.OrdinalIgnoreCase);
+        if(windowsPowerShell)throw new UnauthorizedAccessException(WindowsPowerShellRefusal+" No unrestricted fallback was run.");
         if(!native&&!Is(python)&&!Is(node)&&!Is(bash)&&!Is(dotnet)&&!Is(pwsh)&&!executable.Equals(cmd,StringComparison.OrdinalIgnoreCase))
             throw new UnauthorizedAccessException("This executable has not been admitted to Auto. Available runtime families are x64 .NET, Python, Node, Command Prompt, validated Git Bash and compatible workspace-built programs. Preserve the project's language; no unrestricted fallback was run.");
         var roots=new List<string>();var paths=new List<string>();var selected=executable;CodeHandoffPlan? handoff=null;
@@ -90,13 +99,21 @@ public static class CodeSandboxTools
                 var target=Path.Combine(CacheRoot,kind+"-"+key[..16]);
                 if(!Directory.Exists(target))
                 {
-                    Directory.CreateDirectory(CacheRoot);var stage=target+".staging-"+Guid.NewGuid().ToString("N");Directory.CreateDirectory(stage);
+                    Directory.CreateDirectory(CacheRoot);var stage=target+".staging-"+Guid.NewGuid().ToString("N");
+                    // A Git snapshot is per project and per Mason build (its key holds the hashes of Mason's handoff files).
+                    // After a rebuild only msys-2.0.dll and those files differ, so the project's previous snapshot of the
+                    // same install is taken over and just they are rewritten, instead of copying ~300 MB again (12-100 s
+                    // with the malware scanner reading every new file). In use or unknown: a full copy, as before.
+                    var inventory=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(stamp)));
+                    JsonElement[]? reusedDependents=kind=="git"?TakeOverGitSnapshot(source,workspaceBinding!,inventory,target,stage):null;
+                    if(reusedDependents==null)Directory.CreateDirectory(stage);
                     try
                     {
-                    foreach(var file in files)
+                    if(reusedDependents==null)foreach(var file in files)
                     {
                         cancellation.ThrowIfCancellationRequested();var output=Path.Combine(stage,Path.GetRelativePath(source,file));Directory.CreateDirectory(Path.GetDirectoryName(output)!);File.Copy(file,output);
                     }
+                    else File.Copy(Path.Combine(source,MsysImage),Path.Combine(stage,MsysImage),true);
                     CodeRuntimeImage.Prepared? transformation=null;
                     CodeRuntimeImports.Prepared? imports=null;
                     var dependentImages=new List<object>();
@@ -112,7 +129,8 @@ public static class CodeSandboxTools
                             File.WriteAllBytes(Path.Combine(stage,"usr","bin","dbck.dll"),facade);
                             File.WriteAllBytes(Path.Combine(stage,"usr","bin","Mason.BashBootstrap.exe"),bootstrap!);
                         }
-                        foreach(var file in files.Where(p=>new[]{".exe",".dll"}.Contains(Path.GetExtension(p),StringComparer.OrdinalIgnoreCase)&&!Path.GetFileName(p).Equals("msys-2.0.dll",StringComparison.OrdinalIgnoreCase)))
+                        if(reusedDependents!=null)dependentImages.AddRange(reusedDependents.Cast<object>());
+                        else foreach(var file in files.Where(p=>new[]{".exe",".dll"}.Contains(Path.GetExtension(p),StringComparer.OrdinalIgnoreCase)&&!Path.GetFileName(p).Equals("msys-2.0.dll",StringComparison.OrdinalIgnoreCase)))
                         {
                             cancellation.ThrowIfCancellationRequested();var runtimeRelative=Path.GetRelativePath(source,file);var copied=Path.Combine(stage,runtimeRelative);
                             CodeRuntimeImage.Prepared? prepared;
@@ -128,7 +146,7 @@ public static class CodeSandboxTools
                         File.WriteAllText(Path.Combine(stage,"etc","passwd"),$"{name}:*: {196608u+rid}:197121:U-{domain}\\{name},{userSid}:/home/{name}:/usr/bin/bash\n".Replace("*: ","*:"));
                         File.WriteAllText(Path.Combine(stage,"etc","group"),$"None:{prefix}-513:197121:\nUsers:S-1-5-32-545:545:\n");
                     }
-                    File.WriteAllText(Path.Combine(stage,"snapshot.json"),JsonSerializer.Serialize(new{source,kind,key,workspaceBinding,files=files.Length,msysAslr=transformation,msysImports=imports,dependentImages}));
+                    File.WriteAllText(Path.Combine(stage,"snapshot.json"),JsonSerializer.Serialize(new{source,kind,key,workspaceBinding,inventory,files=files.Length,msysAslr=transformation,msysImports=imports,dependentImages}));
                     // Slow inventory/copy/validation touches only this host's private
                     // staging folder. Serialize the atomic publication, not that work:
                     // another profile must still be able to update/clean its ACLs.
@@ -159,6 +177,32 @@ public static class CodeSandboxTools
             }
         }
         return new(selected,roots.ToArray(),paths.Where(Directory.Exists).ToArray()){Handoff=handoff};
+    }
+    const string MsysImage=@"usr\bin\msys-2.0.dll";
+    /// <summary>Moves this project's snapshot of the same Git install, made by another Mason build, to the stage, and
+    /// returns its prepared dependent images (they depend only on the install). Null when there is none or it is in use.</summary>
+    static JsonElement[]? TakeOverGitSnapshot(string source,string workspaceBinding,string inventory,string target,string stage)
+    {
+        if(!Directory.Exists(CacheRoot))return null;
+        foreach(var candidate in Directory.EnumerateDirectories(CacheRoot,"git-*"))
+        {
+            if(candidate.Contains(".staging-",StringComparison.Ordinal)||Path.GetFullPath(candidate).Equals(Path.GetFullPath(target),StringComparison.OrdinalIgnoreCase))continue;
+            try
+            {
+                JsonElement[] dependents;
+                using(var record=JsonDocument.Parse(File.ReadAllText(Path.Combine(candidate,"snapshot.json"))))
+                {
+                    var root=record.RootElement;
+                    if(root.GetProperty("source").GetString()!=source||root.GetProperty("workspaceBinding").GetString()!=workspaceBinding||!root.TryGetProperty("inventory",out var known)||known.GetString()!=inventory)continue;
+                    dependents=root.GetProperty("dependentImages").EnumerateArray().Select(e=>e.Clone()).ToArray();
+                }
+                Directory.Move(candidate,stage);
+                File.Delete(Path.Combine(stage,"snapshot.json"));
+                return dependents;
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException){}
+        }
+        return null;
     }
     static string? Find(string name)
     {

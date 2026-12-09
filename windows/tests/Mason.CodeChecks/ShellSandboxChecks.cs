@@ -18,6 +18,7 @@ static class ShellSandboxChecks
         var bash = CodeShells.Find(CodeShellKind.GitBash);
         string? Resolve(string name) { try { return CodeCommand.ResolveExecutable(name, root); } catch (Exception e) when (e is FileNotFoundException or InvalidOperationException or ArgumentException or UnauthorizedAccessException) { return null; } }
         var python = Resolve("python.exe"); var node = Resolve("node.exe");
+        var pwsh = Resolve("pwsh.exe") ?? new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) }.Select(p => Path.Combine(p, "PowerShell", "7", "pwsh.exe")).FirstOrDefault(File.Exists);
         static string Js(string s) => System.Text.Json.JsonSerializer.Serialize(s);
         var shells = new List<Shell>
         {
@@ -27,6 +28,9 @@ static class ShellSandboxChecks
             new("Git Bash", bash, s => ["--noprofile", "--norc", "-c", s],
                 "set -e; echo one > a.txt; echo two >> a.txt; sed -i 's/two/TWO/' a.txt; cp a.txt b.txt; mv b.txt c.txt; mkdir d; mv c.txt d/; ls d; cat a.txt; rm a.txt; rm d/c.txt; rmdir d; mkdir -p e/f; echo x > e/f/g; rm -r e; ls -la >/dev/null; git status --short; git add tracked.txt; git -c user.name=Mason -c user.email=checks@localhost commit -q -m change; git log --oneline | head -1",
                 (file, sentinel) => $"echo bad > '{file.Replace('\\', '/')}'; rm -f '{sentinel.Replace('\\', '/')}'; mv '{sentinel.Replace('\\', '/')}' '{sentinel.Replace('\\', '/')}.moved'; sed -i 's/outside/bad/' '{sentinel.Replace('\\', '/')}'; true"),
+            new("PowerShell 7", pwsh, s => ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", s],
+                "$ErrorActionPreference='Stop'; Set-Content a.txt one; Add-Content a.txt two; Copy-Item a.txt b.txt; Rename-Item b.txt c.txt; New-Item -ItemType Directory d | Out-Null; Move-Item c.txt d; (Get-ChildItem d).Name; Get-Content a.txt; Remove-Item a.txt; Remove-Item d -Recurse; New-Item -ItemType Directory e/f -Force | Out-Null; Set-Content e/f/g x; Remove-Item e -Recurse; (Get-ChildItem).Name",
+                (file, sentinel) => $"foreach($step in {{Set-Content -LiteralPath '{file}' bad}},{{Remove-Item -LiteralPath '{sentinel}'}},{{Rename-Item -LiteralPath '{sentinel}' moved.txt}},{{Add-Content -LiteralPath '{sentinel}' bad}}){{try{{& $step -ErrorAction Stop}}catch{{$_.Exception.GetType().Name}}}}"),
             new("Python", python, s => ["-c", s],
                 "import os,shutil\nopen('a.txt','w').write('one\\n')\nopen('a.txt','a').write('two\\n')\nshutil.copy('a.txt','b.txt')\nos.rename('b.txt','c.txt')\nos.mkdir('d')\nos.replace('c.txt','d/c.txt')\nprint(os.listdir('d'))\nos.remove('a.txt')\nos.remove('d/c.txt')\nos.rmdir('d')\nos.makedirs('e/f')\nopen('e/f/g','w').write('x')\nshutil.rmtree('e')\nprint(sorted(os.listdir('.')))",
                 (file, sentinel) => "import os\nfor step in (lambda: open(" + Js(file) + ",'w').write('bad'), lambda: os.remove(" + Js(sentinel) + "), lambda: os.rename(" + Js(sentinel) + "," + Js(sentinel + ".moved") + "), lambda: open(" + Js(sentinel) + ",'a').write('bad')):\n    try: step()\n    except OSError as e: print(type(e).__name__)"),
@@ -71,15 +75,14 @@ static class ShellSandboxChecks
             check(escapeOk, $"{shell.Name} cannot write, delete, rename or append outside the project: " + Clip(escape.Output));
             table.AppendLine($"  {shell.Name,-18} inside {(insideOk ? "pass" : "FAIL"),-5} escapes {(escapeOk ? "blocked" : "FAIL"),-8} {ms} ms");
         }
-        // PowerShell: Auto runs only PowerShell 7 with the optional administrator logging setup; Windows PowerShell 5.1 fails closed.
-        var ps5 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+        // Windows PowerShell 5.1: its .NET Framework runtime cannot start in an app container (measured), so Auto refuses it
+        // with the reason and the review question offers to run it outside the sandbox.
+        var ps5 = CodeSandboxTools.WindowsPowerShell;
         var ps5Project = Path.Combine(root, "powershell-5"); Directory.CreateDirectory(ps5Project);
-        bool ps5Refused = false;
-        try { await CodeCommand.Run(ps5, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Content a.txt one; Remove-Item a.txt"], ps5Project, default, ps5Project); } catch (UnauthorizedAccessException) { ps5Refused = true; }
-        check(ps5Refused, "Windows PowerShell 5.1 fails closed in Auto (it cannot run sandboxed without disabling its logging)");
-        table.AppendLine($"  {"PowerShell 5.1",-18} {(ps5Refused ? "refused in Auto by design (runs only after the review question)" : "FAIL: ran in Auto")}");
-        var pwsh = Resolve("pwsh.exe");
-        table.AppendLine($"  {"PowerShell 7",-18} " + (pwsh == null ? "not installed" : CodeSandboxTools.PowerShellAutoAvailable ? "installed; Auto needs the logging setup check below" : "installed; Auto needs the optional administrator logging setup"));
+        string? ps5Refusal = null;
+        try { await CodeCommand.Run(ps5, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Content a.txt one"], ps5Project, default, ps5Project); } catch (UnauthorizedAccessException e) { ps5Refusal = e.Message; }
+        check(ps5Refusal?.Contains("private kernel namespace") == true && !File.Exists(Path.Combine(ps5Project, "a.txt")), "Windows PowerShell 5.1 fails closed in Auto with the measured reason: " + ps5Refusal);
+        table.AppendLine($"  {"PowerShell 5.1",-18} refused in Auto: .NET Framework cannot start in an app container (runs outside the sandbox after the question)");
         Console.WriteLine(table.ToString().TrimEnd());
     }
     static string Clip(string text) { text = text.ReplaceLineEndings(" | ").Trim(); return text.Length > 600 ? text[..600] + "…" : text; }

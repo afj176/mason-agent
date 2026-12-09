@@ -13,6 +13,8 @@ public static class CodeSchema
         // sessions and Mason's own host actions, but are never offered.
         var names=new HashSet<string>(["list_files","search_files","read_file","open_file","ask_user","navigate_code","suggest_note"]);
         names.Add("enable_tools");
+        // harness-parity §10: the plan tool, in every mode.
+        names.Add(CodePlanStep.Tool);
         if(session.Desktop!=null)names.Add("desktop_visual");
         names.Add("search_next");
         // Checking a page is offered in every mode; outside Auto each check is approved first.
@@ -26,7 +28,7 @@ public static class CodeSchema
             if(session.EditScope==null)names.Add("request_access");
             return names;
         }
-        names.UnionWith(["edit_file","apply_edits","write_file","run_command"]);
+        names.UnionWith(["edit_file","apply_edits","apply_patch","write_file","run_command"]);
         // Helpers are offered directly whenever the run can edit: a tool hidden behind enable_tools is one a local model
         // never finds (in a live run Gemma 4 wrote a note claiming it had delegated instead). A helper cannot start one.
         if(session.EditScope==null)names.Add("delegate_task");
@@ -45,7 +47,7 @@ public static class CodeSchema
         {
             name=tool.GetProperty("properties").GetProperty("name").GetProperty("const").GetString(),
             description=Description(tool.GetProperty("properties").GetProperty("name").GetProperty("const").GetString()!),
-            parameters=tool.GetProperty("properties").GetProperty("arguments")
+            parameters=CodeMcpNative.Definition(tool.GetProperty("properties").GetProperty("name").GetProperty("const").GetString()!)?.Schema??tool.GetProperty("properties").GetProperty("arguments")
         }
     }).ToArray());
     static string Description(string name)=>name switch
@@ -76,10 +78,10 @@ public static class CodeSchema
         "mcp_read"=>"Read one explicit resource from a registered MCP server.",
         "mcp_call"=>"Request individual user approval to call a specific registered MCP tool with JSON object arguments.",
         "list_files"=>"List the project's files recursively. path is a folder (default '.'), glob filters the files (for example *.csproj or src/**/*.ts), limit is 1–1000 (default 200). Use the supplied inventory first.",
-        "search_files"=>"Search the project's files for literal text (case-insensitive). path may be a folder or a single file; glob narrows the files (for example *.cs). Returns up to 100 matches and, when there may be more, a cursor for search_next.",
+        "search_files"=>"Search the project's files (the ones .gitignore and .masonignore do not hide). The pattern is text unless regex is true; case-insensitive unless case_sensitive. Returns up to 100 matches and, when there may be more, a cursor for search_next.",
         "write_file"=>"Create a file, or replace its whole content. Missing parent folders are created. An existing file is overwritten only when you have read or written it in this request. Supply complete working source text, not a draft or shell-escaped string. Returns the changed lines, numbered.",
         "search_text"=>"Search literal text in allowed workspace files. Use focused queries to locate existing behavior before reading and editing the relevant files.",
-        "read_file"=>"Read a UTF-8 text file with line numbers (\"12\\ttext\"). offset is the first line (1-based) and limit the number of lines, to read part of a long file. AGENTS.md instructions from folders below the root come with it.",
+        "read_file"=>"Read a UTF-8 text file with line numbers (\"12\\ttext\"). offset is the first line (1-based) and limit the number of lines, to read part of a long file. An image comes back as a picture when the model reads images; PDFs and notebooks come back as text. AGENTS.md instructions from folders below the root come with it.",
         "search_next"=>"Continue the preceding search with its returned cursor, including later files and matches.",
         "git_status"=>"Request full Git index and working-tree status, including pre-existing changes.",
         "delegate_task"=>"Hand one focused task to a helper: the same model with a fresh context that sees only the task, the files it may change (1–12, it may read any file) and the project's notes. It works up to 16 steps with this run's permissions, may edit only those files, and returns a JSON report: done, summary, files_changed, checks, caught, steps. Give check to say how to verify (a page or a command). A helper cannot start helpers.",
@@ -90,6 +92,7 @@ public static class CodeSchema
         "create_file"=>"Create a NEW UTF-8 file only; never overwrite an existing file. Missing parent folders inside the project are created. For an existing file use read_file then replace_file or edit_file. Supply complete working source text as content, not a draft or shell-escaped string.",
         "replace_file"=>"Rewrite an EXISTING file with complete working content. Supply expected_sha256 from the most recent read_file. Stale hashes are rejected; existing BOM and line-ending style are preserved.",
         "edit_file"=>"Replace one passage in an existing file. old_text must match one place: include enough surrounding lines to make it unique, or set replace_all to change every match. Copy old_text without line numbers; whitespace differences are forgiven. No hash is needed. Returns the changed lines, numbered.",
+        "apply_patch"=>CodePatch.Description,
         "apply_edits"=>"Make several replacements in one file at once: 1–32 {old_text,new_text,replace_all} edits. Nothing is written unless every edit applies. Returns the changed lines, numbered.",
         "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host."+CodeStepOut.Fields,
         "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
@@ -98,7 +101,9 @@ public static class CodeSchema
         "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
         "suggest_note"=>"Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
         "ask_user"=>CodeAsks.AskDescription,
+        CodePlanStep.Tool=>CodePlanStep.Description,
         "request_access"=>CodeAsks.AccessDescription,
+        _ when CodeMcpNative.Definition(name) is {} mcp=>mcp.Description,
         _=>throw new InvalidOperationException("Missing native tool description: "+name)
     };
     public static string ToolGuide(IReadOnlySet<string> available)
@@ -128,7 +133,13 @@ public static class CodeSchema
         }
         object existingDirectory = rootIsOnlyDirectory ? new { type = "string", @const = "." } : Text();
         tools.Add(Tool("list_files", Optional([], ("path", existingDirectory), ("glob", Text()), ("limit", new { type = "integer", minimum = 1, maximum = 1000 }))));
-        tools.Add(Tool("search_files", Optional([("query", Text())], ("path", Text()), ("glob", Text()))));
+        // harness-parity §7: the same parameters as Linux and macOS (query is still read for saved sessions).
+        tools.Add(Tool("search_files", Optional([("pattern", new { type = "string", description = "The text to find, or a regular expression when regex is true." })],
+            ("regex", new { type = "boolean", description = "Optional: read pattern as a regular expression." }), ("case_sensitive", new { type = "boolean" }),
+            ("context", new { type = "integer", minimum = 0, maximum = 20, description = "Optional: lines to show before and after each match." }),
+            ("output_mode", new { type = "string", @enum = new[] { "lines", "files", "count" }, description = "lines (default): matching lines; files: only the files that match; count: matches per file." }),
+            ("path", new { type = "string", description = "Optional: a folder to search under, or one file to search." }),
+            ("glob", new { type = "string", description = "Optional: only files matching it, such as *.cs or src/**/*.ts." }))));
         tools.Add(Tool("search_text", Fields(("query", Text()), ("path", existingDirectory))));
         tools.Add(Tool("navigate_code", Fields(("path",existingDirectory),("symbol",Text()),("mode",new {type="string",@enum=new[]{"definitions","references","tests","diagnostics"}}))));
         object line = new { type = "integer", minimum = 1 };
@@ -137,6 +148,7 @@ public static class CodeSchema
         // No hashes from the model (harness-speed §3): the harness remembers what the model last saw of each file.
         object replaceAll = new { type = "boolean" };
         tools.Add(Tool("edit_file", Optional([("path", Text()), ("old_text", Text()), ("new_text", Text())], ("replace_all", replaceAll))));
+        tools.Add(Tool("apply_patch", Fields(("input", new { type = "string", description = "The whole patch, from *** Begin Patch to *** End Patch." }))));
         tools.Add(Tool("apply_edits", Fields(("path", Text()), ("edits", new { type = "array", items = Optional([("old_text", Text()), ("new_text", Text())], ("replace_all", replaceAll)), minItems = 1, maxItems = 32 }))));
         object content = compactNewFile ? new { type = "string", maxLength = 2400 } : Text();
         tools.Add(Tool("write_file", Fields(("path", Text()), ("content", content))));
@@ -165,6 +177,8 @@ public static class CodeSchema
             ["recommended"] = new { type = "integer", minimum = 1, maximum = 4 }
         }, required = new[] { "question" }, additionalProperties = false }));
         tools.Add(Tool("request_access", Fields(("reason", new { type = "string", minLength = 1, maxLength = CodeAsks.ReasonLimit }))));
+        // The same schema as Linux and macOS: plan is required, explanation optional; status pending, in_progress or completed.
+        tools.Add(Tool(CodePlanStep.Tool, Optional([("plan", new { type = "array", items = Fields(("step", Text()), ("status", new { type = "string", @enum = CodePlanStep.Statuses })) })], ("explanation", Text()))));
         tools.Add(Tool("suggest_note", Fields(("text", new { type = "string", minLength = 1, maxLength = CodeNotes.TextLimit }))));
         object integer=new{type="integer",minimum=1,maximum=1000000};
         tools.Add(Tool("search_next",Fields(("cursor",Text()))));
@@ -197,6 +211,8 @@ public static class CodeSchema
         // offset may be left out, so it is the one optional argument.
         tools.Add(Tool("web_fetch",new{type="object",properties=new Dictionary<string,object>{["url"]=Text(),["offset"]=new{type="integer",minimum=0}},required=new[]{"url"},additionalProperties=false}));
         tools.Add(Tool("web_search",Fields(("query",Text()))));
+        // §11: offered MCP tools as functions of their own; native calls carry the server's input schema (NativeTools).
+        foreach(var mcp in available?.Where(n=>n.StartsWith("mcp__",StringComparison.Ordinal)&&CodeMcpNative.Definition(n)!=null).Order(StringComparer.Ordinal)??Enumerable.Empty<string>())tools.Add(Tool(mcp,new{type="object"}));
         if (available != null) tools = tools.Where(t =>
         {
             var item = JsonSerializer.SerializeToElement(t);

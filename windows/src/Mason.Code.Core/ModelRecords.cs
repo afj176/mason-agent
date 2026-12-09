@@ -179,12 +179,12 @@ public static class ModelRecords
     {
         "list_files" or "read_file" or "read_lines" or "open_file" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "poll_job" or "terminal_status" => "read",
         "search_text" or "search_files" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" => "search",
-        "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "replace_file" => "edit",
+        "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "apply_patch" or "replace_file" => "edit",
         "run_command" or "run_shell" or "run_workflow" or "start_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_stop" => "command",
         "open_preview" or "verify_acceptance" or "check_page" => "page",
         "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
-        "ask_user" or "request_access" or "suggest_note" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
+        "ask_user" or "request_access" or "suggest_note" or "update_plan" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
     };
 
@@ -194,7 +194,7 @@ public static class ModelRecords
         CodeRunEnding.Done => "completed",
         CodeRunEnding.Unverified => "needsVerification",
         // A loop or stuck model was stopped by Mason with its work kept: stopped, not a failure of the run.
-        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
+        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
         _ => "failed"
     };
 

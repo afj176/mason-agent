@@ -242,7 +242,7 @@ internal sealed partial class Interactive
         var bytes = System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(saved.Secret), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
         try { return Encoding.UTF8.GetString(bytes); } finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
     }
-    /// <summary>True when the endpoint answers and lists the model. Only loopback endpoints are ever contacted.</summary>
+    /// <summary>True when the endpoint answers and lists the model. Only loopback endpoints and servers the user added (/remote) are contacted.</summary>
     static async Task<bool> Serves(AiEndpointProfile candidate, string secret)
     {
         try
@@ -251,6 +251,7 @@ internal sealed partial class Interactive
             // A server that is down is known at once from the listener table; dialling a closed port waits about 2 s.
             if (!LocalAiClient.Listening(endpoint)) return false;
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, "v1/models"));
+            secret = RemoteModelServers.KeyFor(request.RequestUri!, secret); // §15
             if (secret.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
             using var response = await Probe.SendAsync(request);
             if (!response.IsSuccessStatusCode) return false;
@@ -295,7 +296,7 @@ internal sealed partial class Interactive
         {
             var c = all[i]; bool current = profile?.Id == c.Profile.Id;
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(c.Alive ? Term.Paint(Term.Green, "●") : Term.Paint(Term.Dim, "○"))} {(current ? Term.Paint(Term.Bold, c.Profile.DisplayName) : c.Profile.DisplayName)}" +
-                Term.Paint(Term.Dim, "  " + c.Profile.Endpoint + (c.Alive ? "" : "  not running") + (current ? "  ← current" : "")));
+                Term.Paint(Term.Dim, "  " + c.Profile.Endpoint + (c.Profile.Remote ? "  remote" : "") + (c.Alive ? "" : "  not running") + (current ? "  ← current" : "")));
             // What it declares and how it did here, in one line: "Calls tools · Up to 32K context · completed 3 of 4 runs".
             var (groups, _) = ModelAbilities.Describe(c.Profile);
             var record = ModelRecords.Find(host, ModelAbilities.KeyFor(c.Profile, host));
@@ -783,6 +784,7 @@ internal sealed partial class Interactive
             case "/network": Network(rest); return true;
             case "/sandbox": Lines(CodeSandboxRoots.Command(rest, host, scope.Root)); return true;
             case "/mcp": await Mcp(rest); return true;
+            case "/remote": Lines(RemoteModelServers.Command(rest, host)); return true; // docs/design/harness-parity.md §15
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
             case "/reasoning": Reasoning(rest); return true;
@@ -844,6 +846,7 @@ internal sealed partial class Interactive
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/model [number|name]", "List running and saved connections, or switch model"),
+            ("/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"),
             ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),

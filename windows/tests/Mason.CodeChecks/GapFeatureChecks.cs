@@ -16,8 +16,9 @@ static class GapFeatureChecks
         File.WriteAllText(Path.Combine(workspace, "src", "a.txt"), "one");
         File.WriteAllText(Path.Combine(workspace, "keep.txt"), "keep");
         Directory.CreateDirectory(Path.Combine(workspace, "node_modules")); File.WriteAllText(Path.Combine(workspace, "node_modules", "x.js"), "ignored");
+        File.WriteAllText(Path.Combine(workspace, ".gitignore"), "node_modules/\n");
         var before = CodeSnapshots.Capture(settings, workspace);
-        Check(before.Files.Length == 2 && before.Files.All(f => !f.Path.StartsWith("node_modules")), "snapshots skip excluded folders such as node_modules");
+        Check(before.Files.Length == 3 && before.Files.All(f => !f.Path.StartsWith("node_modules")), "snapshots skip what the project's .gitignore hides, such as node_modules");
         File.WriteAllText(Path.Combine(workspace, "src", "a.txt"), "two");            // edited "by a command"
         File.WriteAllText(Path.Combine(workspace, "src", "new.txt"), "created");      // created
         File.Delete(Path.Combine(workspace, "keep.txt"));                             // deleted

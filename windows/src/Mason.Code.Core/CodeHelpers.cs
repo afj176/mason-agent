@@ -91,6 +91,7 @@ public static class CodeHelpers
         CodeRunEnding.Question => "asked a question",
         CodeRunEnding.Unverified => "checks not passed",
         CodeRunEnding.ModelUnavailable => "model unavailable",
+        CodeRunEnding.ModelDropped => "model server dropped",
         CodeRunEnding.Blocked => "blocked",
         _ => "failed"
     };

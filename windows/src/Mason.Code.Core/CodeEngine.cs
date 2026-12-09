@@ -24,7 +24,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Whether <see cref="Continue"/> applies: the latest request paused at its step or time limit, or was stopped.</summary>
     public static bool CanContinue(CodeSession session) =>
         session.State is not ("Running" or "Awaiting review") && session.Turns.Any(t => t.Role == "user") &&
-        session.Ending?.Code is CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Stopped;
+        session.Ending?.Code is CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Stopped or CodeRunEnding.ModelDropped;
     /// <summary>Mason's assists: response repair, early-finish rejection, script-error feedback, check hand-back and loop stops.
     /// Off only to measure what they add (ModelBenchmark); the app and CLI always run with them on.</summary>
     public bool Assists { get; init; } = true;
@@ -74,6 +74,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // The live turn: rows for thinking, text, tools and checks while this run works.
         var live=new CodeLiveTurn(session.Activities.Count,session.Turns.Count);
         session.Live=live;
+        // Continue goes on with the plan the paused request had (harness-parity §10).
+        if(input==ContinueRequest && session.PlanSteps is {Count:>0} plan)live.SetPlan(plan);
         var priorSink=CodeLive.Sink.Value; CodeLive.Sink.Value=live;
         store.BeginRun();
         try{
@@ -155,6 +157,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         int queueIndex = followUp == null ? -1 : session.PendingInput.FindIndex(m => m.Id == followUp.Id);
         var evidence = followUp == null ? session.Evidence.ToArray() : [];
         var developer_evidence = evidence.Select(e => e.ForModel(scope)).ToArray();
+        // docs/design/harness-parity.md §12: this request's hooks; SessionStart and UserPromptSubmit run here, the rest below.
+        var priorState = session.State;
+        var hookRun = await CodeHookRun.Start(store.SettingsRoot, session, scope.Root, approve, waiting => { session.State = waiting ? "Awaiting review" : priorState; store.Save(session); Changed(); }, cancellation);
+        var (hookedRequest, hookRefusal) = await hookRun.Submit(modelRequest, input!, session.Turns.Count == 0, cancellation);
+        if (hookedRequest == null) { session.State = "Stopped"; session.Detail = hookRefusal; session.Updated = DateTimeOffset.UtcNow; store.Save(session); Changed(); return; }
+        modelRequest = hookedRequest;
         var user = new CodeTurn { Evidence = evidence, Text = input, FirstActivity = firstActivity, FirstCaught = session.Caught.Count, SubmittedReview = review, MessageIndex = session.Messages.Count }; session.Turns.Add(user);
         if(queueIndex >= 0) session.PendingInput.RemoveAt(queueIndex);
         string? handoff = newTask ? "The user explicitly started a new task. The current request defines its requirements." : session.State is "Blocked" or "Interrupted" or "Failed" or "Stopped" or "Needs verification"
@@ -168,6 +176,16 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         }) : developer_evidence.Length>0 ? JsonSerializer.Serialize(new {request=modelRequest,references,developer_evidence,host_resume_context=handoff})
             : handoff==null?JsonSerializer.Serialize(new {request=modelRequest,references})
             : JsonSerializer.Serialize(new {request=modelRequest,references,host_resume_context=handoff})));
+        // §13: images the request names (@shot.png in the app or mason, -i for mason exec) go with it when the model
+        // declares vision; otherwise the model is told it cannot see them and may read them as files.
+        var requestImages = CodeDocuments.RequestImages(modelRequest, scope.Root);
+        if (requestImages.Count > 0)
+        {
+            var request = session.Messages[^1];
+            session.Messages[^1] = model is ICodeImageReader reader && await reader.ReadsImages(cancellation)
+                ? request with { Images = requestImages.Select(i => CodeDocuments.DataUrl(i, File.ReadAllBytes(i))).ToArray() }
+                : request with { Content = request.Content + "\n" + CodeDocuments.RequestImagesNote(requestImages) };
+        }
         if (session.Title == "New session") session.Title = input.Length > 55 ? input[..55] + "…" : input;
         session.ViewerDismissed = false;
         session.Draft = ""; session.State = "Running"; session.Detail = "Preparing workspace context…"; session.RepeatStop = null; session.Ending = null;
@@ -230,6 +248,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         // Build before finishing (harness-speed §6): source changed and nothing ran since; the note is sent once.
         bool sourceChangedSinceRun = false, buildNoteSent = false;
         var pendingCalls = new Queue<CodeAction>();
+        var pendingImages = new List<(string Path, string Url)>();
         CodeTurn? batchTurn = null;
         bool madeFolder = false;
         // What the model last read stays its view of a file until something else changes it. Its own commands, helpers
@@ -280,6 +299,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         var callerCancellation=cancellation;using var runDeadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);runDeadline.CancelAfter(TimeSpan.FromMinutes(30));cancellation=runDeadline.Token;
         if(newTask)session.UnverifiedJobs.Clear();
         await using var services=new CodeRunServices(scope,cancellation,session.UnverifiedJobs,store.SettingsRoot);
+        services.Hooks=hookRun;
         try
         {
             _=services.Workflows;
@@ -356,6 +376,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(mapContext.Length>0)content+="\nRelevant source locations (workspace data):\n"+mapContext;
                 if(notesContext.Length>0)content+="\nUser-saved project notes (context only):\n"+notesContext;
                 if(planContext.Length>0)content+="\n"+planContext;
+                // harness-parity §10: the plan kept with update_plan, as on Linux and macOS (built once per request).
+                if(session.EditScope==null && session.PlanSteps is {Count:>0} planSteps)content+="\n\nYour plan so far (update it with update_plan):\n"+CodePlanStep.Text(planSteps);
                 if(services.Workflows.Workflows.Count>0)
                     content+="\nProject workflow names: "+string.Join(", ",services.Workflows.Workflows.Keys)+". Use enable_tools group workflows to run these.";
                 if(offered.Contains("read_skill") && CodeSkills.Prompt(services.SkillList.Where(k=>!k.Hidden&&k.Enabled)) is {Length:>0} skillLines)content+="\n"+skillLines;
@@ -393,6 +415,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.Detail = "Working · Preparing the next response"; Changed();
                 var available=new HashSet<string>(frozen.AvailableTools!);
                 available.UnionWith(services.Enabled);
+                available.UnionWith(await CodeMcpNative.Offered(store.SettingsRoot,session,cancellation)); // §11: mcp__<server>__<tool>
                 // Loading a tool group adds its tools: the one change to the tools array a request allows.
                 var key=string.Join(",",available.Order(StringComparer.Ordinal));
                 if(key!=toolsKey){frozen=frozen with{AvailableTools=available};toolsKey=key;}
@@ -483,11 +506,21 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         session.Changes.Any(c=>c.Path==repairPage.Path && c.AfterHash==repairPage.Sha256 && !c.Restored)
                         ? CodeJavaScriptRepair.ForGeneratedFile(repairPage,acceptance.Results) : null;
                     if (quickFix == null) session.Live?.ModelCallStarted("step");
-                    try { action = quickFix ?? await model.Next(messages, text => session.LiveMessage = text, cancellation); }
+                    // harness-parity §2: a dropped connection, a cut-off stream, a 5xx or a 429 asks for the same step again with
+                    // backoff; the partial reply is thrown away.
+                    int liveMark = session.Live?.Mark ?? 0;
+                    try { action = quickFix ?? await CodeModelDrops.Retry(() => model.Next(messages, text => session.LiveMessage = text, cancellation), (attempt, wait, _) =>
+                        { session.LiveMessage = ""; session.Live?.Discard(liveMark); session.Detail = $"The model server dropped the reply · asking again in {Math.Max(1, (int)Math.Round(wait.TotalSeconds))}s ({attempt}/{CodeModelDrops.Backoff.Count})"; Changed(); }, cancellation); }
                     finally { if (quickFix == null) session.Live?.ModelCallEnded("step"); }
                     cancellation.ThrowIfCancellationRequested();
                     if (action.Tool == "ask_user") ask = CodeAsks.ReadQuestion(action.Arguments);
                     else if (action.Tool == "request_access") ask = CodeAsks.ReadAccess(action.Arguments);
+                }
+                catch (CodeModelDroppedException error)
+                {
+                    // Retried with backoff and still dropped: the run pauses with Continue, never ends as failed.
+                    session.LiveMessage = ""; session.State = "Stopped"; endCode = CodeRunEnding.ModelDropped;
+                    session.Detail = error.Message; Save(); return;
                 }
                 catch (HttpRequestException) { endCode = CodeRunEnding.ModelUnavailable; throw; }
                 catch (OperationCanceledException error) when (!cancellation.IsCancellationRequested)
@@ -527,6 +560,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 if (action.Tool == null)
                 {
+                    // §12: a Stop hook may send the model back to work with its reason, at most three times a request.
+                    if(await hookRun.Stop(action.Message,cancellation) is {} keepGoing){session.Messages.Add(new("user",keepGoing));Save();continue;}
                     // Checks of the last edits that are still out: what they found goes back before the request finishes.
                     if (ChecksOut > 0 && await CollectChecks(session, services, TakeChecks(), cancellation) is { Length: > 0 } found)
                     {
@@ -672,6 +707,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var carried = TakeChecks();
                 CodeToolResult result;
                 bool invalidPath = false, waited = false;
+                string? hookNote = null;
                 try
                 {
                     if(verificationOnly && action.Tool!="verify_acceptance") throw new UnauthorizedAccessException("This request verifies the pinned project contract. Use verify_acceptance.");
@@ -708,9 +744,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         }
                     }
                     cancellation.ThrowIfCancellationRequested();
-                    var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "create_file" or "replace_file" ? SeenStamps() : null;
+                    var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "apply_patch" or "create_file" or "replace_file" ? SeenStamps() : null;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
+                    hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
                     result = await Execute(scope, session, action, activity, services, cancellation);
+                    hookNote = CodeHookRun.Join(hookNote, await hookRun.After(action.Tool, action.Arguments, result.Content, cancellation));
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     // Commands can create files even when they exit with an error.
                     refreshInventory = result.ChangedFile != null || result.CreatedDirectory || action.Tool is "run_command" or "run_shell";
@@ -744,7 +782,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 catch (OperationCanceledException) { activity.State = "Interrupted"; activity.Result = "Operation cancelled. Inspect workspace changes before retrying."; Save(); throw; }
                 catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or UnauthorizedAccessException or InvalidOperationException or FormatException or KeyNotFoundException or JsonException or System.ComponentModel.Win32Exception)
                 {
-                    if(error is CodeSnippetMismatchException or CodeStaleEditException)
+                    if(error is CodeSnippetMismatchException or CodeStaleEditException && action.Arguments.ValueKind==JsonValueKind.Object && action.Arguments.TryGetProperty("path",out _))
                     {
                         var conflictedPath = scope.Relative(scope.Resolve(S(action.Arguments, "path")));
                         conflictedFiles.Add(conflictedPath);
@@ -820,10 +858,17 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // A check of a file this call changed again describes text that is gone; the new edit's own check replaces it.
                 if (carried.Count > 0) DropChecks(carried, [.. result.HelperChanged ?? [], .. result.ChangedFile is { } rewritten ? [rewritten] : Array.Empty<string>()]);
                 if (carried.Count > 0) modelReceipt += await CollectChecks(session, services, carried, cancellation);
-                session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, note)));
+                session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, CodeHookRun.Join(note, hookNote))));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
                 if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
                     NotRunQueued(NotRun);
+                // Pictures read_file returned go to the model after the response's results, as images (harness-parity §13).
+                if (result.Image is { } picture) pendingImages.Add((result.ImagePath ?? "", picture));
+                if (pendingImages.Count > 0 && pendingCalls.Count == 0)
+                {
+                    session.Messages.Add(new("user", CodeDocuments.ImagesMessage(pendingImages.Select(p => p.Path))) { Images = pendingImages.Select(p => p.Url).ToArray() });
+                    pendingImages.Clear();
+                }
                 if(system.SourceEdit!=null && activity.State=="Failed")failedSourceCheck=activity.Result;
                 if(result.ChangedFile!=null)repeatedPageRepairs=0;
                 if(attemptedPageRepair!=null && activity.State=="Failed" && action.Tool is "replace_file" or "write_file" && activity.Result.Contains("makes no change",StringComparison.Ordinal) && ++repeatedPageRepairs<3)
@@ -1463,15 +1508,22 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 }
                 CodeProtocol.Exact(a,tool=="mcp_call"?["server","tool","arguments_json"]:tool=="mcp_read"?["server","uri"]:["server"]);
                 var server=CodeMcp.Read(store.SettingsRoot).SingleOrDefault(s=>s.Name==S(a,"server"))??throw new ArgumentException("Unknown user-registered MCP server.");
-                string transport=server.Executable==null?server.Endpoint:server.Executable+" "+JsonSerializer.Serialize(server.Arguments??[]);
+                string transport=server.Transport;
+                // §11: each new HTTPS host asks before Mason talks to it; a stdio server the user let start stays running.
+                if(CodeMcp.RemoteHost(server) is {Length:>0} remoteHost && !services.McpHosts.Contains(remoteHost)){
+                    await Review(new("mcp_host","Let Mason talk to "+remoteHost,"The MCP server "+server.Name+" is on another computer: "+server.Endpoint){Subject=remoteHost});
+                    services.McpHosts.Add(remoteHost);
+                }
                 if(tool is "mcp_tools" or "mcp_resources" or "mcp_read"){
                     if(server.Executable!=null || tool=="mcp_read")await Review(new(tool,"Use "+server.Name+" for "+tool+"?",transport+(tool=="mcp_read"?"\n"+S(a,"uri"):"")){Subject=server.Name});
-                    return new(await CodeMcp.Request(server,null,default,ct,resources:tool=="mcp_resources",uri:tool=="mcp_read"?S(a,"uri"):null));
+                    CodeMcpNative.RememberStart(server,store.SettingsRoot);
+                    return new(await CodeMcp.Request(server,null,default,ct,resources:tool=="mcp_resources",uri:tool=="mcp_read"?S(a,"uri"):null,home:store.SettingsRoot));
                 }
                 var externalTool=S(a,"tool");using(var args=JsonDocument.Parse(S(a,"arguments_json"))){
                     if(args.RootElement.ValueKind!=JsonValueKind.Object || !server.Tools.Contains(externalTool))throw new ArgumentException("Choose a registered tool and JSON object arguments.");
                     await Review(new(tool,"Call "+server.Name+" / "+externalTool+"?",transport+"\n"+args.RootElement.GetRawText()){Subject=server.Name+"/"+externalTool});
-                    return new(await CodeMcp.Request(server,externalTool,args.RootElement,ct));
+                    CodeMcpNative.RememberStart(server,store.SettingsRoot);
+                    return new(await CodeMcp.Request(server,externalTool,args.RootElement,ct,home:store.SettingsRoot));
                 }
             case "navigate_code":
                 CodeProtocol.Exact(a,"path","symbol","mode");
@@ -1481,6 +1533,13 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (session.SuggestedNote != null) throw new InvalidOperationException("Only one note can be suggested per request.");
                 session.SuggestedNote = CodeNotes.CheckSuggestion(store.SettingsRoot, session.Workspace, S(a, "text"));
                 return new("Shown to the user, who decides whether to keep it. Continue with the request.");
+            case CodePlanStep.Tool:
+            {
+                // harness-parity §10: the plan is the session's, so it survives compaction and Continue; the run line shows it.
+                var steps = CodePlanStep.Parse(a);
+                session.PlanSteps = steps; session.Live?.SetPlan(steps);
+                return new("Plan updated.\n" + CodePlanStep.Text(steps));
+            }
             case "verify_acceptance":
                 CodeProtocol.Exact(a);
                 var contract = session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance;
@@ -1510,10 +1569,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 return new(JsonSerializer.Serialize(await Task.Run(() => scope.ListForAgent(where, limit, glob), ct)));
             }
             // search_files (harness-speed §3), and search_text kept for saved sessions: path may be a folder or one file.
+            // harness-parity §7: pattern (query is still read), regex, case_sensitive, context, output_mode, path and glob.
             case "search_files": case "search_text":
-                CodeProtocol.Allowed(a, ["query"], "path", "glob");
-                return new(JsonSerializer.Serialize(await Task.Run(()=>services.Search.Start(S(a,"query"),Text(a,"path")??".",ct,Text(a,"glob")),ct),JsonSerializerOptions.Web));
-            case "search_next": CodeProtocol.Exact(a,"cursor"); return new(JsonSerializer.Serialize(await Task.Run(()=>services.Search.Next(S(a,"cursor"),ct),ct),JsonSerializerOptions.Web));
+                CodeProtocol.Allowed(a, [], "pattern", "query", "regex", "case_sensitive", "context", "output_mode", "path", "glob");
+                return new(await Task.Run(()=>services.Search.Search(CodeRepositorySearch.Query(a),ct),ct));
+            case "search_next":
+                CodeProtocol.Exact(a,"cursor");
+                return new(await Task.Run(()=>services.Search.Next(a.GetProperty("cursor") is {ValueKind:JsonValueKind.Number} n?n.GetRawText():S(a,"cursor"),ct),ct));
+            case "apply_patch": return await ApplyPatch(scope, session, a, request => Review(request), ct);
             case "git_status":
                 CodeProtocol.Exact(a);
                 await Review(new(tool,"Inspect full Git status?","Git runs with your Windows account and may run repository-configured filters."));
@@ -1545,6 +1608,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             case "read_file":
                 CodeProtocol.Allowed(a, ["path"], "offset", "limit");
+                if (CodeDocuments.KindOf(S(a, "path")) is { Length: > 0 } documentKind) return await ReadDocument(scope, S(a, "path"), documentKind, Number(a, "offset"), Number(a, "limit"), ct);
                 return new(ReadNumbered(scope, session, S(a, "path"), Number(a, "offset"), Number(a, "limit")));
             case "open_preview":
                 if (session.Mode == "ask") throw new UnauthorizedAccessException("Plan doesn't open browser previews. Use the Website button to open a local page manually.");
@@ -1687,6 +1751,20 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     return choices[picked] == CodeSandboxFailure.KeepBlocked ? CodeSandboxFailure.KeptBlocked : choices[picked];
                 }
             }
+            case var native when native.StartsWith("mcp__", StringComparison.Ordinal):
+            {
+                // docs/design/harness-parity.md §11: a native MCP function; a new HTTPS host asks first, then every call asks unless a rule allows it.
+                var (mcpServer, mcpTool) = CodeMcpNative.Find(native, store.SettingsRoot) ?? throw new ArgumentException(native + " is not an MCP tool Mason may call now.");
+                if ((session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) && mcpTool.ReadOnly != true)
+                    throw new UnauthorizedAccessException("At Plan, Mason calls only MCP tools that say they only read. If this call is needed, call request_access with the reason.");
+                if (CodeMcp.RemoteHost(mcpServer) is { Length: > 0 } mcpHost && !services.McpHosts.Contains(mcpHost))
+                {
+                    await Review(new("mcp_host", "Let Mason talk to " + mcpHost, "The MCP server " + mcpServer.Name + " is on another computer: " + mcpServer.Endpoint) { Subject = mcpHost });
+                    services.McpHosts.Add(mcpHost);
+                }
+                await Review(new("mcp_call", "Call " + mcpServer.Name + " / " + mcpTool.Name + "?", mcpServer.Transport + "\n" + a.GetRawText()) { Subject = mcpServer.Name + "/" + mcpTool.Name });
+                return new(await CodeMcp.Request(mcpServer, mcpTool.Name, a, ct, home: store.SettingsRoot));
+            }
             default: throw new ArgumentException("Unsupported coding tool: " + tool);
         }
         // write_file, edit_file, apply_edits (harness-speed §3) and the older create_file and replace_file, kept for saved
@@ -1813,6 +1891,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(!rule.Allow)throw new UnauthorizedAccessException("A saved project rule denies this operation. Do not retry it; ask the user if it is required.");
                 return;
             }
+            // §12: a PreToolUse hook that allowed this call answers for the user; otherwise Notification hooks hear that Mason is asking.
+            if(services.Hooks is {} hooks){if(hooks.AllowsCurrent){activity.Authorization="Allowed by a PreToolUse hook";return;}await hooks.Notify(request.Description,ct);}
             session.State = "Awaiting review"; session.Detail = "Review required · " + request.Tool.Replace('_', ' '); store.Save(session); Changed();
             bool allowed = await approve(request, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
             activity.Authorization = allowed ? "Allowed once" : "Declined";

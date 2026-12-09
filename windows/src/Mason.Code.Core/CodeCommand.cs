@@ -69,8 +69,15 @@ public static class CodeCommand
             // Kill the whole tree when the job closes; a sandboxed command may run at most ProcessLimit processes at once (§8).
             var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = sandbox==null ? 0x2000u : SandboxLimitFlags, Active = ProcessLimit } };
             if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>())) throw new Win32Exception();
-            using var relay=sandbox!=null&&network!=null?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
+            // §7: with the administrator network setup in place every program uses Mason's proxy; without it the relay
+            // and the per-runtime adapters keep working as before.
+            bool viaProxy=sandbox!=null&&network!=null&&CodeSandboxNetwork.Ready;
+            using var proxy=viaProxy?new CodeNetworkProxy(network!,cancellation):null;
+            using var relay=sandbox!=null&&network!=null&&!viaProxy?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
+            bool localServers=sandbox!=null&&CodeSandboxNetwork.Ready&&CodeLocalServers.Enabled(CodeSandboxProject.SettingsRoot,sandboxWorkspace!);
+            if(proxy!=null)sandbox!.ConfigureProxy(proxy.Url,localServers);
             if(relay!=null)sandbox!.ConfigureNetwork(relay.Path);
+            if(localServers)sandbox!.AllowLocalServers();
             var security = new Security { Length = Marshal.SizeOf<Security>(), Inherit = true };
             var nativeLog=log.StartsWith(@"\\",StringComparison.Ordinal) ? @"\\?\UNC\"+log[2..] : @"\\?\"+log;
             using var output = CreateFile(nativeLog, 0x40000000, 3, ref security, 2, 0x80, IntPtr.Zero);
@@ -157,7 +164,7 @@ public static class CodeCommand
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { throw new TimeoutException($"Command exceeded {duration.TotalSeconds:0} seconds and its owned process tree was stopped."); }
             // Close the job before reading so still-running descendants cannot continue writing to the log.
-            var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();job.Dispose();
+            var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();proxy?.Dispose();job.Dispose();
             await drain;
             using var read = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var (text, clipped) = await ReadHeadAndTail(read, cancellation);

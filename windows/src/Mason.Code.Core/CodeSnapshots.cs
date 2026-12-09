@@ -44,6 +44,8 @@ public static class CodeSnapshots
         var index = ReadJson<Dictionary<string, SnapshotFile>>(indexPath) ?? new(StringComparer.OrdinalIgnoreCase);
         var files = new List<SnapshotFile>(); bool truncated = false;
         var pending = new Stack<string>(); pending.Push(root);
+        // What the project's ignore files hide (build output, dependencies) is not snapshotted (harness-parity §1).
+        var ignore = new CodeIgnore(root);
         while (pending.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
@@ -57,6 +59,7 @@ public static class CodeSnapshots
                 FileAttributes attributes;
                 try { attributes = File.GetAttributes(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
                 if (CodeWorkspace.Forbidden(name) || (attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if (ignore.IgnoredHere(Path.GetRelativePath(root, path), (attributes & FileAttributes.Directory) != 0)) continue;
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
                 if (files.Count >= MaxFiles) { truncated = true; continue; }
                 var info = new FileInfo(path);
@@ -111,10 +114,13 @@ public static class CodeSnapshots
         var folder = Folder(settingsRoot, workspace);
         var scope = new CodeWorkspace(workspace);
         int restored = 0, created = 0, deleted = 0; var conflicts = new List<string>();
+        var ignore = new CodeIgnore(scope.Root);
         foreach (var change in Plan(settingsRoot, workspace, from, to))
         {
             if (change.Conflict) { conflicts.Add(change.Path); continue; }
             var full = scope.Resolve(change.Path);
+            // A file the ignore rules now hide was never in the later snapshot because of them, not because it was removed.
+            if (change.To == null && ignore.Ignored(change.Path, false)) continue;
             if (change.To == null) { if (File.Exists(full)) { File.Delete(full); deleted++; } continue; }
             var target = Load(folder, change.To);
             bool existed = File.Exists(full);

@@ -136,14 +136,15 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             if (output < 256) throw new InvalidOperationException("The digest retry cannot fit its measured context. No checkpoint was committed.");
             var plan = await client.PlanChat(profile, key, request, output, options, server, cancellation);
             var text = new StringBuilder();
-            var result = await client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > 12_000) throw new InvalidDataException("Coding digest exceeded 12,000 characters."); }, cancellation, options: options, server: server);
+            var result = await client.StreamChat(profile, key, request, output, part => { text.Append(part); if (text.Length > CodeContext.SummaryLimit) throw new InvalidDataException($"Coding digest exceeded {CodeContext.SummaryLimit:N0} characters."); }, cancellation, options: options, server: server);
             InferenceCompleted?.Invoke(result);
             var feedback = ChatCompletionFeedback.From(result, plan);
             if (feedback.State == "Complete") return new(text.ToString(), attempt, rejectedHash);
             var hash = CodeProtocol.Hash(Encoding.UTF8.GetBytes(text.ToString()));
             if (attempt == 2) throw new InvalidDataException("The model's summary of the work was still incomplete after two tries, so no checkpoint was saved.");
             rejectedHash = hash;
-            request = request.Concat(new[] { new AiMessage("user", "The previous digest was incomplete and discarded. Retry using AT MOST 150 WORDS total. Only concise progress, key decisions, actual failures and the next concrete step. No code blocks, copied requirements or test output; the deterministic ledger retains requests and receipts. Do not invent completion.") }).ToArray();
+            // harness-parity §9: the retry keeps the outline and only asks for less.
+            request = request.Concat(new[] { new AiMessage("user", "The previous summary was cut off and discarded. Write it again under the same headings (" + string.Join(", ", CodeContext.Outline) + "), shorter: stay under about 1,000 words. Use exact paths, names and values. Do not invent anything.") }).ToArray();
         }
         throw new InvalidOperationException("Coding digest retry bound exhausted.");
     }
@@ -180,7 +181,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, build ? 1600 : 8000,
                 messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing);
         }
-        var request = messages.Select(m => new AiMessage(m.Role, m.Content)).ToArray();
+        var request = messages.Select(m => new AiMessage(m.Role, m.Content) { Images = m.Images }).ToArray();
         var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
         // A per-action output cap bounds structured tool arguments; it is explicit rather than an automatic history truncation.
         int output = Math.Min(8192, measured.Available);
@@ -196,7 +197,6 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var result = await client.StreamChat(profile, key, request, output, chunk =>
         {
             buffer.Append(chunk);
-            if (buffer.Length > 100_000) throw new InvalidDataException("Agent action exceeded 100,000 characters.");
             live?.Feed(chunk);
             // Throttle parsing/status updates; large file arguments can stream for minutes.
             int display = (int)(generation.ElapsedMilliseconds / 250);
@@ -413,7 +413,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var sink=CodeLive.Sink.Value;CodeActionStream? streamedArguments=null;
         var result=await client.StreamChat(profile,key,request,output,part=>
         {
-            text.Append(part);if(text.Length>8000)throw new CodeResponseException("Native public response exceeded 8,000 characters.",text.ToString());
+            // A reply is never refused for its length (docs/design/harness-parity.md §5).
+            text.Append(part);
             sink?.Text(part);
             Status("Generating response");
         },ct,part=>
@@ -431,7 +432,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             : completion.Detail,text.ToString());
         try
         {
-            if(text.ToString().Contains("<tool_call>",StringComparison.Ordinal))throw new InvalidDataException("The server returned unparsed native tool syntax instead of a tool call.");
+            // harness-parity §3: a call written as text that could not be read goes back to the model with the reason.
+            if(result.UnreadableToolCall is {} unreadable)throw new CodeResponseException(unreadable,text.ToString());
             // Normalize only the envelope. Arguments remain exact and pass the original duplicate-field, path and permission
             // checks. Several calls in one response run in order (harness-speed §2): the first carries the message.
             CodeAction Envelope(AiToolCall? call,string message)
@@ -440,9 +442,11 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
                 if(call!=null){using var parsed=JsonDocument.Parse(call.Arguments.Length==0?"{}":call.Arguments,new JsonDocumentOptions { MaxDepth=16 });arguments=parsed.RootElement.Clone();}
                 return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } }));
             }
-            var action=Envelope(result.ToolCalls.FirstOrDefault(),text.ToString());
+            // A call read from the text: the words before it are the message, the call itself is not shown again.
+            var said=result.RecoveredToolCall?ToolCallRecovery.Before(text.ToString(),server.CallMarkers):text.ToString();
+            var action=Envelope(result.ToolCalls.FirstOrDefault(),said);
             var more=result.ToolCalls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
-            if(text.Length>0)onMessage(text.ToString());
+            if(said.Length>0)onMessage(said);
             return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
         }
         catch(Exception error)when(error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
@@ -496,7 +500,7 @@ public static class CodeNativeProtocol
             {
                 result.Add(new("tool",Receipt(message.Content)) { ToolCallId=pending });pending=null;continue;
             }
-            result.Add(new(message.Role,message.Content));
+            result.Add(new(message.Role,message.Content){Images=message.Images});
         }
         return result.ToArray();
     }

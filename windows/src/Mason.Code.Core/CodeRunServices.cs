@@ -35,6 +35,10 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         public string Key {get;}=key;
     }
     readonly Dictionary<string,Job> jobs=[];
+    /// <summary>This request's hooks (docs/design/harness-parity.md §12).</summary>
+    public CodeHookRun? Hooks {get;set;}
+    /// <summary>Hosts of HTTPS MCP servers the user let this request talk to (§11).</summary>
+    public HashSet<string> McpHosts {get;}=new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The language servers this request has started.</summary>
     public CodeLanguageSessions Languages {get;}=new();
     readonly Lazy<ProjectWorkflows> manifest=new(()=>ProjectWorkflows.Load(scope));

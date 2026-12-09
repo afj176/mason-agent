@@ -13,6 +13,7 @@ if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsCh
 if(args.Length==2 && args[0]=="--live-run-checks"){var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);int count=0;await LiveRunChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" live run checks passed.");return;}
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
+if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -25,7 +26,9 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
 }
 if(args.Length==2 && args[0]=="--shell-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await ShellSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" shell checks ran.");return;}
 if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
+if(args.Length==2 && args[0]=="--parity-model-checks"){int count=0;await HarnessParityModelChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness parity model checks ran.");return;}
 if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
+if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==4 && args[0]=="--worker-check"){await ModernHarnessChecks.LiveWorker(args[1],args[2],Path.GetFullPath(args[3]));return;}
@@ -151,6 +154,7 @@ if (args.Length == 4 && args[0] == "--resume-owned-native-flint-python") { await
 if (args.Length == 4 && args[0] == "--resume-owned-native-flint-bash") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,native:true,gitBash:true); return; }
 if (args.Length == 4 && args[0] == "--resume-owned-native-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,batch:true,native:true); return; }
 if(args.Length==3&&args[0]=="--replay-native-failure"){await CodeNativeChecks.Replay(args[1],args[2]);return;}
+if(args.Length==2&&args[0]=="--delete-escape-checks"){int failed=0;await DeleteEscapeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 if(args.Length==2&&args[0]=="--runtime-checks"){await CodingRuntimeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)throw new Exception(name);});return;}
 if(args.Length==2&&args[0]=="--bash-cancellation-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await BashCancellationChecks.Run(args[1]);return;}
 if(args.Length==2&&args[0]=="--runtime-alias-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeAliasChecks.Run(args[1]);return;}
@@ -167,6 +171,9 @@ if(args.Length==1&&args[0]=="--runtime-image-checks"){RuntimeImageChecks.Run((pa
 if(args.Length==2&&args[0]=="--handoff-image-checks"){HandoffImageChecks.Run(args[1]);return;}
 if(args.Length==1&&args[0]=="--handoff-request-checks"){HandoffRequestChecks.Run();return;}
 if(args.Length==1&&args[0]=="--handoff-admission-checks"){HandoffAdmissionChecks.Run();return;}
+if(args.Length==2&&args[0]=="--sandbox-cleanup-checks"){int count=0;SandboxCleanupChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" sandbox cleanup checks ran.");return;}
+if(args.Length==2&&args[0]=="--coding-sandbox-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await CodingSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" coding sandbox checks ran.");return;}
+if(args.Length==1&&args[0]=="--network-setup-checks"){int count=0;await NetworkSetupChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" network setup checks ran.");return;}
 if(args.Length==1&&args[0]=="--thread-census-checks"){ThreadCensusChecks.Run();return;}
 if(args.Length==2&&args[0]=="--native-payload-checks"){NativePayloadChecks.Run(args[1]);return;}
 if(args.Length==2&&args[0]=="--context-preservation-checks"){await ContextPreservationChecks.Run(args[1]);return;}
@@ -258,6 +265,7 @@ try
     await AccessToolsUpdateChecks.Run(root, Check);
     await UpdatesModelsChecks.Run(root, Check);
     await StepsVisualsChecks.Run(root, Check);
+    await ParityExtensionsChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
@@ -326,7 +334,8 @@ try
     Check(Encoding.UTF8.GetString(site.Read(new Uri(site.Origin,css.Path)).Bytes)==css.Content,"Website resolves local stylesheet assets");
     Reject(()=>site.Read(new Uri(new CodeWebsite(scope).Origin,"index.html")),"website request from another project origin");
     Reject(()=>site.Read(new Uri(site.Origin,".git/config")),"restricted workspace file in website preview");
-    Reject(() => CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1, message=new string('x',1601), tool=new { name="read_file", arguments=new { path="README.md" } } })), "long tool narration is rejected before an operation can execute");
+    // harness-parity §5: a reply is never refused for its length; the wire schema still asks for short updates.
+    Check(CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1, message=new string('x',1601), tool=new { name="read_file", arguments=new { path="README.md" } } })).Tool=="read_file", "long tool narration is accepted and the operation still runs");
     Check(CodeSchema.Action(true).GetProperty("properties").GetProperty("message").GetProperty("maxLength").GetInt32()==1600,"Build wire schema bounds public updates rather than streaming unbounded analysis");
     var diff = CodeProtocol.Diff("a\nb\nc", "a\nx\nc").ToArray(); Check(diff.Any(d => d.Kind == '-' && d.Text == "b") && diff.Any(d => d.Kind == '+' && d.Text == "x"), "native diff has explicit before/after lines");
     var many = string.Join('\n', Enumerable.Range(0, 35).Select(i => "line " + i));
@@ -417,6 +426,8 @@ try
     await CodeNativeChecks.Run(root,Check);
     await HarnessSpeedChecks.Run(root,Check);
     await HarnessFollowChecks.Run(root,Check);
+    await HarnessParityModelChecks.Run(root,Check);
+    await ParityFilesChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
     var digestAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(digestHandler));
@@ -546,7 +557,7 @@ try
 
         // Every ending maps to one look, unknown codes fall back, and each way out of a request records its ending.
         Check(CodeRunEnding.Codes.All(c=>CodeRunEnding.Look(c) is {Headline.Length:>0})&&CodeRunEnding.Look("from_the_future")==null&&CodeRunEnding.Look(null)==null&&
-            CodeRunEnding.Codes.Distinct().Count()==11&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
+            CodeRunEnding.Codes.Distinct().Count()==12&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
             "the ending table covers every code, keeps red for breakage only, and has no look for an unknown code");
         Check(new CodeRunEnding(CodeRunEnding.ModelLoop,2).KeptText=="2 files kept"&&new CodeRunEnding(CodeRunEnding.Done,2).KeptText==null&&new CodeRunEnding(CodeRunEnding.Stopped,0).KeptText==null&&
             CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable).Contains("/models")&&!CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable,terminal:false).Contains('/'),
@@ -601,7 +612,10 @@ try
     await CodingPanelChecks.Run(root, workspace, Check);
     await CodingShellChecks.Run(root, workspace, Check);
     await CodingSandboxChecks.Run(root, Check);
+    await DeleteEscapeChecks.Run(root, Check);
     await ShellSandboxChecks.Run(root, Check);
+    await NetworkSetupChecks.Run(Check);
+    SandboxCleanupChecks.Run(root, Check);
     await CodingDeputyChecks.Run(root, Check);
     if(OperatingSystem.IsWindows())
     {
@@ -703,7 +717,7 @@ sealed class DigestHandler(bool alwaysIncomplete = false) : HttpMessageHandler
         string body;
         if (path == "/v1/chat/completions")
         {
-            Calls++; if (Calls == 2 && !input.Contains("150 WORDS")) throw new Exception("Digest retry lacks the stricter summary bound.");
+            Calls++; if (Calls == 2 && !(input.Contains("cut off and discarded") && input.Contains("under the same headings"))) throw new Exception("Digest retry lacks the shorter summary under the same outline.");
             bool incomplete = alwaysIncomplete || Calls == 1;
             string answer = incomplete ? "Discarded incomplete digest" : "Open work: fix the actual test failure.";
             body = "data: " + JsonSerializer.Serialize(new { model = "test-coder", choices = new[] { new { index = 0, delta = new { content = answer }, finish_reason = (string?)null } } }) + "\n\ndata: " + JsonSerializer.Serialize(new { choices = new[] { new { index = 0, delta = new { }, finish_reason = incomplete ? "length" : "stop" } } }) + "\n\ndata: [DONE]\n\n";

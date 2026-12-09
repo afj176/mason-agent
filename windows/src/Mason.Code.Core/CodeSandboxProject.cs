@@ -81,6 +81,7 @@ public sealed class CodeSandboxProject
     internal void Ensure(SecurityIdentifier package, Action<string, FileSystemRights> metadata, CancellationToken cancellation)
     {
         Directory.CreateDirectory(Profile); Directory.CreateDirectory(Temp); Directory.CreateDirectory(Runs);
+        CodeSandboxCleanup.Record(Key, Root);
         var areas = WritableAreas();
         // Ancestor metadata (read attributes and traverse, this folder only) takes the host lock itself.
         foreach (var area in areas)

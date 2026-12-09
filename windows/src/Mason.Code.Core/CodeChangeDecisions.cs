@@ -219,6 +219,8 @@ public static class CodeChangeDecisions
     {
         current = null;
         var path = scope.Resolve(change.Path);
+        // A file Mason deleted (apply_patch) is unchanged while it is still gone.
+        if (change.AfterMissing) return !File.Exists(path);
         if (!File.Exists(path)) return false;
         current = scope.Read(change.Path);
         return current.Sha256 == change.AfterHash;
@@ -233,7 +235,8 @@ public static class CodeChangeDecisions
         var change = Find(session, path);
         var scope = new CodeWorkspace(session.Workspace);
         if (!Unchanged(scope, change, out var current)) throw new IOException(Conflict(change.Path));
-        if (change.Before == null) File.Delete(scope.Resolve(change.Path));
+        if (change.AfterMissing) { if (change.Before != null) { var back = scope.Resolve(change.Path); Directory.CreateDirectory(Path.GetDirectoryName(back)!); File.WriteAllBytes(back, CodeWorkspace.Bytes(change.Before, change.BeforeBom)); } }
+        else if (change.Before == null) File.Delete(scope.Resolve(change.Path));
         else scope.Edit(change.Path, current!.Sha256, current.Content, change.Before, (_, _) => { });
         change.Restored = true; change.Decision = Undone;
         session.Messages.Add(new("user", "The user undid Mason's change to " + change.Path + (change.Before == null ? " (the file was removed)" : " (it is back as it was before this session)") + ". Re-read it before relying on earlier observations."));
@@ -276,6 +279,7 @@ public static class CodeChangeDecisions
         var change = Find(session, path);
         var scope = new CodeWorkspace(session.Workspace);
         if (!Unchanged(scope, change, out var current)) throw new IOException(Conflict(change.Path));
+        if (current == null) return Undo(store, session, path);
         var parts = Hunks(change);
         if (hunk < 0 || hunk >= parts.Count) throw new ArgumentException("That part of " + change.Path + " is no longer in the change.");
         var part = parts[hunk];

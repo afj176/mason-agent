@@ -132,7 +132,7 @@ static class HarnessSpeedChecks
         var exitModel = new StepModel((_, step) => step == 0 ? Tool("run_command", new { executable = "cmd.exe", arguments = new[] { "/c", "exit 3" }, directory = "." }) : Done("The command exits 3; nothing to change."));
         await Engine(exitModel).Run(exits, "Run the check.", default);
         var exitAct = exits.Activities.FirstOrDefault(a => a.Tool == "run_command");
-        check(exitAct is { ExitCode: 3 } && exitModel.Lasts.Skip(1).Any(l => l.Contains("exit 3")), "a nonzero exit reaches the model as \"exit N\" and the activity keeps the exit code");
+        check(exitAct is { ExitCode: 3 } && exitModel.Lasts.Skip(1).Any(l => l.Contains("exit 3")), "a nonzero exit reaches the model as \"exit N\" and the activity keeps the exit code" + (exitAct is { ExitCode: 3 } && exitModel.Lasts.Skip(1).Any(l => l.Contains("exit 3")) ? "" : $" (saw exit {exitAct?.ExitCode}, state {exitAct?.State}: {exitAct?.Result?[..Math.Min(300, exitAct.Result.Length)]} | {exitModel.Lasts.Skip(1).FirstOrDefault()?[..Math.Min(300, exitModel.Lasts.Skip(1).First().Length)]})"));
 
         // §6 build before finishing: once per request, after a source change with no run since.
         var build = Fresh("build", new() { ["app.js"] = "const v = 1;\n" });

@@ -54,8 +54,8 @@ static class EngineBuildChecks
         check(rejected && rejectedUnix, "nothing else absolute is accepted");
         var nested = scope.Create("assets/css/site.css", "body{}");
         check(nested.Path == "assets/css/site.css" && File.Exists(Path.Combine(project, "assets", "css", "site.css")), "create_file creates missing parent folders inside the workspace");
-        bool excluded = false; try { scope.Create("node_modules/x/y.js", "1"); } catch (UnauthorizedAccessException) { excluded = true; }
-        check(excluded && !Directory.Exists(Path.Combine(project, "node_modules")), "creating parents still refuses excluded folders");
+        bool excluded = false; try { scope.Create(".git/x/y.js", "1"); } catch (UnauthorizedAccessException) { excluded = true; }
+        check(excluded && !Directory.Exists(Path.Combine(project, ".git", "x")), "creating parents still refuses Git's internals");
 
         // ── A4 head and tail ─────────────────────────────────────────────────────────────────────────
         var big = new StringBuilder();

@@ -24,6 +24,9 @@ public sealed record CodeMessage(string Role, string Content)
     /// native projection sends them as one assistant message with several tool_calls.</summary>
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
     public bool Continues { get; init; }
+    /// <summary>Pictures this message carries (data URLs), such as the images read_file returned (harness-parity §13).</summary>
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Images { get; init; }
 }
 public sealed class CodeTurn
 {
@@ -130,7 +133,9 @@ public sealed record CodeRunEnding(string Code, int Kept)
 {
     public const string Done = "done", Unverified = "unverified", Question = "question", ModelLoop = "model_loop", ModelStuck = "model_stuck",
         StepLimit = "step_limit", TimeLimit = "time_limit", Blocked = "blocked", Stopped = "stopped", ModelUnavailable = "model_unavailable", Failed = "failed";
-    public static readonly string[] Codes = [Done, Unverified, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, Blocked, Stopped, ModelUnavailable, Failed];
+    /// <summary>harness-parity §2: the model server kept dropping the step after every retry; Continue asks for it again.</summary>
+    public const string ModelDropped = "model_dropped";
+    public static readonly string[] Codes = [Done, Unverified, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, Blocked, Stopped, ModelUnavailable, Failed];
     /// <summary>The look for a code, or null for one this version does not know (then surfaces fall back to the state).</summary>
     public static CodeEndingLook? Look(string? code) => code switch
     {
@@ -141,6 +146,7 @@ public sealed record CodeRunEnding(string Code, int Kept)
         ModelStuck => new("⊘", CodeEndingTone.Warning, "Model stuck", "model"),
         StepLimit => new("⏸", CodeEndingTone.Warning, "Paused at the step limit", "Mason limit"),
         TimeLimit => new("⏸", CodeEndingTone.Warning, "Paused at the time limit", "Mason limit"),
+        ModelDropped => new("⏸", CodeEndingTone.Warning, "Paused: the model server dropped", "model server"),
         Blocked => new("⊘", CodeEndingTone.Warning, "Blocked by checks", "project"),
         Stopped => new("■", CodeEndingTone.Neutral, "Stopped by you", "you"),
         ModelUnavailable => new("✗", CodeEndingTone.Danger, "Model unavailable", "model server"),
@@ -159,11 +165,12 @@ public sealed record CodeRunEnding(string Code, int Kept)
         ModelLoop => CodeRepeatStop.Origin + " Send another message to continue, or choose a larger model" + (terminal ? " with /model." : "."),
         ModelStuck => "This came from the model, not Mason. Try rephrasing, or choose a larger model" + (terminal ? " with /model." : "."),
         StepLimit or TimeLimit => "Send another message to continue from here.",
+        ModelDropped => terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.",
         ModelUnavailable => terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.",
         _ => ""
     };
     /// <summary>Endings that get a card at the end of the conversation in the app.</summary>
-    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelUnavailable or Blocked;
+    public static bool Explains(string code) => code is ModelLoop or ModelStuck or StepLimit or TimeLimit or ModelDropped or ModelUnavailable or Blocked;
     public string? KeptText => Kept > 0 && Code != Done ? Kept + (Kept == 1 ? " file kept" : " files kept") : null;
 }
 /// <summary>Thrown before a tool call the model has asked for three times in a row; the call is recorded as skipped.</summary>
@@ -175,6 +182,9 @@ public sealed class CodeChange
     public bool BeforeBom { get; set; }
     public string After { get; set; } = "";
     public string AfterHash { get; set; } = "";
+    /// <summary>Mason deleted the file (apply_patch *** Delete File or a move); undo writes <see cref="Before"/> back.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AfterMissing { get; set; }
     public bool Restored { get; set; }
     /// <summary>The user's decision on this change (docs/design/thread-first.md §4): null while undecided, then
     /// <see cref="CodeChangeDecisions.Kept"/> or <see cref="CodeChangeDecisions.Undone"/>. Saved with the session.</summary>
@@ -204,6 +214,9 @@ public sealed class CodeSession
     public CodeWorkspaceView WorkspaceView { get; set; } = CodeWorkspaceView.Workbench;
     /// <summary>A note the agent suggested during the latest request, waiting for the user's Remember or Dismiss.</summary>
     public string? SuggestedNote { get; set; }
+    /// <summary>The plan the model keeps with update_plan (harness-parity §10). Saved, so it survives compaction and Continue.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<CodePlanStep>? PlanSteps { get; set; }
     [JsonIgnore] public string? RepairingFile { get; set; }
     public List<CodeReviewComment> ReviewComments { get; set; } = [];
     public List<CodeFollowUp> PendingInput {get;set;}=[];
@@ -294,7 +307,7 @@ public sealed class CodeSession
         Title = from.Title; State = from.State; Detail = from.Detail; Ending = from.Ending; RepeatStop = from.RepeatStop; Updated = from.Updated;
         Turns = from.Turns; Messages = from.Messages; Activities = from.Activities; Caught = from.Caught; Changes = from.Changes; Helpers = from.Helpers;
         Checkpoints = from.Checkpoints; Milestones = from.Milestones; UnverifiedJobs = from.UnverifiedJobs; PendingInput = from.PendingInput;
-        PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote;
+        PromptTokens = from.PromptTokens; ContextTokens = from.ContextTokens; SuggestedNote = from.SuggestedNote; PlanSteps = from.PlanSteps;
         Workspace = from.Workspace; Permission = from.Permission; Mode = from.Mode; Model = from.Model ?? Model;
     }
 }
@@ -554,6 +567,9 @@ public sealed record CodeToolResult(string Content, string? ArtifactKind = null,
     internal int? ExitCode { get; init; }
     /// <summary>The file tool created <see cref="ChangedFile"/> (it did not exist before).</summary>
     internal bool Created { get; init; }
+    /// <summary>A picture read_file returned for a model that reads images (a data URL), sent after the step's results.</summary>
+    internal string? Image { get; init; }
+    internal string? ImagePath { get; init; }
 }
 public sealed record CodeDiffLine(char Kind, int? Before, int? After, string Text);
 
@@ -595,7 +611,7 @@ public static class CodeProtocol
         For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior. Preserve Auto's NODE_OPTIONS loader settings. A structured command Failure identifies a runtime blocker, not a source-code diagnosis; follow its guidance and never claim validation passed. Use workspace-relative files or the supplied temporary directory rather than hard-coded /tmp paths.
         Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first. All tool directories and file paths are workspace-relative (use "." for the root); do not send the absolute workspace path as a directory argument. Do not search /, /Users, /home or host profiles to discover the project. The supplied workspace inventory and runtime description are authoritative.
         Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside a Windows LPAC sandbox: only the workspace is writable, runtime snapshots are read-only, and the environment is isolated. Direct network sockets stay blocked. With Network set to Ask, Node HTTPS/npm, pip HTTPS and .NET SDK NuGet restore can request public HTTPS destinations through a separate broker; each new destination needs human approval for that command. NuGet uses bounded GET/HEAD mediation. Other native clients remain offline inside the sandbox. Use python -m pip with a workspace target or virtual environment; wheel installation is validated, while isolated source-build environments may require separate compatibility support. Never work around these restrictions inside the sandbox or assume every client supports the relay; the one way out is outside_sandbox, which the user approves per command. Auto also blocks agent-initiated preview navigation; the user can open Website manually. Installed x64 .NET, Python, Node, Command Prompt, validated Git Bash and compatible workspace-built programs can execute. PowerShell 7 can run in Auto after optional administrator logging setup. Windows PowerShell 5 is unsupported. PowerShell commands use the normal inline command path and preserve machine execution policy; never bypass script policy. Launch Git Bash as its own selected shell rather than nesting it under PowerShell. For .NET builds, use --disable-build-servers and -p:UseSharedCompilation=false to keep compiler lifetime within the command. Never keep retrying an unsupported runtime inside the sandbox: ask to run it outside_sandbox once, with the reason. Reviewed commands run with the user's account outside the Auto sandbox; never change the access level yourself. Auto never relaxes file-tool boundaries or Plan restrictions.
-        At Plan, file changes and commands are disabled; when the request needs them, call request_access with the reason. File tools exclude secrets, repository metadata, links, and dependency/build folders.
+        At Plan, file changes and commands are disabled; when the request needs them, call request_access with the reason. File tools exclude secrets, repository metadata and links; listing and search skip what the project's .gitignore and .masonignore hide.
         The host runs pinned browser acceptance checks against local HTML in an isolated Edge session at finish. Preview opens the user's viewer. Inspect acceptance receipts for observed results.
         When the request reveals a lasting fact about this project that the user would want remembered next time (a convention they corrected, the command that runs the tests, where something lives), you may call suggest_note once with one short sentence. Never suggest secrets or one-off details.
         Use null tool only when finished; use ask_user when you need an answer. Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask. When the access level allows changes, an introductory promise without tool execution is not completion. At Plan, file changes and commands are disabled and direct answers are allowed. Report failures and remaining work honestly.
@@ -603,19 +619,17 @@ public static class CodeProtocol
         """;
     public static CodeAction Parse(string text)
     {
-        if (text.Length > 100_000) throw new InvalidDataException("Agent response exceeded 100,000 characters.");
+        // A reply is never refused for its length (docs/design/harness-parity.md §5).
         using var json = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 16 }); var root = json.RootElement;
         Exact(root, "version", "message", "tool");
         if (root.GetProperty("version").GetInt32() != 1) throw new InvalidDataException("Unsupported agent protocol.");
         var message = root.GetProperty("message").GetString() ?? "";
-        if (message.Length > 32_000) throw new InvalidDataException("Agent message exceeded 32,000 characters.");
         var tool = root.GetProperty("tool");
         if (tool.ValueKind == JsonValueKind.Null)
         {
             if (string.IsNullOrWhiteSpace(message)) throw new InvalidDataException("The agent returned neither an answer nor a tool.");
             return new(message, null, default);
         }
-        if (message.Length > 1600) throw new InvalidDataException("Tool updates must be at most 1,600 characters. Return a concise update and the actual tool operation; keep analysis and repeated requirements out of message.");
         Exact(tool, "name", "arguments");
         if (tool.GetProperty("arguments").ValueKind != JsonValueKind.Object) throw new InvalidDataException("Tool arguments must be an object.");
         if (tool.GetProperty("name").GetString() == "finish")
@@ -623,7 +637,7 @@ public static class CodeProtocol
             var arguments = tool.GetProperty("arguments");
             Exact(arguments, "summary");
             var summary = arguments.GetProperty("summary").GetString();
-            if (string.IsNullOrWhiteSpace(summary) || summary.Length > 8000) throw new InvalidDataException("finish requires a concise final summary.");
+            if (string.IsNullOrWhiteSpace(summary)) throw new InvalidDataException("finish requires a final summary.");
             return new(summary, null, default);
         }
         return new(message, tool.GetProperty("name").GetString() ?? "", tool.GetProperty("arguments").Clone());

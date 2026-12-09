@@ -24,7 +24,20 @@ public sealed partial class CodeSandbox : IDisposable
     IntPtr privateDesktop, windowStation;
     static readonly object desktopAclLock = new();
     static readonly object fileAclLock = new();
-    public uint CapabilityCount => loggingSid==IntPtr.Zero?1u:2u;
+    public uint CapabilityCount => (uint)capabilitySids.Count;
+    readonly List<IntPtr> capabilitySids=[];readonly List<IntPtr> extraCapabilities=[];
+    /// <summary>Adds a capability (§7 network, Local servers) before the command starts.</summary>
+    internal void AddCapability(string sid)
+    {
+        var identity=new SecurityIdentifier(sid);var bytes=new byte[identity.BinaryLength];identity.GetBinaryForm(bytes,0);
+        var memory=Marshal.AllocHGlobal(bytes.Length);Marshal.Copy(bytes,0,memory,bytes.Length);extraCapabilities.Add(memory);capabilitySids.Add(memory);WriteCapabilities();
+    }
+    void WriteCapabilities()
+    {
+        if(Capabilities!=IntPtr.Zero)Marshal.FreeHGlobal(Capabilities);
+        Capabilities=Marshal.AllocHGlobal(Marshal.SizeOf<SidAttributes>()*Math.Max(1,capabilitySids.Count));
+        for(int i=0;i<capabilitySids.Count;i++)Marshal.StructureToPtr(new SidAttributes { Sid=capabilitySids[i], Attributes=4 },Capabilities+i*Marshal.SizeOf<SidAttributes>(),false);
+    }
     IntPtr registryReadSid,loggingSid,loggingGroupSid;
     public string Root { get; }
     public string Scratch { get; }
@@ -65,9 +78,11 @@ public sealed partial class CodeSandbox : IDisposable
         WriteSid=Marshal.AllocHGlobal(writeIdentity.BinaryLength);var sidBytes=new byte[writeIdentity.BinaryLength];writeIdentity.GetBinaryForm(sidBytes,0);Marshal.Copy(sidBytes,0,WriteSid,sidBytes.Length);
         try
         {
-            if(Path.GetFileName(executable).Equals("pwsh.exe",StringComparison.OrdinalIgnoreCase)&&string.Equals(Path.GetFullPath(executable),CodeShells.Find(CodeShellKind.PowerShell),StringComparison.OrdinalIgnoreCase))
+            bool powerShell=Path.GetFileName(executable).Equals("pwsh.exe",StringComparison.OrdinalIgnoreCase)||Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase);
+            if(powerShell&&!CodePowerShellLogging.AutoAllowed)throw new UnauthorizedAccessException(CodePowerShellLogging.SetupNeeded);
+            // With the logging setup, PowerShell gets the capability that lets it write its own logs.
+            if(powerShell&&CodePowerShellLogging.Provisioned)
             {
-                if(!CodePowerShellLogging.Provisioned)throw new UnauthorizedAccessException("PowerShell Auto requires the optional administrator logging setup.");
                 var loggingIdentity=new SecurityIdentifier(CodePowerShellLogging.CapabilitySid());var loggingBytes=new byte[loggingIdentity.BinaryLength];loggingIdentity.GetBinaryForm(loggingBytes,0);
                 loggingSid=Marshal.AllocHGlobal(loggingBytes.Length);Marshal.Copy(loggingBytes,0,loggingSid,loggingBytes.Length);
                 var loggingGroup=new SecurityIdentifier(CodePowerShellLogging.CapabilityGroupSid());var groupBytes=new byte[loggingGroup.BinaryLength];loggingGroup.GetBinaryForm(groupBytes,0);
@@ -79,9 +94,8 @@ public sealed partial class CodeSandbox : IDisposable
                 for(int i=0;i<groupCount;i++)LocalFree(Marshal.ReadIntPtr(groups,i*IntPtr.Size));
                 if(capabilityCount!=1)throw new InvalidOperationException("Windows returned an unexpected registry-read capability.");
                 registryReadSid=Marshal.ReadIntPtr(capabilities);
-                Capabilities=Marshal.AllocHGlobal(Marshal.SizeOf<SidAttributes>()*(int)CapabilityCount);
-                Marshal.StructureToPtr(new SidAttributes { Sid=registryReadSid, Attributes=4 },Capabilities,false);
-                if(loggingSid!=IntPtr.Zero)Marshal.StructureToPtr(new SidAttributes { Sid=loggingSid, Attributes=4 },Capabilities+Marshal.SizeOf<SidAttributes>(),false);
+                capabilitySids.Add(registryReadSid);if(loggingSid!=IntPtr.Zero)capabilitySids.Add(loggingSid);
+                WriteCapabilities();
             }
             finally { LocalFree(groups);LocalFree(capabilities); }
             if(!OpenProcessToken(GetCurrentProcess(),0x008b,out var currentToken))throw new Win32Exception();
@@ -142,6 +156,7 @@ public sealed partial class CodeSandbox : IDisposable
             TraceSetup("identity desktop ready");
             // The project, its sandbox home and its allowed folders: granted once, then only checked (§1, §6, §9).
             project.Ensure(identity,(area,_)=>GrantAncestorMetadata(area),cancellation);
+            CodeSandboxCleanup.RunOnce(Root,CodeSandboxProject.DataRoot);
             TraceSetup("project granted");
             foreach(var runtime in runtimeRoots)
             {
@@ -266,7 +281,7 @@ public sealed partial class CodeSandbox : IDisposable
         else SetDirectoryAclOnly(directory,acl);
         }
     }
-    static void SetDirectoryAclOnly(string directory,DirectorySecurity security)
+    internal static void SetDirectoryAclOnly(string directory,DirectorySecurity security)
     {
         // The low-level descriptor setter updates this directory alone; the
         // high-level SetSecurityInfo family propagates existing inheritable ACEs.
@@ -309,6 +324,16 @@ public sealed partial class CodeSandbox : IDisposable
         }
     }
     string? networkPipe,networkPreload;
+    IReadOnlyList<(string Name,string Value)> proxyVariables=[];
+    /// <summary>§7: every program reaches the internet through Mason's proxy (the administrator setup lets this identity
+    /// reach it), so the per-runtime adapters are not needed.</summary>
+    internal void ConfigureProxy(string proxyUrl,bool localServers)
+    {
+        AddCapability(CodeSandboxNetwork.CapabilitySid(CodeSandboxNetwork.NetworkCapability));
+        proxyVariables=CodeSandboxNetwork.ProxyVariables(proxyUrl,localServers);
+    }
+    /// <summary>Local servers (§7): commands may bind loopback and reach servers on this computer.</summary>
+    internal void AllowLocalServers()=>AddCapability(CodeSandboxNetwork.CapabilitySid(CodeSandboxNetwork.LocalServersCapability));
     internal void ConfigureNetwork(string pipe)
     {
         networkPipe=pipe;networkPreload=Path.Combine(Scratch,"network.cjs");
@@ -368,7 +393,10 @@ public sealed partial class CodeSandbox : IDisposable
         if(dotnetRoot!=null){values["DOTNET_ROOT"]=dotnetRoot;values["DOTNET_ROOT_X64"]=dotnetRoot;}
         values["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"]="false";
         if(networkPipe!=null){values["MASON_NETWORK_PIPE"]=networkPipe;values["NODE_OPTIONS"]+=" --require \""+networkPreload!.Replace('\\','/')+"\"";values["PYTHONPATH"]=Scratch;values["DOTNET_STARTUP_HOOKS"]=Path.Combine(Scratch,"Mason.NetworkHook.dll");values["PIP_DISABLE_PIP_VERSION_CHECK"]="1";values["PIP_CONFIG_FILE"]="NUL";}
-        return Marshal.StringToHGlobalUni(string.Join('\0', values.Select(p=>p.Key+"="+p.Value))+"\0\0");
+        // Proxy variables last, in both spellings (see CodeSandboxNetwork.ProxyVariables); they replace the user's own.
+        foreach(var (name,_) in proxyVariables)values.Remove(name);
+        var entries=values.Select(p=>p.Key+"="+p.Value).Concat(proxyVariables.Select(p=>p.Name+"="+p.Value));
+        return Marshal.StringToHGlobalUni(string.Join('\0', entries)+"\0\0");
     }
     /// <summary>Variables that make a runtime or shell load code or another configuration at startup, or point git at
     /// another repository. The sandbox sets its own where it needs one.</summary>
@@ -476,6 +504,7 @@ public sealed partial class CodeSandbox : IDisposable
         if(loggingGroupSid!=IntPtr.Zero){Marshal.FreeHGlobal(loggingGroupSid);loggingGroupSid=IntPtr.Zero;}
         if(RestrictedToken!=IntPtr.Zero){CloseHandle(RestrictedToken);RestrictedToken=IntPtr.Zero;}
         if(Capabilities!=IntPtr.Zero){Marshal.FreeHGlobal(Capabilities);Capabilities=IntPtr.Zero;}
+        foreach(var extra in extraCapabilities)Marshal.FreeHGlobal(extra);extraCapabilities.Clear();capabilitySids.Clear();
         if(registryReadSid!=IntPtr.Zero){LocalFree(registryReadSid);registryReadSid=IntPtr.Zero;}
         if (Sid != IntPtr.Zero) { FreeSid(Sid); Sid = IntPtr.Zero; }
         if(errors.Count>0)throw new IOException("Sandbox cleanup failed. No unsandboxed fallback was used.",new AggregateException(errors));

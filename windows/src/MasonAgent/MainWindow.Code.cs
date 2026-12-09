@@ -169,11 +169,46 @@ public sealed partial class MainWindow
         }
         var internetModes = new Segmented("Internet", CodeAccess.Internet.Select(c => (c.Name, (string?)null)).ToArray(), 1, stretch: true);
         var internetDetail = CodeNote("", 12); internetDetail.TextWrapping = TextWrapping.Wrap;
+        // §7: Local servers (a project setting) and, when the one-time administrator network setup is missing or from an
+        // older Mason, the offer to run it (one administrator prompt).
+        var localServers = new ToggleSwitch { Header = "Local servers", OnContent = "Commands may run and reach servers on this computer", OffContent = "Commands cannot use localhost", HorizontalAlignment = HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(localServers, "Local servers");
+        localServers.Toggled += (_, _) => { if (!updating && session != null) { try { CodeLocalServers.Set(store.SettingsRoot, session.Workspace, localServers.IsOn); } catch (IOException) { } } };
+        var networkSetupNote = CodeNote("", 11); networkSetupNote.TextWrapping = TextWrapping.Wrap;
+        var networkSetup = Button("Set up sandbox network…", (_, _) => { });
+        networkSetup.Click += async (_, _) =>
+        {
+            networkSetup.IsEnabled = false;
+            try
+            {
+                var helper = Path.Combine(AppContext.BaseDirectory, "sandbox-setup", "Mason.SandboxSetup.exe");
+                if (!File.Exists(helper)) throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper, "install-network") { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }) ?? throw new IOException("The setup did not start.");
+                await process.WaitForExitAsync();
+                networkSetupNote.Text = CodeSandboxNetwork.Ready ? "Sandbox network is ready: every program reaches the internet through Mason, and Local servers can be turned on." : "Setup did not complete. Commands keep using Mason's relay for Node, Python and .NET.";
+            }
+            catch (Exception error) { networkSetupNote.Text = "Sandbox network setup · " + error.Message; }
+            finally { networkSetup.IsEnabled = true; ShowNetworkSetup(); }
+        };
+        void ShowNetworkSetup()
+        {
+            var state = CodeSandboxNetwork.State();
+            networkSetup.Visibility = state == CodeSandboxNetwork.SetupState.Current ? Visibility.Collapsed : Visibility.Visible;
+            networkSetup.Content = state == CodeSandboxNetwork.SetupState.Outdated ? "Update sandbox network…" : "Set up sandbox network…";
+            if (state != CodeSandboxNetwork.SetupState.Current && !networkSetupNote.Text.StartsWith("Setup", StringComparison.Ordinal) && !networkSetupNote.Text.StartsWith("Sandbox network setup", StringComparison.Ordinal))
+                networkSetupNote.Text = state == CodeSandboxNetwork.SetupState.Outdated
+                    ? "The sandbox network setup is from an older Mason. Run it again (one administrator prompt)."
+                    : "Sandboxed commands reach the internet only from Node, Python and .NET. A one-time administrator setup lets every program use Mason's proxy and enables Local servers.";
+            networkSetupNote.Visibility = networkSetupNote.Text.Length == 0 || state == CodeSandboxNetwork.SetupState.Current && !networkSetupNote.Text.StartsWith("Sandbox network is ready", StringComparison.Ordinal) ? Visibility.Collapsed : Visibility.Visible;
+            localServers.IsEnabled = state == CodeSandboxNetwork.SetupState.Current && session != null;
+            bool was = updating; updating = true;
+            try { localServers.IsOn = session != null && CodeLocalServers.Enabled(store.SettingsRoot, session.Workspace); } finally { updating = was; }
+        }
         var advanced = new Expander { Header = advancedHeader, Content = Stack(shells, shellPath, setupPowerShell, setupHint, setupResult), IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(advanced, "Advanced");
         Flyout accessFlyout = null!;
         var accessSettings = CodeLink("Project settings", (_, _) => { });
-        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, advanced, accessSettings);
+        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, localServers, networkSetup, networkSetupNote, advanced, accessSettings);
         accessContent.Width = 360;
         accessFlyout = Fluent.Acrylic(new Flyout { Content = new ScrollViewer { Content = accessContent, MaxHeight = 640, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         accessChip.Flyout = accessFlyout;
@@ -1564,6 +1599,7 @@ public sealed partial class MainWindow
                 foreach (var radio in changeChoices) radio.IsChecked = (CodePermission)radio.Tag == permission;
                 internetModes.Select(Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == internet)), false);
                 internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
+                ShowNetworkSetup();
                 accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
                 changesLabel.Text = session == null ? "Ask before changes" : CodeAccess.Level(session).Name;
                 ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
@@ -1720,9 +1756,16 @@ public sealed partial class MainWindow
                         int Index() { int at = words.Length < 2 ? -1 : servers.FindIndex(s => s.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase)); return at >= 0 ? at : throw new ArgumentException("No MCP server named " + words.ElementAtOrDefault(1) + ". /mcp lists them."); }
                         switch (verb)
                         {
+                            case "import":
+                                Show(CodeMcpNative.ImportProject(owner.Workspace, Store.Root)); CountTools(); break;
                             case "" or "list":
-                                Show(servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + (s.Executable ?? s.Endpoint) + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools)))));
+                            {
+                                // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
+                                var importable = CodeMcpNative.Importable(owner.Workspace, Store.Root);
+                                var hint = importable.Count == 0 ? "" : "This project's .mcp.json lists " + string.Join(", ", importable) + ". Type /mcp import to register them.";
+                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools))))) + (hint.Length == 0 ? "" : "\n" + hint));
                                 break;
+                            }
                             case "on" or "off":
                             {
                                 int at = Index(); servers[at] = servers[at] with { Enabled = verb == "on" }; CodeMcpRegistry.Save(Store.Root, servers);

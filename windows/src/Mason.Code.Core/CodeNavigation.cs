@@ -17,6 +17,7 @@ internal static class CodeNavigation
         if(mode is not ("definitions" or "references" or "tests" or "diagnostics") || symbol.Length>100 || mode!="diagnostics" && !Regex.IsMatch(symbol,@"\A[\p{L}_][\w]*\z"))
             throw new ArgumentException("Choose definitions, references, tests or diagnostics and a single identifier.");
         var queue=new Queue<string>();queue.Enqueue(scope.Resolve(dir,true));
+        var ignore=new CodeIgnore(scope.Root);
         var trees=new List<SyntaxTree>();var hits=new List<Hit>();int entries=0,files=0,skipped=0;long total=0;bool partial=false;
         var word=new Regex(@"\b"+Regex.Escape(symbol)+@"\b");
         while(queue.Count>0 && !partial)
@@ -26,6 +27,7 @@ internal static class CodeNavigation
                 ct.ThrowIfCancellationRequested();
                 if(++entries>60000 || total>24*1024*1024 || files>=4000){partial=true;break;}
                 if(CodeWorkspace.Forbidden(Path.GetFileName(path)) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))continue;
+                if(ignore.IgnoredHere(scope.Relative(path),Directory.Exists(path)))continue;
                 if(Directory.Exists(path)){queue.Enqueue(path);continue;}
                 if(!Extensions.Contains(Path.GetExtension(path)))continue;
                 var rel=scope.Relative(path);
