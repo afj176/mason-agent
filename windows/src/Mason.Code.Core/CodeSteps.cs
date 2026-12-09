@@ -41,7 +41,7 @@ public static class CodeSteps
             {
                 case CodeSceneKind.Read:
                 {
-                    var names = calls.Where(a => a.Tool is not ("search_text" or "search_next" or "semantic_search" or "list_files")).Select(CodeScenes.PathOf).OfType<string>()
+                    var names = calls.Where(a => a.Tool is not ("search_text" or "search_files" or "search_next" or "semantic_search" or "list_files")).Select(CodeScenes.PathOf).OfType<string>()
                         .Distinct(StringComparer.OrdinalIgnoreCase).Select(Path.GetFileName).OfType<string>().ToArray();
                     string detail = names.Length == 0 ? string.Join(", ", calls.Select(a => CodeScenes.Argument(a, "query") ?? CodeScenes.Argument(a, "pattern")).OfType<string>().Take(2).Select(q => "“" + Clip(q, 24) + "”"))
                         : string.Join(", ", names.Take(4)) + (names.Length > 4 ? ", …" : "");
@@ -51,13 +51,13 @@ public static class CodeSteps
                 case CodeSceneKind.Edit:
                 {
                     var files = paths.Where(p => calls.Any(a => a.Tool != "create_directory" && string.Equals(CodeScenes.PathOf(a), p, StringComparison.OrdinalIgnoreCase))).ToArray();
-                    bool created = files.Length > 0 && files.All(p => calls.Where(a => string.Equals(CodeScenes.PathOf(a), p, StringComparison.OrdinalIgnoreCase)).All(a => a.Tool is "create_file" or "replace_file")
+                    bool created = files.Length > 0 && files.All(p => calls.Where(a => string.Equals(CodeScenes.PathOf(a), p, StringComparison.OrdinalIgnoreCase)).All(a => a.Tool is "create_file" or "replace_file" or "write_file")
                         && (session.Changes.LastOrDefault(c => CodeScenes.Normalize(c.Path).Equals(p, StringComparison.OrdinalIgnoreCase))?.Before == null));
                     int added = 0, removed = 0;
                     foreach (var p in files)
                     {
                         var (a, r) = Lines(session, p);
-                        if (a + r == 0 && calls.LastOrDefault(c => string.Equals(CodeScenes.PathOf(c), p, StringComparison.OrdinalIgnoreCase) && c.Tool == "create_file") is { } create && CodeScenes.Argument(create, "content") is { } content)
+                        if (a + r == 0 && calls.LastOrDefault(c => string.Equals(CodeScenes.PathOf(c), p, StringComparison.OrdinalIgnoreCase) && c.Tool is "create_file" or "write_file") is { } create && CodeScenes.Argument(create, "content") is { } content)
                             a = content.Replace("\r\n", "\n").TrimEnd('\n').Split('\n').Length;
                         added += a; removed += r;
                     }
@@ -77,7 +77,7 @@ public static class CodeSteps
                     bool bad = failed || summary.ExitCode is not (null or 0) || summary.Failed > 0;
                     string detail;
                     if (running) detail = "Running…";
-                    else if (bad) detail = summary.Failed is > 0 ? Count(summary.Failed.Value, "test failed", "tests failed") : summary.ExitCode is { } exit && exit != 0 ? "Failed · exit " + exit : last.State == "Denied" ? "Declined" : "Didn't work";
+                    else if (bad) detail = summary.Failed is > 0 ? Count(summary.Failed.Value, "test failed", "tests failed") : summary.ExitCode is { } exit && exit != 0 ? "Exit " + exit : last.State == "Denied" ? "Declined" : "Didn't work";
                     else
                     {
                         detail = summary.Passed is { } passed ? passed + " passed" : "Finished";
@@ -137,7 +137,7 @@ public static class CodeSteps
         if (output.Length == 1 && output[0].Length == 0) output = [];
         var tail = lines > 0 && output.Length > lines ? output[^lines..] : output;
         bool failed = CodeScenes.Failed(call) || summary.ExitCode is not (null or 0);
-        string ending = call.State is "Running" or "Pending" ? "Running…" : summary.ExitCode is { } exit ? (exit == 0 ? "Finished · exit 0" : "Failed · exit " + exit) : call.State == "Denied" ? "Declined" : failed ? "Didn't work" : "Finished";
+        string ending = call.State is "Running" or "Pending" ? "Running…" : summary.ExitCode is { } exit ? (exit == 0 ? "Finished · exit 0" : "Exit " + exit) : call.State == "Denied" ? "Declined" : failed ? "Didn't work" : "Finished";
         return (CommandText(call), tail, ending, failed);
     }
 

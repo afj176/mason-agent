@@ -11,8 +11,21 @@ public sealed record MapSlice(int Files, int Reindexed, bool Partial, IReadOnlyL
 /// <summary>Each consumer owns an index. Repeated queries reuse unchanged syntax trees and compiler state.</summary>
 public sealed class CodeRepositoryMap(CodeWorkspace workspace)
 {
-    sealed record Entry(string Hash, SyntaxTree? Tree, IReadOnlyList<MapHit> Candidates);
+    sealed record Entry(string Hash, SyntaxTree? Tree, IReadOnlyList<MapHit> Candidates)
+    {
+        /// <summary>The file's write time and length when it was parsed; an unchanged file is not read again.</summary>
+        public (DateTime, long) Stamp { get; init; }
+        public long Chars { get; init; }
+    }
     readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CodeRepositoryMap> shared = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>harness-speed §9: one map per project folder, kept across requests, so a new request parses only the
+    /// files that changed (write time and length) instead of the whole project.</summary>
+    public static CodeRepositoryMap For(CodeWorkspace workspace)
+    {
+        if (shared.Count >= 16 && !shared.ContainsKey(workspace.Root)) shared.Clear();
+        return shared.GetOrAdd(workspace.Root, _ => new CodeRepositoryMap(workspace));
+    }
     static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
         { ".cs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".dart", ".go" };
     static readonly Regex Identifiers = new(@"[A-Za-z_$][\w$]*", RegexOptions.CultureInvariant);
@@ -77,16 +90,24 @@ public sealed class CodeRepositoryMap(CodeWorkspace workspace)
             foreach (var path in inventory.Files.Where(p => Extensions.Contains(Path.GetExtension(p))))
             {
                 ct.ThrowIfCancellationRequested();
+                (DateTime, long) stamp = default;
+                try { var info = new FileInfo(workspace.Resolve(path)); stamp = (info.LastWriteTimeUtc, info.Length); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+                if (stamp != default && entries.TryGetValue(path, out var same) && same.Stamp == stamp)
+                {
+                    if ((bytes += same.Chars * 2L) > 24 * 1024 * 1024) { partial = true; break; }
+                    live.Add(path); continue;
+                }
                 CodeFile file;
                 try { file = workspace.Read(path); }
                 catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.DecoderFallbackException)
                 { partial = true; continue; }
                 if ((bytes += file.Content.Length * 2L) > 24 * 1024 * 1024) { partial = true; break; }
                 live.Add(path);
-                if (entries.TryGetValue(path, out var prior) && prior.Hash == file.Sha256) continue;
+                if (entries.TryGetValue(path, out var prior) && prior.Hash == file.Sha256) { entries[path] = prior with { Stamp = stamp, Chars = file.Content.Length }; continue; }
                 var tree = path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
                     ? CSharpSyntaxTree.ParseText(file.Content, path: path, cancellationToken: ct) : null;
-                var next = new Entry(file.Sha256, tree, tree == null ? CandidateLines(file) : []);
+                var next = new Entry(file.Sha256, tree, tree == null ? CandidateLines(file) : []) { Stamp = stamp, Chars = file.Content.Length };
                 if (prior?.Tree != null) compilation = compilation.RemoveSyntaxTrees(prior.Tree);
                 if (tree != null) compilation = compilation.AddSyntaxTrees(tree);
                 entries[path] = next;

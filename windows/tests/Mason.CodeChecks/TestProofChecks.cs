@@ -289,7 +289,7 @@ static class TestProofChecks
         await new CodeEngine(store, new Steps([
             _ => Replace("calc.py", "def total(xs):\n    return sum(xs) * 2\n"),
             _ => Done(),
-            messages => { handback = messages[^1].Content; return Replace("calc.py", "def total(xs):\n    return sum(xs) + 0\n"); },
+            messages => { handback = CodeProtocol.LastSaved(messages)!.Content; return Replace("calc.py", "def total(xs):\n    return sum(xs) + 0\n"); },
             _ => Done()]), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(breaking, "Make total faster.", default);
         var second = breaking.Turns.First(t => t.Role == "user");
         check(handback != null && handback.Contains("test_total") && handback.Contains("passed before your change and fails now") &&

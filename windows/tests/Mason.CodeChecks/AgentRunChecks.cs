@@ -58,7 +58,7 @@ static class AgentRunChecks
         var steps = Enumerable.Range(0, 30).Select(i => (Func<IReadOnlyList<CodeMessage>, CodeAction>)(messages =>
         {
             calls++;
-            if (messages[^1].Content.Contains("nothing in the workspace has changed since")) warned ??= messages[^1].Content;
+            if (CodeProtocol.LastSaved(messages)!.Content.Contains("nothing in the workspace has changed since")) warned ??= CodeProtocol.LastSaved(messages)!.Content;
             // Spacing and key order differ on the second round, as the model's own calls did.
             return i == 3 ? Tool("list_files", new { limit = 1000, path = "." }) : round[i % 3](messages);
         })).ToArray();

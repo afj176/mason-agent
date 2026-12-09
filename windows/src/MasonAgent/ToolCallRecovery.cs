@@ -6,10 +6,25 @@ namespace Mason;
 /// <summary>
 /// Recovers a tool call that a local model wrote as text instead of in its template's tool format, for example
 /// Qwen2.5-Coder answering with &lt;tools&gt;{"name":…}&lt;/tools&gt; or a fenced JSON block. Only a single call to a
-/// tool that was actually offered is accepted; anything ambiguous stays an ordinary text answer.
+/// tool that was actually offered is accepted; anything ambiguous stays an ordinary text answer. The coding agent, which
+/// runs several calls per response in order (harness-speed §2), accepts several tagged calls with <see cref="TryParseAll"/>.
 /// </summary>
 public static partial class ToolCallRecovery
 {
+    /// <summary>Every recovered call in order when <paramref name="several"/>; otherwise at most one, as <see cref="TryParse"/>.</summary>
+    public static IReadOnlyList<AiToolCall> TryParseAll(string text, IReadOnlySet<string> tools, bool several)
+    {
+        if (!several) return TryParse(text, tools) is { } one ? [one] : [];
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 200_000 || tools.Count == 0) return [];
+        var found = new List<AiToolCall>();
+        foreach (var candidate in Candidates(text))
+        {
+            if (Parse(candidate, tools) is not { } call) return []; // A candidate that is not a valid call leaves the text as text.
+            found.Add(call);
+            if (found.Count > 32) return [];
+        }
+        return found;
+    }
     public static AiToolCall? TryParse(string text, IReadOnlySet<string> tools)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 200_000 || tools.Count == 0) return null;

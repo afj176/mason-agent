@@ -173,30 +173,47 @@ public static class CodeContext
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                // Chunk the ORIGINAL prefix with exact token counts, including one oversized file result.
-                string source = JsonSerializer.Serialize(session.Messages.Skip(consumed).Take(target - consumed).ToArray());
-                for (int offset = 0; offset < source.Length;)
+                // harness-speed §5: one tool-less call over a clipped transcript. Batching the full messages remains only
+                // for a transcript that still does not fit.
+                var single = DigestRequest(summary, Transcript(session.Messages.Skip(consumed).Take(target - consumed).ToList()));
+                var singleUsage = await context.Measure(single, true, ct);
+                if (singleUsage.Prompt <= singleUsage.Context && singleUsage.Available >= DigestOutput(singleUsage.Context) + 256)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    int length = Math.Min(source.Length - offset, 60_000);
-                    CodeMessage[] request; CodeContextUsage usage;
-                    while (true)
-                    {
-                        if (offset + length < source.Length && char.IsHighSurrogate(source[offset + length - 1])) length--;
-                        if (length < 1) throw new InvalidOperationException("The compaction digest cannot fit with its retained notes. No checkpoint was committed.");
-                        request = DigestRequest(summary, source.Substring(offset, length));
-                        usage = await context.Measure(request, true, ct);
-                        int digestOutput = DigestOutput(usage.Context);
-                        if (usage.Prompt <= usage.Context && usage.Available >= digestOutput + 256) break;
-                        length /= 2;
-                    }
                     if (++batches > 64) throw new InvalidOperationException("Compaction reached its 64-batch bound. No checkpoint was committed; original history is intact.");
-                    progress($"Compacting context · batch {batches} · originals retained");
-                    var next = await context.Summarize(request, ct);
+                    progress("Compacting context · originals retained");
+                    var next = await context.Summarize(single, ct);
                     if (string.IsNullOrWhiteSpace(next.Text) || next.Text.Length > 12_000 || next.Attempts is < 1 or > 2) throw new InvalidDataException("The coding digest was empty or exceeded its bound. No checkpoint was committed.");
                     attempts += next.Attempts;
                     if (next.RejectedResponseHash.Length > 0) rejected.Add(next.RejectedResponseHash);
-                    summary = next.Text; offset += length;
+                    summary = next.Text;
+                }
+                else
+                {
+                    // Chunk the ORIGINAL prefix with exact token counts, including one oversized file result.
+                    string source = JsonSerializer.Serialize(session.Messages.Skip(consumed).Take(target - consumed).ToArray());
+                    for (int offset = 0; offset < source.Length;)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int length = Math.Min(source.Length - offset, 60_000);
+                        CodeMessage[] request; CodeContextUsage usage;
+                        while (true)
+                        {
+                            if (offset + length < source.Length && char.IsHighSurrogate(source[offset + length - 1])) length--;
+                            if (length < 1) throw new InvalidOperationException("The compaction digest cannot fit with its retained notes. No checkpoint was committed.");
+                            request = DigestRequest(summary, source.Substring(offset, length));
+                            usage = await context.Measure(request, true, ct);
+                            int digestOutput = DigestOutput(usage.Context);
+                            if (usage.Prompt <= usage.Context && usage.Available >= digestOutput + 256) break;
+                            length /= 2;
+                        }
+                        if (++batches > 64) throw new InvalidOperationException("Compaction reached its 64-batch bound. No checkpoint was committed; original history is intact.");
+                        progress($"Compacting context · batch {batches} · originals retained");
+                        var next = await context.Summarize(request, ct);
+                        if (string.IsNullOrWhiteSpace(next.Text) || next.Text.Length > 12_000 || next.Attempts is < 1 or > 2) throw new InvalidDataException("The coding digest was empty or exceeded its bound. No checkpoint was committed.");
+                        attempts += next.Attempts;
+                        if (next.RejectedResponseHash.Length > 0) rejected.Add(next.RejectedResponseHash);
+                        summary = next.Text; offset += length;
+                    }
                 }
                 consumed = target;
                 var candidate = new CodeCheckpoint
@@ -231,6 +248,54 @@ public static class CodeContext
             activity.State = error is OperationCanceledException ? "Interrupted" : "Failed";
             activity.Result = error.Message + " Original messages and prior checkpoints were retained; no tool was replayed."; save(); throw;
         }
+    }
+    public const int TranscriptLimit = 48_000, HeadChars = 1_400, TailChars = 500, ArgumentChars = 600;
+    static string Head(string text, int head, int tail) => text.Length <= head + tail ? text : text[..head] + " […] " + text[^tail..];
+    /// <summary>The clipped transcript a digest reads (harness-speed §5, the macOS/Linux digest): each message clipped to
+    /// 1,400 head + 500 tail characters, file bodies in tool results replaced by "[read PATH, N lines]", call arguments
+    /// clipped to 600, and 48,000 characters in total (the newest messages kept).</summary>
+    public static string Transcript(IReadOnlyList<CodeMessage> messages)
+    {
+        var rows = new List<string>();
+        string? lastTool = null, lastPath = null;
+        foreach (var message in messages)
+        {
+            string row;
+            if (message.Role == "assistant")
+            {
+                try
+                {
+                    var action = CodeProtocol.Parse(message.Content);
+                    lastTool = action.Tool; lastPath = action.Tool != null && action.Arguments.ValueKind == JsonValueKind.Object && action.Arguments.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                    row = "assistant: " + Head(action.Message, HeadChars, TailChars) + (action.Tool == null ? "" : "\ncall " + action.Tool + " " + Head(action.Arguments.GetRawText(), ArgumentChars, 0));
+                }
+                catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException) { row = "assistant: " + Head(message.Content, HeadChars, TailChars); }
+            }
+            else if (message.Role == "user" && message.Content.StartsWith("{\"tool_result\":", StringComparison.Ordinal))
+            {
+                string tool = lastTool ?? "tool", state = "", result = message.Content;
+                try
+                {
+                    using var doc = JsonDocument.Parse(message.Content);
+                    tool = doc.RootElement.GetProperty("tool_result").GetString() ?? tool;
+                    state = doc.RootElement.TryGetProperty("state", out var st) ? st.GetString() ?? "" : "";
+                    result = doc.RootElement.TryGetProperty("result", out var r) ? r.ValueKind == JsonValueKind.String ? r.GetString() ?? "" : r.GetRawText() : "";
+                }
+                catch (JsonException) { }
+                if (tool is "read_file" or "open_file" or "read_lines" && state == "Completed")
+                    result = "[read " + (lastPath ?? "a file") + ", " + CodeEdits.SplitLines(result).Length + " lines]";
+                row = "result of " + tool + (state.Length > 0 ? " (" + state + ")" : "") + ": " + Head(result, HeadChars, TailChars);
+            }
+            else row = message.Role + ": " + Head(message.Content, HeadChars, TailChars);
+            rows.Add(row);
+        }
+        var text = new System.Text.StringBuilder();
+        for (int i = rows.Count - 1; i >= 0; i--)
+        {
+            if (text.Length + rows[i].Length + 2 > TranscriptLimit) { text.Insert(0, "[earlier messages omitted]\n\n"); break; }
+            text.Insert(0, rows[i] + "\n\n");
+        }
+        return text.ToString().TrimEnd();
     }
     static int Boundary(IReadOnlyList<CodeMessage> messages, int count)
     {

@@ -8,10 +8,13 @@ public static class CodeSchema
     public static IReadOnlySet<string>? Available(IReadOnlyList<CodeMessage> messages)=>messages.FirstOrDefault(m=>m.Role=="system")?.AvailableTools;
     public static IReadOnlySet<string> Available(CodeSession session)
     {
-        var names=new HashSet<string>(["list_files","search_text","read_file","open_file","ask_user","navigate_code","suggest_note"]);
+        // harness-speed §3: the model is offered the Codex/Claude names, the same on Windows, macOS and Linux. The older
+        // names (search_text, read_lines, create_file, replace_file, create_directory) stay accepted (Legacy) for saved
+        // sessions and Mason's own host actions, but are never offered.
+        var names=new HashSet<string>(["list_files","search_files","read_file","open_file","ask_user","navigate_code","suggest_note"]);
         names.Add("enable_tools");
         if(session.Desktop!=null)names.Add("desktop_visual");
-        names.UnionWith(["search_next","read_lines"]);
+        names.Add("search_next");
         // Checking a page is offered in every mode; outside Auto each check is approved first.
         names.Add("check_page");
         // Meaning-based code search is offered whenever the host has a code search model connected.
@@ -23,7 +26,7 @@ public static class CodeSchema
             if(session.EditScope==null)names.Add("request_access");
             return names;
         }
-        names.UnionWith(["edit_file","apply_edits","replace_file","create_file","create_directory","run_command"]);
+        names.UnionWith(["edit_file","apply_edits","write_file","run_command"]);
         // Helpers are offered directly whenever the run can edit: a tool hidden behind enable_tools is one a local model
         // never finds (in a live run Gemma 4 wrote a note claiming it had delegated instead). A helper cannot start one.
         if(session.EditScope==null)names.Add("delegate_task");
@@ -32,6 +35,10 @@ public static class CodeSchema
         if(session.Permission==CodePermission.Auto && session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance!=null)names.Add("verify_acceptance");
         return names;
     }
+    /// <summary>Tool names that are still executed but never offered: old saved sessions and host-generated actions use them.</summary>
+    public static readonly IReadOnlySet<string> Legacy=new HashSet<string>(["search_text","read_lines","create_file","replace_file","create_directory"]);
+    /// <summary>The offered tool a legacy name stands for, for allow-lists and step limits.</summary>
+    public static string Canonical(string tool)=>tool switch{"search_text"=>"search_files","read_lines"=>"read_file","create_file" or "replace_file" or "create_directory"=>"write_file",_=>tool};
     public static JsonElement NativeTools(IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false) => JsonSerializer.SerializeToElement(Action(true,available:available,rootIsOnlyDirectory:rootIsOnlyDirectory).GetProperty("properties").GetProperty("tool").GetProperty("anyOf").EnumerateArray().Select(tool=>new
     {
         type="function",function=new
@@ -68,9 +75,11 @@ public static class CodeSchema
         "read_documentation"=>"Find a literal phrase in a registered versioned documentation source. Cite the returned URL, line and excerpt.",
         "mcp_read"=>"Read one explicit resource from a registered MCP server.",
         "mcp_call"=>"Request individual user approval to call a specific registered MCP tool with JSON object arguments.",
-        "list_files"=>"List workspace files recursively, limit 1–1000. Use the supplied inventory first.",
+        "list_files"=>"List the project's files recursively. path is a folder (default '.'), glob filters the files (for example *.csproj or src/**/*.ts), limit is 1–1000 (default 200). Use the supplied inventory first.",
+        "search_files"=>"Search the project's files for literal text (case-insensitive). path may be a folder or a single file; glob narrows the files (for example *.cs). Returns up to 100 matches and, when there may be more, a cursor for search_next.",
+        "write_file"=>"Create a file, or replace its whole content. Missing parent folders are created. An existing file is overwritten only when you have read or written it in this request. Supply complete working source text, not a draft or shell-escaped string. Returns the changed lines, numbered.",
         "search_text"=>"Search literal text in allowed workspace files. Use focused queries to locate existing behavior before reading and editing the relevant files.",
-        "read_file"=>"Read the exact UTF-8 file, applicable repository instructions and current byte SHA-256. Use this fresh hash for edits or replacement.",
+        "read_file"=>"Read a UTF-8 text file with line numbers (\"12\\ttext\"). offset is the first line (1-based) and limit the number of lines, to read part of a long file. AGENTS.md instructions from folders below the root come with it.",
         "search_next"=>"Continue the preceding search with its returned cursor, including later files and matches.",
         "git_status"=>"Request full Git index and working-tree status, including pre-existing changes.",
         "delegate_task"=>"Hand one focused task to a helper: the same model with a fresh context that sees only the task, the files it may change (1–12, it may read any file) and the project's notes. It works up to 16 steps with this run's permissions, may edit only those files, and returns a JSON report: done, summary, files_changed, checks, caught, steps. Give check to say how to verify (a page or a command). A helper cannot start helpers.",
@@ -80,8 +89,8 @@ public static class CodeSchema
         "create_directory"=>"Create missing workspace directory components before creating nested files. The project folder '.' already exists: never create it; create top-level files directly with bare names.",
         "create_file"=>"Create a NEW UTF-8 file only; never overwrite an existing file. Missing parent folders inside the project are created. For an existing file use read_file then replace_file or edit_file. Supply complete working source text as content, not a draft or shell-escaped string.",
         "replace_file"=>"Rewrite an EXISTING file with complete working content. Supply expected_sha256 from the most recent read_file. Stale hashes are rejected; existing BOM and line-ending style are preserved.",
-        "edit_file"=>"Replace exactly one unique old_text occurrence in an existing file. Requires the current read_file byte hash. Re-read after stale/ambiguous failures; do not retry identical rejected edits.",
-        "apply_edits"=>"Supply an array of 1–32 {old_text,new_text} replacements against one current read_file byte hash. All edits validate before any write.",
+        "edit_file"=>"Replace one passage in an existing file. old_text must match one place: include enough surrounding lines to make it unique, or set replace_all to change every match. Copy old_text without line numbers; whitespace differences are forgiven. No hash is needed. Returns the changed lines, numbered.",
+        "apply_edits"=>"Make several replacements in one file at once: 1–32 {old_text,new_text,replace_all} edits. Nothing is written unless every edit applies. Returns the changed lines, numbered.",
         "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host."+CodeStepOut.Fields,
         "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
         "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
@@ -106,7 +115,10 @@ public static class CodeSchema
     static object Object(Dictionary<string, object> properties) => new { type = "object", properties, required = properties.Keys.ToArray(), additionalProperties = false };
     static object Fields(params (string Key, object Value)[] fields) => Object(fields.ToDictionary(f => f.Key, f => f.Value));
     static object Tool(string name, object arguments) => Fields(("name", new { type = "string", @const = name }), ("arguments", arguments));
-    public static JsonElement Action(bool requireTool = false, int maxMessageChars = 1600, IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false, bool compactNewFile=false, string[]? observedHashes=null)
+    /// <summary>An object whose listed fields are required and the rest may be left out.</summary>
+    static object Optional((string Key, object Value)[] required, params (string Key, object Value)[] optional) =>
+        new { type = "object", properties = required.Concat(optional).ToDictionary(f => f.Key, f => f.Value), required = required.Select(f => f.Key).ToArray(), additionalProperties = false };
+    public static JsonElement Action(bool requireTool = false, int maxMessageChars = 1600, IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false, bool compactNewFile=false)
     {
         var tools = new List<object>();
         if (!requireTool)
@@ -115,18 +127,21 @@ public static class CodeSchema
             tools.Add(Tool("finish", Fields(("summary", new { type = "string", minLength = 1, maxLength = maxMessageChars }))));
         }
         object existingDirectory = rootIsOnlyDirectory ? new { type = "string", @const = "." } : Text();
-        tools.Add(Tool("list_files", Fields(("path", existingDirectory), ("limit", new { type = "integer", minimum = 1, maximum = 1000 }))));
+        tools.Add(Tool("list_files", Optional([], ("path", existingDirectory), ("glob", Text()), ("limit", new { type = "integer", minimum = 1, maximum = 1000 }))));
+        tools.Add(Tool("search_files", Optional([("query", Text())], ("path", Text()), ("glob", Text()))));
         tools.Add(Tool("search_text", Fields(("query", Text()), ("path", existingDirectory))));
         tools.Add(Tool("navigate_code", Fields(("path",existingDirectory),("symbol",Text()),("mode",new {type="string",@enum=new[]{"definitions","references","tests","diagnostics"}}))));
-        foreach (var name in new[] { "read_file", "open_file", "create_directory" }) tools.Add(Tool(name, Fields(("path", Text()))));
-        object hash = observedHashes is { Length: >0 } ? new { type="string", @enum=observedHashes } : Text();
-        tools.Add(Tool("edit_file", Fields(("path", Text()), ("expected_sha256", hash), ("old_text", Text()), ("new_text", Text()))));
-        tools.Add(Tool("apply_edits", Fields(("path", Text()), ("expected_sha256", hash), ("edits", new { type = "array", items = Fields(("old_text", Text()), ("new_text", Text())), minItems = 1, maxItems = 32 }))));
-        // Missing parent folders are created, so a nested path is as valid as a bare name.
-        object newPath = Text();
+        object line = new { type = "integer", minimum = 1 };
+        tools.Add(Tool("read_file", Optional([("path", Text())], ("offset", line), ("limit", new { type = "integer", minimum = 1, maximum = 2000 }))));
+        foreach (var name in new[] { "open_file", "create_directory" }) tools.Add(Tool(name, Fields(("path", Text()))));
+        // No hashes from the model (harness-speed §3): the harness remembers what the model last saw of each file.
+        object replaceAll = new { type = "boolean" };
+        tools.Add(Tool("edit_file", Optional([("path", Text()), ("old_text", Text()), ("new_text", Text())], ("replace_all", replaceAll))));
+        tools.Add(Tool("apply_edits", Fields(("path", Text()), ("edits", new { type = "array", items = Optional([("old_text", Text()), ("new_text", Text())], ("replace_all", replaceAll)), minItems = 1, maxItems = 32 }))));
         object content = compactNewFile ? new { type = "string", maxLength = 2400 } : Text();
-        tools.Add(Tool("create_file", Fields(("path", newPath), ("content", content))));
-        tools.Add(Tool("replace_file", Fields(("path", Text()), ("expected_sha256", hash), ("content", Text()))));
+        tools.Add(Tool("write_file", Fields(("path", Text()), ("content", content))));
+        tools.Add(Tool("create_file", Fields(("path", Text()), ("content", content))));
+        tools.Add(Tool("replace_file", Fields(("path", Text()), ("content", Text()))));
         // outside_sandbox and reason are optional and come together (CodeStepOut).
         object StepOut(params (string Key, object Value)[] fields)
         {

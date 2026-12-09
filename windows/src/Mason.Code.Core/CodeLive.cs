@@ -287,7 +287,7 @@ public static class CodeLiveLabels
             "edit_file" or "apply_edits" or "undo_part" => "Editing" + (target.Length > 0 ? target : " a file") + Lines(lines),
             "read_file" or "open_file" => "Reading" + (target.Length > 0 ? target : " a file"),
             "list_files" => "Listing" + (target.Length > 0 && path != "." ? target : " files"),
-            "search_text" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
+            "search_text" or "search_files" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
             "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
             "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",

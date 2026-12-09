@@ -20,14 +20,14 @@ internal static class ModernHarnessChecks
         var root=Directory.CreateDirectory(Path.Combine(area,"repo")).FullName;
         var scope=new CodeWorkspace(root);
         for(int i=0;i<1040;i++)File.WriteAllText(Path.Combine(root,$"sample-{i:D4}.cs"),"unused");
-        File.WriteAllText(Path.Combine(root,"z-last.cs"),string.Concat(Enumerable.Repeat("hit needle\n",73)));
+        File.WriteAllText(Path.Combine(root,"z-last.cs"),string.Concat(Enumerable.Repeat("hit needle\n",230)));
         File.WriteAllText(Path.Combine(root,".env"),"hit needle");
         using var search=new CodeRepositorySearch(scope);
         var page=search.Start("needle",".",default);
         var expired=page.Cursor!;int pages=1;
         var matches=page.Matches.ToList();
         while(page.Cursor!=null){page=search.Next(page.Cursor,default);matches.AddRange(page.Matches);pages++;}
-        Require(pages>=5 && matches.Count==73 && matches.All(m=>m.Path=="z-last.cs") && matches.Last().Line==73,"Paged search reaches later files, resumes within a file and honors exclusions");
+        Require(pages>=3 && matches.Count==230 && matches.All(m=>m.Path=="z-last.cs") && matches.Last().Line==230,"Paged search reaches later files, resumes within a file and honors exclusions");
         try{search.Next(expired,default);throw new Exception("Expired cursor accepted");}catch(ArgumentException){}
         File.WriteAllText(Path.Combine(root,"long.txt"),string.Concat(Enumerable.Repeat(new string('x',160)+"\n",1500))+"last line");
         var lines=JsonSerializer.SerializeToElement(CodeRepositorySearch.Range(scope,"long.txt",1500,2));

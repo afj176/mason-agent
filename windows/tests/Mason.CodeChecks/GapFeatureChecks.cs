@@ -86,6 +86,7 @@ static class GapFeatureChecks
         Check(ToolCallRecovery.TryParse("```json\n{\"tool\":\"run_command\",\"parameters\":{\"executable\":\"git\"}}\n```", tools)?.Name == "run_command", "a fenced call with alternate keys is recovered");
         Check(ToolCallRecovery.TryParse("{\"name\":\"delete_everything\",\"arguments\":{}}", tools) == null, "a tool that was not offered is not recovered");
         Check(ToolCallRecovery.TryParse("<tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call>", tools) == null, "parallel calls are not recovered");
+        Check(ToolCallRecovery.TryParseAll("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call><tool_call>{\"name\":\"run_command\",\"arguments\":{}}</tool_call>", tools, true) is { Count: 2 } both && both[0].Name == "read_file" && both[1].Name == "run_command", "the coding agent recovers several tagged calls in order");
         Check(ToolCallRecovery.TryParse("Use the read_file tool on a.txt.", tools) == null, "prose stays prose");
 
         // G2: quick setup picks the backend for the GPU and the best quantization that fits.

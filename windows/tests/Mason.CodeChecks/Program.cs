@@ -23,6 +23,7 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
+if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==4 && args[0]=="--worker-check"){await ModernHarnessChecks.LiveWorker(args[1],args[2],Path.GetFullPath(args[3]));return;}
@@ -412,6 +413,7 @@ try
     Check(reply.Message == "Transport verified." && visible == reply.Message && budget.Contains("context"), "local adapter identity, exact budgeting, SSE and action parsing");
     RuntimeImageChecks.Run(Check);
     await CodeNativeChecks.Run(root,Check);
+    await HarnessSpeedChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
     var digestAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(digestHandler));
@@ -442,7 +444,8 @@ try
         {
             var failure = failureStore.New(workspace); failure.Permission = CodePermission.WorkspaceEdits;
             await new CodeEngine(failureStore, new ScriptedModel(Tool("run_command", new { executable = command, arguments = new[] { "/d", "/c", "exit 7" }, directory = "." }), Done("The command failed.")), (_, _) => Task.FromResult(true), () => { }).Run(failure, "Report command failure.", default);
-            Check(failure.Activities[0].State == "Failed" && failure.Activities[0].Result.Contains("\"ExitCode\":7"), "nonzero command exit is a failed tool receipt");
+            Check(failure.Activities[0].State == "Completed" && failure.Activities[0].ExitCode == 7 && failure.Activities[0].Result.Contains("\"ExitCode\":7") &&
+                failure.Messages.Any(m => m.Content.StartsWith("{\"tool_result\":\"run_command\"", StringComparison.Ordinal) && m.Content.Contains("exit 7")), "a nonzero command exit is a completed step whose result starts with \"exit 7\"");
         }
         using var cancellation = new CancellationTokenSource();
         bool stopped = false;

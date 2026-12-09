@@ -33,7 +33,7 @@ static class HarnessRecoveryChecks
             },
             messages =>
             {
-                check(messages[0].Content.Contains("\"index.html\""), "the system inventory includes the file just written");
+                check(messages.Skip(1).Any(m => m.Content.Contains("Created index.html")), "the write result names the file just written (the system prompt stays frozen for the request)");
                 return Done();
             });
         await new CodeEngine(store, recovery, (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Create a small bear food store in HTML.", default);
@@ -45,7 +45,7 @@ static class HarnessRecoveryChecks
             _ => Tool("create_directory", new { path = outside }),
             messages =>
             {
-                check(messages[^1].Content.Contains("Use a relative workspace path") && !messages[^1].Content.Contains("already declined"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("Use a relative workspace path") && !CodeProtocol.LastSaved(messages)!.Content.Contains("already declined"),
                     "absolute path denial supplies recovery guidance instead of inventing a user decline");
                 // The project's own absolute path is now read as '.', so the second wrong attempt is another folder outside it.
                 return Tool("create_directory", new { path = Path.Combine(area, "another-project") });
@@ -70,13 +70,13 @@ static class HarnessRecoveryChecks
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Add an about page.", default);
         check(session.State == "Failed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
             !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory and an earlier run's files cannot satisfy Build completion");
-        check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with create_file"),
+        check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with write_file"),
             "creating the open project folder tells the model there is nothing to create and to write the files next");
         await new CodeEngine(store, new Actions(
             _ => Tool("create_directory", new { path = Path.GetFileName(project) }),
             messages =>
             {
-                check(messages[^1].Content.Contains("nothing to create"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("nothing to create"),
                     "naming the project folder as a directory is not redirected into a no-op create of '.'");
                 return Tool("create_directory", new { path = "." });
             },
@@ -96,7 +96,7 @@ static class HarnessRecoveryChecks
             _ => Tool("create_file", new { path = "about.html", content = "replacement" }),
             messages =>
             {
-                check(messages[^1].Content.Contains("already exists") && messages[^1].Content.Contains("read_file"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("already exists") && CodeProtocol.LastSaved(messages)!.Content.Contains("read_file"),
                     "duplicate create receipts explain how to continue without overwriting");
                 return Tool("create_file", new { path = "contact.html", content = "<h1>Contact</h1>" });
             },
@@ -123,8 +123,8 @@ static class HarnessRecoveryChecks
             _ => throw new CodeResponseException("Fixture reached its generation limit.", fragment),
             messages =>
             {
-                check(messages[^1].Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal) &&
-                    !messages[^1].Content.Contains("discarded-fragment") && messages[^1].Content.Contains("smaller complete file"),
+                check(CodeProtocol.LastSaved(messages)!.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal) &&
+                    !CodeProtocol.LastSaved(messages)!.Content.Contains("discarded-fragment") && CodeProtocol.LastSaved(messages)!.Content.Contains("smaller complete file"),
                     "response repair retains rejected bytes for inspection and sends concise correction guidance to the model");
                 return Tool("create_file", new { path = "recovered.html", content = "<h1>Recovered</h1>" });
             },
@@ -261,7 +261,7 @@ static class HarnessRecoveryChecks
         var finish = CodeProtocol.Parse("""{"version":1,"message":"","tool":{"name":"finish","arguments":{"summary":"The file contains one."}}}""");
         await new CodeEngine(store, new Actions(_ => readExisting, _ => Tool("open_file", new { path = "./first.txt" }), messages =>
         {
-            check(messages[0].AvailableTools is { } tools && !tools.Contains("read_file") && !tools.Contains("open_file") && messages[^1].Content.Contains("unchanged_since_activity"),
+            check(messages[0].StepTools is { } tools && !tools.Contains("read_file") && !tools.Contains("open_file") && messages[0].AvailableTools!.Contains("read_file") && CodeProtocol.LastSaved(messages)!.Content.Contains("unchanged_since_activity"),
                 "equivalent read and open calls on the same bytes share a recovery path and return a concise receipt");
             return finish;
         }), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Inspect first.txt.", default);
@@ -284,7 +284,7 @@ static class HarnessRecoveryChecks
 
     static void CheckRootReceipt(IReadOnlyList<CodeMessage> messages, string requested, Action<bool, string> check)
     {
-        using var envelope = JsonDocument.Parse(messages[^1].Content);
+        using var envelope = JsonDocument.Parse(CodeProtocol.LastSaved(messages)!.Content);
         var receipt = envelope.RootElement;
         check(receipt.GetProperty("state").GetString() == "Completed", $"list_files {requested} completed in the selected workspace");
         // The receipt carries the tool's JSON result as an object, so it is escaped once.

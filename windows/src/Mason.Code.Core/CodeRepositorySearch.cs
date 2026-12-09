@@ -10,11 +10,16 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
     const int MaxBytes=8*1024*1024;
     IEnumerator<(CodeSearchMatch? Match,bool Skipped)>? scan;
     string? cursor;
-    public CodeSearchPage Start(string query,string directory,CancellationToken ct)
+    /// <summary>Matches per page (harness-speed §3: 100, with search_next for the rest).</summary>
+    public const int PageMatches=100;
+    /// <summary>Searches a folder, or just one file when <paramref name="path"/> names a file; a glob narrows the files.</summary>
+    public CodeSearchPage Start(string query,string path,CancellationToken ct,string? glob=null)
     {
         if(string.IsNullOrWhiteSpace(query) || query.Length>200)throw new ArgumentException("Search for 1–200 literal characters.");
         Dispose();
-        scan=Scan(scope.Resolve(directory,true),query,ct).GetEnumerator();
+        var full=scope.Resolve(string.IsNullOrWhiteSpace(path)?".":path);
+        if(!File.Exists(full))full=scope.Resolve(string.IsNullOrWhiteSpace(path)?".":path,true);
+        scan=Scan(full,query,ct,glob).GetEnumerator();
         cursor=Guid.NewGuid().ToString("N");
         return Next(cursor,ct);
     }
@@ -23,7 +28,7 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
         if(scan==null || cursor!=token)throw new ArgumentException("This search cursor expired. Start a new search.");
         var matches=new List<CodeSearchMatch>();
         int files=0,skipped=0;
-        while(files<300 && matches.Count<60){
+        while(files<300 && matches.Count<PageMatches){
             ct.ThrowIfCancellationRequested();
             if(!scan.MoveNext()){Dispose();return new(matches,false,null,skipped);}
             var row=scan.Current;
@@ -34,6 +39,7 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
         return new(matches,true,cursor,skipped);
     }
     static string Clip(string line)=>line.Length<=400?line:line[..400]+" [line clipped]";
+    internal static string Text(string path)=>ReadText(path);
     static string ReadText(string path)
     {
         using var input=File.OpenRead(path);
@@ -50,8 +56,14 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
         var slice=lines.Skip(start-1).Take(count).Select((s,i)=>new{line=start+i,text=Clip(s)}).ToArray();
         return new{path,lines=slice,totalLines=lines.Length,nextLine=start-1+slice.Length<lines.Length?(int?)(start+slice.Length):null};
     }
-    IEnumerable<(CodeSearchMatch?,bool)> Scan(string root,string query,CancellationToken ct)
+    IEnumerable<(CodeSearchMatch?,bool)> Scan(string root,string query,CancellationToken ct,string? glob=null)
     {
+        if(File.Exists(root)){
+            string relative=scope.Relative(root);string? text=null;
+            try{text=ReadText(root);}catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or DecoderFallbackException){}
+            if(text!=null){using var reader=new StringReader(text);int number=0;while(reader.ReadLine() is {} line){number++;if(line.Contains(query,StringComparison.OrdinalIgnoreCase))yield return(new(relative,number,Clip(line)),false);}}
+            yield return(null,text==null);yield break;
+        }
         var directories=new Queue<string>();directories.Enqueue(root);
         while(directories.TryDequeue(out var directory)){
             ct.ThrowIfCancellationRequested();
@@ -63,6 +75,7 @@ internal sealed class CodeRepositorySearch(CodeWorkspace scope) : IDisposable
                 if(attrs.HasFlag(FileAttributes.ReparsePoint))continue;
                 if(attrs.HasFlag(FileAttributes.Directory)){directories.Enqueue(path);continue;}
                 string relative=scope.Relative(path);string? content=null;
+                if(!CodeGlob.Match(glob,relative))continue;
                 try{content=ReadText(scope.Resolve(relative));}
                 catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or DecoderFallbackException){}
                 if(content!=null){

@@ -263,7 +263,7 @@ internal static class ModelDownloadChecks
             switch (path)
             {
                 case "/v1/models": body = "{\"data\":[{\"id\":\"planning-test\"}]}"; break;
-                case "/props": body = JsonSerializer.Serialize(new { build_info = "test", chat_template = "macro flint_text <arg_key> tool_calls {% if enable_thinking %}<think></think>{% endif %}", default_generation_settings = new { n_ctx = 32768 } }); break;
+                case "/props": body = JsonSerializer.Serialize(new { build_info = "test", chat_template = "macro flint_text <arg_key> tool_calls {% if enable_thinking %}<think></think>{% endif %}", chat_template_caps = new { supports_tool_calls = true }, default_generation_settings = new { n_ctx = 32768 } }); break;
                 case "/apply-template": body = "{\"prompt\":\"Measured\"}"; break;
                 case "/tokenize": body = "{\"tokens\":[1,2,3,4]}"; break;
                 case "/v1/chat/completions":
@@ -327,7 +327,7 @@ internal static class ModelDownloadChecks
         }
         var planning = await Exercise(profile);
         var steps = planning.Requests.Where(r => r.Tools).ToArray(); var plans = planning.Requests.Where(r => !r.Tools).ToArray();
-        check(steps.Length == 2 && steps[0].Thinking == true && steps[0].Effort == null, "planning only: the first reply to your message thinks (enable_thinking: true), as on macOS and Linux");
+        check(steps.Length == 2 && steps[0].Thinking == false && steps[0].Effort == "none", "planning only: every coding step, the first one too, runs without thinking so the prompt cache holds (harness-speed §1, as on macOS)");
         check(steps[1].Thinking == false && steps[1].Effort == "none", "planning only: a step after a tool result asks for no thinking (enable_thinking: false)");
         check(plans.Length == 2 && plans.All(r => r.Thinking == true), "planning only: acceptance planning and its review ask for thinking (enable_thinking: true)");
         var usual = await Exercise(profile with { PlanningOnlyThinking = false });

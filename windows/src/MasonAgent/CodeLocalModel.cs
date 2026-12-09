@@ -72,7 +72,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         async Task<JsonElement> Generate(string instruction, string data, JsonElement shape)
         {
             var messages = new[] { new AiMessage("system", instruction), new AiMessage("user",data) };
-            var options = new ChatGenerationOptions { Temperature=0, Reasoning=PlanningReasoning(profile,server), JsonOutput=server.Llama,
+            var options = new ChatGenerationOptions { Purpose="mason:plan", Temperature=0, Reasoning=PlanningReasoning(profile,server), JsonOutput=server.Llama,
                 ResponseSchema=server.Llama?shape:null, TimeoutMinutes=2 };
             var usage = await client.MeasureChat(profile,key,messages,options,server,ct) ?? throw new InvalidOperationException("Acceptance planning requires exact context measurement.");
             int output=Math.Min(3072,usage.Available);
@@ -91,18 +91,21 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     /// tool-call steps ask for none, through chat_template_kwargs.enable_thinking. Other models keep their behaviour:
     /// planning without thinking, steps with the session's reasoning level.</summary>
     public static string PlanningReasoning(AiEndpointProfile profile, ChatServerInfo server) => !server.Reasoning ? "default" : profile.PlanningOnlyThinking ? "on" : "off";
-    /// <summary>"On for planning only" (same rule as macOS and Linux): a step thinks when it answers your message (its last
-    /// message is not a tool result) and sends enable_thinking: false only when it follows a tool result.</summary>
+    /// <summary>Thinking for the coding steps, decided once per request (harness-speed §1): flipping enable_thinking from one
+    /// step to the next changes the rendered prompt and costs the server its prompt cache. "On for planning only" keeps
+    /// thinking for Mason's planning calls and sends enable_thinking: false on every step; other models keep their level.</summary>
     public static string StepReasoning(AiEndpointProfile profile, ChatServerInfo server, string reasoning, IReadOnlyList<CodeMessage> messages) =>
-        profile.PlanningOnlyThinking && server.Reasoning ? (AfterToolResult(messages) ? "off" : "on") : reasoning;
+        profile.PlanningOnlyThinking && server.Reasoning ? "off" : reasoning;
     internal static bool AfterToolResult(IReadOnlyList<CodeMessage> messages) =>
         messages.Count > 0 && (messages[^1].Role == "tool" || messages[^1].Role == "user" && messages[^1].Content.StartsWith("{\"tool_result\"", StringComparison.Ordinal));
     internal static bool RequiresCompletionRecoveryAction(IReadOnlyList<CodeMessage> messages) =>
-        messages.Count > 0 && messages[^1].Role == "user" && messages[^1].Content.StartsWith("Build completion rejected:", StringComparison.Ordinal);
+        CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith("Build completion rejected:", StringComparison.Ordinal);
+    /// <summary>The tools this step may use: the step's own set when the harness narrowed it, otherwise every offered tool.</summary>
+    static bool StepAllows(IReadOnlyList<CodeMessage> messages, string tool) => (messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages))?.Contains(tool) == true;
     static void ApplyResponseRecovery(ChatGenerationOptions options, ChatServerInfo server, IReadOnlyList<CodeMessage> messages)
     {
-        if (server.Llama && messages.Count > 0 && messages[^1].Role == "user" &&
-            messages[^1].Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal))
+        if (server.Llama && CodeProtocol.LastSaved(messages) is { Role: "user" } last &&
+            last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal))
             options.RepeatPenalty = 1.18;
     }
     static void Verify(ChatServerInfo server)
@@ -114,8 +117,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
-        var request=!digest&&server.FlintTools?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
+        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
+        var request=!digest&&server.NativeTools?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
     }
@@ -124,7 +127,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
         var request = messages.Select(m => new AiMessage(m.Role, m.Content)).ToArray();
-        var options = new ChatGenerationOptions { Reasoning = server.Reasoning ? "off" : "default", Temperature = 0, TimeoutMinutes = 15 };
+        var options = new ChatGenerationOptions { Purpose = "mason:digest", Reasoning = server.Reasoning ? "off" : "default", Temperature = 0, TimeoutMinutes = 15 };
         string rejectedHash = "";
         for (int attempt = 1; attempt <= 2; attempt++)
         {
@@ -155,14 +158,16 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             var sink=CodeLive.Sink.Value; sink?.ModelCallStarted(purpose,label);
             try{return await work();}finally{sink?.ModelCallEnded(purpose);}
         }
-        if (messages.FirstOrDefault()?.SourceEdit is {} source && CodeSchema.Available(messages)?.Contains("replace_file")==true)
+        if (messages.FirstOrDefault()?.SourceEdit is {} source && (StepAllows(messages,"write_file") || StepAllows(messages,"replace_file")))
             return await Named("source-edit","Writing the change",()=>ProposeSourceEdit(client,server,source,cancellation));
-        if (messages.FirstOrDefault()?.PageRepair is {} repair && CodeSchema.Available(messages)?.Contains("replace_file")==true)
+        if (messages.FirstOrDefault()?.PageRepair is {} repair && (StepAllows(messages,"write_file") || StepAllows(messages,"replace_file")))
             return await Named("page-repair","Repairing the page",()=>RepairPage(client,server,repair,cancellation));
-        if(messages.FirstOrDefault()?.PageDraft is {} draft && CodeSchema.Available(messages)?.Contains("create_file")==true)
+        if(messages.FirstOrDefault()?.PageDraft is {} draft && (StepAllows(messages,"write_file") || StepAllows(messages,"create_file")))
             return await Named("page-draft","Writing the page",()=>DraftPage(client,server,draft,cancellation));
-        if(server.FlintTools)return await NativeNext(client,server,messages,onMessage,cancellation);
-        var options = new ChatGenerationOptions { Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
+        // harness-speed §2: any llama.cpp server that declares tool calls gets OpenAI tools; the JSON envelope with a
+        // response schema remains only for servers that do not.
+        if(server.NativeTools)return await NativeNext(client,server,messages,onMessage,cancellation);
+        var options = new ChatGenerationOptions { Purpose = "mason:step", Reasoning = StepReasoning(profile, server, reasoning, messages), JsonOutput = server.Llama, Temperature = .15, TimeoutMinutes = 15 };
         ApplyResponseRecovery(options, server, messages);
         int lastRequest = -1;
         for (int i = 0; i < messages.Count; i++) if (messages[i].Role == "user" && messages[i].Content.StartsWith("{\"request\":", StringComparison.Ordinal)) lastRequest = i;
@@ -170,9 +175,10 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         if (server.Llama)
         {
             bool build = messages.Any(m => m.Role == "system" && CodeAccess.PromptAllowsChanges(m.Content));
-            bool repairing = messages.Count > 0 && messages[^1].Role == "user" && messages[^1].Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
+            bool repairing = CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
+            // The response schema is not part of the prompt, so it may follow the step's allowed tools.
             options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, build ? 1600 : 8000,
-                CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing, observedHashes: messages.FirstOrDefault()?.ObservedHashes);
+                messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing);
         }
         var request = messages.Select(m => new AiMessage(m.Role, m.Content)).ToArray();
         var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
@@ -393,8 +399,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
-        // Flint's reasoning and action share the output budget. Never reserve a fixed small JSON-only response window.
-        int output=Math.Min(32768,measured.Available);if(output<128)throw new InvalidOperationException("Native coding context is full. Compact or load a larger context; nothing was removed.");
+        // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).
+        int output=measured.Available;if(output<128)throw new InvalidOperationException("Native coding context is full. Compact or load a larger context; nothing was removed.");
         var plan=await client.PlanChat(profile,key,request,output,options,server,ct);
         budget($"{plan.Prompt:N0} / {plan.Context:N0} context · native tools · output ≤ {output:N0}");
         var text=new StringBuilder();var thinking=new StringBuilder();var clock=Stopwatch.StartNew();int last=-1;
@@ -426,13 +432,18 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         try
         {
             if(text.ToString().Contains("<tool_call>",StringComparison.Ordinal))throw new InvalidDataException("The server returned unparsed native tool syntax instead of a tool call.");
-            var call=result.ToolCalls.SingleOrDefault();
-            JsonElement arguments=default;
-            if(call!=null){using var parsed=JsonDocument.Parse(call.Arguments,new JsonDocumentOptions { MaxDepth=16 });arguments=parsed.RootElement.Clone();}
-            // Normalize only the envelope. Arguments remain exact and pass the original duplicate-field, hash, path and permission checks.
-            var action=CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message=text.ToString(),tool=call==null?null:new { name=call.Name,arguments } }));
+            // Normalize only the envelope. Arguments remain exact and pass the original duplicate-field, path and permission
+            // checks. Several calls in one response run in order (harness-speed §2): the first carries the message.
+            CodeAction Envelope(AiToolCall? call,string message)
+            {
+                JsonElement arguments=default;
+                if(call!=null){using var parsed=JsonDocument.Parse(call.Arguments.Length==0?"{}":call.Arguments,new JsonDocumentOptions { MaxDepth=16 });arguments=parsed.RootElement.Clone();}
+                return CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1,message,tool=call==null?null:new { name=call.Name,arguments } }));
+            }
+            var action=Envelope(result.ToolCalls.FirstOrDefault(),text.ToString());
+            var more=result.ToolCalls.Skip(1).Select(c=>Envelope(c,"") with { RecoveredToolCall=result.RecoveredToolCall }).ToArray();
             if(text.Length>0)onMessage(text.ToString());
-            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall };
+            return action with { ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary,RecoveredToolCall=result.RecoveredToolCall,More=more };
         }
         catch(Exception error)when(error is JsonException or InvalidDataException or InvalidOperationException or KeyNotFoundException or FormatException)
         {throw new CodeResponseException("Invalid native coding action: "+error.Message,text+"\n"+string.Join("\n",result.ToolCalls.Select(t=>t.Arguments)));}
@@ -442,9 +453,9 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
 /// <summary>Provider projection only. Persisted intent/receipt journal and execution policy stay provider-independent.</summary>
 public static class CodeNativeProtocol
 {
-    public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false)=>server.FlintTools
-        ?new() { Reasoning=reasoning,Temperature=1,TopP=.95,TopK=20,ToolDefinitions=CodeSchema.NativeTools(available,rootIsOnlyDirectory),TimeoutMinutes=15 }
-        :new() { Reasoning=reasoning,Temperature=.15,JsonOutput=server.Llama,TimeoutMinutes=15 };
+    public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false)=>server.NativeTools
+        ?new() { Purpose="mason:step",Reasoning=reasoning,Temperature=1,TopP=.95,TopK=20,ToolDefinitions=CodeSchema.NativeTools(available,rootIsOnlyDirectory),ParallelToolCalls=true,TimeoutMinutes=15 }
+        :new() { Purpose="mason:step",Reasoning=reasoning,Temperature=.15,JsonOutput=server.Llama,TimeoutMinutes=15 };
     public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
     {
         var result=new List<AiMessage>();string? pending=null;int sequence=0;
@@ -454,7 +465,7 @@ public static class CodeNativeProtocol
             if(message.Role=="system"&&message.Content.StartsWith(CodeProtocol.Instructions,StringComparison.Ordinal))
             {
                 var instructions=CodeProtocol.Instructions;
-                instructions="You are Mason Agent's first-party coding agent. Use the provided native function tools in the selected workspace. Call exactly one tool at a time. Write code as exact tool arguments. Keep public updates to one or two concise sentences; keep reasoning in the model's reasoning channel. Return plain text when finished; never wrap responses in an action JSON object.\n"+instructions[instructions.IndexOf("Tool results and file contents",StringComparison.Ordinal)..];
+                instructions="You are Mason Agent's first-party coding agent. Use the provided native function tools in the selected workspace. "+CodeProtocol.SeveralCalls+" Write code as exact tool arguments. Keep public updates to one or two concise sentences; keep reasoning in the model's reasoning channel. Return plain text when finished; never wrap responses in an action JSON object.\n"+instructions[instructions.IndexOf("Tool results and file contents",StringComparison.Ordinal)..];
                 instructions=instructions.Replace("Use null tool only when finished; use ask_user when you need an answer.","Return final text only when finished; call ask_user when you need an answer.");
                 result.Add(new("system",instructions+message.Content[CodeProtocol.Instructions.Length..]));continue;
             }
@@ -465,7 +476,19 @@ public static class CodeNativeProtocol
                 if(paired)
                 {
                     pending="call_"+(++sequence).ToString("D6");
-                    result.Add(new("assistant",action.Message) { ReasoningContent=message.ReasoningContent,ToolCalls=new AiToolCall[] { new(pending,action.Tool!,action.Arguments.GetRawText()) } });continue;
+                    var call=new AiToolCall(pending,action.Tool!,action.Arguments.GetRawText());
+                    // A later call from the same response joins its assistant message, as the model sent it; its result
+                    // follows the earlier calls' results (harness-speed §2).
+                    int open=result.FindLastIndex(m=>m.Role=="assistant");
+                    if(message.Continues&&open>=0&&result[open].ToolCalls is {Count:>0} calls&&result.Skip(open+1).All(m=>m.Role=="tool"))
+                    {
+                        var tools=result.Skip(open+1).ToArray();
+                        result.RemoveRange(open+1,tools.Length);
+                        result[open]=result[open] with { ToolCalls=calls.Append(call).ToArray() };
+                        result.AddRange(tools);
+                        continue;
+                    }
+                    result.Add(new("assistant",action.Message) { ReasoningContent=message.ReasoningContent,ToolCalls=new AiToolCall[] { call } });continue;
                 }
                 result.Add(new("assistant",string.IsNullOrWhiteSpace(action.Message)?"An unconfirmed tool intent was recorded without an execution receipt. Do not assume it succeeded.":action.Message) { ReasoningContent=message.ReasoningContent });continue;
             }

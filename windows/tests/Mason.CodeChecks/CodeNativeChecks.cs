@@ -7,7 +7,7 @@ using Mason.Code;
 static class CodeNativeChecks
 {
     internal static readonly HashSet<string> PublicTools = new(StringComparer.Ordinal) {
-        "list_files","search_text","navigate_code","read_file","open_file","create_directory","edit_file","apply_edits",
+        "list_files","search_files","write_file","search_text","navigate_code","read_file","open_file","create_directory","edit_file","apply_edits",
         "create_file","replace_file","run_command","run_shell","open_preview","verify_acceptance","ask_user","request_access","enable_tools",
         "inspect_symbol","computer_use","desktop_observe","desktop_act","start_job","poll_job","stop_job","run_workflow",
         "repository_map","start_terminal","terminal_input","terminal_status","terminal_stop","mcp_resources","mcp_read","read_documentation",
@@ -48,7 +48,7 @@ static class CodeNativeChecks
         var action=await adapter.Next(messages,_=>{},default);
         check(action.Tool=="create_file"&&action.Arguments.GetProperty("content").GetString()==source,"native streamed arguments preserve quotes, backslashes, Unicode and source newlines exactly");
         check(action.ReasoningContent=="Inspecting the real receipt.","Flint reasoning is retained separately from public text");
-        check(handler.MeasuredWithTools&&handler.GenerationWithTools,"native token measurement and generation share tools, messages and publisher sampling settings without the JSON action grammar");
+        check(handler.MeasuredWithTools&&handler.GenerationWithTools,"native token measurement and generation share tools, messages and publisher sampling settings without the JSON action grammar, with several calls per response allowed");
         var argumentProgress=new List<int>();using(var stream=new MemoryStream(Encoding.UTF8.GetBytes(chunks)))await LocalAiClient.ReadChatStream(stream,_=>{},default,allowToolCalls:true,onToolArguments:argumentProgress.Add);
         check(argumentProgress.Count==2&&argumentProgress[^1]==arguments.Length,"native argument streaming reports received characters while the uncommitted action remains unexecutable");
         var intent=new CodeMessage("assistant",JsonSerializer.Serialize(new {version=1,message="Creating the file.",tool=new{name="create_file",arguments=new{path="example.js",content=source}}})) {ReasoningContent=action.ReasoningContent};
@@ -116,14 +116,14 @@ static class CodeNativeChecks
                 using var json=JsonDocument.Parse(await request.Content.ReadAsStringAsync(ct));var value=json.RootElement;
                 if(path is "/apply-template" or "/v1/chat/completions")
                 {
-                    bool valid=PublicTools.SetEquals(value.GetProperty("tools").EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&value.GetProperty("temperature").GetDouble()==1&&value.GetProperty("top_p").GetDouble()==.95&&value.GetProperty("top_k").GetInt32()==20&&!value.GetProperty("parallel_tool_calls").GetBoolean();
+                    bool valid=PublicTools.SetEquals(value.GetProperty("tools").EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&value.GetProperty("temperature").GetDouble()==1&&value.GetProperty("top_p").GetDouble()==.95&&value.GetProperty("top_k").GetInt32()==20&&value.GetProperty("parallel_tool_calls").GetBoolean();
                     if(path=="/apply-template")MeasuredWithTools=valid;else GenerationWithTools=valid;
                 }
             }
             switch(path)
             {
                 case "/v1/models":body="{\"data\":[{\"id\":\"native-test\"}]}";break;
-                case "/props":body=JsonSerializer.Serialize(new{build_info="test",chat_template="macro flint_text <arg_key> tool_calls <think></think>",default_generation_settings=new{n_ctx=32768}});break;
+                case "/props":body=JsonSerializer.Serialize(new{build_info="test",chat_template="macro flint_text <arg_key> tool_calls <think></think>",chat_template_caps=new{supports_tool_calls=true},default_generation_settings=new{n_ctx=32768}});break;
                 case "/apply-template":body="{\"prompt\":\"Measured native history\"}";break;
                 case "/tokenize":body="{\"tokens\":[1,2,3,4]}";break;
                 case "/v1/chat/completions":body=response;media="text/event-stream";break;

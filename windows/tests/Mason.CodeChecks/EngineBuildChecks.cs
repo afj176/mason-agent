@@ -83,8 +83,8 @@ static class EngineBuildChecks
         check(Error(() => scope.Edit("app.js", new string('0', 64), "let b", "let c", (_, _) => { })).Contains("current sha256 is " + app.Sha256, StringComparison.Ordinal),
             "a stale hash message includes the file's current sha256");
         File.WriteAllBytes(Path.Combine(project, "huge.txt"), Encoding.UTF8.GetBytes(new string('a', CodeWorkspace.FileLimit + 10)));
-        check(Error(() => scope.Read("huge.txt")).Contains("read_lines start=1 count=200", StringComparison.Ordinal) && !Error(() => scope.Read("huge.txt")).Contains("editor", StringComparison.Ordinal),
-            "a file too large to read whole points at read_lines with the real next line");
+        check(Error(() => scope.Read("huge.txt")).Contains("read_file offset=1 limit=200", StringComparison.Ordinal) && !Error(() => scope.Read("huge.txt")).Contains("editor", StringComparison.Ordinal),
+            "a file too large to read whole points at read_file offset and limit");
         File.Delete(Path.Combine(project, "huge.txt"));
         var receiptPlan = new CodeAcceptancePlan
         {
@@ -136,15 +136,15 @@ static class EngineBuildChecks
               session.Caught.Any(c => c.Kind == CodeCaught.PathFix && c.Detail.StartsWith("Rejected", StringComparison.Ordinal)),
             "a corrected path and a rejected path are both recorded as path");
         check(session.State == "Stopped" && session.Ending?.Code == CodeRunEnding.ModelLoop, "the loop still stops the run");
-        var readReceipt = session.Messages.First(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":\"read_file\"", StringComparison.Ordinal) && m.Content.Contains("n.txt"));
+        var readReceipt = session.Messages.First(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":\"read_file\"", StringComparison.Ordinal) && m.Content.Contains("line one"));
         using (var envelope = JsonDocument.Parse(readReceipt.Content))
         {
             var result = envelope.RootElement.GetProperty("result");
-            check(result.ValueKind == JsonValueKind.Object && result.GetProperty("Content").GetString() == noteText,
-                "a read_file receipt carries the result as a JSON object with the exact text");
-            check(readReceipt.Content.Contains("<b>\\\"x\\\"</b>\\nline two", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\u003C", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\\\n", StringComparison.Ordinal),
+            check(result.ValueKind == JsonValueKind.String && result.GetString()!.StartsWith("1\t" + noteText.Replace("\n", "\n2\t"), StringComparison.Ordinal),
+                "a read_file receipt carries the exact text as numbered lines");
+            check(readReceipt.Content.Contains("<b>\\\"x\\\"</b>\\n2\\tline two", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\u003C", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\\\n", StringComparison.Ordinal),
                 "file text in a receipt is escaped once, with < and line breaks as the model would write them");
-            var instructions = result.GetProperty("instructions").GetString()!;
+            var instructions = result.GetString()!;
             check(instructions.Contains("Notes rule.") && !instructions.Contains("Root rule."), "read_file attaches nested AGENTS.md only; the root one is already in the system prompt");
         }
         check(session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("<!doctype html>\\\\n<html>", StringComparison.Ordinal)),

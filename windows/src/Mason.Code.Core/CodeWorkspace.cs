@@ -131,7 +131,7 @@ public sealed class CodeWorkspace
             { throw new FileNotFoundException($"Workspace file {JsonSerializer.Serialize(Relative(full))} was not found. Consult the workspace inventory for its relative path.", relative, error); }
         }
         using var input = Open();
-        if (input.Length > FileLimit) throw new InvalidDataException($"{Relative(full)} is larger than 128 KiB, so read_file cannot return it whole. Read it in parts with read_lines start=1 count=200.");
+        if (input.Length > FileLimit) throw new InvalidDataException($"{Relative(full)} is larger than 128 KiB, so read_file cannot return it whole. Read it in parts with read_file offset=1 limit=200.");
         using var buffer = new MemoryStream(); input.CopyTo(buffer); var bytes = buffer.ToArray();
         if (bytes.Length > FileLimit || bytes.Contains((byte)0)) throw new InvalidDataException("File is too large or is binary.");
         var bom = bytes.AsSpan().StartsWith(new byte[] { 239, 187, 191 });
@@ -140,7 +140,7 @@ public sealed class CodeWorkspace
     public CodeFiles Files(string relative = ".", int limit = 200) => ListFiles(relative,limit,null);
     internal CodeFiles VerificationFiles() => ListFiles(".",1000, new HashSet<string>(StringComparer.OrdinalIgnoreCase){
         ".py",".html",".htm",".js",".css",".mjs",".json",".sql",".svg",".png",".jpg",".jpeg",".webp",".gif",".ico",".woff",".woff2",".txt",".csv",".md"});
-    CodeFiles ListFiles(string relative,int limit,HashSet<string>? extensions)
+    CodeFiles ListFiles(string relative,int limit,HashSet<string>? extensions,string? glob=null)
     {
         if (limit is < 1 or > 1000) throw new ArgumentException("List between 1 and 1,000 files.");
         var files = new List<string>(); var queue = new Queue<(string Path, int Depth)>(); queue.Enqueue((Resolve(relative, true), 0));
@@ -162,15 +162,16 @@ public sealed class CodeWorkspace
                     continue;
                 }
                 if(extensions!=null && !extensions.Contains(Path.GetExtension(path))) continue;
+                if(glob!=null && !CodeGlob.Match(glob,Relative(path))) continue;
                 if (files.Count == limit) return new(files.ToArray(), true);
                 files.Add(Relative(path));
             }
         }
         return new(files.ToArray(), clippedDepth) { RootIsOnlyDirectory = relative == "." && !hasDirectory };
     }
-    internal object ListForAgent(string relative, int limit)
+    internal object ListForAgent(string relative, int limit, string? glob = null)
     {
-        try { return Files(relative, limit); }
+        try { return ListFiles(relative, limit, null, string.IsNullOrWhiteSpace(glob) ? null : glob); }
         catch (CodeWorkspaceDirectoryException) when (IsMalformedRoot(relative) && !File.Exists(Resolve(relative)))
         {
             var root = Files(".", limit);

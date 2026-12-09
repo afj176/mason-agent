@@ -123,6 +123,13 @@ public static partial class CodeBackground
     // ---- the worker's session and the session list -----------------------------------------------------------
 
     static readonly JsonSerializerOptions Read = new() { PropertyNameCaseInsensitive = false };
+    /// <summary>The journal's write time and length when Sync last copied it, per background session.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTime, long)> seen = new();
+    static (DateTime, long)? Stamp(LocalTasks tasks, Guid session, Guid id)
+    {
+        try { var file = new FileInfo(Path.Combine(tasks.Journal(id), "code-sessions", session.ToString("N") + ".json")); return file.Exists ? (file.LastWriteTimeUtc, file.Length) : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
 
     /// <summary>The worker's session as its journal has it now, or null while it cannot be read.</summary>
     public static CodeSession? Journal(LocalTasks tasks, Guid id, LocalTaskStatus? status = null)
@@ -165,6 +172,10 @@ public static partial class CodeBackground
                 if (status.Session is not { } sessionId) continue;
                 var mine = store.Sessions.FirstOrDefault(s => s.Id == sessionId);
                 if (mine?.BackgroundSettled == true) continue;
+                // harness-speed §9: a running worker whose journal file has not changed since the last copy is skipped
+                // without reading it (the file's write time and length, not its contents).
+                var stamp = Stamp(tasks, sessionId, id);
+                if (mine != null && status.Active && stamp != null && seen.TryGetValue(sessionId, out var last) && last == stamp) continue;
                 var journal = Journal(tasks, id, status);
                 if (journal == null) continue;
                 if (mine == null)
@@ -193,6 +204,7 @@ public static partial class CodeBackground
                 }
                 store.Save(mine);
                 touched.Add(mine);
+                if (stamp != null) seen[sessionId] = stamp.Value;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { }
         }

@@ -71,7 +71,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         }catch(OperationCanceledException)when(stop&&!ct.IsCancellationRequested){if(unverified.GetValueOrDefault(job.Key)=="Outcome pending")unverified.Remove(job.Key);return new(JsonSerializer.Serialize(new{id,state="Stopped"}));}
     }
     public bool NeedsCollection=>jobs.Values.Any(j=>!j.Collected);
-    public CodeRepositoryMap Map { get; } = new(scope);
+    public CodeRepositoryMap Map { get; } = CodeRepositoryMap.For(scope);
     public CodeRepositorySearch Search {get;}=new(scope);
     public int WorkerCalls {get;set;}
     public HashSet<string> Enabled {get;}=new(StringComparer.Ordinal);

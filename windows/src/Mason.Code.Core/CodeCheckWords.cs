@@ -408,8 +408,8 @@ public static class CodeCheckWords
         }
         var done = items.Where(a => a.State == "Completed").ToArray();
         HashSet<string> Paths(params string[] tools) => done.Where(a => tools.Contains(a.Tool)).Select((a, i) => PathOf(a) ?? "\0" + a.Id).ToHashSet();
-        var created = Paths("create_file");
-        var changed = Paths("edit_file", "apply_edits", "replace_file"); changed.ExceptWith(created);
+        var created = Paths("create_file"); created.UnionWith(done.Where(a => a.Tool == "write_file" && a.Result.StartsWith("Created ", StringComparison.Ordinal)).Select(a => PathOf(a) ?? "\0" + a.Id));
+        var changed = Paths("edit_file", "apply_edits", "replace_file", "write_file"); changed.ExceptWith(created);
         var read = Paths("read_file", "open_file");
         int commands = done.Count(a => a.Tool is "run_command" or "run_shell");
         bool browser = done.Any(a => a.Tool is "check_page" or "browser_load" or "visual_check" || a.Tool.StartsWith("browser_", StringComparison.Ordinal));

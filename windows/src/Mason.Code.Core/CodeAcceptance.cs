@@ -107,7 +107,7 @@ public interface ICodeAcceptancePlanner
 }
 public static class CodeAcceptance
 {
-    public static bool IsContinuation(string input) => Regex.IsMatch(input.Trim(), @"^(?:(?:please|yes)[ ,]+)?(?:continue|resume|retry|try again|keep going|go on)(?:[ .!]| please)*$", RegexOptions.IgnoreCase);
+    public static bool IsContinuation(string input) => Regex.IsMatch(input.Trim(), @"^(?:(?:please|yes)[ ,]+)?(?:continue|resume|retry|try again|keep going|go on)(?: from where (?:you|we|i) (?:paused|stopped|left off))?(?:[ .!]| please)*$", RegexOptions.IgnoreCase);
 
     public static string SubstantiveRequest(IEnumerable<CodeMessage> history)
     {

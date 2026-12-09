@@ -32,7 +32,7 @@ internal static class LiveRunChecks
             switch (path)
             {
                 case "/v1/models": return Ok(Json(new { data = new[] { new { id = "live-test" } } }));
-                case "/props": return Ok(Json(new { build_info = "test", chat_template = native ? "macro flint_text <arg_key> tool_calls {% if enable_thinking %}<think></think>{% endif %}" : "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think></think>{% endif %}", default_generation_settings = new { n_ctx = 32768 } }));
+                case "/props": return Ok(Json(new { build_info = "test", chat_template = native ? "macro flint_text <arg_key> tool_calls {% if enable_thinking %}<think></think>{% endif %}" : "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking %}<think></think>{% endif %}", chat_template_caps = new { supports_tool_calls = native }, default_generation_settings = new { n_ctx = 32768 } }));
                 case "/apply-template": return Ok("{\"prompt\":\"Measured\"}");
                 case "/tokenize": return Ok("{\"tokens\":[1,2,3,4]}");
                 case "/v1/chat/completions":
