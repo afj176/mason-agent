@@ -208,10 +208,22 @@ final class AppModel: ObservableObject {
 
     init() {
         do {
-            let opened = try SessionStore()
+            // The index opens the window at once with the newest session; the rest are read off the main actor
+            // (harness-speed.md §9). Sessions changed meanwhile win over what the background read returns.
+            let opened = try SessionStore(lazily: true)
             store = opened
-            sessions = opened.sessions
-            selection = sessions.first?.id
+            if let newest = opened.summaries.first, let shown = opened.session(newest.id) {
+                sessions = [shown]
+                selection = shown.id
+            }
+            Task { @MainActor [weak self] in
+                let all = await Task.detached(priority: .userInitiated) { opened.sessions }.value
+                guard let self else { return }
+                let current = Dictionary(self.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let read = Set(all.map(\.id))
+                self.sessions = self.sessions.filter { !read.contains($0.id) } + all.map { current[$0.id] ?? $0 }
+                if self.selection == nil { self.selection = self.sessions.first?.id }
+            }
         } catch {
             notice = "Mason could not open its data folder: \(describe(error))"
         }
