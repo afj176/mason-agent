@@ -1,4 +1,5 @@
-# Builds the Windows app and command line and runs the scripted coding checks on a pull request, before the merge.
+# Builds the Windows app and command line and runs the scripted coding checks on a pull request, before the merge
+# (all but the ones that start sandboxed programs, which need a real PC).
 # A release (release.yml) only builds and packages, so a failing check stops a pull request, never a release.
 name: Windows
 
@@ -70,6 +71,10 @@ jobs:
       - name: Build the command line
         shell: pwsh
         run: dotnet build windows/src/Mason.Cli/Mason.Cli.csproj -c Release -nologo
+      # Without the checks that start sandboxed programs: the runner is a service under an elevated administrator, which
+      # no user's PC is. Those run on a real PC with windows/scripts/Run-Checks.ps1.
       - name: Coding checks
         shell: pwsh
+        env:
+          MASON_SKIP_SANDBOX_CHECKS: '1'
         run: ./windows/scripts/Run-Checks.ps1

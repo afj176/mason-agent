@@ -290,6 +290,8 @@ static class TestProofChecks
             path, content, expected_sha256 = CodeProtocol.Hash(System.Text.Encoding.UTF8.GetBytes(File.ReadAllText(Path.Combine(project, path))))
         });
 
+        // The proof in Auto runs sandboxed programs; see MASON_SKIP_SANDBOX_CHECKS in Program.cs.
+        if (Environment.GetEnvironmentVariable("MASON_SKIP_SANDBOX_CHECKS") == "1") { Console.WriteLine("NOTE the proof in the Auto sandbox was skipped (MASON_SKIP_SANDBOX_CHECKS=1)"); return; }
         var fixing = store.New(project); fixing.Mode = "build"; fixing.Permission = CodePermission.Auto;
         await new CodeEngine(store, new Steps([
             _ => Replace("calc.py", "def total(xs):\n    return sum(xs)\n"),

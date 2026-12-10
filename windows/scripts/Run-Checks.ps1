@@ -1,5 +1,6 @@
 # Runs the scripted coding checks: the full suite, then the extension, modern and checkout suites. No model is needed.
-# The Windows pull-request workflow runs this before a merge; a release only builds and packages (Publish.ps1).
+# The Windows pull-request workflow runs this before a merge, without the sandbox checks (MASON_SKIP_SANDBOX_CHECKS=1):
+# run it on a PC, where they all run, before a release. A release only builds and packages (Publish.ps1).
 $ErrorActionPreference='Stop'
 $appRoot=Split-Path $PSScriptRoot -Parent
 & (Join-Path $PSScriptRoot 'Prepare-LanguageTools.ps1')
