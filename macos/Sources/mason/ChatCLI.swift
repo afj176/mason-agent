@@ -180,6 +180,12 @@ final class ChatCLI {
             } else if !words.isEmpty { throw MasonError("Use /tools, or /tools on|off web|skills|mcp.") }
             showTools()
         case "/model": try await chooseModel(rest)
+        case "/search":
+            // The same choice as the coding mason and the apps; the test search runs in place, Ctrl+C stops it.
+            try await SearchCLI.run(rest, home: home) { label, work in
+                Term.line(Term.paint(Term.dim, "  " + label + "…"))
+                return await work()
+            }
         default:
             Term.line(Term.paint(Term.yellow, "  Unknown command \(name).") + Term.paint(Term.dim, " /help lists them."))
         }
@@ -196,6 +202,9 @@ final class ChatCLI {
             ("/tools", "This chat's tools: web, skills and MCP, each on or off"),
             ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
             ("/model [number]", "List running model servers, or switch to one"),
+            ("/search", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
+            ("/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the search provider; Brave and Tavily ask for the key"),
+            ("/search test [query]", "Run one search with the chosen provider"),
             ("/help", "This list"),
             ("/exit", "Leave"),
         ]

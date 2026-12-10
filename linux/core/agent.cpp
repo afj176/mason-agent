@@ -2083,7 +2083,7 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
                                                                       "Mason reads pages from " + host + " over HTTPS for this request: a GET with no cookies or passwords. Always Allow keeps " + host + " for this project.", host});
             session.state = "Running";
             return answer;
-        }, web_resolve_, web_fetch_);
+        }, web_resolve_, web_fetch_, store_.home());
     }
     const auto text = [&](const char* key) { return arguments.contains(key) && arguments[key].is_string() ? arguments[key].get<std::string>() : std::string(); };
     const std::string url = text("url"), query = text("query");

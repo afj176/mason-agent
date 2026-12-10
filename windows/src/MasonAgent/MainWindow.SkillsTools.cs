@@ -140,12 +140,19 @@ public sealed partial class MainWindow
         return host;
     }
     /// <summary>One tool call in a chat answer: what it was for and how it ended, as a compact step.</summary>
-    static FrameworkElement ChatStepRow(ChatToolStep step)
+    static FrameworkElement ChatStepRow(ChatToolStep step, Action? searchSettings = null)
     {
         var mark = Glyph(step.Failed ? "\uE7BA" : "\uE73E", 12); mark.Opacity = .8;
         var label = new TextBlock { Text = step.Label, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
         var row = Row(mark, label); row.Spacing = 6;
         AutomationProperties.SetName(row, (step.Failed ? "Step failed: " : "Step: ") + step.Label);
+        // search-providers.md §4: a failed search says why and links to where it is changed.
+        if (searchSettings != null && step.Tool == "web_search" && step.Failed && step.Outcome.Contains(CodeWebSearchSettings.Place, StringComparison.Ordinal))
+        {
+            var link = new HyperlinkButton { Content = "Search settings", FontSize = 12, Padding = new Thickness(0), MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
+            link.Click += (_, _) => searchSettings();
+            row.Children.Add(link);
+        }
         return row;
     }
 

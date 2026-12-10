@@ -16,6 +16,7 @@ const std::vector<std::pair<std::string, std::string>>& commands() {
         {"/remote", "Model servers on other computers of your network"},
         {"/policy", "This project's limits on tools, workflows and hooks"},
         {"/network", "Whether sandboxed commands may ask for a host"},
+        {"/search", "Where web_search sends searches"},
         {"/sandbox", "Writable folders, hidden paths and Local servers for this project"},
         {"/bundle", "Skills and documentation installed for every project"},
         {"/schedule", "Requests that run on a schedule"},

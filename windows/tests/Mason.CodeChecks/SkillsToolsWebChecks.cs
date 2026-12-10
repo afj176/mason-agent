@@ -268,7 +268,7 @@ internal static class SkillsToolsWebChecks
         check(parsed.Count == 2 && parsed[0] == new CodeWeb.Result("Learn Rust", "https://www.rust-lang.org/learn?x=1&y=2", "Get started with Rust & Cargo.") && parsed[1].Url == "https://doc.rust-lang.org/book/" && parsed[1].Snippet == "The book.",
             "DuckDuckGo results parse into title, decoded uddg address and snippet");
         check(CodeWeb.FormatResults(parsed).StartsWith("1. Learn Rust\n   https://www.rust-lang.org/learn?x=1&y=2\n   Get started with Rust & Cargo.\n\n2. "), "Results are a numbered list");
-        check(CodeWeb.FormatResults(CodeWeb.ParseSearch("")) == CodeWeb.NoResults && CodeWeb.FormatResults(CodeWeb.ParseSearch("<html><body>Something new</body></html>")) == "No results, or DuckDuckGo changed its page.",
+        check(CodeWeb.FormatResults(CodeWeb.ParseSearch("")) == CodeWeb.NoResults && CodeWeb.FormatResults(CodeWeb.ParseSearch("<html><body>Something new</body></html>")) == "No results.",
             "An empty or changed page gives the No results text");
         // small-model-harness.md §5: DuckDuckGo's check for automated traffic is a refusal, not an empty search.
         check(CodeWeb.Refused("<html><body><script src=\"/anomaly.js?sv=html&cc=sre\"></script></body></html>") && !CodeWeb.Refused(results) && !CodeWeb.Refused("<html><body>No results.</body></html>"),
@@ -277,6 +277,7 @@ internal static class SkillsToolsWebChecks
         var searchWeb = new CodeWeb((_, _) => Task.FromResult(true), (r, _) => { searched = r.RequestUri!.AbsoluteUri; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(results, Encoding.UTF8, "text/html") }); }, Public);
         var found = await searchWeb.Search("learn rust & cargo", default);
         check(searched == "https://html.duckduckgo.com/html/?q=learn%20rust%20%26%20cargo" && found.Contains("1. Learn Rust"), "web_search asks DuckDuckGo's HTML page");
+        await WebSearchChecks.Run(area, check);
 
         // ── Chat tools ────────────────────────────────────────────────────────────────────────────────
         var chatHome = Directory.CreateDirectory(Path.Combine(area, "chat-home")).FullName;

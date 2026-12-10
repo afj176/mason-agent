@@ -413,7 +413,7 @@ public sealed partial class MainWindow
                     if (turn.Text[from..at].Trim().Length > 0) body.Children.Add(ChatMarkdown(turn.Text[from..at], ShowArtifact));
                     from = at;
                 }
-                body.Children.Add(ChatStepRow(step));
+                body.Children.Add(ChatStepRow(step, OpenSearchSettings));
             }
             if (from < turn.Text.Length || from == 0) body.Children.Add(ChatMarkdown(turn.Text[from..], ShowArtifact));
             return body;

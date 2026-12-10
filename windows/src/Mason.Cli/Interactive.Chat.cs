@@ -26,6 +26,7 @@ internal sealed partial class Interactive
         ("/tools on|off web|skills|mcp", "Switch one on or off for this chat"),
         ("/model [number|name]", "List running and saved connections, or switch model"),
         ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
+        ("/search [use PROVIDER|test]", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
         ("/help", "This list"),
         ("/exit", "Leave (Ctrl+C twice also works)"),
     ];
@@ -168,6 +169,7 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  Reasoning: " + chat.Generation.Reasoning + "."));
                 return true;
             case "/update": return await UpdateCommand(rest);
+            case "/search": await WebSearchCommand(rest); return true;
             case "/tools":
             {
                 var words = rest.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);

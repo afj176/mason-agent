@@ -62,7 +62,7 @@ const std::vector<CatalogueTool>& all() {
         {"mcp_resources", "mcp", "List the resources an MCP server offers.", false, false, false},
         {"mcp_read", "mcp", "Read an allowed resource from an MCP server.", false, false, false},
         {"web_fetch", "web", "Read a web page over HTTPS, asking before each new host.", false, true, false},
-        {"web_search", "web", "Search the web with DuckDuckGo, asking first.", false, true, false},
+        {"web_search", "web", "Search the web with the provider chosen in Settings.", false, true, false},
     };
     return list;
 }

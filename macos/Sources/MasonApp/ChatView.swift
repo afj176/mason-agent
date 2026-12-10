@@ -226,6 +226,8 @@ struct ChatPlusButton: View {
 
 /// One tool call in a chat, as a compact step: what it did, what it was about, and how it ended.
 struct ChatStepRow: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.openSettings) private var openSettings
     let step: ChatStep
 
     var symbol: String {
@@ -245,10 +247,14 @@ struct ChatStepRow: View {
             Text(step.outcome).font(.system(size: 12))
                 .foregroundStyle(step.state == .completed ? Brand.muted : step.state == .denied ? Brand.caution : Brand.critical)
                 .lineLimit(1)
+            if step.tool == "web_search", step.state == .failed {
+                Button("Search settings") { model.settingsTab = "general"; openSettings() }
+                    .buttonStyle(LinkButtonStyle()).font(.system(size: 12)).fixedSize()
+            }
             Spacer(minLength: 0)
         }
         .frame(height: 24)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }
 

@@ -1,3 +1,5 @@
+#include "search_settings.hpp"
+#include "web.hpp"
 #include "abilities.hpp"
 #include "sandbox.hpp"
 #include "generation.hpp"
@@ -655,6 +657,23 @@ void Controller::discover_new_mcp(const McpServer& server, std::function<void(co
         post([alive, offered, problem, done] {
             if (*alive) done(offered, problem);
         });
+    }).detach();
+}
+
+void Controller::test_web_search(std::function<void(const web::SearchCheck&)> done) {
+    const auto alive = alive_;
+    const fs::path where = home().empty() ? data_home() : home();
+    std::thread([this, alive, where, done] {
+        web::SearchCheck check;
+        try {
+            check = web::test_search(where);
+        } catch (const std::exception&) {
+            check.text = web::search_error(search_settings::load(where).provider, 0);
+        }
+        if (!*alive) return;
+        post([alive, check, done] {
+            if (*alive) done(check);
+        }, false);
     }).detach();
 }
 

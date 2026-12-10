@@ -51,6 +51,7 @@
 #include "scenes.hpp"
 #include "catalogue.hpp"
 #include "web.hpp"
+#include "search_settings.hpp"
 #include "access.hpp"
 #include "asks.hpp"
 #include "updates.hpp"
@@ -3291,7 +3292,7 @@ static void test_web() {
         CHECK(results[0].title == "Example Docs" && results[0].url == "https://example.com/docs?a=1&b=2" && results[0].snippet == "The docs & guides.");
         CHECK(results[1].title == "Wikipedia" && results[1].url == "https://www.wikipedia.org/" && results[1].snippet == "Free encyclopedia");
     }
-    CHECK(web::search_text("q", web::parse_search("<html><body>We changed everything</body></html>")) == "No results, or DuckDuckGo changed its page.");
+    CHECK(web::search_text("q", web::parse_search("<html><body>We changed everything</body></html>")) == "No results.");
     CHECK(web::search_text("q", results).find("1. Example Docs\n   https://example.com/docs?a=1&b=2\n   The docs & guides.") != std::string::npos);
 
     // Each host asks once; a redirect to a new host asks again; a declined host stays declined; the connection is
@@ -3335,12 +3336,13 @@ static void test_web() {
     const std::string second = access.fetch("https://shop.example/long", 20000).text;
     CHECK(second.find(std::string(5000, 'a')) != std::string::npos && second.find("(more:") == std::string::npos);
 
-    // Searching asks about DuckDuckGo's host like any other.
+    // Searching DuckDuckGo (the default) does not ask about its host: choosing a provider allows it.
     site.pages["https://html.duckduckgo.com/html/?q=mason+agent"] = {200, "text/html", "", kSearchPage, false};
+    const size_t asked_before = asked.size();
     const web::Access::Result found = access.search("mason agent");
-    CHECK(found.results == 2 && found.text.find("2. Wikipedia") != std::string::npos && asked.back() == "html.duckduckgo.com");
+    CHECK(found.results == 2 && found.text.find("2. Wikipedia") != std::string::npos && found.text.find("from DuckDuckGo.") != std::string::npos && asked.size() == asked_before);
     site.pages["https://html.duckduckgo.com/html/?q=nothing"] = {200, "text/html", "", "<html>changed</html>", false};
-    CHECK(access.search("nothing").text == "No results, or DuckDuckGo changed its page.");
+    CHECK(access.search("nothing").text == "No results.");
 
     // Through the agent: the approval names the host, Always keeps it in the project's list, and the activity says how it went.
     {
@@ -3390,6 +3392,215 @@ static void test_web() {
         network_settings::command("ask", box.home);
         CHECK(!offers_web());
     }
+}
+
+namespace {
+/// A pretend search provider: records each request and answers with what the test set.
+struct FakeProvider {
+    std::vector<WebRequest> requests;
+    WebResponse answer{200, "application/json", "", "{}", false};
+    bool unreachable = false;
+    std::vector<RelayAddress> addresses = {{{93, 184, 216, 34}, 443}};
+    web::Resolve resolve() {
+        return [this](const std::string&) { return addresses; };
+    }
+    web::Fetch fetch() {
+        return [this](const WebRequest& request, const CancelToken&) {
+            requests.push_back(request);
+            if (unreachable) throw Error("Could not read " + request.host + ": Couldn't connect to server");
+            return answer;
+        };
+    }
+};
+
+std::string search_words(const fs::path& home, FakeProvider& provider, const std::string& query = "mason agent") {
+    web::Access access([](const std::string&) { return false; }, provider.resolve(), provider.fetch(), home);
+    try {
+        return access.search(query).text;
+    } catch (const SearchFailed& failed) {
+        return failed.what();
+    }
+}
+}  // namespace
+
+static void test_search_providers() {
+    Sandbox box;
+    const fs::path home = box.home;
+    // Settings: DuckDuckGo by default; a broken or unknown choice is DuckDuckGo too.
+    CHECK(search_settings::load(home).provider == "duckduckgo" && search_settings::summary(home) == "DuckDuckGo");
+    write_file_atomic(home / "web-search.json", "{not json");
+    CHECK(search_settings::load(home).provider == "duckduckgo");
+    write_file_atomic(home / "web-search.json", R"({"provider":"bing"})");
+    CHECK(search_settings::load(home).provider == "duckduckgo");
+    // Round trip; the SearXNG address is kept when another provider is chosen.
+    search_settings::save(home, {"searxng", "http://localhost:8888"});
+    CHECK(search_settings::load(home).provider == "searxng" && search_settings::load(home).searxng == "http://localhost:8888");
+    CHECK(search_settings::summary(home) == "SearXNG · http://localhost:8888");
+    search_settings::save(home, {"brave", "http://localhost:8888"});
+    const json written = json::parse(read_file(home / "web-search.json"));
+    CHECK(written == json({{"provider", "brave"}, {"searxng", "http://localhost:8888"}}));
+    CHECK(search_settings::summary(home) == "Brave Search · no key");
+    // Keys: in web-search-keys.json, 0600, never in the choice file.
+    search_settings::save_key(home, "brave", "  BSA-secret-123  ");
+    CHECK(search_settings::key(home, "brave") == "BSA-secret-123" && search_settings::summary(home) == "Brave Search · key saved");
+    struct stat info{};
+    CHECK(::stat(search_settings::keys_path(home).c_str(), &info) == 0 && (info.st_mode & 0777) == 0600);
+    CHECK(read_file(home / "web-search.json").find("BSA-secret-123") == std::string::npos);
+    search_settings::save_key(home, "tavily", "tvly-secret-456");
+    CHECK(::stat(search_settings::keys_path(home).c_str(), &info) == 0 && (info.st_mode & 0777) == 0600);
+    search_settings::remove_key(home, "tavily");
+    CHECK(search_settings::key(home, "tavily").empty() && search_settings::key(home, "brave") == "BSA-secret-123");
+    // The words (§1, §6).
+    CHECK(search_settings::name("brave") == "Brave Search" && search_settings::name("searxng") == "SearXNG" && search_settings::name("tavily") == "Tavily" && search_settings::name("duckduckgo") == "DuckDuckGo");
+    CHECK(search_settings::note("brave") == "Brave's own index. Free monthly credit, then paid per search.");
+    CHECK(search_settings::key_link_text("tavily") == "Get a Tavily key" && search_settings::key_link("tavily") == "https://app.tavily.com/" && search_settings::key_link("brave") == "https://brave.com/search/api/");
+    // SearXNG addresses.
+    CHECK(search_settings::searxng_address("http://localhost:8888/") == "http://localhost:8888");
+    CHECK(search_settings::searxng_address("https://Search.Example.org/searx") == "https://search.example.org/searx");
+    CHECK(search_settings::searxng_address("http://[::1]:8080") == "http://[::1]:8080");
+    for (const char* bad : {"localhost:8888", "ftp://x", "http://user:pass@host", "http://host/?q=1", "http://host:99999", "http://host:", ""}) CHECK(!search_settings::searxng_address(bad));
+    // The tool description names no provider.
+    for (const ToolSpec& spec : web::tools()) {
+        if (spec.name == "web_search") CHECK(spec.description == "Search the web. Returns up to 8 results with title, address and snippet. Read a result with web_fetch.");
+    }
+
+    // Brave: the key travels in a header, never the address; tags removed and entities decoded; at most 8.
+    {
+        FakeProvider brave;
+        json results = json::array();
+        for (int i = 0; i < 10; i++) results.push_back({{"title", "Mason <strong>Agent</strong> " + std::to_string(i)}, {"url", "https://example.com/" + std::to_string(i)}, {"description", "A <strong>coding</strong> agent &amp; more"}});
+        brave.answer.body = json{{"web", {{"results", results}}}}.dump();
+        const std::string text = search_words(home, brave);
+        CHECK(brave.requests.size() == 1);
+        const WebRequest& sent = brave.requests[0];
+        CHECK(sent.url == "https://api.search.brave.com/res/v1/web/search?q=mason+agent&count=8" && sent.host == "api.search.brave.com" && sent.method == "GET" && sent.port == 443);
+        CHECK(std::find(sent.headers.begin(), sent.headers.end(), "X-Subscription-Token: BSA-secret-123") != sent.headers.end());
+        CHECK(std::find(sent.headers.begin(), sent.headers.end(), "Accept: application/json") != sent.headers.end());
+        CHECK(sent.url.find("BSA-secret") == std::string::npos && sent.address == std::vector<uint8_t>({93, 184, 216, 34}));
+        CHECK(text.find("from Brave Search.") != std::string::npos && text.find("1. Mason Agent 0\n   https://example.com/0\n   A coding agent & more") != std::string::npos);
+        CHECK(text.find("8. Mason Agent 7") != std::string::npos && text.find("9. ") == std::string::npos && text.find("BSA-secret") == std::string::npos);
+        // No web section: no results.
+        brave.answer.body = R"({"type":"search","query":{"original":"x"}})";
+        CHECK(search_words(home, brave) == "No results.");
+        // Status mapping.
+        const auto with_status = [&](long status, const std::string& body = "{}") {
+            brave.answer = {status, "application/json", "", body, false};
+            return search_words(home, brave);
+        };
+        CHECK(with_status(401) == "Brave Search rejected the API key. Check it in Settings › Web search.");
+        CHECK(with_status(403) == "Brave Search rejected the API key. Check it in Settings › Web search.");
+        CHECK(with_status(429) == "Brave Search's search allowance is used up for now. Try again later or choose another provider in Settings › Web search.");
+        CHECK(with_status(503, "<html>Service Unavailable BSA-secret-123</html>") == "Brave Search answered with an error (HTTP 503). Try again later or choose another provider in Settings › Web search.");
+        CHECK(with_status(200, "not json") == "Brave Search answered with an error (HTTP 200). Try again later or choose another provider in Settings › Web search.");
+        brave.unreachable = true;
+        CHECK(search_words(home, brave) == "Mason couldn't reach Brave Search. Try again later or choose another provider in Settings › Web search.");
+        // A search host that resolves only to private addresses is never connected to.
+        brave.unreachable = false;
+        brave.addresses = {{{10, 0, 0, 7}, 443}};
+        const size_t before = brave.requests.size();
+        CHECK(search_words(home, brave) == "Mason couldn't reach Brave Search. Try again later or choose another provider in Settings › Web search." && brave.requests.size() == before);
+        // Key missing: nothing is sent.
+        search_settings::remove_key(home, "brave");
+        brave.addresses = {{{93, 184, 216, 34}, 443}};
+        CHECK(search_words(home, brave) == "Brave Search needs an API key. Add it in Settings › Web search." && brave.requests.size() == before);
+        search_settings::save_key(home, "brave", "BSA-secret-123");
+        for (const WebRequest& request : brave.requests) CHECK(request.url.find("BSA-secret") == std::string::npos);
+    }
+
+    // Tavily: a POST with the query in the body and the key as a Bearer header.
+    {
+        search_settings::save(home, {"tavily", "http://localhost:8888"});
+        search_settings::save_key(home, "tavily", "tvly-secret-456");
+        FakeProvider tavily;
+        tavily.answer.body = R"({"query":"mason agent","results":[{"title":"Mason","url":"https://mason.example/","content":"Local <b>agent</b> &amp; co","score":0.9},{"title":"No address","url":"","content":"x"}]})";
+        const std::string text = search_words(home, tavily);
+        const WebRequest& sent = tavily.requests.at(0);
+        CHECK(sent.url == "https://api.tavily.com/search" && sent.method == "POST" && sent.host == "api.tavily.com");
+        CHECK(json::parse(sent.body) == json({{"query", "mason agent"}, {"max_results", 8}}));
+        CHECK(std::find(sent.headers.begin(), sent.headers.end(), "Authorization: Bearer tvly-secret-456") != sent.headers.end());
+        CHECK(sent.url.find("tvly") == std::string::npos && sent.body.find("tvly") == std::string::npos);
+        CHECK(text.find("from Tavily.") != std::string::npos && text.find("1. Mason\n   https://mason.example/\n   Local agent & co") != std::string::npos && text.find("2. ") == std::string::npos);
+        CHECK(text.find("tvly") == std::string::npos);
+        for (long status : {432L, 433L, 429L}) {
+            tavily.answer = {status, "application/json", "", "{\"detail\":{\"error\":\"tvly-secret-456 limit\"}}", false};
+            CHECK(search_words(home, tavily) == "Tavily's search allowance is used up for now. Try again later or choose another provider in Settings › Web search.");
+        }
+        tavily.answer = {401, "application/json", "", "{}", false};
+        CHECK(search_words(home, tavily) == "Tavily rejected the API key. Check it in Settings › Web search.");
+        tavily.answer = {500, "application/json", "", "{\"key\":\"tvly-secret-456\"}", false};
+        const std::string error = search_words(home, tavily);
+        CHECK(error == "Tavily answered with an error (HTTP 500). Try again later or choose another provider in Settings › Web search." && error.find("tvly") == std::string::npos);
+        tavily.answer = {200, "application/json", "", R"({"results":[]})", false};
+        CHECK(search_words(home, tavily) == "No results.");
+    }
+
+    // SearXNG: the exact configured address, which may be on this computer, over plain HTTP; no ask.
+    {
+        search_settings::save(home, {"searxng", "http://localhost:8888"});
+        FakeProvider searxng;
+        searxng.addresses = {{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, 443}, {{127, 0, 0, 1}, 443}};
+        searxng.answer.body = R"({"query":"mason agent","results":[{"title":"Mason","url":"https://mason.example/","content":"Local agent","engine":"ddg"}]})";
+        const std::string text = search_words(home, searxng);
+        const WebRequest& sent = searxng.requests.at(0);
+        CHECK(sent.url == "http://localhost:8888/search?q=mason+agent&format=json" && sent.host == "localhost" && sent.port == 8888 && sent.method == "GET");
+        CHECK(sent.address == std::vector<uint8_t>({127, 0, 0, 1}));
+        CHECK(text.find("from SearXNG.") != std::string::npos && text.find("1. Mason\n   https://mason.example/\n   Local agent") != std::string::npos);
+        // A path prefix is kept.
+        search_settings::save(home, {"searxng", "https://search.example.org/searx"});
+        search_words(home, searxng);
+        CHECK(searxng.requests.back().url == "https://search.example.org/searx/search?q=mason+agent&format=json" && searxng.requests.back().port == 443);
+        search_settings::save(home, {"searxng", "http://localhost:8888"});
+        // JSON switched off: 403, or an HTML page.
+        searxng.answer = {403, "text/html", "", "<html>Forbidden</html>", false};
+        CHECK(search_words(home, searxng) == "Your SearXNG server isn't answering in JSON. Add json under search: formats in its settings.yml and restart it.");
+        searxng.answer = {200, "text/html; charset=utf-8", "", "<!DOCTYPE html><html><body>results</body></html>", false};
+        CHECK(search_words(home, searxng) == web::kSearxngNotJson);
+        // A redirect is not followed.
+        searxng.answer = {302, "text/html", "http://169.254.169.254/", "", false};
+        const size_t before = searxng.requests.size();
+        CHECK(search_words(home, searxng) == "SearXNG answered with an error (HTTP 302). Try again later or choose another provider in Settings › Web search." && searxng.requests.size() == before + 1);
+        searxng.answer = {429, "application/json", "", "{}", false};
+        CHECK(search_words(home, searxng) == "SearXNG's search allowance is used up for now. Try again later or choose another provider in Settings › Web search.");
+        searxng.unreachable = true;
+        CHECK(search_words(home, searxng) == "Mason couldn't reach your SearXNG server at http://localhost:8888.");
+        // No address saved.
+        search_settings::save(home, {"searxng", ""});
+        CHECK(search_words(home, searxng) == web::kSearxngNoAddress);
+        // Only the configured address is allowed: web_fetch still refuses it.
+        CHECK_THROWS(web::destination("http://localhost:8888/"));
+    }
+
+    // One choice, never a fallback: a failing provider is the answer; DuckDuckGo is never asked.
+    {
+        search_settings::save(home, {"brave", "http://localhost:8888"});
+        FakeProvider failing;
+        failing.answer = {503, "text/html", "", "down", false};
+        search_words(home, failing);
+        CHECK(failing.requests.size() == 1 && failing.requests[0].host == "api.search.brave.com");
+        // Read per search: a change applies to the next search of the same Access.
+        web::Access access([](const std::string&) { return false; }, failing.resolve(), failing.fetch(), home);
+        CHECK_THROWS(access.search("one"));
+        search_settings::save(home, {"tavily", ""});
+        CHECK_THROWS(access.search("two"));
+        CHECK(failing.requests.back().host == "api.tavily.com");
+    }
+
+    // Test: "Found N results in X.X s", or the §4 words.
+    {
+        search_settings::save(home, {"tavily", ""});
+        FakeProvider tavily;
+        json results = json::array();
+        for (int i = 0; i < 8; i++) results.push_back({{"title", "R"}, {"url", "https://r.example/" + std::to_string(i)}, {"content", "c"}});
+        tavily.answer.body = json{{"results", results}}.dump();
+        const web::SearchCheck check = web::test_search(home, search_settings::kTestQuery, nullptr, tavily.resolve(), tavily.fetch());
+        CHECK(check.found && check.results == 8 && starts_with(check.text, "Found 8 results in ") && ends_with(check.text, " s."));
+        CHECK(json::parse(tavily.requests.at(0).body)["query"] == "mason agent");
+        tavily.answer = {401, "application/json", "", "{}", false};
+        const web::SearchCheck rejected = web::test_search(home, "mason agent", nullptr, tavily.resolve(), tavily.fetch());
+        CHECK(!rejected.found && rejected.text == "Tavily rejected the API key. Check it in Settings › Web search.");
+    }
+    // DuckDuckGo errors other than its check.
+    CHECK(web::search_error("duckduckgo", 500) == "DuckDuckGo answered with an error (HTTP 500). Try again later or choose another provider in Settings › Web search.");
 }
 
 static void test_tool_catalogue() {
@@ -3471,18 +3682,18 @@ static void test_chat_tools() {
     ScriptedModel model;
     model.replies = {call("web_search", {{"query", "mason"}}), say("Mason is on Wikipedia.")};
     chat::send(conversation, "What is mason?", {}, model, store, nullptr, nullptr, &tools);
-    CHECK(asked.size() == 1 && asked[0].title == "Allow Mason to read html.duckduckgo.com?");
-    CHECK(network_settings::chat_hosts(box.home) == std::set<std::string>{"html.duckduckgo.com"});  // Always in Chat is computer-wide
-    CHECK(network_settings::always_allowed(box.home, box.project.string()).empty());                 // and apart from any project's list
+    // The search provider's host is not asked about (search-providers.md §2).
+    CHECK(asked.empty() && network_settings::chat_hosts(box.home).empty());
+    CHECK(network_settings::always_allowed(box.home, box.project.string()).empty());
     CHECK(steps == (std::vector<std::string>{"web_search:running", "web_search:completed"}));
     CHECK(conversation.steps.size() == 1 && starts_with(conversation.steps[0].subject, "mason · 2 results · allowed"));
     CHECK(conversation.messages.back().content == "Mason is on Wikipedia." && model.seen[0][0].content.find(web::kUntrustedNote) != std::string::npos);
     const ChatStore reread(box.home);
     CHECK(reread.conversations().size() == 1 && reread.conversations()[0].steps.size() == 1 && reread.conversations()[0].messages.size() == conversation.messages.size());
-    // The saved host is not asked about again.
+    // Still not asked about.
     model.replies = {call("web_search", {{"query", "mason"}}), say("Still there.")};
     chat::send(conversation, "Again?", {}, model, store, nullptr, nullptr, &tools);
-    CHECK(asked.size() == 1);
+    CHECK(asked.empty());
 
     // Skills from Mason's own folder; at most eight rounds of tools, then the model is sent none and must answer.
     fs::create_directories(box.home / "skills/notes");
@@ -9507,10 +9718,13 @@ static void test_small_model_harness() {
         site.pages["https://html.duckduckgo.com/html/?q=checked"] = {200, "text/html", "", "<html><script src=\"/anomaly.js\"></script></html>", false};
         site.pages["https://html.duckduckgo.com/html/?q=empty"] = {200, "text/html", "", "<html><body>No results.</body></html>", false};
         web::Access access([](const std::string&) { return true; }, site.resolve(), site.fetch());
-        const web::Access::Result blocked = access.search("blocked");
-        CHECK(blocked.text == "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch." && blocked.results == 0);
-        CHECK(access.search("checked").text == web::kSearchRefused);
-        CHECK(access.search("empty").text == "No results, or DuckDuckGo changed its page.");
+        const auto refusal = [&](const std::string& query) {
+            try { access.search(query); } catch (const SearchFailed& failed) { return std::string(failed.what()); }
+            return std::string();
+        };
+        CHECK(refusal("blocked") == "DuckDuckGo refused this automated search. Choose another search provider in Settings › Web search. Meanwhile, fetch a documentation address you know with web_fetch.");
+        CHECK(refusal("checked") == web::kSearchRefused);
+        CHECK(access.search("empty").text == "No results.");
         // A page comes in pieces that fit the window, so the "more" note never skips text.
         site.pages["https://docs.example/long"] = {200, "text/plain", "", std::string(25000, 'a'), false};
         CHECK(ends_with(access.fetch("https://docs.example/long", 0, nullptr, 12607).text, "(more: call web_fetch with offset 12607)"));
@@ -9580,7 +9794,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},

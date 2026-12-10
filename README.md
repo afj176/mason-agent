@@ -55,7 +55,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **Long work.** Queue a follow-up while Mason works, or steer it to do something else. A request pauses after 200 steps and **Continue** carries on. Older messages are summarized when the context fills.
 - **Background agents.** Run a request in its own copy of the project, then review and apply what it did.
 - **Pull requests.** Build a draft pull request from the changes you choose and publish it with the GitHub CLI.
-- **A browser and the web.** The model can open a project page in a browser and click through it, read a web page and search the web. It asks before each new site.
+- **A browser and the web.** The model can open a project page in a browser and click through it, read a web page and search the web. It asks before each new site. Searches go to DuckDuckGo unless you choose SearXNG, Brave Search or Tavily in Settings.
 - **Agents, commands, skills and MCP servers.** Write them as Markdown files in `.mason/`. Mason also reads the ones you keep in `.claude/` and `.opencode/`. MCP tools are used only when you switch them on.
 - **Notes.** Keep short facts about a project in Notes. Mason reads them with every request, and can suggest new ones.
 - **More than one model.** Use a second model to review changes and one that can see pictures.
@@ -157,7 +157,7 @@ Each platform is its own native project: WinUI 3 and C# in [`windows/`](windows)
 
 ## Privacy
 
-Everything stays on your computer. Projects, sessions, chats and settings are kept in your user profile, and models are reached only on localhost. Mason Agent connects to the internet only to check GitHub once a day for a newer Mason and a newer llama.cpp (you can switch this off), to read model picks from Hugging Face on the Models page, and to do what you ask for: search or download models, install an update, or reach a destination you allow.
+Everything stays on your computer. Projects, sessions, chats and settings are kept in your user profile, and models are reached only on localhost. Mason Agent connects to the internet only to check GitHub once a day for a newer Mason and a newer llama.cpp (you can switch this off), to read model picks from Hugging Face on the Models page, and to do what you ask for: search or download models, install an update, or reach a destination you allow. When the model searches the web, your search words go to the search provider you chose.
 
 There is no account and no telemetry.
 

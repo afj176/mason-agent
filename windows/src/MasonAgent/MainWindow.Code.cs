@@ -2243,6 +2243,7 @@ public sealed partial class MainWindow
             if (session == null) return;
             // Changes is the side panel's own tab; Files too. Everything else is a page in the panel's page mode.
             if (kind == "changes") { if (user) OpenPanel("changes"); else RefreshReviewDesk(); return; }
+            if (kind == "settings") { OpenSearchSettings(); return; }
             // Clicking a transcript link is pointer input, not a request to stop following
             // the latest result. Preserve the bottom anchor while the viewer changes width.
             if (user && transcriptScroll.ScrollableHeight - transcriptScroll.VerticalOffset < 90) followTail = true;

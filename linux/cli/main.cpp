@@ -48,6 +48,11 @@
 #include "models_view.hpp"
 #include "model_test.hpp"
 #include "file_mentions.hpp"
+#include "search_settings.hpp"
+#include "web.hpp"
+
+#include <termios.h>
+#include <unistd.h>
 
 using namespace mason;
 using term::paint;
@@ -67,6 +72,78 @@ void on_ending(int) { g_ending = 1; if (g_running_cancel) g_running_cancel->stor
 const char* const kSpinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
 
 std::string label_of(const std::string& tool) { return replace_all(tool, "_", " "); }
+
+/// A line typed without being shown (an API key). Nothing at the end of input.
+std::optional<std::string> read_hidden() {
+    termios before{};
+    const bool tty = isatty(0) && tcgetattr(0, &before) == 0;
+    if (tty) {
+        termios quiet = before;
+        quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        quiet.c_lflag |= ECHONL;
+        tcsetattr(0, TCSANOW, &quiet);
+    }
+    std::string line;
+    const bool got = static_cast<bool>(std::getline(std::cin, line));
+    if (tty) tcsetattr(0, TCSANOW, &before);
+    if (!got) {
+        std::cin.clear();
+        return std::nullopt;
+    }
+    return line;
+}
+
+/// Runs Test once and prints how it went: "Found 8 results in 0.6 s" or the §4 words.
+void search_test_line(const fs::path& home, const std::string& query) {
+    term::line(paint(term::dim, "  Searching for \"" + query + "\"…"));
+    const web::SearchCheck check = web::test_search(home, query);
+    if (check.found) term::line("  " + paint(term::green, "✓ ") + check.text);
+    else term::line("  " + paint(term::yellow, check.text));
+}
+
+/// /search: where web_search sends searches (docs/design/search-providers.md §5). The same files as Settings.
+void search_command(const std::string& rest, const fs::path& home) {
+    const std::vector<std::string> words = split(trim(rest), ' ', false);
+    const std::string verb = words.empty() ? "" : to_lower(words[0]);
+    const auto show = [&] { term::line("  Web search: " + search_settings::summary(home)); };
+    if (verb.empty()) {
+        show();
+        term::line(paint(term::dim, "  /search use duckduckgo|searxng ADDRESS|brave|tavily · /search test [query]"));
+        return;
+    }
+    if (verb == "test") {
+        const std::string query = trim(trim(rest).substr(4));
+        search_test_line(home, query.empty() ? search_settings::kTestQuery : query);
+        return;
+    }
+    if (verb != "use" || words.size() < 2 || !search_settings::known(to_lower(words[1]))) {
+        term::line(paint(term::yellow, "  /search use duckduckgo, /search use searxng ADDRESS, /search use brave or /search use tavily."));
+        return;
+    }
+    const std::string provider = to_lower(words[1]);
+    search_settings::Choice choice = search_settings::load(home);
+    if (provider == search_settings::kSearxng) {
+        const std::string typed = words.size() >= 3 ? words[2] : choice.searxng;
+        const std::optional<std::string> address = search_settings::searxng_address(typed);
+        if (!address) {
+            term::line(paint(term::yellow, std::string("  ") + search_settings::kBadAddress));
+            return;
+        }
+        choice.searxng = *address;
+    }
+    if (search_settings::needs_key(provider)) {
+        const bool saved = !search_settings::key(home, provider).empty();
+        term::write("  " + search_settings::name(provider) + " API key" + (saved ? " (Enter keeps the saved one)" : "") + ": ");
+        const std::string key = trim(read_hidden().value_or(""));
+        if (!key.empty()) search_settings::save_key(home, provider, key);
+        if (search_settings::key(home, provider).empty()) term::line(paint(term::dim, "  " + search_settings::key_link_text(provider) + ": " + search_settings::key_link(provider)));
+    }
+    choice.provider = provider;
+    // The choice is saved even when the test that follows fails.
+    search_settings::save(home, choice);
+    show();
+    search_test_line(home, search_settings::kTestQuery);
+}
 
 /// What a request prints while it runs (docs/design/live-runs.md): answer text goes into scrollback line by line as it
 /// arrives; thinking is the status `Thinking 8s`, then a dim `Thought for 8s` over the thinking itself; a tool row shows above the status
@@ -1427,6 +1504,10 @@ private:
             for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
             return true;
         }
+        if (name == "/search") {
+            search_command(rest, store_.home());
+            return true;
+        }
         if (name == "/remote") {
             for (const std::string& line : split(remote_command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
@@ -1622,6 +1703,9 @@ private:
             {"/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"},
             {"/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"},
             {"/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"},
+            {"/search", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"},
+            {"/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the provider; brave and tavily ask for the key without showing it"},
+            {"/search test [query]", "Run one search with the provider you chose"},
             {"/sandbox", "This project's sandbox: writable folders, hidden paths, variables, Local servers (see /sandbox help)"},
             {"/skills", "Every skill: on, off or hidden, where it comes from and what it is for"},
             {"/skills show NAME", "Print a skill's path and its SKILL.md"},
@@ -3579,6 +3663,10 @@ private:
         const size_t space = input.find(' ');
         const std::string name = to_lower(input.substr(0, space)), rest = space == std::string::npos ? "" : trim(input.substr(space + 1));
         if (name == "/exit" || name == "/quit") return false;
+        if (name == "/search") {
+            search_command(rest, home_);
+            return true;
+        }
         if (name == "/help" || name == "/?") {
             const std::pair<const char*, const char*> rows[] = {
                 {"/new", "Start a new chat"},
@@ -3589,6 +3677,7 @@ private:
                 {"/tools", "This chat's tools: web, skills and MCP, each on or off"},
                 {"/tools on|off web|skills|mcp", "Switch one on or off for this chat"},
                 {"/model [number]", "List running model servers, or switch to one"},
+                {"/search [use PROVIDER | test]", "Where web_search sends searches (see /search)"},
                 {"/help", "These commands"},
                 {"/exit", "Leave (Ctrl+C twice also works)"},
             };

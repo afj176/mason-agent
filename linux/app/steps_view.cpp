@@ -306,6 +306,32 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
         });
         if (full_steps_) button->set_can_target(false);
         list->append(*button);
+        // A search that failed says why in its result (search-providers.md §4) and offers the way to change provider.
+        {
+            const Activity* failed_search = nullptr;
+            for (size_t i = scene.first; i <= scene.last() && i < activities.size(); i++) {
+                if (activities[i].tool == "web_search" && activities[i].state == "failed") failed_search = &activities[i];
+            }
+            if (failed_search) {
+                auto* why = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+                why->add_css_class("step-search-failed");
+                why->set_margin_start(36);
+                if (!trim(failed_search->result).empty()) {
+                    auto* said = words(utf8_prefix(trim(failed_search->result), 300), "step-note");
+                    said->set_wrap(true);
+                    said->set_hexpand(true);
+                    said->set_xalign(0);
+                    why->append(*said);
+                }
+                auto* link = Gtk::make_managed<Gtk::Button>("Search settings");
+                link->add_css_class("flat");
+                link->add_css_class("note-text-button");
+                link->set_valign(Gtk::Align::START);
+                link->signal_clicked().connect([this] { open_settings(); });
+                why->append(*link);
+                list->append(*why);
+            }
+        }
         if (!open) continue;
         // The step opened in place.
         auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);

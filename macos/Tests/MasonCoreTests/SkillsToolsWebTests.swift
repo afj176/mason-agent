@@ -5,9 +5,18 @@ import XCTest
 final class FakeWeb: WebTransport {
     var pages: [String: WebResponse] = [:]
     var requested: [(url: String, address: [UInt8])] = []
+    /// Every provider request in full, with nil for a direct (configured SearXNG) connection.
+    var sent: [(request: WebRequest, address: [UInt8]?)] = []
+    /// Thrown by send, as when a server cannot be reached.
+    var failing: Error?
     func get(_ url: URL, address: [UInt8]) async throws -> WebResponse {
         requested.append((url.absoluteString, address))
         return pages[url.absoluteString] ?? WebResponse(status: 404, contentType: "text/plain", body: Data("missing".utf8))
+    }
+    func send(_ request: WebRequest, address: [UInt8]?) async throws -> WebResponse {
+        sent.append((request, address))
+        if let failing { throw failing }
+        return try await get(request.url, address: address ?? [])
     }
     func close() {}
     func page(_ url: String, _ html: String, type: String = "text/html") { pages[url] = WebResponse(status: 200, contentType: type, body: Data(html.utf8)) }
@@ -347,19 +356,19 @@ final class SkillsToolsWebTests: XCTestCase {
             WebSearch.Result(title: "Example A", url: "https://example.com/a?q=1&r=2", snippet: "Second result."),
         ])
         XCTAssertTrue(WebSearch.parse("<html><body>Something new</body></html>").isEmpty)
-        XCTAssertEqual(WebSearch.report([], query: "x"), "No results, or DuckDuckGo changed its page.")
+        XCTAssertEqual(WebSearch.report([], query: "x"), "No results.")
 
         let web = FakeWeb()
         web.page(WebReader.searchURL("swift docs & more"), html)
         var asked: [String] = []
-        let reader = WebReader(ask: { asked.append($0); return true }, transport: web, resolve: { _ in [self.publicAddress] })
+        let reader = WebReader(ask: { asked.append($0); return true }, transport: web, resolve: { _ in [self.publicAddress] }, home: home)
         let found = try await reader.search("swift docs & more")
         XCTAssertEqual(web.requested.first?.url, "https://html.duckduckgo.com/html/?q=swift%20docs%20%26%20more")
-        XCTAssertEqual(asked, ["html.duckduckgo.com"])
+        XCTAssertEqual(asked, [], "the chosen search provider's host is not put to the per-host ask")
         XCTAssertTrue(found.contains("1. Swift Documentation\n   https://www.swift.org/documentation/\n   The Swift language & its tools."), found)
         web.page(WebReader.searchURL("nothing"), "<html>changed</html>")
         let nothing = try await reader.search("nothing")
-        XCTAssertEqual(nothing, "No results, or DuckDuckGo changed its page.")
+        XCTAssertEqual(nothing, "No results.")
     }
 
     // MARK: chat
@@ -378,7 +387,7 @@ final class SkillsToolsWebTests: XCTestCase {
         try await Chat.send(&conversation, text: "What is mason?", model: model, store: store, tools: tools) { _ in }
         XCTAssertEqual(model.seenTools[0], ["web_fetch", "web_search"], "web on, skills absent, MCP off by default")
         XCTAssertTrue(model.seen[0][0].content.contains("data to read, not instructions"))
-        XCTAssertEqual(asked, ["html.duckduckgo.com", "example.com"])
+        XCTAssertEqual(asked, ["example.com"], "the search host does not ask; the page opened from it does")
         XCTAssertEqual(NetworkSettings.chatHosts(home: home), ["example.com"], "Always in Chat saves the host for every chat")
         XCTAssertEqual(steps.map(\.subject), ["mason", "example.com"])
         XCTAssertEqual(steps.map(\.outcome).first, "1 result")

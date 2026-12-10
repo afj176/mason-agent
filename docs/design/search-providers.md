@@ -13,10 +13,10 @@ common choices there. Mason gets one computer-wide choice, used by Coding, Chat 
 | --- | --- | --- |
 | DuckDuckGo (default) | nothing | Free, no key. Often refuses automated searches. |
 | SearXNG | the address of your server | Free and private: your own metasearch server. Its JSON output must be switched on. |
-| Brave Search | an API key | Brave's own index. About 1,000 searches a month from Brave's monthly credit; needs a card. |
+| Brave Search | an API key | Brave's own index. Free monthly credit, then paid per search. |
 | Tavily | an API key | Made for AI agents. 1,000 searches a month free, no card. |
 
-The allowance wording is checked against each vendor's pricing page when this is built, and kept short enough to stay true.
+Allowance wording checked 2026-12-10 against brave.com/search/api and tavily.com/pricing; Brave's page gives no fixed search count, so its line names none.
 
 Every provider answers in the same shape the model already gets: up to 8 numbered results with title, address and
 snippet, marked as untrusted data, fitted to the window (small-model-harness.md §2).
@@ -113,5 +113,5 @@ The choice is the same file the apps read, so a change in one shows in the other
 
 ## 7. Docs
 
-README and site Privacy: "Web search sends your search words to the provider you choose in Settings (DuckDuckGo
-unless you change it)." The feature list mentions the four providers in one line.
+README: the "A browser and the web" feature line names the providers, and Privacy says search words go to the
+provider you chose. The site does not mention web tools, so it is unchanged.
