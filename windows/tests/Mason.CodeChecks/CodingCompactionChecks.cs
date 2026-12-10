@@ -44,8 +44,11 @@ static class CodingCompactionChecks
         session.Messages[0] = new("user", JsonSerializer.Serialize(new { request = "Corrected invoice key ZX-9043", references = Array.Empty<object>() }));
         check(CodeContext.Active(session) == null, "modified source history invalidates stale checkpoints");
         var failed = Seed();
-        try { _ = await CodeContext.Prepare(failed, system, new ContextFixture { EmptyDigest = true }, () => { }, _ => { }, default); } catch (InvalidDataException) { }
-        check(failed.Checkpoints.Count == 0 && failed.Messages.Count == 25 && failed.Activities.Last().State == "Failed", "empty or incomplete digest never commits a checkpoint or removes history");
+        var fellBack = await CodeContext.Prepare(failed, system, new ContextFixture { EmptyDigest = true }, () => { }, _ => { }, default);
+        check(failed.Checkpoints.Count == 1 && failed.Messages.Count == 25 && failed.Activities.Last().State == "Completed" &&
+            failed.Checkpoints[0].Summary.Contains("could not finish summarizing", StringComparison.Ordinal) && failed.Activities.Last().Result.StartsWith("The model's summary could not be finished", StringComparison.Ordinal) &&
+            fellBack.Length < 25 && fellBack[^1].Content == failed.Messages[^1].Content && fellBack[1].Content.Contains("retained_user_requests", StringComparison.Ordinal),
+            "agent-loop §17: a summary that fails keeps Mason's own record and the newest steps that fit, and the run goes on; no history is removed");
         var stopped = Seed(); using var cancellation = new CancellationTokenSource();
         try { _ = await CodeContext.Prepare(stopped, system, new ContextFixture { OnSummary = () => cancellation.Cancel() }, () => { }, _ => { }, cancellation.Token); } catch (OperationCanceledException) { }
         check(stopped.Checkpoints.Count == 0 && stopped.Messages.Count == 25 && stopped.Activities.Last().State == "Interrupted", "cancelled coding compaction preserves history and records interruption");

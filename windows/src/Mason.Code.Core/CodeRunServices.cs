@@ -46,7 +46,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     public string Start(string executable,string[] arguments,string directory)
     {
         if(jobs.Count>=24||jobs.Values.Count(j=>!j.Task.IsCompleted)>=3)throw new InvalidOperationException("Background job limit reached.");
-        var resolved=CodeCommand.ResolveExecutable(executable,scope.Root);
+        (var resolved,arguments)=CodeCommand.ResolveCommand(executable,arguments,scope.Root);
         var working=scope.Resolve(directory,true);
         if(arguments.Length>40||arguments.Any(a=>a.Length>4000))throw new ArgumentException("Invalid job arguments.");
         var key=JsonSerializer.Serialize(new{executable=resolved,arguments,directory=working});

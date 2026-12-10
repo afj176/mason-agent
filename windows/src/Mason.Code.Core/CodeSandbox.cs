@@ -122,6 +122,13 @@ public sealed partial class CodeSandbox : IDisposable
             restrictingSids.Add(WriteSid);
             if(FullyRestricted)foreach(var value in BroadReaders.Append(CodeSandboxPrograms.ReaderSid)){var id=new SecurityIdentifier(value);var b=new byte[id.BinaryLength];id.GetBinaryForm(b,0);var m=Marshal.AllocHGlobal(b.Length);Marshal.Copy(b,0,m,b.Length);ownedRestrictingSids.Add(m);restrictingSids.Add(m);}
             if(loggingGroupSid!=IntPtr.Zero)restrictingSids.Add(loggingGroupSid);
+            // sandbox.md §7: the filtering engine's check of the firewall rules' user condition is a write-class check (its
+            // match right is in FWPM_GENERIC_WRITE), so a write-restricted token passes it only when a restricting SID is
+            // granted too. Capability SIDs cannot be restricting SIDs, so each Mason network capability's group SID is, and the
+            // rules grant it next to the capability. Nothing grants these group SIDs any file or object rights, so writes stay
+            // exactly as tight; without the capability in the app container's own list the socket is still refused.
+            if(CodeSandboxNetwork.Ready)foreach(var name in new[]{CodeSandboxNetwork.NetworkCapability,CodeSandboxNetwork.LocalServersCapability})
+            {var id=new SecurityIdentifier(CodeSandboxNetwork.CapabilityGroupSid(name));var bytes=new byte[id.BinaryLength];id.GetBinaryForm(bytes,0);var m=Marshal.AllocHGlobal(bytes.Length);Marshal.Copy(bytes,0,m,bytes.Length);ownedRestrictingSids.Add(m);restrictingSids.Add(m);}
             uint restrictionCount=(uint)restrictingSids.Count;
             var restriction=Marshal.AllocHGlobal(Marshal.SizeOf<SidAttributes>()*(int)restrictionCount);
             try

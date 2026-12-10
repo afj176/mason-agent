@@ -41,7 +41,8 @@ public static class CodeSchema
     public static readonly IReadOnlySet<string> Legacy=new HashSet<string>(["search_text","read_lines","create_file","replace_file","create_directory"]);
     /// <summary>The offered tool a legacy name stands for, for allow-lists and step limits.</summary>
     public static string Canonical(string tool)=>tool switch{"search_text"=>"search_files","read_lines"=>"read_file","create_file" or "replace_file" or "create_directory"=>"write_file",_=>tool};
-    public static JsonElement NativeTools(IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false) => JsonSerializer.SerializeToElement(Action(true,available:available,rootIsOnlyDirectory:rootIsOnlyDirectory).GetProperty("properties").GetProperty("tool").GetProperty("anyOf").EnumerateArray().Select(tool=>new
+    /// <summary>agent-loop.md §15: depends only on which tools the run offers, never on the project's state.</summary>
+    public static JsonElement NativeTools(IReadOnlySet<string>? available=null) => JsonSerializer.SerializeToElement(Action(true,available:available).GetProperty("properties").GetProperty("tool").GetProperty("anyOf").EnumerateArray().Select(tool=>new
     {
         type="function",function=new
         {
@@ -95,7 +96,7 @@ public static class CodeSchema
         "apply_patch"=>CodePatch.Description,
         "apply_edits"=>"Make several replacements in one file at once: 1–32 {old_text,new_text,replace_all} edits. Nothing is written unless every edit applies. Returns the changed lines, numbered.",
         "run_shell"=>"Run a bounded noninteractive command in the selected shell from a workspace directory. Use for project tests and diagnostics; prefer file tools for source edits. Inspect exit code and actual output. Runtime availability and permissions are enforced by the host."+CodeStepOut.Fields,
-        "run_command"=>"Run an existing .exe with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
+        "run_command"=>"Run a program (an .exe, or a .cmd script on PATH such as npm) with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
         "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
         "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
@@ -123,7 +124,7 @@ public static class CodeSchema
     /// <summary>An object whose listed fields are required and the rest may be left out.</summary>
     static object Optional((string Key, object Value)[] required, params (string Key, object Value)[] optional) =>
         new { type = "object", properties = required.Concat(optional).ToDictionary(f => f.Key, f => f.Value), required = required.Select(f => f.Key).ToArray(), additionalProperties = false };
-    public static JsonElement Action(bool requireTool = false, int maxMessageChars = 1600, IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false, bool compactNewFile=false)
+    public static JsonElement Action(bool requireTool = false, int maxMessageChars = 1600, IReadOnlySet<string>? available=null, bool compactNewFile=false)
     {
         var tools = new List<object>();
         if (!requireTool)
@@ -132,7 +133,7 @@ public static class CodeSchema
             // agent-loop.md §6: an answer is never refused for its length.
             tools.Add(Tool("finish", Fields(("summary", new { type = "string", minLength = 1 }))));
         }
-        object existingDirectory = rootIsOnlyDirectory ? new { type = "string", @const = "." } : Text();
+        object existingDirectory = Text(); // §15: never narrowed to the project's current folders.
         tools.Add(Tool("list_files", Optional([], ("path", existingDirectory), ("glob", Text()), ("limit", new { type = "integer", minimum = 1, maximum = 1000 }))));
         // harness-parity §7: the same parameters as Linux and macOS (query is still read for saved sessions).
         tools.Add(Tool("search_files", Optional([("pattern", new { type = "string", description = "The text to find, or a regular expression when regex is true." })],

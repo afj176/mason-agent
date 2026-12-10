@@ -32,12 +32,24 @@ public static class CodeSandboxFirewall
     public static Guid LayerKey(string layer) => Layers[layer];
     /// <summary>A listen or accept rule tests the local side of the socket; a connect rule tests where it goes.</summary>
     public static bool Inbound(CodeSandboxNetwork.Rule rule) => !rule.Layer.Contains("CONNECT", StringComparison.Ordinal);
-    /// <summary>The security descriptor of the ALE user condition: the capability may connect.</summary>
-    public static string UserCondition(CodeSandboxNetwork.Rule rule) => $"O:SYG:SYD:(A;;CC;;;{rule.Capability})";
+    /// <summary>
+    /// The security descriptor of the ALE user condition. The engine runs a full access check against the sandbox token, so
+    /// each of its three passes needs a grant (sandbox.md §7). The normal pass sees only the user's own groups, and Everyone
+    /// grants it. The app container pass needs the capability, which only a Mason sandbox token with the network allowed
+    /// holds. The restricted pass applies because the match right is write-class (FWPM_GENERIC_WRITE holds it), and the
+    /// capability's group SID grants it: every sandbox token holds that SID as a restricting SID (CodeSandbox). Everyone
+    /// alone would also match ordinary processes, so each rule also requires an app container (<see cref="AnyPackage"/>).
+    /// </summary>
+    public static string UserCondition(CodeSandboxNetwork.Rule rule) => $"O:SYG:SYD:(A;;CC;;;WD)(A;;CC;;;{rule.Capability})(A;;CC;;;{rule.CapabilityGroup})";
+    /// <summary>FWPM_CONDITION_ALE_PACKAGE_ID not equal to the null SID: the socket belongs to an app container.</summary>
+    public static readonly Guid PackageId = new("71bc78fa-f17c-4997-a602-6abb261f351c");
+    public const string AnyPackage = "S-1-0-0";
     /// <summary>The conditions a rule becomes, by field, for checks.</summary>
     public static IReadOnlyList<(Guid Field, string Value)> Conditions(CodeSandboxNetwork.Rule rule)
     {
-        var list = new List<(Guid, string)> { (UserId, UserCondition(rule)), (Inbound(rule) ? LocalAddress : RemoteAddress, rule.RemoteAddress) };
+        // A rule without a capability is a receiving-side rule for any process (CodeSandboxNetwork.Rules).
+        var list = rule.Capability.Length == 0 ? new List<(Guid, string)>() : new List<(Guid, string)> { (UserId, UserCondition(rule)), (PackageId, AnyPackage) };
+        list.Add((Inbound(rule) ? LocalAddress : RemoteAddress, rule.RemoteAddress));
         if (rule.FirstPort != 1 || rule.LastPort != 65535) list.Add((Inbound(rule) ? LocalPort : RemotePort, rule.FirstPort + "-" + rule.LastPort));
         return list;
     }
@@ -131,6 +143,13 @@ public static class CodeSandboxFirewall
                             var data = Alloc(bytes.Length); Marshal.Copy(bytes, 0, data, bytes.Length);
                             var blob = Alloc(16); Marshal.WriteInt32(blob, 0, bytes.Length); Marshal.WriteIntPtr(blob, 8, data);
                             Marshal.WriteInt32(at, 16, 0); Marshal.WriteInt32(at, 24, 14); Marshal.WriteIntPtr(at, 32, blob);
+                        }
+                        else if (field == PackageId)
+                        {
+                            // FWP_MATCH_NOT_EQUAL (10) against an FWP_SID (13): any app container, never an ordinary process.
+                            var sid = new SecurityIdentifier(value); var bytes = new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes, 0);
+                            var data = Alloc(bytes.Length); Marshal.Copy(bytes, 0, data, bytes.Length);
+                            Marshal.WriteInt32(at, 16, 10); Marshal.WriteInt32(at, 24, 13); Marshal.WriteIntPtr(at, 32, data);
                         }
                         else if (field == RemotePort || field == LocalPort)
                         {

@@ -50,7 +50,8 @@ public static class CodeContext
     public static readonly string[] Outline = ["The request", "Decisions", "Files touched", "Commands and their results", "Errors", "What's left"];
     public static int DigestOutput(int context) => Math.Clamp(context / 8, 512, SummaryTokens);
     public static string Hash<T>(T value) => CodeProtocol.Hash(JsonSerializer.SerializeToUtf8Bytes(value));
-    public static bool FitsWire(IReadOnlyList<CodeMessage> messages) => messages.Count <= 180 && messages.Sum(m => (long)m.Content.Length+(m.ReasoningContent?.Length??0)) <= 160_000;
+    /// <summary>agent-loop.md §16: reasoning is not sent back, so it does not count toward what is sent.</summary>
+    public static bool FitsWire(IReadOnlyList<CodeMessage> messages) => messages.Count <= 180 && messages.Sum(m => (long)m.Content.Length) <= 160_000;
     static int Reserve(int context) => Math.Clamp(context / 4, 512, 8192);
     static bool Fits(CodeContextUsage usage) => usage.Context > 0 && usage.Prompt >= 0 && usage.Prompt <= usage.Context && usage.Available >= Reserve(usage.Context);
     static string Budget(CodeContextUsage usage) =>
@@ -211,6 +212,7 @@ public static class CodeContext
         int consumed = active?.ThroughMessages ?? 0, batches = 0, attempts = 0;
         var rejected = new List<string>();
         string summary = active?.Summary ?? "";
+        string? fallback = null;
         var activity = new CodeActivity { Tool = "context_compaction", State = "Running", Arguments = JsonSerializer.Serialize(new { source_messages = session.Messages.Count, previous_checkpoint = active?.Id, automatic = !force }) };
         session.Activities.Add(activity); progress("Compacting context · original history retained"); save();
         try
@@ -230,7 +232,7 @@ public static class CodeContext
                 ct.ThrowIfCancellationRequested();
                 // harness-parity §9: the whole history, in chunks sized to the context, each folded into the summary so
                 // far. A chunk the measured context still cannot take is halved until it fits.
-                var parts = Chunks(session.Messages.Skip(consumed).Take(target - consumed).ToList(), minimumUsage.Context);
+                var parts = fallback != null ? [] : Chunks(session.Messages.Skip(consumed).Take(target - consumed).ToList(), minimumUsage.Context);
                 for (int part = 0; part < parts.Count; part++)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -240,18 +242,31 @@ public static class CodeContext
                     {
                         int half = parts[part].Length / 2;
                         if (half > 0 && char.IsHighSurrogate(parts[part][half - 1])) half--;
-                        if (half < 1) throw new InvalidOperationException("The compaction digest cannot fit with its retained notes. No checkpoint was committed.");
+                        // §17: a summary that cannot fit at all falls back to Mason's own record, as a failed one does.
+                        if (half < 1) { fallback = "the summary request could not fit"; summary = FallbackSummary(summary); break; }
                         parts.Insert(part + 1, parts[part][half..]); parts[part] = parts[part][..half]; part--; continue;
                     }
                     if (++batches > 64) throw new InvalidOperationException("Compaction reached its 64-batch bound. No checkpoint was committed; original history is intact.");
                     progress(parts.Count == 1 ? "Compacting context · originals retained" : $"Compacting context · part {part + 1} of {parts.Count} · originals retained");
-                    var next = await context.Summarize(request, ct);
-                    if (string.IsNullOrWhiteSpace(next.Text) || next.Text.Length > SummaryLimit || next.Attempts is < 1 or > 2) throw new InvalidDataException("The coding digest was empty or exceeded its bound. No checkpoint was committed.");
+                    CodeDigest next;
+                    try
+                    {
+                        next = await context.Summarize(request, ct);
+                        if (string.IsNullOrWhiteSpace(next.Text) || next.Text.Length > SummaryLimit || next.Attempts is < 1 or > 2) throw new InvalidDataException("The coding digest was empty or exceeded its bound.");
+                    }
+                    catch (Exception error) when (error is InvalidDataException or InvalidOperationException)
+                    {
+                        // agent-loop.md §17: the summary failed after its shorter retry. Mason keeps the summary so far and its own
+                        // ledger (requests, changed files, recent commands), keeps the newest steps that fit, and the run goes on.
+                        fallback = error.Message; attempts += 2; summary = FallbackSummary(summary);
+                        break;
+                    }
                     attempts += next.Attempts;
                     if (next.RejectedResponseHash.Length > 0) rejected.Add(next.RejectedResponseHash);
                     summary = next.Text;
                 }
                 consumed = target;
+                if (fallback != null) { batches = Math.Max(batches, 1); attempts = Math.Clamp(attempts, batches, batches * 2); }
                 var candidate = new CodeCheckpoint
                 {
                     ThroughMessages = target, SourceHash = Hash(session.Messages.Take(target).ToArray()), Summary = summary,
@@ -267,7 +282,7 @@ public static class CodeContext
                 {
                     ct.ThrowIfCancellationRequested(); candidate.AfterTokens = after.Prompt; candidate.ContextTokens = after.Context; candidate.Validate();
                     session.Checkpoints.Add(candidate); session.PromptTokens = after.Prompt; session.ContextTokens = after.Context;
-                    activity.State = "Completed"; activity.Result = JsonSerializer.Serialize(new { checkpoint = candidate.Id, candidate.ThroughMessages, candidate.SourceHash, candidate.BeforeTokens, candidate.AfterTokens, candidate.ContextTokens, candidate.Batches, candidate.DigestAttempts, candidate.RejectedDigestHashes, originals_retained = true });
+                    activity.State = "Completed"; activity.Result = (fallback == null ? "" : "The model's summary could not be finished (" + fallback.TrimEnd('.') + "), so Mason kept its own record and the newest steps that fit. ") + JsonSerializer.Serialize(new { checkpoint = candidate.Id, candidate.ThroughMessages, candidate.SourceHash, candidate.BeforeTokens, candidate.AfterTokens, candidate.ContextTokens, candidate.Batches, candidate.DigestAttempts, candidate.RejectedDigestHashes, originals_retained = true });
                     try { save(); }
                     catch
                     {
@@ -285,6 +300,14 @@ public static class CodeContext
             activity.State = error is OperationCanceledException ? "Interrupted" : "Failed";
             activity.Result = error.Message + " Original messages and prior checkpoints were retained; no tool was replayed."; save(); throw;
         }
+    }
+    /// <summary>agent-loop.md §17: the summary kept when the model's could not be finished: the summary so far and a note;
+    /// the checkpoint's ledger carries the requests, changed files and recent commands.</summary>
+    public static string FallbackSummary(string prior)
+    {
+        const string note = "[Mason] The model could not finish summarizing the steps up to here. The requests, changed files and recent command results are in the ledger. Read files again before editing them.";
+        if (prior.Length + note.Length + 2 > SummaryLimit) prior = prior[..Math.Max(0, SummaryLimit - note.Length - 40)] + " [cut]";
+        return prior.Length == 0 ? note : prior + "\n\n" + note;
     }
     public const int TranscriptLimit = 48_000, HeadChars = 1_400, TailChars = 500, ArgumentChars = 600;
     static string Head(string text, int head, int tail) => text.Length <= head + tail ? text : text[..head] + " […] " + text[^tail..];

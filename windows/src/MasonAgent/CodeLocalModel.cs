@@ -117,7 +117,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     {
         using var client = clientFactory?.Invoke() ?? new LocalAiClient();
         var server = await Server(client, cancellation); Verify(server);
-        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);if(!digest)profile.Sampling?.Apply(options);
+        var options = digest?new ChatGenerationOptions { Purpose="mason:digest", Reasoning=server.Reasoning?"off":"default",Temperature=0,TimeoutMinutes=15 }:CodeNativeProtocol.Options(server with{NativeTools=Native(server)},StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages));if(!digest)profile.Sampling?.Apply(options);
         var request=!digest&&Native(server)?CodeNativeProtocol.Project(messages):messages.Select(m=>new AiMessage(m.Role,m.Content)).ToArray();
         var count = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact coding context measurement is unavailable.");
         return new(count.Prompt, count.Context, count.Available, profile.Model);
@@ -186,7 +186,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
             bool repairing = CodeProtocol.LastSaved(messages) is { Role: "user" } last && last.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal);
             // The response schema is not part of the prompt, so it may follow the step's allowed tools.
             options.ResponseSchema = CodeSchema.Action(firstBuildAction || RequiresCompletionRecoveryAction(messages) || messages.FirstOrDefault()?.RepairingAcceptance == true, 0,
-                messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), messages.FirstOrDefault()?.RootIsOnlyDirectory == true, compactNewFile: repairing);
+                messages.FirstOrDefault()?.StepTools ?? CodeSchema.Available(messages), compactNewFile: repairing);
         }
         var request = messages.Select(m => new AiMessage(m.Role, m.Content) { Images = m.Images }).ToArray();
         var measured = await client.MeasureChat(profile, key, request, options, server, cancellation) ?? throw new InvalidOperationException("Exact context measurement is unavailable.");
@@ -407,7 +407,7 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
     bool Native(ChatServerInfo server)=>server.NativeTools&&!ToolsRejected.ContainsKey(RejectionKey);
     async Task<CodeAction> NativeNext(LocalAiClient client,ChatServerInfo server,IReadOnlyList<CodeMessage> messages,Action<string> onMessage,CancellationToken ct)
     {
-        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages),messages.FirstOrDefault()?.RootIsOnlyDirectory == true);profile.Sampling?.Apply(options);
+        var request=CodeNativeProtocol.Project(messages);var options=CodeNativeProtocol.Options(server,StepReasoning(profile,server,reasoning,messages),CodeSchema.Available(messages));profile.Sampling?.Apply(options);
         ApplyResponseRecovery(options, server, messages);
         var measured=await client.MeasureChat(profile,key,request,options,server,ct)??throw new InvalidOperationException("Exact native tool context measurement is unavailable.");
         // Reasoning and the calls share the output budget, which is the room left in the context (harness-speed §2).
@@ -438,6 +438,14 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
         InferenceCompleted?.Invoke(result);
         if(result.ObservedModel!=profile.Model)throw new InvalidDataException("Native response model identity did not match the selected model; no action was accepted.");
         var completion=ChatCompletionFeedback.From(result,plan);
+        // agent-loop.md §17: a closing answer (words, no call started) that ran out of room is kept as far as it got,
+        // and the run says it was cut short instead of failing.
+        if(completion.State!="Complete"&&result.FinishReason=="length"&&result.ToolCalls.Count==0&&result.UnreadableToolCall==null&&streamedArguments==null&&
+            !result.RecoveredToolCall&&text.ToString().Trim() is {Length:>0} partial)
+        {
+            onMessage(partial);
+            return new CodeAction(partial,null,default){ CutShort=true,ReasoningContent=thinking.Length==0?null:thinking.ToString(),PerformanceSummary=result.PerformanceSummary };
+        }
         if(completion.State!="Complete")throw new CodeResponseException(result.FinishReason == "length"
             ? $"The model exhausted its {output:N0}-token native action budget. Split the work into smaller complete tool calls."
             : completion.Detail,text.ToString());
@@ -468,8 +476,8 @@ public sealed partial class CodeLocalModel(AiEndpointProfile profile, string key
 /// <summary>Provider projection only. Persisted intent/receipt journal and execution policy stay provider-independent.</summary>
 public static class CodeNativeProtocol
 {
-    public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null, bool rootIsOnlyDirectory=false)=>server.NativeTools
-        ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available,rootIsOnlyDirectory),ParallelToolCalls=true,TimeoutMinutes=15 }
+    public static ChatGenerationOptions Options(ChatServerInfo server,string reasoning,IReadOnlySet<string>? available=null)=>server.NativeTools
+        ?new() { Purpose="mason:step",Reasoning=reasoning,ToolDefinitions=CodeSchema.NativeTools(available),ParallelToolCalls=true,TimeoutMinutes=15 }
         :new() { Purpose="mason:step",Reasoning=reasoning,JsonOutput=server.Llama,TimeoutMinutes=15 };
     public static AiMessage[] Project(IReadOnlyList<CodeMessage> messages)
     {
@@ -503,9 +511,10 @@ public static class CodeNativeProtocol
                         result.AddRange(tools);
                         continue;
                     }
-                    result.Add(new("assistant",action.Message) { ReasoningContent=message.ReasoningContent,ToolCalls=new AiToolCall[] { call } });continue;
+                    // agent-loop.md §16: the reasoning stays in the session for display; only the text and calls go back.
+                    result.Add(new("assistant",action.Message) { ToolCalls=new AiToolCall[] { call } });continue;
                 }
-                result.Add(new("assistant",string.IsNullOrWhiteSpace(action.Message)?"An unconfirmed tool intent was recorded without an execution receipt. Do not assume it succeeded.":action.Message) { ReasoningContent=message.ReasoningContent });continue;
+                result.Add(new("assistant",string.IsNullOrWhiteSpace(action.Message)?"An unconfirmed tool intent was recorded without an execution receipt. Do not assume it succeeded.":action.Message));continue;
             }
             if(pending!=null&&message.Role=="user"&&message.Content.StartsWith("{\"tool_result\":",StringComparison.Ordinal))
             {

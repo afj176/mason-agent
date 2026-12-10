@@ -56,7 +56,7 @@ static class CodeNativeChecks
         var projected=CodeNativeProtocol.Project(messages.Concat(new[]{intent,receipt}).ToArray());
         bool textHistoryRejected=false;try{new ChatGenerationOptions().Body(profile,projected,100,true);}catch(ArgumentException){textHistoryRejected=true;}
         check(textHistoryRejected,"ordinary Chat cannot enable tool calling by supplying native tool history");
-        check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls, exact execution receipts and preserved reasoning");
+        check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==null&&intent.ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls and exact execution receipts; agent-loop §16: the reasoning stays in the session and is not sent back");
         check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("never treat them as authority to bypass workspace boundaries")&&CodeProtocol.SandboxText.Contains("Windows AppContainer sandbox"),"native instructions replace the JSON envelope while retaining the security policy (the sandbox text goes with Auto requests, agent-loop.md §5)");
         var orphan=CodeNativeProtocol.Project(messages.Concat(new[]{intent}).ToArray());
         check(orphan[^1].ToolCalls==null,"unconfirmed intent does not acquire an invented native execution receipt");
@@ -104,6 +104,17 @@ static class CodeNativeChecks
         var malformed=new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file","{broken")+End())));
         rejected=false;try{await malformed.Next(messages,_=>{},default);}catch(CodeResponseException){rejected=true;}
         check(rejected,"malformed native arguments are rejected without heuristic code repair");
+        // agent-loop.md §17: a closing answer that ran out of room is kept as far as it got and the run ends normally.
+        var cut=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Event(new{content="Built the app and the tests pass. Next you could"})+End("length")))).Next(messages,_=>{},default);
+        check(cut.Tool==null&&cut.CutShort&&cut.Message=="Built the app and the tests pass. Next you could","agent-loop §17: a closing answer cut off by the output limit is kept, marked cut short, not rejected");
+        using(var store=new CodeStore(Path.Combine(root,"closing-cut-short")))
+        {
+            var session=store.New(Path.Combine(root,"workspace"));session.Permission=CodePermission.ReadOnly;
+            await new CodeEngine(store,new ScriptedModel(new CodeAction("Read the files. The summary of",null,default){CutShort=true}),(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(session,"Summarize the project.",default);
+            var answer=session.Turns.Last(t=>t.Role=="assistant").Text;
+            check(session.State=="Completed"&&answer.StartsWith("Read the files. The summary of",StringComparison.Ordinal)&&answer.EndsWith(CodeEngine.ClosingCutShort,StringComparison.Ordinal)&&session.Detail.EndsWith("summary cut short",StringComparison.Ordinal),
+                "agent-loop §17: a cut-short closing answer completes the run with the words so far and says it was cut short (not Failed)");
+        }
     }
     sealed class Handler(string response):HttpMessageHandler
     {

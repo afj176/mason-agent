@@ -266,7 +266,7 @@ public static class CodeSandboxFailure
     /// <summary>Whether a picked choice allows the internet or a host for this project.</summary>
     public static bool AllowsNetwork(string choice) => AllowedFolder(choice) == null && choice.StartsWith("Allow ", StringComparison.Ordinal) && choice.EndsWith(ForThisProject, StringComparison.Ordinal);
 
-    static readonly Regex NetworkSigns = new(@"Unable to load the service index|ENOTFOUND|EAI_AGAIN|Failed to establish a new connection|Could not resolve host|Temporary failure in name resolution|No such host is known|Network is unreachable|getaddrinfo failed|Name or service not known|ECONNREFUSED|Could not connect to|Unable to connect to the remote server",
+    static readonly Regex NetworkSigns = new(@"Unable to load the service index|ENOTFOUND|EAI_AGAIN|Failed to establish a new connection|Could not resolve host|Temporary failure in name resolution|No such host is known|Network is unreachable|getaddrinfo failed|Name or service not known|ECONNREFUSED|ETIMEDOUT|ECONNRESET|ProxyError|Cannot connect to proxy|tunneling socket could not be established|ERR_PROXY|Could not connect to|Unable to connect to the remote server",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     static readonly Regex WriteSigns = new(@"(?:Access to the path '(?<path>[^']+)' is denied|EACCES: permission denied, (?:open|mkdir|scandir) '(?<path>[^']+)'|EPERM: operation not permitted, (?:open|mkdir) '(?<path>[^']+)'|PermissionError: \[(?:Errno 13|WinError 5)\][^'\r\n]*'(?<path>[^']+)')",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -277,10 +277,38 @@ public static class CodeSandboxFailure
     /// (0xC0000022) and a DLL that could not initialise (0xC0000142).</summary>
     public static bool CouldNotStart(int exitCode) => exitCode is unchecked((int)0xC0000022) or unchecked((int)0xC0000142);
 
-    public static Finding? Detect(string command, string output, string workspaceRoot, bool refusedToStart = false, IReadOnlyList<string>? refused = null)
+    /// <summary>Signs in a failed command's output that it was refused access, without naming the path.</summary>
+    static readonly Regex DenialSigns = new(@"Access is denied|Access to the path|EACCES|EPERM|Permission denied|PermissionError|WinError 5\b|UnauthorizedAccess|Operation not permitted|0x80070005|E_ACCESSDENIED",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    /// <summary>
+    /// Paths that are never the reason to ask (sandbox.md §2): Windows' own folders, which programs probe in the background
+    /// (the crypto catalog under system32\catroot, for one) and nobody grants a project, and Mason's own writable roots (the
+    /// sandbox home and temp, the allowed folders), which the sandbox already lets the command write.
+    /// </summary>
+    static bool NeverAsk(string path, IReadOnlyList<string>? ownAreas)
+    {
+        try
+        {
+            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (windows.Length > 0 && CodeSandboxProject.Within(windows, path)) return true;
+            return ownAreas != null && ownAreas.Any(area => CodeSandboxProject.Within(area, path));
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
+    }
+
+    /// <param name="ownAreas">The sandbox's writable areas (the project, its sandbox home and temp, allowed folders).</param>
+    public static Finding? Detect(string command, string output, string workspaceRoot, bool refusedToStart = false, IReadOnlyList<string>? refused = null, IReadOnlyList<string>? ownAreas = null)
     {
         string shown = command.Length > 120 ? command[..119] + "…" : command;
         if (refusedToStart) return new(false, null, "This was blocked by the sandbox", $"The sandbox would not start `{shown}`.");
+        // §2: only refusals the failure can be tied to count: the output names the path, or says access was denied.
+        // A program that probes a system file and then fails for its own reason (an intended exit 1) is not blocked.
+        if (refused is { Count: > 0 })
+        {
+            bool denied = DenialSigns.IsMatch(output);
+            refused = refused.Where(p => !NeverAsk(p, ownAreas) && (denied || output.Contains(p, StringComparison.OrdinalIgnoreCase) ||
+                Path.GetFileName(Path.TrimEndingDirectorySeparator(p)) is { Length: > 2 } leaf && output.Contains(leaf, StringComparison.OrdinalIgnoreCase))).ToArray();
+        }
         // §2: the paths the sandbox itself recorded come first; the output is only a fallback.
         if (refused is { Count: > 0 })
         {
@@ -305,6 +333,8 @@ public static class CodeSandboxFailure
             if (path.Length == 0) continue;
             string full;
             try { full = Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(workspaceRoot, path)); } catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
+            // Mason's own roots (its sandbox temp, say) are writable already: a denial there has another cause.
+            if (NeverAsk(full, ownAreas)) continue;
             if (!full.StartsWith(Path.TrimEndingDirectorySeparator(workspaceRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 return new(false, null, "This was blocked by the sandbox", $"`{shown}` couldn't write {path} outside the project from the sandbox.") { Folder = CodeSandboxRoots.Suggest(full, workspaceRoot) };
         }

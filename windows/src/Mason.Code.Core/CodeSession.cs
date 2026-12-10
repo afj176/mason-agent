@@ -542,6 +542,8 @@ public sealed record CodeAction(string Message, string? Tool, JsonElement Argume
     public bool RecoveredToolCall { get; init; }
     /// <summary>Further tool calls from the same model response, run in order after this one (harness-speed §2).</summary>
     public CodeAction[] More { get; init; } = [];
+    /// <summary>agent-loop.md §17: a closing answer the model ran out of room for; its text is kept as far as it got.</summary>
+    public bool CutShort { get; init; }
 }
 public interface ICodeModel
 {

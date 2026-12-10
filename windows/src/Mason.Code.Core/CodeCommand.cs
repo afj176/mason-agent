@@ -38,6 +38,48 @@ public static class CodeCommand
             throw new ArgumentException("Select an existing .exe. Shell scripts require an explicit interpreter and reviewed arguments.");
         return executable;
     }
+    /// <summary>
+    /// run_command and start_job: an .exe as <see cref="ResolveExecutable"/> finds it, or else a command script on PATH by
+    /// PATHEXT (npm.cmd, yarn.cmd, a project's .bat), which Windows can only start through cmd. It then runs as
+    /// cmd /d /s /c with the script and each argument quoted for cmd. An argument cmd would still read (", %, !, line breaks)
+    /// is refused rather than passed on.
+    /// </summary>
+    public static (string Executable, string[] Arguments) ResolveCommand(string value, IReadOnlyList<string> arguments, string workspace)
+    {
+        try { return (ResolveExecutable(value, workspace), arguments.ToArray()); }
+        catch (ArgumentException) when (Script(value, workspace) is { } script)
+        {
+            foreach (var argument in arguments)
+                if (argument.IndexOfAny(['"', '%', '!', '\r', '\n']) >= 0)
+                    throw new ArgumentException($"{Path.GetFileName(script)} is a command script, which runs through cmd; cmd would read the argument {argument}. Use run_shell for it.");
+            // Backslashes before the closing quote are doubled, so the program the script starts reads the quote as the end
+            // of the argument and not as part of it ("C:\my folder\" would otherwise swallow what follows).
+            static string ForCmd(string text) => text.Length > 0 && text.IndexOfAny([' ', '\t', '&', '|', '<', '>', '^', '(', ')', ',', ';', '=']) < 0 ? text
+                : "\"" + text + new string('\\', text.Length - text.TrimEnd('\\').Length) + "\"";
+            var cmd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+            return (cmd, ["/d", "/s", "/c", string.Join(" ", new[] { ForCmd(script) }.Concat(arguments.Select(ForCmd)))]);
+        }
+    }
+    /// <summary>A .cmd or .bat command script on PATH (outside the project), by PATHEXT order, or null.</summary>
+    static string? Script(string value, string workspace)
+    {
+        if (value.IndexOfAny(['/', '\\', ':', '"']) >= 0 || value.Length > 255) return null;
+        var extensions = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries)
+            .Where(e => e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var given = Path.GetExtension(value);
+        string[] names = given.Length > 0 ? extensions.Any(e => e.Equals(given, StringComparison.OrdinalIgnoreCase)) ? [value] : [] : extensions.Select(e => value + e).ToArray();
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            if (!Path.IsPathFullyQualified(directory.Trim('"'))) continue;
+            foreach (var name in names)
+            {
+                var candidate = Path.GetFullPath(Path.Combine(directory.Trim('"'), name));
+                if (candidate.StartsWith(workspace + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
     public static Task<CodeCommandResult> Run(string executable, IReadOnlyList<string> arguments, string directory, CancellationToken cancellation, string? sandboxWorkspace = null, CodeNetworkAccess? network=null,
         TimeSpan? timeout=null,Action<Func<string>>? observeLog=null,Action<Func<int,bool>>? observeOwner=null,CodeTerminalInput? terminal=null)
     {

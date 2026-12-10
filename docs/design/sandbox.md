@@ -32,6 +32,10 @@ When a command failed on such a refusal, Mason asks, with only the choices that 
 
 An allowed folder or host is remembered for the project, listed in Settings with the others, and can be removed there. After a yes the command runs again.
 
+Mason asks only about a refusal the failure can be tied to. The command must have failed, and its output must name the path or say that access was denied. A command that ends with an exit code it chose, after a program probed a system file on the way, is not blocked. Windows' own folders (such as `system32\catroot`) and Mason's own writable roots (the sandbox home and temp, the allowed folders) are never offered. A network failure, including a proxy that times out (`ETIMEDOUT`, `ECONNREFUSED`, proxy errors), offers the internet.
+
+A file or folder a command creates inside its writable areas takes that folder's grants. Some programs pass their own owner-only access list, as Python 3.13 and later do for `os.mkdir(mode=0o700)`, pytest's `tmp_path` included. On Windows the broker drops that list before the call. The new folder then inherits the project's grants, as it would without one, and the command can write inside it. Outside the writable areas nothing changes.
+
 ## 3. What commands may not change, even inside the project
 
 Writes to these are denied, and creating them is denied too: `.git/hooks`, `.git/config`, `.mason`, `.claude`, `.agents`, `.vscode`, `.idea`, `.envrc`. They run code or give instructions outside the sandbox later. Mason itself still writes its own files there; only sandboxed commands are refused. A command that needs them (such as `git init`) gets the usual question and can run outside the sandbox. Git commits, branches and fetches into `.git` otherwise work.
@@ -57,7 +61,13 @@ Commands get the user's environment minus secrets: any variable with a name part
 
 ## 7. Network
 
-Off by default. When on, every program reaches the internet through Mason's relay (proxy variables for all commands; on Windows a firewall filter for the sandbox identity allows only the relay), so it is not limited to particular runtimes. Approvals are per host and port, HTTP and HTTPS. Resolved addresses must be public. **Local servers** (a project setting) lets a command bind localhost and other commands and the browser reach it.
+Off by default. When on, every program reaches the internet through Mason's relay (proxy variables for all commands; on Windows a firewall filter for the sandbox identity allows only the relay), so it is not limited to particular runtimes. On Windows the connect filters match an app container holding Mason's network capability. Their user condition passes all three halves of the access check:
+
+- Everyone, for the normal half.
+- The capability, for the app container half.
+- The capability's group SID, for the restricted half. The engine checks this right as write-class, so a write-restricted token needs a restricting SID granted. Each sandbox token holds the group SID as one, and nothing grants that SID any file rights.
+
+A package-ID condition keeps Everyone from matching ordinary processes. Windows' app container loopback filter also stops an ordinary process from accepting a loopback connection from an app container. For write-restricted sandbox tokens, that receiving-side block is the actual loopback boundary. So receiving-side filters open only Mason's proxy ports, never other loopback ports; the proxy refuses a connection without the per-run credentials (setup revision 2). `run_command` also runs command scripts on `PATH` (`npm`, `yarn`, a `.bat`) through `cmd /d /s /c`, with each argument quoted; an argument cmd would expand is refused. Approvals are per host and port, HTTP and HTTPS. Resolved addresses must be public. **Local servers** (a project setting) lets a command bind localhost and other commands and the browser reach it.
 
 ## 8. Limits
 

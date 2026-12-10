@@ -18,9 +18,13 @@ static class NetworkSetupChecks
         check(rules.Where(r => r.Capability == local).Select(r => r.Layer).Distinct().Count() == 6, "Local servers may connect, listen and accept on loopback, IPv4 and IPv6");
         check(rules.Select((r, i) => CodeSandboxFirewall.FilterKey(i)).Distinct().Count() == rules.Count, "Each rule has its own fixed filter key, so re-running the setup replaces it");
         var conditions = CodeSandboxFirewall.Conditions(rules[0]);
-        check(conditions.Count == 3 && conditions[0].Value == "O:SYG:SYD:(A;;CC;;;" + network + ")" && conditions[2].Value == CodeSandboxNetwork.FirstProxyPort + "-" + CodeSandboxNetwork.LastProxyPort,
-            "The proxy rule matches the capability, loopback and the proxy port range");
-        check(CodeSandboxFirewall.Conditions(rules[4]).Count == 2 && CodeSandboxFirewall.Inbound(rules[4]), "A listen rule tests the local address and has no port limit");
+        check(conditions.Count == 4 && conditions[1].Value == CodeSandboxFirewall.AnyPackage && conditions[0].Value == "O:SYG:SYD:(A;;CC;;;WD)(A;;CC;;;" + network + ")(A;;CC;;;" + CodeSandboxNetwork.CapabilityGroupSid(CodeSandboxNetwork.NetworkCapability) + ")" && rules.Where(r => r.Capability.Length > 0).All(r => r.CapabilityGroup.StartsWith("S-1-5-32-", StringComparison.Ordinal)) && conditions[3].Value == CodeSandboxNetwork.FirstProxyPort + "-" + CodeSandboxNetwork.LastProxyPort,
+            "The proxy rule matches an app container holding the capability (and its group SID, for write-restricted tokens), loopback and the proxy port range");
+        var accepts = rules.Where(r => r.Capability.Length == 0).ToArray();
+        check(accepts.Length == 2 && accepts.All(r => r.Layer.StartsWith("ALE_AUTH_RECV_ACCEPT", StringComparison.Ordinal) && r.RemoteAddress is "127.0.0.1" or "::1" && r.FirstPort == CodeSandboxNetwork.FirstProxyPort && r.LastPort == CodeSandboxNetwork.LastProxyPort) &&
+            CodeSandboxFirewall.Conditions(accepts[0]).Count == 2 && CodeSandboxFirewall.Conditions(accepts[0])[1].Value == CodeSandboxNetwork.FirstProxyPort + "-" + CodeSandboxNetwork.LastProxyPort,
+            "Only Mason's proxy ports may accept loopback connections from sandboxed commands; no other loopback port is opened on the receiving side");
+        check(CodeSandboxFirewall.Conditions(rules[4]).Count == 3 && CodeSandboxFirewall.Inbound(rules[4]), "A listen rule tests the local address and has no port limit");
         // Reading the filtering engine needs administrator rights; unelevated, every lookup is refused (error 5) and the
         // count says "unknown" instead of zero. Elevated (the setup), every layer must resolve.
         var problems = CodeSandboxFirewall.Problems(rules);

@@ -112,6 +112,26 @@ static class ShellSandboxChecks
             table.AppendLine($"  {"PowerShell 5.1",-18} refused in Auto until the sandbox setup (mason sandbox-setup)");
         }
         Console.WriteLine(table.ToString().TrimEnd());
+        // sandbox.md §2: a folder a program creates with its own owner-only access list (Python 3.13+ os.mkdir(mode=0o700),
+        // pytest's tmp_path and cache folders) inherits the project's grants, so the command can write inside it.
+        if (python != null)
+        {
+            var owned = Path.Combine(root, "owner-only"); Directory.CreateDirectory(owned);
+            int before = CodeRuntimeBroker.InheritedCreates;
+            var made = await CodeCommand.Run(python, ["-c", "import os,tempfile\nos.mkdir('private', 0o700)\nopen('private/f.txt','w').write('x')\nos.mkdir('private/sub')\n" +
+                "t = tempfile.mkdtemp()\nopen(os.path.join(t, 'g.txt'), 'w').write('y')\nprint('owner-only ok')"], owned, default, owned);
+            check(made.ExitCode == 0 && made.Output.Contains("owner-only ok") && File.ReadAllText(Path.Combine(owned, "private", "f.txt")) == "x" && CodeRuntimeBroker.InheritedCreates > before,
+                "a folder made with os.mkdir(mode=0o700) (and tempfile.mkdtemp in the sandbox temp) inherits the project's grants, so the command writes inside it: " + Clip(made.Output));
+            bool hasPytest = (await CodeCommand.Run(python, ["-c", "import pytest"], owned, default, owned)).ExitCode == 0;
+            if (hasPytest)
+            {
+                File.WriteAllText(Path.Combine(owned, "test_tmp.py"), "def test_tmp(tmp_path):\n    (tmp_path / 'a.txt').write_text('a')\n    assert (tmp_path / 'a.txt').read_text() == 'a'\n");
+                var pytest = await CodeCommand.Run(python, ["-m", "pytest", "-q", "test_tmp.py"], owned, default, owned);
+                check(pytest.ExitCode == 0 && pytest.Output.Contains("1 passed") && !Directory.EnumerateDirectories(owned, "pytest-cache-files-*").Any(),
+                    "pytest's tmp_path fixture works in the sandbox and leaves no stray pytest-cache-files-* folders: " + Clip(pytest.Output));
+            }
+            else Console.WriteLine("NOTE pytest is not installed; its tmp_path check was skipped.");
+        }
     }
     static string Clip(string text) { text = text.ReplaceLineEndings(" | ").Trim(); return text.Length > 600 ? text[..600] + "…" : text; }
 }

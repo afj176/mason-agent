@@ -117,7 +117,7 @@ static class HarnessSpeedChecks
         check(CodeSandboxFailure.NetworkChoices.SequenceEqual(["Allow internet for this project", "Run outside the sandbox", "Keep blocked"]), "the sandbox question offers three choices, the project allowance first");
         check(CodeSandboxFailure.Choices(net!, false)[0] == "Allow api.nuget.org for this project" && CodeSandboxFailure.AllowsNetwork(CodeSandboxFailure.Choices(net!, false)[0]) && CodeSandboxFailure.Choices(net!, true).SequenceEqual(CodeSandboxFailure.BlockedChoices), "the network question names the host, and only when commands do not already ask per host");
         var toolCache = Path.Combine(root, "tool-cache", "v1"); Directory.CreateDirectory(toolCache);
-        var refusedWrite = CodeSandboxFailure.Detect("tool --cache", "failed", Path.Combine(root, "project"), refused: [Path.Combine(toolCache, "a.bin")]);
+        var refusedWrite = CodeSandboxFailure.Detect("tool --cache", "error: permission denied writing the cache", Path.Combine(root, "project"), refused: [Path.Combine(toolCache, "a.bin")]);
         var firstChoice = refusedWrite == null ? "" : CodeSandboxFailure.Choices(refusedWrite, false)[0];
         check(refusedWrite?.Folder is { } offered && firstChoice == "Allow writing to " + offered + " for this project" && CodeSandboxFailure.AllowedFolder(firstChoice) == offered && !CodeSandboxFailure.AllowsNetwork(firstChoice), "a write the sandbox refused asks to allow writing to its folder for this project: " + firstChoice);
 

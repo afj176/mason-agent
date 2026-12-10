@@ -13,6 +13,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     public const string RootDirectoryGuidance = "'.' is the open project folder, so there is nothing to create. Create the requested files now with write_file and bare names such as index.html.";
     /// <summary>The request text <see cref="Continue"/> sends: an acceptance continuation, so the same request resumes.</summary>
     public const string ContinueRequest = "Continue from where you paused.";
+    /// <summary>agent-loop.md §17: said under a closing answer the model ran out of room for.</summary>
+    public const string ClosingCutShort = "(The model ran out of room before finishing this summary, so it is cut short. The work is kept.)";
     /// <summary>harness-speed §8: resumes a request that paused (step limit, time limit, stop) with a fresh step budget.
     /// The UI's Continue button and the CLI's /continue call this. The request's checks, the files the model has seen and
     /// the history carry on; a user turn "continue" is recorded like any message.</summary>
@@ -324,6 +326,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         int repeatTimes = 0;
         // Set when every feature check passed but the model could not design the extra independent browser tests.
         string? reviewIncomplete = null;
+        bool closingCutShort = false;
         string IndependentReviewIncomplete(int passed) =>
             $"{passed} feature {(passed == 1 ? "check" : "checks")} passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself, or run again with a larger model.";
         // thread-first.md §4: requirements with no automatic check are for the user to try, never failed. A plan whose only
@@ -649,6 +652,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 session.LiveMessage = "";
                 // agent-loop.md §11: the model's message is what the user gets; Mason's statuses go next to it.
                 turn.Text = action.Message;
+                // agent-loop.md §17: the closing answer ran out of room; the work and the words so far are kept.
+                closingCutShort = action.CutShort && action.Tool == null;
+                if (closingCutShort) turn.Text = action.Message + "\n\n" + ClosingCutShort;
                 turn.PerformanceSummary = action.PerformanceSummary;
                 turn.Reasoning = CodeReasoning.Keep(action.ReasoningContent);
                 session.Turns.Add(turn);
@@ -733,6 +739,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                         if(lastProof is { Proven: > 0 } proven) session.Detail+=$" · proven by {proven.Proven} {(proven.Proven==1?"test":"tests")}";
                         if(acceptance!=null && reviewIncomplete!=null){session.State="Needs verification";session.Detail=IndependentReviewIncomplete(acceptance.Results.Count(r=>r.Passed));}
                     }
+                    if (closingCutShort) session.Detail += " · summary cut short";
                     Save(); return;
                 }
                 if (ask != null && Unattended)
@@ -1655,8 +1662,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if (tool == "run_shell" && sandboxed && CodeShells.Unavailable(session) is { } unavailable)
                     throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run. " + CodeStepOut.Hint);
                 var shellCommand = tool == "run_shell" ? CodeShells.Command(session, S(a, "command")) : null;
-                var executable = shellCommand?.Executable ?? CodeCommand.ResolveExecutable(S(a, "executable"), scope.Root);
-                var arguments = shellCommand?.Arguments ?? a.GetProperty("arguments").EnumerateArray().Select(p => p.GetString() ?? throw new ArgumentException("Command arguments must be strings.")).ToArray();
+                var given = shellCommand == null ? a.GetProperty("arguments").EnumerateArray().Select(p => p.GetString() ?? throw new ArgumentException("Command arguments must be strings.")).ToArray() : [];
+                // npm, yarn and other .cmd scripts run through cmd (CodeCommand.ResolveCommand).
+                var resolvedCommand = shellCommand == null ? CodeCommand.ResolveCommand(S(a, "executable"), given, scope.Root) : default;
+                var executable = shellCommand?.Executable ?? resolvedCommand.Executable;
+                var arguments = shellCommand?.Arguments ?? resolvedCommand.Arguments;
                 if (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000) throw new ArgumentException("Command arguments exceed the resource bound.");
                 activity.Authorization = sandboxed ? "Auto · Windows AppContainer sandbox · "+(session.Network==CodeNetworkMode.Ask?"network asks per destination":"network offline") : "Review required";
                 var commandSubject = tool=="run_shell"?S(a,"command").Trim():CodeCommand.CommandLine(executable, arguments);
@@ -1693,7 +1703,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     throw new UnauthorizedAccessException(refused.Message + " " + CodeStepOut.Hint + (sandboxAnswered.Contains(commandSubject) ? " " + CodeSandboxFailure.KeptBlocked : ""), refused);
                 }
                 if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                if (sandboxed && (command.ExitCode != 0 || command.Refused is { Count: > 0 }) && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode), refused: command.Refused) is { } finding && await SandboxQuestion(finding) is { } choice)
+                // sandbox.md §2: a command that succeeded was not blocked, whatever it probed on the way.
+                if (sandboxed && command.ExitCode != 0 && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode), refused: command.Refused, ownAreas: CodeSandboxProject.For(scope.Root).WritableAreas()) is { } finding && await SandboxQuestion(finding) is { } choice)
                 {
                     if (choice != CodeSandboxFailure.KeptBlocked) return await Rerun(choice);
                     return Finished(command, true, CodeSandboxFailure.KeptBlocked);

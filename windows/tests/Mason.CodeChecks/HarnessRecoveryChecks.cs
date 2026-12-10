@@ -140,7 +140,7 @@ static class HarnessRecoveryChecks
         check(truncated.Activities.TakeLast(3).All(a => a.Tool == "model_response" && a.Result.Contains("partial")) &&
             truncated.Detail.Contains("Three consecutive") && truncated.Activities.Count(a => a.Tool == "model_response") == 6,
             "repair budget resets after a valid action and retains the final rejected response");
-        var repairSchema = CodeSchema.Action(true, available: new HashSet<string> { "create_file" }, rootIsOnlyDirectory: true, compactNewFile: true);
+        var repairSchema = CodeSchema.Action(true, available: new HashSet<string> { "create_file" }, compactNewFile: true);
         var fields = repairSchema.GetProperty("properties").GetProperty("tool").GetProperty("anyOf")[0].GetProperty("properties")
             .GetProperty("arguments").GetProperty("properties");
         // create_file now creates missing parent folders, so a nested path is reachable and the path is not pattern-limited.
@@ -223,22 +223,26 @@ static class HarnessRecoveryChecks
         var steps = new Actions(
             messages =>
             {
-                var nativeListing = CodeSchema.NativeTools(rootIsOnlyDirectory: messages[0].RootIsOnlyDirectory)[0];
-                check(nativeListing.GetProperty("function").GetProperty("parameters").GetProperty("properties").GetProperty("path")
-                    .GetProperty("const").GetString() == ".", "a flat workspace exposes only the actual root for directory listings");
+                var nativeListing = CodeSchema.NativeTools()[0];
+                check(!nativeListing.GetProperty("function").GetProperty("parameters").GetProperty("properties").GetProperty("path").TryGetProperty("const", out _),
+                    "agent-loop §15: a flat workspace does not narrow the listing tool to the root (the tool list never depends on the project's state)");
                 return Tool("create_directory", new { path = "inventory}}," });
             },
             _ => Tool("create_file", new { path = "inventory/page.html", content = "nested accidentally" }),
             _ => Done());
         await new CodeEngine(store, steps, (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a page here.", default);
         check(session.State == "Blocked" && !Directory.EnumerateDirectories(project).Any(), "ambiguous root writes leave no accidental directory or file");
+        var toolLists = new List<string>();
+        string Tools(IReadOnlyList<CodeMessage> messages) => CodeSchema.NativeTools(CodeSchema.Available(messages)).GetRawText();
         await new CodeEngine(store, new Actions(
-            _ => Tool("create_directory", new { path = "./inventory" }),
+            messages => { toolLists.Add(Tools(messages)); return Tool("create_directory", new { path = "./inventory" }); },
             messages =>
             {
+                toolLists.Add(Tools(messages));
                 check(!messages[0].RootIsOnlyDirectory, "empty subdirectories are available immediately after creation");
                 return Tool("create_file", new { path = "inventory/page.html", content = "intentional" });
-            }, _ => Done()), (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a nested inventory directory.", default);
+            }, messages => { toolLists.Add(Tools(messages)); return Done(); }), (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a nested inventory directory.", default);
+        check(toolLists.Count == 3 && toolLists.Distinct().Count() == 1, "agent-loop §15: the tool list stays byte-for-byte the same while a subfolder appears during the run");
         check(File.ReadAllText(Path.Combine(project, "inventory", "page.html")) == "intentional", "explicit same-name child directories work normally");
         Directory.CreateDirectory(Path.Combine(project, "inventory}}"));
         File.WriteAllText(Path.Combine(project, "inventory}}", "literal"), "two");
