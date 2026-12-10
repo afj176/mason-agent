@@ -82,6 +82,12 @@ struct StepRowView: View {
     let changes: [FileChange]
     /// nil follows "Show full step details"; a click sets it.
     @State private var opened: Bool?
+    @Environment(\.openSettings) private var openSettings
+
+    /// A web search in this step failed: its words name the provider and the problem, and Settings › Web search fixes it.
+    var searchFailed: Bool {
+        row.failed && row.indices.contains { $0 < activities.count && activities[$0].tool == "web_search" && activities[$0].state == .failed }
+    }
 
     var isOpen: Bool { opened ?? model.fullStepDetails }
 
@@ -124,6 +130,12 @@ struct StepRowView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(row.label + (row.detail.isEmpty ? "" : ", " + row.detail) + (row.figure.isEmpty ? "" : ", " + row.figure))
             .accessibilityHint(isOpen ? "Folds this step" : "Opens this step")
+            if searchFailed {
+                Button("Search settings") { model.settingsTab = "general"; openSettings() }
+                    .buttonStyle(LinkButtonStyle())
+                    .font(.system(size: 12))
+                    .padding(.leading, 46).padding(.bottom, 4)
+            }
             if isOpen {
                 StepOpenedView(opened: Steps.opened(row, activities, changes: changes, full: model.fullStepDetails))
                     .padding(.leading, 46).padding(.trailing, 12).padding(.top, 2).padding(.bottom, 8)

@@ -162,6 +162,18 @@ enum Term {
             saved = nil
         }
     }
+    /// One line typed without showing it on screen, for an API key. Echo comes back on afterwards, whatever happens.
+    static func readHidden() -> String? {
+        guard isatty(0) != 0 else { return readLine() }
+        var previous = termios()
+        guard tcgetattr(0, &previous) == 0 else { return readLine() }
+        var quiet = previous
+        quiet.c_lflag &= ~tcflag_t(ECHO)
+        quiet.c_lflag |= tcflag_t(ECHONL)
+        tcsetattr(0, TCSANOW, &quiet)
+        defer { tcsetattr(0, TCSANOW, &previous) }
+        return readLine()
+    }
     /// One key in raw mode, or nil after a tenth of a second with none.
     static func key() -> UInt8? {
         var byte: UInt8 = 0

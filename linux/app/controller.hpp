@@ -174,6 +174,8 @@ public:
     /// Asks a server that is not registered yet what tools it offers, for the Add tools dialog. `done` runs on the main
     /// thread with the tools, or with why it could not ask.
     void discover_new_mcp(const McpServer& server, std::function<void(const std::vector<McpTool>&, const std::string&)> done);
+    /// Settings › Web search's Test: one search with the saved choice, off the main thread; `done` runs on it.
+    void test_web_search(std::function<void(const web::SearchCheck&)> done);
     std::string mcp_busy;  ///< The server being asked, or empty.
     /// "/schedule ..." typed in the request box: list, add, switch or remove a schedule, or run one now.
     void schedule_command(const std::string& arguments);

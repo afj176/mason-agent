@@ -1025,6 +1025,8 @@ final class CLI {
             for line in try Generation.command(rest, endpoint: endpoint).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/policy":
             for line in try Policies.command(rest, workspace: workspace).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
+        case "/search":
+            try await searchCommand(rest)
         case "/network":
             for line in try NetworkSettings.sessionCommand(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
@@ -1174,6 +1176,11 @@ final class CLI {
         if choice != .files { typeAhead = result.request.replacingOccurrences(of: "\n", with: " ") }
     }
 
+    /// /search, with the test search shown as a busy line that Esc cancels.
+    func searchCommand(_ rest: String) async throws {
+        try await SearchCLI.run(rest, home: home) { label, work in try await self.busy(label) { _ in await work() } }
+    }
+
     func help() {
         let rows = [
             ("/new [request]", "Start a separate session, optionally with its first request"),
@@ -1219,6 +1226,9 @@ final class CLI {
             ("/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"),
             ("/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"),
             ("/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"),
+            ("/search", "Where web_search sends searches: DuckDuckGo, SearXNG, Brave Search or Tavily"),
+            ("/search use duckduckgo|searxng ADDRESS|brave|tavily", "Choose the search provider; Brave and Tavily ask for the key without showing it"),
+            ("/search test [query]", "Run one search with the chosen provider and say what it found"),
             ("/sandbox", "Folders outside the project this project's commands may write, hidden paths, passed variables, local servers (see /sandbox help)"),
             ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
             ("/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree); you review and apply its changes when it's done"),

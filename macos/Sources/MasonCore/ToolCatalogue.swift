@@ -65,7 +65,7 @@ public enum ToolCatalogue {
         tool("mcp_resources", "mcp", "Lists an MCP server's resources"),
         tool("mcp_read", "mcp", "Reads a resource from an MCP server"),
         tool("web_fetch", "web", "Reads a web page over HTTPS, asking before each new host", internet: true),
-        tool("web_search", "web", "Searches the web with DuckDuckGo, asking first", internet: true),
+        tool("web_search", "web", "Searches the web with the provider chosen in Settings › Web search", internet: true),
     ]
 
     public static func entry(_ name: String) -> Entry? { entries.first { $0.name == name.lowercased() } }

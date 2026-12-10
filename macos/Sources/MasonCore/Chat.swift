@@ -342,7 +342,7 @@ public enum Chat {
                                                                    subject: host))
                         if answer == .always { try? NetworkSettings.addChatHost(host, home: home) }
                         return answer != .no
-                    }, transport: tools.webTransport, resolve: tools.webResolve)
+                    }, transport: tools.webTransport, resolve: tools.webResolve, home: home)
                 }
                 guard let web = reader else { throw MasonError("The web could not be read.") }
                 do {

@@ -71,7 +71,11 @@ internal static class CodeIsolatedBrowser
             ?? throw new FileNotFoundException("Microsoft Edge is required to open a page in the isolated browser.");
         return driver.Chromium.LaunchAsync(new() { ExecutablePath = edge, Headless = true, ChromiumSandbox = true, Timeout = 15000,
             Args = ["--disable-extensions", "--disable-background-networking", "--disable-sync", "--disable-quic", "--disable-features=ExternalProtocolDialogShowAlwaysOpenCheckbox",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--proxy-server=http://discard.invalid:9", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND"] });
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--proxy-server=http://discard.invalid:9", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND",
+                // WebGL draws in software, the same on every computer. Without a GPU (a VM, a CI runner) Edge otherwise
+                // falls back to Windows' WARP renderer, which leaves a WebGL canvas one colour, so a page that draws
+                // would be reported as blank. Only the project's own pages are opened here, offline.
+                "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
     }
 
     /// <summary>One visit of a page in a fresh offline context at the given width.</summary>

@@ -65,7 +65,7 @@ public static class CodeToolCatalog
         new("mcp_resources", "mcp", "Lists an MCP server's resources"),
         new("mcp_read", "mcp", "Reads one MCP resource"),
         new("web_fetch", "web", "Reads a web page over HTTPS, after you allow its host", Internet: true),
-        new("web_search", "web", "Searches the web with DuckDuckGo, after you allow it", Internet: true),
+        new("web_search", "web", "Searches the web with the provider chosen in Settings › Web search", Internet: true),
     ];
 
     public static CodeToolInfo? Find(string name) => All.FirstOrDefault(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase));

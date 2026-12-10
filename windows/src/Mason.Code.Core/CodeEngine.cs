@@ -1011,7 +1011,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 });
                 try
                 {
-                    if(tool=="web_search"){CodeProtocol.Exact(a,"query");return new(await web.Search(S(a,"query"),ct));}
+                    if(tool=="web_search"){CodeProtocol.Exact(a,"query");return new(await web.Search(S(a,"query"),ct,CodeWebSearchSettings.Load(store.SettingsRoot)));}
                     var keys=a.ValueKind==JsonValueKind.Object?a.EnumerateObject().Select(p=>p.Name).ToArray():[];
                     if(keys.Contains("offset"))CodeProtocol.Exact(a,"url","offset");else CodeProtocol.Exact(a,"url");
                     int offset=keys.Contains("offset")&&a.GetProperty("offset").ValueKind==JsonValueKind.Number?a.GetProperty("offset").GetInt32():0;

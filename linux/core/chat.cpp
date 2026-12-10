@@ -332,7 +332,7 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
                     const ChatAnswer answer = ask({"network", "Allow Mason to read " + host + "?", "Chat reads pages from " + host + " over HTTPS: a GET with no cookies or passwords. Always keeps " + host + " for every chat on this computer.", host});
                     if (answer == ChatAnswer::Always) network_settings::allow_in_chat(tools.home, host);
                     return answer != ChatAnswer::No;
-                }, tools.resolve, tools.fetch);
+                }, tools.resolve, tools.fetch, tools.home);
             }
             const std::string url = text("url"), query = trim(text("query"));
             std::string subject = query;
@@ -352,6 +352,12 @@ std::string perform(const ToolCall& call, ChatConversation& conversation, const 
                 step.subject = subject + " · denied";
                 step.state = "denied";
                 return denied.what();
+            }
+            catch (const SearchFailed& failed) {
+                // The §4 words, as they are: the model and the step row say the same (search-providers.md §4).
+                step.subject = subject + " · error";
+                step.state = "failed";
+                return failed.what();
             }
         }
         if (call.name == "read_skill") {

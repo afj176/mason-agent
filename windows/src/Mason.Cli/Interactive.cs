@@ -741,6 +741,7 @@ internal sealed partial class Interactive
             case "/access": Access(rest); return true;
             case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
+            case "/search": await WebSearchCommand(rest); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/remote": Lines(RemoteModelServers.Command(rest, host)); return true; // docs/design/harness-parity.md §15
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
@@ -836,7 +837,7 @@ internal sealed partial class Interactive
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
             ("/exit", "Leave (Ctrl+C twice also works)"),
         ];
-        rows = [.. rows[..^2], .. HarnessHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
+        rows = [.. rows[..^2], .. HarnessHelp, .. WebSearchHelp, .. WorkflowHelp, ("/theme light|dark|system", "Light or dark, or follow the system (shared with Mason Agent)"), .. rows[^2..]];
         Term.Line();
         foreach (var (command, text) in rows) Term.Line($"  {Term.Paint(Term.Accent, command.PadRight(36))} {Term.Paint(Term.Dim, text)}");
         Term.Line();

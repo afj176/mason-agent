@@ -102,6 +102,17 @@ private:
     /// Settings › When Mason changes files: the default for new sessions, and committing after each run.
     void build_changes();
     GtkWidget* updates_row_ = nullptr;
+    /// Settings › Web search (docs/design/search-providers.md §3): where web_search sends searches, the chosen
+    /// provider's address or key, and Test. Rebuilt in place when the choice changes.
+    void build_web_search();
+    void fill_web_search();
+    /// Runs Test once, off the main thread; the line under the chosen provider says how it went.
+    void test_web_search();
+    Gtk::Box web_search_{Gtk::Orientation::VERTICAL, 0};
+    Gtk::Label* web_result_ = nullptr;
+    std::string web_result_text_;
+    bool web_result_good_ = false;
+    int web_test_round_ = 0;
     /// Shows a file's text, read-only.
     void show_text(const std::string& title, const std::string& path, const std::string& text);
 };

@@ -189,6 +189,7 @@ public sealed partial class MainWindow : Window
         currentRoute = name;
         if(name == "Code") refreshCodeProfiles?.Invoke();
         if(name == "Chat") refreshNativeChatProfiles?.Invoke();
+        if(name == "Settings" && changed) refreshWebSearch?.Invoke();
         if(name == "Models and connections") refreshModelLibrary?.Invoke();
         foreach(var view in pages) view.Value.Visibility = view.Key == name ? Visibility.Visible : Visibility.Collapsed;
         pageContext.Visibility = Visibility.Collapsed;

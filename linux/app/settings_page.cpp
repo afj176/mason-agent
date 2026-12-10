@@ -13,6 +13,8 @@
 #include "sandbox.hpp"
 #include "policy.hpp"
 #include "roles.hpp"
+#include "search_settings.hpp"
+#include "web.hpp"
 #include "updates.hpp"
 
 namespace mason::app {
@@ -81,6 +83,7 @@ Gtk::Entry* entry_row(AdwPreferencesGroup* into, const std::string& title, const
 SettingsPage::SettingsPage(Controller& controller) : controller_(controller) {
     page_.set_margin(24);
     build_general();
+    build_web_search();
     build_changes();
     build_appearance();
     page_.append(content_);
@@ -186,6 +189,212 @@ void SettingsPage::build_general() {
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(general), automatic);
     gtk_box_append(page_.gobj(), general);
+}
+
+void SettingsPage::build_web_search() {
+    gtk_box_append(page_.gobj(), GTK_WIDGET(web_search_.gobj()));
+    fill_web_search();
+}
+
+void SettingsPage::fill_web_search() {
+    while (Gtk::Widget* child = web_search_.get_first_child()) web_search_.remove(*child);
+    web_result_ = nullptr;
+    const fs::path home = controller_.home().empty() ? data_home() : controller_.home();
+    const search_settings::Choice choice = search_settings::load(home);
+    GtkWidget* group = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(group), "Web search");
+    adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(group), Glib::Markup::escape_text(search_settings::kIntro).c_str());
+    Gtk::CheckButton* first = nullptr;
+    for (const std::string& provider : search_settings::providers()) {
+        // One row per provider: a radio, the bold name and its note (§1).
+        GtkWidget* line = adw_action_row_new();
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(line), ("<b>" + Glib::Markup::escape_text(search_settings::name(provider)) + "</b>").c_str());
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(line), Glib::Markup::escape_text(search_settings::note(provider)).c_str());
+        adw_action_row_set_subtitle_lines(ADW_ACTION_ROW(line), 3);
+        auto* radio = Gtk::make_managed<Gtk::CheckButton>();
+        if (first) radio->set_group(*first);
+        else first = radio;
+        radio->set_active(provider == choice.provider);
+        radio->set_valign(Gtk::Align::CENTER);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(radio->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, search_settings::name(provider).c_str(), -1);
+        adw_action_row_add_prefix(ADW_ACTION_ROW(line), GTK_WIDGET(radio->gobj()));
+        adw_action_row_set_activatable_widget(ADW_ACTION_ROW(line), GTK_WIDGET(radio->gobj()));
+        radio->signal_toggled().connect([this, radio, provider, home] {
+            if (!radio->get_active()) return;
+            search_settings::Choice now = search_settings::load(home);
+            if (now.provider == provider) return;
+            now.provider = provider;
+            // The choice is saved even when the test that follows fails (§3).
+            try {
+                search_settings::save(home, now);
+            } catch (const std::exception& error) {
+                controller_.notice.emit(error.what());
+            }
+            web_result_text_.clear();
+            Glib::signal_idle().connect_once([this] {
+                fill_web_search();
+                test_web_search();
+            });
+        });
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), line);
+        if (provider != choice.provider) continue;
+        // The chosen row opens: the address or the key, Test, Remove key, the result line and where to get a key.
+        GtkWidget* detail = adw_preferences_row_new();
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(detail), FALSE);
+        auto* inside = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+        inside->set_margin_start(48);
+        inside->set_margin_end(12);
+        inside->set_margin_top(8);
+        inside->set_margin_bottom(12);
+        auto* controls = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        Gtk::Editable* field = nullptr;
+        std::function<bool()> save_field;  // true when something was saved
+        if (provider == search_settings::kSearxng) {
+            auto* address = Gtk::make_managed<Gtk::Entry>();
+            address->set_text(choice.searxng);
+            address->set_placeholder_text("http://localhost:8888");
+            address->set_hexpand(true);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(address->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "SearXNG address", -1);
+            controls->append(*address);
+            field = address;
+            save_field = [this, address, home] {
+                const std::string typed = trim(address->get_text());
+                search_settings::Choice now = search_settings::load(home);
+                const std::optional<std::string> kept = search_settings::searxng_address(typed);
+                if (!kept) {
+                    if (!typed.empty() && web_result_) {
+                        web_result_text_ = search_settings::kBadAddress;
+                        web_result_good_ = false;
+                        web_result_->set_text(web_result_text_);
+                        web_result_->remove_css_class("success");
+                        web_result_->add_css_class("warning");
+                    }
+                    return false;
+                }
+                address->set_text(*kept);
+                if (*kept == now.searxng) return false;
+                now.searxng = *kept;
+                try {
+                    search_settings::save(home, now);
+                } catch (const std::exception& error) {
+                    controller_.notice.emit(error.what());
+                    return false;
+                }
+                return true;
+            };
+        } else if (search_settings::needs_key(provider)) {
+            const bool saved = !search_settings::key(home, provider).empty();
+            auto* key = Gtk::make_managed<Gtk::PasswordEntry>();
+            key->set_show_peek_icon(true);
+            // The saved key is never shown: only that one is saved.
+            g_object_set(key->gobj(), "placeholder-text", saved ? "Key saved" : "Paste your API key", nullptr);
+            key->set_hexpand(true);
+            gtk_accessible_update_property(GTK_ACCESSIBLE(key->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, (search_settings::name(provider) + " API key").c_str(), -1);
+            controls->append(*key);
+            field = key;
+            save_field = [this, key, provider, home] {
+                const std::string typed = trim(key->get_text());
+                if (typed.empty()) return false;
+                try {
+                    search_settings::save_key(home, provider, typed);
+                } catch (const std::exception& error) {
+                    controller_.notice.emit(error.what());
+                    return false;
+                }
+                key->set_text("");
+                return true;
+            };
+        }
+        auto* test = Gtk::make_managed<Gtk::Button>("Test");
+        test->signal_clicked().connect([this, save_field] {
+            const bool changed = save_field && save_field();
+            if (changed) {
+                Glib::signal_idle().connect_once([this] {
+                    fill_web_search();
+                    test_web_search();
+                });
+            } else {
+                test_web_search();
+            }
+        });
+        controls->append(*test);
+        if (search_settings::needs_key(provider)) {
+            auto* remove = Gtk::make_managed<Gtk::Button>("Remove key");
+            remove->set_sensitive(!search_settings::key(home, provider).empty());
+            remove->signal_clicked().connect([this, provider, home] {
+                try {
+                    search_settings::remove_key(home, provider);
+                } catch (const std::exception& error) {
+                    controller_.notice.emit(error.what());
+                }
+                web_result_text_.clear();
+                Glib::signal_idle().connect_once([this] { fill_web_search(); });
+            });
+            controls->append(*remove);
+        }
+        if (field && save_field) {
+            // Saving the key or address (Enter) runs Test once (§3).
+            auto submit = [this, save_field] {
+                if (!save_field()) return;
+                Glib::signal_idle().connect_once([this] {
+                    fill_web_search();
+                    test_web_search();
+                });
+            };
+            if (auto* entry = dynamic_cast<Gtk::Entry*>(field)) entry->signal_activate().connect(submit);
+            else if (auto* password = dynamic_cast<Gtk::PasswordEntry*>(field)) g_signal_connect_data(password->gobj(), "activate", G_CALLBACK(+[](GtkPasswordEntry*, gpointer data) { (*static_cast<std::function<void()>*>(data))(); }),
+                                                                                                  new std::function<void()>(submit), +[](gpointer data, GClosure*) { delete static_cast<std::function<void()>*>(data); }, GConnectFlags(0));
+        }
+        inside->append(*controls);
+        auto* result = Gtk::make_managed<Gtk::Label>();
+        result->set_xalign(0);
+        result->set_wrap(true);
+        result->set_selectable(false);
+        result->set_text(web_result_text_);
+        result->add_css_class(web_result_good_ ? "success" : "warning");
+        result->set_visible(!web_result_text_.empty());
+        inside->append(*result);
+        web_result_ = result;
+        if (search_settings::needs_key(provider)) {
+            auto* link = Gtk::make_managed<Gtk::LinkButton>(search_settings::key_link(provider), search_settings::key_link_text(provider));
+            link->set_halign(Gtk::Align::START);
+            inside->append(*link);
+        }
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(detail), GTK_WIDGET(inside->gobj()));
+        adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), detail);
+    }
+    gtk_box_append(web_search_.gobj(), group);
+    auto* footer = Gtk::make_managed<Gtk::Label>(search_settings::kFooter);
+    footer->set_xalign(0);
+    footer->set_wrap(true);
+    footer->set_margin_top(8);
+    footer->add_css_class("dim-label");
+    footer->add_css_class("caption");
+    web_search_.append(*footer);
+}
+
+void SettingsPage::test_web_search() {
+    const int round = ++web_test_round_;
+    web_result_text_ = "Testing…";
+    web_result_good_ = false;
+    if (web_result_) {
+        web_result_->set_text(web_result_text_);
+        web_result_->remove_css_class("success");
+        web_result_->remove_css_class("warning");
+        web_result_->set_visible(true);
+    }
+    const fs::path home = controller_.home().empty() ? data_home() : controller_.home();
+    controller_.test_web_search([this, round, home](const web::SearchCheck& check) {
+        if (round != web_test_round_) return;  // a newer test, or another provider, came since
+        const std::string provider = search_settings::load(home).provider;
+        web_result_good_ = check.found;
+        web_result_text_ = check.found ? "✓ " + check.text + (search_settings::needs_key(provider) ? " Key saved on this computer only." : "") : check.text;
+        if (!web_result_) return;
+        web_result_->set_text(web_result_text_);
+        web_result_->remove_css_class(check.found ? "warning" : "success");
+        web_result_->add_css_class(check.found ? "success" : "warning");
+        web_result_->set_visible(true);
+    });
 }
 
 void SettingsPage::build_changes() {

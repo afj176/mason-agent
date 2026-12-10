@@ -144,8 +144,12 @@ public sealed partial class MainWindow
                         lines.Add("search “" + query + "”");
                     else if (CodeScenes.PathOf(call) is { } path && !lines.Contains(path)) lines.Add(path);
                     else if (call.Tool == "list_files") lines.Add("list " + (CodeScenes.Argument(call, "path") ?? "."));
+                    else if (call.Tool == "web_search" && CodeScenes.Argument(call, "query") is { } searched) lines.Add("web search “" + searched + "”");
                 }
-                return DetailLines(lines, null);
+                // search-providers.md §4: a failed search shows the same words the model got, with a way to Settings › Web search.
+                var searchFailure = calls.LastOrDefault(c => c.Tool == "web_search" && CodeScenes.Failed(c) && c.Result.Contains(CodeWebSearchSettings.Place, StringComparison.Ordinal));
+                if (searchFailure != null) lines.Add(searchFailure.Result);
+                return DetailLines(lines, searchFailure == null ? null : ("Search settings", () => openTab("settings", "web-search")));
             }
             case CodeStepKind.Browser:
             {

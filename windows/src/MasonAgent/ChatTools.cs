@@ -75,7 +75,7 @@ public static class ChatTools
         {
             "web_fetch" => (object)new { name, description = "Read a public HTTPS page as text, 20,000 characters at a time from offset (default 0). The user approves each new host.",
                 parameters = Parameters(new() { ["url"] = Text("The full https:// address"), ["offset"] = new { type = "integer", minimum = 0 } }, "url") },
-            "web_search" => new { name, description = "Search the web with DuckDuckGo. Returns up to 8 results with title, address and snippet.", parameters = Parameters(new() { ["query"] = Text("What to search for") }, "query") },
+            "web_search" => new { name, description = "Search the web. Returns up to 8 results with title, address and snippet. Read a result with web_fetch.", parameters = Parameters(new() { ["query"] = Text("What to search for") }, "query") },
             "read_skill" => new { name, description = "Read one of the listed skills by name before doing work it covers.", parameters = Parameters(new() { ["name"] = Text("The skill's name") }, "name") },
             "mcp_tools" => new { name, description = "List the tools Mason may call on one of the listed MCP servers.", parameters = Parameters(new() { ["server"] = Text("The server's name") }, "server") },
             "mcp_call" => new { name, description = "Call an allowed tool on an MCP server with JSON object arguments. The user approves each call.",
@@ -156,16 +156,22 @@ public static class ChatTools
                     if (!switches.Web || !InternetOn(session.Root)) throw new UnauthorizedAccessException("The internet is off for this conversation.");
                     var web = new CodeWeb((host, token) => session.Host(name, host, token), session.Send, session.Resolve);
                     step.Subject = name == "web_fetch" ? Field(arguments, "url") : Field(arguments, "query");
+                    string? searchFailure = null;
                     try
                     {
-                        if (name == "web_search") return await web.Search(Field(arguments, "query"), ct);
+                        if (name == "web_search")
+                        {
+                            try { return await web.Search(Field(arguments, "query"), ct, CodeWebSearchSettings.Load(session.Root)); }
+                            // search-providers.md §4: the same words go to the model and to the step row.
+                            catch (CodeSearchException failed) { searchFailure = failed.Message; return failed.Message; }
+                        }
                         int offset = arguments.TryGetProperty("offset", out var at) && at.ValueKind == JsonValueKind.Number ? at.GetInt32() : 0;
                         return await web.Fetch(Field(arguments, "url"), offset, ct);
                     }
                     finally
                     {
-                        step.Outcome = string.Join(" · ", web.Receipts.Select(r => r.Host + " " + r.Outcome));
-                        step.Failed = web.Receipts.LastOrDefault() is { } last && !last.Outcome.StartsWith("allowed", StringComparison.Ordinal);
+                        step.Outcome = searchFailure ?? string.Join(" · ", web.Receipts.Select(r => r.Host + " " + r.Outcome));
+                        step.Failed = searchFailure != null || web.Receipts.LastOrDefault() is { } last && !last.Outcome.StartsWith("allowed", StringComparison.Ordinal);
                     }
                 }
                 case "read_skill":

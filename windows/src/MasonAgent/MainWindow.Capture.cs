@@ -32,6 +32,7 @@ public sealed partial class MainWindow
         {
             ("code", () => Navigate("Code")),
             ("chat", () => Navigate("Chat")),
+            ("web-search", OpenSearchSettings),
         };
         // The Models page's five tabs (boards M1–M5).
         foreach (var (name, tab) in new[] { ("models-inuse", 0), ("models-picks", 1), ("models-library", 2), ("models-discover", 3), ("models-engines", 4) })

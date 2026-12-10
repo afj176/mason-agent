@@ -159,7 +159,7 @@ final class SmallModelHarnessTests: XCTestCase {
     // MARK: §5 DuckDuckGo's refusal
 
     func testDuckDuckGosBotCheckIsARefusalNotAnEmptySearch() {
-        let refusal = "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch."
+        let refusal = "DuckDuckGo refused this automated search. Choose another search provider in Settings › Web search. Meanwhile, fetch a documentation address you know with web_fetch."
         XCTAssertEqual(WebSearch.refusal, refusal)
         XCTAssertEqual(WebSearch.answer(status: 202, html: "<html><body></body></html>", query: "swift"), refusal, "HTTP 202 is the check")
         let challenge = """
