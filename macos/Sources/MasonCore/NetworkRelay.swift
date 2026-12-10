@@ -111,7 +111,8 @@ public enum NetworkSettings {
 
     /// Whether web_fetch and web_search are offered: always, unless the setting is "off".
     public static func webAllowed(home: URL = DataHome.url) -> Bool { mode(home: home) != "off" }
-    public static func webAllowed(_ session: Session, home: URL = DataHome.url) -> Bool { mode(session, home: home) != "off" }
+    /// Full access opens any site without asking, so the web tools are offered whatever the setting says.
+    public static func webAllowed(_ session: Session, home: URL = DataHome.url) -> Bool { AccessLevel.of(session) == .full || mode(session, home: home) != "off" }
 
     /// What a setting means, in one plain sentence.
     public static func describe(_ mode: String) -> String {

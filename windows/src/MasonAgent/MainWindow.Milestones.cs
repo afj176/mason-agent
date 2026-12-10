@@ -107,7 +107,7 @@ public sealed partial class MainWindow
             }
             var plan = session.Milestones;
             message.Text = item.Workflow.Length == 0 ? "Recording observation…" : $"Running {item.Workflow}…";
-            bool auto = session.Mode == "build" && session.Permission == CodePermission.Auto;
+            bool auto = session.Mode == "build" && session.Permission >= CodePermission.Auto;
             if (item.Workflow.Length != 0 && auto && item.Receipt != null)
             {
                 plan = plan.Select(m => m.Id == item.Id ? m with { Receipt = null } : m).ToArray();

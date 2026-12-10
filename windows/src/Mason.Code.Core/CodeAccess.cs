@@ -20,7 +20,9 @@ public static class CodeAccess
         new(CodePermission.ReadOnly, "Plan", "Reads and answers. Changes nothing, runs nothing.", "Plan", "plan"),
         new(CodePermission.ReviewEdits, "Ask before changes", "You OK each edit and each command.", "Ask before changes", "ask"),
         new(CodePermission.WorkspaceEdits, "Edit files", "Edits land; asks before running commands.", "Edit files", "edits"),
-        new(CodePermission.Auto, "Auto", "Edits files without asking. Commands ask unless a saved rule allows them; they run with your account and internet.", "Auto", "auto"),
+        new(CodePermission.Auto, "Auto", "Edits land; commands you allowed run, others ask.", "Auto", "auto"),
+        // access.md "Full access": never asks; deny rules still refuse and project hooks still ask.
+        new(CodePermission.FullAccess, "Full access", "Edits, runs any command and opens any site without asking.", "Full access", "full"),
     ];
 
     public static readonly CodeAccessInternet[] Internet =
@@ -42,7 +44,7 @@ public static class CodeAccess
     {
         var level = Level(session);
         return PromptMarker + level.Name + ". " + level.Detail + " The user sets it with the access chip under the message box " +
-            "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it. " +
+            "(Plan, Ask before changes, Edit files, Auto, Full access; Shift+Tab switches), or /access in the terminal. You cannot change it. " +
             (level.Permission == CodePermission.ReadOnly
                 ? "If the request needs changes or commands, call request_access with the reason; the user picks a level and the request continues."
                 : "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.");
@@ -58,7 +60,8 @@ public static class CodeAccess
     /// level is build with that permission. A build session never keeps Look only.</summary>
     public static void Apply(CodeSession session, CodePermission level)
     {
-        if (level == CodePermission.ReadOnly) { session.Mode = "ask"; return; }
+        // Picking Plan also ends "Allow all commands this session" (access.md, board B).
+        if (level == CodePermission.ReadOnly) { session.Mode = "ask"; CodeSessionAllows.Clear(session.Id); return; }
         session.Mode = "build"; session.Permission = level;
     }
 
@@ -75,7 +78,16 @@ public static class CodeAccess
     public static CodeAccessInternet InternetChoice(CodeNetworkMode mode) => Internet.FirstOrDefault(c => c.Mode == mode) ?? Internet[1];
 
     /// <summary>The Access chip: "Auto · Internet asks".</summary>
-    public static string Label(CodeSession session) => Change(EffectivePermission(session)).Short + " · " + InternetChoice(EffectiveInternet(session)).Short;
+    public static string Label(CodeSession session) => Change(EffectivePermission(session)).Short + " · " + InternetWords(session);
+
+    /// <summary>The internet setting's short words; Full access allows every site, so it says so.</summary>
+    public static string InternetWords(CodeSession session) =>
+        IsFull(session) ? FullInternet : InternetChoice(EffectiveInternet(session)).Short;
+
+    public const string FullInternet = "Allowed by Full access";
+
+    /// <summary>Whether the session is at Full access (access.md): build, with the FullAccess permission.</summary>
+    public static bool IsFull(CodeSession session) => EffectivePermission(session) == CodePermission.FullAccess;
 
     /// <summary>The shell commands run in, by name.</summary>
     public static string Shell(CodeSession session) => session.Shell == CodeShellKind.Direct ? "Executables only" : CodeShells.Name(CodeShells.Effective(session));
@@ -92,10 +104,10 @@ public static class CodeAccess
                "  Level     " + changes + "\n" +
                "  Internet  " + line + "\n" +
                "  Shell     " + Shell(session) + "\n" +
-               "/access plan|ask|edits|auto · /access internet off|web";
+               "/access plan|ask|edits|auto|full · /access internet off|web";
     }
 
-    public const string Usage = "Use /access plan|ask|edits|auto, or /access internet off|web.";
+    public const string Usage = "Use /access plan|ask|edits|auto|full, or /access internet off|web.";
 
     /// <summary>Reads the words after /access. Unknown words throw ArgumentException with the usage.</summary>
     public static CodeAccessRequest Parse(string rest)
@@ -115,6 +127,7 @@ public static class CodeAccess
         var all = string.Join(' ', words);
         // "look" and "look only" were the old words for Plan.
         if (all is "look" or "look only" or "read only" or "readonly") all = "plan";
+        if (all is "full-access" or "full access") all = "full";
         var change = Changes.FirstOrDefault(c => c.Word == all || c.Short.Equals(all, StringComparison.OrdinalIgnoreCase) || c.Name.Equals(all, StringComparison.OrdinalIgnoreCase))
             ?? throw new ArgumentException(Usage);
         return new(change.Permission, null);
@@ -128,7 +141,7 @@ public static class CodeAccess
         if (request.Permission is { } permission) Apply(session, permission);
         if (request.Internet is { } mode) session.Network = mode;
         var text = Render(session);
-        if (request.Permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) text += "\n" + reason;
+        if (request.Permission >= CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) text += "\n" + reason;
         return text;
     }
 }

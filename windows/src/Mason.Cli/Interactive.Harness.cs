@@ -11,7 +11,8 @@ internal sealed partial class Interactive
         ("/skills on|off NAME", "Switch a skill on or off for this project"),
         ("/skill NAME [request]", "Run a request that follows a skill"),
         ("/access", "What Mason may do in this session: level, internet and shell"),
-        ("/access plan|ask|edits|auto", "Set the level: Plan, Ask before changes, Edit files, or Auto"),
+        ("/access plan|ask|edits|auto|full", "Set the level: Plan, Ask before changes, Edit files, Auto or Full access"),
+        ("/access ask-commands", "Ask before commands again after Allow all commands this session"),
         ("/access internet off|web", "Set Internet for the web tools: off, or ask per site"),
         ("/tools", "What Mason can use in this project: built-in tools, skills and connectors"),
         ("/tools on|off NAME", "Switch a row on or off for this project, by short id or name"),
@@ -213,12 +214,36 @@ internal sealed partial class Interactive
     /// <summary>/access: "What Mason can touch" as text, or set Changes or Internet for this session.</summary>
     void Access(string rest)
     {
+        // access.md board B: /access ask-commands ends "Allow all commands this session".
+        if (rest.Trim().Equals("ask-commands", StringComparison.OrdinalIgnoreCase))
+        {
+            CodeSessionAllows.Clear(session.Id);
+            Term.Line(Term.Paint(Term.Dim, "  Commands ask again in this session."));
+            return;
+        }
+        if (CodeAccess.Parse(rest).Permission == CodePermission.FullAccess && !ConfirmFullAccess()) return;
         var text = CodeAccess.Command(rest, session);
         store.Save(session);
         Term.Line();
         var lines = text.Split('\n');
         for (int i = 0; i < lines.Length; i++)
             Term.Line("  " + (i == 0 ? Term.Paint(Term.Bold, lines[i]) : i == 4 ? Term.Paint(Term.Dim, lines[i]) : i > 4 ? Term.Paint(Term.Yellow, lines[i]) : lines[i]));
+    }
+
+    /// <summary>Full access's one-time warning (access.md, board C). True when confirmed before on this computer or now.</summary>
+    bool ConfirmFullAccess()
+    {
+        if (CodeFullAccess.Confirmed(host)) return true;
+        Term.Line(Term.Paint(Term.Yellow, "  ! Full access: Mason runs any command and opens any site without asking, as you."));
+        Term.Line(Term.Paint(Term.Yellow, "    \"Always deny\" rules still apply."));
+        if (!Term.Interactive) { Term.Line("  Not changed: there is no terminal to ask. Start with --full-access instead."); return false; }
+        Term.Write("  Turn it on for this session? (y/N) ");
+        char answer = Choose("yYnN\r\n\x1b", CancellationToken.None);
+        bool yes = answer is 'y' or 'Y';
+        Term.Line(yes ? "y" : "n");
+        if (!yes) { Term.Line(Term.Paint(Term.Dim, "  Kept " + CodeAccess.Level(session).Name + ".")); return false; }
+        CodeFullAccess.SetConfirmed(host);
+        return true;
     }
 
     /// <summary>The prompt and banner's access words: "Auto · Internet asks · Tools 9".</summary>

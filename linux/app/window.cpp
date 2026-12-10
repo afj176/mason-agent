@@ -612,6 +612,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     row->append(plus_);
     row->append(project_chip_);
     row->append(access_button_);
+    row->append(commands_pill_);
     auto* spacer = Gtk::make_managed<Gtk::Box>();
     spacer->set_hexpand(true);
     row->append(*spacer);
@@ -2163,6 +2164,12 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     auto* decline = Gtk::make_managed<Gtk::Button>("Decline");
     decline->signal_clicked().connect([this] { controller_.answer(false); });
     buttons->append(*allow);
+    // A command's ask (docs/design/access.md, board B): this command and every later one in the session, in memory only.
+    if (ApprovalRules::is_command(request.tool)) {
+        auto* session_wide = Gtk::make_managed<Gtk::Button>(access_tools::kAllowAllCommands);
+        session_wide->signal_clicked().connect([this] { controller_.allow_commands_this_session(); });
+        buttons->append(*session_wide);
+    }
     buttons->append(*always);
     buttons->append(*spacer);
     buttons->append(*decline);

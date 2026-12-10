@@ -475,6 +475,8 @@ public:
     void set_permission(Permission permission) {
         session_.permission = permission;
         session_.ask_only = permission == Permission::ReadOnly;
+        // Plan also ends "Allow all commands this session".
+        if (session_.ask_only) access_tools::set_commands_allowed(session_.id, false);
         store_.save(session_);
     }
 
@@ -1178,8 +1180,16 @@ private:
         }
         if (detail.size() > 40) term::line(bar + paint(term::dim, "… " + std::to_string(detail.size() - 40) + " more lines"));
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return false; }
+        // A command's ask (docs/design/access.md, board B): 1 Yes, 2 Yes, all commands this session, 3 Always allow, 4 No.
+        const bool commands = ApprovalRules::is_command(request.tool);
         while (true) {
-            term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + " always for this project…   " + paint(term::accent, "n") + " decline  › ");
+            if (commands) {
+                term::line("  " + paint(term::accent, "1") + " Yes   " + paint(term::accent, "2") + " Yes, all commands this session   " + paint(term::accent, "3") + " Always allow \"" +
+                           ApprovalRules::suggestion(request.tool, request.subject) + "” in this project   " + paint(term::accent, "4") + " No");
+                term::write("  " + paint(term::bold, "Allow?") + "  › ");
+            } else {
+                term::write("  " + paint(term::bold, "Allow?") + "  " + paint(term::accent, "y") + " once   " + paint(term::accent, "a") + " always for this project…   " + paint(term::accent, "n") + " decline  › ");
+            }
             term::drain_keys();
             char choice = 0;
             while (choice == 0) {
@@ -1187,10 +1197,17 @@ private:
                 const int pressed = term::key();
                 if (pressed < 0) continue;
                 if (pressed == 3 || pressed == 27) choice = 'n';
-                else if (std::string("yan").find(static_cast<char>(std::tolower(pressed))) != std::string::npos) choice = static_cast<char>(std::tolower(pressed));
+                else if (commands && pressed >= '1' && pressed <= '4') choice = "ysan"[pressed - '1'];
+                else if (std::string(commands ? "ysan" : "yan").find(static_cast<char>(std::tolower(pressed))) != std::string::npos) choice = static_cast<char>(std::tolower(pressed));
             }
             if (choice == 'n') { term::line(paint(term::yellow, "declined")); return false; }
             if (choice == 'y') { term::line(paint(term::green, "allowed once")); return true; }
+            if (choice == 's') {
+                // In memory only: /access ask-commands, picking Plan or leaving the CLI ends it.
+                access_tools::set_commands_allowed(session_.id, true);
+                term::line(paint(term::green, "all commands allowed for this session") + paint(term::dim, "  ·  /access ask-commands asks again"));
+                return true;
+            }
             term::line("always");
             if (request.tool == "network") {
                 // A host is kept exactly as named, in the project's one list of always-allowed hosts.
@@ -1260,7 +1277,7 @@ private:
         if (name == "/new") {
             if (!session_.turns.empty()) {
                 const Session previous = session_;
-                session_ = store_.create(workspace_.root(), previous.permission);
+                session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
                 session_.ask_only = previous.ask_only;
                 store_.save(session_);
             }
@@ -1290,7 +1307,7 @@ private:
                 if (doomed.id == session_.id) {
                     // The session in use is gone: carry on in a fresh one with the same permission.
                     const Session previous = session_;
-                    session_ = store_.create(workspace_.root(), previous.permission);
+                    session_ = store_.create(workspace_.root(), previous.permission == Permission::FullAccess ? Permission::ReviewEdits : previous.permission);
                     session_.ask_only = previous.ask_only;
                     store_.save(session_);
                     term::line(paint(term::dim, "  New session · " + mode_name()));
@@ -1319,6 +1336,7 @@ private:
         }
         if (name == "/ask") {
             session_.ask_only = true;
+            access_tools::set_commands_allowed(session_.id, false);
             store_.save(session_);
             term::line(paint(term::dim, "  Plan: Mason reads and answers. It changes nothing and runs nothing."));
             return true;
@@ -1331,6 +1349,8 @@ private:
             return true;
         }
         // The older words for /access: read (Plan), review (Ask before changes), edits (Edit files) and auto (Auto).
+        // The old /permission words reach Full access through /access, so its one-time warning still shows.
+        if ((name == "/permission" || name == "/permissions") && (to_lower(rest) == "full" || to_lower(rest) == "full-access")) { name = "/access"; rest = "full"; }
         if (name == "/permission" || name == "/permissions") {
             if (rest.empty()) { term::line("  " + mode_name() + paint(term::dim, "  ·  /access plan | ask | edits | auto")); return true; }
             const std::string choice = to_lower(rest);
@@ -1529,7 +1549,7 @@ private:
             return true;
         }
         if (name == "/task" || name == "/tasks") {
-            const std::string said = background::command(rest, workspace_, endpoint, session_.permission == Permission::Auto && !session_.ask_only, background::own_program(), store_.home());
+            const std::string said = background::command(rest, workspace_, endpoint, auto_or_full(session_.permission) && !session_.ask_only, background::own_program(), store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             return true;
         }
@@ -1628,6 +1648,17 @@ private:
             return true;
         }
         if (name == "/access") {
+            // Full access warns once per computer (docs/design/access.md, board C).
+            if (access_tools::level_from(rest) == access_tools::Level::Full && access_tools::level_of(session_) != access_tools::Level::Full && !access_tools::full_access_confirmed(store_.home())) {
+                term::line("  " + paint(std::string(term::yellow) + term::bold, access_tools::kFullTitle));
+                term::line("  " + std::string(access_tools::kFullBody));
+                for (const char* bullet : access_tools::full_bullets()) term::line(paint(term::dim, "  · ") + bullet);
+                if (!term::interactive) { term::line(paint(term::dim, "  Not turned on: there is no terminal to ask. mason --full-access starts a session at Full access.")); return true; }
+                term::write("  " + std::string(access_tools::kFullConfirm) + "? y/N ");
+                const std::string answer = to_lower(trim(read_line().value_or("")));
+                if (answer != "y" && answer != "yes") { term::line(paint(term::dim, "  Kept " + mode_name() + ".")); return true; }
+                access_tools::confirm_full_access(store_.home());
+            }
             const std::vector<std::string> lines = split(access_tools::command(rest, session_, store_.home()), '\n');
             store_.save(session_);
             for (size_t i = 0; i < lines.size(); i++) {
@@ -1713,7 +1744,8 @@ private:
             {"/skills on|off NAME", "Switch a skill on or off for this project"},
             {"/skill NAME [request]", "Run a request that follows a skill"},
             {"/access", "What Mason may do in this session: the level, Internet, the switches and the shell"},
-            {"/access plan|ask|edits|auto", "Set the level: Plan, Ask before changes, Edit files, or Auto"},
+            {"/access plan|ask|edits|auto|full", "Set the level: Plan, Ask before changes, Edit files, Auto or Full access"},
+            {"/access ask-commands", "Ask before commands again after \"Yes, all commands this session\""},
             {"/access internet off|web|all", "Set Internet: off, web asks, or all ask"},
             {"/tools", "What Mason can use in this project: built-in tools, skills and connectors"},
             {"/tools on|off NAME", "Switch a row on or off for this project, by its short id or name"},
@@ -3788,11 +3820,12 @@ private:
 };
 
 const char* const kUsage =
-    "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto]\n"
+    "mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access]\n"
     "  Opens an interactive session in the current folder. No options are needed: mason uses a model that is\n"
     "  already running, restarts the one you used last, or helps you choose or download one.\n"
     "  New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works),\n"
-    "  --edits at Edit files and --auto at Auto. /access changes the level in a session.\n"
+    "  --edits at Edit files, --auto at Auto and --full-access at Full access (no asks; deny rules still refuse).\n"
+    "  /access changes the level in a session.\n"
     "mason chat [--resume] [--endpoint URL --model ID]\n"
     "  Chat with the model, not tied to a project: the same saved chats as Mason Agent's Chat. It can read the web,\n"
     "  read skills and call MCP servers, asking first. --resume continues the latest chat.\n"
@@ -3871,6 +3904,8 @@ int main(int argc, char** argv) {
         if (name == "--help" || name == "-h") { std::cout << kUsage << script::kUsage; return 0; }
         if (name == "--version") { std::cout << "mason " MASON_VERSION "\n"; return 0; }
         if (name == "--auto") permission = Permission::Auto;
+        // The flag is the consent: no warning (docs/design/access.md).
+        else if (name == "--full-access") permission = Permission::FullAccess;
         else if (name == "--edits") permission = Permission::WorkspaceEdits;
         else if (name == "--review") permission = Permission::ReviewEdits;
         else if (name == "--plan" || name == "--read-only") permission = Permission::ReadOnly;

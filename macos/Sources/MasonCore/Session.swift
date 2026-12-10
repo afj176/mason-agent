@@ -10,6 +10,9 @@ public enum Permission: String, Codable, CaseIterable {
     case workspaceEdits
     /// Edits apply and commands run without asking, inside the macOS sandbox limited to the project.
     case auto
+    /// Full access (docs/design/access.md, board A): everything Auto may do, without asking and outside the sandbox.
+    /// Saved "Always deny" rules still refuse, and project hooks still ask.
+    case fullAccess = "full"
 
     public var label: String {
         switch self {
@@ -17,8 +20,12 @@ public enum Permission: String, Codable, CaseIterable {
         case .reviewEdits: return "review edits"
         case .workspaceEdits: return "workspace edits"
         case .auto: return "auto (sandboxed)"
+        case .fullAccess: return "full access"
         }
     }
+
+    /// Whether it may do what Auto may: Auto and Full access.
+    public var allowsAuto: Bool { self == .auto || self == .fullAccess }
 }
 
 public struct ToolCall: Codable, Equatable {
@@ -56,6 +63,8 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var helper: HelperTrace? = nil
     /// For check_page: the labels of the controls its steps clicked, in order, so the step can say what was tried.
     public var clicked: [String]? = nil
+    /// Set when Mason answered the call's ask itself: "Allowed by Full access" or "Allowed for this session".
+    public var allowedBy: String? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
     public static func label(_ tool: String) -> String { tool.replacingOccurrences(of: "_", with: " ") }

@@ -245,6 +245,11 @@ private:
     /// Carries out one of the extra tools. Returns nothing when the tool is not one of them; otherwise the state and the result.
     std::optional<std::pair<std::string, std::string>> perform_extra(const ToolCall& call, const json& arguments, const Workspace& workspace, Session& session, const CancelToken& cancel);
     bool allowed(const ApprovalRequest& request, Session& session);
+    /// What answers an ask without the user (docs/design/access.md): a saved rule (a deny rule first), then Full access
+    /// (not a project's hooks), then "Allow all commands this session" for a command. Nothing when the user is asked.
+    std::optional<bool> answered_unasked(const ApprovalRequest& request, const Session& session);
+    /// The step note for the call in progress when Full access or the session allow answered its ask: "Allowed by Full access".
+    std::string allowed_note_;
     /// Puts an entry on the session's and the request's "Mason caught" ledger and tells the app.
     void note(Session& session, const std::string& kind, const std::string& detail, const std::string& activity_id = "");
     /// Asks the model for the next step, streaming what it sends as events (text, thinking, tool calls as they start),

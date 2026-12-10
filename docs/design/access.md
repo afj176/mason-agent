@@ -95,7 +95,7 @@ and Claude Code has bypass mode; both stop asking for a whole session. Mason doe
 - The chip turns amber (amber border, light amber fill, shield icon) while Full access is on.
 - It belongs to the session. New sessions start at Ask before changes; a forked session drops it to Ask before
   changes as Auto does; request_access never offers it; background runs and schedules never start in it.
-- The internet line in the menu reads "Allowed by Full access" while it is on.
+- The web tools are on at Full access even when Internet is Off, and the menu's Internet line reads "Allowed by Full access".
 - The model is told: `Access level: Full access. Edits, runs any command and opens any site without asking. ...`
 - Finished steps say **Allowed by Full access** where they say "Allowed once".
 

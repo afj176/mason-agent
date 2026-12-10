@@ -358,7 +358,10 @@ extension Agent {
     func webReader(_ session: Session) -> WebReader {
         if let web { return web }
         let ask = approve, home = home, workspace = session.workspace
+        // Full access opens any site without asking (board A).
+        let full = AccessLevel.of(session) == .full
         let made = WebReader(ask: { host in
+            if full { return !ApprovalRules(home: home, workspace: workspace).denies(tool: "network", subject: host) }
             if NetworkSettings.alwaysAllowed(home: home, workspace: workspace).contains(host) { return true }
             return await ask(ApprovalRequest(tool: "network", title: "Allow Mason to read \(host)?",
                                              detail: "web_fetch and web_search read pages from \(host) over HTTPS for this request. Only the address is sent: no cookies, passwords or files. Always keeps \(host) for this project.",
@@ -372,6 +375,7 @@ extension Agent {
         guard call.name == "web_fetch" || call.name == "web_search" else { return nil }
         guard NetworkSettings.webAllowed(session, home: home) else { throw MasonError("The internet is off for this session (/network). Tell the user what you would look up instead.") }
         let reader = webReader(session)
+        if AccessLevel.of(session) == .full { allowedNote = AccessLevel.allowedByFull }
         do {
             if call.name == "web_search" {
                 emit(.status("Searching the web"))

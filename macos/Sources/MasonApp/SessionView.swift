@@ -92,6 +92,7 @@ struct ActivityRow: View {
                 Text(activity.subject).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 if activity.state == .denied { Text("declined").foregroundStyle(Brand.caution) }
                 if activity.state == .skipped { Text("Skipped · repeated").foregroundStyle(Brand.caution) }
+                if let note = activity.allowedBy, activity.state != .denied { Text(note).foregroundStyle(.secondary) }
             }
             .font(.system(size: Size.ui))
             .accessibilityElement(children: .combine)
@@ -317,6 +318,12 @@ struct ApprovalCard: View {
             HStack {
                 Button("Allow once") { model.answer(pending, allow: true) }.keyboardShortcut(.defaultAction)
                     .buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                // A command ask also offers every command for the rest of this session (board B).
+                if SessionAllow.isCommand(pending.request.tool) {
+                    Button(SessionAllow.button) { model.answer(pending, allow: true, allCommands: true) }
+                        .buttonStyle(ShellButtonStyle(size: 13))
+                        .help("Runs this command and every later one in this session without asking. Deny rules still refuse.")
+                }
                 Button("Always allow…") { prefix = ApprovalRules.suggestion(tool: pending.request.tool, subject: pending.request.subject); showRule = true }
                     .buttonStyle(ShellButtonStyle(size: 13))
                 Spacer()

@@ -79,10 +79,11 @@ final class CLI {
     init(store: SessionStore, workspace: Workspace, session: Session) { self.store = store; self.workspace = workspace; self.session = session }
 
     static let usage = """
-        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto]
+        mason [--workspace PATH] [--resume] [--endpoint URL --model ID] [--plan | --review | --edits | --auto | --full-access]
           Opens an interactive session in the current folder. No options are needed: mason uses a model that is
           already running, restarts the one you used last, or helps you choose or download one.
           New sessions start at Ask before changes (--review). --plan starts at Plan (--read-only also works), --edits at Edit files, --auto at Auto.
+          --full-access starts at Full access: any command and any site without asking (the flag is the consent).
         mason --run-due
           Starts the scheduled requests that are due as background runs, and exits. For launchd or cron; the app does this itself while open.
         mason chat [--resume]
@@ -107,7 +108,7 @@ final class CLI {
         while index < arguments.count {
             let name = arguments[index]; index += 1
             switch name {
-            case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due": flags.insert(String(name.dropFirst(2)))
+            case "--auto", "--edits", "--review", "--read-only", "--resume", "--run-due", "--full-access": flags.insert(String(name.dropFirst(2)))
             case "--plan": flags.insert("read-only")
             case "--workspace", "--endpoint", "--model":
                 guard index < arguments.count else { FileHandle.standardError.write(Data("\(name) needs a value.\n".utf8)); return 1 }
@@ -147,7 +148,8 @@ final class CLI {
                 }
             }
             let cli = CLI(store: store, workspace: workspace, session: session)
-            if let chosen = ["auto": AccessLevel.auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
+            // --full-access needs no warning: the flag is the consent (docs/design/access.md).
+            if let chosen = ["full-access": AccessLevel.full, "auto": .auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
             if let url = values["endpoint"], let model = values["model"] {
                 // A server on the local network is added by naming it here, and marked remote (harness-parity §15).
                 let checked = try Connections.explicitlyAdded(url)
@@ -171,9 +173,26 @@ final class CLI {
     var modeName: String { Access.level(session).name }
     /// The status line's access words: `Ask before changes · Internet asks · Tools 9`.
     var accessLine: String {
-        Access.label(session, home: home) + " · Tools \(ToolRows.count(ToolRows.rows(session, workspace: workspace, home: home)))"
+        Access.label(session, home: home) + (SessionAllow.commands(session.id) ? " · " + SessionAllow.pill : "")
+            + " · Tools \(ToolRows.count(ToolRows.rows(session, workspace: workspace, home: home)))"
     }
     func setLevel(_ level: AccessLevel) { AccessLevel.apply(level, to: &session); try? store.save(session) }
+
+    /// The first time Full access is picked on this computer, the warning as a y/N question (board C). Confirming saves
+    /// `full-access-confirmed`; anything else keeps the level as it was.
+    func confirmsFullAccess() -> Bool {
+        if AccessLevel.of(session) == .full || AccessLevel.fullAccessConfirmed(home: home) { return true }
+        Term.line()
+        Term.line("  " + Term.paint(Term.yellow + Term.bold, AccessLevel.fullWarningTitle))
+        Term.line("  " + AccessLevel.fullWarningText)
+        for bullet in AccessLevel.fullWarningBullets { Term.line(Term.paint(Term.dim, "  · " + bullet)) }
+        guard Term.interactive else { Term.line(Term.paint(Term.yellow, "  Kept " + Access.level(session).name + ": there is no terminal to ask.")); return false }
+        Term.write("  " + AccessLevel.fullWarningConfirm + "? [y/N] › ")
+        let answer = readLine()?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        guard answer == "y" || answer == "yes" else { Term.line(Term.paint(Term.dim, "  Kept " + Access.level(session).name + ".")); return false }
+        AccessLevel.confirmFullAccess(home: home)
+        return true
+    }
 
     func loop(resumed: Bool) async {
         watchInterrupts()
@@ -538,7 +557,7 @@ final class CLI {
             return out
         }
         // The same words the row had while it ran, now with how it ended.
-        let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : ""
+        let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : activity.allowedBy.map { "  " + $0 } ?? ""
         let words = LiveWords.tool(activity.tool, subject: activity.subject.components(separatedBy: .newlines).joined(separator: " "), lines: written)
         out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
         guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return out }
@@ -649,7 +668,8 @@ final class CLI {
 
     // MARK: approvals
 
-    /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines.
+    /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines. A command ask numbers
+    /// its four choices (board B): 1 Yes, 2 Yes, all commands this session, 3 Always allow "…" in this project, 4 No.
     func approve(_ request: ApprovalRequest) -> Bool {
         let tool = request.tool.replacingOccurrences(of: "_", with: " "), bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
@@ -671,17 +691,35 @@ final class CLI {
         }
         if detail.count > 40 { Term.line(bar + Term.paint(Term.dim, "… \(detail.count - 40) more lines")) }
         guard Term.interactive else { Term.line(bar + "Declined: there is no terminal to ask."); return false }
+        let command = SessionAllow.isCommand(request.tool)
         while true {
-            Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) always for this project…   \(Term.paint(Term.accent, "n")) decline  › ")
+            if command {
+                let suggested = Term.clip(ApprovalRules.suggestion(tool: request.tool, subject: request.subject), 40)
+                Term.line("  " + [("1", "Yes"), ("2", SessionAllow.cliChoice), ("3", "Always allow \"\(suggested)\" in this project"), ("4", "No")]
+                    .map { Term.paint(Term.accent, $0.0) + ". " + $0.1 }.joined(separator: "   "))
+                Term.write("  \(Term.paint(Term.bold, "Allow?"))  › ")
+            } else {
+                Term.write("  \(Term.paint(Term.bold, "Allow?"))  \(Term.paint(Term.accent, "y")) once   \(Term.paint(Term.accent, "a")) always for this project…   \(Term.paint(Term.accent, "n")) decline  › ")
+            }
             Term.drainKeys()
             var choice: Character = " "
+            // A command ask also takes its numbers: 1 is y, 2 all commands this session, 3 is a, 4 is n.
+            let keys: [Character: Character] = command ? ["1": "y", "2": "s", "3": "a", "4": "n"] : [:]
             while choice == " " {
                 if current.value?.isCancelled == true { Term.line("cancelled"); return false }
                 guard let key = Term.key() else { continue }
-                if key == 3 || key == 27 { choice = "n" } else if let scalar = Unicode.Scalar(UInt32(key)), "yan".contains(Character(scalar).lowercased()) { choice = Character(Character(scalar).lowercased()) }
+                if key == 3 || key == 27 { choice = "n" } else if let scalar = Unicode.Scalar(UInt32(key)) {
+                    let typed = Character(Character(scalar).lowercased())
+                    if let mapped = keys[typed] { choice = mapped } else if "yan".contains(typed) { choice = typed }
+                }
             }
             if choice == "n" { Term.line(Term.paint(Term.yellow, "declined")); return false }
             if choice == "y" { Term.line(Term.paint(Term.green, "allowed once")); return true }
+            if choice == "s" {
+                SessionAllow.allowCommands(session.id)
+                Term.line(Term.paint(Term.green, "allowed for this session") + Term.paint(Term.dim, "  ·  /access ask-commands asks again"))
+                return true
+            }
             Term.line("always")
             let suggested = ApprovalRules.suggestion(tool: request.tool, subject: request.subject)
             Term.raw(false)
@@ -850,9 +888,10 @@ final class CLI {
             try store.save(session); Term.line(Term.paint(Term.dim, "  " + modeName + ": " + Access.level(session).detail))
         case "/permission", "/permissions":
             // The older words for the access levels; /access plan|ask|edits|auto is the same.
-            let choices: [String: AccessLevel] = ["read": .plan, "read-only": .plan, "review": .ask, "edits": .edits, "auto": .auto]
-            guard !rest.isEmpty else { Term.line("  " + modeName + Term.paint(Term.dim, "  ·  /access plan | ask | edits | auto")); break }
-            guard let level = choices[rest.lowercased()] ?? AccessLevel.named(rest) else { throw MasonError("Use /access plan, ask, edits or auto.") }
+            let choices: [String: AccessLevel] = ["read": .plan, "read-only": .plan, "review": .ask, "edits": .edits, "auto": .auto, "full": .full]
+            guard !rest.isEmpty else { Term.line("  " + modeName + Term.paint(Term.dim, "  ·  /access plan | ask | edits | auto | full")); break }
+            guard let level = choices[rest.lowercased()] ?? AccessLevel.named(rest) else { throw MasonError("Use /access plan, ask, edits, auto or full.") }
+            if level == .full, !confirmsFullAccess() { break }
             setLevel(level)
             Term.line(Term.paint(Term.dim, "  " + level.name + ": " + level.detail))
             if level == .auto, !Shell.sandboxAvailable { Term.line(Term.paint(Term.yellow, "  " + Access.advancedNoteNoSandbox)) }
@@ -989,6 +1028,7 @@ final class CLI {
             }
             await send(try Skills.request(name, request: request, workspace: workspace, home: home))
         case "/access":
+            if case .level(.full) = Access.parse(rest), !confirmsFullAccess() { break }
             let said = Access.command(rest, session: &session, home: home)
             try store.save(session)
             for line in said.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
@@ -1188,6 +1228,8 @@ final class CLI {
             ("/sessions delete NUMBER", "Delete a session from this folder, after you confirm"),
             ("/access", "What Mason may do in this session: the level, internet and the command shell"),
             ("/access plan|ask|edits|auto", "Plan, Ask before changes, Edit files, or Auto in the sandbox (look still means plan)"),
+            ("/access full", "Full access: any command and any site without asking (warns once on this computer)"),
+            ("/access ask-commands", "Ask before commands again after \"Yes, all commands this session\""),
             ("/access internet off|web|all", "Internet: off, web tools ask, or web tools and commands both ask"),
             ("/diff [path]", "Show what this session changed"),
             ("/files [text]", "The project's files as a tree, or the ones matching text; @path in a request attaches one"),

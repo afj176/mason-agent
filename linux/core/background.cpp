@@ -213,6 +213,8 @@ void remember_here(const Workspace& workspace, const fs::path& home) {
 }
 
 std::string start(const std::string& program, const Workspace& workspace, const std::string& given, const ModelEndpoint& endpoint, Permission permission, const fs::path& home, const StartOptions& options) {
+    // Background runs and schedules never start at Full access (docs/design/access.md): it becomes Auto.
+    if (permission == Permission::FullAccess) permission = Permission::Auto;
     const std::string prompt = trim(given);
     if (prompt.empty() || utf8_length(prompt) > 16000) throw Error("Describe the task in 1–16,000 characters.");
     validated_endpoint(endpoint.url);
@@ -289,6 +291,7 @@ std::optional<BackgroundTask> task(const std::string& id, const fs::path& home) 
     }
     found.automatic = value->value("auto", false);
     found.permission = value->contains("permission") ? permission_from_key(value->value("permission", "reviewEdits")) : found.automatic ? Permission::Auto : Permission::ReviewEdits;
+    if (found.permission == Permission::FullAccess) found.permission = Permission::Auto;
     found.automatic = found.permission == Permission::Auto;
     found.created = static_cast<std::time_t>(value->value("created", 0LL));
     found.created_ms = value->value("createdMs", static_cast<long long>(found.created) * 1000);

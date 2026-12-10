@@ -9,15 +9,18 @@
 #include "tools.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <set>
 
 namespace mason::access_tools {
 
-const std::array<Choice, 4>& levels() {
-    static const std::array<Choice, 4> list = {{
+const std::array<Choice, kLevels>& levels() {
+    static const std::array<Choice, kLevels> list = {{
         {"Plan", "Reads and answers. Changes nothing, runs nothing.", "Plan", "plan"},
         {"Ask before changes", "You OK each edit and each command.", "Ask before changes", "ask"},
         {"Edit files", "Edits land; asks before running commands.", "Edit files", "edits"},
         {"Auto", "Edits and runs commands in a sandbox limited to this project.", "Auto", "auto"},
+        {"Full access", "Edits, runs any command and opens any site without asking.", "Full access", "full"},
     }};
     return list;
 }
@@ -38,6 +41,7 @@ Level level_of(const Session& session) {
         case Permission::ReviewEdits: return Level::Ask;
         case Permission::WorkspaceEdits: return Level::Edits;
         case Permission::Auto: return Level::Auto;
+        case Permission::FullAccess: return Level::Full;
     }
     return Level::Ask;
 }
@@ -45,24 +49,63 @@ Level level_of(const Session& session) {
 void apply(Session& session, Level level) {
     if (level == Level::Plan) {
         session.ask_only = true;
+        // Picking Plan also ends "Allow all commands this session".
+        set_commands_allowed(session.id, false);
         return;
     }
     session.ask_only = false;
-    session.permission = level == Level::Auto ? Permission::Auto : level == Level::Edits ? Permission::WorkspaceEdits : Permission::ReviewEdits;
+    session.permission = level == Level::Full ? Permission::FullAccess : level == Level::Auto ? Permission::Auto : level == Level::Edits ? Permission::WorkspaceEdits : Permission::ReviewEdits;
 }
 
-Level next(Level level) { return static_cast<Level>((static_cast<int>(level) + 1) % 4); }
+Level next(Level level) { return static_cast<Level>((static_cast<int>(level) + 1) % kLevels); }
 
 std::optional<Level> level_from(const std::string& word) {
     const std::string text = to_lower(trim(word));
     if (text == "look") return Level::Plan;
-    for (int i = 0; i < 4; i++) {
+    if (text == "full-access" || text == "full access") return Level::Full;
+    for (int i = 0; i < kLevels; i++) {
         if (text == levels()[i].word) return static_cast<Level>(i);
     }
     return std::nullopt;
 }
 
 const Choice& choice(Level level) { return levels()[static_cast<int>(level)]; }
+
+bool full_access_confirmed(const fs::path& home) {
+    std::error_code failure;
+    return !home.empty() && fs::exists(home / "full-access-confirmed", failure);
+}
+
+void confirm_full_access(const fs::path& home) {
+    std::error_code failure;
+    fs::create_directories(home, failure);
+    write_file_atomic(home / "full-access-confirmed", now_iso() + "\n");
+}
+
+const std::array<const char*, 3>& full_bullets() {
+    static const std::array<const char*, 3> list = {"Your \"Always deny\" rules still block what they name.", "Every change can still be undone from the result card.",
+                                                    "Pick another level any time to start asking again."};
+    return list;
+}
+
+namespace {
+std::mutex allowed_lock;
+std::set<std::string>& allowed_sessions() {
+    static std::set<std::string> ids;
+    return ids;
+}
+}  // namespace
+
+void set_commands_allowed(const std::string& session_id, bool on) {
+    std::lock_guard<std::mutex> guard(allowed_lock);
+    if (on) allowed_sessions().insert(session_id);
+    else allowed_sessions().erase(session_id);
+}
+
+bool commands_allowed(const std::string& session_id) {
+    std::lock_guard<std::mutex> guard(allowed_lock);
+    return allowed_sessions().count(session_id) > 0;
+}
 
 // The session's own review/keep choice, else the default from Settings; like Windows and macOS it does not depend on
 // the access level (an older stored "ask" reads as no choice).
@@ -86,7 +129,7 @@ std::string prompt_line(const Session& session) {
     const std::string more = now == Level::Plan ? " Plan doesn't change files or run commands. If the request needs changes, call request_access with the reason."
                                                 : " If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.";
     return std::string("Access level: ") + level.name + ". " + level.detail +
-           " The user sets it with the access chip under the message box (Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal."
+           " The user sets it with the access chip under the message box (Plan, Ask before changes, Edit files, Auto, Full access; Shift+Tab switches), or /access in the terminal."
            " You cannot change it." + more;
 }
 
@@ -101,7 +144,8 @@ int internet_index(const Session& session, const fs::path& home) {
 std::string network_value(int index) { return index == 0 ? "off" : index == 2 ? "ask" : "web"; }
 
 std::string label(const Session& session, const fs::path& home) {
-    return std::string(choice(level_of(session)).short_label) + " · " + internet()[internet_index(session, home)].short_label;
+    const Level now = level_of(session);
+    return std::string(choice(now).short_label) + " · " + (now == Level::Full ? kFullInternet : internet()[internet_index(session, home)].short_label);
 }
 
 std::string shell_path() { return shell::path(); }
@@ -115,22 +159,28 @@ std::string sandbox_note() {
 std::string text(const Session& session, const fs::path& home) {
     const int change = changes_index(session), net = internet_index(session, home);
     std::string level_line = "  Level     ";
-    for (int i = 0; i < 4; i++) level_line += std::string(i ? "   " : "") + (i == change ? "● " : "○ ") + levels()[i].word;
+    for (int i = 0; i < kLevels; i++) level_line += std::string(i ? "   " : "") + (i == change ? "● " : "○ ") + levels()[i].word;
     // The internet words line up under the level words where they can.
     const char* words[] = {"off ", "web asks", "all ask"};
     std::string internet_line = "  Internet  ";
-    for (int i = 0; i < 3; i++) internet_line += std::string(i ? "   " : "") + (i == net ? "● " : "○ ") + words[i];
+    if (level_of(session) == Level::Full) internet_line += kFullInternet;
+    else for (int i = 0; i < 3; i++) internet_line += std::string(i ? "   " : "") + (i == net ? "● " : "○ ") + words[i];
     while (!internet_line.empty() && internet_line.back() == ' ') internet_line.pop_back();
     const auto on_off = [](bool on) { return std::string(on ? "on" : "off"); };
     const std::string switches = std::string("  ") + keep::kReviewLabel + ": " + on_off(review_when_done(session, home)) + " · " + keep::kCommitLabel + ": " + on_off(keep::commits(session, home));
-    return label(session, home) + "\n" + levels()[change].detail + "\n" + level_line + "\n" + internet_line + "\n" + switches + "\n  Shell     " + shell_path() +
-           "\n/access plan|ask|edits|auto · /access internet off|web|all · /changes review|keep";
+    const std::string allowed = commands_allowed(session.id) ? std::string("\n  ") + kCommandsAllowedPill + " for this session · /access ask-commands asks again" : "";
+    return label(session, home) + "\n" + levels()[change].detail + "\n" + level_line + "\n" + internet_line + "\n" + switches + allowed + "\n  Shell     " + shell_path() +
+           "\n/access plan|ask|edits|auto|full · /access internet off|web|all · /changes review|keep";
 }
 
 std::string command(const std::string& rest, Session& session, const fs::path& home) {
     const std::vector<std::string> words = split(to_lower(trim(rest)), ' ', false);
     if (words.empty()) return text(session, home);
-    const char* usage = "Use /access plan, ask, edits or auto, or /access internet off, web or all.";
+    const char* usage = "Use /access plan, ask, edits, auto or full, /access ask-commands, or /access internet off, web or all.";
+    if (words.size() == 1 && words[0] == "ask-commands") {
+        set_commands_allowed(session.id, false);
+        return std::string("Commands ask again in this session. ") + label(session, home);
+    }
     if (words[0] == "internet") {
         if (words.size() < 2) throw Error(usage);
         for (int i = 0; i < 3; i++) {
@@ -384,7 +434,7 @@ ToolsSaid tools_command(const std::string& rest, const Session& session, const f
 }
 
 std::string status(const Session& session, const fs::path& home) {
-    return label(session, home) + " · Tools " + std::to_string(tools_on(tool_rows(session, home)));
+    return label(session, home) + (commands_allowed(session.id) ? std::string(" · ") + kCommandsAllowedPill : std::string()) + " · Tools " + std::to_string(tools_on(tool_rows(session, home)));
 }
 
 }  // namespace mason::access_tools

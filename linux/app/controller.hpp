@@ -146,6 +146,11 @@ public:
     void run_queued();
     /// Answers the pending approval. A non-empty prefix also saves an always-allow rule for the project.
     void answer(bool allow, const std::string& always_prefix = "");
+    /// "Allow all commands this session" on a command's ask: allows it and every later command of the asking session,
+    /// in memory only (docs/design/access.md, board B).
+    void allow_commands_this_session();
+    /// The pill's ✕: commands in the session in view ask again.
+    void ask_commands_again();
     /// Answers a pending question with its own choices (the sandbox question) by the chosen one's index.
     void answer_choice(size_t index);
     void undo(bool redo = false);

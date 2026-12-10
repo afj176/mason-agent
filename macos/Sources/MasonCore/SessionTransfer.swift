@@ -48,7 +48,7 @@ public enum SessionTransfer {
                 restored += result.restored; skipped += result.skipped
             }
         }
-        var fork = try store.create(workspace: source.workspace, permission: source.permission == .auto ? .reviewEdits : source.permission)
+        var fork = try store.create(workspace: source.workspace, permission: source.permission.allowsAuto ? .reviewEdits : source.permission)
         fork.title = (source.title.count > 46 ? String(source.title.prefix(46)) + "…" : source.title) + " · fork"
         fork.askOnly = source.askOnly
         fork.agent = source.agent

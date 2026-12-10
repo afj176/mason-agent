@@ -378,6 +378,8 @@ std::string system_prompt(const Session& session) {
                               "Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. "
                               "When the sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first. "
                               "Never keep retrying an unsupported runtime inside the sandbox, and never stop to ask the user in prose because the sandbox blocked something.\n")
+                : session.permission == Permission::FullAccess && !plan
+                ? std::string("Full access runs commands without asking, outside any sandbox, with the user's account and internet. The user's saved deny rules still refuse what they name.\n")
                 : std::string("Commands are reviewed by the user before they run, with the user's account.\n")) +
            (plan ? "At Plan, answer from what you read; do not edit files or run commands.\n" + std::string(visuals::kPromptNote) + "\n" : std::string()) +
            "When the user corrects a convention or you learn a lasting fact about this project, you may offer it once with suggest_note; the user decides whether to keep it.\n"
@@ -1687,7 +1689,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     findings.push_back("The project's beforeVerify hook failed:\n" + gate);
                 }
                 // A separate reviewer, only when the user set one up. It reads what this session changed, once.
-                if (depth_ == 0 && session.permission == Permission::Auto && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
+                if (depth_ == 0 && auto_or_full(session.permission) && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
                     reviewed = true;
                     emit_({AgentEvent::Kind::Status, "Having the reviewer read the changes", {}});
                     emit_({AgentEvent::Kind::ModelCallStarted, "reviewer", {}});
@@ -1993,7 +1995,7 @@ void Agent::close_open_calls(Session& session) {
 }
 
 std::string Agent::run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel) {
-    if (!policy_ || !policy_->hooks || session.permission != Permission::Auto || session.ask_only || (hooks_need_sandbox_ && !shell::sandbox_available())) return "";
+    if (!policy_ || !policy_->hooks || !auto_or_full(session.permission) || session.ask_only || (hooks_need_sandbox_ && !shell::sandbox_available())) return "";
     std::map<std::string, ProjectWorkflow> found;
     try {
         found = workflows::load(workspace);
@@ -2077,6 +2079,8 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
         web_ = std::make_unique<web::Access>([this, &session](const std::string& host) {
             // A host kept for this project is not asked about again. The rule names it exactly.
             if (network_settings::always_allowed(store_.home(), session.workspace).count(host)) return true;
+            // A deny rule for the host refuses; Full access opens any other site without asking.
+            if (const std::optional<bool> answered = answered_unasked(ApprovalRequest{"network", host, "", host}, session)) return *answered;
             session.state = "Awaiting review";
             store_.save(session);
             const bool answer = approve_ && approve_(ApprovalRequest{"network", "Allow Mason to read " + host + "?",
@@ -2131,9 +2135,24 @@ bool Agent::model_reads_images() {
     }
 }
 
+std::optional<bool> Agent::answered_unasked(const ApprovalRequest& request, const Session& session) {
+    // A deny rule refuses without asking, before anything else; an allow rule answers yes (small-model-harness.md §3).
+    if (const std::optional<bool> ruled = ApprovalRules(store_.home(), session.workspace).decide(request.tool, request.subject)) return ruled;
+    // A question with its own answers is left to the user; so are a project's hooks, which come from its files, not the model.
+    if (!request.choices.empty() || request.tool == "hooks") return std::nullopt;
+    if (session.permission == Permission::FullAccess && !session.ask_only) {
+        allowed_note_ = access_tools::kAllowedByFull;
+        return true;
+    }
+    if (ApprovalRules::is_command(request.tool) && access_tools::commands_allowed(session.id)) {
+        allowed_note_ = access_tools::kAllowedForSession;
+        return true;
+    }
+    return std::nullopt;
+}
+
 bool Agent::allowed(const ApprovalRequest& request, Session& session) {
-    // A deny rule refuses without asking, before a hook's allow; an allow rule answers yes (small-model-harness.md §3).
-    if (const std::optional<bool> ruled = ApprovalRules(store_.home(), session.workspace).decide(request.tool, request.subject)) return *ruled;
+    if (const std::optional<bool> answered = answered_unasked(request, session)) return *answered;
     if (hook_allows_ && request.choices.empty()) return true;
     if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id);
     // Within one run an answer for a command or host is remembered (agent-loop.md §12): a refusal always, an approval
@@ -2470,7 +2489,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
     session.activities.push_back(activity);
     const size_t slot = session.activities.size() - 1;
     emit_({AgentEvent::Kind::ActivityStarted, "", activity});
+    allowed_note_.clear();
     auto finish = [&](const std::string& state, const std::string& result) {
+        // A step nobody was asked about says why: "Allowed by Full access" or "Allowed for this session".
+        if (!allowed_note_.empty() && state != "denied") activity.subject += (activity.subject.empty() ? "" : " · ") + allowed_note_;
+        allowed_note_.clear();
         activity.state = state;
         activity.result = result.size() > 8000 ? utf8_prefix(result, 8000) : result;
         session.activities[slot] = activity;

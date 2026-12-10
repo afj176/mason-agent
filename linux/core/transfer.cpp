@@ -56,7 +56,7 @@ SessionFork fork(Session& source, SessionStore& store, size_t index, bool restor
             made.skipped.insert(made.skipped.end(), result->skipped.begin(), result->skipped.end());
         }
     }
-    Session copy = store.create(source.workspace, source.permission == Permission::Auto ? Permission::ReviewEdits : source.permission);
+    Session copy = store.create(source.workspace, auto_or_full(source.permission) ? Permission::ReviewEdits : source.permission);
     copy.title = (utf8_length(source.title) > 46 ? utf8_prefix(source.title, 46) + "…" : source.title) + " · fork";
     copy.ask_only = source.ask_only;
     copy.agent = source.agent;

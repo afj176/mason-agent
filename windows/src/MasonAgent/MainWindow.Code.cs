@@ -71,7 +71,7 @@ public sealed partial class MainWindow
         string? panelMode = null;
         ChangesPanel changesPanel = null!;
         // Declared early: the page's local functions use them before their builders run.
-        TextBlock changesLabel = null!, levelHint = null!, contextText = null!; Button levelChip = null!, contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
+        TextBlock changesLabel = null!, levelHint = null!, contextText = null!; FontIcon levelGlyph = null!; Border commandsPill = null!; Action? TintLevelChipNow = null; Button levelChip = null!, contextButton = null!, surfaceMore = null!, undoAll = null!, keepAll = null!;
         Button changesTab = null!, previewTab = null!, filesPanelTab = null!; StackPanel shelfRow = null!; ContentControl? homeSlot = null;
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
@@ -366,7 +366,8 @@ public sealed partial class MainWindow
         // docs/design/access.md: one access chip, "What Mason may do", replaces Build / Ask, "When Mason changes files" and
         // Access in the + menu. Four levels, then Internet, "Review changes when done" and "Also commit after each run".
         changesLabel = new TextBlock { Text = "Ask before changes", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
-        levelChip = new Button { Content = Row(Glyph("", 12), changesLabel, Glyph("", 9)), Height = 28, MinHeight = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center };
+        levelGlyph = Glyph("", 12);
+        levelChip = new Button { Content = Row(levelGlyph, changesLabel, Glyph("", 9)), Height = 28, MinHeight = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(1), VerticalAlignment = VerticalAlignment.Center };
         ((StackPanel)levelChip.Content).Spacing = 6;
         AutomationProperties.SetName(levelChip, "What Mason may do");
         // Tinted with the theme accent; high contrast keeps the system button colours.
@@ -374,22 +375,36 @@ public sealed partial class MainWindow
         {
             if (BrandHighContrast) { levelChip.ClearValue(Control.BackgroundProperty); levelChip.ClearValue(Control.BorderBrushProperty); levelChip.ClearValue(Control.ForegroundProperty); return; }
             bool dark = levelChip.ActualTheme == ElementTheme.Dark;
+            // access.md board A: amber with a shield while Full access is on, so it is never on by surprise.
+            bool full = session != null && CodeAccess.IsFull(session);
+            levelGlyph.Glyph = full ? "\uEA18" : "\uE70F";
+            if (full)
+            {
+                var caution = ThemePalette.Caution(dark);
+                levelChip.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(dark ? (byte)40 : (byte)28, caution.R, caution.G, caution.B));
+                levelChip.BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(dark ? (byte)150 : (byte)120, caution.R, caution.G, caution.B));
+                levelChip.Foreground = new SolidColorBrush(caution);
+                return;
+            }
             levelChip.Background = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)40 : (byte)24));
             levelChip.BorderBrush = new SolidColorBrush(ThemePalette.AccentAlpha(dark, dark ? (byte)110 : (byte)80));
             levelChip.Foreground = new SolidColorBrush(ThemePalette.Accent(dark));
         }
         // The chip moves between the new-session screen and the thread, so it is tinted again whenever it is placed.
+        TintLevelChipNow = TintLevelChip;
         TintLevelChip(); levelChip.ActualThemeChanged += (_, _) => TintLevelChip(); levelChip.Loaded += (_, _) => TintLevelChip();
         var levelMenu = new StackPanel { Spacing = 2, Width = 400 };
         var levelFlyout = Fluent.Acrylic(new Flyout { Content = levelMenu, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         levelChip.Flyout = levelFlyout;
         // Sets a level on the session and shows it everywhere it appears.
-        void ChooseLevel(CodeSession owner, CodePermission level)
+        async void ChooseLevel(CodeSession owner, CodePermission level)
         {
+            if (owner != session || codeOperation != null) return;
+            if (level == CodePermission.FullAccess && !await ConfirmFullAccess(store.SettingsRoot)) return;
             if (owner != session || codeOperation != null) return;
             CodeAccess.Apply(owner, level);
             updating = true; agentMode.SelectedIndex = owner.Mode == "ask" ? 1 : 0; updating = false;
-            if (level == CodePermission.Auto && CodeShells.Unavailable(owner) is { } reason) state.Text = reason;
+            if (level >= CodePermission.Auto && CodeShells.Unavailable(owner) is { } reason) state.Text = reason;
             ShowShell(); ShowAccess(); Enable(); Save(); RenderTranscript();
         }
         Grid SwitchLine(string text, bool on, Action<bool> changed)
@@ -421,6 +436,13 @@ public sealed partial class MainWindow
                 ((StackPanel)option.Content).Spacing = 10;
                 AutomationProperties.SetName(option, choice.Name + (chosen ? ", selected" : ""));
                 if (chosen) option.Background = (Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"];
+                // Board A: the chosen Full access row is amber, like its chip.
+                if (chosen && choice.Permission == CodePermission.FullAccess && !BrandHighContrast)
+                {
+                    bool dark = levelChip.ActualTheme == ElementTheme.Dark; var caution = ThemePalette.Caution(dark);
+                    option.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(dark ? (byte)36 : (byte)26, caution.R, caution.G, caution.B));
+                    check.Foreground = ((TextBlock)words.Children[0]).Foreground = new SolidColorBrush(caution);
+                }
                 option.IsEnabled = codeOperation == null;
                 option.Click += (_, _) => { levelFlyout.Hide(); ChooseLevel(owner, choice.Permission); };
                 levelMenu.Children.Add(option);
@@ -433,7 +455,10 @@ public sealed partial class MainWindow
             var internetLine = new Grid { Padding = new Thickness(10, 2, 4, 2), MinHeight = 36 };
             internetLine.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); internetLine.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
             internetLine.Children.Add(new TextBlock { Text = "Internet", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
-            Grid.SetColumn(internet, 1); internetLine.Children.Add(internet);
+            FrameworkElement internetValue = internet;
+            if (CodeAccess.IsFull(owner))
+                internetValue = new TextBlock { Text = CodeAccess.FullInternet, Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            Grid.SetColumn(internetValue, 1); internetLine.Children.Add(internetValue);
             levelMenu.Children.Add(internetLine);
             levelMenu.Children.Add(SwitchLine("Review changes when done", CodeChangesSettings.ReviewOf(owner, store.SettingsRoot), on => { if (owner == session) { CodeChangesSettings.SetReview(owner, on); Save(); RenderTranscript(); } }));
             levelMenu.Children.Add(SwitchLine("Also commit after each run", CodeChangesSettings.CommitOf(owner, store.SettingsRoot), on => { if (owner == session) { owner.CommitAfterRun = on; Save(); } }));
@@ -461,6 +486,15 @@ public sealed partial class MainWindow
         composerProject.RegisterPropertyChangedCallback(ContentControl.ContentProperty, (_, _) => composerProject.Visibility = composerProject.Content == null ? Visibility.Collapsed : Visibility.Visible);
         composerTools.Children.Add(composerLead);
         Grid.SetColumn(levelChip, 1); composerTools.Children.Add(levelChip);
+        // access.md board B: "Commands allowed ✕" after the chip while "Allow all commands this session" is on.
+        var pillOff = new Button { Content = Glyph("\uE711", 9), Style = Token("MasonQuietButton"), Padding = new Thickness(5), MinWidth = 0, MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetName(pillOff, CodeSessionAllows.PillOff); ToolTipService.SetToolTip(pillOff, CodeSessionAllows.PillOff);
+        pillOff.Click += (_, _) => { if (session != null) CodeSessionAllows.Clear(session.Id); ShowAccess(); };
+        var pillRow = Row(new TextBlock { Text = CodeSessionAllows.Pill, FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, pillOff); pillRow.Spacing = 2;
+        commandsPill = new Border { Child = pillRow, Height = 28, CornerRadius = new CornerRadius(14), Padding = new Thickness(10, 0, 4, 0), Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
+            Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], Visibility = Visibility.Collapsed };
+        Grid.SetColumn(commandsPill, 2); composerTools.Children.Add(commandsPill);
+        CodeSessionAllows.Changed += _ => DispatcherQueue.TryEnqueue(ShowAccess);
         Grid.SetColumn(followUpButtons, 4); composerTools.Children.Add(followUpButtons);
         Grid.SetColumn(contextButton, 5); composerTools.Children.Add(contextButton);
         Grid.SetColumn(sendSlot, 6); composerTools.Children.Add(sendSlot);
@@ -1089,6 +1123,30 @@ public sealed partial class MainWindow
             if (session == null) return;
             levelChip.Flyout.ShowAt(levelChip); captureFlyout = (levelMenu, levelFlyout);
         }));
+        // access.md boards A and B: Full access in the menu and on the chip, and the command ask with its session button.
+        extraCaptures.Add(("code-command-ask", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            CodeAccess.Apply(session, CodePermission.Auto); ShowAccess();
+            _ = Approve(new CodeApproval("run_command", "gcc -O2 -Wall -Wextra -o bubbles bubbles.c -lm", "In " + Path.GetFileName(session.Workspace) + " · runs as you, with your files and internet"), CancellationToken.None);
+        }));
+        extraCaptures.Add(("code-commands-allowed", () =>
+        {
+            pendingApproval?.TrySetResult(false);
+            if (session == null) return;
+            CodeSessionAllows.AllowCommands(session.Id); ShowAccess();
+        }));
+        extraCaptures.Add(("code-full-access", () =>
+        {
+            CaptureViewer(null); if (session == null) return;
+            CodeSessionAllows.Clear(session.Id); CodeAccess.Apply(session, CodePermission.FullAccess); ShowAccess();
+        }));
+        extraCaptures.Add(("code-full-access-menu", () =>
+        {
+            if (session == null) return;
+            CodeAccess.Apply(session, CodePermission.FullAccess); ShowAccess();
+            levelChip.Flyout.ShowAt(levelChip); captureFlyout = (levelMenu, levelFlyout);
+        }));
         extraCaptures.Add(("code-harness", () => CaptureViewer("harness")));
         // Steps open in place (steps-and-rewind.md §2): the latest run's Worked card open, scrolled into view.
         extraCaptures.Add(("code-steps", () =>
@@ -1204,7 +1262,14 @@ public sealed partial class MainWindow
         toolsSettings.Click += (_, _) => { toolsFlyout.Hide(); if (session != null) OpenTab("harness", "", true); };
         addTools.Click += async (_, _) => { toolsFlyout.Hide(); await OpenAddTools(MainWindow.AddToolsSection.Skills); };
         foreach (var radio in changeChoices)
-            radio.Checked += (_, _) => { if (!updating && session != null && codeOperation == null) { session.Permission = (CodePermission)radio.Tag; ShowShell(); ShowAccess(); Enable(); Save(); } };
+            radio.Checked += async (_, _) =>
+            {
+                if (updating || session == null || codeOperation != null) return;
+                var owner = session;
+                if ((CodePermission)radio.Tag == CodePermission.FullAccess && !await ConfirmFullAccess(store.SettingsRoot)) { ShowAccess(); return; }
+                if (owner != session) return;
+                owner.Permission = (CodePermission)radio.Tag; ShowShell(); ShowAccess(); Enable(); Save();
+            };
         internetModes.Changed += index => { if (!updating && session != null && codeOperation == null) { session.Network = CodeAccess.Internet[index].Mode; ShowAccess(); Enable(); Save(); } };
         shells.SelectionChanged += (_, _) =>
         {
@@ -1548,6 +1613,8 @@ public sealed partial class MainWindow
                 internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
                 accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
                 changesLabel.Text = session == null ? "Ask before changes" : CodeAccess.Level(session).Name;
+                TintLevelChipNow?.Invoke();
+                commandsPill.Visibility = session != null && CodeSessionAllows.Commands(session.Id) ? Visibility.Visible : Visibility.Collapsed;
                 ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
                 accessSubtitle.Text = "This session · " + (project?.Name ?? (session == null ? "no project" : Path.GetFileName(session.Workspace)));
                 ToolTipService.SetToolTip(accessChip, session == null ? "What Mason can touch" : CodeAccess.Change(permission).Detail + " " + CodeAccess.InternetChoice(internet).Detail);
@@ -2556,6 +2623,13 @@ public sealed partial class MainWindow
                     choiceRow.Children.Add(choice);
                 }
                 approvalBody.Children.Add(choiceRow);
+            }
+            else if (isCommand && owner != null)
+            {
+                // access.md board B: once, this session, always, decline.
+                var allowSession = Button(CodeSessionAllows.Button, (_, _) => { CodeSessionAllows.AllowCommands(owner.Id); completion.TrySetResult(true); });
+                AutomationProperties.SetName(allowSession, CodeSessionAllows.Button);
+                approvalBody.Children.Add(Row(allow, allowSession, always, decline));
             }
             else approvalBody.Children.Add(Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));

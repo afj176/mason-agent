@@ -14,7 +14,10 @@ enum class Permission {
     ReviewEdits,     ///< Asks before each edit and each command.
     WorkspaceEdits,  ///< Edits apply without asking; commands still ask.
     Auto,            ///< Edits apply and commands run without asking, inside a sandbox limited to the project.
+    FullAccess,      ///< Full access: nothing asks (deny rules and project hooks still do); commands run outside the sandbox, with the internet.
 };
+/// Auto or Full access: the levels that edit and run commands without asking. Everything Auto may do, Full access may do too.
+inline bool auto_or_full(Permission permission) { return permission == Permission::Auto || permission == Permission::FullAccess; }
 std::string permission_label(Permission permission);
 std::string permission_key(Permission permission);
 Permission permission_from_key(const std::string& key);

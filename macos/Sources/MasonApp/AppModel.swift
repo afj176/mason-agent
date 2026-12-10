@@ -82,6 +82,8 @@ final class AppModel: ObservableObject {
     /// What Mason caught during the running request, as it happens.
     @Published var liveCaught: [Caught] = []
     @Published var approval: PendingApproval?
+    /// The first-time Full access warning is open (docs/design/access.md, board A).
+    @Published var fullAccessAsk = false
     @Published var choice: PendingChoice?
     @Published var notice: String?
     /// The latest error turned into words, so a notice that reports it shows the check-failed pose.
@@ -619,11 +621,29 @@ final class AppModel: ObservableObject {
         if selection == session.id { selection = sessions.first?.id }
     }
 
-    /// The access chip's level: Plan, Ask before changes, Edit files or Auto (docs/design/access.md).
+    /// The access chip's level: Plan, Ask before changes, Edit files, Auto or Full access (docs/design/access.md). The
+    /// first time Full access is picked on this Mac, the warning asks first; Cancel keeps the level as it was.
     func setLevel(_ level: AccessLevel) {
         guard var current = session, !running, AccessLevel.of(current) != level else { return }
+        if level == .full, !AccessLevel.fullAccessConfirmed(home: dataHome) { fullAccessAsk = true; return }
         AccessLevel.apply(level, to: &current)
         save(current)
+    }
+
+    /// "Turn on full access" in the warning: remembered for this Mac, then the level is set.
+    func confirmFullAccess() {
+        fullAccessAsk = false
+        AccessLevel.confirmFullAccess(home: dataHome)
+        setLevel(.full)
+    }
+
+    /// Whether "Allow all commands this session" is on for a session. It lives in memory only (board B).
+    func commandsAllowed(_ session: Session) -> Bool { SessionAllow.commands(session.id) }
+
+    /// The pill's ✕: commands ask again.
+    func askBeforeCommands(_ session: Session) {
+        objectWillChange.send()
+        SessionAllow.clear(session.id)
     }
 
     /// Shift+Tab in the message box: the next level.
@@ -835,7 +855,12 @@ final class AppModel: ObservableObject {
         send()
     }
 
-    func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil) {
+    func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil, allCommands: Bool = false) {
+        // "Allow all commands this session": for the session whose request asked.
+        if allow, allCommands, let asking = runningSession ?? selection {
+            objectWillChange.send()
+            SessionAllow.allowCommands(asking)
+        }
         if allow, let prefix = alwaysPrefix, let current = session {
             var rules = ApprovalRules(workspace: current.workspace)
             do { try rules.add(tool: pending.request.tool, prefix: prefix) } catch { notice = describe(error) }

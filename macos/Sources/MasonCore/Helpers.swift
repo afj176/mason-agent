@@ -224,6 +224,9 @@ extension Agent {
         var helper = Session(workspace: session.workspace)
         helper.title = "Helper: " + HelperWords.firstLine(task, limit: 50)
         helper.permission = session.permission
+        // "Allow all commands this session" covers the helper's commands too, for as long as it runs.
+        if SessionAllow.commands(session.id) { SessionAllow.allowCommands(helper.id) }
+        defer { SessionAllow.clear(helper.id) }
         helper.network = session.network
         helper.reasoning = session.reasoning
         helper.automaticCompaction = session.automaticCompaction

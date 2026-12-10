@@ -353,6 +353,12 @@
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
     </Style>
+    <!-- access.md board A: "Turn on full access", amber like the Full access chip. -->
+    <Style x:Key="MasonCautionButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+        <Setter Property="Background" Value="{ThemeResource SystemFillColorCautionBrush}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource SystemFillColorCautionBrush}"/>
+        <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+    </Style>
     <Style x:Key="MasonSendButton" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
         <Setter Property="Width" Value="28"/>
         <Setter Property="Height" Value="28"/>

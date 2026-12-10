@@ -46,6 +46,8 @@ public static class CodeNetworkSettings
 
     /// <summary>Whether web_fetch and web_search are offered: by default, never with "off".</summary>
     public static bool WebOffered(CodeNetworkMode mode) => mode != CodeNetworkMode.Off;
+    /// <summary>Whether a session has the web tools: Full access opens any site, whatever the Internet setting (access.md).</summary>
+    public static bool WebOffered(CodeSession session) => CodeAccess.IsFull(session) || WebOffered(session.Network);
 
     /// <summary>What a setting means, in one plain sentence.</summary>
     public static string Describe(CodeNetworkMode mode) => mode switch

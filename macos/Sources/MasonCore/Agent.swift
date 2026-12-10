@@ -368,6 +368,8 @@ public final class Agent {
     var hooks: [HookCommand] = []
     /// What the PreToolUse hooks said about the call being performed.
     var hookAllows = false, hookDenied = false, hookContext = ""
+    /// Set when Mason answered the running call's ask itself (Full access, all commands this session): its step note.
+    var allowedNote: String?
     /// Times a Stop hook sent the model back to work in this request (at most three).
     var stopBlocks = 0
     /// Pictures read_file returned in this step, sent after the step's results (harness-parity §13).
@@ -492,10 +494,10 @@ public final class Agent {
         if let turn = session.turns.last { emit(.progress(turn)) }
     }
 
-    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
+    /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto or Full access.
     /// Returns what failed, or nil.
     func runHooks(_ event: String, in workspace: Workspace, session: Session) async -> String? {
-        guard policy?.hooks == true, session.permission == .auto, !session.askOnly, !hooksNeedSandbox || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else { return nil }
+        guard policy?.hooks == true, session.permission.allowsAuto, !session.askOnly, !hooksNeedSandbox || session.permission == .fullAccess || Shell.sandboxAvailable, let found = try? ProjectWorkflows.load(workspace) else { return nil }
         var failures: [String] = [], ran = false
         // A hook (a formatter after an edit) can rewrite files the model saw: what it saw is no longer their text.
         defer { if ran { forgetRewrittenSeen(workspace) } }
@@ -503,7 +505,8 @@ public final class Agent {
             do { try policy?.check("run_workflow", workflow: name) } catch { continue }
             emit(.status("Running the \(name) hook"))
             ran = true
-            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox) else { failures.append("The hook \(name) could not run."); continue }
+            // At Full access commands run outside the sandbox, the project's workflows too.
+            guard let result = try? await Shell.run(ProjectWorkflows.commandLine(workflow), in: workspace, sandboxed: hooksNeedSandbox && session.permission == .auto) else { failures.append("The hook \(name) could not run."); continue }
             if result.exitCode != 0 || result.timedOut { failures.append("The hook \(name) (\(event)) failed with exit \(result.exitCode):\n" + String(result.output.suffix(1500))) }
         }
         return failures.isEmpty ? nil : failures.joined(separator: "\n")
@@ -1430,8 +1433,10 @@ public final class Agent {
         session.activities.append(activity)
         emit(.activityStarted(activity))
         for (from, to) in corrected { caught("path", "Read \(from) as \(to).", activity: activity.id, session: &session) }
+        allowedNote = nil
         func finish(_ state: Activity.State, _ result: String) -> String {
             activity.state = state; activity.result = String(result.prefix(8000))
+            if state != .denied { activity.allowedBy = allowedNote }
             session.activities[session.activities.count - 1] = activity
             emit(.activityFinished(activity))
             return state == .completed ? result : "Error: " + result
@@ -1744,6 +1749,9 @@ public final class Agent {
         if hookAllows, request.tool != "hooks" { return true }
         let saved = ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace)
         if saved.denies(tool: request.tool, subject: request.subject) { return false }
+        // Full access answers every ask but a project's hooks, which come from the project's files (board A); "Allow
+        // all commands this session" answers the asks that run a command (board B). Deny rules refused above.
+        if let note = Agent.answeredWithoutAsking(request, session: session) { allowedNote = note; return true }
         if saved.allows(tool: request.tool, subject: request.subject) { return true }
         if !hooks.isEmpty {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
@@ -1757,6 +1765,14 @@ public final class Agent {
         session.state = "Running"
         if let key, !answer || unattended { runAnswers[key] = answer }
         return answer
+    }
+
+    /// The step note when the session's level or its "all commands this session" switch answers an ask; nil asks.
+    static func answeredWithoutAsking(_ request: ApprovalRequest, session: Session) -> String? {
+        guard request.tool != "hooks", request.choices.isEmpty else { return nil }
+        if AccessLevel.of(session) == .full { return AccessLevel.allowedByFull }
+        if SessionAllow.isCommand(request.tool), !session.askOnly, SessionAllow.commands(session.id) { return SessionAllow.note }
+        return nil
     }
 
     /// apply_patch (harness-parity §6): every file is worked out and checked before any is written; the same

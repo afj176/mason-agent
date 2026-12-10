@@ -31,7 +31,7 @@ public static partial class CodeSessionTransfer
         var copy = Clone(source);
         fork.Title = (source.Title.Length > 46 ? source.Title[..46] + "…" : source.Title) + " · fork";
         fork.Model = copy.Model; fork.ReviewerModel = copy.ReviewerModel; fork.VisualModel = copy.VisualModel;
-        fork.Mode = copy.Mode; fork.Permission = copy.Permission == CodePermission.Auto ? CodePermission.ReviewEdits : copy.Permission;
+        fork.Mode = copy.Mode; fork.Permission = copy.Permission >= CodePermission.Auto ? CodePermission.ReviewEdits : copy.Permission;
         fork.Network = copy.Network; fork.Shell = copy.Shell; fork.ShellExecutable = copy.ShellExecutable; fork.Reasoning = copy.Reasoning; fork.Agent = copy.Agent;
         fork.Messages = copy.Messages.Take(turn.MessageIndex!.Value).ToList();
         fork.Turns = copy.Turns.Take(index).ToList();
