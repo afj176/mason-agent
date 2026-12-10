@@ -27,7 +27,8 @@ fi
 
 meson setup "$WORK/build" "$SOURCE" --prefix=/usr --buildtype=release -Db_lto=true >/dev/null
 meson compile -C "$WORK/build"
-meson test -C "$WORK/build" --print-errorlogs
+# A release packages what the pull request already tested (MASON_SKIP_TESTS=1 in packages.yml).
+[ -n "${MASON_SKIP_TESTS:-}" ] || meson test -C "$WORK/build" --print-errorlogs
 DESTDIR="$WORK/root" meson install -C "$WORK/build" >/dev/null
 strip "$WORK/root/usr/bin/mason" "$WORK/root/usr/bin/mason-agent"
 install -Dm644 "$SOURCE/../LICENSE" "$WORK/root/usr/share/doc/mason-agent/copyright"

@@ -91,6 +91,9 @@ static class CodingRuntimeChecks
             // Git stats every folder above the repository; under the user profile that needs the folders setup (GitUnderProfileChecks).
             if(workspace.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)+"\\",StringComparison.OrdinalIgnoreCase)&&!CodeSandboxFolders.Applied)
                 Console.WriteLine("NOTE native Git init/add/commit from Git Bash skipped: this folder is under the user profile and the sandbox setup is not applied");
+            // A drive whose root app containers cannot read needs the setup's entry too (a CI runner's work drive).
+            else if(git.Output.Contains("unable to get current working directory")&&!CodeSandboxFolders.Granted(Path.GetPathRoot(Path.GetFullPath(workspace))!))
+                Console.WriteLine("NOTE native Git init/add/commit from Git Bash skipped: the sandbox setup has not granted this drive's root");
             else check(git.ExitCode==0&&git.Output.Trim()=="Sandboxed runtime acceptance","native Git survives startup context restoration and completes init/add/commit inside the workspace: "+git.Output);
             for(int attempt=0;attempt<20;attempt++)
             {

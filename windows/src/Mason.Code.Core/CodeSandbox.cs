@@ -284,13 +284,18 @@ public sealed partial class CodeSandbox : IDisposable
         if(length==0||length>=path.Capacity)throw new Win32Exception();
         string physical=path.ToString(),volume=Path.GetPathRoot(physical)??throw new IOException("Cannot resolve the workspace volume.");
         if(physical.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase))throw new UnauthorizedAccessException("Auto ancestor metadata requires a local physical workspace.");
-        var rights=FileSystemRights.ReadAttributes|FileSystemRights.Traverse|FileSystemRights.Synchronize;int depth=0;
+        int depth=0;
         // Native leading-directory checks skip the volume prefix. Never modify
-        // a volume-root ACL or add inherited/list/content/write permissions.
+        // a volume-root ACL or add inherited/content/write permissions. Listing
+        // names (this folder only) is granted: Windows resolves a short-style
+        // name such as Users or AppData by listing its parent (GetLongPathName,
+        // where.exe), so without it a lookup of anything below fails.
         for(string? parent=Path.GetDirectoryName(physical);parent!=null&&!Path.TrimEndingDirectorySeparator(parent).Equals(Path.TrimEndingDirectorySeparator(volume),StringComparison.OrdinalIgnoreCase);parent=Path.GetDirectoryName(parent))
         {
             if(++depth>256)throw new IOException("Workspace ancestor metadata exceeded the supported depth.");
             if((File.GetAttributes(parent)&FileAttributes.ReparsePoint)!=0)throw new UnauthorizedAccessException("Auto physical ancestor directories cannot be links.");
+            // Mason's own data folder is walked, never listed: its names are other projects and sessions.
+            var rights=CodeSandboxProject.Within(CodeSandboxProject.DataRoot,parent.StartsWith(@"\\?\",StringComparison.Ordinal)?parent[4..]:parent)?CodeSandboxFolders.WalkRights:CodeSandboxFolders.Rights;
             var acl=new DirectoryInfo(parent).GetAccessControl(AccessControlSections.Access);
             var rules=acl.GetAccessRules(true,true,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
             bool publicMetadata=!rules.Any(r=>r.AccessControlType==AccessControlType.Deny)&&rules.Any(r=>r.AccessControlType==AccessControlType.Allow&&(r.PropagationFlags&PropagationFlags.InheritOnly)==0&&r.IdentityReference.Value=="S-1-1-0"&&(r.FileSystemRights&rights)==rights);

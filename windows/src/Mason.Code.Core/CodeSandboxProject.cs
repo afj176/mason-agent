@@ -83,12 +83,12 @@ public sealed class CodeSandboxProject
         Directory.CreateDirectory(Profile); Directory.CreateDirectory(Temp); Directory.CreateDirectory(Runs);
         CodeSandboxCleanup.Record(Key, Root);
         var areas = WritableAreas();
-        // Ancestor metadata (read attributes and traverse, this folder only) takes the host lock itself.
+        // Ancestor metadata (read attributes, traverse and list names, this folder only) takes the host lock itself.
         foreach (var area in areas)
         {
             bool known; lock (gate) known = checkedAncestors.Contains(area);
             if (known) continue;
-            metadata(area, FileSystemRights.ReadAttributes | FileSystemRights.Traverse | FileSystemRights.Synchronize);
+            metadata(area, CodeSandboxFolders.Rights);
             lock (gate) checkedAncestors.Add(area);
         }
         lock (gate)

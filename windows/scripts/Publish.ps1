@@ -11,7 +11,7 @@ function Confirm-Source {
 Confirm-Source
 $configured=[xml](Get-Content -LiteralPath (Join-Path $appRoot 'src/MasonAgent/MasonAgent.csproj') -Raw)
 if($configured.SelectSingleNode('/Project/PropertyGroup/Version').InnerText -cne $Version){throw "Requested version differs from the source version."}
-# Model evidence is optional. A release is built from source and the scripted checks below, which need no model.
+# Model evidence is optional. A release is built from source; the scripted checks ran on the pull request.
 # Evidence from a local model run, when given, is checked against this commit and shipped with the release.
 if([bool]$ModelEvidence -ne [bool]$WorkflowEvidence){throw 'Give both -ModelEvidence and -WorkflowEvidence, or neither.'}
 $withEvidence=[bool]$ModelEvidence
@@ -25,23 +25,7 @@ $payload=Join-Path $appRoot "artifacts/MasonAgent-$Version-win-x64"
 if(Test-Path -LiteralPath $payload){throw "Release already exists: $payload"}
 & (Join-Path $PSScriptRoot 'Build-CodeCompat.ps1')
 & (Join-Path $PSScriptRoot 'Build-CodeHandoff.ps1')
-& (Join-Path $PSScriptRoot 'Build-CodeSandboxProbe.ps1')
-dotnet build (Join-Path $appRoot 'tests/Mason.CodeChecks') -c Release -p:UseSharedCompilation=false -p:NuGetAudit=false -m:1
-if($LASTEXITCODE -ne 0){throw 'Coding checks build failed'}
-$previousProbe=$env:MASON_SANDBOX_PROBE
-$previousData=$env:MASON_DATA_HOME
-try {
-    $env:MASON_SANDBOX_PROBE=Join-Path $appRoot '.cache/code-sandbox-probe/SandboxNativeProbe.exe'
-    if(!$previousData){$env:MASON_DATA_HOME=Join-Path $appRoot '.cache/release-test-profile'}
-    dotnet run --no-build --project (Join-Path $appRoot 'tests/Mason.CodeChecks') -c Release
-    if($LASTEXITCODE -ne 0){throw 'Full coding harness regression suite failed'}
-    dotnet run --no-build --project (Join-Path $appRoot 'tests/Mason.CodeChecks') -c Release -- --extension-checks (Join-Path ([IO.Path]::GetTempPath()) ('mason-extensions-'+[guid]::NewGuid().ToString('N')))
-    if($LASTEXITCODE -ne 0){throw 'Harness extension checks failed'}
-    dotnet run --no-build --project (Join-Path $appRoot 'tests/Mason.CodeChecks') -c Release -- --modern-checks (Join-Path ([IO.Path]::GetTempPath()) ('mason-modern-'+[guid]::NewGuid().ToString('N')))
-    if($LASTEXITCODE -ne 0){throw 'Repository search, Git, steering, rewind or investigation regression'}
-    dotnet run --no-build --project (Join-Path $appRoot 'tests/Mason.CodeChecks') -c Release -- --checkout-controls (Join-Path ([IO.Path]::GetTempPath()) ('mason-checkout-'+[guid]::NewGuid().ToString('N')))
-    if($LASTEXITCODE -ne 0){throw 'Positive/negative checkout control matrix failed'}
-} finally {$env:MASON_SANDBOX_PROBE=$previousProbe;$env:MASON_DATA_HOME=$previousData}
+# The scripted checks run before a merge (Run-Checks.ps1, the Windows pull-request workflow), not here: a release builds and packages.
 dotnet publish (Join-Path $appRoot 'src/MasonAgent/MasonAgent.csproj') -c Release -p:DebugType=None -r win-x64 --self-contained true -p:Platform=x64 -p:PlaywrightPlatform=win-x64 -p:UseSharedCompilation=false -p:NuGetAudit=false -p:Version=$Version -o $payload -m:1
 if($LASTEXITCODE -ne 0){throw 'App publish failed'}
 $cliOutput=Join-Path $appRoot '.cache/cli-publish'

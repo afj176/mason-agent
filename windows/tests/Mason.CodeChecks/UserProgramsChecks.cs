@@ -73,5 +73,17 @@ static class UserProgramsChecks
             check(node.ExitCode == 0 && node.Output.Contains("node-ok"), "node and npm run in Auto: " + node.Output);
         }
         else Console.WriteLine("NOTE node is not on PATH here; its case did not run");
+
+        // where.exe (and GetLongPathName) resolve a short-style folder name such as Windows or Users by listing its
+        // parent, so they need the folders above the program and the project to be listable (names only).
+        var roots = CodeSandboxFolders.Folders().Append(Path.GetPathRoot(Path.GetFullPath(workspace))!).Distinct(StringComparer.OrdinalIgnoreCase);
+        if (roots.All(folder => CodeSandboxFolders.Granted(folder)))
+        {
+            var where = await Cmd("where cmd");
+            check(where.ExitCode == 0 && where.Output.Contains(@"\system32\cmd.exe", StringComparison.OrdinalIgnoreCase), "where finds a System32 program in Auto: " + where.Output);
+            var here = await Cmd("echo x> where-here.txt && where .:where-here.txt && where /r . where-here.txt");
+            check(here.ExitCode == 0 && here.Output.Contains("where-here.txt"), "where finds a file inside the project, also with /r: " + here.Output);
+        }
+        else Console.WriteLine("NOTE where.exe cases skipped: the sandbox setup does not yet let commands list the folders above the profile and this drive's root (run mason sandbox-setup again)");
     }
 }

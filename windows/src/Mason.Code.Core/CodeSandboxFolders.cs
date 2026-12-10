@@ -9,7 +9,9 @@ namespace Mason.Code;
 /// attributes of every folder above the project. Mason grants that on the folders it can change (CodeSandboxProject),
 /// but the folders above the user profile (C:\Users and C:\) belong to the system: an app container cannot read them,
 /// and only an administrator can let it. The one-time setup adds one entry to each of those folders for Mason's folder
-/// capability: read attributes, traverse and synchronize, this folder only. It lists nothing and opens nothing below.
+/// capability: read attributes, traverse, synchronize and list names, this folder only. It opens nothing below.
+/// (Listing is needed because Windows resolves short-style names by listing the parent; an older setup without it still
+/// lets commands walk paths and is offered again.)
 /// The roots of the other fixed drives get the same entry: a project on D: is walked from D:\ just the same, and an app
 /// container cannot read a second drive's root (Windows PowerShell 5.1's Remove-Item reads it before every delete).
 /// Every sandboxed command carries the capability once the entries are there. The same setup lets Mason's programs
@@ -21,7 +23,11 @@ namespace Mason.Code;
 public static class CodeSandboxFolders
 {
     public const string Capability = "Mason.Sandbox.Folders.v1";
-    public const FileSystemRights Rights = FileSystemRights.ReadAttributes | FileSystemRights.Traverse | FileSystemRights.Synchronize;
+    /// <summary>What the first setup granted. Enough to walk a path; commands keep the capability on it.</summary>
+    public const FileSystemRights WalkRights = FileSystemRights.ReadAttributes | FileSystemRights.Traverse | FileSystemRights.Synchronize;
+    /// <summary>Walking plus listing names in that folder only. Windows resolves a short-style name (Users, Windows,
+    /// AppData) by listing its parent, so GetLongPathName and where.exe fail below a folder that cannot be listed.</summary>
+    public const FileSystemRights Rights = WalkRights | FileSystemRights.ListDirectory;
     static string? capabilitySid;
     static (DateTime At, bool Applied) cached;
 
@@ -52,13 +58,14 @@ public static class CodeSandboxFolders
     static IEnumerable<string> Targets() => Folders().Concat(DriveRoots());
 
     /// <summary>Whether a folder already lets the capability read its attributes (an explicit, this-folder entry).</summary>
-    public static bool Granted(string folder, string? sid = null)
+    public static bool Granted(string folder, string? sid = null) => Granted(folder, Rights, sid);
+    static bool Granted(string folder, FileSystemRights wanted, string? sid = null)
     {
         var capability = new SecurityIdentifier(sid ?? CapabilitySid);
         try
         {
             var rules = new DirectoryInfo(folder).GetAccessControl(AccessControlSections.Access).GetAccessRules(true, false, typeof(SecurityIdentifier));
-            return rules.OfType<FileSystemAccessRule>().Any(rule => rule.AccessControlType == AccessControlType.Allow && rule.IdentityReference.Equals(capability) && (rule.FileSystemRights & Rights) == Rights);
+            return rules.OfType<FileSystemAccessRule>().Any(rule => rule.AccessControlType == AccessControlType.Allow && rule.IdentityReference.Equals(capability) && (rule.FileSystemRights & wanted) == wanted);
         }
         catch (Exception error) when (error is UnauthorizedAccessException or IOException) { return false; }
     }
@@ -78,7 +85,7 @@ public static class CodeSandboxFolders
         {
             if (ForceCapability) return true;
             if (DateTime.UtcNow - cached.At < TimeSpan.FromMinutes(1)) return cached.Applied;
-            bool applied = Folders().Count > 0 && Folders().All(folder => Granted(folder));
+            bool applied = Folders().Count > 0 && Folders().All(folder => Granted(folder, WalkRights));
             cached = (DateTime.UtcNow, applied);
             return applied;
         }

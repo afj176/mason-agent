@@ -132,7 +132,9 @@ static class CodingSandboxChecks
             var profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             var profileRead=await Sandboxed("dir /b "+CodeCommand.Quote(profile));
             var dataRead=await Sandboxed("dir /b "+CodeCommand.Quote(CodeSandboxProject.DataRoot));
-            check(profileRead.ExitCode!=0&&dataRead.ExitCode!=0,"the sandbox cannot list the user's profile or Mason's data: "+profileRead.Output+" | "+dataRead.Output);
+            // Names in the folders above the project may be listed (Windows resolves short-style names that way); contents stay closed.
+            var sshRead=await Sandboxed("dir /b "+CodeCommand.Quote(Path.Combine(profile,".ssh")));
+            check(dataRead.ExitCode!=0&&(sshRead.ExitCode!=0||!Directory.Exists(Path.Combine(profile,".ssh"))),"the sandbox cannot list Mason's data or the user's SSH folder: "+dataRead.Output+" | "+sshRead.Output);
             var home=CodeSandboxProject.For(fresh).Profile;
             await Sandboxed("echo kept> \"%USERPROFILE%\\keep.txt\"");
             var kept=await Sandboxed("type \"%USERPROFILE%\\keep.txt\"");
