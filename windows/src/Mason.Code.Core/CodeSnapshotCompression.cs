@@ -15,6 +15,10 @@ static class CodeSnapshotCompression
 {
     const uint SetExternalBacking = 0x9030C; // FSCTL_SET_EXTERNAL_BACKING
     const int InvalidFunction = 1, NotSupported = 50, CompressionDisabled = 0x2C9;
+    /// <summary>The Windows error that showed this PC's cache volume cannot compress files at all; 0 when it can.</summary>
+    public static int Unavailable { get; private set; }
+    /// <summary>The last Windows error a file's compression gave, for diagnosing.</summary>
+    public static int LastError { get; private set; }
 
     /// <summary>Compresses every file of at least 8 KiB under a staged snapshot that is not compressed yet.</summary>
     public static void Compress(string folder, CancellationToken cancellation)
@@ -41,8 +45,9 @@ static class CodeSnapshotCompression
             var input = new uint[] { 1, 2, 1, 2, 0 };
             if (DeviceIoControl(file, SetExternalBacking, input, (uint)(input.Length * 4), IntPtr.Zero, 0, out _, IntPtr.Zero)) return true;
             // Any other failure (an incompressible file reports ERROR_COMPRESSION_NOT_BENEFICIAL) leaves this file as it is.
-            int error = Marshal.GetLastWin32Error();
-            return error is not (InvalidFunction or NotSupported or CompressionDisabled);
+            int error = Marshal.GetLastWin32Error(); LastError = error;
+            if (error is InvalidFunction or NotSupported or CompressionDisabled) { Unavailable = error; return false; }
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; }
     }
