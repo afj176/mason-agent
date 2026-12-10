@@ -207,9 +207,6 @@ struct GeneralPane: View {
                 }
                 Text("Time spent waiting for your answer never counts.")
                     .font(.callout).foregroundStyle(.secondary)
-                Toggle(Agent.proveSettingTitle, isOn: Binding(get: { Agent.provesChanges() }, set: { Agent.saveProvesChanges($0); model.objectWillChange.send() }))
-                Text(Agent.proveSettingDetail)
-                    .font(.callout).foregroundStyle(.secondary)
                 Text("New sessions start at " + AccessLevel.ask.name + ". "
                      + (model.changesDefaults.reviewsWhenDone ? ChangesMode.switchOnDetail : ChangesMode.switchOffDetail)
                      + " Each session can change these from the access chip in the request box.")

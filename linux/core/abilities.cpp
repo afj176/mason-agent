@@ -644,8 +644,7 @@ json to_json(const ModelRecord& record) {
                                             {"peakPromptTokens", context.peak_prompt_tokens}, {"compactions", context.compactions}, {"ranOutOfRoom", context.ran_out_of_room}};
     }
     json result = {{"name", record.name},
-            {"jobs", {{"coding", {{"runs", record.coding.runs}, {"completed", record.coding.completed}, {"needsVerification", record.coding.needs_verification}, {"stopped", record.coding.stopped}, {"failed", record.coding.failed}}},
-                      {"visual", {{"looks", record.visual.looks}, {"yes", record.visual.yes}, {"no", record.visual.no}, {"unsure", record.visual.unsure}}},
+            {"jobs", {{"coding", {{"runs", record.coding.runs}, {"completed", record.coding.completed}, {"stopped", record.coding.stopped}, {"failed", record.coding.failed}}},
                       {"computerUse", {{"steps", record.computer_use.steps}, {"worked", record.computer_use.worked}}},
                       {"helper", {{"runs", record.helper.runs}, {"done", record.helper.done}}}}},
             {"tools", tools},
@@ -663,9 +662,8 @@ ModelRecord from_json(const json& value) {
     record.updated = value.value("updated", "");
     const json jobs = value.value("jobs", json::object());
     if (jobs.is_object()) {
-        const json coding = jobs.value("coding", json::object()), visual = jobs.value("visual", json::object()), use = jobs.value("computerUse", json::object());
-        if (coding.is_object()) record.coding = {coding.value("runs", 0), coding.value("completed", 0), coding.value("needsVerification", 0), coding.value("stopped", 0), coding.value("failed", 0)};
-        if (visual.is_object()) record.visual = {visual.value("looks", 0), visual.value("yes", 0), visual.value("no", 0), visual.value("unsure", 0)};
+        const json coding = jobs.value("coding", json::object()), use = jobs.value("computerUse", json::object());
+        if (coding.is_object()) record.coding = {coding.value("runs", 0), coding.value("completed", 0), coding.value("stopped", 0), coding.value("failed", 0)};
         if (use.is_object()) record.computer_use = {use.value("steps", 0), use.value("worked", 0)};
         const json helper = jobs.value("helper", json::object());
         if (helper.is_object()) record.helper = {helper.value("runs", 0), helper.value("done", 0)};
@@ -732,13 +730,8 @@ void merge(ModelRecord& into, const ModelRecord& delta) {
     if (!delta.name.empty()) into.name = delta.name;
     into.coding.runs += delta.coding.runs;
     into.coding.completed += delta.coding.completed;
-    into.coding.needs_verification += delta.coding.needs_verification;
     into.coding.stopped += delta.coding.stopped;
     into.coding.failed += delta.coding.failed;
-    into.visual.looks += delta.visual.looks;
-    into.visual.yes += delta.visual.yes;
-    into.visual.no += delta.visual.no;
-    into.visual.unsure += delta.visual.unsure;
     into.computer_use.steps += delta.computer_use.steps;
     into.computer_use.worked += delta.computer_use.worked;
     into.helper.runs += delta.helper.runs;
@@ -781,7 +774,7 @@ std::string tool_family(const std::string& tool) {
     static const std::set<std::string> search = {"search_files", "search_next", "semantic_search"};
     static const std::set<std::string> edit = {"edit_file", "write_file", "apply_edits"};
     static const std::set<std::string> command = {"run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status", "terminal_stop"};
-    static const std::set<std::string> page = {"check_page", "open_preview", "verify_acceptance"};
+    static const std::set<std::string> page = {"check_page", "open_preview"};
     if (read.count(tool)) return "read";
     if (search.count(tool)) return "search";
     if (edit.count(tool)) return "edit";
@@ -792,7 +785,7 @@ std::string tool_family(const std::string& tool) {
     return "other";
 }
 
-ModelRecord from_turn(const Session& session, size_t index, int window, const std::string& name, std::map<std::string, ModelRecord>* judges) {
+ModelRecord from_turn(const Session& session, size_t index, int window, const std::string& name) {
     ModelRecord delta;
     delta.name = name;
     if (index >= session.turns.size()) return delta;
@@ -801,20 +794,10 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
     delta.coding.runs = 1;
     const std::string code = session.ending ? session.ending->code : "";
     if (code == "done") delta.coding.completed = 1;
-    else if (code == "unverified") delta.coding.needs_verification = 1;
     else if (code == "failed" || code == "model_unavailable") delta.coding.failed = 1;
     else delta.coding.stopped = 1;
     for (size_t i = turn.first_activity; i < end && i < session.activities.size(); i++) {
         const Activity& activity = session.activities[i];
-        if (activity.tool == "visual_check") {
-            if (activity.verdict.empty() || !judges) continue;
-            ModelRecord& judge = (*judges)[activity.judge];
-            judge.visual.looks++;
-            if (activity.verdict == "yes") judge.visual.yes++;
-            else if (activity.verdict == "no") judge.visual.no++;
-            else judge.visual.unsure++;
-            continue;
-        }
         if (activity.state != "completed" && activity.state != "failed") continue;
         ToolTally& tally = delta.tools[tool_family(activity.tool)];
         (activity.state == "completed" ? tally.ok : tally.failed)++;
@@ -837,16 +820,8 @@ ModelRecord from_turn(const Session& session, size_t index, int window, const st
 
 void record_run(const fs::path& home, const std::string& key, const std::string& name, const Session& session, int window) {
     if (session.turns.empty()) return;
-    std::map<std::string, ModelRecord> judges;
-    const ModelRecord delta = from_turn(session, session.turns.size() - 1, window, name, &judges);
+    const ModelRecord delta = from_turn(session, session.turns.size() - 1, window, name);
     update(home, key, [&](ModelRecord& record) { merge(record, delta); });
-    for (auto& [judge, looked] : judges) {
-        if (judge.empty()) continue;
-        update(home, judge, [&](ModelRecord& record) {
-            looked.name = record.name.empty() ? judge : record.name;
-            merge(record, looked);
-        });
-    }
 }
 
 void record_helper(const fs::path& home, const std::string& key, const std::string& name, const Session& helper, bool done) {
@@ -880,10 +855,7 @@ std::vector<JobState> jobs(const DeclaredAbilities& declared, const ModelRecord*
     else coding.state = "Works through Mason's action format";
     list.push_back(coding);
     const bool images = declared.reads_images();
-    JobState visual{"Visual checks", images || (record && record->visual.looks > 0), ""};
-    if (record && record->visual.looks > 0) visual.state = "Looked at " + plural(record->visual.looks, "page", "pages");
-    else visual.state = images ? untried : "Not declared";
-    list.push_back(visual);
+    list.push_back({"Visual checks", images, images ? "Declared · not tried yet" : "Not declared"});
     JobState use{"Computer use", images || (record && record->computer_use.steps > 0), ""};
     if (record && record->computer_use.steps > 0) use.state = std::to_string(record->computer_use.worked) + " of " + plural(record->computer_use.steps, "step", "steps") + " worked";
     else use.state = images ? untried : "Not declared";
@@ -962,7 +934,7 @@ std::vector<Readiness> readiness(const std::vector<LocalModel>& models, const fs
     };
     best("Coding agent", [](const Known& item) { return abilities::card_specialty(item.declared).empty(); }, [](const ModelRecord& record) { return record.coding.completed * 1000 + record.coding.runs; },
          "No model on this computer can run the agent");
-    best("Visual checks", [](const Known& item) { return item.declared.reads_images(); }, [](const ModelRecord& record) { return record.visual.looks; }, "No model that reads images");
+    best("Visual checks", [](const Known& item) { return item.declared.reads_images(); }, [](const ModelRecord&) { return 0; }, "No model that reads images");
     best("Computer use", [](const Known& item) { return item.declared.reads_images(); }, [](const ModelRecord& record) { return record.computer_use.worked * 1000 + record.computer_use.steps; },
          "No model that reads images");
     return rows;
@@ -992,7 +964,6 @@ std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, 
         std::string state = "not tried for this yet";
         const auto record = all.find(abilities::key_of_file(model.path));
         if (record != all.end()) {
-            if (job == "visual" && record->second.visual.looks > 0) state = "Looked at " + plural(record->second.visual.looks, "page", "pages");
             if (job == "computerUse" && record->second.computer_use.steps > 0) state = std::to_string(record->second.computer_use.worked) + " of " + plural(record->second.computer_use.steps, "step", "steps") + " worked";
         }
         found.push_back({model, state});

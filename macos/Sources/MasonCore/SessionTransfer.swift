@@ -105,7 +105,6 @@ public enum SessionTransfer {
                 copy.turns[index].request = clean(copy.turns[index].request, root: root)
                 copy.turns[index].answer = clean(copy.turns[index].answer, root: root)
                 copy.turns[index].changes = []
-                if let output = copy.turns[index].verification?.output { copy.turns[index].verification?.output = clean(output, root: root) }
             }
             copy.comments = nil
             copy.pendingNote = nil

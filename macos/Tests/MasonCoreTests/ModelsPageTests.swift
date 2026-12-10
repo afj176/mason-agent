@@ -321,7 +321,7 @@ final class ModelsPageTests: XCTestCase {
         var session = Session(workspace: "/tmp/chores")
         session.activities = [
             call("read_file", .completed), call("edit_file", .failed), call("edit_file", .completed),
-            call("run_command", .failed), call("visual_check", .failed), call("verify_acceptance", .completed),
+            call("run_command", .failed), call("check_page", .completed),
         ]
         session.tokensPerSecond = 131.26
         var previous = ModelTestRecord(); previous.runs = 2
@@ -356,9 +356,9 @@ final class ModelsPageTests: XCTestCase {
             XCTAssertEqual(file.text, try String(contentsOf: shared.appendingPathComponent(file.name), encoding: .utf8), file.name)
         }
         let folder = try ModelTest.prepare(in: home)
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), ["index.html", "app.js", "style.css", "mason.acceptance.json"])
-        let contract = try Acceptance.read(try Workspace(path: folder.path))
-        XCTAssertEqual(contract.scenarios.map(\.id), ["count", "clear", "add", "empty"])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)), ["index.html", "app.js", "style.css"], "the scenarios stay out of the project the model works in")
+        let scenarios = try ModelTestScenarios.parse(try Workspace(path: folder.path), ModelTestFixture.scenarios)
+        XCTAssertEqual(scenarios.map(\.id), ["count", "clear", "add", "empty"])
         XCTAssertTrue(ModelTest.request.hasPrefix("In this chores page"))
     }
 }

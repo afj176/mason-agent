@@ -43,7 +43,6 @@ final class HarnessSpeedTests: XCTestCase {
         let model = ScriptedModel(replies)
         Agent.overwriteNeedsSeen = needsSeen
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         configure?(agent, model)
         await agent.run(&session, request: request)
         let results = session.messages.filter { $0.role == "tool" }.map(\.content)
@@ -177,7 +176,6 @@ final class HarnessSpeedTests: XCTestCase {
         model.answersBuildNote = false
         var (store, session) = try session()
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&session, request: "Write main.c")
         XCTAssertEqual(model.seen.count, 2)
         XCTAssertFalse(session.messages.contains { $0.content == Agent.buildFirstNote })
@@ -287,7 +285,7 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(session.turns.last?.answer.contains("Fixed now."), true)
     }
 
-    // MARK: §9 the session index, the library scan and the verify baseline
+    // MARK: §9 the session index and the library scan
 
     func testTheSessionIndexIsKeptOnSaveAndReadFirstWithSessionsOpenedLazily() throws {
         let store = try SessionStore(home: home)
@@ -335,27 +333,6 @@ final class HarnessSpeedTests: XCTestCase {
         XCTAssertEqual(ModelLibrary.scan([("Test", models)]).map(\.bytes), [3_000_000], "a changed file is looked at again")
     }
 
-    func testTheVerifyBaselineIsReusedWhenTheProjectIsAsAnEarlierRunLeftIt() async throws {
-        let count = folder.deletingLastPathComponent().appendingPathComponent("verify-count")
-        let manifest = #"{"version": 1, "workflows": {"verify": {"executable": "sh", "arguments": ["-c", "echo run >> COUNT"]}}}"#.replacingOccurrences(of: "COUNT", with: count.path)
-        try write("mason.workflows.json", manifest)
-        var (store, session) = try session()
-        var rules = ApprovalRules(home: home, workspace: session.workspace)
-        try rules.add(tool: "run_workflow", prefix: "workflow verify")
-        var counts: [Int] = []
-        for (index, name) in ["one.txt", "two.txt"].enumerated() {
-            let agent = Agent(store: store, model: ScriptedModel([reply(call("write_file", ["path": name, "content": "\(index)\n"])), ModelReply(text: "Wrote it.")]),
-                              approve: { _ in true }, emit: { _ in })
-            agent.derivesChecks = false
-            await agent.run(&session, request: "Write \(name)")
-            counts.append(((try? String(contentsOf: count, encoding: .utf8)) ?? "").split(separator: "\n").count)
-            XCTAssertEqual(session.turns.last?.verification?.verdict, .passed)
-        }
-        // The first request runs verify for its baseline; the second starts where the first's final verify left the
-        // project, so that result is its baseline and verify runs once less.
-        XCTAssertEqual(counts[1] - counts[0], counts[0] - 1, "\(counts)")
-    }
-
     // MARK: §8 the step limit
 
     func testTheStepLimitIsSettableAndContinueResumesWithAFreshBudget() async throws {
@@ -366,7 +343,6 @@ final class HarnessSpeedTests: XCTestCase {
         let model = ScriptedModel([reply(call("read_file", ["path": "a.txt"])), reply(call("list_files", [:])), reply(call("read_file", ["path": "a.txt", "offset": 1])),
                                    ModelReply(text: "Finished after continuing.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         agent.stepLimit = 2
         await agent.run(&session, request: "Look around")
         XCTAssertEqual(session.ending?.code, "step_limit")

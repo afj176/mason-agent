@@ -56,7 +56,6 @@ public enum ToolCatalogue {
         tool("terminal_status", "jobs", "Reads that program's output"),
         tool("terminal_stop", "jobs", "Stops that program"),
         tool("check_page", "browser", "Loads a project page in a browser and checks it"),
-        tool("verify_acceptance", "browser", "Runs the project's acceptance scenarios in a browser"),
         tool("open_preview", "browser", "Shows you a project page in the Website tab"),
         tool("desktop_observe", "desktop", "Reads the controls of a window you attached"),
         tool("desktop_visual", "desktop", "Looks at a picture of that window"),

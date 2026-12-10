@@ -207,7 +207,7 @@ internal static class AgentsChecks
         var applied = await CodeBackground.Apply(spec, CodeBackground.Chosen("all", files), default);
         check(applied.SequenceEqual(["Applied footer.html"]) && File.ReadAllText(Path.Combine(project, "footer.html")).Contains("Made here") && File.ReadAllText(Path.Combine(project, "app.txt")) == "v2\n",
             "applying copies the chosen files back and leaves the project's own changes alone");
-        check(CodeBackground.DoneLine(spec, tasks.Status(id), null).StartsWith("In worktree " + place.Branch + " · Mason caught "), "the Done card says where it worked and what Mason caught");
+        check(CodeBackground.DoneLine(spec, tasks.Status(id)).StartsWith("In worktree " + place.Branch + " · Mason caught "), "the Done card says where it worked and what Mason caught");
         await CodeBackground.Discard(tasks, id, default);
         var branches = await Git(project, "branch", "--list", place.Branch!);
         check(!Directory.Exists(place.Workspace) && branches.Length == 0 && !tasks.Everything().Contains(id), "discard removes the worktree and the branch, and the run leaves the list");
@@ -224,7 +224,7 @@ internal static class AgentsChecks
         // B7 words: a run waiting for its turn on the GPU, or for a model that is not free.
         check(CodeBackground.State(new LocalTaskStatus("Running", "", 0, 0, GpuWait: true)) == "Waiting for the GPU" &&
               CodeBackground.Line(new LocalTaskStatus("Running", "", 0, 0, WaitingFor: "qwen3-coder")) == "Waiting for qwen3-coder to be free" &&
-              CodeBackground.Line(new LocalTaskStatus("Running", "", 0, 0, Step: 4, Caught: 1, ChecksPassed: 2, ChecksTotal: 3)) == "Running · step 4 · Mason caught 1 · 2 of 3 checks pass" &&
+              CodeBackground.Line(new LocalTaskStatus("Running", "", 0, 0, Step: 4, Caught: 1)) == "Running · step 4 · Mason caught 1" &&
               CodeBackground.State(new LocalTaskStatus("Stopped", "", 0, 0, Ending: CodeRunEnding.StepLimit)) == "Stopped" && CodeBackground.State(new LocalTaskStatus("Failed", "", 0, 0, Ending: CodeRunEnding.Failed)) == "Failed",
             "the state words are Running, Waiting for the GPU, Needs your OK, Done, Stopped and Failed");
     }

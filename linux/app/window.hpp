@@ -13,8 +13,7 @@
 #include "browser.hpp"
 #include "chat.hpp"
 #include "abilities.hpp"
-#include "derived.hpp"
-#include "check_words.hpp"
+#include "changes_card.hpp"
 #include "notes.hpp"
 #include "preview.hpp"
 #include "style.hpp"
@@ -31,7 +30,7 @@ namespace mason::app {
 /// record for `job` ("visual" or "computerUse") and a Use button that starts it. Nothing when the model reads images.
 void advise_images(Gtk::Widget& parent, Controller& controller, const std::string& job);
 
-/// A branch mark drawn in the widget's colour, for Background (checks_card.cpp).
+/// A branch mark drawn in the widget's colour, for Background (changes_card.cpp).
 Gtk::Widget* branch_icon(int size);
 /// Escapes text for Pango markup.
 std::string escape(const std::string& text);
@@ -270,7 +269,7 @@ private:
     int new_screen_ = -1;  ///< 1 while the new-session screen shows, 0 while the thread does, -1 before either.
     /// One request in the thread: the request bubble, the folded "Worked …" line, the reply and the result card.
     Gtk::Widget* worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live);
-    Gtk::Widget* result_card(const Turn& turn, const std::vector<Activity>& activities);
+    Gtk::Widget* changes_card(const Turn& turn, const std::vector<Activity>& activities);
     std::set<std::string> worked_open_;
     /// The steps under an opened "Worked …" line (steps_view.cpp, docs/design/steps-and-rewind.md §2): one row per
     /// step, each opening in place. `steps_open_` holds "<turn id>|<first call>" of the rows opened.
@@ -291,7 +290,7 @@ private:
     /// Files a reply made or names that have something to look at (pages, PDFs, pictures, CSV), as rows with Open.
     Gtk::Widget* reply_files(const Turn& turn);
     /// Acts on a result card's button.
-    void card_action(const std::string& action, const Turn& turn, const check_words::Result& result);
+    void card_action(const std::string& action, const Turn& turn, const mason::changes_card::Card& result);
     /// Opens the side panel on a tab: "changes", "website" (Preview), "files" or "plan". A saved "moments" opens Changes.
     void open_panel(const std::string& panel);
     /// The composer's "+" menu (Notes, Tools, a window, Run in the background).

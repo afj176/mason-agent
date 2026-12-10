@@ -83,6 +83,8 @@ public sealed class ChatLibrary : IDisposable
     public ChatLibraryState State { get; }
     /// <summary>Each conversation as it was when last read from or written to disk, to tell what this instance changed.</summary>
     readonly Dictionary<Guid, string> synced = [];
+    /// <summary>Conversations deleted here and not yet written. A refresh in between must not bring them back from the file.</summary>
+    readonly HashSet<Guid> removed = [];
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
     string LibraryPath => Path.Combine(root, "chat-library.json");
 
@@ -150,6 +152,7 @@ public sealed class ChatLibrary : IDisposable
         var mine = State.Conversations.ToDictionary(c => c.Id);
         var changed = State.Conversations.Where(c => !synced.TryGetValue(c.Id, out var before) || before != Snapshot(c)).Select(c => c.Id).ToHashSet();
         var deleted = synced.Keys.Where(id => !mine.ContainsKey(id)).ToHashSet();
+        deleted.UnionWith(removed.Where(id => !mine.ContainsKey(id)));
         var merged = new List<ChatConversation>();
         foreach (var theirs in disk.Conversations)
         {
@@ -181,6 +184,7 @@ public sealed class ChatLibrary : IDisposable
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
         State.Conversations.Clear(); State.Conversations.AddRange(merged);
+        removed.Clear(); if (!write) removed.UnionWith(deleted.Where(id => disk.Conversations.Any(c => c.Id == id)));
         synced.Clear();
         foreach (var conversation in merged) synced[conversation.Id] = Snapshot(conversation);
         if (!write && disk.Conversations.Count > 0 && State.Selected is { } selected && !State.Conversations.Any(c => c.Id == selected)) State.Selected = null;

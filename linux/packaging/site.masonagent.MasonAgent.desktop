@@ -2,7 +2,7 @@
 Type=Application
 Name=Mason Agent
 GenericName=Coding Agent
-Comment=A coding workspace that runs on your own local models
+Comment=A coding agent that runs on your own models
 Exec=mason-agent
 Icon=site.masonagent.MasonAgent
 Terminal=false

@@ -62,23 +62,16 @@ Choosing 1–3 sets the session's access level (the chip changes) and sends `Acc
 
 ## 3. The result card (Q3)
 
-Only when Mason has something for you to look at.
+Only when the run changed files.
 
-- **No files changed: no card**, unless a check failed (then the failed card with Fix it). The reply ends the turn. (`Nothing changed` and its pose are gone.)
-- **Only checks that ran.** Rows that were not run or are "for you to try" are no longer shown, and "Try it",
-  `Looks right` / `Not quite…`, `Not run yet` and `N for you to try` are gone from the card and the CLI text.
-  `Couldn't check this one` is gone too: a run that changed files with no check is simply `Ready to review` /
-  `Kept N files` with no check line.
-- **Header:** the 28 px pose, the headline, and `N files changed +A −D`. Headlines: `Ready to review`, `Kept N files`,
-  `N check(s) failed`.
+- **No files changed: no card.** The reply ends the turn.
+- **No checks.** Mason plans and runs none (agent-loop.md §1), so the card has no check rows, no passed or failed
+  counts, no Expected / Saw, and no `Fix it` or `Review anyway`.
+- **Header:** the 28 px pose, the headline, and `N files changed +A −D`. Headlines: `Ready to review`, `Kept N files`.
 - **Files:** the first 3 changed files (12 px mono path and `+A` green), then `N more files` which opens the Changes
   panel.
-- **Footer:** `Mason ran` and one chip per passed check (✓, green tint, the check's short sentence), then the actions
-  at the right. Failed checks keep their rows with what was expected and what was seen, above the footer.
-- **Actions:** as before (`Review changes`/`Keep all`/`Undo all`/`Commit…`, `See changes`/`Undo run`,
-  `Fix it`/`Review anyway`), plus `Open preview` when the run has a page and nothing failed. No open-or-run button
-  while anything failed.
-- The engine still treats unverified requirements as non-blocking; only the card and CLI text change.
+- **Actions:** `Review changes`/`Keep all`/`Undo all`/`Commit…`, or `See changes`/`Undo run` when changes are kept
+  automatically, plus `Open preview` when the run has a page.
 
 ## 4. When each shows (Q4)
 
@@ -87,7 +80,7 @@ Only when Mason has something for you to look at.
 | Before it starts | Questions: answers on the message box when the model gives them |
 | When the step needs more than Plan | The access panel |
 | While it works | No card; steps fold into `Worked …` |
-| At the end | The changes card, a failed-checks card, or nothing |
+| At the end | The changes card, or nothing |
 
 While a session waits on an ask, the sidebar row shows a `Needs you` pill (10 px semibold, accent tint) instead of the
 review dot.

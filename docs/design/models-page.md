@@ -2,7 +2,7 @@
 
 Approved 2026-12-06 ("Build as drawn"): boards M1–M5 on the Models page of
 https://claude.ai/artifact/3argEqcpbKcoWPu4ytKCHS. Windows, macOS, Linux and every `mason` CLI in the same pass. Sizes
-follow `thread-first.md`; check wording rules follow `run-screen.md`; update/llama.cpp/readiness behaviour follows
+follow `thread-first.md`; update/llama.cpp/readiness behaviour follows
 `updates-models.md` (this page only draws it). Words on the boards are exact unless they are data (model names, sizes,
 speeds, counts), which come from the PC, Hugging Face and Mason's records. Nothing is invented: a value Mason doesn't
 know is left out, never estimated without saying "about".

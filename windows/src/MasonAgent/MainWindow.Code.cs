@@ -263,7 +263,6 @@ public sealed partial class MainWindow
         // Behind the onboarding and intro states only, across the whole conversation area rather than the reading column.
         var welcomeArt = MasonryBackdrop(transcriptScroll); Grid.SetRow(welcomeArt, 1);
         // What the transcript showed last time, so only messages new to this session's view animate in (RenderTranscript).
-        var evidenceViews = new Dictionary<CodeTurn, (AcceptanceCheck[] Checks, AcceptanceResult[] Results, string? Revision, EvidenceView View)>();
         CodeSession? shownSession = null; int shownTurns = 0; bool shownLive = false;
         var turnViews = new Dictionary<int, (string Key, UIElement View)>();
         // The live turn's rows (live-runs.md), and kept views for notes and "Worked …" lines so refreshes don't rebuild them.
@@ -633,11 +632,10 @@ public sealed partial class MainWindow
                 _ when CodeRunEnding.Look(session.Ending?.Code) is { } look => look.Tone switch
                 {
                     CodeEndingTone.Danger => (PoseFailed, look.Headline.ToLowerInvariant()),
-                    _ when session.Ending!.Code == CodeRunEnding.Unverified => (PoseFailed, "a check failed"),
                     _ when session.Ending!.Code == CodeRunEnding.Question => (PoseListening, "waiting for your answer"),
                     _ => session.Changes.Any(c => !c.Restored) ? (PoseReview, look.Headline.ToLowerInvariant() + ", changes kept") : (PoseConnected, look.Headline.ToLowerInvariant())
                 },
-                "Failed" or "Blocked" or "Needs verification" => (PoseFailed, "a check failed"),
+                "Failed" or "Blocked" => (PoseFailed, "a check failed"),
                 _ => ("", "")
             };
             endingHost.Child = session?.State is "Running" or "Awaiting review" ? null : EndingPill(session?.Ending);
@@ -686,7 +684,7 @@ public sealed partial class MainWindow
         // The working line: the 28 px pose and the live counts while a run works; afterwards only a message the result card
         // does not already say (an error, a saved export). The result card carries the outcome.
         void UpdateStatusRow() => stateRow.Visibility = session != null && (session.State is "Running" or "Awaiting review" ||
-            state.Text.Length > 0 && state.Text != CodeCheckWords.StatusLine(session.Detail) && !state.Text.StartsWith("Ready", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
+            state.Text.Length > 0 && state.Text != session.Detail && !state.Text.StartsWith("Ready", StringComparison.Ordinal)) ? Visibility.Visible : Visibility.Collapsed;
         state.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => { UpdateStatusRow(); ToolTipService.SetToolTip(state, string.IsNullOrEmpty(state.Text) ? null : state.Text); });
         var sessionTools=ChatIcon("Session settings","\uE713",(_,_)=>{});
         // G3: undo or redo everything a request changed, including files changed by commands (workspace snapshots).
@@ -713,7 +711,7 @@ public sealed partial class MainWindow
                 if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title=redo?"Redo this request?":"Undo this request?",Content=content,PrimaryButtonText=redo?"Redo":"Undo",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
                 var result=redo?CodeRewind.Redo(store,session,turn.Id):CodeRewind.Undo(store,session,turn.Id);
                 restoredAt=DateTimeOffset.Now;
-                state.Text=CodeCheckWords.StatusLine(session.Detail);RenderTranscript();RenderTabs();_=RefreshWorkspaceFiles(session);
+                state.Text=session.Detail;RenderTranscript();RenderTabs();_=RefreshWorkspaceFiles(session);
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
         // G8: fork from an earlier request; export and import a session file.
@@ -730,7 +728,7 @@ public sealed partial class MainWindow
                 if(await new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.ActualTheme,Title="Fork this session",Content=Stack(Muted("A new session keeps the conversation up to the chosen request and puts that request in the composer, so you can change it and send it again.",14),picker,restore),PrimaryButtonText="Fork",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary}.ShowAsync()!=ContentDialogResult.Primary)return;
                 if(!TrySaveCurrent())return;
                 var (fork,_)=CodeSessionTransfer.Fork(store,session,requests[picker.SelectedIndex].Id,restore.IsOn);
-                Select(fork,store.ProjectFor(fork));state.Text=CodeCheckWords.StatusLine(fork.Detail);
+                Select(fork,store.ProjectFor(fork));state.Text=fork.Detail;
             }catch(Exception e){state.Text=e.Message;}finally{dialogOpen=false;}
         }
         async Task ExportSession()
@@ -1076,7 +1074,7 @@ public sealed partial class MainWindow
         // Labels shrink to icons in Arrange instead of wrapping onto a second row.
         toolbarLeft = Row(sideToggle, projectSwitcher, branch, deliveryChip, tasksChip);
         viewPicker = new ComboBox { ItemsSource = CodeViews, MinWidth = 115 };
-        AutomationProperties.SetName(viewPicker, "Coding workspace view");
+        AutomationProperties.SetName(viewPicker, "Session view");
         viewPicker.SelectionChanged += (_, _) => { if (!updating && viewPicker.SelectedItem is CodeWorkspaceView view) SelectView(view); };
         foreach (var view in CodeViews)
         {
@@ -1930,7 +1928,7 @@ public sealed partial class MainWindow
                 agentMode.SelectedIndex = selected?.Mode == "ask" ? 1 : 0;
                 reasoning.SelectedItem = (selected?.Reasoning ?? "default") switch { "off" => "Off", "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Default" };
                 forcedPanel = null; panelMode = null;
-                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? CodeCheckWords.StatusLine(detail) : "Ready · choose a model and describe the work";
+                pinned.IsChecked = selected?.ViewerPinned == true; state.Text = selected == null ? "" : selected.Detail is { Length: > 0 } detail ? detail : "Ready · choose a model and describe the work";
                 footerText.Text=project==null?"Sessions stay on this computer":project.Name+" · Sessions stay on this computer";
                 context.Text = ContextCaption(selected); ContextLabel(); allFiles = []; gitStatus = null; RenderFiles();
             }
@@ -2101,16 +2099,14 @@ public sealed partial class MainWindow
                 var runChanges = owner.Changes.Where(c => !c.Restored && paths.Contains(c.Path.Replace('\\', '/'))).ToList();
                 var size = CodeChangeDecisions.Size(owner, runChanges);
                 bool keep = changesMode == CodeChangesSettings.Keep || (runChanges.Count > 0 && runChanges.All(c => c.Decision == CodeChangeDecisions.Kept));
-                var plan = request.Acceptance;
-                bool hasChecks = plan is { Checks.Count: > 0 } || request.TestProof != null || request.PageChecks.Count > 0;
-                if (!hasChecks && size.Files == 0) return;
-                var result = CodeCheckWords.ResultFor(plan, request.PageChecks, request.TestProof, latest ? owner.State : "Completed", latest ? owner.Detail : "", false, keep, size, request.TriedOk);
                 // asks.md §3: a run that changed no files ends with its reply alone.
-                if (!result.Shown) return;
-                string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeCheckWords.Text(result) + "|" + CodeChangeDecisions.ToGo(owner) + "|" + string.Join(",", runChanges.Select(c => c.Path + c.AfterHash));
+                if (size.Files == 0) return;
+                int requestEnd = owner.Turns.SkipWhile(t => t != request).Skip(1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? owner.Activities.Count;
+                var result = CodeRunResult.ResultFor(false, keep, size, CodeRunResult.Page(owner, request.FirstActivity, requestEnd));
+                string key = (latest ? "latest|" : "") + result.Outcome + "|" + CodeRunResult.Text(result) + "|" + result.Page + "|" + CodeChangeDecisions.ToGo(owner) + "|" + string.Join(",", runChanges.Select(c => c.Path + c.AfterHash));
                 if (!resultCards.TryGetValue(request, out var cached) || cached.Key != key)
                 {
-                    Func<string, Task>? act = latest ? name => CardAction(owner, request, result, name) : null;
+                    Func<string, Task>? act = latest ? name => CardAction(owner, request, name) : null;
                     var card = ResultCard(result, act,
                         runChanges.Select(c => { var s = CodeChangeDecisions.Size(owner, [c]); return (c.Path.Replace('\\', '/'), s.Added, s.Removed); }).ToList(),
                         // rich-replies.md §7: a page opens in Preview, any other file in the file viewer.
@@ -2193,12 +2189,12 @@ public sealed partial class MainWindow
                 {
                     int start = segmentStart;
                     var items = session.Activities.Skip(segmentStart).Take(segmentEnd - segmentStart).ToList();
-                    if (CodeCheckWords.Worked(items) is { Length: > 0 } worked)
+                    if (CodeRunResult.Worked(items) is { Length: > 0 } worked)
                     {
                         // Kept between refreshes, so an opened "Worked …" line stays open.
                         string workedKey = (preferences.FullStepDetails ? "full|" : "") + start + "|" + items.Count + "|" + worked + "|" + string.Join(",", items.Select(a => a.State));
                         if (!workedViews.TryGetValue(start, out var line) || line.Key != workedKey)
-                            workedViews[start] = line = (workedKey, WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true), requestTurn?.PageChecks));
+                            workedViews[start] = line = (workedKey, WorkedCard(session, start, segmentEnd, workedOpen.Contains(start), preferences.FullStepDetails, open => { if (open) workedOpen.Add(start); else workedOpen.Remove(start); }, OpenInChanges, (kind, target) => OpenTab(kind, target, true)));
                         desired.Add(line.View);
                     }
                     activityShown = true;
@@ -2230,21 +2226,16 @@ public sealed partial class MainWindow
             if (followTail) DispatcherQueue.TryEnqueue(() => { if (followTail) transcriptScroll.ChangeView(null, TranscriptTail(), null, true); });
         }
         // The result card's footer actions (thread-first.md §4).
-        async Task CardAction(CodeSession owner, CodeTurn request, CodeCheckWords.Result result, string name)
+        async Task CardAction(CodeSession owner, CodeTurn request, string name)
         {
             if (owner != session) return;
             switch (name)
             {
-                case "See changes": case "Review changes": case "Review anyway": OpenPanel("changes"); break;
+                case "See changes": case "Review changes": OpenPanel("changes"); break;
                 case "Keep all": KeepAllChanges(); break;
                 case "Undo all": await UndoAllChanges(); break;
                 case "Commit…": OpenTab("delivery", "", true); break;
                 case "Open preview": await OpenWebsite(); break;
-                case "Fix it":
-                    var failed = result.Rows.FirstOrDefault(r => r.Mark == CodeCheckWords.Mark.Failed);
-                    var text = failed == null ? "Fix the failed check." : "Fix this: " + failed.What.TrimEnd('.') + "." + (failed.Expected != null ? " Expected " + failed.Expected + "." : "") + (failed.Saw != null ? " Saw " + failed.Saw + "." : "");
-                    draft.Text = text; draft.Focus(FocusState.Programmatic); draft.SelectionStart = text.Length;
-                    break;
                 case "Undo run":
                     if (codeOperation != null) return;
                     if (!await Confirm("Undo this run?", "The files this run changed go back to how they were before it. Files you changed since are left alone.", "Undo run")) return;
@@ -2447,8 +2438,8 @@ public sealed partial class MainWindow
             if (codeReflectedState == "Running" && endingLook != null && current.Ending!.Code != CodeRunEnding.Stopped)
                 Notifications.Show(current.Ending.Code == CodeRunEnding.Done ? "Mason finished" : "Mason · " + endingLook.Headline,
                     current.Title + " · " + (current.Ending.KeptText is { } kept ? kept + " · " : "") + current.Detail, window,
-                    endingLook.Tone == CodeEndingTone.Danger || current.Ending.Code == CodeRunEnding.Unverified ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
-            else if (codeReflectedState == "Running" && endingLook == null && current.State is "Completed" or "Failed" or "Blocked" or "Needs verification")
+                    endingLook.Tone == CodeEndingTone.Danger ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
+            else if (codeReflectedState == "Running" && endingLook == null && current.State is "Completed" or "Failed" or "Blocked")
                 Notifications.Show(current.State == "Completed" ? "Mason finished" : "Mason stopped: " + current.State, current.Title + " · " + current.Detail, window,
                     current.State != "Completed" ? PoseFailed : current.Changes.Any(c => !c.Restored) ? PoseReview : PoseConnected);
             codeReflectedState = current.State;
@@ -2503,7 +2494,7 @@ public sealed partial class MainWindow
                 // A first run renames "New session"; the project tree binds a snapshot, so rebuild it when the title changes.
                 if (title.Text != session.Title) { title.Text = session.Title; RenderProjects(); }
                 // While a run works the frame tick owns the one activity line.
-                if (!live) state.Text = CodeCheckWords.StatusLine(session.Detail);
+                if (!live) state.Text = session.Detail;
                 context.Text = ContextCaption(session); ContextLabel();
                 if (liveOwner == session && submittedDraft != null && session.Draft.Length == 0)
                 {
@@ -2610,7 +2601,7 @@ public sealed partial class MainWindow
                 var key = aiSessionKeys.GetValueOrDefault(profile.Id) ?? Store.Unprotect(profile.Secret);
                 var model = new CodeLocalModel(profile, key, session.Reasoning, value => OnUi(() => context.Text = value));
                 await new CodeEngine(store, model, Approve, RefreshRun).Compact(session, cancellation.Token);
-                context.Text = ContextCaption(session); state.Text = CodeCheckWords.StatusLine(session.Detail); RenderTabs();
+                context.Text = ContextCaption(session); state.Text = session.Detail; RenderTabs();
             }
             catch (Exception error) { state.Text = error.Message; }
             finally { codeOperation = aiOperation = null; Enable(); RenderTabs(); }
@@ -2723,7 +2714,7 @@ public sealed partial class MainWindow
                 submittedDraft = draft.Text;
                 // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
                 var task = resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
-                await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = CodeCheckWords.StatusLine(active.Detail); title.Text = active.Title;
+                await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = active.Detail; title.Text = active.Title;
                 try
                 {
                     var listing = await Task.Run(() => new CodeWorkspace(active.Workspace).Files(".", 1000));

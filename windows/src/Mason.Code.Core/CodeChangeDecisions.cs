@@ -89,57 +89,6 @@ public sealed record CodeChangesSettings(string Mode, bool CommitAfterRun)
     }
 }
 
-/// <summary>A browser check Mason ran on a project page during a request (check_page): one per page, the newest wins.</summary>
-public sealed record CodePageResult(string Page, bool Passed, int Clicks, string? FirstClick, string? Expected, string? Saw)
-{
-    /// <summary>The row the result card shows for it, in plain words.</summary>
-    public string What => Clicks > 0 && FirstClick is { Length: > 0 } x ? $"Clicking “{x}” works" + (Clicks > 1 ? $" on {Page}" : "") : $"{Page} opens with no errors";
-    public string How => Clicks > 0 ? (Clicks == 1 ? "1 click tried" : $"{Clicks} clicks tried") : "browser";
-
-    public static CodePageResult From(string page, IReadOnlyList<CodePageCheck.Step> steps, CodePageCheck.Result result)
-    {
-        var clicks = steps.Where(s => s.Action == "click").ToArray();
-        string? first = clicks.Select(s => s.Text ?? s.Selector).FirstOrDefault(t => !string.IsNullOrWhiteSpace(t))?.Trim();
-        if (first is { Length: > 40 }) first = first[..39].TrimEnd() + "…";
-        if (result.Passed) return new(page, true, clicks.Length, first, null, null);
-        int failedAt = result.Steps.Count > 0 && !result.Steps[^1].Ok ? result.Steps.Count - 1 : -1;
-        if (failedAt >= 0 && failedAt < steps.Count)
-        {
-            var step = steps[failedAt]; var outcome = result.Steps[failedAt];
-            string target = step.Text ?? step.Selector ?? "";
-            string expected = step.Action switch
-            {
-                "click" => $"Clicking “{target}”",
-                "fill" => $"Typing into “{target}”",
-                "expect_text" => $"The page says “{step.Text}”",
-                "expect_no_text" => $"The page no longer says “{step.Text}”",
-                "expect_heading" => $"A heading reads “{step.Text}”",
-                "expect_canvas" => "The canvas draws a picture",
-                _ => "The step works"
-            };
-            string saw = outcome.Detail switch
-            {
-                "nothing on the page matches" => $"Nothing on the page matched “{target}”",
-                "the page does not show it" => "The page didn't show it",
-                "the page shows it" => "The page still showed it",
-                "no visible heading reads exactly that" => "No visible heading read that",
-                "the selector is not valid CSS" => "The step named the element in a way the page couldn't use",
-                _ => step.Action == "expect_canvas" ? "The canvas looked blank" : "It didn't work"
-            };
-            return new(page, false, clicks.Length, first, expected, saw);
-        }
-        return new(page, false, clicks.Length, first, "The page opens with no errors", result.Errors.Count == 1 ? "The page showed a script error" : $"The page showed {result.Errors.Count} script errors");
-    }
-
-    /// <summary>Records a page check on the request: one row per page, the newest result wins.</summary>
-    public static void Record(CodeTurn? request, CodePageResult result)
-    {
-        if (request == null) return;
-        request.PageChecks.RemoveAll(p => p.Page.Equals(result.Page, StringComparison.OrdinalIgnoreCase));
-        request.PageChecks.Add(result);
-    }
-}
-
 /// <summary>One part of a file's change, as the review panel shows it: "Added · lines 62–96" with Undo this part.</summary>
 public sealed record CodeHunk(int Index, int NewStart, int NewCount, int OldStart, int OldCount, string[] OldLines, string[] NewLines)
 {

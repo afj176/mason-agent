@@ -193,27 +193,6 @@ button.composer-control.suggested-action:disabled { opacity: 0.5; }
 .context-bar progress { min-height: 4px; border-radius: 2px; background: @accent_bg_color; }
 .live-strip { font-size: 13px; color: @mason_muted; }
 .state-row > label { font-size: 13px; }
-/* The checks card (docs/design/run-screen.md §1). */
-.checks-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 12px; padding: 14px 16px; }
-.check-tile { border-radius: 12px; min-width: 56px; min-height: 56px; }
-.check-tile.tone-good { background: alpha(@success_color, 0.14); color: @success_color; }
-.check-tile.tone-look { background: alpha(@warning_color, 0.16); color: @warning_color; }
-.check-tile.tone-bad { background: alpha(@error_color, 0.14); color: @error_color; }
-.check-tile.tone-idle { background: alpha(@view_fg_color, 0.07); color: @mason_muted; }
-.check-headline { font-size: 20px; font-weight: 600; }
-.check-subline { font-size: 13px; color: @mason_muted; }
-.check-pill { border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
-.check-group { font-size: 12px; color: @mason_muted; }
-.check-row { padding: 9px 0; border-top: 1px solid @mason_seam; }
-.check-row.first { border-top-width: 0; }
-.check-what { font-size: 14px; }
-.check-how { font-size: 12px; color: @mason_muted; }
-.check-value { font-size: 12px; }
-.mark-good { color: @success_color; }
-.mark-bad { color: @error_color; }
-.mark-muted { color: @mason_muted; }
-button.check-link { font-size: 12px; font-weight: normal; color: @mason_muted; padding: 0 4px; min-height: 0; }
-.check-more > title { font-size: 12px; color: @mason_muted; }
 /* ---- The thread-first window (docs/design/thread-first.md): 13 px UI, 14 px chat at 1.6, 28 px controls with a 6 px
    radius, 30 px rows, cards on the card colour with a 1 px hairline and a 12 px radius. The accent is kept for the
    primary button, Send, links and the review dot. ---- */
@@ -290,11 +269,7 @@ button.link-button-small { font-size: 12px; color: @accent_color; padding: 0 4px
 .result-titles > flowboxchild { padding: 0; min-height: 0; background: none; }
 .result-files { font-family: monospace; font-size: 12px; color: @mason_muted; }
 .result-files .figure-added, .result-files .figure-removed { font-size: 12px; }
-.result-rows { padding: 6px 14px; }
-.result-row { min-height: 30px; }
-.result-how { font-size: 12px; color: @mason_muted; }
 .result-file-list { padding: 4px 14px; }
-.result-rows + .result-file-list { border-top: 1px solid alpha(@view_fg_color, 0.05); }
 .result-file { min-height: 28px; }
 .result-file-path { font-family: monospace; font-size: 12.5px; }
 .result-file-size .figure-added, .result-file-size .figure-removed { font-size: 12px; }
@@ -304,13 +279,6 @@ button.result-link { font-size: 12px; color: @accent_color; padding: 0 4px; min-
 button.result-action { min-height: 30px; padding: 0 12px; border-radius: 6px; font-weight: normal; box-shadow: none; border: 1px solid @mason_seam; background: @card_bg_color; }
 button.result-action.suggested-action { background: @accent_bg_color; color: @accent_fg_color; border-color: transparent; font-weight: 500; }
 button.result-action.flat { border-color: transparent; background: transparent; color: @mason_muted; padding: 0 4px; }
-.result-dot { min-width: 16px; min-height: 16px; border-radius: 8px; font-size: 10px; }
-.result-dot.dot-good { background: alpha(@success_color, 0.14); color: @success_color; }
-.result-dot.dot-bad { background: alpha(@error_color, 0.14); color: @error_color; }
-.result-dot.dot-try { border: 1.5px solid alpha(@view_fg_color, 0.25); }
-/* The result card's footer: "Mason ran" and one chip per passed check (docs/design/asks.md §3). */
-.result-ran { font-size: 12px; color: @mason_muted; }
-.ran-chip { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: alpha(@success_color, 0.12); color: @success_color; }
 button.result-file-more { font-size: 12px; color: @accent_color; padding: 0 4px; min-height: 0; font-weight: normal; background: none; margin: 2px 0 4px 0; }
 /* The answers panel on top of the message box (docs/design/asks.md §1 and §2). */
 .asks-panel { background: @card_bg_color; border: 1px solid alpha(@accent_bg_color, 0.45); border-radius: 14px; padding: 6px 0; }

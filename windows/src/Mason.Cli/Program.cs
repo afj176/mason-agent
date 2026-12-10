@@ -19,7 +19,6 @@ try{
         Console.WriteLine(Interactive.Usage);
         Console.WriteLine(Interactive.ExecUsage);
         Console.WriteLine("""
-            mason review --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--page index.html]
             mason review --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT --path SOURCE_FILE
             mason browse --workspace PATH --endpoint LOOPBACK --model ID --prompt TEXT [--page index.html]
             mason serve --workspace PATH --workflow NAME --port PORT --endpoint LOOPBACK --model ID --prompt TEXT [--page index.html]
@@ -94,17 +93,12 @@ try{
         return 0;
     }
     if(args[0]=="review"){
-        if(values.TryGetValue("path",out var sourcePath)){
-            var file=scope.Read(sourcePath);
+        {
+            var file=scope.Read(Get("path"));
             var findings=await CodeChangeReview.Review(model,prompt,[new(file.Path,null,file.Content,file.Sha256)],ct);
             if(scope.Read(file.Path).Sha256!=file.Sha256)throw new InvalidDataException("File changed during independent review.");
             Event("review.result",new{file.Path,file.Sha256,findings});return findings.Length==0?0:2;
         }
-        var page=values.GetValueOrDefault("page","index.html");
-        var checks=await CodeComputerUse.Review(scope,page,prompt,model,ct);
-        var plan=new CodeAcceptancePlan{Request=prompt,Units=[prompt],Checks=checks.Select(s=>new AcceptanceCheck(1,s.Requirement,"browser_flow",page,s.Id,"Independent review"){Steps=s.Steps}).ToList()};
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,ct);
-        Event("review.result",new{checks,plan.Results,plan.VerifiedRevision});return plan.Results.All(r=>r.Passed)?0:2;
     }
     var host=Environment.GetEnvironmentVariable("MASON_DATA_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent");
     using var store=new CodeStore(profile,host,lazy:true);

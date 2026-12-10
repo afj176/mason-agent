@@ -1,8 +1,8 @@
 import XCTest
 @testable import MasonCore
 
-/// Fixes from the harness-speed review (docs/design/harness-speed.md): kept language servers, Continue's baseline,
-/// the verify cache, what the model saw after a helper or hook, the context default, loose edits, the sandbox
+/// Fixes from the harness-speed review (docs/design/harness-speed.md): kept language servers, sessions saved by
+/// older versions, what the model saw after a helper or hook, the context default, loose edits, the sandbox
 /// question, stale language checks, the project's internet and precision from the scan.
 extension HarnessSpeedTests {
     // MARK: kept language servers
@@ -26,55 +26,60 @@ extension HarnessSpeedTests {
         await LanguageSessions.stopKept()
     }
 
-    // MARK: Continue keeps the request's baseline
+    // MARK: sessions and records saved by older versions
 
-    func testATurnSavedBeforeBaselinesExistedStillDecodes() throws {
-        let old = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","request":"Do it","answer":"","changes":[],"undone":false,"firstActivity":0}"#
+    func testATurnSavedWithChecksAndProofsStillDecodes() throws {
+        let old = #"""
+        {"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","request":"Do it","answer":"Done.","changes":[],"undone":false,"firstActivity":0,
+         "verification":{"workflow":"verify","command":"sh -c true","verdict":"passed","exitCode":0,"output":"","repairs":0},
+         "checks":{"results":[{"check":{"unit":1,"feature":"A heading","kind":"browser_heading","path":"index.html","target":"","expected":"Orders"},"state":"passed","detail":""}],"unverified":["Make it pretty"],"repairs":1},
+         "testProof":{"suites":[{"name":"npm test","tests":[{"id":"adds","verdict":"proves"}]}]},
+         "verifyBaseline":{"exitCode":0,"timedOut":false,"output":"ok"},"proofStart":"6F9619FF-8B86-D011-B42D-00C04FC964FF"}
+        """#
         let turn = try JSONDecoder().decode(Turn.self, from: Data(old.utf8))
-        XCTAssertNil(turn.verifyBaseline)
-        XCTAssertNil(turn.proofStart)
-        let kept = VerifyBaseline(CommandResult(exitCode: 0, output: "ok", truncated: false, timedOut: false))
-        XCTAssertEqual(kept.result?.exitCode, 0)
-        XCTAssertNil(VerifyBaseline(nil).result, "a baseline that could not run compares with nothing")
+        XCTAssertEqual(turn.request, "Do it")
+        XCTAssertEqual(turn.answer, "Done.")
+        XCTAssertNil(RunEnding.style("unverified"), "an ending only checks gave shows as the session's state did")
+        let coding = try JSONDecoder().decode(ModelRecord.Coding.self, from: Data(#"{"runs":3,"completed":1,"needsVerification":1,"stopped":1,"failed":0}"#.utf8))
+        XCTAssertEqual([coding.runs, coding.completed, coding.stopped, coding.failed], [3, 1, 1, 0])
     }
 
-    func testABuildBrokenBeforeAPauseIsStillARegressionAfterContinue() async throws {
-        try write("mason.workflows.json", #"{"version": 1, "workflows": {"verify": {"executable": "sh", "arguments": ["-c", "test ! -f broken.txt"]}}}"#)
-        var (store, session) = try session()
-        var rules = ApprovalRules(home: home, workspace: session.workspace)
-        try rules.add(tool: "run_workflow", prefix: "workflow verify")
-        let first = Agent(store: store, model: ScriptedModel([reply(call("write_file", ["path": "broken.txt", "content": "x\n"]))]), approve: { _ in true }, emit: { _ in })
-        first.derivesChecks = false
-        first.stepLimit = 1
-        await first.run(&session, request: "Change things")
-        XCTAssertEqual(session.ending?.code, "step_limit")
-        XCTAssertEqual(session.turns.last?.verifyBaseline?.exitCode, 0, "the baseline before the first change is kept with the turn")
-        // A new agent, as after the app or command line was opened again.
-        let second = Agent(store: store, model: ScriptedModel([reply(call("write_file", ["path": "other.txt", "content": "y\n"])), ModelReply(text: "Done.")]),
-                           approve: { _ in true }, emit: { _ in })
-        second.derivesChecks = false
-        await second.run(&session, request: "/continue")
-        XCTAssertEqual(session.turns.count, 1)
-        XCTAssertEqual(session.turns.last?.verification?.verdict, .regression, "it passed before the request, not just before Continue")
+    /// An older version put a project's original code back to run its tests on it, and journaled the swap. If it
+    /// stopped there, the user's change is put back as Mason starts; a file changed since is left alone.
+    func testAChangeAnOlderVersionSetAsideIsPutBackAtStart() throws {
+        let workspace = try Workspace(path: folder.path)
+        let root = workspace.root.path
+        func snapshot(_ files: [String: String]) throws -> UUID {
+            let base = StoredSnapshots.folder(home, root)
+            try FileManager.default.createDirectory(at: base.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+            var listed: [StoredSnapshots.File] = []
+            for (path, text) in files.sorted(by: { $0.key < $1.key }) {
+                let hash = StoredSnapshots.hash(Data(text.utf8))
+                try Data(text.utf8).write(to: base.appendingPathComponent("blobs").appendingPathComponent(hash))
+                listed.append(StoredSnapshots.File(path: path, hash: hash))
+            }
+            let manifest = StoredSnapshots.Manifest(id: UUID(), files: listed, complete: true)
+            try JSONEncoder().encode(manifest).write(to: base.appendingPathComponent(manifest.id.uuidString + ".json"))
+            return manifest.id
+        }
+        // The original code is in place; the user's change to a.txt and their new b.txt are only in the snapshot.
+        let original = try snapshot(["a.txt": "old\n", "c.txt": "old\n"])
+        let changed = try snapshot(["a.txt": "new\n", "b.txt": "added\n", "c.txt": "new\n"])
+        try workspace.write("a.txt", "old\n")
+        try workspace.write("c.txt", "edited since\n")
+        let journal = StoredSnapshots.journal(home, root)
+        try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(StoredSnapshots.Swap(after: changed, from: original)).write(to: journal)
+
+        XCTAssertEqual(StoredSnapshots.putBackInterrupted(home: home, workspaces: [root, root]), [root])
+        XCTAssertEqual(try workspace.read("a.txt"), "new\n", "the change is back")
+        XCTAssertEqual(try workspace.read("b.txt"), "added\n", "and the file it added")
+        XCTAssertEqual(try workspace.read("c.txt"), "edited since\n", "a file changed meanwhile is left alone")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path), "the journal is dropped")
+        XCTAssertEqual(StoredSnapshots.putBackInterrupted(home: home, workspaces: [root]), [], "nothing to put back the second time")
     }
 
     // MARK: the verify cache
-
-    func testARememberedVerifyResultLapsesWithTimeACommandOrAnotherNetworkSetting() throws {
-        try write("a.txt", "a\n")
-        let workspace = try Workspace(path: folder.path)
-        let captured = Snapshot.capture(workspace, previous: [:])
-        let plain = try XCTUnwrap(Agent.baselineKey(captured, root: folder.path, command: "make", sandboxed: true, network: nil))
-        XCTAssertNotEqual(plain, Agent.baselineKey(captured, root: folder.path, command: "make", sandboxed: true, network: "ask"))
-        XCTAssertNotEqual(plain, Agent.baselineKey(captured, root: folder.path, command: "make", sandboxed: false, network: nil))
-        let result = CommandResult(exitCode: 0, output: "", truncated: false, timedOut: false)
-        Agent.cacheBaseline(result, keys: [plain])
-        XCTAssertEqual(Agent.cachedBaseline(plain), result)
-        XCTAssertNil(Agent.cachedBaseline(plain, now: Date().addingTimeInterval(Agent.baselineLife + 1)), "older than ten minutes")
-        Agent.cacheBaseline(result, keys: [plain])
-        Agent.commandRan()
-        XCTAssertNil(Agent.cachedBaseline(plain), "a command ran since it was remembered")
-    }
 
     // MARK: what the model saw
 

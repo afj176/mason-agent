@@ -98,7 +98,6 @@ std::string export_session(const Session& session, bool sanitize) {
             turn.request = clean(turn.request, root);
             turn.answer = clean(turn.answer, root);
             turn.changes.clear();
-            if (turn.verification) turn.verification->output = clean(turn.verification->output, root);
         }
         copy.comments.clear();
         copy.pending_note.clear();

@@ -120,7 +120,6 @@ final class SkillsToolsWebTests: XCTestCase {
         try put("mason.workflows.json", #"{"version": 1, "workflows": {"test": {"executable": "true"}}}"#)
         try put(".mason/docs/guide.md", "# Guide\nRead me.")
         try put(".mason/skills/release/SKILL.md", "---\ndescription: d\n---\nbody")
-        try put("mason.acceptance.json", "{}")
         let workspace = try Workspace(path: folder.path)
         var (_, session) = try session(.workspaceEdits)
         session.desktop = DesktopWindow(pid: 1, app: "Notes", title: "Notes")
@@ -128,7 +127,7 @@ final class SkillsToolsWebTests: XCTestCase {
             + Agent.desktopTools(for: session, available: true) + Agent.mcpTools + Agent.webTools(for: session, home: home)
         offered.append(Agent.loaderTool(for: offered, enabled: [])!)
         // Tools that depend on what is installed on this computer are named by hand.
-        let names = Set(offered.map(\.name) + ["check_page", "verify_acceptance", "inspect_symbol"])
+        let names = Set(offered.map(\.name) + ["check_page", "inspect_symbol"])
         for name in names { XCTAssertNotNil(ToolCatalogue.entry(name), "\(name) is missing from the tool catalogue") }
         for group in Agent.toolGroups {
             for tool in group.tools { XCTAssertEqual(ToolCatalogue.entry(tool)?.group, group.name, tool) }
@@ -182,7 +181,6 @@ final class SkillsToolsWebTests: XCTestCase {
         XCTAssertEqual(Agent.webTools(for: session, home: home).map(\.name), ["web_fetch", "web_search"])
         let model = ScriptedModel([ModelReply(text: "Hello.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&session, request: "Hi")
         XCTAssertTrue(model.seen[0][0].content.contains("web for reading a web page"), "the web group is offered")
         XCTAssertNil(agent.relay(session), "no relay for commands with web only")

@@ -154,61 +154,6 @@ static class HarnessRecoveryChecks
         check(model.Measures == 2 && !model.Generated && narrow.Activities.Single().Tool == "context_preflight" &&
             narrow.Detail.Contains("2,048") && narrow.Detail.Contains("512"), "tight context records the loaded window and rejects a stranded Build before inference");
         await CheckInventoryAndFailures(area, store, check);
-        await CheckAcceptance(area, store, check);
-    }
-
-    static async Task CheckAcceptance(string area, CodeStore store, Action<bool,string> check)
-    {
-        var root = Directory.CreateDirectory(Path.Combine(area,"acceptance")).FullName;
-        var scope = new CodeWorkspace(root);
-        var task = store.New(root); task.Permission = CodePermission.Auto;
-        const string page = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><h1>Honey Shop</h1><button onclick=\"document.querySelector('output').textContent='Cart updated'\">Add honey</button><output></output>";
-        var specs = new AcceptanceCheck[] { new(1,"Store heading","browser_heading","./index.html","","Honey Shop"), new(2,"Add honey to cart","browser_click","index.html","Add honey","Cart updated") };
-        var model = new AcceptanceFixture(specs,Tool("create_file",new { path="index.html",content=page }),Done());
-        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart. Check it yourself.",default);
-        var plan = task.Turns[0].Acceptance!;
-        check(task.State=="Completed" && plan.Results.Count==2 && plan.Results.All(r=>r.Passed && r.Detail.Contains("390px and 1280px")),"Auto observes the heading and a real click on two viewport sizes before completing");
-        var broken = page.Replace("document.querySelector('output').textContent='Cart updated'","void 0");
-        File.WriteAllText(Path.Combine(root,"index.html"),broken);
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
-        check(plan.Results[0].Passed && !plan.Results[1].Passed,"a broken handler fails its feature independently on fresh page bytes");
-        File.WriteAllText(Path.Combine(root,"index.html"),page.Replace("document.querySelector('output').textContent='Cart updated'","alert('Cart updated')"));
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
-        check(!plan.Results[1].Passed && plan.Results[1].Detail.Contains("JavaScript dialog"),"a modal dialog cannot certify an in-page update and its browser diagnostic is returned for repair: "+plan.Results[1].Detail);
-        File.WriteAllText(Path.Combine(root,"index.html"),broken.Replace("<output></output>","<output>Cart updated</output>"));
-        var resume = new AcceptanceFixture([],Tool("create_file",new { path="notes.txt",content="delivery" }),Done(),Done(),Done());
-        await new CodeEngine(store,resume,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"continue",default);
-        // agent-loop.md §11: the model's answer stays its answer; the status says the check still fails.
-        check(task.State=="Needs verification" && resume.Plans==0 && task.Activities.Last(a=>a.Tool=="acceptance_checks").Result.Contains("already visible"),"resume rechecks the pinned interaction and rejects a pre-rendered result despite an unrelated file write");
-        var missing = await CodeAcceptance.Prepare("Show the store heading and calculate sales tax.",new AcceptanceFixture([specs[0]]),scope,scope.Files(),default);
-        check(missing.Checks.Count==2 && missing.Checks[1].Kind=="unverified","an omitted request clause fails closed");
-        File.WriteAllText(Path.Combine(root,"index.html"),page.Replace("</button>", "</button><script src='broken.js'></script>"));
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
-        check(plan.Results.All(r=>!r.Passed),"a missing script prevents a passing page check");
-    }
-    sealed class AcceptanceFixture(AcceptanceCheck[] specs, params CodeAction[] steps) : ICodeModel, ICodeAcceptancePlanner
-    {
-        int index;
-        public int Plans { get; private set; }
-        public Task<List<AcceptanceCheck>> PlanAcceptance(string request,string[] units,CodeFiles inventory,CancellationToken ct)
-        { Plans++; return Task.FromResult(specs.ToList()); }
-        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages,Action<string> preview,CancellationToken ct) => Task.FromResult(steps[index++]);
-    }
-    public static async Task CheckNamedTests(string area, Action<bool,string> check)
-    {
-        var root = Directory.CreateDirectory(Path.Combine(area,"python-acceptance-"+Guid.NewGuid().ToString("N"))).FullName;
-        var scope = new CodeWorkspace(root);
-        File.WriteAllText(Path.Combine(root,"status.txt"),"before test");
-        var suite = Path.Combine(root,"test_report.py");
-        File.WriteAllText(suite,"import unittest\nfrom pathlib import Path\nclass Report(unittest.TestCase):\n    def test_report(self):\n        Path('status.txt').write_text('after test')\n        self.assertEqual(7, 3+4)\n");
-        AcceptanceCheck doc = new(1,"Original report","document_text","status.txt","","before test");
-        AcceptanceCheck test = new(2,"Report calculation","python_test","test_report.py","Report","test_report");
-        var plan = await CodeAcceptance.Prepare("Read status.txt and check the calculation.",new AcceptanceFixture([doc,test]),scope,scope.Files(),default);
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
-        check(plan.Results.Any(r=>r.Check==test && r.Passed) && plan.Results.Any(r=>r.Check==doc && !r.Passed),"an actual named Python test passes and a document changed by that test is verified against final bytes: "+CodeAcceptance.Receipt(plan));
-        File.AppendAllText(suite,"\n# revision\n");
-        await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
-        check(plan.Results.Any(r=>r.Check==test && !r.Passed && r.Detail.Contains("changed after planning")),"editing a pinned acceptance test invalidates its result");
     }
 
     static async Task CheckInventoryAndFailures(string area, CodeStore store, Action<bool, string> check)
@@ -304,19 +249,8 @@ static class HarnessRecoveryChecks
             $"the receipt preserves {requested} and records the actual empty root listing");
     }
 
-    sealed class Actions(params Func<IReadOnlyList<CodeMessage>, CodeAction>[] steps) : ICodeModel, ICodeAcceptancePlanner
+    sealed class Actions(params Func<IReadOnlyList<CodeMessage>, CodeAction>[] steps) : ICodeModel
     {
-        public Task<List<AcceptanceCheck>> PlanAcceptance(string request, string[] units, CodeFiles files, CancellationToken ct) =>
-            Task.FromResult<List<AcceptanceCheck>>(request switch
-            {
-                "Create a small bear food store in HTML." => [new(1,"Bear store heading","browser_heading","index.html","","Bear Food")],
-                "Create about.html." => [new(1,"About page","browser_heading","about.html","","About")],
-                "Keep about.html and add a contact page." => [new(1,"About page","browser_heading","about.html","","About"),new(2,"Contact page","browser_heading","contact.html","","Contact")],
-                "Create a short page headed Recovered." => [new(1,"Recovered page","browser_heading","recovered.html","","Recovered")],
-                "Verify the verified.txt file." => [new(1,"Verified content","document_text","verified.txt","","ready")],
-                "Correct the file and rerun its check." => [new(1,"Corrected file","document_text","verified.txt","","ready"),new(2,"Verified content","document_text","verified.txt","","ready")],
-                _ => []
-            });
         public int Calls { get; private set; }
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation) =>
             Task.FromResult(steps[Calls++](messages));
@@ -339,7 +273,7 @@ static class HarnessRecoveryChecks
         }
     }
 
-    public static async Task EvaluateEmptyProject(string endpoint, string modelId, string root, string? conversation = null, bool acceptanceTrial = false, string? requestText=null)
+    public static async Task EvaluateEmptyProject(string endpoint, string modelId, string root, string? conversation = null, string? requestText=null)
     {
         if (Directory.Exists(root)) throw new IOException("Choose a fresh evaluation directory.");
         var project = Directory.CreateDirectory(Path.Combine(root, "food-bear")).FullName;
@@ -350,7 +284,6 @@ static class HarnessRecoveryChecks
         session.ShellExecutable = CodeShells.Find(session.Shell);
         session.ActionLimit = requestText==null?24:64;
         string request = requestText??"Build an HTML website in this directory. I want the website to be a store for bears to go shopping, make it whimsical.";
-        if (acceptanceTrial) request = "In index.html show a heading named \"Honey Market\". Clicking the button \"Add honey\" must show \"Added to cart\".";
         if (conversation != null)
         {
             // Import only the model-visible history. All tool execution and journaling use the fresh project above.
@@ -370,26 +303,9 @@ static class HarnessRecoveryChecks
         var duplicateRoots = Directory.EnumerateDirectories(project).Select(Path.GetFileName)
             .Where(n => n == "food-bear" || n!.Contains("}}", StringComparison.Ordinal)).ToArray();
         bool created = pages.Length > 0 && duplicateRoots.Length == 0;
-        var acceptance = session.Turns.First(t => t.Acceptance != null).Acceptance!;
-        bool negative = false;
-        if (acceptanceTrial && created && session.State=="Completed" && acceptance.Results.Any(r=>r.Check.Kind=="browser_click"))
-        {
-            var mutant = Directory.CreateDirectory(Path.Combine(root,"broken-copy")).FullName;
-            File.WriteAllText(Path.Combine(mutant,"index.html"),"<!doctype html><h1>Honey Market</h1><button>Add honey</button>");
-            var copy = new CodeAcceptancePlan { Request=acceptance.Request, Units=acceptance.Units, Checks=[..acceptance.Checks] };
-            await CodeAcceptance.Verify(copy,new CodeWorkspace(mutant),CodePermission.Auto,deadline.Token);
-            File.WriteAllText(Path.Combine(root,"negative.json"),JsonSerializer.Serialize(copy,new JsonSerializerOptions { WriteIndented=true }));
-            negative = copy.Results.Any(r=>r.Passed && r.Check.Kind=="browser_heading") && copy.Results.Any(r=>!r.Passed && r.Check.Kind=="browser_click");
-            var scope=new CodeWorkspace(mutant);
-            var broader=await CodeAcceptance.Prepare("List three distinct products in index.html, calculate the discounted total after a quantity change, and complete a checkout that shows an order number.",model,scope,scope.Files(),deadline.Token);
-            await CodeAcceptance.Verify(broader,scope,CodePermission.Auto,deadline.Token);
-            File.WriteAllText(Path.Combine(root,"coverage.json"),JsonSerializer.Serialize(broader,new JsonSerializerOptions { WriteIndented=true }));
-            negative &= broader.Units.Length>=3 && Enumerable.Range(1,broader.Units.Length).All(i=>broader.Results.Any(r=>r.Check.Unit==i && !r.Passed)) &&
-                !broader.Checks.Any(c=>c.Expected.StartsWith("Acceptance planning failed:",StringComparison.Ordinal));
-        }
-        File.WriteAllText(Path.Combine(root, "report.json"), JsonSerializer.Serialize(new { session.State, session.Detail, created, pages, duplicateRoots, acceptance, negative, session.Activities },
+        File.WriteAllText(Path.Combine(root, "report.json"), JsonSerializer.Serialize(new { session.State, session.Detail, created, pages, duplicateRoots, session.Activities },
             new JsonSerializerOptions { WriteIndented = true }));
         Console.WriteLine($"{session.State}: {session.Detail} · HTML in selected project: {created}");
-        if (session.State != "Completed" || !created || acceptanceTrial && !negative) Environment.ExitCode = 1;
+        if (session.State != "Completed" || !created) Environment.ExitCode = 1;
     }
 }

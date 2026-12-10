@@ -46,9 +46,8 @@ struct TaskStatus {
     std::time_t started = 0;
     std::string session;
     std::optional<TaskApproval> approval;
-    int step = 0, caught = 0, checks_passed = 0, checks_total = 0;
-    std::string ending;   ///< How the run ended (a run ending code), once it has.
-    std::string verdict;  ///< What a model that reads images said about the page, when one looked: yes, no or unsure.
+    int step = 0, caught = 0;
+    std::string ending;  ///< How the run ended (a run ending code), once it has.
     bool active() const;
     std::vector<ChangedFile> files;  ///< What a finished run changed, as the worker found it when it ended.
 };

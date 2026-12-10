@@ -261,7 +261,11 @@ public sealed partial class MainWindow
         foreach (var chat in sidebarAllChats ? all : all.Take(6))
         {
             var chosen = chat;
-            sidebarGroups.Children.Add(SidebarRow(chat.Title, null, () => openChatConversation?.Invoke(chosen), chat == current));
+            var row = SidebarRow(chat.Title, null, () => openChatConversation?.Invoke(chosen), chat == current);
+            var menu = Fluent.Acrylic(new MenuFlyout());
+            var delete = new MenuFlyoutItem { Text = "Delete chat…", Icon = new FontIcon { Glyph = "" } }; delete.Click += async (_, _) => { if (deleteChatConversation != null) await deleteChatConversation(chosen); };
+            menu.Items.Add(delete); row.ContextFlyout = menu;
+            sidebarGroups.Children.Add(row);
         }
         if (all.Length > 6)
         {
@@ -338,13 +342,9 @@ public sealed partial class MainWindow
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { await Notice("The setting could not be saved", e.Message); }
         };
         coding.Children.Add(commit);
-        // agent-loop.md §2 and §8: Prove changes with tests (off by default) and a time limit per request (none by default).
+        // agent-loop.md §8: a time limit per request (none by default).
         var loop = CodeLoopSettings.Read(settingsRoot);
         void SaveLoop(CodeLoopSettings next) { try { CodeLoopSettings.Write(settingsRoot, next); loop = next; } catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { _ = Notice("The setting could not be saved", e.Message); } }
-        var prove = new ToggleSwitch { Header = CodeLoopSettings.ProveTitle, IsOn = loop.ProveChanges };
-        prove.Toggled += (_, _) => SaveLoop(loop with { ProveChanges = prove.IsOn });
-        coding.Children.Add(prove);
-        coding.Children.Add(Muted(CodeLoopSettings.ProveDetail, 12));
         var limitWords = Muted(CodeLoopSettings.Words(loop.TimeLimit), 12);
         var limited = new ToggleSwitch { Header = "Time limit per request", IsOn = loop.TimeLimitMinutes > 0 };
         var minutes = new NumberBox { Minimum = 1, Maximum = CodeLoopSettings.MaxMinutes, Value = loop.TimeLimitMinutes > 0 ? loop.TimeLimitMinutes : 30, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,

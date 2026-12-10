@@ -17,7 +17,7 @@ public static class CodeActivityText
             if(root.TryGetProperty("path",out var path))return path.GetString()??"";
         }
         catch(Exception e) when(e is JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException){}
-        return activity.Tool switch { "verify_acceptance" => "Checked the request", "undo_file" => "Undid a file", "undo_part" => "Undid part of a file", "commit_run" => "Committed the run", _ => activity.Tool.Replace('_',' ') };
+        return activity.Tool switch { "undo_file" => "Undid a file", "undo_part" => "Undid part of a file", "commit_run" => "Committed the run", _ => activity.Tool.Replace('_',' ') };
     }
     public static string Result(CodeActivity activity)
     {

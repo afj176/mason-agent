@@ -1,5 +1,5 @@
-// The checks card, built to docs/design/run-screen.md §1: a state tile, headline and pills, then one plain sentence per
-// check grouped under the part of the request it belongs to. The words come from check_words, as on Windows and macOS.
+// What ends a turn in the thread: the folded "Worked …" line and, when the run changed files, the changes card with
+// its headline, the files and Review / Keep / Undo. The card's words come from changes_card, as on Windows and macOS.
 #include "window.hpp"
 
 #include <cmath>
@@ -8,20 +8,16 @@ namespace mason::app {
 
 namespace {
 
-namespace words = check_words;
-
-/// The marks are drawn rather than taken from the icon theme, so they look the same everywhere. Their colour is the
-/// widget's CSS colour, so light and dark both follow the theme.
-enum class Glyph { CheckCircle, CrossCircle, DashedCircle, Clock, Eye, Photo, Branch };
-
-class MarkView : public Gtk::DrawingArea {
+/// A branch: two commits on a line and one that leaves it. Drawn rather than taken from the icon theme, so it looks the
+/// same everywhere. Its colour is the widget's CSS colour, so light and dark both follow the theme.
+class BranchMark : public Gtk::DrawingArea {
 public:
-    MarkView(Glyph glyph, int size) : glyph_(glyph) {
+    explicit BranchMark(int size) {
         set_content_width(size);
         set_content_height(size);
         set_valign(Gtk::Align::START);
         set_halign(Gtk::Align::CENTER);
-        set_draw_func(sigc::mem_fun(*this, &MarkView::draw));
+        set_draw_func(sigc::mem_fun(*this, &BranchMark::draw));
     }
 
 private:
@@ -34,107 +30,19 @@ private:
         cr->set_line_width(1.5);
         cr->set_line_cap(Cairo::Context::LineCap::ROUND);
         cr->set_line_join(Cairo::Context::LineJoin::ROUND);
-        const auto circle = [&] {
-            cr->arc(8, 8, 6.75, 0, 2 * M_PI);
-            cr->stroke();
-        };
-        switch (glyph_) {
-        case Glyph::CheckCircle:
-            circle();
-            cr->move_to(5.2, 8.2);
-            cr->line_to(7.2, 10.2);
-            cr->line_to(10.9, 6.2);
-            cr->stroke();
-            break;
-        case Glyph::CrossCircle:
-            circle();
-            cr->move_to(5.8, 5.8);
-            cr->line_to(10.2, 10.2);
-            cr->move_to(10.2, 5.8);
-            cr->line_to(5.8, 10.2);
-            cr->stroke();
-            break;
-        case Glyph::DashedCircle: {
-            std::vector<double> dash = {2.2, 2.0};
-            cr->set_dash(dash, 0);
-            circle();
-            break;
-        }
-        case Glyph::Clock:
-            circle();
-            cr->move_to(8, 4.6);
-            cr->line_to(8, 8);
-            cr->line_to(10.4, 9.4);
-            cr->stroke();
-            break;
-        case Glyph::Eye:
-            // An eye with a check beneath: works, but take a look.
-            cr->move_to(1.5, 7);
-            cr->curve_to(4, 2.5, 12, 2.5, 14.5, 7);
-            cr->curve_to(12, 11.5, 4, 11.5, 1.5, 7);
-            cr->close_path();
-            cr->stroke();
-            cr->arc(8, 7, 1.9, 0, 2 * M_PI);
-            cr->fill();
-            cr->move_to(5.6, 13.4);
-            cr->line_to(7.2, 14.8);
-            cr->line_to(10.4, 12);
-            cr->stroke();
-            break;
-        case Glyph::Photo:
-            // A picture with a check: a model looked at the page.
-            cr->move_to(3.5, 2);
-            cr->line_to(12.5, 2);
-            cr->arc(12.5, 3.5, 1.5, -M_PI / 2, 0);
-            cr->line_to(14, 12.5);
-            cr->arc(12.5, 12.5, 1.5, 0, M_PI / 2);
-            cr->line_to(3.5, 14);
-            cr->arc(3.5, 12.5, 1.5, M_PI / 2, M_PI);
-            cr->line_to(2, 3.5);
-            cr->arc(3.5, 3.5, 1.5, M_PI, 3 * M_PI / 2);
-            cr->close_path();
-            cr->stroke();
-            cr->move_to(5, 8.3);
-            cr->line_to(7, 10.3);
-            cr->line_to(11, 6);
-            cr->stroke();
-            break;
-        case Glyph::Branch:
-            // A branch: two commits on a line and one that leaves it.
-            cr->arc(4.5, 3.5, 1.7, 0, 2 * M_PI);
-            cr->stroke();
-            cr->arc(4.5, 12.5, 1.7, 0, 2 * M_PI);
-            cr->stroke();
-            cr->arc(11.5, 4.5, 1.7, 0, 2 * M_PI);
-            cr->stroke();
-            cr->move_to(4.5, 5.2);
-            cr->line_to(4.5, 10.8);
-            cr->move_to(11.5, 6.2);
-            cr->curve_to(11.5, 9, 4.5, 8, 4.5, 10.8);
-            cr->stroke();
-            break;
-        }
+        cr->arc(4.5, 3.5, 1.7, 0, 2 * M_PI);
+        cr->stroke();
+        cr->arc(4.5, 12.5, 1.7, 0, 2 * M_PI);
+        cr->stroke();
+        cr->arc(11.5, 4.5, 1.7, 0, 2 * M_PI);
+        cr->stroke();
+        cr->move_to(4.5, 5.2);
+        cr->line_to(4.5, 10.8);
+        cr->move_to(11.5, 6.2);
+        cr->curve_to(11.5, 9, 4.5, 8, 4.5, 10.8);
+        cr->stroke();
     }
-    Glyph glyph_;
 };
-
-/// Check words with `code` in them, as Windows and macOS show them: the code in the monospace font, without the
-/// backticks. An unmatched backtick stays as typed.
-void set_inline_code(Gtk::Label& item, const std::string& text) {
-    std::vector<std::string> parts{""};
-    for (char c : text) {
-        if (c == '`') parts.emplace_back();
-        else parts.back() += c;
-    }
-    if (parts.size() % 2 == 0) { item.set_text(text); return; }
-    std::string markup;
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (parts[i].empty()) continue;
-        const std::string escaped = Glib::Markup::escape_text(parts[i]);
-        markup += i % 2 == 1 ? "<tt>" + escaped + "</tt>" : escaped;
-    }
-    item.set_markup(markup);
-}
 
 Gtk::Label* label(const std::string& text, const char* css, bool wrap = true) {
     auto* item = Gtk::make_managed<Gtk::Label>(text);
@@ -173,7 +81,7 @@ std::string worked_parts(const Turn& turn, const std::vector<Activity>& activiti
         if (activity.state != "completed" && activity.state != "failed") continue;
         const std::string& tool = activity.tool;
         if (tool == "run_shell" || tool == "run_command" || tool == "run_workflow" || tool == "start_job" || tool == "start_terminal") commands++;
-        else if (tool == "check_page" || tool == "open_preview" || tool == "visual_check" || tool == "verify_acceptance") browser = true;
+        else if (tool == "check_page" || tool == "open_preview") browser = true;
         else if (tool == "read_file" || tool == "read_lines" || tool == "open_file") reads++;
     }
     std::vector<std::string> parts;
@@ -186,32 +94,11 @@ std::string worked_parts(const Turn& turn, const std::vector<Activity>& activiti
     return join(parts, " · ");
 }
 
-/// A 16 px status dot: a tinted circle with a tick or a cross, or an empty ring for something to try.
-Gtk::Widget* status_dot(words::Mark mark) {
-    const bool good = mark == words::Mark::Passed || mark == words::Mark::Looked;
-    const bool bad = mark == words::Mark::Failed;
-    auto* dot = Gtk::make_managed<Gtk::Label>(good ? "✓" : bad ? "✕" : "");
-    dot->add_css_class("result-dot");
-    dot->add_css_class(good ? "dot-good" : bad ? "dot-bad" : mark == words::Mark::ToTry ? "dot-try" : "dot-idle");
-    dot->set_size_request(16, 16);
-    dot->set_valign(Gtk::Align::CENTER);
-    dot->set_halign(Gtk::Align::CENTER);
-    return dot;
-}
-
-const char* pose_name(const std::string& pose) {
-    if (pose == "needs-attention") return pose::attention;
-    if (pose == "running-checks") return pose::checks;
-    if (pose == "connected") return pose::connected;
-    if (pose == "restored") return pose::restored;
-    return pose::review;
-}
+const char* pose_name(const std::string& pose) { return pose == "restored" ? pose::restored : pose::review; }
 
 }  // namespace
 
-Gtk::Widget* branch_icon(int size) { return Gtk::make_managed<MarkView>(Glyph::Branch, size); }
-
-// ---- the thread: the folded "Worked …" line, the result card and the things for you to try ----
+Gtk::Widget* branch_icon(int size) { return Gtk::make_managed<BranchMark>(size); }
 
 Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activity>& activities, bool live) {
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 6);
@@ -254,11 +141,11 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
     return box;
 }
 
-Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activity>& activities) {
+Gtk::Widget* MainWindow::changes_card(const Turn& turn, const std::vector<Activity>& activities) {
     const Session* session = controller_.session();
     if (!session) return nullptr;
     const std::vector<keep::File> changed = controller_.changed_files(turn.id);
-    words::RunFacts facts;
+    mason::changes_card::RunFacts facts;
     for (const keep::File& file : changed) {
         facts.files++;
         facts.added += file.added;
@@ -271,9 +158,9 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
     facts.mode = keep::key(controller_.changes_mode());
     facts.ask_only = session->ask_only || session->permission == Permission::ReadOnly;
     // Only when Mason has something for you to look at (docs/design/asks.md §3): no files changed, no card.
-    const std::optional<words::Result> made = words::result(turn, activities, facts);
+    const std::optional<mason::changes_card::Card> made = mason::changes_card::build(turn, activities, facts);
     if (!made) return nullptr;
-    const words::Result& result = *made;
+    const mason::changes_card::Card& result = *made;
 
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     card->add_css_class("result-card");
@@ -342,69 +229,13 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
         }
         card->append(*list);
     }
-    // Failed checks keep their rows, with what was expected and what was seen, above the footer.
-    if (result.failed > 0) {
-        auto* rows = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-        rows->add_css_class("result-rows");
-        for (const words::ResultRow& row : result.rows) {
-            if (row.mark != words::Mark::Failed) continue;
-            auto* line = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 10);
-            line->add_css_class("result-row");
-            line->append(*status_dot(row.mark));
-            auto* what = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
-            what->set_hexpand(true);
-            what->set_valign(Gtk::Align::CENTER);
-            auto* sentence = label(row.what, "result-what", false);
-            set_inline_code(*sentence, row.what);
-            sentence->set_ellipsize(Pango::EllipsizeMode::END);
-            sentence->set_tooltip_text(row.details.empty() ? row.what : row.what + "\n" + row.details);
-            what->append(*sentence);
-            if (row.expected || row.saw) {
-                std::vector<std::string> pair;
-                if (row.expected) pair.push_back("Expected " + *row.expected);
-                if (row.saw) pair.push_back("saw " + *row.saw);
-                what->append(*label(join(pair, " · "), "result-how"));
-            }
-            line->append(*what);
-            if (!row.how.empty()) {
-                auto* how = label(row.how, "result-how", false);
-                how->set_valign(Gtk::Align::CENTER);
-                line->append(*how);
-            }
-            rows->append(*line);
-        }
-        card->append(*rows);
-    }
-    // Footer: "Mason ran" and a chip per passed check, then the actions at the right.
-    const std::vector<std::string> passed = words::ran(result);
-    if (!passed.empty() || !result.actions.empty()) {
+    // Footer: the actions at the right.
+    if (!result.actions.empty()) {
         auto* footer = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
         footer->add_css_class("result-footer");
-        if (!passed.empty()) {
-            auto* chips = Gtk::make_managed<Gtk::FlowBox>();
-            chips->set_selection_mode(Gtk::SelectionMode::NONE);
-            chips->set_homogeneous(false);
-            chips->set_column_spacing(6);
-            chips->set_row_spacing(4);
-            chips->set_max_children_per_line(8);
-            chips->set_valign(Gtk::Align::CENTER);
-            chips->set_can_focus(false);
-            chips->add_css_class("result-titles");
-            chips->append(*label("Mason ran", "result-ran", false));
-            for (const std::string& what : passed) {
-                auto* chip = label("✓ " + what, "ran-chip", false);
-                chip->set_ellipsize(Pango::EllipsizeMode::END);
-                chip->set_max_width_chars(36);
-                chip->set_tooltip_text(what);
-                chips->append(*chip);
-            }
-            chips->set_hexpand(true);
-            footer->append(*chips);
-        } else {
-            auto* push = Gtk::make_managed<Gtk::Box>();
-            push->set_hexpand(true);
-            footer->append(*push);
-        }
+        auto* push = Gtk::make_managed<Gtk::Box>();
+        push->set_hexpand(true);
+        footer->append(*push);
         bool first = true;
         const std::string turn_id = turn.id;
         for (const std::string& action : result.actions) {
@@ -433,8 +264,8 @@ Gtk::Widget* MainWindow::result_card(const Turn& turn, const std::vector<Activit
     return card;
 }
 
-void MainWindow::card_action(const std::string& action, const Turn& turn, const words::Result& result) {
-    if (action == "Review changes" || action == "See changes" || action == "Review anyway") {
+void MainWindow::card_action(const std::string& action, const Turn& turn, const mason::changes_card::Card& result) {
+    if (action == "Review changes" || action == "See changes") {
         // The panel opens on the first file this run changed.
         const std::vector<keep::File> files = controller_.changed_files(turn.id);
         if (!files.empty()) review_path_ = files.front().path;
@@ -452,15 +283,6 @@ void MainWindow::card_action(const std::string& action, const Turn& turn, const 
     } else if (action == "Open preview") {
         if (!result.page.empty() && visuals::opens_in_preview(result.page)) show_in_preview(PreviewItem{"page", result.page, result.page});
         else open_panel("website");
-    } else if (action == "Fix it") {
-        // What failed goes back to Mason as the next request, with what was expected and what was seen.
-        std::string ask = "These checks failed. Fix them, then check again:";
-        for (const words::ResultRow& row : result.rows) {
-            if (row.mark != words::Mark::Failed) continue;
-            ask += "\n- " + row.what + (row.expected ? " — expected " + *row.expected : "") + (row.saw ? "; saw " + *row.saw : "");
-        }
-        if (!controller_.running) controller_.send(ask);
-        else controller_.follow_up(ask, false);
     }
 }
 

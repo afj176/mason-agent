@@ -15,15 +15,11 @@ public sealed partial class CodeEngine
         var ops = CodePatch.Parse(input);
         var planned = new List<(string Path, CodeFile? Before, string? After)>();
         var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var projectTests = session.Turns.LastOrDefault(t => t.Role == "user")?.Acceptance?.ProjectTests.Values;
         string Target(string requested, bool create)
         {
             var path = scope.Relative(create ? scope.ResolveAgentCreate(requested, directory: false) : scope.Resolve(requested));
             if (session.EditScope is { } allowedFiles && !allowedFiles.Contains(path.Replace('\\', '/'), StringComparer.OrdinalIgnoreCase))
                 throw new UnauthorizedAccessException(CodeHelpers.Refusal(allowedFiles));
-            if (projectTests is { Count: > 0 } && (path.Equals("mason.workflows.json", StringComparison.OrdinalIgnoreCase) ||
-                projectTests.Any(test => test.TestHashes.Keys.Any(p => scope.Relative(scope.Resolve(p)).Equals(path, StringComparison.OrdinalIgnoreCase)))))
-                throw new InvalidDataException("This file defines the pinned acceptance check. Apply the fix to its source inputs.");
             return path;
         }
         foreach (var op in ops)

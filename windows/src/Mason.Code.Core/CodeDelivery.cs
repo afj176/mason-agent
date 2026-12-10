@@ -63,12 +63,8 @@ public static class CodeDelivery
         string remote="";
         try{remote=Repository(await CodeExperiment.Git(scope,["remote","get-url","origin"],ct));}catch(InvalidDataException){}
         string[] paths=patches.Select(p=>p.Path).Distinct().ToArray();
-        var plan=session.Turns.LastOrDefault(t=>t.Acceptance!=null)?.Acceptance;
-        string evidence="No passing receipt for this selected tree.";
-        if(plan?.VerifiedRevision!=null && plan.Results.Count>0 && plan.Results.All(r=>r.Passed) && tree==await CodeExperiment.Snapshot(scope,ct) &&
-            CodeRevision.Measure(scope,plan,ct)==plan.VerifiedRevision)evidence=CodeAcceptance.Receipt(plan);
         var id=Guid.NewGuid();
-        string body="## Changes\n\n"+string.Join("\n",paths.Select(p=>"- "+p))+"\n\n## Verification\n\n"+evidence[..Math.Min(12000,evidence.Length)];
+        string body="## Changes\n\n"+string.Join("\n",paths.Select(p=>"- "+p));
         return new(id,branch,pinned,commit,title.Trim(),body,remote,"mason/review-"+id.ToString("N")[..12],paths);
     }
     static Task<string> Gh(CodeWorkspace scope,string[] args,CancellationToken ct)=>CodeOwnedHelper.Run(CodeCommand.ResolveExecutable("gh",scope.Root),args,"",scope.Root,ct,60);

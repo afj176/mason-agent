@@ -4,7 +4,7 @@ using Mason;
 using Mason.Code;
 
 /// <summary>Session, settings and workflow commands: fork, export and import, schedules, generation, roles, background
-/// tasks, experiments, milestones, delivery, comments, acceptance, review, windows, embeddings and the small switches.
+/// tasks, experiments, milestones, delivery, comments, review, windows, embeddings and the small switches.
 /// Each one calls the same core code the desktop app uses and keeps the wording of the macOS and Linux CLIs.</summary>
 internal sealed partial class Interactive
 {
@@ -20,7 +20,6 @@ internal sealed partial class Interactive
         ("/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"),
         ("/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"),
         ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),
-        ("/accept", "Run the scenarios in mason.acceptance.json in a real browser"),
         ("/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"),
         ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
         ("/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"),
@@ -428,7 +427,7 @@ internal sealed partial class Interactive
         Lines(ExperimentUsage);
     }
 
-    // ---- milestones, comments, review, acceptance --------------------------------------------------------------
+    // ---- milestones, comments, review ----------------------------------------------------------------------------
 
     async Task Milestone(string rest)
     {
@@ -485,20 +484,6 @@ internal sealed partial class Interactive
         if (findings.Length == 0) { Lines("The reviewer found nothing to flag in " + sources.Count + (sources.Count == 1 ? " file." : " files.")); return; }
         Lines(string.Join("\n", findings.Select((f, i) => $"{i + 1}. {f.Path}:{f.Line} — {f.Problem}")) +
             $"\nPinned {pinned} as comments; they are sent with your next request (/comment lists them).");
-    }
-
-    async Task Accept()
-    {
-        if (!File.Exists(Path.Combine(scope.Root, BrowserContract.Filename))) { Lines("No " + BrowserContract.Filename + " in this project. It lists the scenarios to run: each a page and its steps."); return; }
-        var contract = BrowserContract.Read(scope);
-        var plan = new CodeAcceptancePlan
-        {
-            Request = "Run the scenarios in " + BrowserContract.Filename, Units = contract.Scenarios.Select(s => s.Requirement).ToArray(),
-            Checks = contract.Scenarios.Select(s => new AcceptanceCheck(1, s.Requirement, "browser_flow", s.Page, s.Id, BrowserContract.Filename) { Steps = s.Steps, FromContract = true, Application = contract.Application }).ToList()
-        };
-        if (plan.Checks.Count == 0) { Lines(BrowserContract.Filename + " has no scenarios."); return; }
-        await Busy("Running the acceptance scenarios", async token => { await CodeAcceptance.Verify(plan, scope, session.Permission, token); return true; });
-        ShowChecks(CodeCheckWords.Build(plan, plan.Results.All(r => r.Passed) ? "Completed" : "Failed", "", false));
     }
 
     // ---- delivery ----------------------------------------------------------------------------------------------

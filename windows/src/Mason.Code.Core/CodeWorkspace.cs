@@ -8,8 +8,6 @@ public sealed record CodeFile(string Path, string Content, string Sha256, bool B
 public sealed record CodeFiles(string[] Files, bool Truncated)
 {
     [System.Text.Json.Serialization.JsonIgnore] public bool RootIsOnlyDirectory { get; init; }
-    /// <summary>Existing unittest methods as "path · Class · test_name", so acceptance planning names real tests.</summary>
-    [System.Text.Json.Serialization.JsonIgnore] public string[] PythonTests { get; init; } = [];
 }
 public sealed record CodeReplacement(string OldText, string NewText);
 
@@ -141,8 +139,6 @@ public sealed class CodeWorkspace
         return new(Relative(full), Utf8.GetString(bytes, bom ? 3 : 0, bytes.Length - (bom ? 3 : 0)), CodeProtocol.Hash(bytes), bom);
     }
     public CodeFiles Files(string relative = ".", int limit = 200) => ListFiles(relative,limit,null);
-    internal CodeFiles VerificationFiles() => ListFiles(".",1000, new HashSet<string>(StringComparer.OrdinalIgnoreCase){
-        ".py",".html",".htm",".js",".css",".mjs",".json",".sql",".svg",".png",".jpg",".jpeg",".webp",".gif",".ico",".woff",".woff2",".txt",".csv",".md"});
     CodeFiles ListFiles(string relative,int limit,HashSet<string>? extensions,string? glob=null)
     {
         if (limit is < 1 or > 1000) throw new ArgumentException("List between 1 and 1,000 files.");

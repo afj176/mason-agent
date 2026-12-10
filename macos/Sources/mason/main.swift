@@ -237,70 +237,22 @@ final class CLI {
         }
     }
 
-    /// The checks card as text (docs/design/run-screen.md, CLI): the headline in the card's tone with its pills, then
-    /// CheckWords.text's rows, each mark in its own colour.
-    static func checksCard(_ card: CheckWords.Card, caught: Int) {
-        let text = CheckWords.text(card).components(separatedBy: "\n")
-        var pills: [String] = []
-        if card.passed > 0 { pills.append(Term.paint(Term.green, "\(card.passed) passed")) }
-        if card.failed > 0 { pills.append(Term.paint(Term.red, "\(card.failed) failed")) }
-        if caught > 0 { pills.append(Term.paint(Term.accent, "Mason caught \(caught)")) }
-        for (index, line) in text.enumerated() {
-            if index == 0 {
-                Term.line("  " + Term.paint(checksColor(card.tone), line) + (pills.isEmpty ? "" : "  " + pills.joined(separator: Term.paint(Term.dim, " · "))))
-                continue
-            }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let mark = trimmed.first.map(String.init) ?? ""
-            if line.hasPrefix("  "), !line.hasPrefix("      "), ["✓", "◉", "✗", "·", "…"].contains(mark) {
-                let color = mark == "✓" || mark == "◉" ? Term.green : mark == "✗" ? Term.red : Term.dim
-                Term.line("    " + Term.paint(color, mark) + String(trimmed.dropFirst()))
-            } else if line.hasPrefix("  ") {
-                Term.line(Term.paint(Term.dim, "  " + Term.clip(line, Term.width - 4)))
-            } else {
-                Term.line(line.isEmpty ? "" : "  " + line)
-            }
-        }
-    }
-
-    /// The result card as text (docs/design/asks.md §3): the headline in its state's colour with the files at the right,
-    /// each failed check with Expected / Saw, then `Mason ran` and the checks that passed.
+    /// The result card as text (docs/design/asks.md §3): the headline with the files at the right, then what to type.
     static func resultCard(_ card: RunCard) {
-        let color = card.state == .failed ? Term.red : Term.green
-        Term.line("  " + Term.paint(Term.bold + color, card.headline) + (card.filesText.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + card.filesText)))
-        for row in card.failedRows {
-            Term.line("    " + Term.paint(Term.red, "✗") + " " + Term.clip(row.what, max(20, Term.width - 30)) + (row.how.isEmpty ? "" : Term.paint(Term.dim, "  ·  " + row.how)))
-            if let expected = row.expected { Term.line(Term.paint(Term.dim, "        Expected  ") + expected) }
-            if let saw = row.saw { Term.line(Term.paint(Term.dim, "        Saw       ") + saw) }
-        }
-        if !card.passedRows.isEmpty {
-            let chips = card.passedRows.map { Term.paint(Term.green, "✓ ") + $0.what }.joined(separator: Term.paint(Term.dim, "  ·  "))
-            Term.line("  " + Term.paint(Term.dim, RunCard.ranLabel + "  ") + chips)
-        }
+        Term.line("  " + Term.paint(Term.bold + Term.green, card.headline) + Term.paint(Term.dim, "  ·  " + card.filesText))
         let actions = card.actions.filter { $0 != .openPreview }.map { action -> String in
             switch action {
-            case .seeChanges, .reviewChanges, .reviewAnyway: return "/diff"
+            case .seeChanges, .reviewChanges: return "/diff"
             case .undoRun: return "/undo"
             case .keepAll: return "/keep all"
             case .undoAll: return "/undo all"
             case .commit: return "/deliver"
-            case .fixIt: return "say what to fix"
             case .openPreview: return ""
             }
         }
         var seen = Set<String>()
         let unique = actions.filter { seen.insert($0).inserted }
         if !unique.isEmpty { Term.line(Term.paint(Term.dim, "  " + unique.joined(separator: " · "))) }
-    }
-
-    static func checksColor(_ tone: CheckWords.Tone) -> String {
-        switch tone {
-        case .good: return Term.green
-        case .look: return Term.yellow
-        case .bad: return Term.red
-        case .running: return Term.accent
-        case .idle: return Term.dim
-        }
     }
 
     static func theme(_ name: String) {
@@ -589,12 +541,6 @@ final class CLI {
         let note = activity.state == .denied ? "  declined" : activity.state == .skipped ? "  skipped · repeated" : ""
         let words = LiveWords.tool(activity.tool, subject: activity.subject.components(separatedBy: .newlines).joined(separator: " "), lines: written)
         out.append("  " + mark + " " + Term.clip(words, max(10, Term.width - 8 - note.count)) + Term.paint(Term.dim, note))
-        // A visual check says what the model that looked at the page said, and where the picture is.
-        if activity.tool == "visual_check" {
-            for line in activity.result.split(separator: "\n").prefix(2) { out.append(Term.paint(Term.dim, "    │ " + Term.clip(String(line), Term.width - 8))) }
-            if let picture = activity.screenshot { out.append(Term.paint(Term.dim, "    │ Picture: " + picture)) }
-            return out
-        }
         guard activity.state != .skipped, activity.tool == "run_shell" || activity.state == .failed else { return out }
         let lines = activity.result.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         let limit = activity.state == .failed ? 10 : 6
@@ -610,8 +556,8 @@ final class CLI {
             Term.line()
             for line in Term.reply(answer, root: workspace.root) { Term.line("  " + line) }
         }
-        // The run's result card in words (docs/design/asks.md §3), only when there is something to look at.
-        if let turn, let card = RunCard.build(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)), mode: session.changes) {
+        // The run's result card in words (docs/design/asks.md §3), only when files changed.
+        if let turn, let card = RunCard.build(turn: turn, mode: session.changes) {
             Term.line()
             Term.line(Term.paint(Term.dim, "  " + WorkLine.text(turn: turn, activities: Array(session.activities.dropFirst(firstActivity)))))
             CLI.resultCard(card)
@@ -672,7 +618,7 @@ final class CLI {
         case "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable":
             say(session.detail)
             say(RunEnding.hint(ending.code) ?? "")
-        case "failed", "blocked", "unverified":
+        case "failed", "blocked":
             say(session.detail)
         default: break
         }
@@ -883,15 +829,6 @@ final class CLI {
                 Agent.saveTimeLimit(minutes: minutes)
                 Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ", not counting time waiting for you."))
             } else { Term.line(Term.paint(Term.yellow, "  Give minutes from \(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound), or off.")) }
-        case "/prove":
-            // Settings › Prove changes with tests (agent-loop.md §2), off by default.
-            switch rest.lowercased() {
-            case "on": Agent.saveProvesChanges(true)
-            case "off": Agent.saveProvesChanges(false)
-            case "": break
-            default: Term.line(Term.paint(Term.yellow, "  Use /prove on or /prove off.")); return true
-            }
-            Term.line(Term.paint(Term.dim, "  " + Agent.proveSettingTitle + ": " + (Agent.provesChanges() ? "on" : "off") + ". " + Agent.proveSettingDetail))
         case "/ask":
             // Plan: the old /ask.
             setLevel(.plan)
@@ -1097,7 +1034,7 @@ final class CLI {
         case "/bg":
             try await background(rest)
         case "/deliver":
-            let said = try await Delivery.command(rest, workspace: workspace, receipt: session.passedReceipt)
+            let said = try await Delivery.command(rest, workspace: workspace)
             for line in said.text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             if let request = said.request { await send(request) }
         case "/comment", "/comments":
@@ -1125,10 +1062,6 @@ final class CLI {
             session = changed
             for line in text.split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
-        case "/accept", "/acceptance":
-            let folder = workspace
-            let results = try await busy("Running the acceptance scenarios") { progress in try await Acceptance.run(folder, try Acceptance.read(folder), progress: progress) }
-            for line in Acceptance.receipt(results).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/review":
             guard let endpoint, let model = try? OpenAIClient(endpoint) else { throw MasonError("No model is running. /models lists the ones on this computer.") }
             let current = session, folder = workspace
@@ -1254,7 +1187,6 @@ final class CLI {
             ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
             ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
             ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
-            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),
             ("/agent new NAME", "Make .mason/agents/NAME.md and open it"),
@@ -1285,7 +1217,6 @@ final class CLI {
             ("/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"),
             ("/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"),
             ("/review changes", "Have the model read what this session changed and pin what it finds as comments"),
-            ("/accept", "Run the scenarios in mason.acceptance.json in a real browser, at phone and desktop widths"),
             ("/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"),
             ("/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"),
             ("/window [NUMBER|off]", "List open windows, or attach one so Mason can read and (with your OK) operate it"),

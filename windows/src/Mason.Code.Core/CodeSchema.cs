@@ -34,7 +34,6 @@ public static class CodeSchema
         if(session.EditScope==null)names.Add("delegate_task");
         if(session.Shell!=CodeShellKind.Direct&&CodeShells.Unavailable(session)==null)names.Add("run_shell");
         if(session.Permission!=CodePermission.Auto)names.Add("open_preview");
-        if(session.Permission==CodePermission.Auto && session.Turns.LastOrDefault(t=>t.Role=="user")?.Acceptance!=null)names.Add("verify_acceptance");
         return names;
     }
     /// <summary>Tool names that are still executed but never offered: old saved sessions and host-generated actions use them.</summary>
@@ -99,7 +98,6 @@ public static class CodeSchema
         "run_command"=>"Run a program (an .exe, or a .cmd script on PATH such as npm) with separate exact argument strings from a workspace directory. No implicit shell or shell builtins. Inspect exit code and actual output; unsupported Auto runtimes fail closed."+CodeStepOut.Fields,
         "check_page"=>"Load a project HTML page in offline Edge and report what it shows: PASSED or FAILED, each step, script errors (path:line:col), its controls as selector | kind | label, the visible text and a canvas sample. steps_json is a JSON array run in order: {\"action\":\"click\",\"text\":\"Add\"} (or selector), {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, expect_no_text, expect_heading, expect_canvas, {\"action\":\"wait\",\"ms\":500}. Use [] to only load the page.",
         "open_preview"=>"Request a loopback website preview. Unavailable to the agent in Auto. It does not inspect the browser or prove visual correctness.",
-        "verify_acceptance"=>"Run the host's pinned feature checks against the current workspace. Web checks use isolated Edge. Use after implementing features. Finish also runs these checks.",
         "suggest_note"=>"Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
         "ask_user"=>CodeAsks.AskDescription,
         CodePlanStep.Tool=>CodePlanStep.Description,
@@ -170,7 +168,6 @@ public static class CodeSchema
         tools.Add(Tool("run_command", StepOut(("executable", Text()), ("arguments", new { type = "array", items = Text(), maxItems = 40 }), ("directory", existingDirectory))));
         tools.Add(Tool("run_shell", StepOut(("command", Text()), ("directory", existingDirectory))));
         tools.Add(Tool("open_preview", Fields(("url", Text()))));
-        tools.Add(Tool("verify_acceptance", Fields()));
         tools.Add(Tool("check_page", Fields(("path", Text()), ("steps_json", Text()))));
         // options and recommended may be left out: a question can be asked in words only.
         tools.Add(Tool("ask_user", new { type = "object", properties = new Dictionary<string, object>

@@ -37,10 +37,8 @@ struct Activity {
     std::string tool, subject;
     std::string state = "running";  ///< running, completed, failed, denied or skipped (a repeat Mason did not run)
     std::string result;
-    /// A picture that goes with the activity: the screenshot a visual check looked at.
+    /// A picture that goes with the activity.
     std::string image = "";
-    /// For a visual check: the verdict (yes, no, unsure, or empty when no model looked) and the record key of the model that judged.
-    std::string verdict = "", judge = "";
     /// For delegate_task: the helper's card as JSON (helpers::Card), updated while the helper works.
     std::string helper = "";
 };
@@ -97,7 +95,7 @@ struct RunEnding {
 struct EndingStyle {
     std::string glyph, tone, headline, cause;
 };
-/// The one table of endings: done, unverified, question, model_loop, model_stuck, step_limit, time_limit, blocked,
+/// The one table of endings: done, question, model_loop, model_stuck, step_limit, time_limit, blocked,
 /// stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
 std::optional<EndingStyle> ending_style(const std::string& code);
 /// Whether Continue resumes a run that ended this way: the step and time limits, and a model server that kept dropping.
@@ -128,86 +126,8 @@ struct FollowUp {
     bool steer = false;
 };
 
-/// What Mason itself found when it ran the project's `verify` workflow around a request that changed files.
-/// The model does not write this; it is the result of the command.
-struct Verification {
-    std::string workflow, command;
-    /// passed, fixed (failed before, passes now), regression (passed before, fails now), failingBefore (failed before
-    /// and still fails), failed (fails, with nothing from before to compare), or notRun (Mason was not allowed to run it).
-    std::string verdict;
-    std::optional<int> exit_code, baseline_exit_code;
-    std::string output;  ///< The end of the output of the run after the changes, or why it was not run.
-    int repairs = 0;     ///< How many times the model was handed a regression to repair.
-    std::string summary() const;
-};
-
-/// A check Mason worked out from a request. `kind` is document_text, browser_heading, browser_text, browser_click,
-/// browser_canvas (a visible canvas draws at least two colours) or browser_flow; for a flow, `steps` holds each step as op, target, value.
-struct DerivedCheck {
-    int unit = 0;  ///< The requirement this checks, numbered from 1 in the order the request states them.
-    std::string feature, kind, path, target, expected;
-    std::vector<std::vector<std::string>> steps;
-    std::string application;
-};
-
-struct DerivedResult {
-    DerivedCheck check;
-    std::string state;  ///< passed, failed, or notRun (no browser on this computer)
-    std::string detail;
-};
-
-/// What Mason found when it checked a request's requirements itself. The model does not write this.
-struct DerivedReceipt {
-    std::vector<DerivedResult> results;
-    std::vector<std::string> unverified;  ///< Requirements Mason had no way to check.
-    int repairs = 0;                      ///< How many times the model was handed a failed check to fix.
-    /// Requirements a model that reads images looked at on the page and agreed with, so they count as checked "by looking".
-    std::vector<std::string> looked = {};
-};
-
-/// What one test showed in the before-and-after test proof (docs/design/test-proof.md §3). `verdict` is proven, new,
-/// doesnt-prove, broke, fails, already-failing or flaky; `before` is "failed", "passed", "missing" or "".
-struct ProofTest {
-    std::string suite, id, verdict, message;
-    std::optional<std::string> file;
-    std::string before = "";
-};
-
-/// One suite's runs. `problem` says why the after run could not be used; `before_problem` why the before run could not.
-struct ProofSuite {
-    std::string key, name, folder, command, reader;
-    bool compared_before = false;
-    int still_passing = 0, uncompared = 0;
-    std::string problem = "", before_problem = "";
-};
-
-/// The before-and-after test proof of a request: the project's own suites, run on the change and on the original source.
-struct TestProofResult {
-    std::vector<ProofSuite> suites;
-    std::vector<ProofTest> tests;
-    /// Files someone changed while Mason had the original code back; they were left as they were.
-    std::vector<std::string> conflicts;
-    bool only_tests_changed = false;
-
-    std::vector<ProofTest> blocking() const {
-        std::vector<ProofTest> found;
-        for (const ProofTest& test : tests) {
-            if (test.verdict == "broke" || test.verdict == "fails") found.push_back(test);
-        }
-        return found;
-    }
-    int proven() const {
-        int count = 0;
-        for (const ProofTest& test : tests) count += test.verdict == "proven";
-        return count;
-    }
-};
-/// The proof as a session saves it, in the same camelCase fields as Windows.
-json test_proof_json(const TestProofResult& proof);
-TestProofResult test_proof_from_json(const json& saved);
-
 /// Something a request showed between its steps that is not an activity (docs/design/live-runs.md): what the model
-/// thought ("thinking"), text it wrote before a tool call ("text"), or a check Mason ran itself ("check"). `at` is the
+/// thought ("thinking"), text it wrote before a tool call ("text"), or a step Mason took itself ("check"). `at` is the
 /// session activity index it came before, so the thread shows it in the same place after the run as during it.
 struct TurnNote {
     std::string kind, text;
@@ -224,14 +144,6 @@ struct Turn {
     std::vector<FileChange> changes;
     bool undone = false;
     size_t first_activity = 0;
-    /// Set when the project has a `verify` workflow and the request changed files.
-    std::optional<Verification> verification;
-    /// Set in Auto when Mason worked out checks from the request and ran them itself.
-    std::optional<DerivedReceipt> checks;
-    /// How many checks Mason planned for this request; set before the work starts, so an ending can say they never ran.
-    int planned_checks = 0;
-    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
-    std::optional<TestProofResult> test_proof;
     /// What Mason caught during this request.
     std::vector<Caught> caught;
     /// Steps a stopped loop would have used up to the step limit; 0 when none was stopped.
@@ -240,9 +152,7 @@ struct Turn {
     int compactions = 0, peak_prompt_tokens = 0;
     /// When the request started and ended (ISO 8601), for "Worked 1m 12s"; empty in sessions saved before they were kept.
     std::string started = "", finished = "";
-    /// For-you-to-try items the user tried and said look right (docs/design/thread-first.md §3).
-    std::vector<std::string> looked_right = {};
-    /// Thinking, text before tool calls and Mason's own checks, in the order they happened.
+    /// Thinking, text before tool calls and Mason's own steps (compacting, the reviewer), in the order they happened.
     std::vector<TurnNote> notes = {};
 };
 

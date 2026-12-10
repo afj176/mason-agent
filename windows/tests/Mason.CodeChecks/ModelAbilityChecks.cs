@@ -124,14 +124,12 @@ static class ModelAbilityChecks
         session.Activities.Add(new() { Tool = "run_command", State = "Completed" });
         session.Activities.Add(new() { Tool = "check_page", State = "Completed" });
         session.Activities.Add(new() { Tool = "model_response", State = "Failed" });
-        session.Activities.Add(new() { Tool = "visual_check", State = "Completed", Result = """{"verdict":"yes","reason":"matches"}""" });
-        session.Activities.Add(new() { Tool = "visual_check", State = "Completed", Result = "No model that reads images is set, so the page was not looked at." });
         session.Activities.Add(new() { Tool = "computer_use", State = "Completed" });
         session.Activities.Add(new() { Tool = "computer_use", State = "Failed" });
         var run = ModelRecords.FromRun(session, 0, peakPromptTokens: 21400, caughtKinds: [CodeCaught.Loop, CodeCaught.Loop, CodeCaught.ScriptError]);
-        check(run.Outcome == "completed" && run.Tools["edit"] == (1, 1) && run.Tools["read"] == (1, 0) && run.Tools["page"] == (1, 0) && !run.Tools.ContainsKey("other") && run.VisualLooks == 1 && run.VisualYes == 1
+        check(run.Outcome == "completed" && run.Tools["edit"] == (1, 1) && run.Tools["read"] == (1, 0) && run.Tools["page"] == (1, 0) && !run.Tools.ContainsKey("other")
               && run.ComputerSteps == 2 && run.ComputerWorked == 1 && run.PeakPromptTokens == 21400 && run.Caught[CodeCaught.Loop] == 2 && !run.RanOutOfRoom,
-            "a run's record counts tool families (not Mason's own steps), visual verdicts (a skipped look is not one), computer-use steps, the peak prompt and the ledger kinds");
+            "a run's record counts tool families (not Mason's own steps), computer-use steps, the peak prompt and the ledger kinds");
         var key = ModelRecords.Key(@"C:\models\Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf", "", "");
         check(key == "qwen2.5-coder-7b-instruct-q4_k_m.gguf" && ModelRecords.Key(null, "http://127.0.0.1:8080/", "qwen") == "http://127.0.0.1:8080|qwen",
             "records are keyed by the lowercased GGUF file name, or endpoint|model id for a connection");
@@ -150,9 +148,9 @@ static class ModelAbilityChecks
               && record.At(32768) is { Runs: 9, PeakPromptTokens: 31000, RanOutOfRoom: 8, Compactions: 32 },
             "eight concurrent writers and one more merge into one record: 9 runs, 1 completed, 8 ran out of room at 32K");
         var text = File.ReadAllText(Path.Combine(records, ModelRecords.FileName));
-        check(text.Contains("\"version\": 1") && text.Contains("\"needsVerification\"") && text.Contains("\"computerUse\"") && text.Contains("\"peakPromptTokens\"") && text.Contains("\"32768\"")
+        check(text.Contains("\"version\": 1") && text.Contains("\"computerUse\"") && text.Contains("\"peakPromptTokens\"") && text.Contains("\"32768\"")
               && !Directory.GetFiles(records, "*.tmp").Any(),
-            "model-records.json uses the shared field names (version, needsVerification, computerUse, peakPromptTokens) and leaves no temp file");
+            "model-records.json uses the shared field names (version, computerUse, peakPromptTokens) and leaves no temp file");
         ModelRecords.RecordStart(records, key, "Qwen2.5 Coder 7B", 65536, false, "Out of memory while allocating the context cache.");
         ModelRecords.RecordStart(records, key, "Qwen2.5 Coder 7B", 16384, true, memoryGiB: 6.04);
         record = ModelRecords.Find(records, key)!;
@@ -164,8 +162,8 @@ static class ModelAbilityChecks
         check(jobs[0].State == ModelRecords.NotTried && jobs[1].State == "Not declared" && jobs[2].State == "Not declared" && ModelRecords.Jobs(empty, null)[0].State == "Works through Mason's action format",
             "with no record, a declared job is \"Declared · not tried yet\", an undeclared one \"Not declared\", and coding without declared tool calls works through the action format");
         var tried = ModelRecords.Jobs(inkling, record);
-        check(tried[0].State == "Completed 1 of 9 runs" && tried[1].State == "Looked at 1 page" && tried[2].State == "1 of 2 steps worked",
-            "once a job has a record it shows the record, never \"not tried yet\" again");
+        check(tried[0].State == "Completed 1 of 9 runs" && tried[1].State == "Declared" && tried[2].State == "1 of 2 steps worked",
+            "a job with a record shows the record; reading pictures is declared, not recorded");
         var bars = ModelRecords.Bars(new ModelRecord { Jobs = { Coding = { Runs = 2 } }, Tools = { ["edit"] = new() { Ok = 3, Failed = 1 } }, Caught = { ["loop"] = 3 } });
         check(bars[0] == ("Edits applied", .75, "3 of 4") && bars[1] == ("Commands passed", null, "none yet") && bars[4].Text == "1.5" && ModelRecords.RecordTitle(record) == "Track record here · from your last 9 runs"
               && ModelRecords.EmptyRecord == "No runs yet. This fills in as you use the model.",
@@ -203,17 +201,13 @@ static class ModelAbilityChecks
             ("Inkling 2 Mini", "inkling-2-mini-q8_0.gguf", true, true),
             ("Inkling 2 Mini (running)", "inkling-2-mini-q8_0.gguf", true, false)
         };
-        var lookedRecords = new Dictionary<string, ModelRecord> { ["inkling-2-mini-q8_0.gguf"] = new() { Jobs = { Visual = { Looks = 4 } } } };
+        var lookedRecords = new Dictionary<string, ModelRecord> { ["inkling-2-mini-q8_0.gguf"] = new() { Jobs = { ComputerUse = { Steps = 4, Worked = 3 } } } };
         var choices = ModelRecords.ImageChoices(candidates, lookedRecords, "visual");
         check(choices.Select(c => c.Name).SequenceEqual(["LFM3-Omni-2B-BF16", "Inkling 2 Mini (running)", "gemma-4-26B-A4B-it · UD-Q4_K_M"])
-              && choices.Single(c => c.Name.StartsWith("gemma")) is { Local: true, Record: "not tried for this yet", Index: 2 } && choices[1].Record == "Looked at 4 pages",
+              && choices.Single(c => c.Name.StartsWith("gemma")) is { Local: true, Record: "not tried for this yet", Index: 2 } && choices[1].Record == "3 of 4 steps worked",
             "the image-model list has every model that declares image input, local library files with no saved connection included; a file that already runs as a connection is listed once, as the connection");
-        check(ModelRecords.JobRecord(null, "computerUse") == "not tried for this yet" && ModelRecords.JobRecord(new ModelRecord { Jobs = { ComputerUse = { Steps = 14, Worked = 12 } } }, "computerUse") == "12 of 14 steps worked",
+        check(ModelRecords.JobRecord(null) == "not tried for this yet" && ModelRecords.JobRecord(new ModelRecord { Jobs = { ComputerUse = { Steps = 14, Worked = 12 } } }) == "12 of 14 steps worked",
             "each choice shows its record for the job, or \"not tried for this yet\"");
-        check(CodeRunStrip.ChecksHeadline(23, 0, 0, running: true) == "23 checks planned · run when the work is done"
-              && CodeRunStrip.ChecksHeadline(23, 0, 0, running: false) == "23 checks not run · the request stopped before checking"
-              && CodeRunStrip.ChecksHeadline(4, 2, 2, running: true) == "2 of 4 checks passed · 2 still to run" && CodeRunStrip.ChecksHeadline(4, 4, 3, running: false) == "3 of 4 checks passed",
-            "checks not run yet are \"planned\" while the run goes on, and \"not run · stopped\" only after it ended without running them");
         check(ModelNames.FromFile("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf") == "gemma-4-26B-A4B-it · UD-Q4_K_M" && ModelNames.FromFile("Qwen2.5-Coder-7B-Instruct-Q4_K_M-00001-of-00002.gguf") == "Qwen2.5-Coder-7B-Instruct · Q4_K_M"
               && ModelNames.FromFile("ocria-1.BF16.gguf") == "ocria-1 · BF16" && ModelNames.FromFile("tiny-model.gguf") == "tiny-model",
             "a downloaded model has one clean name from its file, the model then its quantization, not the repository and the file repeated");

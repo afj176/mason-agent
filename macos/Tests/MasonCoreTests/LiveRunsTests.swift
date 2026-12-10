@@ -180,7 +180,7 @@ final class LiveRunsTests: XCTestCase {
         turn.apply(.activityFinished(done))
         turn.apply(.modelCallStarted("step"))
         turn.apply(.text("Done."))
-        turn.apply(.check(LiveWords.checking))
+        turn.apply(.check(LiveWords.reviewing))
         turn.apply(.checkFinished(passed: false))
         turn.finish()
         XCTAssertEqual(turn.items.map(\.kind), [.thinking, .text, .tool, .text, .check], "the call took the row it announced")
@@ -228,9 +228,9 @@ final class LiveRunsTests: XCTestCase {
         turn.apply(.toolCallStarted(index: 0, name: "read_file"), now: start.addingTimeInterval(7))
         turn.apply(.modelCallStarted("step"), now: start.addingTimeInterval(9))
         XCTAssertEqual(turn.items[3].elapsed(now: start.addingTimeInterval(60)), 2, "a call that never ran stops counting at the next model call")
-        turn.apply(.check(LiveWords.verifying), now: start.addingTimeInterval(10))
+        turn.apply(.check(LiveWords.reviewing), now: start.addingTimeInterval(10))
         XCTAssertEqual(turn.status, "Checking", "a check's own label stays on its row")
-        XCTAssertEqual(turn.items.last?.text, "Verifying")
+        XCTAssertEqual(turn.items.last?.text, "Having the reviewer read the changes")
     }
 
     func testListsAreRealListsWithTheirDepthAndNumbers() {

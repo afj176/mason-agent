@@ -89,7 +89,6 @@ public static class CodeHelpers
         CodeRunEnding.TimeLimit => "time limit",
         CodeRunEnding.Stopped => "stopped",
         CodeRunEnding.Question => "asked a question",
-        CodeRunEnding.Unverified => "checks not passed",
         CodeRunEnding.ModelUnavailable => "model unavailable",
         CodeRunEnding.ModelDropped => "model server dropped",
         CodeRunEnding.Blocked => "blocked",
@@ -102,13 +101,12 @@ public static class CodeHelpers
         return new CodeHelperFile(c.Path.Replace('\\', '/'), rows.Count(r => r.Kind == '+'), rows.Count(r => r.Kind == '-'));
     }).ToList();
 
-    /// <summary>The checks a helper ran: commands and workflows by exit code, page checks and the request's checks by result.</summary>
+    /// <summary>The checks a helper ran: commands and workflows by exit code, page checks by result.</summary>
     public static CodeHelperCheck[] Checks(IEnumerable<CodeActivity> activities) => activities
-        .Where(a => a.State is "Completed" or "Failed" && a.Tool is "run_command" or "run_shell" or "run_workflow" or "check_page" or "verify_acceptance" or "acceptance_checks")
+        .Where(a => a.State is "Completed" or "Failed" && a.Tool is "run_command" or "run_shell" or "run_workflow" or "check_page")
         .Select(a => new CodeHelperCheck(a.Tool switch
         {
             "check_page" => "check " + (CodeScenes.Argument(a, "path") ?? "page"),
-            "verify_acceptance" or "acceptance_checks" => "the request's checks",
             _ => CodeActivityText.Command(a) is { Length: > 120 } long_ ? long_[..119] + "…" : CodeActivityText.Command(a)
         }, a.State == "Completed")).ToArray();
 

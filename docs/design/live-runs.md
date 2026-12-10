@@ -16,11 +16,10 @@ rebuilds the window per event, and shows tool calls and thinking only after they
 - `toolArgs(index, bytes, lines)`: running size of its arguments (for big writes).
 
 The agent emits `ToolCallStarted` from that, so the row appears while the model is still writing the call, and a
-`ModelCallStarted(purpose)` before every model call (step, planning checks, reviewer, repair, compaction), so each
+`ModelCallStarted(purpose)` before every model call (step, reviewer, compaction), so each
 call starts a new text item instead of gluing onto the last.
 
-Secondary calls that today run silently (acceptance planning, digest/compaction, page draft and repair, reviewer,
-source edit) stream too, or at least show a named live row with elapsed time.
+Secondary calls that today run silently (digest/compaction, reviewer, source edit) stream too, or at least show a named live row with elapsed time.
 
 Fewer round trips before generation: measure once per step and reuse it for planning; cache server identity
 (`/v1/models`, `/props`) per run. Today Windows makes 12 calls with the full prompt before each step.

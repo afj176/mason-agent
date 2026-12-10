@@ -322,15 +322,13 @@ internal static class ModelDownloadChecks
             // A step that follows a tool result.
             await model.Next([.. messages, new("assistant", "{\"version\":1,\"message\":\"Reading.\",\"tool\":{\"name\":\"list_files\",\"arguments\":{\"path\":\".\",\"limit\":20}}}"),
                 new("user", CodeProtocol.ToolReceipt("list_files", Guid.NewGuid(), "Completed", "[]"))], _ => { }, default);
-            await model.PlanAcceptance("Make a chores page with the heading Chores.", ["Make a chores page with the heading Chores."], new CodeFiles([], false), default);
             return stub;
         }
         var planning = await Exercise(profile);
-        var steps = planning.Requests.Where(r => r.Tools).ToArray(); var plans = planning.Requests.Where(r => !r.Tools).ToArray();
+        var steps = planning.Requests.Where(r => r.Tools).ToArray();
         check(steps.Length == 2 && steps[0].Thinking == false && steps[0].Effort == "none", "planning only: every coding step, the first one too, runs without thinking so the prompt cache holds (harness-speed §1, as on macOS)");
         check(steps[1].Thinking == false && steps[1].Effort == "none", "planning only: a step after a tool result asks for no thinking (enable_thinking: false)");
-        check(plans.Length == 2 && plans.All(r => r.Thinking == true), "planning only: acceptance planning and its review ask for thinking (enable_thinking: true)");
         var usual = await Exercise(profile with { PlanningOnlyThinking = false });
-        check(usual.Requests.Where(r => r.Tools).All(r => r.Thinking == null) && usual.Requests.Where(r => !r.Tools).All(r => r.Thinking == false), "On: steps use the session's reasoning and planning stays without thinking, as before");
+        check(usual.Requests.Where(r => r.Tools).All(r => r.Thinking == null), "On: steps use the session's reasoning");
     }
 }

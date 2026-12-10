@@ -25,11 +25,24 @@ public static class CodeShells
         }
         else if (kind == CodeShellKind.PowerShell)
         {
-            candidates.AddRange(SearchPath().Select(p => Path.Combine(p, "pwsh.exe")));
+            if (PowerShell7() is { } seven) candidates.Add(seven);
             candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"));
         }
         else if (kind == CodeShellKind.CommandPrompt) candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"));
         return candidates.FirstOrDefault(File.Exists);
+    }
+    /// <summary>PowerShell 7, an installed one before a Store one. A Store app is started through an alias, and Windows
+    /// gives it its package's own token, which the Auto sandbox cannot hold to the project.</summary>
+    public static string? PowerShell7()
+    {
+        var found = SearchPath().Select(p => Path.Combine(p, "pwsh.exe")).Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe")).Where(File.Exists).ToList();
+        return found.FirstOrDefault(p => !AppAlias(p)) ?? found.FirstOrDefault();
+    }
+    /// <summary>A packaged app's execution alias: a reparse point that is not a link to a file.</summary>
+    static bool AppAlias(string path)
+    {
+        try { var file = new FileInfo(path); return file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.LinkTarget == null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
     static IEnumerable<string> SearchPath() => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator).Select(p => p.Trim('"')).Where(Path.IsPathFullyQualified);
     public static CodeShellKind Recommended()=>CodeSandboxTools.GitBashAutoAvailable&&Find(CodeShellKind.GitBash)!=null?CodeShellKind.GitBash:CodeShellKind.CommandPrompt;

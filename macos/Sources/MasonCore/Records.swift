@@ -11,11 +11,11 @@ extension KeyedDecodingContainer {
 
 public struct ModelRecord: Codable, Equatable {
     public struct Coding: Codable, Equatable {
-        public var runs = 0, completed = 0, needsVerification = 0, stopped = 0, failed = 0
+        public var runs = 0, completed = 0, stopped = 0, failed = 0
         public init() {}
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            runs = c.value(.runs, 0); completed = c.value(.completed, 0); needsVerification = c.value(.needsVerification, 0); stopped = c.value(.stopped, 0); failed = c.value(.failed, 0)
+            runs = c.value(.runs, 0); completed = c.value(.completed, 0); stopped = c.value(.stopped, 0); failed = c.value(.failed, 0)
         }
     }
     public struct Visual: Codable, Equatable {
@@ -164,7 +164,7 @@ public enum ModelRecords {
         switch tool {
         case "search_files", "search_next", "semantic_search": return "search"
         case "edit_file", "write_file", "apply_edits", "apply_patch": return "edit"
-        case "check_page", "open_preview", "verify_acceptance": return "page"
+        case "check_page", "open_preview": return "page"
         case "web_fetch", "web_search": return "web"
         default:
             if tool.hasPrefix("desktop_") { return "desktop" }
@@ -187,11 +187,10 @@ public enum ModelRecords {
             record.jobs.coding.runs += 1
             switch session.ending?.code ?? "" {
             case "done": record.jobs.coding.completed += 1
-            case "unverified": record.jobs.coding.needsVerification += 1
             case "failed", "model_unavailable": record.jobs.coding.failed += 1
             default: record.jobs.coding.stopped += 1
             }
-            for call in calls where call.tool != "visual_check" {
+            for call in calls {
                 let family = family(call.tool)
                 switch call.state {
                 case .completed: record.tools[family, default: ModelRecord.Tool()].ok += 1
@@ -222,7 +221,7 @@ public enum ModelRecords {
         update(key, name: name, home: home) { record in
             record.jobs.helper.runs += 1
             if done { record.jobs.helper.done += 1 }
-            for call in helper.activities where call.tool != "visual_check" {
+            for call in helper.activities {
                 let family = family(call.tool)
                 switch call.state {
                 case .completed: record.tools[family, default: ModelRecord.Tool()].ok += 1
@@ -234,17 +233,6 @@ public enum ModelRecords {
         }
     }
 
-    /// What a visual judge said about one page.
-    public static func recordLook(_ verdict: String, key: String, name: String, home: URL = DataHome.url) {
-        update(key, name: name, home: home) { record in
-            record.jobs.visual.looks += 1
-            switch verdict {
-            case "yes": record.jobs.visual.yes += 1
-            case "no": record.jobs.visual.no += 1
-            default: record.jobs.visual.unsure += 1
-            }
-        }
-    }
 
     /// One start of a model at a context size: whether it started, why not, and the memory it took when known.
     public static func recordStart(key: String, name: String, context: Int, error: String? = nil, memoryGiB: Double? = nil, home: URL = DataHome.url) {

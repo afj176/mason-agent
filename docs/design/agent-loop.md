@@ -6,16 +6,13 @@ Like Codex and Claude Code, the model decides what to do and when it is done. Ma
 
 - A finished answer is accepted, with or without file changes. A question gets an answer in every mode.
 - An exit code is information for the model. A failed command never holds a run open or changes how the run ends.
-- Only the model ends a run, or Stop, or a limit. Checks never end it on the model's behalf.
-- No model call runs before the request to plan acceptance checks. Acceptance checks run only when the project defines them (`mason.acceptance.json`) or the user asks for them.
+- Only the model ends a run, or Stop, or a limit.
+- Mason plans and runs no checks of its own: no acceptance checks derived from the request, no scenario file, no automatic test run. The model verifies its work with its tools (a build, the tests, a page in the browser), as in Codex and Claude Code.
 
 ## 2. After the model is done
 
 - Results the language servers already have are passed to the model.
 - The project's own hooks and verify workflow run when it has them.
-- Before-and-after test proof is a setting, **Prove changes with tests**, off by default. When on:
-  - The "before" run happens in a temporary git worktree, never in the user's files.
-  - It is skipped when the model already ran passing tests after its last edit.
 - The reviewer model runs only when one is set up.
 - All of these together hand the work back to the model at most once.
 - The prompt never asks for tests the user didn't request.

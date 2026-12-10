@@ -125,8 +125,7 @@ struct ToolTally {
 /// One model's record of real runs on this computer, kept in model-records.json in the data home.
 struct ModelRecord {
     std::string name;
-    struct Coding { int runs = 0, completed = 0, needs_verification = 0, stopped = 0, failed = 0; } coding;
-    struct Visual { int looks = 0, yes = 0, no = 0, unsure = 0; } visual;
+    struct Coding { int runs = 0, completed = 0, stopped = 0, failed = 0; } coding;
     struct ComputerUse { int steps = 0, worked = 0; } computer_use;
     /// Tasks the model took as a helper of another run (delegate_task), and how many it finished.
     struct Helper { int runs = 0, done = 0; } helper;
@@ -159,8 +158,8 @@ void update(const fs::path& home, const std::string& key, const std::function<vo
 /// Which family a tool belongs to: read, search, edit, command, page, desktop, web or other.
 std::string tool_family(const std::string& tool);
 /// What one request added to the coding model's record: its outcome, the tools it used, what Mason caught and the
-/// context it ran in (`window`, 0 when not known). Visual verdicts go to the judges' own records, in `judges`.
-ModelRecord from_turn(const Session& session, size_t turn, int window, const std::string& name, std::map<std::string, ModelRecord>* judges = nullptr);
+/// context it ran in (`window`, 0 when not known).
+ModelRecord from_turn(const Session& session, size_t turn, int window, const std::string& name);
 /// Records the latest request of the session for the model with this key.
 void record_run(const fs::path& home, const std::string& key, const std::string& name, const Session& session, int window);
 /// Records a helper's task (the helper session's only request) under the job "helper": one run, done or not, and its

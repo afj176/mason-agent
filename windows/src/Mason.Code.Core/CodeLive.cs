@@ -294,8 +294,8 @@ public sealed class CodeThinkSplitter
 /// <summary>Human labels for live rows: "Writing index.html · 412 lines", "Reading app.js", "Running npm test".</summary>
 public static class CodeLiveLabels
 {
-    public static bool IsTool(string tool) => tool is not ("acceptance_checks" or "test_proof" or "independent_review" or "independent_source_review" or "context_compaction" or "commit_run" or "browser_load")
-        && !tool.StartsWith("workflow_", StringComparison.Ordinal) && tool != CodeVisualCheck.Tool;
+    public static bool IsTool(string tool) => tool is not ("independent_source_review" or "context_compaction" or "commit_run")
+        && !tool.StartsWith("workflow_", StringComparison.Ordinal);
     static string Lines(int lines) => lines > 0 ? " · " + lines.ToString("N0") + (lines == 1 ? " line" : " lines") : "";
     public static string For(string tool, string? path, string? command, int lines)
     {
@@ -310,17 +310,13 @@ public static class CodeLiveLabels
             "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
             "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
-            "acceptance_checks" or "verify_acceptance" => "Checking the requested features",
-            "test_proof" => "Running the tests",
-            "independent_review" or "independent_source_review" => "Having the reviewer read the changes",
+            "independent_source_review" => "Having the reviewer read the changes",
             "context_compaction" => "Compacting the conversation",
             "commit_run" => "Committing the run",
-            "browser_load" => "Opening the page in a browser",
             "delegate_task" => "Handing part of the work to a helper",
             "ask_user" => "Asking you",
             "request_access" => "Asking for access",
             "update_plan" => "Updating the plan",
-            _ when tool == CodeVisualCheck.Tool => "Looking at the page",
             _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
             _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target
         };

@@ -181,7 +181,7 @@ public sealed partial class MainWindow
         lockup.Children.Add(AppIconImage(20));
         lockup.Children.Add(name);
         AutomationProperties.SetName(lockup, "Mason Agent");
-        ToolTipService.SetToolTip(lockup, "Mason Agent · Make the next move clear.");
+        ToolTipService.SetToolTip(lockup, "Mason Agent");
         try { AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Brand", "app.ico")); }
         catch { /* The app still starts if the shell icon cannot be assigned. */ }
         return lockup;

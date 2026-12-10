@@ -10,12 +10,11 @@ namespace Mason;
 public sealed partial class MainWindow
 {
     static async Task WirePreviewPicker(CoreWebView2 core, CodeSession owner, CodeWorkspace scope, Uri origin, bool project,
-        Button pick, Button check, Action<string> status, Action<CodeSession,DeveloperEvidence> attach, CancellationToken token)
+        Button pick, Action<string> status, Action<CodeSession,DeveloperEvidence> attach, CancellationToken token)
     {
         bool picking = false;
         int generation = 0;
         var errors = new Queue<string>();
-        (string Page, string Name)? selected = null;
 
         async Task<JsonElement> Call(string method, object args)
         {
@@ -69,7 +68,7 @@ public sealed partial class MainWindow
             catch (Exception) when (token.IsCancellationRequested) { }
         };
         core.NavigationStarting += (_, _) => {
-            generation++; errors.Clear(); selected = null; check.IsEnabled = false;
+            generation++; errors.Clear();
             picking = false; pick.Content = "Pick element";
         };
         inspect.DevToolsProtocolEventReceived += async (_, args) => {
@@ -125,30 +124,10 @@ public sealed partial class MainWindow
                 var details = JsonSerializer.Serialize(new {page,role,name,tag=Field(info,"tag"),id,testId,consoleErrors=errors.ToArray(),candidateSourceLine=line});
                 attach(owner, new(key, "preview element", (role + " " + name).Trim(), details, path, hash.Length==0?null:hash, Line:line, HasScreenshot:imagePath!=null));
                 imagePath = null;
-                selected = project && (role is "button" or "link") && name.Length != 0 ? (path,name) : null;
-                check.IsEnabled = selected != null;
                 status("Attached " + role + " " + name + " to the next message.");
             } catch (Exception e) when (!token.IsCancellationRequested) { status("Could not attach element. " + e.Message); }
             catch (Exception) when (token.IsCancellationRequested) { }
             finally { if (imagePath != null) try { File.Delete(imagePath); } catch (IOException) { } }
-        };
-        check.Click += async (_, _) => {
-            if (selected is not {} target) return;
-            try {
-                var expected = new TextBox { Header = "Exact text that should appear after the click", MaxLength = 240 };
-                var dlg = new ContentDialog {XamlRoot=pick.XamlRoot,RequestedTheme=pick.ActualTheme,Title="Verify " + target.Name,
-                    Content=expected,PrimaryButtonText="Run in disposable Edge",CloseButtonText="Cancel"};
-                if (await dlg.ShowAsync() != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(expected.Text)) return;
-                check.IsEnabled = false;
-                var plan = new CodeAcceptancePlan {Request=target.Name,Units=[target.Name],Checks=[new(1,target.Name,"browser_click",target.Page,target.Name,expected.Text.Trim())]};
-                await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,token);
-                var result = plan.Results.Single();
-                var proof = JsonSerializer.Serialize(new { result.Passed, result.Detail, target.Page, target.Name, expected=expected.Text.Trim(), plan.VerifiedRevision });
-                attach(owner,new(Guid.NewGuid(),"browser check",(result.Passed?"Passed · ":"Failed · ")+target.Name,proof,target.Page,null));
-                status(result.Detail);
-            } catch (Exception e) when (!token.IsCancellationRequested) { status(e.Message); }
-            catch (Exception) when (token.IsCancellationRequested) { }
-            finally { if (!token.IsCancellationRequested) check.IsEnabled = selected != null; }
         };
         await Call("DOM.enable",new {}); await Call("Overlay.enable",new {}); await Call("Runtime.enable",new {});
         pick.IsEnabled = true;

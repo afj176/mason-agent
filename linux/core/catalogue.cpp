@@ -54,7 +54,6 @@ const std::vector<CatalogueTool>& all() {
         {"terminal_status", "jobs", "Read a terminal's output.", false, false, false},
         {"terminal_stop", "jobs", "Stop a terminal.", false, false, false},
         {"check_page", "browser", "Load one of the project's pages in a real browser.", true, false, false},
-        {"verify_acceptance", "browser", "Run the project's acceptance scenarios in a browser.", true, false, false},
         {"desktop_observe", "desktop", "Read the controls of a window you attached.", false, false, false},
         {"desktop_visual", "desktop", "Look at a picture of the attached window.", false, false, false},
         {"desktop_act", "desktop", "Press or set a control in the attached window, asking first.", true, false, false},

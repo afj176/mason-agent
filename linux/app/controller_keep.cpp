@@ -216,16 +216,6 @@ std::optional<std::string> Controller::rewind(const std::string& turn_id, mason:
     return request;
 }
 
-void Controller::looks_right(const std::string& turn_id, const std::string& item) {
-    const Session* current = session();
-    if (!current) return;
-    Session updated = *current;
-    for (Turn& turn : updated.turns) {
-        if (turn.id == turn_id && std::find(turn.looked_right.begin(), turn.looked_right.end(), item) == turn.looked_right.end()) turn.looked_right.push_back(item);
-    }
-    keep(updated);
-}
-
 void Controller::rename_session(const std::string& id, const std::string& title) {
     const std::string name = trim(title);
     if (name.empty()) return;

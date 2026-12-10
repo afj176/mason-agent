@@ -19,7 +19,7 @@ public struct Caught: Codable, Equatable, Identifiable {
 public enum CaughtKinds {
     /// Every kind, in the order the breakdowns list them.
     public static let all = ["format", "early_finish", "script_error", "loop", "escaped_write", "path", "stale_edit", "check_failed",
-                             "visual_no", "regression", "type_note", "recovered_call", "compaction"]
+                             "type_note", "recovered_call", "compaction"]
 
     /// The short label a feed moment shows.
     public static func label(_ kind: String) -> String {
@@ -32,8 +32,6 @@ public enum CaughtKinds {
         case "path": return "Corrected a path"
         case "stale_edit": return "Made it re-read a changed file"
         case "check_failed": return "Handed back a failed check"
-        case "visual_no": return "Visual check said no"
-        case "regression": return "Blocked a change that broke a check"
         case "type_note": return "Reported type errors"
         case "recovered_call": return "Recovered a tool call"
         case "compaction": return "Compacted the context"
@@ -53,8 +51,6 @@ public enum CaughtKinds {
         case "path": return "\(count) \(one ? "path" : "paths") corrected"
         case "stale_edit": return "\(count) stale \(one ? "edit" : "edits") re-read"
         case "check_failed": return "\(count) failed \(one ? "check" : "checks") handed back"
-        case "visual_no": return "\(count) visual \(one ? "check" : "checks") said no"
-        case "regression": return "\(count) breaking \(one ? "change" : "changes") blocked"
         case "type_note": return "\(count) type error \(one ? "report" : "reports")"
         case "recovered_call": return "\(count) tool \(one ? "call" : "calls") recovered"
         case "compaction": return "\(count) \(one ? "compaction" : "compactions")"
@@ -95,8 +91,7 @@ extension Agent {
     }
 }
 
-/// The strip beside the context counter: what Mason caught, how the checks stand, how fast the model writes and how
-/// full its context is. Each part is left out when there is nothing true to say.
+/// The strip beside the context counter: what Mason caught, how fast the model writes and how full its context is. Each part is left out when there is nothing true to say.
 public enum LiveStrip {
     /// 5,445 → "5.4k", 32,768 → "32k": the request box's context count.
     public static func compact(_ tokens: Int) -> String {
@@ -125,10 +120,6 @@ public enum LiveStrip {
         var parts: [String] = []
         let count = caught ?? (session.turns.last?.caught?.count ?? 0)
         if count > 0 { parts.append("Mason caught \(count)") }
-        if let checks = session.turns.last?.checks, checks.waiting != true, !checks.results.isEmpty {
-            let ran = checks.results.filter { $0.state != "notRun" }
-            if !ran.isEmpty { parts.append("\(ran.filter { $0.state == "passed" }.count) of \(checks.results.count) checks pass") }
-        }
         if let speed = session.tokensPerSecond, speed > 0 { parts.append(speed >= 10 ? "\(Int(speed.rounded())) tok/s" : String(format: "%.1f tok/s", speed)) }
         if context, let used = session.promptTokens, let window = session.contextWindow, window > 0 {
             parts.append(ModelMemory.label(used) + " / " + ModelMemory.label(window))

@@ -73,10 +73,8 @@ static class CodingShellChecks
         using var reopened = new CodeStore(state);
         check(reopened.Sessions.Any(s => s.Permission == CodePermission.Auto && s.Shell == CodeShellKind.GitBash && s.Activities.Any(a => a.Authorization.StartsWith("Auto"))), "Auto, preferred shell and command authorization receipts survive restart");
     }
-    sealed class Actions(params CodeAction[] actions) : ICodeModel, ICodeAcceptancePlanner
+    sealed class Actions(params CodeAction[] actions) : ICodeModel
     {
-        public Task<List<AcceptanceCheck>> PlanAcceptance(string request,string[] units,CodeFiles files,CancellationToken ct) =>
-            Task.FromResult<List<AcceptanceCheck>>(request.StartsWith("Exercise Git Bash") ? [new(1,"Shell output","document_text","shell output.txt","","shell value with spaces")] : []);
         int index;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
             => Task.FromResult(index < actions.Length ? actions[index++] : new CodeAction("Fixture steps finished; inspect receipts for any failures.", null, default));

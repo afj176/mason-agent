@@ -4,7 +4,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
-using Words = Mason.Code.CodeCheckWords;
+using Words = Mason.Code.CodeRunResult;
 
 namespace Mason;
 
@@ -20,7 +20,7 @@ public sealed partial class MainWindow
     static Brush Resource(string key) => (Brush)Application.Current.Resources[key];
 
     /// <summary>The Worked card for the calls <paramref name="start"/> up to <paramref name="end"/>.</summary>
-    static FrameworkElement WorkedCard(CodeSession session, int start, int end, bool startOpen, bool full, Action<bool>? toggled, Action<string> openInChanges, Action<string, string> open, IReadOnlyList<CodePageResult>? pages = null)
+    static FrameworkElement WorkedCard(CodeSession session, int start, int end, bool startOpen, bool full, Action<bool>? toggled, Action<string> openInChanges, Action<string, string> open)
     {
         var items = session.Activities.Skip(start).Take(Math.Max(0, end - start)).ToList();
         var summary = Words.Worked(items);
@@ -35,7 +35,7 @@ public sealed partial class MainWindow
         void Build()
         {
             if (built) return; built = true;
-            foreach (var step in CodeSteps.For(session, start, end, pages))
+            foreach (var step in CodeSteps.For(session, start, end))
                 body.Children.Add(StepRow(session, step, full, openInChanges, open));
         }
         void Show(bool show)
@@ -150,7 +150,6 @@ public sealed partial class MainWindow
             case CodeStepKind.Browser:
             {
                 var lines = step.Paths.Select(p => p).ToList();
-                foreach (var call in calls.Where(c => c.Tool == "browser_click")) if ((CodeScenes.Argument(call, "selector") ?? CodeScenes.Argument(call, "text")) is { } what) lines.Add("clicked " + what);
                 foreach (var call in calls.Where(CodeScenes.Failed)) lines.Add("error: " + Clip(CodeActivityText.Result(call).ReplaceLineEndings(" "), 140));
                 var first = step.Paths.FirstOrDefault(p => p.StartsWith("http", StringComparison.OrdinalIgnoreCase));
                 return DetailLines(lines, first == null ? null : ("Open", () => openTab("web", first)));

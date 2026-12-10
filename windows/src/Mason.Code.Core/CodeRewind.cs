@@ -30,10 +30,9 @@ public static class CodeRewind
             ?CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotAfter!.Value,turn.SnapshotBefore!.Value)
             :CodeSnapshots.Restore(store.SettingsRoot,session.Workspace,turn.SnapshotBefore!.Value,turn.SnapshotAfter!.Value);
         turn.Undone=undo;
-        foreach(var prior in session.Turns.Where(t=>t.Acceptance!=null)){prior.Acceptance!.Results.Clear();prior.Acceptance.VerifiedRevision=null;}
         string summary=$"{(undo?"Undid":"Redid")} “{(turn.Text.Length>60?turn.Text[..60]+"…":turn.Text)}”: {result.Restored} restored, {result.Created} recreated, {result.Deleted} removed"+(result.Conflicts.Length>0?$", {result.Conflicts.Length} left as they are because they changed since":"")+".";
         session.Messages.Add(new("user",summary+" Re-read affected files before relying on earlier observations."+(result.Conflicts.Length>0?" Unchanged because of later edits: "+string.Join(", ",result.Conflicts.Take(20)):"")));
-        session.State="Needs verification";session.Detail=summary;
+        session.State="Ready";session.Detail=summary;
         session.Activities.Add(new(){Tool=undo?"undo_turn":"redo_turn",State="Completed",Result=summary});
         store.Save(session);
         return result;
@@ -91,12 +90,9 @@ public static class CodeRewind
             if(edit.Before==null || tracked.Before==edit.Before){tracked.Restored=true;continue;}
             tracked.After=edit.Before;tracked.AfterHash=CodeProtocol.Hash(CodeWorkspace.Bytes(edit.Before,edit.Bom));
         }
-        foreach(var prior in session.Turns.Where(t=>t.Acceptance!=null)){
-            prior.Acceptance!.Results.Clear();prior.Acceptance.VerifiedRevision=null;
-        }
         session.Messages.Add(new("user","The user rewound this turn's file edits. Re-read the affected files and verify the current revision before claiming completion: "+string.Join(", ",turn.Edits.Select(e=>e.Path))));
         turn.Rewound=true;turn.RewindPending=false;
-        session.State="Needs verification";session.Detail="Rewound "+turn.Edits.Count+" files. Verify the current revision.";
+        session.State="Ready";session.Detail="Rewound "+turn.Edits.Count+" files. Verify the current revision.";
         session.Activities.Add(new(){Tool="rewind_turn",State="Completed",Result=session.Detail});
         store.Save(session);
     }

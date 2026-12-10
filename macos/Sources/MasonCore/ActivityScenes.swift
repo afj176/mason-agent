@@ -72,12 +72,12 @@ public enum ActivityScenes {
                                      "navigate_code", "read_documentation", "read_skill", "git_status", "delegate_readonly", "open_file", "mcp_read", "mcp_resources", "mcp_tools", "web_fetch", "web_search"]
     static let edits: Set<String> = ["edit_file", "write_file", "apply_edits", "apply_patch"]
     static let commands: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input",
-                                        "terminal_status", "terminal_stop", "verify_acceptance", "test_proof"]
-    static let pages: Set<String> = ["check_page", "open_preview", "visual_check", "desktop_observe", "desktop_visual", "desktop_act"]
+                                        "terminal_status", "terminal_stop"]
+    static let pages: Set<String> = ["check_page", "open_preview", "desktop_observe", "desktop_visual", "desktop_act"]
     static let searches: Set<String> = ["search_files", "search_next", "semantic_search", "list_files"]
     /// The tools whose activity subject is a path in the project.
     static let pathTools: Set<String> = ["read_file", "read_lines", "list_files", "repository_map", "inspect_symbol", "navigate_code", "open_file", "semantic_search",
-                                         "edit_file", "write_file", "apply_edits", "check_page", "open_preview", "visual_check"]
+                                         "edit_file", "write_file", "apply_edits", "check_page", "open_preview"]
 
     public static func kind(of tool: String) -> ActivitySceneKind {
         if reads.contains(tool) { return .read }
@@ -153,8 +153,6 @@ public enum ActivityScenes {
             let call = items[0]
             switch call.tool {
             case "run_workflow": return "Ran the \(call.subject) workflow"
-            case "verify_acceptance": return "Checked the request"
-            case "test_proof": return "Ran " + call.subject
             case "poll_job", "terminal_status": return "Checked \(call.tool == "poll_job" ? "job" : "terminal") \(call.subject)"
             case "stop_job", "terminal_stop": return "Stopped \(call.tool == "stop_job" ? "job" : "terminal") \(call.subject)"
             case "terminal_input": return "Typed into terminal \(call.subject)"

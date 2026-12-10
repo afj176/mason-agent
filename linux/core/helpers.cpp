@@ -135,7 +135,7 @@ bool in_scope(const std::vector<std::string>& files, const std::string& path) {
 }
 
 std::string stopped_because(const std::string& code) {
-    if (code == "done" || code == "unverified") return "";
+    if (code == "done") return "";
     if (code == "model_loop") return "loop";
     if (code == "step_limit") return "step limit";
     if (code == "time_limit") return "time limit";
@@ -149,7 +149,7 @@ std::string stopped_because(const std::string& code) {
 }
 
 bool is_check(const std::string& tool) {
-    static const std::set<std::string> checks = {"run_shell", "run_command", "run_workflow", "check_page", "verify_acceptance", "poll_job"};
+    static const std::set<std::string> checks = {"run_shell", "run_command", "run_workflow", "check_page", "poll_job"};
     return checks.count(tool) > 0;
 }
 

@@ -32,19 +32,6 @@ struct Reply {
     std::string content_type, body;
 };
 
-/// Something that answers requests in place of the project's files: an application under test.
-struct BackendReply {
-    int status = 200;
-    std::string content_type;
-    std::vector<std::pair<std::string, std::string>> headers;
-    std::string body;
-};
-class Backend {
-public:
-    virtual ~Backend() = default;
-    /// The reply, or nothing to let the page server answer from the project's files and the harness.
-    virtual std::optional<BackendReply> answer(const std::string& method, const std::string& target, const std::map<std::string, std::string>& headers, const std::string& body) = 0;
-};
 /// A page with the error recorder added at the top, after the doctype when there is one.
 std::string with_recorder(const std::string& html);
 
@@ -55,7 +42,7 @@ Reply respond(const std::string& target, const Workspace& workspace);
 /// Loads `page` (a project-relative path to an HTML file) and carries out `steps`, a JSON array of objects such as
 /// {"action": "click", "text": "Add"} or {"action": "fill", "selector": "#name", "value": "Ada"}.
 /// `screenshot`, when given, is where a picture of the page is written after the steps.
-Result run(const Workspace& workspace, const std::string& page, const json& steps = json::array(), const CancelToken& cancel = nullptr, Backend* backend = nullptr, const fs::path& screenshot = {});
+Result run(const Workspace& workspace, const std::string& page, const json& steps = json::array(), const CancelToken& cancel = nullptr, const fs::path& screenshot = {});
 /// The result as the model reads it.
 std::string report(const Result& result, const std::string& page);
 

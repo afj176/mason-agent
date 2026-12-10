@@ -20,7 +20,7 @@ whole conversation to be read again.
 
 - The system message and the `tools` array are built **once per request** and never change during it.
   - Windows today rebuilds them every step: workspace file listing, repository map, "Enabled tools for this
-    action", outstanding command checks, acceptance text and repair notes (`CodeEngine.cs` `WorkspacePrompt`,
+    action", outstanding command checks and repair notes (`CodeEngine.cs` `WorkspacePrompt`,
     `refreshInventory`). Freeze them at request start.
   - The file listing and repository map are taken once at request start. Files the run creates or deletes are
     reported in the tool results, not by refreshing the listing.

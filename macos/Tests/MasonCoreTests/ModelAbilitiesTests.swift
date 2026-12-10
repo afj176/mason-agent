@@ -227,7 +227,7 @@ final class ModelAbilitiesTests: XCTestCase {
         ModelRecords.recordStart(key: "other.gguf", name: "Other", context: 16384, home: home)
         ModelRecords.recordStart(key: "other.gguf", name: "Other", context: 65536, error: "out of memory", home: home)
         let text = try String(contentsOf: home.appendingPathComponent("model-records.json"), encoding: .utf8)
-        for field in ["\"version\" : 1", "\"needsVerification\"", "\"computerUse\"", "\"memoryGiB\" : null", "\"startFailures\" : 1", "\"lastStartError\" : \"out of memory\"", "\"ranOutOfRoom\"", "\"updated\""] {
+        for field in ["\"version\" : 1", "\"computerUse\"", "\"memoryGiB\" : null", "\"startFailures\" : 1", "\"lastStartError\" : \"out of memory\"", "\"ranOutOfRoom\"", "\"updated\""] {
             XCTAssertTrue(text.contains(field), field)
         }
         let decoded = try JSONDecoder().decode(ModelRecordFile.self, from: Data(#"{"version":1,"models":{"a.gguf":{"name":"A","jobs":{"coding":{"runs":2}}}}}"#.utf8))
@@ -338,59 +338,6 @@ final class ModelAbilitiesTests: XCTestCase {
 
     // MARK: A8 visual judgement
 
-    func testTheVisualVerdictIsParsedAndHandedBack() {
-        XCTAssertEqual(VisualJudge.parse(#"Here: {"verdict":"No","reason":"The header is plain text.","missing":"A blue header bar"}"#),
-                       VisualVerdict(verdict: "no", reason: "The header is plain text.", missing: "A blue header bar"))
-        XCTAssertNil(VisualJudge.parse("It looks fine to me."))
-        XCTAssertNil(VisualJudge.parse(#"{"verdict":"maybe"}"#))
-        XCTAssertEqual(VisualJudge.handBack(VisualVerdict(verdict: "no", reason: "The header is plain text.", missing: "A blue header bar")),
-                       "A model that looked at the page says it does not match yet: The header is plain text. Missing: A blue header bar")
-        XCTAssertEqual(VisualJudge.system, "You check a web page against a request. Reply with JSON only.")
-        XCTAssertEqual(VisualJudge.noJudge, "No model that reads images is set, so the page was not looked at.")
-        XCTAssertEqual(VisualJudge.recorded(Activity(tool: "visual_check", subject: "index.html", state: .completed, result: VisualJudge.describe(VisualVerdict(verdict: "yes", reason: "ok", missing: "")))), "yes")
-    }
-
-    func testAJudgeThatSaysNoHandsThePageBackOnce() async throws {
-        guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
-        var (store, session) = try session(.auto)
-        // No model call plans checks first (agent-loop.md §1); the request asks for them.
-        let coder = ScriptedModel([
-            call("write_file", ["path": "index.html", "content": "<!doctype html><html><body><h1>Orders</h1></body></html>\n"]),
-            ModelReply(text: "Done."),
-            ModelReply(text: "Done, with a table now."),
-        ])
-        let judge = ScriptedModel([
-            ModelReply(text: #"{"verdict":"no","reason":"Only a heading is shown.","missing":"The list of orders"}"#),
-        ])
-        let agent = Agent(store: store, model: coder, approve: { _ in true }, emit: { _ in })
-        agent.visualJudge = judge
-        await agent.run(&session, request: #"Show a heading "Orders" and list the orders in a table. Check it in the browser."#)
-        let looked = session.activities.filter { $0.tool == "visual_check" }
-        guard looked.count == 1 else {
-            return XCTFail("the page is looked at once a request: \(session.state) \(session.detail) after \(coder.seen.count) call(s), answer “\(session.turns.last?.answer ?? "")” \(session.activities.map { "\($0.tool) \($0.state) \($0.result.prefix(300))" }) \(String(describing: session.turns.last?.checks))")
-        }
-        XCTAssertTrue(looked[0].result.hasPrefix("Verdict: no"))
-        let picture = try XCTUnwrap(looked[0].screenshot)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: picture))
-        XCTAssertEqual(judge.seen.first?.first?.content, VisualJudge.system)
-        XCTAssertTrue(judge.seen.first?.last?.images?.first?.hasPrefix("data:image/png;base64,") == true)
-        XCTAssertEqual(coder.seen.count, 3, "write, answer, the one hand-back")
-        let handed = coder.seen.count == 3 ? coder.seen[2].last?.content ?? "" : ""
-        XCTAssertTrue(handed.contains("A model that looked at the page says it does not match yet: Only a heading is shown. Missing: The list of orders"), handed)
-        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
-        XCTAssertTrue((session.caught ?? []).contains { $0.kind == "visual_no" })
-        XCTAssertEqual(ModelRecords.record("scripted", home: home)?.jobs.visual.no, 1)
-    }
-
     // MARK: B7 checks that never ran
 
-    func testChecksThatNeverRanSaySo() {
-        let plan = DerivedPlan(units: ["a", "b"], checks: [DerivedCheck(unit: 1, feature: "a", kind: "browser_text", path: "index.html", expected: "A"),
-                                                          DerivedCheck(unit: 2, feature: "b", kind: "browser_text", path: "index.html", expected: "B")])
-        XCTAssertEqual(DerivedReceipt.waiting(plan).summary, "2 checks not run · the request stopped before checking")
-        var session = Session(workspace: "/tmp")
-        var turn = Turn(request: "x"); turn.checks = DerivedReceipt.waiting(plan)
-        session.turns = [turn]
-        XCTAssertEqual(Steps.endChecks(session), "2 checks not run · the request stopped before checking")
-    }
 }

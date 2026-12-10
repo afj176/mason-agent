@@ -29,9 +29,8 @@ public static partial class CodeScenes
         "delegate_task" => CodeSceneKind.Helper,
         "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,
         "run_command" or "run_shell" or "start_job" or "poll_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_status"
-            or "terminal_stop" or "run_workflow" or "verify_acceptance" or "test_proof" => CodeSceneKind.Command,
-        "open_preview" or "browser_load" or "browser_text" or "browser_layout" or "browser_heading" or "browser_flow" or "browser_click" or "browser_canvas"
-            or "desktop_visual" or "desktop_observe" or "desktop_act" or "computer_use" or "check_page" or "visual_check" => CodeSceneKind.Page,
+            or "terminal_stop" or "run_workflow" => CodeSceneKind.Command,
+        "open_preview" or "desktop_visual" or "desktop_observe" or "desktop_act" or "computer_use" or "check_page" => CodeSceneKind.Page,
         _ => CodeSceneKind.Other
     };
 
@@ -87,7 +86,6 @@ public static partial class CodeScenes
                 return items.Length == 1 && PathOf(items[0]) is { } one ? "Edited " + Path.GetFileName(one) : "Edited " + Plural(Distinct(items), "file", "files");
             case CodeSceneKind.Command:
             {
-                if (items.All(a => a.Tool == "verify_acceptance")) return items.Length == 1 ? "Checked the request" : $"Checked the request {items.Length} times";
                 var command = CodeActivityText.Command(items[^1]);
                 // Name the program, not the folder it was found in: C:\Python314\python.exe -m unittest → python -m unittest.
                 if (CodeScenes.Argument(items[^1], "executable") is { Length: > 0 } program && command.StartsWith(program, StringComparison.OrdinalIgnoreCase))

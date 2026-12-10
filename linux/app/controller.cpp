@@ -11,7 +11,6 @@
 #include "helpers.hpp"
 #include "bundles.hpp"
 #include "delivery.hpp"
-#include "derived.hpp"
 #include "experiments.hpp"
 #include "network.hpp"
 #include "policy.hpp"
@@ -760,15 +759,14 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
         changed.emit();
         return;
     }
-    const std::string receipt = derived::passed_receipt(*current);
     const Permission permission = current->ask_only ? Permission::ReadOnly : current->permission;
-    std::thread([this, alive, name, rest, folder, home, target, automatic, receipt, permission] {
+    std::thread([this, alive, name, rest, folder, home, target, automatic, permission] {
         std::string said, request;
         try {
             const Workspace workspace(folder);
             if (name == "/experiment" || name == "/experiments") said = experiments::command(rest, workspace, home);
             else if (name == "/deliver") {
-                const delivery::Said answer = delivery::command(rest, workspace, home, receipt);
+                const delivery::Said answer = delivery::command(rest, workspace, home);
                 said = answer.text;
                 request = answer.request;
             } else if (name == "/task" || name == "/tasks") {
@@ -930,12 +928,10 @@ void Controller::send(const std::string& text) {
                 },
                 [&](const AgentEvent& event) { feed(false, event); });
             agent.set_presenter([this](const std::string& kind, const std::string& path, int line) { post([this, kind, path, line] { present.emit(kind, path, line); }); });
-            // Settings › Step limit: 200 unless the user chose 1–500. Settings › Time limit: none unless the user set
-            // one. Settings › Prove changes with tests: off unless the user turned it on.
+            // Settings › Step limit: 200 unless the user chose 1–500. Settings › Time limit: none unless the user set one.
             const Preferences chosen = Preferences::load();
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
-            agent.prove_changes = chosen.prove_changes;
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = &agent; }
             agent.run(working, input, cancel);
             { std::lock_guard<std::mutex> guard(agent_lock_); active_agent_ = nullptr; }

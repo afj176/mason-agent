@@ -157,7 +157,6 @@ public static class CodeTurnRewind
             restored = CodeSnapshots.Restore(store.SettingsRoot, session.Workspace, Latest(session, index)!.Value, turn.SnapshotBefore!.Value);
             Reconcile(session, restored);
             foreach (var later in session.Turns.Skip(index).Where(t => t.Role == "user" && t.SnapshotBefore != null)) later.Undone = true;
-            foreach (var prior in session.Turns.Where(t => t.Acceptance != null)) { prior.Acceptance!.Results.Clear(); prior.Acceptance.VerifiedRevision = null; }
         }
         int removed = 0;
         if (conversation)
@@ -183,7 +182,7 @@ public static class CodeTurnRewind
                 (restored!.Conflicts.Length > 0 ? " Left as they are because they changed since: " + string.Join(", ", restored.Conflicts.Take(20)) : "")));
         }
         var done = new RewindDone(scope, turn.Text, restored, removed);
-        session.State = files ? "Needs verification" : "Ready";
+        session.State = "Ready";
         session.Detail = done.Summary;
         if (!conversation) session.Activities.Add(new() { Tool = "rewind_turn", State = "Completed", Result = done.Summary });
         store.Save(session);

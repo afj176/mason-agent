@@ -300,9 +300,6 @@ std::vector<AbilityRow> ability_rows(const DeclaredAbilities& declared, const Mo
     if (!declared.reads_images()) {
         pages.proven = "Pick a helper";
         pages.pick_helper = true;
-    } else if (record && record->visual.looks > 0) {
-        pages.proven = "proven · " + std::to_string(record->visual.looks) + (record->visual.looks == 1 ? " run" : " runs");
-        pages.proven_good = true;
     }
     rows.push_back(pages);
     return rows;

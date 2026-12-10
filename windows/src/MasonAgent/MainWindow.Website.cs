@@ -29,7 +29,6 @@ public sealed partial class MainWindow
         var token=entry.Cancellation.Token;
         bool started=false;
         var pick = new Button {Content="Pick element",IsEnabled=false};
-        var check = new Button {Content="Verify click",IsEnabled=false};
         var back=ChatIcon("Back", "\uE72B",(_,_)=>{if(view.CoreWebView2?.CanGoBack==true)view.GoBack();});
         var forward=ChatIcon("Forward", "\uE72A",(_,_)=>{if(view.CoreWebView2?.CanGoForward==true)view.GoForward();});
         var reload=ChatIcon("Reload website", "\uE72C",(_,_)=>{if(view.CoreWebView2!=null)view.Reload();else _=Initialize();});
@@ -61,7 +60,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(go,2);bar.Children.Add(go);
         // In bare mode the status line stands alone: an element can have only one parent.
         var controls=bare?Stack(bar):Stack(bar,status);
-        if(attach!=null)controls.Children.Add(Row(pick,check));
+        if(attach!=null)controls.Children.Add(pick);
         if(!project){
             var external=CodeLink("Open in browser",async (_,_)=>{try{await Launcher.LaunchUriAsync(current);}catch(Exception e){Status(e.Message);}});
             var links=Row(external);
@@ -132,7 +131,7 @@ public sealed partial class MainWindow
                     }
                 };
                 if (attach != null) {
-                    try { await WirePreviewPicker(core,owner,workspace,origin,project,pick,check,Status,attach,token); }
+                    try { await WirePreviewPicker(core,owner,workspace,origin,project,pick,Status,attach,token); }
                     catch(Exception e) when(!token.IsCancellationRequested) { Status("Element picker unavailable. " + e.Message); }
                 }
                 if(!token.IsCancellationRequested)core.Navigate(current.AbsoluteUri);

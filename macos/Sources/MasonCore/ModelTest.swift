@@ -1,9 +1,9 @@
 import Foundation
 
 // Mason's coding test (shared/model-test): one small fixed task every platform runs the same way. Mason copies the
-// project to a temp folder, sends the request as a normal request in Auto, lets the agent work, then runs the four
-// scenarios in mason.acceptance.json in a real browser. The score is Mason's own checks, not the model's opinion,
-// and it goes on the model's record in model-records.json under jobs.test.
+// project to a temp folder, sends the request as a normal request in Auto, lets the agent work, then runs the
+// fixture's four scenarios in a real browser (ModelTestScenarios). The score is what the browser showed, not the
+// model's opinion, and it goes on the model's record in model-records.json under jobs.test.
 
 /// The latest coding test of one model, and how many times it ran. The same field names on every platform.
 public struct ModelTestRecord: Codable, Equatable {
@@ -74,9 +74,8 @@ public enum ModelTest {
     // MARK: scoring
 
     /// Tool calls right, wrong and fixed: a failed call is fixed when a later call of the same tool worked; the
-    /// failures that never were are wrong. Visual checks Mason makes itself are not the model's calls.
-    public static func toolCounts(_ activities: [Activity]) -> (right: Int, wrong: Int, fixed: Int) {
-        let calls = activities.filter { $0.tool != "visual_check" }
+    /// failures that never were are wrong.
+    public static func toolCounts(_ calls: [Activity]) -> (right: Int, wrong: Int, fixed: Int) {
         var right = 0, wrong = 0, fixed = 0
         for (index, call) in calls.enumerated() {
             switch call.state {
@@ -114,15 +113,15 @@ public enum ModelTest {
     /// The fixture's files (shared/model-test, without its README), byte for byte.
     public static let files: [(name: String, text: String)] = [
         ("index.html", ModelTestFixture.index), ("app.js", ModelTestFixture.app), ("style.css", ModelTestFixture.style),
-        ("mason.acceptance.json", ModelTestFixture.acceptance), ("request.txt", ModelTestFixture.request),
+        ("mason.acceptance.json", ModelTestFixture.scenarios), ("request.txt", ModelTestFixture.request),
     ]
     public static var request: String { ModelTestFixture.request.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// Copies the test project into a new temp folder and returns it. The request stays out of the project.
+    /// Copies the test project into a new temp folder and returns it. The request and the scenarios stay out of the project.
     public static func prepare(in base: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let folder = base.appendingPathComponent("mason-model-test-" + UUID().uuidString.prefix(8).lowercased()).appendingPathComponent("chores")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for file in files where file.name != "request.txt" {
+        for file in files where file.name != "request.txt" && file.name != "mason.acceptance.json" {
             try file.text.write(to: folder.appendingPathComponent(file.name), atomically: true, encoding: .utf8)
         }
         return folder
@@ -146,8 +145,8 @@ public enum ModelTest {
         await ModelPurpose.$current.withValue("test") { await agent.run(&session, request: request) }
         let seconds = Int(Date().timeIntervalSince(started).rounded())
         try Task.checkCancellation()
-        let contract = try Acceptance.read(workspace)
-        let results = try await Acceptance.run(workspace, contract) { text in progress(.checking(text)) }
+        // The scenarios come from the fixture, not from the copy in the project the model worked in.
+        let results = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, ModelTestFixture.scenarios)) { text in progress(.checking(text)) }
         let test = score(session, passing: results.filter(\.passed).count, of: results.count, seconds: seconds, previous: ModelRecords.record(key, home: home)?.jobs.test)
         record(test, key: key, name: name, home: home)
         return test
@@ -230,7 +229,7 @@ footer { display: flex; gap: 1rem; align-items: center; color: #555; }
 
 """#
 
-    static let acceptance = #"""
+    static let scenarios = #"""
 {
   "Version": 1,
   "Scenarios": [

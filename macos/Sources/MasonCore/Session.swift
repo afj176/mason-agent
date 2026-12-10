@@ -52,11 +52,9 @@ public struct Activity: Codable, Equatable, Identifiable {
     public var state: State
     public var result: String
     public var at = Date()
-    /// A picture Mason took for this call, such as the page a visual check looked at.
-    public var screenshot: String? = nil
     /// For delegate_task: what the helper was given, what it did and what it reported.
     public var helper: HelperTrace? = nil
-    /// For check_page: the labels of the controls its steps clicked, in order, so the result card can say what was tried.
+    /// For check_page: the labels of the controls its steps clicked, in order, so the step can say what was tried.
     public var clicked: [String]? = nil
 
     /// How a tool is named on screen: "write_file" reads "write file".
@@ -117,14 +115,13 @@ public struct RunEnding: Codable, Equatable {
     }
 
     /// Every code, in the order of the table.
-    public static let codes = ["done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "blocked", "stopped", "model_unavailable", "failed"]
+    public static let codes = ["done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "blocked", "stopped", "model_unavailable", "failed"]
 
     /// The one table of endings: glyph, tone, headline and cause for a code, or nil for an unknown one (an older
     /// session), which then shows as its state did before.
     public static func style(_ code: String) -> Style? {
         switch code {
         case "done": return Style(glyph: "✓", tone: .success, headline: "Done", cause: "model finished")
-        case "unverified": return Style(glyph: "◐", tone: .warning, headline: "Needs a look", cause: "checks")
         case "question": return Style(glyph: "?", tone: .accent, headline: "Needs your answer", cause: "model asked")
         case "model_loop": return Style(glyph: "↻", tone: .warning, headline: "Model looped", cause: "model")
         case "model_stuck": return Style(glyph: "⊘", tone: .warning, headline: "Model stuck", cause: "model")
@@ -212,39 +209,6 @@ public struct FollowUp: Codable, Equatable, Identifiable {
     public init(text: String, steer: Bool) { self.text = text; self.steer = steer }
 }
 
-/// What Mason itself found when it ran the project's `verify` workflow around a request that changed files.
-/// The model does not write this; it is the result of the command.
-public struct Verification: Codable, Equatable {
-    public enum Verdict: String, Codable {
-        case passed            ///< It passes after the changes (and passed, or could not be run, before).
-        case fixed             ///< It failed before the request and passes after it.
-        case regression        ///< It passed before the request and fails after it.
-        case failingBefore     ///< It failed before the request and still fails.
-        case failed            ///< It fails after the changes; there is no result from before to compare with.
-        case notRun            ///< The workflow exists but Mason was not allowed to run it.
-    }
-    public var workflow: String
-    public var command: String
-    public var verdict: Verdict
-    public var exitCode: Int32?
-    public var baselineExitCode: Int32?
-    /// The end of the output of the run after the changes, or why it was not run.
-    public var output: String
-    /// How many times the model was handed a regression to repair.
-    public var repairs: Int
-
-    public var summary: String {
-        switch verdict {
-        case .passed: return "\(workflow) passed"
-        case .fixed: return "\(workflow) passes now; it failed before this request"
-        case .regression: return "\(workflow) fails now; it passed before this request"
-        case .failingBefore: return "\(workflow) fails, as it did before this request"
-        case .failed: return "\(workflow) failed"
-        case .notRun: return "\(workflow) was not run"
-        }
-    }
-}
-
 public struct Turn: Codable, Equatable, Identifiable {
     public var id = UUID()
     public var request: String
@@ -252,19 +216,11 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var changes: [FileChange] = []
     public var undone = false
     public var firstActivity = 0
-    /// Set when the project has a `verify` workflow and the request changed files.
-    public var verification: Verification?
-    /// Set in Auto when Mason worked out checks from the request and ran them itself.
-    public var checks: DerivedReceipt?
     /// What Mason caught and set right during this request.
     public var caught: [Caught]?
-    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
-    public var testProof: TestProofResult?
     /// When the request started and ended, for the "Worked 1m 12s" line; nil in sessions saved before they were kept.
     public var started: Date?
     public var finished: Date?
-    /// Things for you to try that you said look right, by their sentence.
-    public var confirmed: [String]?
     /// What the model said before its tool calls, each at the call it came before (docs/design/live-runs.md).
     public var notes: [TurnNote]?
     /// Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).
@@ -274,28 +230,8 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude
     /// keep it in the conversation).
     public var reasoning: String?
-    /// The verify result taken before the request's first change, kept so a request resumed with Continue compares
-    /// against the project as it was when the request started, not halfway (nil in older sessions and before a change).
-    public var verifyBaseline: VerifyBaseline?
-    /// The stored snapshot that is the test proof's "before" for this request, kept for the same reason.
-    public var proofStart: UUID?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
-}
-
-/// The verify run before a request's first change. `exitCode` nil: the baseline was taken but could not run.
-public struct VerifyBaseline: Codable, Equatable {
-    public var exitCode: Int32?
-    public var timedOut: Bool
-    public var output: String
-
-    public init(_ result: CommandResult?) {
-        exitCode = result?.exitCode; timedOut = result?.timedOut ?? false; output = String((result?.output ?? "").suffix(4000))
-    }
-    /// The result to compare against, or nil when the baseline could not run.
-    public var result: CommandResult? {
-        exitCode.map { CommandResult(exitCode: $0, output: output, truncated: false, timedOut: timedOut) }
-    }
 }
 
 public struct Session: Codable, Identifiable {
@@ -354,8 +290,6 @@ public struct Session: Codable, Identifiable {
     public var compactsAutomatically: Bool { automaticCompaction ?? true }
     /// Everything Mason caught and set right in this session, oldest first.
     public var caught: [Caught]?
-    /// The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.
-    public var testProof: TestProofResult?
     /// The context window the model had loaded during the latest request, when the server said.
     public var contextWindow: Int?
     /// How fast the model wrote its latest reply, from the tokens it reported and the time it took.
@@ -471,8 +405,8 @@ public final class SessionStore: @unchecked Sendable {
         allLoaded = !lazily
         if lazily, indexed.count != order.count { rebuilt = true }
         if rebuilt { scheduleIndex() }
-        // A test proof stopped while the original code was back is put back as Mason starts (docs/design/test-proof.md).
-        TestProof.recoverAll(home: home, workspaces: order.map(\.workspace))
+        // A change an older version set aside for a test run, and never put back, is put back as Mason starts.
+        StoredSnapshots.putBackInterrupted(home: home, workspaces: order.map(\.workspace))
     }
 
     static func interrupts(_ state: String) -> Bool { state == "Running" || state == "Awaiting review" }

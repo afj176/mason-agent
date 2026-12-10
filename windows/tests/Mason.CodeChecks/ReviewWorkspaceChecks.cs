@@ -58,24 +58,6 @@ internal static class ReviewWorkspaceChecks
         check(session.PendingInput.Count == 0 && session.ReviewComments.Count == 0 && anchor.Id == updated.Id &&
             anchor.Line == 3 && anchor.Quote == "updated" && anchor.Revision == current.Sha256 &&
             session.Turns.Count(t => t.Role == "user" && t.SubmittedReview.Contains(anchor)) == 1, "Reanchored comments-only follow-up drains once with the chosen line and current revision");
-
-        var criterion = new AcceptanceCheck(1, "Report total", "browser_flow", "index.html", "", "")
-        {
-            Steps = [new("click", "#add"), new("click", "#add"), new("money", "#total", "20")]
-        };
-        var legacy = JsonSerializer.Deserialize<AcceptanceCheck>(JsonSerializer.Serialize(criterion))!;
-        var receipt = new AcceptanceResult(legacy, true, "index.html · Edge 123 · 390px and 1280px · money #total = Basket $20.00");
-        var plan = new CodeAcceptancePlan { Checks = [criterion], Results = [receipt] };
-        check(CodeCheckEvidence.Result(plan, criterion) == receipt && CodeCheckEvidence.Summary(receipt) == "2 clicks · Basket $20.00",
-            "Restored browser receipts show the observed amount with the completed interactions");
-        var broken = new AcceptanceResult(criterion, false, "Step 3: expected 20, observed 22");
-        var stale = broken with { Detail = "Workspace inputs changed during verification. Rerun against the current revision." };
-        check(CodeCheckEvidence.Status(criterion, null) == "Pending" && CodeCheckEvidence.Status(criterion, broken) == "Failed" &&
-            CodeCheckEvidence.Summary(broken) == broken.Detail && CodeCheckEvidence.Status(criterion, stale) == "Unverified",
-            "Absent, failed and invalidated receipts retain distinct states and actual failure details");
-        var complex = criterion with { Steps = [new("text", "#label", "ready"), new("same", "#receipt")] };
-        var unmatched = new AcceptanceResult(complex, true, "text #label = ready; archived second observation");
-        check(CodeCheckEvidence.Summary(unmatched) == unmatched.Detail, "An unfamiliar receipt format retains the complete observation");
     }
 
     sealed class AnswerModel : ICodeModel

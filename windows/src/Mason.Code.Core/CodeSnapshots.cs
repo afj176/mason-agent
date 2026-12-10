@@ -218,6 +218,20 @@ public static class CodeSnapshots
             if (!live.Contains(Path.GetFileNameWithoutExtension(blob))) File.Delete(blob);
     }
 
+    sealed record Swap(Guid After, Guid From);
+    /// <summary>Mason 2.x could run a project's tests on the code before a change by putting that code back in the
+    /// project folder for the length of the run, noting the swap in a journal. If Mason stopped in the middle, the
+    /// journal is still there: this puts the change back and removes the journal. Nothing writes one any more.</summary>
+    public static void RecoverSwap(string settingsRoot, string workspace)
+    {
+        var path = Path.Combine(settingsRoot, "test-proof", Key(workspace) + ".json");
+        if (!File.Exists(path)) return;
+        Swap? swap = null;
+        try { swap = JsonSerializer.Deserialize<Swap>(File.ReadAllText(path)); } catch (JsonException) { }
+        if (swap != null) Restore(settingsRoot, workspace, swap.From, swap.After);
+        File.Delete(path);
+    }
+
     internal static T? ReadJsonFile<T>(string path) => ReadJson<T>(path);
     internal static void WriteJsonFile<T>(string path, T value) => WriteJson(path, value);
     static T? ReadJson<T>(string path)

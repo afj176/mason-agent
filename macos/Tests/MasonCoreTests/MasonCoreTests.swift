@@ -356,7 +356,7 @@ final class MasonCoreTests: XCTestCase {
     // MARK: run endings
 
     func testEveryEndingCodeHasAStyleAndAnUnknownOneHasNone() {
-        XCTAssertEqual(RunEnding.codes.count, 12)
+        XCTAssertEqual(RunEnding.codes.count, 11)
         for code in RunEnding.codes { XCTAssertNotNil(RunEnding.style(code), code) }
         XCTAssertNil(RunEnding.style("something_else"))
         XCTAssertNil(RunEnding.style(""))
@@ -831,51 +831,6 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(answer.text, "from the main model", "without a reviewer the main model reviews")
     }
 
-    func testAProjectsOwnTestIsPinnedAndIsTheEvidenceForItsRequirement() async throws {
-        func put(_ name: String, _ text: String) throws {
-            let file = folder.appendingPathComponent(name)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try text.write(to: file, atomically: true, encoding: .utf8)
-        }
-        try put("mason.workflows.json", #"{"version": 1, "workflows": {"test": {"executable": "sh", "arguments": ["run-tests.sh"]}}}"#)
-        try put("run-tests.sh", "if grep -q 'a + b' calc.py; then echo 'ok 1 - adds'; else echo 'not ok 1 - adds'; fi\necho 'ok 2 - other'\n")
-        try put(".mason/tests.json", #"[{"requirement": "Make add return the sum", "workflow": "test", "format": "tap", "report": "", "test": "adds", "testFiles": ["run-tests.sh"], "inputs": ["calc.py"]}]"#)
-        let workspace = try Workspace(path: folder.path)
-        XCTAssertEqual(try ProjectTests.load(workspace).map(\.test), ["adds"])
-
-        let plan = await Derived.prepare("Make add return the sum.", workspace: workspace, model: nil)
-        XCTAssertEqual(plan.checks.map(\.kind), ["project_test"])
-        XCTAssertEqual(ProjectTests.value(plan.checks[0], "baseline"), ["failed"], "the baseline is run before any work")
-        var results = try await Derived.verify(plan, workspace: workspace)
-        XCTAssertEqual(results[0].state, "failed")
-        XCTAssertTrue(results[0].detail.contains("baseline: failed; now: failed"), results[0].detail)
-        try put("calc.py", "def add(a, b):\n    return a + b\n")
-        results = try await Derived.verify(plan, workspace: workspace)
-        XCTAssertEqual(results[0].state, "passed", results[0].detail)
-        XCTAssertTrue(results[0].detail.contains("baseline: failed; now: passed"), results[0].detail)
-        // Making the test itself say yes is not passing it.
-        try put("calc.py", "def add(a, b):\n    return a - b\n")
-        try put("run-tests.sh", "echo 'ok 1 - adds'\n")
-        results = try await Derived.verify(plan, workspace: workspace)
-        XCTAssertEqual(results[0].state, "failed")
-        XCTAssertTrue(results[0].detail.contains("pinned"), results[0].detail)
-        let other = await Derived.prepare("Rename the function.", workspace: workspace, model: nil)
-        XCTAssertFalse(other.checks.contains { $0.kind == "project_test" }, "only the stated requirement is bound")
-        try put(".mason/tests.json", #"[{"requirement": "x", "workflow": "missing", "format": "tap", "test": "t", "testFiles": ["a"], "inputs": ["b"]}]"#)
-        XCTAssertThrowsError(try ProjectTests.load(workspace), "a test must name a workflow the project has")
-
-        let junit = #"<testsuite><testcase classname="Price" name="discount"/><testcase classname="Price" name="tax &amp; total"><failure message="no"/></testcase><testcase name="later"><skipped/></testcase></testsuite>"#
-        XCTAssertEqual(ProjectTests.outcomes(format: "junit", text: junit), ["discount": "passed", "Price.discount": "passed", "tax & total": "failed", "Price.tax & total": "failed", "later": "skipped"])
-        XCTAssertEqual(ProjectTests.outcomes(format: "trx", text: #"<UnitTestResult testName="Adds" outcome="Passed" /><UnitTestResult testName="Subtracts" outcome="Failed">"#), ["Adds": "passed", "Subtracts": "failed"])
-        XCTAssertEqual(ProjectTests.outcomes(format: "go-json", text: "{\"Action\":\"run\",\"Test\":\"TestAdd\"}\n{\"Action\":\"pass\",\"Test\":\"TestAdd\"}\n{\"Action\":\"fail\",\"Test\":\"TestSub\"}\n{\"Action\":\"pass\"}"), ["TestAdd": "passed", "TestSub": "failed"])
-        let flutter = "{\"type\":\"testStart\",\"test\":{\"id\":1,\"name\":\"adds\"}}\n{\"type\":\"testDone\",\"testID\":1,\"result\":\"success\",\"skipped\":false}\n{\"type\":\"testStart\",\"test\":{\"id\":2,\"name\":\"draws\"}}\n{\"type\":\"testDone\",\"testID\":2,\"result\":\"failure\"}"
-        XCTAssertEqual(ProjectTests.outcomes(format: "flutter-json", text: flutter), ["adds": "passed", "draws": "failed"])
-        let tap = ProjectTests.outcomes(format: "tap", text: "TAP version 13\n    ok 1 - inner\nok 1 - suite discount\nnot ok 2 - tax\nok 3 - later # SKIP not yet\nok 4 - tax\n")
-        XCTAssertEqual(tap, ["inner": "passed", "suite discount": "passed", "tax": "failed", "later": "skipped"])
-        XCTAssertEqual(ProjectTests.outcome(of: "discount", in: tap), "passed", "a name is found at the end of a longer one")
-        XCTAssertNil(ProjectTests.outcome(of: "missing", in: tap))
-    }
-
     func testTheWebsiteTabsPiecesAndTheToolsThatShowThingsToTheUser() async throws {
         let workspace = try Workspace(path: folder.path)
         try "<!doctype html><title>Shop</title><h1>Shop</h1><button id=\"add\">Add</button>".write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
@@ -1005,7 +960,6 @@ final class MasonCoreTests: XCTestCase {
         ])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
         agent.hooksNeedSandbox = false
-        agent.derivesChecks = false
         await agent.run(&session, request: "Fix add")
         XCTAssertFalse(model.seen.first?.contains { $0.role == "system" && $0.content.contains("run_shell") } ?? false)
         XCTAssertTrue(session.activities[0].result.contains("does not allow run_shell"), session.activities[0].result)
@@ -1021,7 +975,6 @@ final class MasonCoreTests: XCTestCase {
         var (store2, stuck) = try self.session(.auto)
         let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "The gate needs a fix I can't make.")]), approve: { _ in true }, emit: { _ in })
         giving.hooksNeedSandbox = false
-        giving.derivesChecks = false
         await giving.run(&stuck, request: "Fix add")
         XCTAssertEqual(stuck.state, "Completed")
         XCTAssertEqual(stuck.messages.filter { $0.role == "user" && $0.content.contains("beforeVerify") }.count, 1)
@@ -1212,7 +1165,6 @@ final class MasonCoreTests: XCTestCase {
         ])
         let judge = ScriptedModel([ModelReply(text: #"[{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies instead of adding."}]"#)])
         let agent = Agent(store: store, model: worker, approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         agent.reviewer = judge
         await agent.run(&session, request: "Make add return the sum")
         XCTAssertEqual(session.state, "Completed")
@@ -1230,38 +1182,20 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(plain.turns.last?.answer, "Done.")
     }
 
-    func testProbesGoBeyondAPinnedTestAndAnAfterPlanHookRunsFirst() async throws {
+    func testAnAfterPlanHookRunsBeforeTheModelIsAsked() async throws {
         func put(_ name: String, _ text: String) throws {
             let file = folder.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try text.write(to: file, atomically: true, encoding: .utf8)
         }
         try put("mason.workflows.json", #"{"version": 1, "workflows": {"test": {"executable": "sh", "arguments": ["-c", "echo 'ok 1 - joins'"]}, "note": {"executable": "sh", "arguments": ["-c", "echo planned >> plan.log; exit 1"], "events": ["afterPlan"]}}}"#)
-        try put("join.cjs", "exports.join = function (a, b) { return a + '-' + b; };\n")
-        try put("join.test.cjs", "const { join } = require('./join.cjs');\nconsole.log(join('x', \"y\") === 'x-y' ? 'ok 1 - joins' : 'not ok 1 - joins');\n")
-        try put(".mason/tests.json", #"[{"requirement": "Join two words", "workflow": "test", "format": "tap", "test": "joins", "testFiles": ["join.test.cjs"], "inputs": ["join.cjs"], "argumentOrder": "interchangeable", "roundTrip": {"module": "join.cjs", "encode": "join", "decode": "join", "alphabet": "ab"}}]"#)
         let workspace = try Workspace(path: folder.path)
-        let test = try XCTUnwrap(try ProjectTests.load(workspace).first)
-        XCTAssertEqual(ProjectTests.example(test, workspace: workspace), ["join.cjs", "join", "\"x\"", "\"y\""], "the example is taken from the test's own call")
-        let plan = await Derived.prepare("Join two words", workspace: workspace, model: nil)
-        XCTAssertEqual(ProjectTests.value(plan.checks[0], "argumentOrder"), ["join.cjs", "join", "\"x\"", "\"y\""])
-        let result = try await Derived.verify(plan, workspace: workspace)[0]
-        let node = (try? await Shell.run("command -v node", in: workspace, sandboxed: false))?.exitCode == 0
-        if node {
-            XCTAssertEqual(result.state, "failed", "the test passes, but join is not the same with its arguments exchanged: " + result.detail)
-            XCTAssertTrue(result.detail.contains("argument order: join(\"x\", \"y\") gives \"x-y\" but exchanged it gives \"y-x\""), result.detail)
-            XCTAssertTrue(result.detail.contains("round trip:"), result.detail)
-        } else {
-            XCTAssertTrue(result.detail.contains("not run"), result.detail)
-        }
-
         // afterPlan runs once, before the model is asked, and its failure is told to the model.
         _ = try Policies.command("hooks on", workspace: workspace, home: home)
         var (store, session) = try session(.auto)
         let model = ScriptedModel([ModelReply(text: "Nothing to do.")])
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
         agent.hooksNeedSandbox = false
-        agent.derivesChecks = false
         await agent.run(&session, request: "Look around")
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("plan.log"), encoding: .utf8), "planned\n")
         XCTAssertTrue(model.seen.first?.last?.content.contains("The project's afterPlan hook failed before work began") ?? false)
@@ -1413,80 +1347,6 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertTrue(map.contains("src/Money.swift  (3 lines): Money, format"), map)
         XCTAssertTrue(map.contains("notes.txt  (2 lines)") && !map.contains("notes.txt  (2 lines):"), "a file with nothing to outline is still listed")
         XCTAssertFalse(try RepositoryMap.outline(workspace, under: "src").contains("calc.py"))
-    }
-
-    // MARK: verification
-
-    /// A project whose verify workflow passes when calc.py contains `needle`, with the rule that lets Mason run it.
-    func verifying(_ needle: String, allowed: Bool = true) throws -> (SessionStore, Session) {
-        let manifest = #"{"version": 1, "workflows": {"verify": {"executable": "grep", "arguments": ["-q", "NEEDLE", "calc.py"]}}}"#.replacingOccurrences(of: "NEEDLE", with: needle)
-        try manifest.write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
-        let (store, session) = try session(.workspaceEdits)
-        if allowed {
-            var rules = ApprovalRules(home: home, workspace: session.workspace)
-            try rules.add(tool: "run_workflow", prefix: "workflow verify")
-        }
-        return (store, session)
-    }
-
-    func testARegressionIsHandedBackToTheModelAndTheReceiptRecordsTheRepair() async throws {
-        var (store, session) = try verifying("def add")
-        let model = ScriptedModel([
-            call("write_file", ["path": "calc.py", "content": "def plus(a, b):\n    return a + b\n"]), ModelReply(text: "Renamed it."),
-            call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a + b\n"]), ModelReply(text: "Kept the name and fixed the sum."),
-        ])
-        var statuses: [String] = []
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { if case .check(let text) = $0 { statuses.append(text) } }).run(&session, request: "Fix add")
-        XCTAssertEqual(session.state, "Completed")
-        let receipt = try XCTUnwrap(session.turns[0].verification)
-        XCTAssertEqual(receipt.verdict, .passed)
-        XCTAssertEqual(receipt.repairs, 1)
-        XCTAssertEqual(receipt.baselineExitCode, 0)
-        XCTAssertEqual(session.turns[0].answer, "Kept the name and fixed the sum.")
-        XCTAssertTrue(model.seen[2].last!.content.contains("passed before your changes and fails now"), "the model is told what Mason found")
-        XCTAssertEqual(statuses.filter { $0 == "Verifying" }.count, 3, "a Verifying row once before the first change, and once after each answer")
-        XCTAssertEqual(receipt.summary, "verify passed")
-    }
-
-    func testTheReceiptTellsARegressionFromAFailureThatWasAlreadyThere() async throws {
-        // It failed before and still fails: not the request's doing, so the model is not sent back.
-        var (store, session) = try verifying("never-in-the-file")
-        let edit = [call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a + b\n"]), ModelReply(text: "Done.")]
-        let before = ScriptedModel(edit)
-        await Agent(store: store, model: before, approve: { _ in true }, emit: { _ in }).run(&session, request: "Fix add")
-        XCTAssertEqual(session.turns[0].verification?.verdict, .failingBefore)
-        XCTAssertEqual(before.seen.count, 2)
-
-        // It failed before and passes after.
-        _ = try Agent.undoLatest(&session, store: store)
-        (store, session) = try verifying("a + b")
-        await Agent(store: store, model: ScriptedModel(edit), approve: { _ in true }, emit: { _ in }).run(&session, request: "Fix add")
-        XCTAssertEqual(session.turns.last?.verification?.verdict, .fixed)
-        XCTAssertEqual(session.turns.last?.verification?.summary, "verify passes now; it failed before this request")
-
-        // A regression the model cannot repair is recorded as one, after the single hand-back.
-        (store, session) = try verifying("a + b")
-        let stubborn = ScriptedModel((1...3).flatMap { number in [call("write_file", ["path": "calc.py", "content": "broken \(number)\n"]), ModelReply(text: "Attempt \(number).")] })
-        await Agent(store: store, model: stubborn, approve: { _ in true }, emit: { _ in }).run(&session, request: "Break it")
-        XCTAssertEqual(session.turns.last?.verification?.verdict, .regression)
-        XCTAssertEqual(session.turns.last?.verification?.repairs, 1)
-        XCTAssertEqual(session.state, "Completed")
-    }
-
-    func testVerificationNeedsPermissionAndAChange() async throws {
-        // Without Auto or a saved rule, Mason does not run it, and says so.
-        var (store, session) = try verifying("def add", allowed: false)
-        await Agent(store: store, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "x\n"]), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Change it")
-        XCTAssertEqual(session.turns[0].verification?.verdict, .notRun)
-        // A request that changes nothing has nothing to verify.
-        (store, session) = try verifying("def add")
-        await Agent(store: store, model: ScriptedModel([call("read_file", ["path": "calc.py"]), ModelReply(text: "It adds.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Explain it")
-        XCTAssertNil(session.turns.last?.verification)
-        // A project without a verify workflow gets no receipt.
-        try FileManager.default.removeItem(at: folder.appendingPathComponent("mason.workflows.json"))
-        await Agent(store: store, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "y\n"]), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in }).run(&session, request: "Change it")
-        XCTAssertNil(session.turns.last?.verification)
-        XCTAssertNotNil(try SessionStore(home: home).sessions.first)
     }
 
     // MARK: queue and steer
@@ -2282,7 +2142,7 @@ final class DesktopTests: XCTestCase {
     }
 }
 
-final class AcceptanceTests: XCTestCase {
+final class ModelTestScenarioTests: XCTestCase {
     var folder: URL!
     override func setUpWithError() throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("mason-accept-" + UUID().uuidString)
@@ -2314,13 +2174,12 @@ final class AcceptanceTests: XCTestCase {
         """
     }
 
-    func testAContractIsCheckedBeforeItIsRun() throws {
+    func testTheModelTestsScenariosAreCheckedBeforeTheyRun() throws {
         let workspace = try Workspace(path: folder.path)
-        let parsed = try Acceptance.parse(workspace, contract())
-        XCTAssertEqual(parsed.scenarios.map(\.id), ["products", "discount", "order"])
-        XCTAssertEqual(parsed.scenarios[2].steps.count, 7)
-        XCTAssertNil(parsed.application)
-        func refused(_ source: String, _ why: String) { XCTAssertThrowsError(try Acceptance.parse(workspace, source), why) }
+        let parsed = try ModelTestScenarios.parse(workspace, contract())
+        XCTAssertEqual(parsed.map(\.id), ["products", "discount", "order"])
+        XCTAssertEqual(parsed[2].steps.count, 7)
+        func refused(_ source: String, _ why: String) { XCTAssertThrowsError(try ModelTestScenarios.parse(workspace, source), why) }
         refused(##"{"Version": 2, "Scenarios": []}"##, "only version 1")
         refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "click", "Target": "#x"}]}]}"##, "a scenario must end with an assertion")
         refused(##"{"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": "index.html", "Steps": [{"Op": "same", "Target": "#x"}]}]}"##, "nothing was captured to compare")
@@ -2331,83 +2190,27 @@ final class AcceptanceTests: XCTestCase {
         refused("{\"Version\": 1, \"Scenarios\": [\(twice), \(twice)]}", "ids must be unique")
     }
 
-    func testScenariosRunInARealBrowserAtBothWidths() async throws {
+    func testANormalRunIsNotOfferedTheScenarios() throws {
+        let workspace = try Workspace(path: folder.path)
+        try contract().write(to: folder.appendingPathComponent("mason.acceptance.json"), atomically: true, encoding: .utf8)
+        let store = try SessionStore(home: folder.appendingPathComponent("home"))
+        let session = try store.create(workspace: workspace.root.path, permission: .auto)
+        XCTAssertFalse(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "verify_acceptance" })
+        XCTAssertFalse(ToolCatalogue.entry("verify_acceptance") != nil)
+        XCTAssertFalse(Agent.systemPrompt(session).contains("mason.acceptance.json"))
+    }
+
+    func testTheModelTestsScenariosRunInARealBrowserAtBothWidths() async throws {
         guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
         let workspace = try Workspace(path: folder.path)
-        let passed = try await Acceptance.run(workspace, try Acceptance.parse(workspace, contract()))
-        XCTAssertEqual(passed.map(\.passed), [true, true, true], Acceptance.receipt(passed))
-        XCTAssertTrue(Acceptance.receipt(passed).hasPrefix("3 of 3 acceptance scenarios passed, each at 390px and 1280px."))
+        let passed = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, contract()))
+        XCTAssertEqual(passed.map(\.passed), [true, true, true], "\(passed.map(\.detail))")
         XCTAssertTrue(passed[1].detail.contains("money #total = Total: $27.00"), "\(passed[1].detail)")
         XCTAssertTrue(passed[2].detail.contains("new_id #order = ORD-2"), "\(passed[2].detail)")
 
-        let failed = try await Acceptance.run(workspace, try Acceptance.parse(workspace, contract(discount: "30.00")))
+        let failed = try await ModelTestScenarios.run(workspace, try ModelTestScenarios.parse(workspace, contract(discount: "30.00")))
         XCTAssertEqual(failed.map(\.passed), [true, false, true])
         XCTAssertEqual(failed[1].detail, ["at 390px, step 2, money #total: expected '30.00', observed 'Total: $27.00' (1 visible)"])
-
-        // The agent runs them as a tool, asking first outside Auto.
-        try contract().write(to: folder.appendingPathComponent(Acceptance.filename), atomically: true, encoding: .utf8)
-        let store = try SessionStore(home: folder.appendingPathComponent("home"))
-        var session = try store.create(workspace: workspace.root.path, permission: .reviewEdits)
-        XCTAssertTrue(Agent.extraTools(session: session, workspace: workspace).contains { $0.name == "verify_acceptance" })
-        let model = ScriptedModel([call("verify_acceptance", [:]), ModelReply(text: "All three hold.")])
-        var asked: [String] = []
-        await Agent(store: store, model: model, approve: { asked.append($0.subject); return true }, emit: { _ in }).run(&session, request: "Check the shop")
-        XCTAssertEqual(asked, ["mason.acceptance.json"])
-        XCTAssertEqual(session.activities.first?.state, .completed)
-        XCTAssertTrue(session.activities.first?.result.contains("PASSED order — Checkout makes an order number that survives a reload (index.html)") ?? false)
-        XCTAssertTrue(model.seen[0][0].content.contains("acceptance scenarios in mason.acceptance.json"))
-    }
-
-    /// The checkout fixture the Windows tests use: a WSGI shop with an order database.
-    func checkout() throws -> Workspace {
-        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("windows/tests/fixtures/checkout")
-        let project = folder.appendingPathComponent("checkout")
-        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
-        for name in ["index.html", "store.py", "mason.acceptance.json"] { try FileManager.default.copyItem(at: fixture.appendingPathComponent(name), to: project.appendingPathComponent(name)) }
-        return try Workspace(path: project.path)
-    }
-
-    func testAnApplicationRunsInAThrowawayCopyAndIsAskedThroughFiles() async throws {
-        guard VerificationApp.python() != nil else { throw XCTSkip("No python3 on this computer.") }
-        let workspace = try checkout()
-        await XCTAssertThrowsErrorAsync(try await VerificationApp.start(workspace, entry: "store; import os", sandboxed: false), "only module:callable")
-        let app = try await VerificationApp.start(workspace, entry: "store:application", sandboxed: Shell.sandboxAvailable)
-        let copy = app.folder
-        XCTAssertTrue(copy.lastPathComponent.hasPrefix("mason-verify-") && FileManager.default.fileExists(atPath: copy.appendingPathComponent("store.py").path))
-        XCTAssertNil(app.answer(method: "GET", target: "/__mason/harness?page=x", headers: [:], body: Data()), "the harness stays with the page server")
-
-        let page = try XCTUnwrap(app.answer(method: "GET", target: "/index.html", headers: [:], body: Data()))
-        XCTAssertEqual(page.status, 200)
-        XCTAssertTrue(String(decoding: page.body, as: UTF8.self).contains("window.__masonErrors") && String(decoding: page.body, as: UTF8.self).contains("<li>Honey</li>"), "the application's page, with the error recorder added")
-        let price = try XCTUnwrap(app.answer(method: "GET", target: "/price?quantity=3", headers: [:], body: Data()))
-        XCTAssertEqual(String(decoding: price.body, as: UTF8.self), #"{"total": 27.0}"#)
-        XCTAssertEqual(app.answer(method: "GET", target: "/missing", headers: [:], body: Data())?.status, 404)
-
-        XCTAssertThrowsError(try app.check(op: "response_count", target: "POST /checkout", value: "1", captured: ""), "nothing was ordered yet")
-        let order = try XCTUnwrap(app.answer(method: "POST", target: "/checkout", headers: ["content-type": "application/json"], body: Data("{}".utf8)))
-        let id = try XCTUnwrap((try JSONSerialization.jsonObject(with: order.body) as? [String: String])?["id"])
-        XCTAssertEqual(try app.check(op: "response_count", target: "POST /checkout", value: "1", captured: ""), "1 responses")
-        XCTAssertEqual(try app.check(op: "response_same", target: "POST /checkout", value: "id", captured: id), "1 responses matched \(id)")
-        XCTAssertThrowsError(try app.check(op: "response_same", target: "POST /checkout", value: "id", captured: "ORD-other"))
-        XCTAssertEqual(try app.check(op: "sqlite_count", target: "orders.sqlite#orders", value: "1", captured: ""), "1 rows")
-        XCTAssertThrowsError(try app.check(op: "sqlite_count", target: "orders.sqlite#orders", value: "2", captured: ""))
-        XCTAssertThrowsError(try app.check(op: "sqlite_count", target: "../x.sqlite#orders", value: "1", captured: ""))
-
-        await app.stop()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path), "the copy and its database are thrown away")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent("orders.sqlite").path), "the project itself was never written to")
-    }
-
-    func testTheCheckoutContractPassesInARealBrowserAndCatchesABrokenShop() async throws {
-        guard BrowserCheck.findBrowser() != nil, VerificationApp.python() != nil else { throw XCTSkip("Needs a Chromium-family browser and python3.") }
-        let workspace = try checkout()
-        let passed = try await Acceptance.run(workspace, try Acceptance.read(workspace))
-        XCTAssertTrue(passed.allSatisfy(\.passed), Acceptance.receipt(passed))
-        // An order that is shown but never saved must fail the scenario that reloads the order page.
-        let store = workspace.root.appendingPathComponent("store.py")
-        try String(contentsOf: store, encoding: .utf8).replacingOccurrences(of: "SAVE_ORDER = True", with: "SAVE_ORDER = False").write(to: store, atomically: true, encoding: .utf8)
-        let broken = try await Acceptance.run(workspace, try Acceptance.read(workspace))
-        XCTAssertFalse(broken.allSatisfy(\.passed), Acceptance.receipt(broken))
     }
 
     func testAReviewKeepsOnlyFindingsThatQuoteTheLineTheyName() async throws {
@@ -2616,70 +2419,6 @@ final class DerivedTests: XCTestCase {
     }
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder) }
 
-    func testRequirementsWithAnExactOutcomeBecomeChecksWithoutAModel() async throws {
-        let workspace = try Workspace(path: folder.appendingPathComponent("project").path)
-        XCTAssertEqual(Derived.units(#"Show a heading "Orders, and more" and clicking "Add" must show "Added". Keep it tidy"#), [#"Show a heading "Orders, and more""#, #"clicking "Add" must show "Added""#, "Keep it tidy"], "quoted text is kept whole")
-        let plan = await Derived.prepare(#"In index.html show a heading "Orders"; clicking "Add" must show "Added"; write notes.md containing "Shipped""#, workspace: workspace, model: nil)
-        XCTAssertEqual(plan.checks.map(\.kind), ["browser_heading", "browser_click", "document_text"])
-        XCTAssertEqual(plan.checks.map(\.description), ["index.html shows a heading that reads “Orders”", "in index.html, clicking “Add” makes “Added” appear", "notes.md contains “Shipped”"])
-        XCTAssertTrue(plan.unverified.isEmpty)
-        XCTAssertTrue(plan.brief.hasPrefix("Mason will check these itself when you say you are done:\n- index.html shows a heading"))
-        let vague = await Derived.prepare("Make the totals right and tidy up", workspace: workspace, model: nil)
-        XCTAssertTrue(vague.checks.isEmpty)
-        XCTAssertEqual(vague.unverified, ["Make the totals right", "tidy up"])
-
-        // A document check needs no browser.
-        try "Shipped on Monday".write(to: workspace.root.appendingPathComponent("notes.md"), atomically: true, encoding: .utf8)
-        let results = try await Derived.verify(DerivedPlan(units: ["x"], checks: [plan.checks[2], DerivedCheck(unit: 1, feature: "x", kind: "document_text", path: "missing.txt", expected: "y")]), workspace: workspace)
-        XCTAssertEqual(results.map(\.state), ["passed", "failed"])
-    }
-
-    func testAModelsProposedChecksAreKeptOnlyWhenMasonCanRunThemAndTheyQuoteTheRequest() async throws {
-        let workspace = try Workspace(path: folder.appendingPathComponent("project").path)
-        let request = #"In shop.html the banner should say "Open today" and clicking the "Hide" button hides it"#
-        let proposals = """
-        {"checks": [{"Unit": 1, "Feature": "Banner text", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Open today"},
-                    {"Unit": 1, "Feature": "Invented", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Welcome back"},
-                    {"Unit": 2, "Feature": "Hiding", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Hide"},
-                    {"Unit": 2, "Feature": "Unknown kind", "Kind": "screenshot", "Path": "shop.html", "Target": "", "Expected": "Hide"},
-                    {"Unit": 9, "Feature": "No such requirement", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Hide"}]}
-        """
-        let model = ScriptedModel([ModelReply(text: proposals)])
-        let plan = await Derived.prepare(request, workspace: workspace, model: model)
-        XCTAssertEqual(plan.units.count, 2)
-        XCTAssertEqual(plan.checks.map(\.expected), ["Open today"], "text the request never gave, a check that ignores the click, an unknown kind and an unknown requirement are all dropped")
-        XCTAssertEqual(plan.unverified, [#"clicking the "Hide" button hides it"#])
-        XCTAssertTrue(model.seen[0][1].content.contains("1. In shop.html the banner should say"))
-    }
-
-    func testInAutoAFailedCheckGoesBackToTheModelAndTheReceiptSaysWhatMasonFound() async throws {
-        guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
-        let workspace = try Workspace(path: folder.appendingPathComponent("project").path)
-        let store = try SessionStore(home: folder.appendingPathComponent("home"))
-        var session = try store.create(workspace: workspace.root.path, permission: .auto)
-        let wrong = "<!doctype html><h1>Order</h1><button onclick=\"document.getElementById('o').textContent='Added'\">Add</button><p id=o></p>"
-        let right = wrong.replacingOccurrences(of: "<h1>Order</h1>", with: "<h1>Orders</h1>")
-        let model = ScriptedModel([call("write_file", ["path": "index.html", "content": wrong]), ModelReply(text: "Done."), call("write_file", ["path": "index.html", "content": right]), ModelReply(text: "Fixed the heading.")])
-        // Checks run only when the request asks for them (agent-loop.md §1), and no model call plans them first.
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: #"In index.html show a heading "Orders"; clicking "Add" must show "Added". Check it in the browser."#)
-        XCTAssertEqual(model.seen.count, 4, "write, answer, the one hand-back, the fixed answer")
-        guard model.seen.count == 4, session.turns.count == 1 else { return }
-        XCTAssertTrue(model.seen[0].last?.content.contains("Mason will check these itself") == true, "the model is told what will be checked")
-        let handed = model.seen[2].last?.content ?? ""
-        XCTAssertTrue(handed.contains("this does not hold yet:\n- index.html shows a heading that reads “Orders”"), handed)
-        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
-        let receipt = try XCTUnwrap(session.turns[0].checks)
-        XCTAssertEqual(receipt.results.map(\.state), ["passed", "passed"])
-        XCTAssertEqual(receipt.repairs, 1)
-        XCTAssertEqual(receipt.summary, "Mason checked 2 requirements itself: all hold · handed back 1 time")
-        XCTAssertEqual(session.turns[0].answer, "Fixed the heading.")
-
-        // Outside Auto nothing is derived or run.
-        var reviewed = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
-        await Agent(store: store, model: ScriptedModel([ModelReply(text: "Ok.")]), approve: { _ in true }, emit: { _ in }).run(&reviewed, request: #"In index.html show a heading "Nope". Check it in the browser."#)
-        XCTAssertEqual(reviewed.turns.count, 1)
-        XCTAssertNil(reviewed.turns.first?.checks)
-    }
 }
 
 final class CatalogTests: XCTestCase {
@@ -2690,71 +2429,6 @@ final class CatalogTests: XCTestCase {
     let extraction = #"{"Items": [{"Name": "Honey", "Price": 8, "SalePrice": 8, "Threshold": 0}, {"Name": "Berries", "Price": 3, "SalePrice": 2.5, "Threshold": 3}, {"Name": "Salmon", "Price": 12, "SalePrice": 2.5, "Threshold": 3}], "ReceiptPrefix": "BEAR-", "PersistReceipt": true, "ClearCart": true, "OtherRequirements": ["Shoppers can add items to a cart and see the total."]}"#
     let design = ##"{"Title": "The Bear Market", "Introduction": "Provisions for discerning bears, only $1!", "Accent": "#3b2f1e", "Background": "not a colour", "Descriptions": ["Golden <b>honey</b>", "Wild berries", "River salmon"]}"##
 
-    func testTheOffersAreReadFromTheRequestAndCheckedAgainstIt() async throws {
-        XCTAssertEqual(Catalog.amounts(request), [800, 300, 250, 1200])
-        XCTAssertEqual(Catalog.explicitReceiptPrefix(request), "BEAR-")
-        XCTAssertTrue(Catalog.requiresFreshReceipt(request))
-        let read = await Catalog.extract(request, model: ScriptedModel([ModelReply(text: extraction)]))
-        let spec = try XCTUnwrap(read)
-        XCTAssertEqual(spec.items, [CatalogItem(name: "Honey", cents: 800), CatalogItem(name: "Berries", cents: 300, saleCents: 250, threshold: 3), CatalogItem(name: "Salmon", cents: 1200)],
-                       "the discount the model copied onto Salmon is dropped: the request gives it only to Berries")
-        XCTAssertTrue(spec.otherRequirements.isEmpty, "a clause the component already covers is not an extra requirement")
-        XCTAssertTrue(Catalog.complete(spec, request: request))
-
-        // A price the model got wrong is put right from the request's own words; a product the request never names is refused.
-        let invented = extraction.replacingOccurrences(of: #""Price": 12"#, with: #""Price": 11"#)
-        let corrected = await Catalog.extract(request, model: ScriptedModel([ModelReply(text: invented)]))
-        XCTAssertEqual(corrected?.items.last, CatalogItem(name: "Salmon", cents: 1200))
-        let stranger = extraction.replacingOccurrences(of: "Salmon", with: "Trout")
-        let unknown = await Catalog.extract(request, model: ScriptedModel([ModelReply(text: stranger)]))
-        XCTAssertNil(unknown)
-        // Something the component does not do keeps the request on the ordinary path.
-        let extra = extraction.replacingOccurrences(of: "Shoppers can add items to a cart and see the total.", with: "Email the receipt to the shopper.")
-        let other = await Catalog.extract(request, model: ScriptedModel([ModelReply(text: extra)]))
-        let more = try XCTUnwrap(other)
-        XCTAssertFalse(Catalog.complete(more, request: request))
-
-        let scenarios = Catalog.scenarios(spec, request: request)
-        XCTAssertEqual(scenarios.map(\.id), ["offer-0", "offer-1", "discount-1", "offer-2", "order"])
-        XCTAssertEqual(scenarios[2].steps.map { "\($0.op) \($0.value)" }, ["click ", "click ", "money 6.00", "click ", "money 7.50"], "two at the full price, then three at the sale price")
-        XCTAssertEqual(scenarios[4].steps.map(\.op), ["click", "click", "capture", "money", "empty", "reload", "same", "click", "click", "new_id", "reload", "same"])
-
-        let made = await Catalog.design(request, spec: spec, model: ScriptedModel([ModelReply(text: design)]))
-        XCTAssertEqual(made.introduction, "", "copy that states a price is left out")
-        let page = Catalog.render(spec, made)
-        XCTAssertTrue(page.contains("<h1>The Bear Market</h1>") && page.contains("--accent: #3b2f1e") && page.contains("--paper: #f6f1e2"), "a colour that is not one falls back")
-        XCTAssertTrue(page.contains("Golden &lt;b&gt;honey&lt;/b&gt;") && page.contains(#"{name: "Berries", cents: 300, saleCents: 250, threshold: 3}"#) && page.contains(#"const prefix = "BEAR-";"#))
-        XCTAssertTrue(page.contains("<p>Buy 3 or more for $2.50 each.</p>"))
-    }
-
-    func testAnEmptyProjectGetsTheStoreAndItPassesItsOwnScenarios() async throws {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent("mason-catalog-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: base) }
-        try FileManager.default.createDirectory(at: base.appendingPathComponent("project"), withIntermediateDirectories: true)
-        let workspace = try Workspace(path: base.appendingPathComponent("project").path)
-        XCTAssertTrue(Catalog.applies(request, workspace: workspace))
-        XCTAssertFalse(Catalog.applies("Fix the login bug", workspace: workspace))
-        let store = try SessionStore(home: base.appendingPathComponent("home"))
-        var session = try store.create(workspace: workspace.root.path, permission: .auto)
-        let model = ScriptedModel([ModelReply(text: extraction), ModelReply(text: design)])
-        // The catalog path checks its page with acceptance checks, so it runs only when the user asks for them (agent-loop.md §1).
-        XCTAssertFalse(Agent.wantsAcceptance(request, workspace: workspace))
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: request + " Run acceptance checks.")
-        XCTAssertEqual(session.state, "Completed")
-        XCTAssertEqual(model.seen.count, 2, "the model read the offers and wrote the copy; Mason wrote the page")
-        XCTAssertTrue(try workspace.read("index.html").contains("The Bear Market"))
-        XCTAssertEqual(session.turns[0].changes.map(\.path), ["index.html"], "the page can be undone like any other change")
-        XCTAssertEqual(session.activities.map(\.tool), ["write_file"])
-        XCTAssertTrue(session.turns[0].answer.contains("Honey at $8.00, Berries at $3.00 ($2.50 each from 3), Salmon at $12.00"))
-        let receipt = try XCTUnwrap(session.turns[0].checks)
-        if BrowserCheck.findBrowser() != nil {
-            XCTAssertEqual(receipt.results.map(\.state), ["passed", "passed", "passed", "passed", "passed"], receipt.report)
-        } else {
-            XCTAssertTrue(receipt.results.allSatisfy { $0.state == "notRun" })
-            XCTAssertTrue(session.turns[0].answer.contains("the page was not checked"))
-        }
-        XCTAssertFalse(Catalog.applies(request, workspace: workspace), "only an empty project gets the component")
-    }
 }
 
 final class LanguageServerTests: XCTestCase {

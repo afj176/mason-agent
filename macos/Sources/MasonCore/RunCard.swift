@@ -1,15 +1,13 @@
 import Foundation
 
-/// The result card at the end of a run (docs/design/thread-first.md §2 and §4, docs/design/asks.md §3): only when
-/// Mason has something for you to look at. A run that changed no file and failed no check has no card. Its headline
-/// comes only from the checks, never from the model saying it is done, and it lists only checks that ran: a requirement
-/// with no automatic check never shows and never counts as failed. The app's card and the CLI's text both read from
+/// The result card at the end of a run (docs/design/thread-first.md §2 and §4, docs/design/asks.md §3): only when the
+/// run changed files. Its headline says what happened to the changes, and it lists them with Review, Keep and Undo.
+/// A run that changed nothing ends with the model's reply alone. The app's card and the CLI's text both read from
 /// here, with the same words as the Windows and Linux apps.
 public struct RunCard: Equatable, Sendable {
-    public enum State: String, Sendable { case kept, review, failed }
-    public enum Mark: String, Sendable { case checked, failed }
+    public enum State: String, Sendable { case kept, review }
     public enum Action: String, CaseIterable, Sendable {
-        case seeChanges, undoRun, reviewChanges, keepAll, undoAll, commit, fixIt, reviewAnyway, openPreview
+        case seeChanges, undoRun, reviewChanges, keepAll, undoAll, commit, openPreview
         public var title: String {
             switch self {
             case .seeChanges: return "See changes"
@@ -18,25 +16,8 @@ public struct RunCard: Equatable, Sendable {
             case .keepAll: return "Keep all"
             case .undoAll: return "Undo all"
             case .commit: return "Commit…"
-            case .fixIt: return "Fix it"
-            case .reviewAnyway: return "Review anyway"
             case .openPreview: return "Open preview"
             }
-        }
-    }
-
-    public struct Row: Equatable, Sendable {
-        public var mark: Mark
-        /// What was checked, as a short sentence: the footer chip of a passed check, the row of a failed one.
-        public var what: String
-        /// How it was checked, short and muted: "browser", "12 clicks tried".
-        public var how: String
-        public var expected: String?
-        public var saw: String?
-        /// The page a row is about, when there is one, for Open preview.
-        public var page: String?
-        public init(mark: Mark, what: String, how: String, expected: String? = nil, saw: String? = nil, page: String? = nil) {
-            self.mark = mark; self.what = what; self.how = how; self.expected = expected; self.saw = saw; self.page = page
         }
     }
 
@@ -46,13 +27,11 @@ public struct RunCard: Equatable, Sendable {
     public var files: Int
     public var added: Int
     public var removed: Int
-    /// The checks that ran: passed ones become the footer's chips, failed ones keep their rows.
-    public var rows: [Row]
     public var actions: [Action]
     /// Each file the run changed, in the order it changed them, for the card's file list with Open
-    /// (docs/design/rich-replies.md §7). Empty when the run was undone.
+    /// (docs/design/rich-replies.md §7).
     public var changed: [ChangedFile] = []
-    /// The page Open preview shows: one a check opened, else a page the run changed.
+    /// The page Open preview shows: a page the run changed.
     public var page: String?
 
     /// One changed file on the card: its path, its size and how Open shows it.
@@ -72,58 +51,33 @@ public struct RunCard: Equatable, Sendable {
     }
     /// How many files the card lists before "N more files", which opens the Changes panel.
     public static let listedFiles = 3
-    /// The footer's lead before the chips of the checks that passed.
-    public static let ranLabel = "Mason ran"
-    public var checked: Int { rows.filter { $0.mark == .checked }.count }
-    public var failed: Int { rows.filter { $0.mark == .failed }.count }
-    public var passedRows: [Row] { rows.filter { $0.mark == .checked } }
-    public var failedRows: [Row] { rows.filter { $0.mark == .failed } }
     /// The files after the first three: how many, and "2 more files".
     public var moreFiles: Int { max(0, changed.count - RunCard.listedFiles) }
     public var moreText: String { moreFiles == 0 ? "" : "\(moreFiles) more \(moreFiles == 1 ? "file" : "files")" }
     /// The one accent button, when the state has one.
-    public var primary: Action? {
-        switch state {
-        case .review: return .reviewChanges
-        case .failed: return .fixIt
-        default: return nil
-        }
-    }
-    /// "6 files changed +620 −0", or empty when no file changed.
-    public var filesText: String { files == 0 ? "" : "\(files) \(files == 1 ? "file" : "files") changed +\(added) −\(removed)" }
+    public var primary: Action? { state == .review ? .reviewChanges : nil }
+    /// "6 files changed +620 −0".
+    public var filesText: String { "\(files) \(files == 1 ? "file" : "files") changed +\(added) −\(removed)" }
 
     // MARK: building
 
-    /// The card for one finished run, or nil when there is nothing to look at: no file changed and no check failed.
-    /// `activities` are the run's own calls. `mode` is the session's mode for changes.
-    public static func build(turn: Turn, activities: [Activity], mode: ChangesMode) -> RunCard? {
-        var rows = checkRows(turn) + pageRows(activities)
-        // The same sentence with the same mark shows once.
-        var seen = Set<String>()
-        rows = rows.filter { seen.insert($0.mark.rawValue + "\n" + $0.what).inserted }
-        let changed = turn.undone ? [] : turn.changes
+    /// The card for one finished run, or nil when it changed no file. `mode` is the session's mode for changes.
+    public static func build(turn: Turn, mode: ChangesMode) -> RunCard? {
+        let files = Agent.keptFiles(turn)
+        guard files > 0 else { return nil }
         var added = 0, removed = 0
         var list: [ChangedFile] = []
-        for change in changed {
+        for change in turn.changes {
             if change.isOpaque { list.append(ChangedFile(path: change.path, added: 0, removed: 0, opaque: true, deleted: change.deleted)); continue }
             let counts = Diff.counts(before: change.before, after: change.deleted ? "" : change.after)
             added += counts.added; removed += counts.removed
             list.append(ChangedFile(path: change.path, added: counts.added, removed: counts.removed, deleted: change.deleted))
         }
-        let files = turn.undone ? 0 : Agent.keptFiles(turn)
-        let failed = rows.filter { $0.mark == .failed }.count
-        guard files > 0 || failed > 0 else { return nil }
-
-        var card = RunCard(state: .kept, pose: .readyToReview, headline: "", files: files, added: added, removed: removed, rows: rows, actions: [])
+        var card = RunCard(state: .kept, pose: .readyToReview, headline: "", files: files, added: added, removed: removed, actions: [])
         card.changed = list
-        card.page = rows.first { $0.page?.isEmpty == false }?.page ?? list.first { $0.isPage && !$0.deleted }?.path
+        card.page = list.first { $0.isPage && !$0.deleted }?.path
         let preview: [Action] = card.page == nil ? [] : [.openPreview]
-        if failed > 0 {
-            card.state = .failed; card.pose = .needsAttention
-            card.headline = "\(failed) \(failed == 1 ? "check" : "checks") failed"
-            // No open-or-run button while anything failed.
-            card.actions = [.fixIt, .reviewAnyway]
-        } else if mode == .review {
+        if mode == .review {
             card.state = .review
             card.headline = "Ready to review"
             card.actions = [.reviewChanges, .keepAll, .undoAll, .commit] + preview
@@ -134,128 +88,10 @@ public struct RunCard: Equatable, Sendable {
         return card
     }
 
-    /// The rows from the checks Mason worked out from the request, the project's tests and its verify workflow: only
-    /// the checks that ran. Requirements nothing could check, and checks that did not run, are left out.
-    static func checkRows(_ turn: Turn) -> [Row] {
-        var rows: [Row] = []
-        if let receipt = turn.checks, receipt.waiting != true {
-            for result in receipt.results {
-                let check = result.check, what = CheckWords.what(check)
-                let page = check.kind.hasPrefix("browser_") ? CheckWords.trimPath(check.path) : nil
-                switch result.state {
-                case "passed":
-                    let looked = result.detail.hasPrefix("checked by looking · ")
-                    rows.append(Row(mark: .checked, what: what, how: looked ? "looked at" : how(check), page: page))
-                case "failed":
-                    rows.append(Row(mark: .failed, what: what, how: how(check), expected: CheckWords.expected(check), saw: CheckWords.saw(check, result.detail), page: page))
-                default: continue
-                }
-            }
-            for text in receipt.lookedAt ?? [] { rows.append(Row(mark: .checked, what: CheckWords.sentence(text), how: "looked at")) }
-        }
-        if let proof = turn.testProof {
-            for row in CheckWords.tests(proof).rows {
-                switch row.mark {
-                case .passed, .looked: rows.append(Row(mark: .checked, what: row.what, how: "tests"))
-                case .failed: rows.append(Row(mark: .failed, what: row.what, how: "tests", expected: row.expected, saw: row.saw))
-                default: continue
-                }
-            }
-        }
-        if let receipt = turn.verification {
-            switch receipt.verdict {
-            case .passed, .fixed: rows.append(Row(mark: .checked, what: "The \(receipt.workflow) workflow passes", how: "workflow"))
-            case .regression, .failed:
-                rows.append(Row(mark: .failed, what: "The \(receipt.workflow) workflow passes", how: "workflow", expected: "It passes" + (receipt.verdict == .regression ? ", as before" : ""),
-                                saw: receipt.verdict == .regression ? "It passed before this request and fails now" : "It fails"))
-            case .failingBefore, .notRun: break
-            }
-        }
-        return rows
-    }
-
-    /// Short words for how a check ran.
-    static func how(_ check: DerivedCheck) -> String {
-        switch check.kind {
-        case "browser_click":
-            let times = Derived.clicks(for: check.expected)
-            return "\(times) \(times == 1 ? "click" : "clicks") tried"
-        case "document_text": return "file"
-        case "project_test", "python_test": return "tests"
-        default: return check.kind.hasPrefix("browser_") ? "browser" : "checked"
-        }
-    }
-
-    /// Mason's own page checks during the run (thread-first.md §4): one row per page from check_page, newest result
-    /// wins, and one per acceptance scenario from verify_acceptance.
-    public static func pageRows(_ activities: [Activity]) -> [Row] {
-        var order: [String] = [], latest: [String: Row] = [:]
-        func put(_ key: String, _ row: Row) {
-            if latest[key] == nil { order.append(key) }
-            latest[key] = row
-        }
-        for call in activities where call.state == .completed || call.state == .failed {
-            switch call.tool {
-            case "check_page":
-                let page = CheckWords.trimPath(call.subject.trimmingCharacters(in: .whitespaces))
-                // A call that never reached the page (declined, bad steps) is not a result.
-                guard !page.isEmpty, call.result.hasPrefix("PASSED") || call.result.hasPrefix("FAILED") else { continue }
-                let clicks = (call.clicked ?? []).count
-                let clickedSteps = call.result.split(separator: "\n").filter { $0.range(of: #"^\d+\. click:"#, options: .regularExpression) != nil }.count
-                let tried = max(clicks, clickedSteps)
-                var labels: [String] = []
-                for label in call.clicked ?? [] where !labels.contains(label) && labels.count < 3 { labels.append(label) }
-                let what = tried > 0
-                    ? (labels.isEmpty ? "Clicking on \(page) works" : "Clicking " + labels.map { "“\($0)”" }.joined(separator: ", ") + " works")
-                    : "\(page) opens with no errors"
-                let how = tried > 0 ? "\(tried) \(tried == 1 ? "click" : "clicks") tried" : "browser"
-                if call.state == .completed, call.result.hasPrefix("PASSED") {
-                    put("page:" + page.lowercased(), Row(mark: .checked, what: what, how: how, page: page))
-                } else {
-                    let failure = pageFailure(call.result)
-                    put("page:" + page.lowercased(), Row(mark: .failed, what: what, how: how, expected: tried > 0 ? "Each click works" : "The page opens with no errors", saw: failure, page: page))
-                }
-            case "verify_acceptance":
-                for line in call.result.split(separator: "\n") {
-                    guard let match = Rx.first(#"^(PASSED|FAILED) (\S+) — (.+?) \(([^()]+)\)$"#, in: String(line)) else { continue }
-                    let row = Row(mark: match[1] == "PASSED" ? .checked : .failed, what: CheckWords.sentence(match[3]), how: "browser",
-                                  expected: match[1] == "PASSED" ? nil : "Every step of the test passes", saw: match[1] == "PASSED" ? nil : "A step didn't pass", page: CheckWords.trimPath(match[4]))
-                    put("scenario:" + match[2], row)
-                }
-            default: continue
-            }
-        }
-        return order.compactMap { latest[$0] }
-    }
-
-    /// What a failing page check saw, in plain words.
-    static func pageFailure(_ report: String) -> String {
-        let lines = report.split(separator: "\n").map(String.init)
-        if let step = lines.first(where: { $0.range(of: #"^\d+\. \w+: FAILED"#, options: .regularExpression) != nil }) {
-            let detail = Rx.first(#"FAILED \((.*)\)$"#, in: step)?[1] ?? ""
-            let check = DerivedCheck(unit: 0, feature: "", kind: "browser_text", path: "", expected: "")
-            let number = Rx.first(#"^(\d+)\."#, in: step)?[1] ?? ""
-            let saw = CheckWords.saw(check, detail)
-            return saw == "It didn't match" ? "Step \(number) didn't work" : saw
-        }
-        if lines.contains(where: { $0.hasPrefix("Script errors:") }) { return "The page raised a script error" }
-        return "The page didn't open cleanly"
-    }
-
     // MARK: text
 
-    /// The card as text for the CLI: the headline with the files, each failed check with Expected / Saw, then
-    /// `Mason ran` and the checks that passed.
-    public func text() -> String {
-        var lines = [headline + (filesText.isEmpty ? "" : "  ·  " + filesText)]
-        for row in failedRows {
-            lines.append("  ✗ \(row.what)" + (row.how.isEmpty ? "" : "  · " + row.how))
-            if let expected = row.expected { lines.append("      Expected  " + expected) }
-            if let saw = row.saw { lines.append("      Saw       " + saw) }
-        }
-        if !passedRows.isEmpty { lines.append("  " + RunCard.ranLabel + "  " + passedRows.map { "✓ " + $0.what }.joined(separator: "  ")) }
-        return lines.joined(separator: "\n")
-    }
+    /// The card as text for the CLI: the headline with the files.
+    public func text() -> String { headline + "  ·  " + filesText }
 }
 
 /// The folded line that stands for all of a run's tool steps: `Worked 1m 12s · created 6 files · ran 1 command ·
@@ -274,7 +110,7 @@ public enum WorkLine {
         if deleted > 0 { parts.append("deleted \(deleted) \(deleted == 1 ? "file" : "files")") }
         let commands = activities.filter { ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal"].contains($0.tool) && $0.state != .skipped }.count
         if commands > 0 { parts.append("ran \(commands) \(commands == 1 ? "command" : "commands")") }
-        if activities.contains(where: { ["check_page", "verify_acceptance", "visual_check"].contains($0.tool) && $0.state != .skipped }) { parts.append("checked in a browser") }
+        if activities.contains(where: { $0.tool == "check_page" && $0.state != .skipped }) { parts.append("checked in a browser") }
         if changes.isEmpty, commands == 0 {
             let reads = activities.filter { ["read_file", "read_lines", "list_files", "search_files", "search_next"].contains($0.tool) }.count
             if reads > 0 { parts.append("read \(reads) \(reads == 1 ? "time" : "times")") }

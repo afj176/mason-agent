@@ -101,7 +101,7 @@ final class ActivityScenesTests: XCTestCase {
             XCTAssertEqual(ActivityScenes.kind(of: tool), .read, tool)
         }
         for tool in ["edit_file", "write_file", "apply_edits"] { XCTAssertEqual(ActivityScenes.kind(of: tool), .edit, tool) }
-        for tool in ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "terminal_input", "verify_acceptance"] {
+        for tool in ["run_shell", "run_command", "run_workflow", "start_job", "poll_job", "terminal_input"] {
             XCTAssertEqual(ActivityScenes.kind(of: tool), .command, tool)
         }
         for tool in ["check_page", "open_preview", "desktop_observe", "desktop_act"] { XCTAssertEqual(ActivityScenes.kind(of: tool), .page, tool) }

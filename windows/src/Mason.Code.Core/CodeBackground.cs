@@ -86,7 +86,7 @@ public static partial class CodeBackground
         if (status.Active) return status.GpuWait ? WaitingForGpu : Running;
         return (status.Ending ?? status.State) switch
         {
-            CodeRunEnding.Done or CodeRunEnding.Unverified or "Completed" or "Needs verification" => Done,
+            CodeRunEnding.Done or "Completed" => Done,
             CodeRunEnding.Failed or CodeRunEnding.ModelUnavailable or CodeRunEnding.Blocked or "Failed" or "Blocked" => Failed,
             _ => Stopped
         };
@@ -96,14 +96,13 @@ public static partial class CodeBackground
     public static string Line(LocalTaskStatus status)
     {
         var state = State(status);
-        string Checks() => status.ChecksTotal > 0 ? $" · {status.ChecksPassed} of {status.ChecksTotal} checks pass" : "";
         string FilesChanged() => status.Files == 1 ? "1 file changed" : status.Files + " files changed";
         return state switch
         {
             Running when status.WaitingFor is { Length: > 0 } model => "Waiting for " + model + " to be free",
-            Running or WaitingForGpu => state + " · step " + status.Step + " · Mason caught " + status.Caught + Checks(),
+            Running or WaitingForGpu => state + " · step " + status.Step + " · Mason caught " + status.Caught,
             NeedsOk => NeedsOk + (status.Decision is { } waiting ? " · " + waiting.Approval.Description.ReplaceLineEndings(" ") : ""),
-            Done => Done + " · " + FilesChanged() + Checks() + (status.Ending == CodeRunEnding.Unverified ? " · needs a check" : ""),
+            Done => Done + " · " + FilesChanged(),
             _ => state + (CodeRunEnding.Look(status.Ending)?.Headline is { } headline ? " · " + headline : "") + (status.Detail.Length > 0 ? " · " + status.Detail.ReplaceLineEndings(" ") : "")
         };
     }
@@ -111,12 +110,10 @@ public static partial class CodeBackground
     /// <summary>What the worker writes into its status after each step of the run.</summary>
     public static LocalTaskStatus Progress(LocalTaskStatus status, CodeSession session, int firstTurn)
     {
-        var plan = session.Turns.LastOrDefault(t => t.Role == "user" && t.Acceptance != null)?.Acceptance;
-        int passed = plan?.Results.Count(r => r.Passed) ?? 0, total = plan?.Checks.Count ?? 0;
         return status with
         {
             Step = session.Turns.Skip(firstTurn).Count(t => t.Role == "assistant"), Caught = session.Caught.Count,
-            ChecksPassed = passed, ChecksTotal = total, Files = session.Changes.Count(c => !c.Restored && c.AfterHash.Length > 0)
+            Files = session.Changes.Count(c => !c.Restored && c.AfterHash.Length > 0)
         };
     }
 
@@ -363,19 +360,10 @@ public static partial class CodeBackground
         return picked.ToArray();
     }
 
-    /// <summary>The Done card's first line: "In worktree BRANCH · Mason caught N · VERDICT".</summary>
-    public static string DoneLine(LocalTaskSpec spec, LocalTaskStatus status, CodeSession? session)
+    /// <summary>The Done card's first line: "In worktree BRANCH · Mason caught N".</summary>
+    public static string DoneLine(LocalTaskSpec spec, LocalTaskStatus status)
     {
         var parts = new List<string> { spec.Branch != null ? "In worktree " + spec.Branch : spec.Warning ?? "In the project folder", "Mason caught " + status.Caught };
-        var look = session?.Activities.LastOrDefault(a => a.Tool == CodeVisualCheck.Tool && a.State is "Completed" or "Failed");
-        if (look != null)
-            try
-            {
-                using var verdict = JsonDocument.Parse(look.Result);
-                if (verdict.RootElement.TryGetProperty("verdict", out var v) && v.GetString() is { Length: > 0 } said)
-                    parts.Add((verdict.RootElement.TryGetProperty("model", out var m) && m.GetString() is { Length: > 0 } who ? who : "A model") + " looked at the page: " + said);
-            }
-            catch (JsonException) { }
         return string.Join(" · ", parts);
     }
 
