@@ -90,7 +90,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     public HashSet<string> WebDenied {get;}=new(StringComparer.Ordinal);
     public void Enable(string group,CodeSession session)
     {
-        bool auto=session.Mode=="build" && session.Permission==CodePermission.Auto;
+        bool auto=session.Mode=="build" && session.Permission >= CodePermission.Auto;
         string[] tools=group switch{
             "code" when session.Mode=="build" && session.Permission!=CodePermission.ReadOnly && session.EditScope==null=>["repository_map","inspect_symbol","git_status","delegate_readonly","delegate_task"],
             "code"=>["repository_map","inspect_symbol","git_status","delegate_readonly"],
@@ -100,7 +100,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
             "browser" when auto=>["computer_use"],
             "mcp" when auto=>["mcp_tools","mcp_call","mcp_resources","mcp_read"],
             // Reading the web changes nothing here, so it is offered in every mode; every new host still asks.
-            "web" when CodeNetworkSettings.WebOffered(session.Network)=>["web_fetch","web_search"],
+            "web" when CodeNetworkSettings.WebOffered(session)=>["web_fetch","web_search"],
             "web"=>throw new UnauthorizedAccessException("This session has no internet. The user can turn it on with /network ask."),
             _=>throw new UnauthorizedAccessException("This capability isn't available at this access level.")
         };

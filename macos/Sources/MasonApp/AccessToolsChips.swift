@@ -74,7 +74,11 @@ struct AccessChip: View {
             .help(tip)
             .accessibilityLabel(name)
             .popover(isPresented: $open, arrowEdge: .bottom) { menu }
+            .sheet(isPresented: $model.fullAccessAsk) { FullAccessWarning().environmentObject(model) }
     }
+
+    /// Amber while Full access is on (board A): amber border, light amber fill, the shield icon.
+    static let amber = Brand.caution
 
     private var menu: some View {
         AccessMenu(fallback: session, close: { open = false }).environmentObject(model)
@@ -82,22 +86,24 @@ struct AccessChip: View {
 
     private func chipLabel(_ level: AccessLevel) -> some View {
         let shape = RoundedRectangle(cornerRadius: Size.radius)
+        let full = level == .full
+        let tint: Color = full ? AccessChip.amber : Brand.accent
         return HStack(spacing: 5) {
-            Image(systemName: "pencil").font(.system(size: 11, weight: .semibold))
+            Image(systemName: full ? "shield.lefthalf.filled" : "pencil").font(.system(size: 11, weight: .semibold))
             Text(level.name).font(.system(size: 12, weight: .medium))
             Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
         }
         .lineLimit(1)
-        .foregroundStyle(AccessChip.ink)
+        .foregroundStyle(full ? AccessChip.amber : AccessChip.ink)
         .padding(.horizontal, 9)
         .frame(height: Size.control)
-        .background(Brand.accent.opacity(0.12), in: shape)
-        .overlay(shape.stroke(Brand.accent.opacity(0.6), lineWidth: 1))
+        .background(tint.opacity(0.12), in: shape)
+        .overlay(shape.stroke(tint.opacity(0.6), lineWidth: 1))
         .contentShape(shape)
     }
 }
 
-/// What Mason may do: the four levels, then Internet, the review and commit switches, and More access settings….
+/// What Mason may do: the five levels, then Internet, the review and commit switches, and More access settings….
 struct AccessMenu: View {
     @EnvironmentObject var model: AppModel
     let fallback: Session
@@ -144,13 +150,18 @@ struct AccessMenu: View {
             HStack(spacing: 8) {
                 Text("Internet").font(.system(size: Size.ui)).foregroundStyle(Brand.ink)
                 Spacer(minLength: 8)
-                Picker("Internet", selection: Binding(get: { internet.mode }, set: { model.setInternet($0) })) {
-                    ForEach(Access.internets, id: \.word) { choice in Text(choice.name).tag(choice.mode) }
+                // Full access opens any site without asking: the choice waits until another level is picked.
+                if level == .full {
+                    Text(Access.fullInternet).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                } else {
+                    Picker("Internet", selection: Binding(get: { internet.mode }, set: { model.setInternet($0) })) {
+                        ForEach(Access.internets, id: \.word) { choice in Text(choice.name).tag(choice.mode) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel("Internet")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityLabel("Internet")
             }
             .padding(.horizontal, 10).padding(.vertical, 4)
             .help(internet.detail)
@@ -180,6 +191,70 @@ struct AccessMenu: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 4)
         .help(help)
+    }
+}
+
+/// The first time Full access is picked on this Mac (board A): what it means, Cancel or Turn on full access.
+struct FullAccessWarning: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled").font(.system(size: 18, weight: .semibold)).foregroundStyle(AccessChip.amber)
+                Text(AccessLevel.fullWarningTitle).font(.system(size: 15, weight: .semibold))
+            }
+            Text(AccessLevel.fullWarningText).font(.system(size: Size.ui)).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(AccessLevel.fullWarningBullets, id: \.self) { bullet in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•").foregroundStyle(Brand.muted)
+                        Text(bullet).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .font(.system(size: 12))
+            HStack {
+                Spacer()
+                Button(AccessLevel.fullWarningCancel, role: .cancel) { model.fullAccessAsk = false }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(ShellButtonStyle(size: 13))
+                // Amber, as the chip is while Full access is on.
+                Button { model.confirmFullAccess() } label: {
+                    Text(AccessLevel.fullWarningConfirm).font(.system(size: 13, weight: .medium)).foregroundStyle(Brand.surface)
+                        .padding(.horizontal, 12).frame(height: Size.control)
+                        .background(AccessChip.amber, in: RoundedRectangle(cornerRadius: Size.radius))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+}
+
+/// After the access chip while "Allow all commands this session" is on (board B): `Commands allowed ✕`.
+struct CommandsAllowedPill: View {
+    @EnvironmentObject var model: AppModel
+    let session: Session
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(SessionAllow.pill).font(.system(size: 11, weight: .medium))
+            Button { model.askBeforeCommands(session) } label: {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+            }
+            .buttonStyle(.plain)
+            .help(SessionAllow.pillClear)
+            .accessibilityLabel(SessionAllow.pillClear)
+        }
+        .foregroundStyle(AccessChip.amber)
+        .padding(.horizontal, 8)
+        .frame(height: Size.control - 6)
+        .background(AccessChip.amber.opacity(0.12), in: Capsule())
+        .overlay(Capsule().stroke(AccessChip.amber.opacity(0.5), lineWidth: 1))
+        .fixedSize()
     }
 }
 

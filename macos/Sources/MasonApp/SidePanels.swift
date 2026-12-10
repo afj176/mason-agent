@@ -548,7 +548,7 @@ extension AppModel {
     func hostCommand(_ name: String, _ rest: String, in session: Session) {
         guard let workspace = try? Workspace(path: session.workspace) else { notice = "The project folder is no longer available."; return }
         let home = store?.folder.deletingLastPathComponent() ?? DataHome.url
-        let automatic = session.permission == .auto && !session.askOnly
+        let automatic = session.permission.allowsAuto && !session.askOnly
         // Background runs belong to the project, also when this session is a background run's worktree.
         let project = (try? Workspace(path: session.listedProject)) ?? workspace
         Task {

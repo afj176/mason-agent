@@ -33,7 +33,7 @@ public static class CodeSchema
         // never finds (in a live run Gemma 4 wrote a note claiming it had delegated instead). A helper cannot start one.
         if(session.EditScope==null)names.Add("delegate_task");
         if(session.Shell!=CodeShellKind.Direct&&CodeShells.Unavailable(session)==null)names.Add("run_shell");
-        if(session.Permission!=CodePermission.Auto)names.Add("open_preview");
+        if(session.Permission < CodePermission.Auto)names.Add("open_preview");
         return names;
     }
     /// <summary>Tool names that are still executed but never offered: old saved sessions and host-generated actions use them.</summary>

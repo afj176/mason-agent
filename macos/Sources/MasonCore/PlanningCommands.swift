@@ -98,7 +98,7 @@ extension Milestones {
             let parts = (words.count > 1 ? words[1] : "").split(separator: " ", maxSplits: 1).map(String.init)
             let index = try numbered(parts.first)
             let item = plan[index]
-            let allowed = session.permission == .auto || ApprovalRules(home: home, workspace: session.workspace).allows(tool: "run_workflow", subject: "workflow " + item.workflow)
+            let allowed = session.permission.allowsAuto || ApprovalRules(home: home, workspace: session.workspace).allows(tool: "run_workflow", subject: "workflow " + item.workflow)
             plan[index].receipt = try await check(workspace, item: item, plan: plan, runWorkflow: (allowed, session.permission == .auto), observation: parts.count > 1 ? parts[1] : "")
             session.milestones = plan
             let state = inspect(workspace, plan: plan)[index].state.rawValue

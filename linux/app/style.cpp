@@ -321,6 +321,12 @@ menubutton.comments-pill > button { min-height: 24px; padding: 0 10px; border-ra
 menubutton.access-chip > button { min-height: 26px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 500; box-shadow: none;
   background: alpha(@accent_bg_color, 0.12); color: @accent_color; border: 1px solid alpha(@accent_bg_color, 0.7); }
 menubutton.access-chip > button:hover { background: alpha(@accent_bg_color, 0.2); }
+/* Full access (board A): amber border, light amber fill, shield icon. The "Commands allowed ✕" pill after the chip (board B). */
+menubutton.access-chip.access-full > button { background: alpha(@warning_bg_color, 0.14); color: @warning_color; border: 1px solid alpha(@warning_bg_color, 0.8); }
+menubutton.access-chip.access-full > button:hover { background: alpha(@warning_bg_color, 0.22); }
+.commands-pill { min-height: 24px; padding: 0 2px 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; background: alpha(@warning_bg_color, 0.14); color: @warning_color; border: 1px solid alpha(@warning_bg_color, 0.6); }
+.commands-pill button.commands-pill-close { min-height: 20px; min-width: 20px; padding: 0; border-radius: 999px; }
+.full-access-dialog button.suggested { background: @warning_bg_color; color: @warning_fg_color; }
 .access-hint { font-size: 11px; color: @mason_muted; }
 .access-menu button.level-row { padding: 6px 8px; border-radius: 6px; font-weight: normal; }
 .access-menu button.level-row.level-current { background: alpha(@accent_bg_color, 0.08); }

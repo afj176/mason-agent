@@ -246,7 +246,8 @@ bool asks(const fs::path& home) { return mode(home) == "ask"; }
 
 bool web(const fs::path& home) { return mode(home) != "off"; }
 
-bool web(const Session& session, const fs::path& home) { return mode(session, home) != "off"; }
+// Full access opens any site without asking (docs/design/access.md), whatever the session's internet choice.
+bool web(const Session& session, const fs::path& home) { return (session.permission == Permission::FullAccess && !session.ask_only) || mode(session, home) != "off"; }
 
 void forget(const fs::path& home, const std::string& workspace, const std::string& host) {
     ApprovalRules saved(home, workspace);

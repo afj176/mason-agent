@@ -30,7 +30,8 @@ public struct BackgroundTask: Codable, Equatable {
 
     /// The folder the run works in.
     public var folder: String { runIn ?? workspace }
-    public var mode: Permission { permission ?? (auto ? .auto : .reviewEdits) }
+    /// Never Full access: a background run starts at Auto at most.
+    public var mode: Permission { permission == .fullAccess ? .auto : permission ?? (auto ? .auto : .reviewEdits) }
     /// The request's first line, clipped: how lists name the run.
     public var name: String { HelperWords.firstLine(prompt, limit: 60) }
     /// The session's title and the notifications' subject: "Background: <request>".
@@ -141,6 +142,8 @@ public enum BackgroundTasks {
     public static func create(workspace: Workspace, prompt: String, endpoint: ModelEndpoint, permission: Permission, isolation: Isolation,
                               schedule: String? = nil, home: URL = DataHome.url) async throws -> BackgroundTask {
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Background runs and schedules never start at Full access (docs/design/access.md): Auto at most.
+        let permission = permission == .fullAccess ? .auto : permission
         guard (1...16_000).contains(prompt.count) else { throw MasonError("Describe the request in 1–16,000 characters.") }
         _ = try ModelEndpoint.validated(endpoint.url)
         if isolation == .worktree, !isRepository(workspace) { throw MasonError(notGitQuestion) }

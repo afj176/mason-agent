@@ -4481,6 +4481,78 @@ static void test_moments() {
     CHECK(background::active_count({}) == 0);
 }
 
+/// Full access and "Allow all commands this session" (docs/design/access.md, boards A–C).
+static void test_full_access() {
+    using access_tools::Level;
+    Sandbox box;
+    SessionStore store(box.home);
+    const Workspace workspace(box.project.string());
+    // The fifth level: its words, the cycle, /access full, the stored word, and what the model is told.
+    Session session = store.create(workspace.root());
+    access_tools::start(session, box.home);
+    CHECK(access_tools::level_from("full") == Level::Full && access_tools::level_from("Full access") == Level::Full && access_tools::level_from("FULL") == Level::Full);
+    CHECK(std::string(access_tools::choice(Level::Full).name) == "Full access" && std::string(access_tools::choice(Level::Full).detail) == "Edits, runs any command and opens any site without asking.");
+    CHECK(access_tools::command("full", session, box.home).rfind("Full access · Allowed by Full access\n", 0) == 0);
+    CHECK(!session.ask_only && session.permission == Permission::FullAccess && access_tools::level_of(session) == Level::Full && auto_or_full(session.permission));
+    CHECK(permission_key(Permission::FullAccess) == "full" && permission_from_key("full") == Permission::FullAccess);
+    CHECK(session_from_json(to_json(session)).permission == Permission::FullAccess);
+    CHECK(access_tools::prompt_line(session).rfind("Access level: Full access. Edits, runs any command and opens any site without asking. ", 0) == 0);
+    CHECK(network_settings::web(session, box.home));
+    // It asks once per computer: the confirmation is a file in the settings folder.
+    CHECK(!access_tools::full_access_confirmed(box.home));
+    access_tools::confirm_full_access(box.home);
+    CHECK(access_tools::full_access_confirmed(box.home) && fs::exists(box.home / "full-access-confirmed"));
+    // request_access never offers it.
+    {
+        Session planning = store.create(workspace.root());
+        access_tools::apply(planning, Level::Plan);
+        ScriptedModel needs;
+        needs.replies = {call("request_access", {{"reason", "Edit it."}}), say("Not reached.")};
+        Agent(store, needs, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(planning, "Edit it");
+        CHECK(planning.ask && planning.ask->access());
+        for (const asks::Row& row : asks::rows(*planning.ask)) CHECK(row.answer.find("Full") == std::string::npos);
+    }
+
+    // At Full access edits and commands are answered without asking, and the steps say so.
+    int asked = 0;
+    ScriptedModel model;
+    model.replies = {call("edit_file", {{"path", "calc.py"}, {"old_text", "return a - b"}, {"new_text", "return a + b"}}), call("run_shell", {{"command", "echo hello"}}), say("Done.")};
+    Agent(store, model, [&](const ApprovalRequest&) { asked++; return false; }, [](const AgentEvent&) {}).run(session, "Fix add");
+    CHECK(asked == 0 && box.read("calc.py") == "def add(a, b):\n    return a + b\n");
+    CHECK(session.activities.size() == 2 && session.activities[1].state == "completed" && session.activities[1].result.find("hello") != std::string::npos);
+    CHECK(ends_with(session.activities[1].subject, " · Allowed by Full access"));
+    // A saved deny rule still refuses first.
+    ApprovalRules(store.home(), session.workspace).add("run_shell", "echo hello", false);
+    ScriptedModel denied;
+    denied.replies = {call("run_shell", {{"command", "echo hello"}}), say("Refused.")};
+    Agent(store, denied, [&](const ApprovalRequest&) { asked++; return true; }, [](const AgentEvent&) {}).run(session, "Again");
+    CHECK(asked == 0 && session.activities.back().state == "denied");
+    // A fork drops it to Ask before changes; a background run would start at Auto.
+    const SessionFork forked = transfer::fork(session, store, 0, false);
+    CHECK(forked.session.permission == Permission::ReviewEdits);
+
+    // "Allow all commands this session": commands only, in memory, deny rules still win, cleared by Plan.
+    Session asking = store.create(workspace.root());
+    access_tools::start(asking, box.home);
+    CHECK(!access_tools::commands_allowed(asking.id));
+    access_tools::set_commands_allowed(asking.id, true);
+    CHECK(access_tools::commands_allowed(asking.id) && !access_tools::commands_allowed(session.id));
+    CHECK(access_tools::status(asking, box.home).find(" · Commands allowed · ") != std::string::npos);
+    std::vector<ApprovalRequest> seen;
+    ScriptedModel allowed;
+    allowed.replies = {call("run_shell", {{"command", "echo again"}}), call("write_file", {{"path", "made.txt"}, {"content", "x\n"}}), call("run_shell", {{"command", "echo hello"}}), say("Done.")};
+    Agent(store, allowed, [&](const ApprovalRequest& request) { seen.push_back(request); return true; }, [](const AgentEvent&) {}).run(asking, "Run things");
+    // The command ran unasked; the edit still asked (Ask before changes); the denied command was refused.
+    CHECK(seen.size() == 1 && seen[0].tool == "write_file");
+    CHECK(asking.activities.size() == 3 && asking.activities[0].state == "completed" && ends_with(asking.activities[0].subject, " · Allowed for this session"));
+    CHECK(asking.activities[2].state == "denied");
+    // /access ask-commands clears it, and so does picking Plan.
+    CHECK(access_tools::command("ask-commands", asking, box.home).rfind("Commands ask again in this session.", 0) == 0 && !access_tools::commands_allowed(asking.id));
+    access_tools::set_commands_allowed(asking.id, true);
+    access_tools::apply(asking, Level::Plan);
+    CHECK(!access_tools::commands_allowed(asking.id));
+}
+
 static void test_access_and_tools() {
     Sandbox box;
     SessionStore store(box.home);
@@ -4490,11 +4562,11 @@ static void test_access_and_tools() {
     CHECK(access_tools::label(session, box.home) == "Auto · All ask");
     const std::string shown = access_tools::command("", session, box.home);
     CHECK(shown.rfind("Auto · All ask\nEdits and runs commands in a sandbox limited to this project.\n", 0) == 0);
-    CHECK(shown.find("\n  Level     ○ plan   ○ ask   ○ edits   ● auto\n") != std::string::npos);
+    CHECK(shown.find("\n  Level     ○ plan   ○ ask   ○ edits   ● auto   ○ full\n") != std::string::npos);
     CHECK(shown.find("\n  Internet  ○ off    ○ web asks   ● all ask\n") != std::string::npos);
     CHECK(shown.find("\n  Review changes when done: on · Also commit after each run: off\n") != std::string::npos);
     CHECK(shown.find("\n  Shell     " + shell::path() + "\n") != std::string::npos);
-    CHECK(ends_with(shown, "\n/access plan|ask|edits|auto · /access internet off|web|all · /changes review|keep"));
+    CHECK(ends_with(shown, "\n/access plan|ask|edits|auto|full · /access internet off|web|all · /changes review|keep"));
     // Plan is ask-only and leaves the permission as it was; look is the old word for it.
     CHECK(access_tools::command("plan", session, box.home) == "Plan · All ask\nReads and answers. Changes nothing, runs nothing.");
     CHECK(session.ask_only && session.permission == Permission::Auto && access_tools::level_of(session) == access_tools::Level::Plan);
@@ -4520,9 +4592,9 @@ static void test_access_and_tools() {
         CHECK(mapped.ask_only && mapped.permission == Permission::Auto);
         access_tools::apply(mapped, Level::Ask);
         CHECK(!mapped.ask_only && mapped.permission == Permission::ReviewEdits && access_tools::level_of(mapped) == Level::Ask);
-        // Shift+Tab: Plan → Ask before changes → Edit files → Auto → Plan.
+        // Shift+Tab: Plan → Ask before changes → Edit files → Auto → Full access → Plan.
         CHECK(access_tools::next(Level::Plan) == Level::Ask && access_tools::next(Level::Ask) == Level::Edits && access_tools::next(Level::Edits) == Level::Auto &&
-              access_tools::next(Level::Auto) == Level::Plan);
+              access_tools::next(Level::Auto) == Level::Full && access_tools::next(Level::Full) == Level::Plan);
         CHECK(access_tools::level_from("look") == Level::Plan && access_tools::level_from(" Plan ") == Level::Plan && access_tools::level_from("edits") == Level::Edits &&
               !access_tools::level_from("everything"));
         CHECK(std::string(access_tools::choice(Level::Ask).name) == "Ask before changes" && std::string(access_tools::choice(Level::Edits).detail) == "Edits land; asks before running commands.");
@@ -4549,7 +4621,7 @@ static void test_access_and_tools() {
         Agent(store, told, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(asking, "Hello");
         const std::string prompt = told.seen.at(0).at(0).content;
         CHECK(prompt.find("Access level: Ask before changes. You OK each edit and each command. The user sets it with the access chip under the message box "
-                          "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it.") != std::string::npos);
+                          "(Plan, Ask before changes, Edit files, Auto, Full access; Shift+Tab switches), or /access in the terminal. You cannot change it.") != std::string::npos);
         CHECK(!old_words(prompt));
         CHECK(access_tools::prompt_line(asking).rfind("Access level: Ask before changes. ", 0) == 0);
 
@@ -9794,7 +9866,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"search providers", test_search_providers}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"full access and session allow", test_full_access}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},

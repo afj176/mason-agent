@@ -340,7 +340,8 @@ void Controller::fork_into_worktree(const std::string& name) {
             throw Error("Use a short task name with letters, digits, hyphens or underscores.");
         }
         const Experiment made = experiments::fork(Workspace(current->workspace), slug, store_->home());
-        Session fork = store_->create(made.path, current->permission);
+        // Full access belongs to the session: a fork starts at Ask before changes instead (docs/design/access.md).
+        Session fork = store_->create(made.path, current->permission == Permission::FullAccess ? Permission::ReviewEdits : current->permission);
         fork.ask_only = current->ask_only;
         fork.network = current->network;
         fork.reasoning = current->reasoning;
@@ -556,7 +557,7 @@ void Controller::check_milestone(const std::string& id, const std::string& obser
     const auto found = std::find_if(current->milestones.begin(), current->milestones.end(), [&](const Milestone& item) { return item.id == id; });
     if (found == current->milestones.end()) return;
     const bool automatic = current->permission == Permission::Auto;
-    const bool allowed = automatic || ApprovalRules(store_->home(), current->workspace).allows("run_workflow", "workflow " + found->workflow);
+    const bool allowed = auto_or_full(current->permission) || ApprovalRules(store_->home(), current->workspace).allows("run_workflow", "workflow " + found->workflow);
     if (plan_thread_.joinable()) plan_thread_.join();
     milestone_busy = id;
     plan_cancel_ = make_cancel();
@@ -709,7 +710,8 @@ void Controller::host_command(const std::string& name, const std::string& rest) 
     const std::string folder = current->workspace;
     const fs::path home = store_->home();
     const std::optional<ModelEndpoint> target = endpoint;
-    const bool automatic = current->permission == Permission::Auto && !current->ask_only;
+    // A background run from a Full access session starts at Auto: background runs never start at Full access.
+    const bool automatic = auto_or_full(current->permission) && !current->ask_only;
     const auto alive = alive_;
     // Some of these run git, so they work off the main thread and report back.
     if (name == "/network") {
@@ -1019,6 +1021,21 @@ void Controller::answer_choice(size_t index) {
     if (approval->chosen) *approval->chosen = static_cast<int>(index);
     // The last choice (Keep blocked) is a no; any other is a yes with the choice in `chosen`.
     answer(index + 1 < approval->choices.size());
+}
+
+void Controller::allow_commands_this_session() {
+    if (!approval) return;
+    const Session* current = session();
+    const std::string id = !running_session.empty() ? running_session : current ? current->id : "";
+    if (!id.empty()) access_tools::set_commands_allowed(id, true);
+    answer(true);
+}
+
+void Controller::ask_commands_again() {
+    const Session* current = session();
+    if (!current) return;
+    access_tools::set_commands_allowed(current->id, false);
+    changed.emit();
 }
 
 void Controller::answer(bool allow, const std::string& always_prefix) {

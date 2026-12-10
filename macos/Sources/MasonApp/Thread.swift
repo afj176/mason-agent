@@ -663,6 +663,7 @@ struct ThreadComposer: View {
             HStack(spacing: 6) {
                 if newSession { ProjectChip(session: session) } else { PlusButton(session: session) }
                 AccessChip(session: session)
+                if model.commandsAllowed(session) { CommandsAllowedPill(session: session) }
                 Spacer(minLength: 6)
                 if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
                 if model.waitingFollowUps > 0 { Text("\(model.waitingFollowUps) waiting").font(.system(size: 11)).foregroundStyle(Brand.muted) }

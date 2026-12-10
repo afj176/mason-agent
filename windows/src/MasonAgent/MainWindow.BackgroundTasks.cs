@@ -332,7 +332,7 @@ public sealed partial class MainWindow
             dialogOpen = true;
             try
             {
-                if (session.Mode != "build" || session.Permission != CodePermission.Auto) throw new InvalidOperationException("Select Auto in Build to start a workspace terminal.");
+                if (session.Mode != "build" || session.Permission < CodePermission.Auto) throw new InvalidOperationException("Select Auto in Build to start a workspace terminal.");
                 var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
                 var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
                 var dialog = new ContentDialog { Title = "Start a terminal", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Content = Stack(executable, args), PrimaryButtonText = "Start", CloseButtonText = "Cancel" };

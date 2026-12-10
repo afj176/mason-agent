@@ -21,10 +21,11 @@ struct Choice {
 /// What Mason may do (docs/design/access.md): one level, shown as the access chip in the request box. Nothing new is
 /// stored: Plan is the session's ask-only switch (its permission is left as it was); the others turn ask-only off and
 /// set the permission. A session that is not ask-only but has the read-only permission shows as Plan.
-enum class Level { Plan, Ask, Edits, Auto };
+enum class Level { Plan, Ask, Edits, Auto, Full };
+inline constexpr int kLevels = 5;
 
-/// Plan, Ask before changes, Edit files, Auto: in the order of `Level`.
-const std::array<Choice, 4>& levels();
+/// Plan, Ask before changes, Edit files, Auto, Full access: in the order of `Level`.
+const std::array<Choice, kLevels>& levels();
 /// Off, Web asks, All ask.
 const std::array<Choice, 3>& internet();
 
@@ -32,9 +33,9 @@ const std::array<Choice, 3>& internet();
 Level level_of(const Session& session);
 /// Sets the session's level as the table in docs/design/access.md says. The caller saves the session.
 void apply(Session& session, Level level);
-/// The level after `level`, wrapping round after Auto: what Shift+Tab moves to.
+/// The level after `level`, wrapping round after Full access: what Shift+Tab moves to.
 Level next(Level level);
-/// The level a word names: plan, ask, edits or auto, and look (the old word) for plan. Case-insensitive.
+/// The level a word names: plan, ask, edits, auto or full, and look (the old word) for plan. Case-insensitive.
 std::optional<Level> level_from(const std::string& word);
 const Choice& choice(Level level);
 /// "Review changes when done" (keep::kReviewLabel): on is the changes mode review, off is keep.
@@ -57,6 +58,30 @@ inline constexpr const char* kNeedsAuto = "This tool needs the Auto access level
 /// Follows what needs it, as "Handing work to a helper needs an access level…".
 inline constexpr const char* kNeedsChanges = " needs an access level that can change files: Ask before changes, Edit files or Auto.";
 
+/// The internet line while Full access is on (docs/design/access.md): every site is allowed without asking.
+inline constexpr const char* kFullInternet = "Allowed by Full access";
+/// The step notes for a step nobody was asked about (docs/design/access.md).
+inline constexpr const char* kAllowedByFull = "Allowed by Full access";
+inline constexpr const char* kAllowedForSession = "Allowed for this session";
+
+/// Full access asks once per computer (docs/design/access.md): whether `full-access-confirmed` is in the settings
+/// folder, and saving it when the user confirms the warning.
+bool full_access_confirmed(const fs::path& home);
+void confirm_full_access(const fs::path& home);
+/// The warning's words, shared by the app's dialog and the CLI.
+inline constexpr const char* kFullTitle = "Give Mason full access?";
+inline constexpr const char* kFullBody = "For the rest of this session Mason will run any command and open any site without asking. Commands run as you, with your files and internet.";
+const std::array<const char*, 3>& full_bullets();
+inline constexpr const char* kFullConfirm = "Turn on full access";
+
+/// "Allow all commands this session" (docs/design/access.md, board B): kept in memory only, per session id, so nothing
+/// is written, closing the app or the CLI clears it, and a background run (its own session) does not inherit it.
+void set_commands_allowed(const std::string& session_id, bool on);
+bool commands_allowed(const std::string& session_id);
+inline constexpr const char* kAllowAllCommands = "Allow all commands this session";
+inline constexpr const char* kCommandsAllowedPill = "Commands allowed";
+inline constexpr const char* kAskCommandsAgain = "Ask before commands again";
+
 /// The session's level as an index into `levels()`.
 int changes_index(const Session& session);
 /// The session's effective Internet choice, an index into `internet()`: its own choice, or else the computer's setting.
@@ -72,7 +97,8 @@ std::string sandbox_note();
 
 /// /access as text: the level and Internet first, then the choices with ● and ○.
 std::string text(const Session& session, const fs::path& home);
-/// /access, /access plan|ask|edits|auto (look means plan) and /access internet off|web|all. Changes `session`; the caller saves it.
+/// /access, /access plan|ask|edits|auto|full (look means plan), /access ask-commands and /access internet off|web|all.
+/// Changes `session`; the caller saves it. The caller asks the one-time Full access warning before passing "full".
 std::string command(const std::string& rest, Session& session, const fs::path& home);
 
 /// One row of the Tools popover.
@@ -112,7 +138,7 @@ struct ToolsSaid {
 ToolsSaid tools_command(const std::string& rest, const Session& session, const fs::path& home);
 /// /tools as text: groups in caps, ● or ○, the short id, the name and the detail.
 std::string tools_text(const std::vector<ToolRow>& rows);
-/// The line a status bar or prompt shows: "Auto · Internet asks · Tools 12".
+/// The line a status bar or prompt shows: "Auto · Internet asks · Tools 12", with "Commands allowed" while the session allow is on.
 std::string status(const Session& session, const fs::path& home);
 
 }  // namespace mason::access_tools

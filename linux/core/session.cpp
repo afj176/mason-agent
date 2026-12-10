@@ -14,6 +14,7 @@ std::string permission_label(Permission permission) {
         case Permission::ReviewEdits: return "review edits";
         case Permission::WorkspaceEdits: return "workspace edits";
         case Permission::Auto: return "auto (sandboxed)";
+        case Permission::FullAccess: return "full access";
     }
     return "";
 }
@@ -24,6 +25,7 @@ std::string permission_key(Permission permission) {
         case Permission::ReviewEdits: return "reviewEdits";
         case Permission::WorkspaceEdits: return "workspaceEdits";
         case Permission::Auto: return "auto";
+        case Permission::FullAccess: return "full";
     }
     return "reviewEdits";
 }
@@ -32,6 +34,7 @@ Permission permission_from_key(const std::string& key) {
     if (key == "readOnly") return Permission::ReadOnly;
     if (key == "workspaceEdits") return Permission::WorkspaceEdits;
     if (key == "auto") return Permission::Auto;
+    if (key == "full") return Permission::FullAccess;
     return Permission::ReviewEdits;
 }
 

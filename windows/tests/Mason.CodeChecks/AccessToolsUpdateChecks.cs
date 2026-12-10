@@ -70,8 +70,8 @@ internal static class AccessToolsUpdateChecks
         var session = new CodeSession { Workspace = project, Permission = CodePermission.Auto, Network = CodeNetworkMode.Default, Shell = CodeShellKind.CommandPrompt };
         check(CodeAccess.Label(session) == "Auto · Internet asks" && CodeAccess.Level(session).Name == "Auto", "The access chip reads Auto; /access reads Auto · Internet asks");
         var printed = CodeAccess.Render(session).Split('\n');
-        check(printed.Length == 5 && printed[0] == "Auto · Internet asks" && printed[1] == "  Level     ○ plan   ○ ask   ○ edits   ● auto" &&
-              printed[2] == "  Internet  ○ off    ● web asks" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access plan|ask|edits|auto · /access internet off|web", "/access prints the spec's block");
+        check(printed.Length == 5 && printed[0] == "Auto · Internet asks" && printed[1] == "  Level     ○ plan   ○ ask   ○ edits   ● auto   ○ full" &&
+              printed[2] == "  Internet  ○ off    ● web asks" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access plan|ask|edits|auto|full · /access internet off|web", "/access prints the spec's block");
         CodeAccess.Command("internet off", session);
         CodeAccess.Command("look", session);
         check(session.Network == CodeNetworkMode.Off && session.Mode == "ask" && session.Permission == CodePermission.Auto && CodeAccess.Label(session) == "Plan · Offline",
@@ -84,8 +84,8 @@ internal static class AccessToolsUpdateChecks
         check(CodeAccess.Level(session).Name == "Plan", "A build session left on Look only shows as Plan, never as Build");
         CodeAccess.Apply(session, CodeAccess.Next(session));
         check(session.Mode == "build" && session.Permission == CodePermission.ReviewEdits, "Shift+Tab from Plan goes to Ask before changes");
-        CodeAccess.Apply(session, CodePermission.Auto); CodeAccess.Apply(session, CodeAccess.Next(session));
-        check(session.Mode == "ask" && CodeAccess.Level(session).Name == "Plan", "Shift+Tab wraps from Auto to Plan");
+        CodeAccess.Apply(session, CodePermission.FullAccess); CodeAccess.Apply(session, CodeAccess.Next(session));
+        check(session.Mode == "ask" && CodeAccess.Level(session).Name == "Plan", "Shift+Tab wraps from Full access to Plan");
         CodeAccess.Apply(session, CodeAccess.Next(session));
         check(session.Mode == "build" && session.Permission == CodePermission.ReviewEdits, "Leaving Plan never lands on Look only");
         // What the model is told (access.md): the level by the name the user sees, and how the user changes it.

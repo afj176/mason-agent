@@ -138,13 +138,13 @@ void MainWindow::build_access() {
     // The chip (docs/design/access.md): pencil, the level's name, chevron; tinted with the accent.
     {
         auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
-        auto* pencil = Gtk::make_managed<Gtk::Image>();
-        pencil->set_from_icon_name("document-edit-symbolic");
-        pencil->set_pixel_size(14);
+        // A pencil, or a shield while Full access is on.
+        access_icon_.set_from_icon_name("document-edit-symbolic");
+        access_icon_.set_pixel_size(14);
         auto* chevron = Gtk::make_managed<Gtk::Image>();
         chevron->set_from_icon_name("pan-down-symbolic");
         chevron->set_pixel_size(12);
-        box->append(*pencil);
+        box->append(access_icon_);
         box->append(access_label_);
         box->append(*chevron);
         access_button_.set_child(*box);
@@ -152,6 +152,23 @@ void MainWindow::build_access() {
     access_button_.add_css_class("access-chip");
     access_button_.set_valign(Gtk::Align::CENTER);
     access_button_.set_tooltip_text("What Mason may do in this session (Shift+Tab to switch)");
+
+    // "Commands allowed ✕" (docs/design/access.md, board B): shown after the chip while the session allow is on.
+    {
+        commands_pill_.add_css_class("commands-pill");
+        commands_pill_.set_valign(Gtk::Align::CENTER);
+        auto* words = Gtk::make_managed<Gtk::Label>(access_tools::kCommandsAllowedPill);
+        auto* close = Gtk::make_managed<Gtk::Button>();
+        close->set_icon_name("window-close-symbolic");
+        close->add_css_class("flat");
+        close->add_css_class("commands-pill-close");
+        close->set_tooltip_text(access_tools::kAskCommandsAgain);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(close->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, access_tools::kAskCommandsAgain, -1);
+        close->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.ask_commands_again(); }); });
+        commands_pill_.append(*words);
+        commands_pill_.append(*close);
+        commands_pill_.set_visible(false);
+    }
 
     auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
     body->set_margin(8);
@@ -163,8 +180,8 @@ void MainWindow::build_access() {
     title->set_margin_bottom(4);
     body->append(*title);
 
-    // The four levels: a ✓ on the current one, the name over a muted line.
-    for (int i = 0; i < 4; i++) {
+    // The five levels: a ✓ on the current one, the name over a muted line.
+    for (int i = 0; i < access_tools::kLevels; i++) {
         const access_tools::Choice& choice = access_tools::levels()[i];
         auto* row = Gtk::make_managed<Gtk::Button>();
         row->add_css_class("flat");
@@ -186,10 +203,7 @@ void MainWindow::build_access() {
         gtk_accessible_update_property(GTK_ACCESSIBLE(row->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, choice.name, -1);
         row->signal_clicked().connect([this, i] {
             access_popover_.popdown();
-            Glib::signal_idle().connect_once([this, i] {
-                controller_.set_level(static_cast<access_tools::Level>(i));
-                tools_dirty_ = true;
-            });
+            Glib::signal_idle().connect_once([this, i] { choose_level(static_cast<access_tools::Level>(i)); });
         });
         level_rows_[i] = row;
         level_checks_[i] = check;
@@ -229,7 +243,15 @@ void MainWindow::build_access() {
         internet_toggles_[i] = toggle;
         segments->append(*toggle);
     }
-    body->append(*setting_line("Internet", *segments));
+    // While Full access is on, the choices give way to "Allowed by Full access".
+    internet_segments_ = segments;
+    auto* internet_control = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
+    internet_full_.set_text(access_tools::kFullInternet);
+    internet_full_.add_css_class("level-detail");
+    internet_full_.set_visible(false);
+    internet_control->append(*segments);
+    internet_control->append(internet_full_);
+    body->append(*setting_line("Internet", *internet_control));
 
     // Review changes when done (on: the result card offers Review; off: kept automatically, still undoable).
     review_switch_.set_tooltip_text("On: the result card offers Review. Off: changes are kept automatically, and every run can still be undone.");
@@ -286,10 +308,18 @@ void MainWindow::refresh_access() {
     const std::string name = access_tools::choice(level).name;
     access_label_.set_text(name);
     gtk_accessible_update_property(GTK_ACCESSIBLE(access_button_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, ("Access: " + name).c_str(), -1);
+    // Full access: an amber chip with a shield (docs/design/access.md, board A).
+    const bool full = level == access_tools::Level::Full;
+    access_icon_.set_from_icon_name(full ? "security-high-symbolic" : "document-edit-symbolic");
+    if (full) access_button_.add_css_class("access-full");
+    else access_button_.remove_css_class("access-full");
+    commands_pill_.set_visible(session != nullptr && access_tools::commands_allowed(session->id));
+    if (internet_segments_) internet_segments_->set_visible(!full);
+    internet_full_.set_visible(full);
     if (!session) return;
     access_updating_ = true;
     const int net = access_tools::internet_index(*session, home);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < access_tools::kLevels; i++) {
         level_checks_[i]->set_opacity(i == static_cast<int>(level) ? 1.0 : 0.0);
         if (i == static_cast<int>(level)) level_rows_[i]->add_css_class("level-current");
         else level_rows_[i]->remove_css_class("level-current");
@@ -303,8 +333,63 @@ void MainWindow::refresh_access() {
 void MainWindow::next_level() {
     const Session* session = controller_.session();
     if (!session || controller_.running) return;
-    controller_.set_level(access_tools::next(access_tools::level_of(*session)));
-    tools_dirty_ = true;
+    choose_level(access_tools::next(access_tools::level_of(*session)));
+}
+
+void MainWindow::choose_level(access_tools::Level level) {
+    const Session* session = controller_.session();
+    if (!session || controller_.running) return;
+    const fs::path home = controller_.home();
+    if (level != access_tools::Level::Full || access_tools::level_of(*session) == access_tools::Level::Full || access_tools::full_access_confirmed(home)) {
+        controller_.set_level(level);
+        tools_dirty_ = true;
+        return;
+    }
+    // The first time on this computer Mason warns (docs/design/access.md): Cancel keeps the level as it was.
+    std::string body = access_tools::kFullBody;
+    body += "\n";
+    for (const char* bullet : access_tools::full_bullets()) body += std::string("\n• ") + bullet;
+    struct Asked {
+        MainWindow* window;
+        fs::path home;
+    };
+    auto* asked = new Asked{this, home};
+    auto respond = +[](GObject*, const char* response, gpointer data) {
+        auto* from = static_cast<Asked*>(data);
+        if (std::string(response) != "turn-on") return;
+        try {
+            access_tools::confirm_full_access(from->home);
+        } catch (const std::exception&) {
+        }
+        MainWindow* window = from->window;
+        Glib::signal_idle().connect_once([window] {
+            window->controller_.set_level(access_tools::Level::Full);
+            window->tools_dirty_ = true;
+        });
+    };
+    auto release = +[](gpointer data, GClosure*) { delete static_cast<Asked*>(data); };
+#if ADW_CHECK_VERSION(1, 5, 0)
+    AdwDialog* dialog = adw_alert_dialog_new(access_tools::kFullTitle, body.c_str());
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "cancel", "Cancel");
+    adw_alert_dialog_add_response(ADW_ALERT_DIALOG(dialog), "turn-on", access_tools::kFullConfirm);
+    adw_alert_dialog_set_response_appearance(ADW_ALERT_DIALOG(dialog), "turn-on", ADW_RESPONSE_SUGGESTED);
+    adw_alert_dialog_set_default_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    adw_alert_dialog_set_close_response(ADW_ALERT_DIALOG(dialog), "cancel");
+    gtk_widget_add_css_class(GTK_WIDGET(dialog), "full-access-dialog");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), asked, release, GConnectFlags(0));
+    adw_dialog_present(dialog, GTK_WIDGET(access_button_.gobj()));
+#else
+    GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(access_button_.gobj()));
+    GtkWidget* dialog = adw_message_dialog_new(root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : nullptr, access_tools::kFullTitle, body.c_str());
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "cancel", "Cancel");
+    adw_message_dialog_add_response(ADW_MESSAGE_DIALOG(dialog), "turn-on", access_tools::kFullConfirm);
+    adw_message_dialog_set_response_appearance(ADW_MESSAGE_DIALOG(dialog), "turn-on", ADW_RESPONSE_SUGGESTED);
+    adw_message_dialog_set_default_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    adw_message_dialog_set_close_response(ADW_MESSAGE_DIALOG(dialog), "cancel");
+    gtk_widget_add_css_class(dialog, "full-access-dialog");
+    g_signal_connect_data(dialog, "response", G_CALLBACK(respond), asked, release, GConnectFlags(0));
+    gtk_window_present(GTK_WINDOW(dialog));
+#endif
 }
 
 void MainWindow::update_access_hint() {

@@ -358,13 +358,20 @@ private:
     Gtk::TextView draft_;
     // ---- Access and Tools (access_tools.cpp): the request box's two chips, and the Add tools dialog ----
     /// The access chip (docs/design/access.md): pencil, the level's name, chevron. Its menu: WHAT MASON MAY DO with the
-    /// four levels, then Internet, "Review changes when done", "Also commit after each run" and More access settings….
+    /// five levels, then Internet, "Review changes when done", "Also commit after each run" and More access settings….
+    /// At Full access the chip is amber with a shield icon.
     Gtk::MenuButton access_button_;
     Gtk::Popover access_popover_;
     Gtk::Label access_label_;
-    std::array<Gtk::Button*, 4> level_rows_{};
-    std::array<Gtk::Image*, 4> level_checks_{};
+    Gtk::Image access_icon_;
+    std::array<Gtk::Button*, access_tools::kLevels> level_rows_{};
+    std::array<Gtk::Image*, access_tools::kLevels> level_checks_{};
     std::array<Gtk::ToggleButton*, 3> internet_toggles_{};
+    /// The Internet line's choices, and the words that replace them while Full access is on.
+    Gtk::Box* internet_segments_ = nullptr;
+    Gtk::Label internet_full_;
+    /// "Commands allowed ✕" after the chip while "Allow all commands this session" is on; ✕ asks again.
+    Gtk::Box commands_pill_{Gtk::Orientation::HORIZONTAL, 4};
     Gtk::Switch review_switch_, commit_switch_;
     Gtk::Revealer access_more_;
     /// "Shift+Tab to switch", at the right of the request box's row: shown when wanted and the row is wide enough.
@@ -378,6 +385,8 @@ private:
     void refresh_access();
     /// Shift+Tab in the request box: the next level.
     void next_level();
+    /// Sets a level from the menu or Shift+Tab; Full access warns first, once per computer (docs/design/access.md).
+    void choose_level(access_tools::Level level);
     // ---- the answers panel (asks_panel.cpp, docs/design/asks.md §1 and §2) ----
     /// On top of the message box while the session waits on an ask with answers: the pose, the title and ✕, one row
     /// per answer, and "Or answer in your own words…". Picking sends the answer as the user's next message.

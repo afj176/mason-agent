@@ -107,8 +107,11 @@ public enum Steps {
     public static func row(_ scene: ActivityScene, _ activities: [Activity], changes: [FileChange]) -> StepRow {
         let calls = scene.indices.filter { $0 < activities.count }.map { activities[$0] }
         let failed = ActivityScenes.failed(scene, activities)
+        // "Allowed by Full access" or "Allowed for this session" where Mason answered the step's ask itself.
+        let allowed = calls.compactMap(\.allowedBy).last
         func make(_ glyph: String, _ label: String, _ detail: String, _ figure: String, added: Bool = false) -> StepRow {
-            StepRow(kind: scene.kind, first: scene.first, count: scene.count, glyph: glyph, label: label, detail: detail, figure: figure, figureIsAdded: added, failed: failed)
+            let shown = allowed.map { detail.isEmpty ? $0 : detail + " · " + $0 } ?? detail
+            return StepRow(kind: scene.kind, first: scene.first, count: scene.count, glyph: glyph, label: label, detail: shown, figure: figure, figureIsAdded: added, failed: failed)
         }
         switch scene.kind {
         case .read:

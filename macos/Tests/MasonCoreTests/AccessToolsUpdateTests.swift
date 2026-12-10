@@ -49,11 +49,11 @@ final class AccessToolsUpdateTests: XCTestCase {
         let shown = Access.command("", session: &current, home: home)
         XCTAssertEqual(shown.split(separator: "\n").map(String.init), [
             "Auto · All ask",
-            "  Level     ○ plan   ○ ask   ○ edits   ● auto",
+            "  Level     ○ plan   ○ ask   ○ edits   ● auto   ○ full",
             "  Internet  ○ off    ○ web asks   ● all ask",
             "  Shell     " + Shell.path,
             "  Review changes when done: on · Also commit after each run: off",
-            "/access plan|ask|edits|auto · /access internet off|web|all",
+            "/access plan|ask|edits|auto|full · /access internet off|web|all",
         ])
         // Plan turns ask-only on and leaves the permission as it was.
         _ = Access.command("plan", session: &current, home: home)
@@ -103,14 +103,15 @@ final class AccessToolsUpdateTests: XCTestCase {
     // MARK: access levels (docs/design/access.md)
 
     func testAccessLevelsMapOntoAskOnlyAndThePermission() throws {
-        XCTAssertEqual(AccessLevel.allCases.map(\.name), ["Plan", "Ask before changes", "Edit files", "Auto"])
+        XCTAssertEqual(AccessLevel.allCases.map(\.name), ["Plan", "Ask before changes", "Edit files", "Auto", "Full access"])
         XCTAssertEqual(AccessLevel.allCases.map(\.detail), [
             "Reads and answers. Changes nothing, runs nothing.",
             "You OK each edit and each command.",
             "Edits land; asks before running commands.",
             "Edits and runs commands in a sandbox limited to this project.",
+            "Edits, runs any command and opens any site without asking.",
         ])
-        XCTAssertEqual(AccessLevel.allCases.map(\.word), ["plan", "ask", "edits", "auto"])
+        XCTAssertEqual(AccessLevel.allCases.map(\.word), ["plan", "ask", "edits", "auto", "full"])
         XCTAssertEqual(AccessLevel.menuTitle.uppercased(), "WHAT MASON MAY DO")
         XCTAssertEqual(AccessLevel.switchHint, "Shift+Tab to switch")
         XCTAssertEqual(AccessLevel.moreSettings, "More access settings…")
@@ -160,13 +161,14 @@ final class AccessToolsUpdateTests: XCTestCase {
         XCTAssertEqual(current.permission, .workspaceEdits)
         XCTAssertFalse(current.askOnly)
 
-        // Shift+Tab goes round the four.
+        // Shift+Tab goes round the five.
         XCTAssertEqual(AccessLevel.plan.next, .ask)
         XCTAssertEqual(AccessLevel.ask.next, .edits)
         XCTAssertEqual(AccessLevel.edits.next, .auto)
-        XCTAssertEqual(AccessLevel.auto.next, .plan)
+        XCTAssertEqual(AccessLevel.auto.next, .full)
+        XCTAssertEqual(AccessLevel.full.next, .plan)
         var cycled = Session(workspace: folder.path)
-        for expected in [AccessLevel.edits, .auto, .plan, .ask] {
+        for expected in [AccessLevel.edits, .auto, .full, .plan, .ask] {
             AccessLevel.apply(AccessLevel.of(cycled).next, to: &cycled)
             XCTAssertEqual(AccessLevel.of(cycled), expected)
         }

@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 
 namespace Mason.Code;
 
-public enum CodePermission { ReadOnly, ReviewEdits, WorkspaceEdits, Auto }
+public enum CodePermission { ReadOnly, ReviewEdits, WorkspaceEdits, Auto, FullAccess }
 public sealed record CodeMessage(string Role, string Content)
 {
     [JsonIgnore] public IReadOnlySet<string>? AvailableTools { get; init; }

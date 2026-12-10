@@ -37,9 +37,10 @@ internal sealed partial class Interactive
 
     public const string Usage = """
         mason [--workspace PATH] [--resume [SESSION]] [--endpoint LOOPBACK --model ID]
-              [--plan | --review | --edits | --auto]
+              [--plan | --review | --edits | --auto | --full-access]
           Opens the coding agent in the current folder (or --workspace). Without --endpoint and --model it
           uses the connections saved by Mason Agent. New sessions ask before each edit and command (--review).
+          --full-access never asks before edits, commands or sites (saved deny rules still apply).
         mason chat [--resume] [--endpoint LOOPBACK --model ID]
           Chat with a model, with web, skills and MCP tools. Shares its conversations with Mason Agent's Chat;
           --resume continues the latest one.
@@ -59,12 +60,12 @@ internal sealed partial class Interactive
         {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Unexpected argument: " + args[i]);
             var name = args[i][2..];
-            if (name is "auto" or "edits" or "review" or "read-only" or "plan") { flags.Add(name == "plan" ? "read-only" : name); continue; }
+            if (name is "auto" or "edits" or "review" or "read-only" or "plan" or "full-access") { flags.Add(name == "plan" ? "read-only" : name); continue; }
             if (name == "resume" && (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))) { values["resume"] = ""; continue; }
             if (name is not ("workspace" or "endpoint" or "model" or "resume") || i + 1 >= args.Length || !values.TryAdd(name, args[++i]))
                 throw new ArgumentException("Unknown or repeated option --" + name + ". Run mason --help.");
         }
-        if (flags.Count > 1) throw new ArgumentException("Choose one of --plan, --review, --edits or --auto.");
+        if (flags.Count > 1) throw new ArgumentException("Choose one of --plan, --review, --edits, --auto or --full-access.");
         if (values.ContainsKey("endpoint") != values.ContainsKey("model")) throw new ArgumentException("Use --endpoint and --model together.");
 
         var scope = new CodeWorkspace(values.GetValueOrDefault("workspace") ?? Environment.CurrentDirectory);
@@ -83,7 +84,7 @@ internal sealed partial class Interactive
         else session = Fresh(store, scope.Root);
 
         var app = new Interactive(host, scope, store, session);
-        if (flags.Count == 1) app.SetPermission(flags.Single() switch { "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
+        if (flags.Count == 1) app.SetPermission(flags.Single() switch { "full-access" => CodePermission.FullAccess, "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
         if (values.TryGetValue("endpoint", out var endpoint))
             app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
         try { return await app.Loop(resumed); }
@@ -582,6 +583,35 @@ internal sealed partial class Interactive
             Term.Line(picked == '\0' ? "cancelled" : choices[index]);
             return CodeApprovalChoices.Choose(request, index, choices.Length);
         }
+        // access.md board C: a command offers once, all commands this session, always, no.
+        if (CodeSessionAllows.IsCommand(request))
+        {
+            while (true)
+            {
+                Term.Line("  " + Term.Paint(Term.Accent, "1") + " Yes   " + Term.Paint(Term.Accent, "2") + " Yes, all commands this session   " +
+                          Term.Paint(Term.Accent, "3") + " Always allow \"" + CodeApprovalRules.Suggest(request.Tool, request.RuleSubject) + "\" in this project   " + Term.Paint(Term.Accent, "4") + " No");
+                Term.Write("  › ");
+                char pick = Choose("1234yan\x1b", cancellation);
+                if (pick is '\0') { Term.Line("cancelled"); return false; }
+                if (pick is '4' or 'n' or '\x1b') { Term.Line(Term.Paint(Term.Yellow, "declined")); return false; }
+                if (pick is '1' or 'y') { Term.Line(Term.Paint(Term.Green, "allowed once")); return true; }
+                if (pick == '2')
+                {
+                    CodeSessionAllows.AllowCommands(session.Id);
+                    Term.Line(Term.Paint(Term.Green, "allowed"));
+                    Term.Line(Term.Paint(Term.Dim, "  " + CodeSessionAllows.Pill + " this session · /access ask-commands to undo"));
+                    return true;
+                }
+                Term.Line("always");
+                string prefix = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject);
+                Term.Write($"  Allow {tool} when it starts with [{Term.Paint(Term.Cyan, prefix)}] (Enter keeps it, a single - cancels): ");
+                string? typed = Console.ReadLine();
+                if (typed?.Trim() == "-") continue;
+                string subject = string.IsNullOrWhiteSpace(typed) ? prefix : typed.Trim();
+                try { CodeApprovalRules.Add(host, scope.Root, new(request.Tool, subject, true, DateTimeOffset.UtcNow)); Term.Line(Term.Paint(Term.Green, "  Saved: always allow " + tool + " · " + subject)); return true; }
+                catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  " + e.Message)); }
+            }
+        }
         while (true)
         {
             Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} always for this project…   {Term.Paint(Term.Accent, "n")} decline  › ");
@@ -653,13 +683,14 @@ internal sealed partial class Interactive
                 if (rest.Length == 0) { Term.Line("  " + ModeName() + Term.Paint(Term.Dim, "  ·  /access plan | ask | edits | auto")); return true; }
                 var permission = rest.ToLowerInvariant() switch
                 {
-                    "read" or "read-only" or "readonly" => CodePermission.ReadOnly, "review" => CodePermission.ReviewEdits, "edits" or "workspace" => CodePermission.WorkspaceEdits, "auto" => CodePermission.Auto,
+                    "read" or "read-only" or "readonly" => CodePermission.ReadOnly, "review" => CodePermission.ReviewEdits, "edits" or "workspace" => CodePermission.WorkspaceEdits, "auto" => CodePermission.Auto, "full" or "full-access" => CodePermission.FullAccess,
                     _ => throw new ArgumentException("Use /access plan, ask, edits or auto.")
                 };
+                if (permission == CodePermission.FullAccess && !ConfirmFullAccess()) return true;
                 SetPermission(permission);
                 // The old /permission words set the same levels as /access and answer with the level's own words.
                 Term.Line(Term.Paint(Term.Dim, "  " + ModeName() + ": " + CodeAccess.Level(session).Detail));
-                if (permission == CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) Term.Line(Term.Paint(Term.Yellow, "  " + reason));
+                if (permission >= CodePermission.Auto && CodeShells.Unavailable(session) is { } reason) Term.Line(Term.Paint(Term.Yellow, "  " + reason));
                 return true;
             case "/status": Status(); return true;
             case "/theme":

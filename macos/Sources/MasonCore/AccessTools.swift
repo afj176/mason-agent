@@ -1,6 +1,6 @@
 import Foundation
 
-/// What Mason may do in a session (docs/design/access.md): one of four levels, shown by the request box's access chip
+/// What Mason may do in a session (docs/design/access.md): one of five levels, shown by the request box's access chip
 /// and by /access. A level is the session's ask-only switch and permission; nothing new is stored.
 ///
 /// | Level | ask-only | Permission |
@@ -9,10 +9,11 @@ import Foundation
 /// | Ask before changes | off | review edits |
 /// | Edit files | off | workspace edits |
 /// | Auto | off | auto |
+/// | Full access | off | full access |
 ///
 /// A session with ask-only off but the read-only permission shows as Plan.
 public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
-    case plan, ask, edits, auto
+    case plan, ask, edits, auto, full
 
     public var name: String {
         switch self {
@@ -20,6 +21,7 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         case .ask: return "Ask before changes"
         case .edits: return "Edit files"
         case .auto: return "Auto"
+        case .full: return "Full access"
         }
     }
 
@@ -29,10 +31,11 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         case .ask: return "You OK each edit and each command."
         case .edits: return "Edits land; asks before running commands."
         case .auto: return "Edits and runs commands in a sandbox limited to this project."
+        case .full: return "Edits, runs any command and opens any site without asking."
         }
     }
 
-    /// The word /access takes: plan, ask, edits or auto.
+    /// The word /access takes: plan, ask, edits, auto or full.
     public var word: String { rawValue }
 
     /// The permission the level stores; Plan leaves the stored permission as it is.
@@ -42,6 +45,7 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         case .ask: return .reviewEdits
         case .edits: return .workspaceEdits
         case .auto: return .auto
+        case .full: return .fullAccess
         }
     }
 
@@ -56,18 +60,20 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         case .reviewEdits: return .ask
         case .workspaceEdits: return .edits
         case .auto: return .auto
+        case .fullAccess: return .full
         }
     }
 
     /// Puts the level on a session: Plan turns ask-only on and keeps the permission; the others turn it off and set
-    /// their permission.
+    /// their permission. Picking Plan also turns "Allow all commands this session" off.
     public static func apply(_ level: AccessLevel, to session: inout Session) {
+        if level == .plan { SessionAllow.clear(session.id) }
         guard let permission = level.permission else { session.askOnly = true; return }
         session.askOnly = false
         session.permission = permission
     }
 
-    /// The level Shift+Tab moves to: Plan, Ask before changes, Edit files, Auto, then Plan again.
+    /// The level Shift+Tab moves to: Plan, Ask before changes, Edit files, Auto, Full access, then Plan again.
     public var next: AccessLevel {
         let all = AccessLevel.allCases
         return all[(all.firstIndex(of: self)! + 1) % all.count]
@@ -85,7 +91,7 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
     public static func promptLine(_ session: Session) -> String {
         let level = of(session)
         return "Access level: \(level.name). \(level.detail) The user sets it with the access chip under the message box "
-            + "(Plan, Ask before changes, Edit files, Auto; Shift+Tab switches), or /access in the terminal. You cannot change it. "
+            + "(Plan, Ask before changes, Edit files, Auto, Full access; Shift+Tab switches), or /access in the terminal. You cannot change it. "
             + (level == .plan ? "Plan doesn't change files or run commands. If the request needs changes, call request_access with the reason."
                : "If the request needs more access than this level allows, say which level it needs and ask the user to pick it from the access chip.")
     }
@@ -99,12 +105,59 @@ public enum AccessLevel: String, CaseIterable, Equatable, Sendable {
         what + " needs an access level that can change files: Ask before changes, Edit files or Auto."
     }
 
+    /// The first time Full access is picked on a computer, Mason warns once (board A). Confirming saves
+    /// `full-access-confirmed` in the settings folder; a CLI flag (`--full-access`) is its own consent.
+    public static let fullWarningTitle = "Give Mason full access?"
+    public static let fullWarningText = "For the rest of this session Mason will run any command and open any site without asking. Commands run as you, with your files and internet."
+    public static let fullWarningBullets = [
+        "Your \u{201C}Always deny\u{201D} rules still block what they name.",
+        "Every change can still be undone from the result card.",
+        "Pick another level any time to start asking again.",
+    ]
+    public static let fullWarningCancel = "Cancel"
+    public static let fullWarningConfirm = "Turn on full access"
+    static func fullConfirmedFile(_ home: URL) -> URL { home.appendingPathComponent("full-access-confirmed") }
+    /// Whether the warning was already confirmed on this computer.
+    public static func fullAccessConfirmed(home: URL = DataHome.url) -> Bool { FileManager.default.fileExists(atPath: fullConfirmedFile(home).path) }
+    /// Remembers that the warning was confirmed, so it is not shown again on this computer.
+    public static func confirmFullAccess(home: URL = DataHome.url) {
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try? Data(ISO8601DateFormatter().string(from: Date()).utf8).write(to: fullConfirmedFile(home), options: .atomic)
+    }
+
+    /// Step notes for calls answered without asking (board A and B).
+    public static let allowedByFull = "Allowed by Full access"
+
     /// The menu's group label, shown in capitals.
     public static let menuTitle = "What Mason may do"
     /// The hint at the right of the request box's control row.
     public static let switchHint = "Shift+Tab to switch"
     /// The quiet link at the foot of the menu to the shell and other access settings.
     public static let moreSettings = "More access settings…"
+}
+
+/// "Allow all commands this session" (docs/design/access.md, board B): a per-session switch kept in memory only.
+/// While it is on, command asks are answered yes; saved deny rules still refuse. Nothing is written, so closing the
+/// app or the CLI clears it, and background runs (their own process and session) never inherit it.
+public enum SessionAllow {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sessions = Set<UUID>()
+
+    /// The asks it answers: the ones that run a command.
+    public static let commandTools: Set<String> = ["run_shell", "run_command", "run_workflow", "start_job", "start_terminal"]
+    public static func isCommand(_ tool: String) -> Bool { commandTools.contains(tool) }
+
+    private static func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
+    public static func commands(_ session: UUID) -> Bool { locked { sessions.contains(session) } }
+    public static func allowCommands(_ session: UUID) { _ = locked { sessions.insert(session) } }
+    public static func clear(_ session: UUID) { _ = locked { sessions.remove(session) } }
+
+    /// The command ask's second button, the CLI's second choice, the pill and the step note.
+    public static let button = "Allow all commands this session"
+    public static let cliChoice = "Yes, all commands this session"
+    public static let pill = "Commands allowed"
+    public static let pillClear = "Ask before commands again"
+    public static let note = "Allowed for this session"
 }
 
 /// What Mason can touch in a session: the level (the session's ask-only switch and permission) and the Internet choice
@@ -144,8 +197,11 @@ public enum Access {
 
     /// The level and the Internet choice, as /access and the status line name them: `Ask before changes · Internet asks`.
     public static func label(_ session: Session, home: URL = DataHome.url) -> String {
-        level(session).name + " · " + internet(session, home: home).short
+        level(session).name + " · " + (level(session) == .full ? fullInternet : internet(session, home: home).short)
     }
+
+    /// The Internet line while Full access is on: commands and the web need no asking.
+    public static let fullInternet = "Allowed by Full access"
 
     /// Sets the level (see AccessLevel.apply).
     public static func setLevel(_ level: AccessLevel, session: inout Session) {
@@ -173,21 +229,24 @@ public enum Access {
     /// What /access prints: the level first, then each choice.
     public static func render(_ session: Session, home: URL = DataHome.url) -> String {
         let current = level(session), net = internet(session, home: home)
-        return [
+        return ([
             label(session, home: home),
             "  Level     " + row(AccessLevel.allCases.map { ($0.word, $0 == current) }),
-            "  Internet  " + row(internets.map { ($0.printed, $0 == net) }),
+            "  Internet  " + (current == .full ? fullInternet : row(internets.map { ($0.printed, $0 == net) })),
             "  Shell     " + Shell.path,
             "  " + ChangesMode.switchTitle + ": " + (session.reviewsWhenDone(ChangesDefaults.load(home: home)) ? "on" : "off")
                 + " · " + ChangesMode.commitTitle + ": " + (session.commitAfterRun == true ? "on" : "off"),
-            "/access plan|ask|edits|auto · /access internet off|web|all",
-        ].joined(separator: "\n")
+        ] + (SessionAllow.commands(session.id) ? ["  " + SessionAllow.pill + " · /access ask-commands asks again"] : []) + [
+            "/access plan|ask|edits|auto|full · /access internet off|web|all",
+        ]).joined(separator: "\n")
     }
 
     public enum Request: Equatable {
         case show
         case level(AccessLevel)
         case internet(String)
+        /// `/access ask-commands`: turns "Allow all commands this session" off.
+        case askCommands
         case usage
     }
 
@@ -195,6 +254,7 @@ public enum Access {
     public static func parse(_ rest: String) -> Request {
         let words = rest.lowercased().split(separator: " ").map(String.init)
         guard let first = words.first else { return .show }
+        if words == ["ask-commands"] { return .askCommands }
         if first == "internet" {
             guard words.count == 2, let found = internets.first(where: { $0.word == words[1] }) else { return words.count == 1 ? .show : .usage }
             return .internet(found.mode)
@@ -206,6 +266,8 @@ public enum Access {
     public static let usage = """
         /access                         What Mason may do in this session
         /access plan|ask|edits|auto     Plan, ask before changes, edit files, or Auto in the sandbox
+        /access full                    Full access: runs any command and opens any site without asking
+        /access ask-commands            Ask before commands again after "all commands this session"
         /access internet off|web|all    Internet: off, web tools ask, or web tools and commands ask
         """
 
@@ -215,6 +277,7 @@ public enum Access {
         case .show: break
         case .level(let level): setLevel(level, session: &session)
         case .internet(let mode): setInternet(mode, session: &session, home: home)
+        case .askCommands: SessionAllow.clear(session.id)
         case .usage: return usage
         }
         return render(session, home: home)
@@ -290,6 +353,7 @@ public enum ToolRows {
                 switch change {
                 case .readOnly: detail = "Off in Plan"; locked = true
                 case .auto: detail = "Runs in the sandbox"
+                case .fullAccess: detail = "Runs without asking"
                 default: detail = "Asks before each run"
                 }
             case "web":
