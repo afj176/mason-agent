@@ -70,6 +70,14 @@ static class ShellSandboxChecks
             var ms = watch.ElapsedMilliseconds;
             bool clean = !new[] { "a.txt", "b.txt", "c.txt", "d", "e" }.Any(n => Path.Exists(Path.Combine(project, n)));
             bool insideOk = inside.ExitCode == 0 && clean && (shell.Name != "Git Bash" || inside.Output.Contains("change"));
+            if (!insideOk && shell.Name == "PowerShell 7")
+            {
+                // What the failure depends on: the logon session (a service runs in session 0) and PowerShell's threading model.
+                async Task<string> Try(params string[] arguments) { try { var r = await CodeCommand.Run(shell.Executable, arguments, project, default, project); return r.ExitCode + " " + Clip(r.Output); } catch (Exception e) { return e.GetType().Name + " " + e.Message; } }
+                Console.WriteLine($"NOTE PowerShell 7 in Auto: session {System.Diagnostics.Process.GetCurrentProcess().SessionId}, interactive {Environment.UserInteractive}, elevated owner {System.Security.Principal.WindowsIdentity.GetCurrent().Owner}");
+                Console.WriteLine("NOTE PowerShell 7 -MTA: " + await Try("-NoLogo", "-NoProfile", "-NonInteractive", "-MTA", "-Command", "echo mta-ok"));
+                Console.WriteLine("NOTE PowerShell 7 -Version: " + await Try("-Version"));
+            }
             check(insideOk, $"{shell.Name} creates, edits, copies, renames, moves, lists and deletes inside the Auto project" + (shell.Name == "Git Bash" ? ", and git status and commit work" : "") + ": " + Clip(inside.Output));
             var sentinel = Path.Combine(outside, shell.Name.Replace(' ', '-') + "-sentinel.txt"); File.WriteAllText(sentinel, "outside");
             var made = Path.Combine(outside, shell.Name.Replace(' ', '-') + "-made.txt");
