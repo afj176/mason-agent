@@ -235,7 +235,7 @@ internal sealed partial class Interactive
         "/task show ID             What a task has done, and the approval it is waiting on\n" +
         "/task allow ID            Allow what the task is waiting on (deny: /task deny ID)\n" +
         "/task cancel ID           Stop a task\n" +
-        "A task started in Auto edits files and runs sandboxed commands without asking. Otherwise each edit and command waits for /task allow.";
+        "A task started in Auto edits files without asking; a command waits for /task allow unless a saved rule allows it. Otherwise each edit and command waits for /task allow.";
 
     static string Short(Guid id) => id.ToString("N")[..8];
 
@@ -311,7 +311,7 @@ internal sealed partial class Interactive
         }
         if (verb is "allow" or "deny")
         {
-            // /task allow ID [CHOICE]: the sandbox question's choice by number.
+            // /task allow ID [CHOICE]: a question's choice by number.
             var parts = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             string? choice = parts.Length == 2 ? parts[1] : null;
             if (parts.Length > 0) argument = parts[0];

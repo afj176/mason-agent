@@ -191,7 +191,10 @@ public static class CodeContext
             return messages;
         }
         CodeContextUsage? before = FitsWire(messages) ? await context.Measure(messages, false, ct) : null;
-        if (before != null) { session.PromptTokens = before.Prompt; session.ContextTokens = before.Context; }
+        // small-model-harness.md §6: the reading shows the last prompt that fit, never more than the window; a prompt
+        // that does not fit is about to be compacted, and the reading moves when that finishes.
+        if (before != null && before.Prompt <= before.Context) { session.PromptTokens = before.Prompt; session.ContextTokens = before.Context; }
+        else if (before != null) session.ContextTokens = before.Context;
         bool needs = force || before == null || !Fits(before) || (long)before.Prompt * 100 >= (long)before.Context * TriggerPercent;
         if (!needs) return messages;
         if (!force && !session.AutomaticCompaction)

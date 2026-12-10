@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
+using Mason.Code;
 
 namespace Mason;
 
@@ -18,6 +19,51 @@ public sealed partial class MainWindow
 {
     enum ChipState { Idle, Loading, WarmingUp, Ready, Failed }
     bool modelReadyShown = true;
+    /// <summary>The Models page found or forgot model files: the "Load …" button above a message box may now know its file.</summary>
+    event Action? ModelLibraryChanged;
+
+    /// <summary>small-model-harness.md §7: whether <paramref name="profile"/> can answer now, and for a stopped model Mason
+    /// runs, the library file to load it from (the same file always has the same connection id).</summary>
+    (CodeModelGate Gate, LocalModel? Model) ModelGateFor(AiEndpointProfile? profile)
+    {
+        bool running = profile != null && modelServing.Running.Any(s => s.Owner.IsRunning && s.Profile.Id == profile.Id);
+        var gate = CodeModelGates.Of(profile != null, profile?.ManagedCapability != null, running, modelServing.Starting != null);
+        LocalModel? model = null;
+        if (gate == CodeModelGate.Stopped)
+            try { model = libraryModels?.Invoke().FirstOrDefault(m => ModelServing.ProfileId(m) == profile!.Id); }
+            catch (Exception e) when (e is IOException or ArgumentException or NotSupportedException) { }
+        return (gate, model);
+    }
+
+    /// <summary>The line above a message box while nothing can answer: "No model is running." with Load and Open Models,
+    /// or "Choose a model to start." with Open Models. <c>Show</c> hides it when the gate allows sending.</summary>
+    (Border Box, Action<CodeModelGate, LocalModel?> Show) ModelGateLine()
+    {
+        var text = new TextBlock { Style = Token("MasonCaptionSecondary"), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        LocalModel? shown = null;
+        var load = Button("", async (_, _) =>
+        {
+            if (shown is { } model && startLibraryModel != null) await startLibraryModel(model);
+            else Navigate("Models");
+        }, true);
+        var open = Button(CodeModelWords.OpenModels, (_, _) => Navigate("Models"));
+        open.Style = Token("MasonToolButton");
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        row.Children.Add(text); Grid.SetColumn(load, 1); row.Children.Add(load); Grid.SetColumn(open, 2); row.Children.Add(open);
+        var box = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
+        box.Child = row;
+        return (box, (gate, model) =>
+        {
+            shown = model;
+            box.Visibility = CodeModelGates.CanSend(gate) ? Visibility.Collapsed : Visibility.Visible;
+            text.Text = gate == CodeModelGate.None ? CodeModelWords.ChooseToStart : CodeModelWords.NotRunning;
+            load.Visibility = model != null ? Visibility.Visible : Visibility.Collapsed;
+            if (model != null) { load.Content = CodeModelWords.Load(ModelLibraryCard.FriendlyName(model.Name)); AutomationProperties.SetName(load, CodeModelWords.Load(model.Name)); }
+            // With nothing to load here, Open Models is the way forward, so it takes the accent.
+            open.Style = Token(model != null ? "MasonToolButton" : "AccentButtonStyle");
+        });
+    }
     LlamaNotice? llamaNotice;
     // Filled by the Models page: install the newest llama.cpp for the build in use (asking to reload a running model
     // when askReload) and report whether it worked.

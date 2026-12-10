@@ -98,6 +98,24 @@ fs::path create(const Workspace& workspace, const std::string& name, bool comman
 
 }  // namespace customization
 
+// ---- tool results sized to the window --------------------------------------------------------------------------
+
+/// docs/design/small-model-harness.md §2: what the model gets back from one tool is about a tenth of its window,
+/// between 4,000 and 30,000 characters, keeping the start and the end. The activity and the UI keep the full text.
+/// The same rule and words as Windows (CodeResultBudget).
+namespace result_budget {
+constexpr int kDefaultWindow = 32 * 1024;
+constexpr size_t kMinCharacters = 4000, kMaxCharacters = 30000;
+/// The cap in characters for a window of `window` tokens (32K when it is 0 or unknown): tokens × 4 × 0.1.
+size_t characters(int window);
+/// The model's copy of a tool result: anything longer than the cap keeps its start (two thirds) and end (a third), cut
+/// at line breaks when one is near, with "[N characters left out of the middle to fit the model's context. …]" saying
+/// how to get the rest for this tool.
+std::string fit(const std::string& tool, const std::string& text, int window);
+/// How to get what was left out, for one tool.
+std::string how_to_get_more(const std::string& tool);
+}  // namespace result_budget
+
 // ---- compaction ------------------------------------------------------------------------------------------------
 
 /// Replaces the older part of a conversation with a summary the model writes, so a long session keeps fitting in the
@@ -125,6 +143,13 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
 /// When summarizing failed twice: archives the oldest messages without a summary, keeping the newest that fit in
 /// about half the context (at least the last `keep`), with a note saying so. Returns false when nothing was archived.
 bool keep_newest(Session& session, int window, size_t keep);
+/// small-model-harness.md §6: a compaction is one muted line in the thread, not a "Mason caught" entry.
+constexpr const char* kLineLabel = "Context compacted";
+/// "Context compacted · 26K → 14K" (before → after tokens, as Windows writes them), or the label alone when either
+/// is unknown.
+std::string line(int before, int after);
+/// About how many tokens the messages take: four characters a token, as the prompt the model is sent next.
+int estimate_tokens(const std::vector<ChatMessage>& messages);
 /// The note the kept messages start with after keep_newest.
 constexpr const char* kKeptNewest = "Earlier steps of this conversation were archived without a summary, because summarizing them failed. Read files again if you need them.";
 

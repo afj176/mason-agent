@@ -50,8 +50,28 @@ static class GapFeatureChecks
         Check(CodeApprovalRules.Match(rules, "run_command", "npm test -- --watch=false")?.Allow == true, "an allow rule matches commands by prefix");
         Check(CodeApprovalRules.Match(rules, "run_command", "npm test --update")?.Allow == false, "a deny rule wins over an allow rule");
         Check(CodeApprovalRules.Match(rules, "run_command", "npm install") == null && CodeApprovalRules.Match(rules, "edit_file", "npm test") == null, "other commands and tools still ask");
-        Check(CodeApprovalRules.Suggest("run_command", "\"C:\\Program Files\\nodejs\\npm.cmd\" test --watch") == "\"C:\\Program Files\\nodejs\\npm.cmd\" test"
-            && CodeApprovalRules.Suggest("edit_file", "src/app/main.ts") == "src/app/", "always-allow suggestions keep the program and first argument, or the folder");
+        Check(CodeApprovalRules.Suggest("run_command", "\"C:\\Program Files\\nodejs\\npm.cmd\" test --watch") == "npm test"
+            && CodeApprovalRules.Suggest("edit_file", "src/app/main.ts") == "src/app/", "always-allow suggestions keep the program name and first argument, or the folder");
+        // small-model-harness.md §3: chained commands are checked part by part; a cd is not a rule.
+        var chained = new List<CodeApprovalRule> { new("run_shell", "dotnet build", true, DateTimeOffset.UtcNow), new("run_shell", "git status", true, DateTimeOffset.UtcNow), new("run_shell", "rm", false, DateTimeOffset.UtcNow) };
+        Check(CodeApprovalRules.Suggest("run_shell", "cd PerfMonitor && dotnet build --no-restore 2>&1 | tail -20") == "dotnet build", "the suggestion skips a leading cd");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "cd PerfMonitor && dotnet build --no-restore")?.Allow == true, "a cd and an allowed command run without asking");
+        Check(CodeApprovalRules.Match(chained, "run_command", "\"C:\\Program Files\\dotnet\\dotnet.exe\" build -c Release")?.Allow == true, "a rule matches the program by name, from run_shell or run_command");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "dotnet build && npm install") == null, "every part of a chained command must be allowed");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "git status; rm -rf build")?.Allow == false, "a denied part denies the whole command");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "dotnet buildx") == null, "a rule matches whole words");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "dotnet build $(cat args)") == null && CodeApprovalRules.Match(chained, "run_shell", "dotnet build `x`") == null, "$( and backticks always ask");
+        Check(CodeApprovalRules.Match(chained, "run_shell", "dotnet build 2>&1") ?.Allow == true, "2>&1 is a redirection, not a second command");
+        // §7: no model, no send. A stopped model Mason runs blocks Send; a server the user runs is assumed up; loading holds.
+        Check(CodeModelGates.Of(false, false, false, false) == CodeModelGate.None && CodeModelGates.Of(true, true, false, false) == CodeModelGate.Stopped
+            && CodeModelGates.Of(true, true, true, false) == CodeModelGate.Ready && CodeModelGates.Of(true, false, false, false) == CodeModelGate.Ready
+            && CodeModelGates.Of(true, true, false, true) == CodeModelGate.Loading && !CodeModelGates.CanSend(CodeModelGate.Stopped) && !CodeModelGates.CanSend(CodeModelGate.None) && CodeModelGates.CanSend(CodeModelGate.Loading),
+            "Send waits for a model: none chosen or a stopped Mason model blocks it, loading or a user's own server does not");
+        // §2: results sized to the window; a write answers with one line.
+        Check(CodeResultBudget.Characters(32768) == 13107 && CodeResultBudget.Characters(null) == 13107 && CodeResultBudget.Characters(4096) == 4000 && CodeResultBudget.Characters(262144) == 30000, "the result cap is a tenth of the window, 4,000 to 30,000 characters");
+        var fitted = CodeResultBudget.Fit("run_shell", "Completed", "start\n" + new string('x', 80_000) + "\nend", 32768);
+        Check(fitted.Length < 14_000 && fitted.StartsWith("start") && fitted.EndsWith("end") && fitted.Contains("left out of the middle"), "long output keeps its start and end");
+        Check(CodeResultBudget.Fit("write_file", "Completed", "Created a.cs (+2 −0).\n1\tusing System;\n2\tclass A {}\nThe type checker found 1 error after this edit.", null) == "Created a.cs (+2 −0).\nThe type checker found 1 error after this edit.", "a write answers with its line and notes, not the file");
         CodeApprovalRules.Remove(settings, workspace, rules[0]);
         Check(CodeApprovalRules.Load(settings, workspace).Count == 1, "a rule can be revoked");
 

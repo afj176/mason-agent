@@ -121,7 +121,7 @@ final class StepOutTests: XCTestCase {
         // A saved approval rule for the command applies, as it does for a reviewed command.
         var (_, ruled) = try session(.auto)
         var rules = ApprovalRules(home: home, workspace: ruled.workspace)
-        try rules.add(tool: "run_shell", prefix: "echo allowed")
+        try rules.add(tool: "run_shell", prefix: "echo")
         var prompted = 0
         let trusted = Agent(store: store, model: ScriptedModel([
             tool("run_shell", ["command": "echo allowed-by-rule", "outside_sandbox": true, "reason": "Needs the internet."]),

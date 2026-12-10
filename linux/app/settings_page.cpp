@@ -405,7 +405,7 @@ void SettingsPage::refresh() {
         const auto& rule = rules.rules()[index];
         // The sandbox's own choices are listed under Sandbox.
         if (starts_with(rule.tool, "sandbox_")) continue;
-        AdwActionRow* line = row(approvals, "Allow " + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
+        AdwActionRow* line = row(approvals, std::string(rule.allow ? "Allow " : "Deny ") + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
         button(line, "Revoke", [report, home, workspace, index] {
             report([&] {
                 ApprovalRules current(home, workspace);

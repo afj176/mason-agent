@@ -1,10 +1,10 @@
 # A simpler Windows sandbox
 
-Status: proposal, not decided. Nothing here is built.
+Status: decided on 2026-12-10. Windows has no command sandbox. Commands run with the user's account, as in Claude Code. The research below is kept for the record.
 
 ## The problem
 
-Mason's Windows sandbox works, but it is about 5,400 lines of C# and 400 lines of native code, and most Windows bugs come from it. Some cases need a one-time administrator setup. The aim is to replace it with the simplest design that still keeps the rules in `sandbox.md`.
+Mason's Windows sandbox worked, but it was about 5,400 lines of C# and 400 lines of native code, and most Windows bugs came from it. Some cases needed a one-time administrator setup. The aim was to replace it with the simplest design that still keeps the rules in `sandbox.md`.
 
 ## What the others do
 
@@ -51,22 +51,16 @@ No design is both simple and strong on Windows today.
 - Codex's `unelevated` mode would be a step down from what Mason ships.
 - Mason's AppContainer sandbox is the only one that blocks network and secret reads without an administrator. That is why it is complicated.
 
-## The plan
+## The decision
 
-The goal is to delete today's sandbox, not keep it. The order is set by when the container becomes usable.
+Mason follows Claude Code on Windows. The AppContainer sandbox, the runtime broker, the network relay, the private program copies and the setup program are deleted.
 
-1. **Freeze today's sandbox.** Bug fixes only. No new grants, broker hooks or setup steps.
-2. **Build the container backend now, behind a setting.** One class that turns a project's rules into a container policy and runs the command. Run the existing suites against it unchanged: delete-escape, hidden-path, shell, user-programs, network-proxy and agent-loop. Their results are the list of what still blocks the switch. Call the Windows function directly, or use the package only if its telemetry can be turned off.
-3. **Switch the default per PC when the suites pass there.** The blockers are Microsoft's: Git Bash, `dotnet build`, `del`. Track them; rerun the suites on each Windows update.
-4. **Delete the AppContainer sandbox, the broker, the private program copies and the setup program** once the container is the default on supported Windows.
-5. **On Windows too old for the container**, Auto asks before each command instead of running sandboxed. No second sandbox to maintain.
+- Auto edits files without asking. Every command asks first, unless a saved rule allows it.
+- Commands run with the user's account and the user's own internet.
+- The web tools still ask before each new site.
+- macOS and Linux keep their sandboxes (`sandbox.md`).
 
-Until step 3, Windows users keep today's protection. After step 4, the Windows sandbox is one policy and one call.
-
-## Decisions needed
-
-- Whether older Windows may lose sandboxed Auto at step 5, or needs a weaker mode in the style of Codex's `unelevated`.
-- Whether Microsoft's package with its telemetry is acceptable, or Mason calls Windows directly.
+The container can be looked at again when Microsoft fixes Git Bash, `dotnet build` and `del`.
 
 ## Sources
 

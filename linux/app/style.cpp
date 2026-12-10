@@ -45,6 +45,7 @@ const char* const kWidgets = R"css(
 .request-bubble { background: alpha(@accent_bg_color, 0.16); border-radius: 14px; padding: 10px 14px; }
 .code-block { background: alpha(@view_fg_color, 0.07); border: 1px solid alpha(@view_fg_color, 0.06); border-radius: 10px; padding: 10px 12px; }
 .approval-card { background: @card_bg_color; border: 1px solid alpha(@accent_bg_color, 0.55); border-radius: 16px; padding: 16px; }
+.command-box { background: alpha(@view_fg_color, 0.07); border-radius: 6px; padding: 8px 10px; }
 .composer-card { background: @card_bg_color; border: 1px solid @mason_seam; border-radius: 18px; padding: 10px 12px 10px 12px; box-shadow: 0 10px 28px alpha(black, 0.12); }
 .composer-card:focus-within { border-color: alpha(@accent_bg_color, 0.75); }
 .composer-card textview, .composer-card textview text { background: transparent; }

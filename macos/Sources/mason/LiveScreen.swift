@@ -85,6 +85,11 @@ final class LiveScreen: @unchecked Sendable {
                 if last == .text { lines.append("") }
                 lines += finishedRow(item)
                 last = .row
+            case .marker(let text):
+                // The same muted line as Windows: "  ── Context compacted · 26k → 14k ──".
+                if last == .text { lines.append("") }
+                lines.append(Term.paint(Term.dim, "  ── " + text + " ──"))
+                last = .row
             case .partial:
                 break
             }

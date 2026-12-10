@@ -518,7 +518,7 @@ public enum Chat {
                     onEvent(.activityFinished(row))
                     conversation.steps = Array(((conversation.steps ?? []) + [made]).suffix(2000))
                     tools.onStep(made)
-                    conversation.messages.append(ChatMessage(role: "tool", content: state == .completed ? result : "Error: " + result, toolCallId: call.id))
+                    conversation.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(state == .completed ? result : "Error: " + result, tool: call.name, window: window), toolCallId: call.id))
                     try store.save(conversation)
                 }
             }

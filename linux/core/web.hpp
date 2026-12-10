@@ -64,6 +64,11 @@ struct SearchResult {
 std::vector<SearchResult> parse_search(const std::string& html);
 /// The numbered list, or "No results, or DuckDuckGo changed its page."
 std::string search_text(const std::string& query, const std::vector<SearchResult>& results);
+/// What the model is told when DuckDuckGo answers with its check for automated traffic (small-model-harness.md §5).
+/// Mason does not retry or try to get past the check. The same words as Windows.
+constexpr const char* kSearchRefused = "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch.";
+/// Whether a search answer is that check rather than results: HTTP 202, or a page with no results and its anomaly script.
+bool search_refused(long status, const std::string& html);
 
 /// The tool definitions.
 const std::vector<ToolSpec>& tools();
@@ -81,8 +86,9 @@ public:
         size_t bytes = 0;   ///< How much was read.
         int results = -1;   ///< For a search: how many results.
     };
-    /// Reads a page from `offset` characters. Throws WebDenied when the user declines a host, Error otherwise.
-    Result fetch(const std::string& url, size_t offset, const CancelToken& cancel = nullptr);
+    /// Reads a page from `offset` characters, `page` characters at a time (20,000 at most; the coding run passes what
+    /// fits the model's window, small-model-harness.md §2). Throws WebDenied when the user declines a host, Error otherwise.
+    Result fetch(const std::string& url, size_t offset, const CancelToken& cancel = nullptr, size_t page = kPageCharacters);
     Result search(const std::string& query, const CancelToken& cancel = nullptr);
 
 private:

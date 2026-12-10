@@ -60,10 +60,10 @@ internal static class HarnessIntegrationChecks
         }
         CodeBundles.Remove(host,"qa");
         using var input=new CodeTerminalInput();using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        var shell=CodeCommand.Run(node,["-e","process.stdin.setEncoding('utf8');process.stdin.on('data',s=>{console.log('received '+s.trim());process.exit(0)});"],root,timeout.Token,root,terminal:input);
+        var shell=CodeCommand.Run(node,["-e","process.stdin.setEncoding('utf8');process.stdin.on('data',s=>{console.log('received '+s.trim());process.exit(0)});"],root,timeout.Token,terminal:input);
         input.Send("sandbox input");
         var run=await shell;
-        if(run.ExitCode!=0||!run.Output.Contains("received sandbox input"))throw new Exception("Live sandbox terminal failed: "+run.Output);
-        Console.WriteLine("PASS project policy expiry and revocation, package lifecycle, live stdio MCP with restricted discovery, offline doc citations and sandboxed live stdin");
+        if(run.ExitCode!=0||!run.Output.Contains("received sandbox input"))throw new Exception("Live terminal failed: "+run.Output);
+        Console.WriteLine("PASS project policy expiry and revocation, package lifecycle, live stdio MCP with restricted discovery, offline doc citations and live stdin");
     }
 }

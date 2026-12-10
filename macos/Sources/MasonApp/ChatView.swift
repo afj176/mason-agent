@@ -124,6 +124,7 @@ struct ChatView: View {
     var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.modelChip.isLoading || (model.heldMessage.map(\.chat) ?? false) { HoldLine() }
+            else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
             composerBox
         }
         .frame(maxWidth: Size.thread)
@@ -175,7 +176,7 @@ struct ChatView: View {
                 if model.chatRunning {
                     SquareButton(icon: "stop.fill", help: "Stop (⌘.)") { model.stopChat() }
                 } else {
-                    SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.sendChat() }.disabled(nothingToSend)
+                    SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.sendChat() }.disabled(nothingToSend || model.composerGate.blocksSend)
                 }
             }
             .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)

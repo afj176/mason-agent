@@ -19,8 +19,7 @@ public sealed record LocalTaskSpec(Guid Id, string Workspace, string Prompt, str
     [System.Text.Json.Serialization.JsonIgnore] public string Name => Title ?? CodeBackground.Title(Prompt);
 }
 public sealed record TaskDecision(Guid Id, CodeApproval Approval);
-/// <summary>A client's answer to a background approval: allow or not, and for a question with choices (the sandbox
-/// question), which one; -1 when none was picked.</summary>
+/// <summary>A client's answer to a background approval: allow or not, and for a question with choices, which one; -1 when none was picked.</summary>
 public sealed record TaskAnswer(bool Allow, int Chosen = -1);
 public sealed record LocalTaskStatus(string State, string Detail, int Pid, long Started, Guid? Session = null, TaskDecision? Decision = null,
     int Step = 0, int Caught = 0, int Files = 0, string? Ending = null, bool GpuWait = false, string? WaitingFor = null)
@@ -99,7 +98,7 @@ public sealed class LocalTasks
     {
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable)) throw new FileNotFoundException("The installed mason CLI is required.",executable);
         var scope = new CodeWorkspace(workspace);
-        if (CodeSandbox.ContainsHost(scope.Root,root) || CodeSandbox.ContainsHost(root,scope.Root)) throw new ArgumentException("Task storage and workspace must be separate.");
+        if (CodePaths.Contains(scope.Root,root) || CodePaths.Contains(root,scope.Root)) throw new ArgumentException("Task storage and workspace must be separate.");
         if (string.IsNullOrWhiteSpace(prompt) || prompt.Length>16000 || string.IsNullOrWhiteSpace(model) || model.Length>256)
             throw new ArgumentException("Enter a task up to 16,000 characters and a local model.");
         if(terminal!=null){if(permission!=CodePermission.Auto || terminal.Arguments.Length>40 || terminal.Arguments.Any(a=>a.Length>4000))throw new ArgumentException("A terminal requires Auto and bounded arguments.");scope.Resolve(terminal.Directory,true);}
@@ -178,7 +177,7 @@ public sealed class LocalTasks
         Func<string>? tail=null;string previous="";
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(token);
         var run=CodeCommand.Run(CodeCommand.ResolveExecutable(command.Executable,scope.Root),command.Arguments,scope.Resolve(command.Directory,true),
-            lifetime.Token,scope.Root,timeout:TimeSpan.FromMinutes(30),observeLog:read=>Volatile.Write(ref tail,read),terminal:input);
+            lifetime.Token,timeout:TimeSpan.FromMinutes(30),observeLog:read=>Volatile.Write(ref tail,read),terminal:input);
         try {
             while(!run.IsCompleted) {
                 token.ThrowIfCancellationRequested();

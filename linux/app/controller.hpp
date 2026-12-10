@@ -442,6 +442,14 @@ public:
     /// The loading percentage from the server log, or -1.
     int load_percent = -1;
 
+    // ---- no model, no send (docs/design/small-model-harness.md §7) ----
+    /// Whether the composers may send: ready, loading, the chosen Mason-run model stopped, or no model chosen.
+    models_view::SendGate send_gate() const;
+    /// Load <model>: starts the model chosen last with its remembered context and device, as Models does.
+    void load_chosen();
+    /// Open Models, from a composer's no-model line.
+    sigc::signal<void()> models_requested;
+
 private:
     /// What the library of the runtime in use can load, read with the model scan.
     std::shared_ptr<const llama::Library> runtime_library_;

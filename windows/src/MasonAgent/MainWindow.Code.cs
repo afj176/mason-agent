@@ -76,6 +76,8 @@ public sealed partial class MainWindow
         var resultCards = new Dictionary<CodeTurn, (string Key, FrameworkElement View)>();
         bool heldSend = false; // a message waiting for the model to finish loading (models branch: ModelReady)
         Border holdLine = null!;
+        // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
+        Border modelLine = null!; Action<CodeModelGate, LocalModel?> showModelGate = (_, _) => { };
         ScrollViewer referencesRow = null!; bool compactComposer = false; Grid compactRow = null!, sendSlot = null!; StackPanel composerBody = null!;
         ContentControl composerProject = new() { VerticalAlignment = VerticalAlignment.Center }; // the project chip, on the new session screen only
         Action? viewerChanged = null; // assigned once the page exists; refreshes counts outside the viewer
@@ -129,26 +131,7 @@ public sealed partial class MainWindow
         var shells = new ComboBox { ItemsSource = shellKinds.Select(ShellLabel).ToArray(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(shells, "Command shell");
         var shellPath = CodeNote("Direct executables · no implicit shell", 11); shellPath.TextWrapping = TextWrapping.Wrap;
-        var setupResult = CodeNote("", 11); setupResult.TextWrapping = TextWrapping.Wrap; setupResult.Visibility = Visibility.Collapsed;
-        var setupHint=CodeNote("PowerShell setup requests administrator approval for logging registration only.", 11);
-        setupHint.TextWrapping=TextWrapping.Wrap;setupHint.HorizontalAlignment=HorizontalAlignment.Left;
         var advancedHeader = new TextBlock { Text = "Command shell", Style = Token("MasonBody") };
-        var setupPowerShell=Button("Set up PowerShell Auto…",(_,_)=>{});
-        setupPowerShell.Click+=async(_,_)=>
-        {
-            setupPowerShell.IsEnabled=false;
-            try
-            {
-                var helper=Path.Combine(AppContext.BaseDirectory,"sandbox-setup","Mason.SandboxSetup.exe");
-                if(!File.Exists(helper))throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
-                using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper,"install-powershell-logging"){UseShellExecute=true,Verb="runas",WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden})??throw new IOException("Setup did not start.");
-                await process.WaitForExitAsync();
-                setupResult.Text=process.ExitCode==0&&CodePowerShellLogging.Provisioned?"PowerShell logging setup is ready. Select PowerShell 7 to use Auto.":"Setup did not complete. PowerShell Auto remains unavailable; other shells are unchanged.";
-                ShowShell();
-            }
-            catch(Exception error){setupResult.Text="PowerShell setup · "+error.Message;}
-            finally{setupPowerShell.IsEnabled=true;setupResult.Visibility=Visibility.Visible;}
-        };
         shellPath.HorizontalAlignment=HorizontalAlignment.Left;
         var accessLabel = new TextBlock { Text = "Access", VerticalAlignment = VerticalAlignment.Center, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
         var accessChevron = MotifIcon(Fluent.Motif.ChevronDown, 12); accessChevron.VerticalAlignment = VerticalAlignment.Center;
@@ -169,50 +152,11 @@ public sealed partial class MainWindow
         }
         var internetModes = new Segmented("Internet", CodeAccess.Internet.Select(c => (c.Name, (string?)null)).ToArray(), 1, stretch: true);
         var internetDetail = CodeNote("", 12); internetDetail.TextWrapping = TextWrapping.Wrap;
-        // §7: Local servers (a project setting) and, when the one-time administrator network setup is missing or from an
-        // older Mason, the offer to run it (one administrator prompt).
-        var localServers = new ToggleSwitch { Header = "Local servers", OnContent = "Commands may run and reach servers on this computer", OffContent = "Commands cannot use localhost", HorizontalAlignment = HorizontalAlignment.Stretch };
-        AutomationProperties.SetName(localServers, "Local servers");
-        localServers.Toggled += (_, _) => { if (!updating && session != null) { try { CodeLocalServers.Set(store.SettingsRoot, session.Workspace, localServers.IsOn); } catch (IOException) { } } };
-        var networkSetupNote = CodeNote("", 11); networkSetupNote.TextWrapping = TextWrapping.Wrap;
-        var networkSetup = Button("Set up sandbox…", (_, _) => { });
-        networkSetup.Click += async (_, _) =>
-        {
-            networkSetup.IsEnabled = false;
-            try
-            {
-                var helper = Path.Combine(AppContext.BaseDirectory, "sandbox-setup", "Mason.SandboxSetup.exe");
-                if (!File.Exists(helper)) throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
-                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper, "install") { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }) ?? throw new IOException("The setup did not start.");
-                await process.WaitForExitAsync();
-                CodeSandboxFolders.Forget();
-                networkSetupNote.Text = CodeSandboxNetwork.Ready && CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned ? "Sandbox setup is ready: every program reaches the internet through Mason, Local servers can be turned on, Git works in projects under your user folder, and Windows PowerShell runs in Auto." : "Setup did not complete. Commands keep using Mason's relay for Node, Python and .NET, and Git cannot run in projects under your user folder.";
-            }
-            catch (Exception error) { networkSetupNote.Text = "Sandbox setup · " + error.Message; }
-            finally { networkSetup.IsEnabled = true; ShowNetworkSetup(); }
-        };
-        void ShowNetworkSetup()
-        {
-            var state = CodeSandboxNetwork.State(); bool folders = CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned;
-            bool current = state == CodeSandboxNetwork.SetupState.Current && folders;
-            networkSetup.Visibility = current ? Visibility.Collapsed : Visibility.Visible;
-            networkSetup.Content = state == CodeSandboxNetwork.SetupState.Outdated || state == CodeSandboxNetwork.SetupState.Current && !folders ? "Update sandbox setup…" : "Set up sandbox…";
-            if (!current && !networkSetupNote.Text.StartsWith("Setup", StringComparison.Ordinal) && !networkSetupNote.Text.StartsWith("Sandbox setup ·", StringComparison.Ordinal))
-                networkSetupNote.Text = state == CodeSandboxNetwork.SetupState.Outdated
-                    ? "The sandbox setup is from an older Mason. Run it again (one administrator prompt)."
-                    : state == CodeSandboxNetwork.SetupState.Current
-                    ? "Git cannot run in projects under your user folder, or Windows PowerShell cannot start, until the setup runs again (one administrator prompt)."
-                    : "Sandboxed commands reach the internet only from Node, Python and .NET, and Git cannot run in projects under your user folder. A one-time administrator setup fixes both and enables Local servers.";
-            networkSetupNote.Visibility = networkSetupNote.Text.Length == 0 || current && !networkSetupNote.Text.StartsWith("Sandbox setup is ready", StringComparison.Ordinal) ? Visibility.Collapsed : Visibility.Visible;
-            localServers.IsEnabled = state == CodeSandboxNetwork.SetupState.Current && session != null;
-            bool was = updating; updating = true;
-            try { localServers.IsOn = session != null && CodeLocalServers.Enabled(store.SettingsRoot, session.Workspace); } finally { updating = was; }
-        }
-        var advanced = new Expander { Header = advancedHeader, Content = Stack(shells, shellPath, setupPowerShell, setupHint, setupResult), IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var advanced = new Expander { Header = advancedHeader, Content = Stack(shells, shellPath), IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(advanced, "Advanced");
         Flyout accessFlyout = null!;
         var accessSettings = CodeLink("Project settings", (_, _) => { });
-        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, localServers, networkSetup, networkSetupNote, advanced, accessSettings);
+        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, advanced, accessSettings);
         accessContent.Width = 360;
         accessFlyout = Fluent.Acrylic(new Flyout { Content = new ScrollViewer { Content = accessContent, MaxHeight = 640, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         accessChip.Flyout = accessFlyout;
@@ -268,6 +212,7 @@ public sealed partial class MainWindow
         // The live turn's rows (live-runs.md), and kept views for notes and "Worked …" lines so refreshes don't rebuild them.
         LiveTurnView? liveTurn = null; CodeLiveTurn? liveSource = null;
         var noteViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
+        var compactionViews = new Dictionary<Guid, UIElement>();
         var reasoningViews = new Dictionary<CodeTurn, (string Key, UIElement View)>();
         var workedViews = new Dictionary<int, (string Key, FrameworkElement View)>(); var workedOpen = new HashSet<int>();
         string shownShape = ""; long shownLiveVersion = -1; long lastClock = 0, lastPhrase = 0; string shownPhrase = "";
@@ -557,6 +502,9 @@ public sealed partial class MainWindow
         holdRow.Children.Add(holdRing); Grid.SetColumn(holdText, 1); holdRow.Children.Add(holdText); Grid.SetColumn(holdCancel, 2); holdRow.Children.Add(holdCancel);
         holdLine = ThemedBorder("Padding='12,10,12,10' CornerRadius='12' BorderThickness='1' Visibility='Collapsed' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}'");
         holdLine.Child = holdRow;
+        (modelLine, showModelGate) = ModelGateLine();
+        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(Enable);
+        ModelLibraryChanged += () => DispatcherQueue.TryEnqueue(Enable);
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
         {
             if (!heldSend || !ModelReady) return;
@@ -574,7 +522,7 @@ public sealed partial class MainWindow
         var composerSurface = Fluent.Float(new Border { Child = composerBody, Style = Token("MasonComposer") }, 8);
         askHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
         composerBox = composerSurface;
-        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(askHost); composerStack.Children.Add(composerSurface);
+        var composerStack = new StackPanel { Spacing = 8 }; composerStack.Children.Add(holdLine); composerStack.Children.Add(modelLine); composerStack.Children.Add(askHost); composerStack.Children.Add(composerSurface);
         composer = composerStack;
         composer.MaxWidth = 720; composer.HorizontalAlignment = HorizontalAlignment.Stretch;
         composer.SizeChanged += (_, _) => ArrangeComposer();
@@ -1248,7 +1196,7 @@ public sealed partial class MainWindow
         sessions.Collapsed+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,false);};
         files.ItemInvoked += (_, e) => { if ((e.InvokedItem as TreeViewNode)?.Content is CodeExplorerItem { Directory: false } item) OpenTab("file", item.Path, true); };
         files.SelectionChanged += (_, _) => reference.IsEnabled = codeOperation == null && CodeExplorerSelection(files) is { Directory: false };
-        profiles.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Model = SelectedChatProfile(profiles)?.Id; Save(); } };
+        profiles.SelectionChanged += (_, _) => { if (!updating && session != null) { session.Model = SelectedChatProfile(profiles)?.Id; Save(); } Enable(); };
         accessFlyout.Opening += (_, _) => ShowAccess();
         toolsFlyout.Opening += (_, _) => RenderTools();
         toolFilter.TextChanged += (_, _) => RenderTools();
@@ -1585,9 +1533,6 @@ public sealed partial class MainWindow
         {
             advancedHeader.Text = "Command shell: " + (session == null ? ShellLabel(CodeShellKind.Recommended) : ShellLabel(session.Shell));
             shellPath.Text = session?.Shell == CodeShellKind.Direct || session == null ? "Shell disabled · direct executable routing only" : (session.Shell==CodeShellKind.Recommended?CodeShells.Find(CodeShells.Effective(session)):session.ShellExecutable) ?? "Selected shell is unavailable";
-            setupPowerShell.Visibility=setupHint.Visibility=session?.Shell==CodeShellKind.PowerShell&&!CodePowerShellLogging.Provisioned?Visibility.Visible:Visibility.Collapsed;
-            if (session?.Permission == CodePermission.Auto && session.Shell == CodeShellKind.PowerShell) shellPath.Text += "\n"+(CodeShells.Unavailable(session)??"Auto ready · logging preserved · workspace writes only");
-            if (session?.Permission == CodePermission.Auto && session.Shell == CodeShellKind.GitBash && !CodeSandboxTools.GitBashAutoAvailable) shellPath.Text += "\n" + CodeSandboxTools.GitBashAutoUnavailableReason;
             ToolTipService.SetToolTip(shells, session == null ? "Open a workspace to choose its shell." : CodeShells.Describe(session));
         }
         // Shows the session's effective access on the chip and in the popover, and the Tools count.
@@ -1601,7 +1546,6 @@ public sealed partial class MainWindow
                 foreach (var radio in changeChoices) radio.IsChecked = (CodePermission)radio.Tag == permission;
                 internetModes.Select(Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == internet)), false);
                 internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
-                ShowNetworkSetup();
                 accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
                 changesLabel.Text = session == null ? "Ask before changes" : CodeAccess.Level(session).Name;
                 ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
@@ -1687,7 +1631,7 @@ public sealed partial class MainWindow
             if (session == null || !input.StartsWith('/')) return false;
             int space = input.IndexOf(' ');
             string name = (space < 0 ? input : input[..space]).ToLowerInvariant(), rest = space < 0 ? "" : input[(space + 1)..].Trim();
-            if (name is not ("/access" or "/tools" or "/network" or "/sandbox" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
+            if (name is not ("/access" or "/tools" or "/network" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
             void Show(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)
             {
                 commandText.Text = text; commandNotice.Severity = severity; commandNotice.Title = input.Length > 60 ? input[..60] + "…" : input; commandNotice.IsOpen = true;
@@ -1726,7 +1670,6 @@ public sealed partial class MainWindow
                         if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change the network after the current run.");
                         Show(CodeNetworkSettings.SessionCommand(rest, owner, Store.Root)); ShowAccess(); Enable(); Save();
                         break;
-                    case "/sandbox": Show(CodeSandboxRoots.Command(rest, Store.Root, owner.Workspace)); break;
                     case "/policy": Show(CodeProjectPolicy.Command(rest, Store.Root, owner.Workspace)); CountTools(); break;
                     case "/bundle" or "/bundles": Show(CodeBundles.Command(rest, Store.Root)); CountTools(); break;
                     case "/languages" or "/language":
@@ -2125,10 +2068,23 @@ public sealed partial class MainWindow
                 liveSource = liveNow;
             }
             int liveFrom = liveNow?.FirstTurn ?? int.MaxValue;
+            int compactionScan = 0;
             for (int index = 0; index < session.Turns.Count; index++)
             {
                 var turn = session.Turns[index];
                 if (index >= liveFrom && turn.Role == "assistant") continue;
+                // small-model-harness.md §6: a compaction happens just before the step it made room for, as one muted line.
+                if (turn.Role == "assistant")
+                {
+                    for (int a = compactionScan; a < Math.Min(turn.FirstActivity, session.Activities.Count); a++)
+                        if (CodeCompactionLine.For(session.Activities[a]) is { } compacted)
+                        {
+                            var activityId = session.Activities[a].Id;
+                            if (!compactionViews.TryGetValue(activityId, out var compactedView)) compactionViews[activityId] = compactedView = CodeNote(compacted, 11);
+                            desired.Add(compactedView);
+                        }
+                    compactionScan = Math.Max(compactionScan, turn.FirstActivity);
+                }
                 // The thinking stays in the conversation, open, above the reply it led to (even a reply with no words).
                 if (turn.Role == "assistant" && turn.Reasoning.Length > 0)
                 {
@@ -2392,7 +2348,10 @@ public sealed partial class MainWindow
             ToolTipService.SetToolTip(contextLink, workspaceReady ? ContextCaption(session) : "Open a workspace folder to start a session.");
             bool canGuide=liveEngine!=null && session==liveOwner;
             bool watching = BackgroundLive(session);
-            draft.IsEnabled = session != null && (ready||canGuide) && !watching; send.IsEnabled = session != null && ready && !watching;
+            // §7: with no model to answer, typing still works but Send waits for one; the line above says how to get one.
+            var (gate, gateModel) = session != null && ready && !canGuide && !watching ? ModelGateFor(SelectedChatProfile(profiles)) : (CodeModelGate.Ready, null);
+            showModelGate(heldSend ? CodeModelGate.Loading : gate, gateModel);
+            draft.IsEnabled = session != null && (ready||canGuide) && !watching; send.IsEnabled = session != null && ready && !watching && CodeModelGates.CanSend(gate);
             runBackground.IsEnabled = session != null && !canGuide && !watching && session.Mode == "build";
             runBackground.Visibility = backgroundCaption.Visibility = session != null && !canGuide && !watching && session.Mode == "build" ? Visibility.Visible : Visibility.Collapsed;
             followUpButtons.Visibility=canGuide?Visibility.Visible:Visibility.Collapsed;
@@ -2520,13 +2479,29 @@ public sealed partial class MainWindow
             var owner = liveOwner ?? session;
             // Elsewhere: another session, or a background run's thread open in the viewer beside this run.
             bool elsewhere = owner != null && (owner != session || session?.SelectedTab?.StartsWith("run:", StringComparison.Ordinal) == true && session.ViewerVisible);
-            var detail = CodeScroll(Stack(new TextBlock { Text = request.Description, Style = Token("MasonBodyStrong") }, CodeNote(request.Detail))); detail.MaxHeight = 190;
+            // small-model-harness.md §4: a command shows as the model wrote it, in a monospace box that wraps and scrolls
+            // past about eight lines, with where it runs on one small line under it.
+            bool isCommand = request.Tool is "run_command" or "run_shell";
+            FrameworkElement detail;
+            if (isCommand)
+            {
+                var commandLine = new TextBlock { Text = request.Description, FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 12.5, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                var commandBox = new Border { Child = new ScrollViewer { Content = commandLine, MaxHeight = 150, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled },
+                    Background = (Brush)Application.Current.Resources["ControlFillColorSecondaryBrush"], CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 8, 10, 8) };
+                var where = CodeNote(request.Detail, 12); where.TextWrapping = TextWrapping.Wrap;
+                detail = Stack(commandBox, where);
+            }
+            else
+            {
+                var described = new TextBlock { Text = request.Description, Style = Token("MasonBodyStrong"), TextWrapping = TextWrapping.Wrap };
+                var scroll = CodeScroll(Stack(described, CodeNote(request.Detail))); scroll.MaxHeight = 190; detail = scroll;
+            }
             var toolName = request.Tool.Replace('_', ' ');
             var allow = IconButton("\uE73E", "Allow once", (_, _) => completion.TrySetResult(true), true);
             var decline = IconButton("\uE711", "Decline", (_, _) => completion.TrySetResult(false));
             // G4: "Always allow" saves a project rule; the suggested subject is the program and first argument, the folder or the server.
             var rule = new TextBox { Header = "Allow when it starts with", Text = CodeApprovalRules.Suggest(request.Tool, request.RuleSubject), FontFamily = new FontFamily("Cascadia Mono, Consolas"), MinWidth = 320 };
-            var ruleNote = new TextBlock { Text = "Saved for this project in your Mason profile. Revoke it in Harness settings. Rules never widen the sandbox.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340 };
+            var ruleNote = new TextBlock { Text = isCommand ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Harness settings." : "Saved for this project in your Mason profile. Remove it in Harness settings.", Style = Token("MasonCaptionSecondary"), MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
             var always = new Button { Content = Row(Glyph("\uE8FB"), new TextBlock { Text = "Always allow…" }) };
             var saveRule = Button("Save rule and allow", (_, _) =>
             {
@@ -2555,7 +2530,7 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(allow, "Allow " + toolName + " once"); AutomationProperties.SetName(decline, "Decline " + toolName);
             var icon = MascotImage(PoseApproval, 28, "waiting for your decision");
             var heading = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
-            heading.Children.Add(new TextBlock { Text = elsewhere ? "Approval for " + owner!.Title : "Review " + toolName, Style = Token("MasonBodyLargeStrong") });
+            heading.Children.Add(new TextBlock { Text = elsewhere ? "Approval for " + owner!.Title : isCommand ? "Run this command?" : "Review " + toolName, Style = Token("MasonBodyLargeStrong"), TextWrapping = TextWrapping.Wrap });
             heading.Children.Add(new TextBlock { Text = "Mason is waiting for your decision", Style = Token("MasonCaptionSecondary") });
             var approvalHead = Row(icon, heading); approvalHead.Spacing = 14; var approvalBody = Stack(approvalHead, detail);
             if (request.Jpeg != null)
@@ -2584,6 +2559,8 @@ public sealed partial class MainWindow
             else approvalBody.Children.Add(Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
+            // No wider than the message box under it.
+            approvalCard.MaxWidth = 720; approvalCard.HorizontalAlignment = HorizontalAlignment.Stretch;
             approvalHost.Content = approvalCard; FadeIn(approvalCard);
             var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
             TaskbarStatus.Show(window, TaskbarStatus.Kind.NeedsYou);
@@ -2620,6 +2597,8 @@ public sealed partial class MainWindow
             if (BackgroundLive(session) || dialogOpen) return;
             if (SelectedChatProfile(profiles) == null) RefreshModels();
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { await NoModel(); return; }
+            // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
+            if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = draft.Text.Trim(); if (input.Length == 0) return;
             var owner = session; var home = CodeStore.Home(owner);
             try
@@ -2682,6 +2661,8 @@ public sealed partial class MainWindow
             if (await BoxCommand(draft.Text.Trim())) return;
             if (SelectedChatProfile(profiles) == null) RefreshModels();
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { await NoModel(); return; }
+            // §7: a model Mason runs is stopped: say so above the message box rather than send into a closed port.
+            if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showModelGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             string input = draft.Text.Trim(); if (input.Length == 0 && session.ReviewComments.Count == 0) return;
             // The model is still loading: hold the message and send it when the model is ready (ModelReadyChanged).
             if (!ModelReady) { heldSend = true; holdLine.Visibility = Visibility.Visible; return; }

@@ -687,6 +687,22 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     held_row_.append(held_text_);
     held_row_.append(*cancel_load);
     held_row_.set_visible(false);
+    // No model to answer: the same box, with Load <model> and Open Models; Send stays off until one loads.
+    gate_text_.add_css_class("held-note");
+    gate_text_.set_xalign(0);
+    gate_text_.set_hexpand(true);
+    gate_text_.set_wrap(true);
+    gate_load_.add_css_class("suggested-action");
+    gate_load_.set_valign(Gtk::Align::CENTER);
+    gate_load_.signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.load_chosen(); }); });
+    gate_models_.add_css_class("header-button");
+    gate_models_.set_valign(Gtk::Align::CENTER);
+    gate_models_.signal_clicked().connect([this] { show_center("models"); });
+    gate_row_.add_css_class("held-row");
+    gate_row_.append(gate_text_);
+    gate_row_.append(gate_load_);
+    gate_row_.append(gate_models_);
+    gate_row_.set_visible(false);
     composer_card->append(*pill_row);
     composer_card->append(*draft_overlay);
     composer_card->append(*row);
@@ -696,6 +712,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     composer_placeholder_ = placeholder;
     auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     composer_stack->append(held_row_);
+    composer_stack->append(gate_row_);
     build_asks();
     composer_stack->append(asks_panel_);
     composer_stack->append(*composer_card);
@@ -1088,6 +1105,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     controller_.changed.connect([this] { refresh(); });
     // With no model to run, say so in a dialog that leads to Models, not in a toast where it is easy to miss.
     controller_.no_model.connect([this] { show_no_model(); });
+    controller_.models_requested.connect([this] { show_center("models"); });
     // The live turn: only its rows, at most once a frame (16 ms), whatever the stream's pace.
     controller_.stream_changed.connect([this] {
         if (frame_pending_) return;
@@ -1312,6 +1330,8 @@ void MainWindow::refresh() {
         if (changes_toggle_.get_active()) changes_toggle_.set_active(false);
     }
     refresh_transcript();
+    // Whether there is a model to answer, read once per change (the composer is refreshed on every key too).
+    gate_ = controller_.send_gate();
     refresh_composer();
     refresh_header();
     refresh_changes();
@@ -1349,6 +1369,17 @@ void MainWindow::refresh_model_chip() {
     const bool loading = chip.state == State::Loading || chip.state == State::WarmingUp;
     held_row_.set_visible(loading);
     held_text_.set_text(Controller::kHeldNote);
+    // With no model to answer: what to do, above the request box (docs/design/small-model-harness.md §7).
+    const bool blocked = !loading && gate_.blocks();
+    gate_row_.set_visible(blocked);
+    if (blocked) {
+        gate_text_.set_text(gate_.text());
+        const bool known = gate_.kind == models_view::SendGate::Kind::StoppedKnown;
+        gate_load_.set_visible(known);
+        gate_load_.set_label("Load " + gate_.name);
+        gate_load_.set_tooltip_text("Start " + gate_.name + " with the context and device it used last");
+        gate_load_.set_sensitive(controller_.model_busy.empty() && !controller_.download);
+    }
 }
 
 void MainWindow::show_center(const std::string& page) {
@@ -2009,14 +2040,23 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     const std::string tool = label_of(request.tool);
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     card->add_css_class("approval-card");
-    card->set_margin_start(16);
-    card->set_margin_end(16);
-    card->set_margin_top(8);
-    card->set_margin_bottom(4);
+    // small-model-harness.md §4: the card is no wider than the message box under it (the same clamp and margins).
+    GtkWidget* clamp = adw_clamp_new();
+    const int widest = changes_toggle_.get_active() ? 520 : 720;
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), widest);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), widest);
+    adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(card->gobj()));
+    Gtk::Widget* outer = Glib::wrap(clamp);
+    outer->set_margin_start(24);
+    outer->set_margin_end(24);
+    outer->set_margin_top(8);
+    outer->set_margin_bottom(4);
     // When the request that asks is not the session in view, the card names it and can go to it.
     const Session* viewed = controller_.session();
     const bool elsewhere = !controller_.running_session.empty() && (!viewed || viewed->id != controller_.running_session);
-    auto* heading = Gtk::make_managed<Gtk::Label>(elsewhere ? "Approval for " + controller_.running_title() + " · Review " + tool : "Review " + tool);
+    const bool command = !request.heading.empty();
+    const std::string headline = command ? request.heading : "Review " + tool;
+    auto* heading = Gtk::make_managed<Gtk::Label>(elsewhere ? "Approval for " + controller_.running_title() + " · " + headline : headline);
     heading->set_xalign(0);
     heading->set_hexpand(true);
     heading->set_wrap(true);
@@ -2031,10 +2071,41 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
         top->append(*go);
     }
     card->append(*top);
+    if (command) {
+        // The command as the model wrote it, in a monospace box that wraps and scrolls past about eight lines; the
+        // shell and the folder on one small line under it; anything more (why it steps outside the sandbox) below.
+        auto* script = Gtk::make_managed<Gtk::Label>(utf8_prefix(request.title, 20000));
+        script->set_xalign(0);
+        script->set_yalign(0);
+        script->set_wrap(true);
+        script->set_wrap_mode(Pango::WrapMode::WORD_CHAR);
+        script->set_selectable(true);
+        script->set_hexpand(true);
+        script->add_css_class("monospace");
+        auto* scroll = Gtk::make_managed<Gtk::ScrolledWindow>();
+        scroll->set_policy(Gtk::PolicyType::NEVER, Gtk::PolicyType::AUTOMATIC);
+        scroll->set_child(*script);
+        scroll->set_max_content_height(8 * 20);
+        scroll->set_propagate_natural_height(true);
+        scroll->add_css_class("command-box");
+        card->append(*scroll);
+        const size_t first_break = request.detail.find('\n');
+        auto* where = dim_label(request.detail.substr(0, first_break));
+        where->add_css_class("caption");
+        where->set_xalign(0);
+        where->set_wrap(true);
+        card->append(*where);
+        if (first_break != std::string::npos && !trim(request.detail.substr(first_break)).empty()) {
+            auto* more = text_label(utf8_prefix(trim(request.detail.substr(first_break)), 1200));
+            more->add_css_class("caption");
+            card->append(*more);
+        }
+    } else {
     auto* title = text_label(utf8_prefix(request.title, 1200));
     title->add_css_class("monospace");
     card->append(*title);
-    if (!request.detail.empty()) {
+    }
+    if (!command && !request.detail.empty()) {
         auto* lines = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
         const std::vector<std::string> detail = split(request.detail, '\n');
         for (size_t i = 0; i < detail.size() && i < 200; i++) {
@@ -2064,8 +2135,14 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     prefix->set_text(ApprovalRules::suggestion(request.tool, request.subject));
     prefix->set_width_chars(36);
     prefix->add_css_class("monospace");
-    auto* note = dim_label("Saved for this project on this computer. Rules only skip this question; they never widen the sandbox.");
+    // The Windows words, with Linux's place for the list (Settings › Saved approvals): a command rule is matched part
+    // by part (small-model-harness.md §3).
+    auto* note = dim_label(ApprovalRules::is_command(request.tool)
+                               ? "Commands that start with this run without asking in this project. Each part of a chained command must be allowed. Remove it in Settings."
+                               : "Saved for this project in your Mason profile. Remove it in Settings.");
     note->set_max_width_chars(40);
+    note->set_wrap(true);
+    note->set_xalign(0);
     note->add_css_class("caption");
     auto* save = Gtk::make_managed<Gtk::Button>("Save Rule and Allow");
     save->add_css_class("suggested-action");
@@ -2089,7 +2166,7 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     buttons->append(*spacer);
     buttons->append(*decline);
     card->append(*buttons);
-    return card;
+    return outer;
 }
 
 Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, const TaskStatus& status, bool in_view) {
@@ -2368,7 +2445,9 @@ void MainWindow::refresh_composer() {
     window_button_.set_visible(!controller_.running);
     // The context the latest request used, against the model's window when a run reported it: "16k / 32k".
     if (controller_.running && controller_.live_progress.window > 0) context_window_ = controller_.live_progress.window;
-    const int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
+    int used = session ? (controller_.running && controller_.live_progress.prompt_tokens > 0 ? controller_.live_progress.prompt_tokens : session->prompt_tokens) : 0;
+    // small-model-harness.md §6: the last prompt the model accepted, never more than the window.
+    if (context_window_ > 0) used = std::min(used, context_window_);
     context_count_.set_text(used <= 0 ? "" : context_window_ > 0 ? compact_tokens(used) + " / " + compact_tokens(context_window_) : compact_tokens(used));
     context_count_.set_visible(used > 0 && !changes_toggle_.get_active());
     rewind_hint_.set_visible(session && !session->turns.empty() && !controller_.running && !changes_toggle_.get_active() && draft_.get_buffer()->get_char_count() == 0);
@@ -2432,7 +2511,9 @@ void MainWindow::refresh_composer() {
         gtk_accessible_update_property(GTK_ACCESSIBLE(stop_.gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, elsewhere ? ("Stop " + controller_.running_title()).c_str() : "Stop", -1);
     }
     send_.set_visible(!controller_.running);
-    send_.set_sensitive(has_text || has_comments);
+    // No model to answer: the draft is kept and Send waits (docs/design/small-model-harness.md §7).
+    send_.set_sensitive((has_text || has_comments) && !gate_.blocks());
+    send_.set_tooltip_text(gate_.blocks() ? gate_.text() : "Send (Enter)");
     // A background run does not wait for the one here, so it can start while one runs.
     background_.set_sensitive(has_text && controller_.endpoint.has_value());
     queue_.set_visible(controller_.running);

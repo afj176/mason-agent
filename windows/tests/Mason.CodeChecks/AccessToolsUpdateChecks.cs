@@ -64,14 +64,14 @@ internal static class AccessToolsUpdateChecks
         check(CodeAccess.Parse("plan").Permission == CodePermission.ReadOnly && CodeAccess.Parse("look").Permission == CodePermission.ReadOnly && CodeAccess.Parse("ASK").Permission == CodePermission.ReviewEdits &&
               CodeAccess.Parse("edits").Permission == CodePermission.WorkspaceEdits && CodeAccess.Parse("auto").Permission == CodePermission.Auto, "/access plan|ask|edits|auto set the level; look still means plan");
         check(CodeAccess.Parse("internet off").Internet == CodeNetworkMode.Off && CodeAccess.Parse("internet web").Internet == CodeNetworkMode.Default &&
-              CodeAccess.Parse("internet all").Internet == CodeNetworkMode.Ask, "/access internet off|web|all set Internet");
+              CodeAccess.Parse("internet all").Internet == CodeNetworkMode.Default, "/access internet off|web set Internet; the retired all reads as web");
         check(Throws<ArgumentException>(() => CodeAccess.Parse("everything")) && Throws<ArgumentException>(() => CodeAccess.Parse("internet")) && Throws<ArgumentException>(() => CodeAccess.Parse("internet maybe")),
             "/access refuses unknown words with its usage");
         var session = new CodeSession { Workspace = project, Permission = CodePermission.Auto, Network = CodeNetworkMode.Default, Shell = CodeShellKind.CommandPrompt };
         check(CodeAccess.Label(session) == "Auto · Internet asks" && CodeAccess.Level(session).Name == "Auto", "The access chip reads Auto; /access reads Auto · Internet asks");
         var printed = CodeAccess.Render(session).Split('\n');
         check(printed.Length == 5 && printed[0] == "Auto · Internet asks" && printed[1] == "  Level     ○ plan   ○ ask   ○ edits   ● auto" &&
-              printed[2] == "  Internet  ○ off    ● web asks   ○ all ask" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access plan|ask|edits|auto · /access internet off", "/access prints the spec's block");
+              printed[2] == "  Internet  ○ off    ● web asks" && printed[3] == "  Shell     Command Prompt" && printed[4] == "/access plan|ask|edits|auto · /access internet off|web", "/access prints the spec's block");
         CodeAccess.Command("internet off", session);
         CodeAccess.Command("look", session);
         check(session.Network == CodeNetworkMode.Off && session.Mode == "ask" && session.Permission == CodePermission.Auto && CodeAccess.Label(session) == "Plan · Offline",
@@ -121,8 +121,8 @@ internal static class AccessToolsUpdateChecks
         var files = CodeToolRows.Find(groups, "files")!; var commands = CodeToolRows.Find(groups, "RUN COMMANDS")!; var web = CodeToolRows.Find(groups, "web")!;
         check(files.Name == "Files and search" && files.Tools!.Contains("read_file") && files.Tools.Contains("list_files") && files.Tools.Contains("search_text") && !files.Tools.Contains("run_command"),
             "Files and search holds read_file, list_files and search");
-        check(commands.Name == "Run commands" && new[] { "run_command", "run_shell", "run_workflow", "start_job", "start_terminal" }.All(commands.Tools!.Contains) && commands.Detail == "Runs in the sandbox",
-            "Run commands holds the command, workflow, job and terminal tools; Auto runs them in the sandbox");
+        check(commands.Name == "Run commands" && new[] { "run_command", "run_shell", "run_workflow", "start_job", "start_terminal" }.All(commands.Tools!.Contains) && commands.Detail == "Asks before each run",
+            "Run commands holds the command, workflow, job and terminal tools; they ask before each run at every level");
         check(CodeToolRows.Find(groups, "browser")!.Tools!.Contains("open_preview") && CodeToolRows.Find(groups, "Desktop windows") != null, "Browser preview and Desktop windows rows");
         check(CodeToolRows.Find(groups, "release-notes") is { Kind: CodeToolRowKind.Skill, Detail: "Project skill", On: true } &&
               CodeToolRows.Find(groups, "docs") is { Kind: CodeToolRowKind.Connector, Detail: "HTTP on this computer · 2 tools", On: true }, "Skill and connector rows with their details");

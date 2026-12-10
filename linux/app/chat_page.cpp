@@ -319,10 +319,43 @@ ChatPage::ChatPage(Controller& controller) : Gtk::Box(Gtk::Orientation::HORIZONT
     composer->append(attachments_);
     composer->append(*draft_overlay);
     composer->append(*buttons);
+    // Above the box, as in a session: the held message while a model loads, and the no-model line
+    // (docs/design/small-model-harness.md §7).
+    for (Gtk::Label* words : {&held_text_, &gate_text_}) {
+        words->add_css_class("held-note");
+        words->set_xalign(0);
+        words->set_hexpand(true);
+        words->set_wrap(true);
+    }
+    held_text_.set_text(Controller::kHeldNote);
+    auto* cancel_load = Gtk::make_managed<Gtk::Button>("Cancel");
+    cancel_load->add_css_class("header-button");
+    cancel_load->set_valign(Gtk::Align::CENTER);
+    cancel_load->set_tooltip_text("Stop loading the model");
+    cancel_load->signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.cancel_load(); }); });
+    held_row_.add_css_class("held-row");
+    held_row_.append(held_text_);
+    held_row_.append(*cancel_load);
+    held_row_.set_visible(false);
+    gate_load_.add_css_class("suggested-action");
+    gate_load_.set_valign(Gtk::Align::CENTER);
+    gate_load_.signal_clicked().connect([this] { Glib::signal_idle().connect_once([this] { controller_.load_chosen(); }); });
+    gate_models_.add_css_class("header-button");
+    gate_models_.set_valign(Gtk::Align::CENTER);
+    gate_models_.signal_clicked().connect([this] { controller_.models_requested.emit(); });
+    gate_row_.add_css_class("held-row");
+    gate_row_.append(gate_text_);
+    gate_row_.append(gate_load_);
+    gate_row_.append(gate_models_);
+    gate_row_.set_visible(false);
+    auto* composer_stack = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
+    composer_stack->append(held_row_);
+    composer_stack->append(gate_row_);
+    composer_stack->append(*composer);
     GtkWidget* composer_clamp = adw_clamp_new();
     adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp), 720);
     adw_clamp_set_tightening_threshold(ADW_CLAMP(composer_clamp), 720);
-    adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer->gobj()));
+    adw_clamp_set_child(ADW_CLAMP(composer_clamp), GTK_WIDGET(composer_stack->gobj()));
     auto* composer_place = Glib::wrap(composer_clamp);
     composer_place->set_margin_start(24);
     composer_place->set_margin_end(24);
@@ -398,7 +431,9 @@ void ChatPage::refresh_buttons() {
     const bool has_chat = controller_.chat() != nullptr;
     send_.set_visible(!running);
     stop_.set_visible(running);
-    send_.set_sensitive(has_chat && (!trim(draft_.get_buffer()->get_text()).empty() || !controller_.chat_attachments.empty()));
+    // No model to answer: the draft is kept and Send waits (docs/design/small-model-harness.md §7).
+    send_.set_sensitive(has_chat && !gate_.blocks() && (!trim(draft_.get_buffer()->get_text()).empty() || !controller_.chat_attachments.empty()));
+    send_.set_tooltip_text(gate_.blocks() ? gate_.text() : "Send (Ctrl+Enter)");
     attach_.set_sensitive(has_chat && !running && controller_.chat_attachments.size() < ChatAttachment::kMaxPerMessage);
     options_.set_sensitive(has_chat && !running);
     if (const ChatConversation* current = controller_.chat()) {
@@ -644,7 +679,23 @@ void ChatPage::refresh() {
         }
         transcript_.append(*live_box_);
     }
+    refresh_gate();
     refresh_buttons();
+}
+
+void ChatPage::refresh_gate() {
+    gate_ = controller_.send_gate();
+    const bool loading = gate_.kind == models_view::SendGate::Kind::Loading;
+    held_row_.set_visible(loading && controller_.chat() != nullptr);
+    const bool blocked = gate_.blocks() && controller_.chat() != nullptr;
+    gate_row_.set_visible(blocked);
+    if (!blocked) return;
+    gate_text_.set_text(gate_.text());
+    const bool known = gate_.kind == models_view::SendGate::Kind::StoppedKnown;
+    gate_load_.set_visible(known);
+    gate_load_.set_label("Load " + gate_.name);
+    gate_load_.set_tooltip_text("Start " + gate_.name + " with the context and device it used last");
+    gate_load_.set_sensitive(controller_.model_busy.empty() && !controller_.download);
 }
 
 Gtk::Widget* ChatPage::message_widget(const ChatConversation& chat, size_t index) {

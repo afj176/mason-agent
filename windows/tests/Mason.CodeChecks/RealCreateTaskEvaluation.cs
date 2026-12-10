@@ -15,7 +15,6 @@ static class RealCreateTaskEvaluation
         var python=CodeCommand.ResolveExecutable("python.exe",workspace);var reviews=new List<object>();
         Task<bool> Review(CodeApproval request,CancellationToken cancellation)
         {
-            if(auto)throw new InvalidOperationException("Auto unexpectedly requested review.");
             var activity=session.Activities.Last();bool allowed=false;using var doc=JsonDocument.Parse(activity.Arguments);var a=doc.RootElement;
             if(activity.Tool=="run_command")try{allowed=CodeCommand.ResolveExecutable(a.GetProperty("executable").GetString()!,workspace).Equals(python,StringComparison.OrdinalIgnoreCase)&&a.GetProperty("directory").GetString()=="."&&a.GetProperty("arguments").EnumerateArray().Select(v=>v.GetString()).SequenceEqual(new[]{"-m","unittest","-v"});}catch(ArgumentException){}
             if(activity.Tool=="run_shell")allowed=a.GetProperty("directory").GetString()=="."&&a.GetProperty("command").GetString()=="python.exe -m unittest -v";
@@ -25,7 +24,7 @@ static class RealCreateTaskEvaluation
         using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(12));
         await new CodeEngine(store,new CodeLocalModel(profile,"","default",s=>Console.WriteLine("BUDGET "+s)),Review,()=>Console.WriteLine("STATE "+session.Detail)).Run(session,request,timeout.Token);
         const string acceptance="import sys,unittest; sys.path.insert(0,sys.argv.pop(1)); from ranges import clamp\nclass T(unittest.TestCase):\n def test_inside(self): self.assertEqual(clamp(2,-5,5),2)\n def test_bounds(self): self.assertEqual(clamp(-9,-5,5),-5); self.assertEqual(clamp(9,-5,5),5)\n def test_equal(self): self.assertEqual(clamp(8,2,2),2)\n def test_invalid(self):\n  with self.assertRaises(ValueError): clamp(0,9,1)\nunittest.main()";
-        var independent=await CodeCommand.Run(python,["-c",acceptance,workspace],workspace,default,auto?workspace:null);var final=await CodeCommand.Run(python,["-m","unittest","-v"],workspace,default,auto?workspace:null);
+        var independent=await CodeCommand.Run(python,["-c",acceptance,workspace],workspace,default);var final=await CodeCommand.Run(python,["-m","unittest","-v"],workspace,default);
         bool testsRun=session.Activities.Any(a=>(a.Tool is "run_command" or "run_shell")&&a.State=="Completed"&&a.Result.Contains("Ran "));
         bool created=session.Changes.Any(c=>c.Path=="ranges.py"&&!c.Restored);
         bool untouched=File.ReadAllText(Path.Combine(workspace,"untouched.txt"))=="preserve this fixture\n"&&File.ReadAllText(Path.Combine(workspace,"test_ranges.py"))==tests;

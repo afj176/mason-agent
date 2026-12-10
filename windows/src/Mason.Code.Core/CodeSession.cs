@@ -328,8 +328,6 @@ public sealed partial class CodeStore : IDisposable
     {
         Root = System.IO.Path.GetFullPath(root);
         SettingsRoot = settingsRoot==null?Root:Path.GetFullPath(settingsRoot);
-        // The sandbox reads each project's allowed folders, hidden paths and passed variables from here.
-        if(OperatingSystem.IsWindows())CodeSandboxProject.SettingsRoot = SettingsRoot;
         directory =System.IO.Path.Combine(Root, "code-sessions"); Directory.CreateDirectory(directory);
         owner = new FileStream(System.IO.Path.Combine(directory, "writer.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
@@ -558,10 +556,9 @@ public sealed record CodeApproval(string Tool, string Description, string Detail
     /// <summary>What an approval rule matches: the command line, relative path or MCP server/tool. Defaults to the description.</summary>
     public string? Subject {get;init;}
     public string RuleSubject => Subject ?? Description;
-    /// <summary>A short headline for a question with choices ("This needs the internet").</summary>
+    /// <summary>A short headline for a question with choices.</summary>
     public string? Title {get;init;}
-    /// <summary>Buttons in order, the last one keeping things as they are (the sandbox question: "Run outside the sandbox",
-    /// "Allow internet for this project", "Keep blocked"). Empty for an ordinary Allow/Decline approval. The host sets
+    /// <summary>Buttons in order, the last one keeping things as they are. Empty for an ordinary Allow/Decline approval. The host sets
     /// <see cref="Chosen"/> to the index picked and returns true for any choice but the last. A host that shows only
     /// Allow/Decline leaves Chosen at -1, read as the first choice when allowed and the last when declined.</summary>
     public IReadOnlyList<string> Choices {get;init;} = [];
@@ -570,7 +567,7 @@ public sealed class CodeResponseException(string message, string response) : Exc
 {
     public string Response { get; } = response.Length > 8000 ? response[..8000] + " [clipped]" : response;
 }
-public sealed record CodeToolResult(string Content, string? ArtifactKind = null, string? ArtifactTarget = null, bool Failed = false, CodeCommandFailure? RuntimeFailure=null)
+public sealed record CodeToolResult(string Content, string? ArtifactKind = null, string? ArtifactTarget = null, bool Failed = false)
 {
     internal string? ChangedFile { get; init; }
     /// <summary>Files a helper changed (delegate_task), which count as this run's changes.</summary>
@@ -610,8 +607,6 @@ public static class CodeProtocol
     public static string WithContext(string request, string context) =>
         context.Length == 0 || !request.StartsWith('{') ? request
             : "{\"context\":" + JsonSerializer.Serialize(context, ModelJson) + (request.Length > 2 ? "," + request[1..] : "}");
-    /// <summary>What Auto's Windows sandbox allows and the one way out; sent with a request only at Auto (agent-loop.md §5).</summary>
-    public const string SandboxText = "Commands require individual human review except at the Auto access level, which only the user selects. Auto runs commands inside a Windows AppContainer sandbox: only the project, its sandbox home and the folders the user allowed are writable; deletes and renames outside them are refused; credential files are unreadable and the environment carries no secrets. Commands run the programs on the user's PATH. Direct network connections are blocked; with Network set to Ask, programs reach the web through Mason's relay (every program after the sandbox setup, Node, Python and .NET before it) and each new host needs the user's approval. Windows PowerShell and PowerShell 7 need the one-time sandbox setup on computers that require it. PowerShell commands preserve machine execution policy; never bypass script policy. Launch Git Bash as its own selected shell rather than nesting it under PowerShell. For .NET builds, use --disable-build-servers and -p:UseSharedCompilation=false to keep compiler lifetime within the command. Never work around these restrictions inside the sandbox; the one way out is outside_sandbox, which the user approves per command. Reviewed commands run with the user's account outside the Auto sandbox; never change the access level yourself. Auto never relaxes file-tool boundaries or Plan restrictions. Never stop to ask the user in prose because the sandbox blocked something; retry with outside_sandbox or let Mason ask.";
     /// <summary>Checks the fields of a tool's arguments: every required field present, nothing outside required and optional.</summary>
     public static void Allowed(JsonElement value, string[] required, params string[] optional)
     {
@@ -632,7 +627,7 @@ public static class CodeProtocol
         Follow applicable AGENTS.md instructions supplied with files. If incompatible with the user's request, explain the conflict.
         The host supplies the enabled tools and their arguments below. Use only the tools available for this action. All paths are relative to the selected workspace. Use "." for its root. write_file creates a file and any missing parent folders; there is no separate folder tool. The supplied recursive inventory includes allowed hidden files. read_file returns numbered lines (offset and limit read part of a long file). Change files with edit_file or apply_edits, copying old_text from the file without its line numbers, or write_file for a whole file; no hashes are needed. Their results show the changed lines with line numbers, so do not read a file again just to see your edit.
         For a browser HTML/CSS/JavaScript task, Node --check may validate JavaScript syntax without changing the project stack; it does not prove browser rendering or behavior. Preserve Auto's NODE_OPTIONS loader settings. A structured command Failure identifies a runtime blocker, not a source-code diagnosis; follow its guidance and never claim validation passed. Use workspace-relative files or the supplied temporary directory rather than hard-coded /tmp paths.
-        Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable in the sandbox, and never offer that as the way forward. Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). When the Auto sandbox blocks a step the request needs, run that command again with outside_sandbox true and a short reason instead of giving up; the user is asked first. All tool directories and file paths are workspace-relative (use "." for the root); do not send the absolute workspace path as a directory argument. Do not search /, /Users, /home or host profiles to discover the project. The supplied workspace inventory and runtime description are authoritative.
+        Preserve the user's requested language and the existing project stack. Runtime availability is not a language preference: never rewrite a project into Python, JavaScript or another framework because its compiler or package is unavailable, and never offer that as the way forward. Frameworks are usually packages, not SDK workloads or templates: when a template is missing, write the project files yourself and restore the packages (for example a WinUI 3 app is a hand-written csproj that references the Microsoft.WindowsAppSDK NuGet package; it needs no workload). All tool directories and file paths are workspace-relative (use "." for the root); do not send the absolute workspace path as a directory argument. Do not search /, /Users, /home or host profiles to discover the project. The supplied workspace inventory and runtime description are authoritative.
         At Plan, file changes and commands are disabled; when the request needs them, call request_access with the reason. File tools exclude secrets, repository metadata and links; listing and search skip what the project's .gitignore and .masonignore hide.
         When the request reveals a lasting fact about this project that the user would want remembered next time (a convention they corrected, the command that runs the tests, where something lives), you may call suggest_note once with one short sentence. Never suggest secrets or one-off details.
         Use null tool only when finished; use ask_user when you need an answer. When the access level allows changes, an introductory promise without tool execution is not completion. At Plan, file changes and commands are disabled and direct answers are allowed. Report failures and remaining work honestly.

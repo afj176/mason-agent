@@ -305,7 +305,7 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertEqual(session.compactions, 1)
         XCTAssertFalse((session.archived ?? []).isEmpty, "the older steps are archived, not lost")
         XCTAssertTrue(session.messages.contains { $0.role == "user" && $0.content.contains("Write four files") }, "the request stays")
-        XCTAssertTrue(session.caught?.contains { $0.kind == "compaction" } == true)
+        XCTAssertEqual(session.turns.last?.compacted?.count, 1, "a thread line, not a Mason caught entry")
     }
 
     func testACutShortClosingSummaryKeepsTheWorkAndDoesNotFail() async throws {

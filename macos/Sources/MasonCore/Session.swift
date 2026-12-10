@@ -230,8 +230,34 @@ public struct Turn: Codable, Equatable, Identifiable {
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude
     /// keep it in the conversation).
     public var reasoning: String?
+    /// Where the conversation was compacted during this request, each shown as one muted line in the thread
+    /// (small-model-harness.md §6). Not a "Mason caught" entry.
+    public var compacted: [Compacted]?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
+}
+
+/// One compaction in a request: where it happened and how large the prompt was before and after it.
+public struct Compacted: Codable, Equatable, Identifiable {
+    public var id = UUID()
+    /// The index in the session's activities of the call it came before.
+    public var at: Int
+    /// Prompt tokens before the compaction, and after it: estimated at once, then the model's own count once it answers.
+    public var before: Int?
+    public var after: Int?
+    public init(at: Int, before: Int?, after: Int?) { self.at = at; self.before = before; self.after = after }
+
+    public static let label = "Context compacted"
+    /// "Context compacted · 26k → 14k", or "Context compacted" when the sizes are not known.
+    public var line: String {
+        guard let before, let after, before > 0, after > 0 else { return Compacted.label }
+        return Compacted.label + " · " + LiveStrip.compact(before) + " → " + LiveStrip.compact(after)
+    }
+    /// The prompt after a compaction, estimated from how much of the conversation's text is left.
+    public static func estimate(before: Int?, textBefore: Int, textAfter: Int) -> Int? {
+        guard let before, before > 0, textBefore > 0 else { return nil }
+        return max(1, Int((Double(before) * Double(textAfter) / Double(textBefore)).rounded()))
+    }
 }
 
 public struct Session: Codable, Identifiable {

@@ -52,6 +52,8 @@ public enum StepEntry: Equatable, Sendable {
     case thought(Double)
     case note(String)
     case step(StepRow)
+    /// A muted line where the conversation was compacted: "Context compacted · 26k → 14k".
+    case marker(String)
 }
 
 public enum Steps {
@@ -68,13 +70,15 @@ public enum Steps {
     public static func entries(_ turn: Turn, activities: [Activity]) -> [StepEntry] {
         var entries: [StepEntry] = []
         if let thought = turn.thought, thought > 0 { entries.append(.thought(thought)) }
-        let notes = turn.notes ?? []
-        var used = 0
+        let notes = turn.notes ?? [], marks = turn.compacted ?? []
+        var used = 0, marked = 0
         for row in rows(activities, changes: turn.changes) {
             let position = turn.firstActivity + row.first
+            while marked < marks.count, marks[marked].at <= position { entries.append(.marker(marks[marked].line)); marked += 1 }
             while used < notes.count, notes[used].at <= position { entries.append(.note(notes[used].text)); used += 1 }
             entries.append(.step(row))
         }
+        while marked < marks.count { entries.append(.marker(marks[marked].line)); marked += 1 }
         while used < notes.count { entries.append(.note(notes[used].text)); used += 1 }
         return entries
     }

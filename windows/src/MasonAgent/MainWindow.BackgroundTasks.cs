@@ -335,7 +335,7 @@ public sealed partial class MainWindow
                 if (session.Mode != "build" || session.Permission != CodePermission.Auto) throw new InvalidOperationException("Select Auto in Build to start a workspace terminal.");
                 var executable = new TextBox { Header = "Executable", Text = "cmd.exe" };
                 var args = new TextBox { Header = "Argument array", Text = "[\"/D\",\"/Q\"]" };
-                var dialog = new ContentDialog { Title = "Start a sandboxed terminal", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Content = Stack(executable, args), PrimaryButtonText = "Start", CloseButtonText = "Cancel" };
+                var dialog = new ContentDialog { Title = "Start a terminal", XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Content = Stack(executable, args), PrimaryButtonText = "Start", CloseButtonText = "Cancel" };
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
                 var command = new TerminalLaunch(executable.Text.Trim(), System.Text.Json.JsonSerializer.Deserialize<string[]>(args.Text) ?? [], ".");
                 tasks.Start(Path.Combine(AppContext.BaseDirectory, "mason.exe"), session.Workspace, "Terminal · " + command.Executable, "", "terminal", CodePermission.Auto, terminal: command);
@@ -367,8 +367,7 @@ public sealed partial class MainWindow
                 using var bytes = new MemoryStream(Convert.FromBase64String(jpeg)); using var stream = bytes.AsRandomAccessStream();
                 var image = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(); await image.SetSourceAsync(stream); body.Children.Add(new Image { Source = image, MaxHeight = 220 });
             }
-            // The sandbox question offers its own choices (Run outside the sandbox, Allow internet for this project, Keep
-            // blocked), one button each, the same as a run in the foreground.
+            // A question with choices offers one button each, the same as a run in the foreground.
             var choices = CodeApprovalChoices.Of(request.Approval);
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = tasks.Spec(id).Name + " needs your OK", Content = CodeScroll(body),
                 PrimaryButtonText = "Allow once", SecondaryButtonText = "Decline", CloseButtonText = "Later" };

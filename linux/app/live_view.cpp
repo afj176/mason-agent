@@ -351,7 +351,7 @@ void LiveView::times(Row& row, const live::Item& item) {
     std::string shown;
     if (item.kind == live::ItemKind::Thinking) {
         row.label->set_text(item.running() ? "Thinking · " + live::elapsed(seconds) : item.replayed ? std::string(reasoning::kCaption) : "Thought for " + live::elapsed(std::max(1, seconds)));
-    } else if (item.running() || seconds > 0) {
+    } else if (item.state != kNoteState && (item.running() || seconds > 0)) {
         shown = "· " + live::elapsed(seconds);
     }
     row.time->set_text(shown);
@@ -370,7 +370,11 @@ void LiveView::refresh(Row& row, const live::Item& item) {
         row.spinner->set_visible(running);
         if (running) row.spinner->start();
         else row.spinner->stop();
-        row.mark->set_visible(!running && item.kind != live::ItemKind::Thinking);
+        // A note (a compaction) is one muted line: no mark, no time (small-model-harness.md §6).
+        const bool note = item.state == kNoteState;
+        row.mark->set_visible(!running && !note && item.kind != live::ItemKind::Thinking);
+        if (note) row.label->add_css_class("dim-label");
+        else row.label->remove_css_class("dim-label");
         for (const char* tone : {"success", "error", "warning"}) row.mark->remove_css_class(tone);
         const bool skipped = item.state == "skipped", denied = item.state == "denied";
         row.mark->set_from_icon_name(item.state == "completed" ? "emblem-ok-symbolic" : denied ? "action-unavailable-symbolic" : skipped ? "view-refresh-symbolic" : "dialog-error-symbolic");

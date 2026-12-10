@@ -55,11 +55,13 @@ extension Agent {
         return (rows.joined(separator: "\n") + "\n" + trailer, data.count <= Workspace.maxFileBytes ? text : nil)
     }
 
-    /// What a write or edit returns: the path, +a −r line counts and the changed region numbered with three lines of
-    /// context, so the model never has to read the file again to see its edit.
-    static func changeResult(_ verb: String, path: String, before: String?, after: String, loose: Bool = false, changes: Int? = nil) -> String {
+    /// What a write or edit returns: the path and +a −r line counts. An edit adds the changed region numbered with three
+    /// lines of context, so the model never has to read the file again to see its edit; a write or a new file is that
+    /// one line only, since the model wrote every line of it (small-model-harness.md §2).
+    static func changeResult(_ verb: String, path: String, before: String?, after: String, loose: Bool = false, changes: Int? = nil, region showsRegion: Bool = true) -> String {
         let counts = Diff.counts(before: before, after: after)
         let head = "\(verb) \(path)" + (changes.map { " with \($0) change\($0 == 1 ? "" : "s")" } ?? "") + " (+\(counts.added) −\(counts.removed))." + (loose ? " " + FileTools.looseNote : "")
+        guard showsRegion, before != nil else { return head }
         let region = FileTools.changedRegion(before: before, after: after)
         return region.isEmpty ? head : head + "\n" + region
     }

@@ -4969,7 +4969,7 @@ static void test_harness_fixes() {
         if (shell::sandbox_available()) {
             agent.run(session, "Count.");
             CHECK(session.activities.size() == 1 && session.activities[0].state == "completed");
-            CHECK(model.seen[1].back().content.find("40000") != std::string::npos && model.seen[1].back().content.find("KiB omitted") != std::string::npos);
+            CHECK(model.seen[1].back().content.find("40000") != std::string::npos && model.seen[1].back().content.find("characters left out of the middle") != std::string::npos);
         }
     }
 
@@ -5278,7 +5278,7 @@ static void test_caught_ledger() {
     CHECK(saved.caught.size() == session.caught.size() && saved.turns.back().caught.size() == session.caught.size() && saved.turns.back().steps_saved == session.turns.back().steps_saved);
     const std::string said = caught::outcome(session.caught);
     CHECK(starts_with(said, "Mason caught " + std::to_string(kinds.size()) + ": ") && said.find("loops stopped") != std::string::npos && said.find("1 escaped write refused") != std::string::npos);
-    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::label("compaction") == "Compacted the context" && caught::kinds().size() == 10);
+    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::kinds().size() == 9 && std::count(caught::kinds().begin(), caught::kinds().end(), "compaction") == 0);
     CHECK(caught::outcome({{"loop", "", "", ""}, {"loop", "", "", ""}, {"script_error", "", "", ""}}) == "Mason caught 3: 2 loops stopped, 1 JavaScript error");
     // The run is on the model's record, with what was caught.
     const std::optional<ModelRecord> record = records::find("ledger-model", box.home);
@@ -7301,8 +7301,8 @@ static void test_step_out() {
         agent.run(automatic, "Restore the packages.");
         CHECK(asked.size() == 2);
         if (asked.size() == 2) {
-            CHECK(starts_with(asked[0].title, step_out::kTitle) && asked[0].detail.rfind("Why: The restore needs registry.npmjs.org.", 0) == 0 && asked[0].subject == "echo stepped-out");
-            CHECK(starts_with(asked[1].title, step_out::kTitle) && asked[1].detail.rfind("Why: The compiler is refused.", 0) == 0);
+            CHECK(asked[0].heading == step_out::kTitle && asked[0].title == "echo stepped-out" && starts_with(asked[0].detail, "bash · in ") && asked[0].detail.find("\n\nWhy: The restore needs registry.npmjs.org.") != std::string::npos && asked[0].subject == "echo stepped-out");
+            CHECK(asked[1].heading == step_out::kTitle && asked[1].title == "sh -c 'echo command-out'" && starts_with(asked[1].detail, "in ") && asked[1].detail.find("\n\nWhy: The compiler is refused.") != std::string::npos);
         }
         CHECK(automatic.activities.size() >= 2);
         if (automatic.activities.size() >= 2) {
@@ -9242,7 +9242,7 @@ static void test_agent_loop() {
         CHECK(keep::commit_message("Done.", {created}) == "Add hello.txt\n\nChanged by Mason:\n- hello.txt\n");
     }
 
-    // §11 run_shell needs only command; the approval shows the real time limit.
+    // §11 run_shell needs only command.
     {
         Sandbox box;
         SessionStore store(box.home);
@@ -9251,7 +9251,7 @@ static void test_agent_loop() {
         model.replies = {call("run_shell", {{"command", "true"}}), call("run_shell", {{"command", "true"}, {"timeout_seconds", 45}}), say("Done.")};
         std::vector<std::string> details;
         Agent(store, model, [&](const ApprovalRequest& request) { details.push_back(request.detail); return true; }, quiet).run(session, "Run");
-        CHECK(details.size() == 2 && details[0].find("Limit: 2 minutes.") != std::string::npos && details[1].find("Limit: 45 seconds.") != std::string::npos);
+        CHECK(details.size() == 2 && starts_with(details[0], "bash · in ") && details[0] == details[1]);  // small-model-harness.md §4: one small line, the shell and the folder
         const ToolSpec shell_tool = *std::find_if(Agent::tools().begin(), Agent::tools().end(), [](const ToolSpec& tool) { return tool.name == "run_shell"; });
         CHECK(shell_tool.parameters["required"] == json::array({"command"}));
     }
@@ -9386,6 +9386,194 @@ static void test_agent_loop() {
     }
 }
 
+/// docs/design/small-model-harness.md §7 on Linux: the composers send only when a model can answer.
+static void test_no_model_no_send() {
+    using models_view::SendGate;
+    using models_view::send_gate;
+    const std::vector<LocalModel> library = {{"Qwen3-8B-Q4_K_M", "/models/Qwen3-8B-Q4_K_M.gguf", 5, "Downloads"}};
+    const ModelEndpoint mason{"http://127.0.0.1:8099/", "mason-1a2b3c4d", ""};
+    const ModelEndpoint own{"http://127.0.0.1:1234/", "qwen3-8b", ""};
+
+    // Nothing ever chosen: "Choose a model to start." and Send off.
+    SendGate gate = send_gate(false, false, std::nullopt, "", library, false);
+    CHECK(gate.kind == SendGate::Kind::None && gate.blocks() && gate.text() == "Choose a model to start.");
+    // A model in use, Mason's or the user's own, sends.
+    CHECK(send_gate(true, false, mason, library[0].path, library, true).kind == SendGate::Kind::Ready);
+    CHECK(send_gate(true, false, own, "", {}, false).kind == SendGate::Kind::Ready);
+    CHECK(!send_gate(true, false, std::nullopt, "", {}, false).blocks());
+    // Loading: not gated; the message is held until the model is ready.
+    gate = send_gate(false, true, mason, library[0].path, library, true);
+    CHECK(gate.kind == SendGate::Kind::Loading && !gate.blocks() && gate.text().empty());
+    // Mason's model, stopped, its file in the library: "No model is running." and Load <name>.
+    gate = send_gate(false, false, mason, library[0].path, library, true);
+    CHECK(gate.kind == SendGate::Kind::StoppedKnown && gate.blocks() && gate.text() == "No model is running.");
+    CHECK(gate.name == "Qwen3-8B-Q4_K_M" && gate.path == library[0].path);
+    // Before the library is scanned the file itself names it.
+    gate = send_gate(false, false, mason, "/elsewhere/Llama-3.2-3B.Q8_0.gguf", {}, true);
+    CHECK(gate.kind == SendGate::Kind::StoppedKnown && gate.name == "Llama-3.2-3B.Q8_0");
+    gate = send_gate(false, false, mason, "/elsewhere/phi-4-mini", {}, true);
+    CHECK(gate.kind == SendGate::Kind::StoppedKnown && gate.name == "phi-4-mini");
+    // Mason's model whose file is gone, or never recorded: no Load, Open Models only.
+    gate = send_gate(false, false, mason, "/gone/model.gguf", {}, false);
+    CHECK(gate.kind == SendGate::Kind::StoppedUnknown && gate.blocks() && gate.text() == "No model is running." && gate.name.empty());
+    CHECK(send_gate(false, false, mason, "", library, false).kind == SendGate::Kind::StoppedUnknown);
+    // A file remembered without an endpoint (older preferences) is still Mason's to start.
+    CHECK(send_gate(false, false, std::nullopt, library[0].path, library, true).kind == SendGate::Kind::StoppedKnown);
+    // A server the user runs is never gated, even when not connected now, and even with an older Mason file remembered.
+    gate = send_gate(false, false, own, library[0].path, library, true);
+    CHECK(gate.kind == SendGate::Kind::Ready && !gate.blocks());
+    CHECK(models_view::mason_alias("mason-1a2b3c4d") && !models_view::mason_alias("qwen3-8b") && !models_view::mason_alias("my-mason-model"));
+}
+
+/// docs/design/small-model-harness.md §2–§6 on Linux: tool results sized to the window, command rules that understand
+/// chained commands, the ask's words, a refused web search, and compaction as a thread line.
+static void test_small_model_harness() {
+    Sandbox box;
+    fs::create_directories(box.home / "approval-rules");
+
+    // §3: a chained command runs without asking only when every part is allowed; cd parts are dropped.
+    {
+        ApprovalRules rules(box.home, "/rules-project");
+        rules.add("run_shell", "dotnet build");
+        rules.add("run_shell", "git status");
+        CHECK(rules.allows("run_shell", "dotnet build -c Release"));
+        CHECK(rules.allows("run_shell", "dotnet build"));
+        CHECK(!rules.allows("run_shell", "dotnet buildx"));                       // word boundary
+        CHECK(!rules.allows("run_shell", "dotnet build && rm -rf out"));          // every part must be allowed
+        CHECK(!rules.allows("run_shell", "dotnet build; curl example.com"));
+        CHECK(!rules.allows("run_shell", "dotnet build | sh"));
+        CHECK(!rules.allows("run_shell", "dotnet build || reboot"));
+        CHECK(!rules.allows("run_shell", "dotnet build & reboot"));
+        CHECK(!rules.allows("run_shell", "git status\nnpm publish"));
+        CHECK(rules.allows("run_shell", "cd PerfMonitor && dotnet build"));      // a leading cd is dropped
+        CHECK(rules.allows("run_shell", "cd sub\ngit status && dotnet build 2>&1"));
+        CHECK(rules.allows("run_shell", "/usr/bin/dotnet build"));               // the program by its name
+        CHECK(rules.allows("run_command", "'dotnet' 'build' '-c' 'Release'"));    // run_shell and run_command share rules
+        CHECK(!rules.allows("run_shell", "dotnet build $(cat targets)"));         // $( always asks
+        CHECK(!rules.allows("run_shell", "dotnet build `cat targets`"));          // so does a backtick
+        CHECK(!rules.allows("run_shell", "dotnet build \"$(cat targets)\""));
+        CHECK(rules.allows("run_shell", "dotnet build '$(literal)'"));            // not expanded inside single quotes
+        rules.add("run_shell", "echo");
+        CHECK(rules.allows("run_shell", "echo \"a && rm -rf b; c\""));            // separators inside quotes are text
+        // A deny rule wins over any allow rule, for any part, and is kept.
+        rules.add("run_shell", "git push", false);
+        CHECK(rules.decide("run_shell", "git status && git push origin main") == std::optional<bool>(false));
+        CHECK(ApprovalRules(box.home, "/rules-project").decide("run_shell", "cd x && git push") == std::optional<bool>(false));
+        CHECK(!ApprovalRules(box.home, "/rules-project").decide("run_shell", "npm test"));
+        CHECK(ApprovalRules(box.home, "/rules-project").decide("run_shell", "git status") == std::optional<bool>(true));
+        // Other tools keep matching by prefix.
+        rules.add("edit_file", "src/");
+        CHECK(rules.allows("edit_file", "src/app.cpp") && !rules.allows("edit_file", "tests/app.cpp"));
+        const auto parts = ApprovalRules::command_parts("cd a && b c | d; e 2>&1");
+        CHECK(parts && parts->size() == 3 && (*parts)[0] == (std::vector<std::string>{"b", "c"}) && (*parts)[2] == (std::vector<std::string>{"e", "2>&1"}));
+        CHECK(!ApprovalRules::command_parts("echo $(date)"));
+        CHECK(ApprovalRules::part_matches("git status", {"git", "status", "-s"}) && !ApprovalRules::part_matches("git status", {"git", "statusx"}) && !ApprovalRules::part_matches("git status", {"git"}));
+    }
+    // The offered rule: the first remaining part's program and its first argument when that is not an option; never a cd.
+    CHECK(ApprovalRules::suggestion("run_shell", "cd PerfMonitor && dotnet build") == "dotnet build");
+    CHECK(ApprovalRules::suggestion("run_shell", "git status") == "git status");
+    CHECK(ApprovalRules::suggestion("run_shell", "npm test -- --watch") == "npm test");
+    CHECK(ApprovalRules::suggestion("run_shell", "ls -la src") == "ls");
+    CHECK(ApprovalRules::suggestion("run_shell", "/usr/bin/make") == "make");
+    CHECK(ApprovalRules::suggestion("run_command", "'/usr/bin/git' 'status' '--short'") == "git status");
+    CHECK(ApprovalRules::suggestion("edit_file", "src/app/main.cpp") == "src/app/");
+
+    // §2: about a tenth of the window in characters, 4,000 to 30,000, 32K when unknown.
+    CHECK(result_budget::characters(0) == 13107 && result_budget::characters(32768) == 13107);
+    CHECK(result_budget::characters(8192) == 4000 && result_budget::characters(1000000) == 30000);
+    {
+        CHECK(result_budget::fit("run_shell", "exit 0\nshort", 0) == "exit 0\nshort");
+        std::string output = "exit 0\n";
+        for (int line = 1; line <= 3000; line++) output += "line " + std::to_string(line) + "\n";
+        const std::string fitted = result_budget::fit("run_shell", output, 0);
+        CHECK(utf8_length(fitted) < 13107 + 300 && starts_with(fitted, "exit 0\nline 1\n") && ends_with(fitted, "line 3000\n"));
+        CHECK(fitted.find("characters left out of the middle to fit the model's context. Run a narrower command (filter the output, or write it to a file and read part of it) to see more.]") != std::string::npos);
+        CHECK(fitted.find("\nline 1500\n") == std::string::npos);
+        // The number said is what was left out.
+        const size_t open = fitted.find("\n\n["), close = fitted.find("]\n\n");
+        std::string count = fitted.substr(open + 3, fitted.find(' ', open + 3) - open - 3);
+        count.erase(std::remove(count.begin(), count.end(), ','), count.end());
+        CHECK(open != std::string::npos && close != std::string::npos && fitted.substr(0, open).size() + std::stoul(count) + fitted.substr(close + 3).size() == output.size());
+        CHECK(result_budget::fit("read_file", std::string(20000, 'x'), 0).find("Read a smaller range with offset and limit to see the rest.") != std::string::npos);
+        CHECK(result_budget::fit("mcp__docs__search", std::string(40000, 'x'), 300000).find("Ask for a smaller part to see the rest.") != std::string::npos);
+    }
+
+    // §5: DuckDuckGo's bot check is a refusal, not an empty search.
+    CHECK(web::search_refused(202, "") && web::search_refused(200, "<html><script src=\"/dist/anomaly.js\"></script><form id=\"challenge-form\"></form></html>"));
+    CHECK(!web::search_refused(200, kSearchPage) && !web::search_refused(200, "<html>changed</html>"));
+    {
+        FakeWeb site;
+        site.pages["https://html.duckduckgo.com/html/?q=blocked"] = {202, "text/html", "", "<html><body><div class=\"anomaly-modal\">Unfortunately, bots use DuckDuckGo too.</div></body></html>", false};
+        site.pages["https://html.duckduckgo.com/html/?q=checked"] = {200, "text/html", "", "<html><script src=\"/anomaly.js\"></script></html>", false};
+        site.pages["https://html.duckduckgo.com/html/?q=empty"] = {200, "text/html", "", "<html><body>No results.</body></html>", false};
+        web::Access access([](const std::string&) { return true; }, site.resolve(), site.fetch());
+        const web::Access::Result blocked = access.search("blocked");
+        CHECK(blocked.text == "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch." && blocked.results == 0);
+        CHECK(access.search("checked").text == web::kSearchRefused);
+        CHECK(access.search("empty").text == "No results, or DuckDuckGo changed its page.");
+        // A page comes in pieces that fit the window, so the "more" note never skips text.
+        site.pages["https://docs.example/long"] = {200, "text/plain", "", std::string(25000, 'a'), false};
+        CHECK(ends_with(access.fetch("https://docs.example/long", 0, nullptr, 12607).text, "(more: call web_fetch with offset 12607)"));
+    }
+
+    // §6: a compaction is a thread line, not a "Mason caught" entry; the reading never goes above the window.
+    CHECK(compaction::line(26000, 14000) == "Context compacted · 26k → 14k" && compaction::line(0, 14000) == "Context compacted");
+    CHECK(caught::outcome({{"compaction", "", "", ""}, {"loop", "", "", ""}}) == "Mason caught 1: 1 loop stopped" && caught::outcome({{"compaction", "", "", ""}}).empty());
+    {
+        RunProgress over;
+        over.prompt_tokens = 37000;
+        over.window = 32768;
+        const std::vector<std::string> strip = over.strip();
+        CHECK(!strip.empty() && starts_with(strip.back(), records::thousands(32768) + " / "));
+    }
+
+    // Through the agent: a write answers with one line; long command output keeps its start and end.
+    {
+        SessionStore store(box.home);
+        Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "notes.txt"}, {"content", "one\ntwo\n"}}),
+                         call("run_shell", {{"command", "seq 1 20000"}}), say("Done.")};
+        std::vector<ApprovalRequest> asked;
+        Agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, [](const AgentEvent&) {}).run(session, "Write notes and count.");
+        CHECK(model.seen.size() == 3);
+        if (model.seen.size() == 3) {
+            CHECK(model.seen[1].back().role == "tool" && starts_with(model.seen[1].back().content, "Created notes.txt (+2 −0)."));
+            CHECK(model.seen[1].back().content.find("1\tone") == std::string::npos);
+            const std::string& counted = model.seen[2].back().content;
+            CHECK(starts_with(counted, "exit 0\n1\n2\n") && counted.find("20000") != std::string::npos && utf8_length(counted) < 13107 + 400);
+            CHECK(counted.find("characters left out of the middle to fit the model's context.") != std::string::npos);
+        }
+        // §4: the ask's title is the command as written, headed "Run this command?", with the shell and folder under it.
+        CHECK(!asked.empty() && asked.back().heading == "Run this command?" && asked.back().title == "seq 1 20000" && asked.back().detail == "bash · in the project");
+    }
+    CHECK(command_ask::where("/bin/bash", "/home/me/Pformer", "/home/me/Pformer/PerfMonitor") == "bash · in PerfMonitor");
+    CHECK(command_ask::where("", "/home/me/Pformer", ".") == "in the project");
+    CHECK(command_ask::line("dotnet", {"build", "-c", "Release", "my app"}) == "dotnet build -c Release 'my app'");
+    {
+        // A run that compacts shows one muted line where it happened, and nothing on the ledger.
+        SessionStore store(box.home);
+        Session busy = store.create(Workspace(box.project.string()).root(), Permission::ReadOnly);
+        ScriptedModel answers;
+        for (int number = 1; number <= 4; number++) answers.replies.push_back(say("Answer."));
+        for (int number = 1; number <= 4; number++) Agent(store, answers, nullptr, [](const AgentEvent&) {}).run(busy, "question " + std::to_string(number));
+        busy.prompt_tokens = 900;
+        ScriptedModel model;
+        model.window = 1000;
+        model.replies = {say("Earlier: questions were answered."), say("Five.")};
+        std::vector<AgentEvent> events;
+        Agent(store, model, nullptr, [&](const AgentEvent& event) { events.push_back(event); }).run(busy, "fifth question");
+        CHECK(busy.compactions == 1);
+        const auto line = std::find_if(busy.turns.back().notes.begin(), busy.turns.back().notes.end(), [](const TurnNote& note) { return note.kind == "check" && note.state == kNoteState; });
+        CHECK(line != busy.turns.back().notes.end() && line->text.rfind("Context compacted · 900 → ", 0) == 0);
+        CHECK(std::none_of(busy.caught.begin(), busy.caught.end(), [](const Caught& entry) { return entry.kind == "compaction"; }));
+        CHECK(std::none_of(events.begin(), events.end(), [](const AgentEvent& event) { return event.kind == AgentEvent::Kind::Caught; }));
+        // Live and replayed, it is a check row in the note state: no mark, no time.
+        live::Turn shown = live::replay(busy.turns.back(), {});
+        CHECK(std::any_of(shown.items.begin(), shown.items.end(), [](const live::Item& item) { return item.kind == live::ItemKind::Check && item.state == kNoteState && starts_with(item.text, "Context compacted"); }));
+    }
+}
+
 int main(int argc, char** argv) {
     // Inside the sandbox this program is started as the forwarder to Mason's network relay.
     if (const auto forwarded = mason::network::maybe_forward(argc, argv)) return *forwarded;
@@ -9397,7 +9585,7 @@ int main(int argc, char** argv) {
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},
         {"downloads that pause and resume", test_resumable_downloads}, {"thinking for planning only", test_thinking_for_planning}, {"a draft session's sidebar row", test_draft_session_row}, {"live runs", test_live_runs}, {"rewind to here", test_rewind}, {"changes filter", test_changes_filter}, {"rich replies", test_rich_replies}, {"step out of the sandbox", test_step_out}, {"files and @ mentions", test_file_mentions}, {"harness speed", test_harness_speed}, {"review fixes", test_review_fixes},
-        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop},
+        {"sandbox escapes", test_sandbox_escapes}, {"sandbox through every shell", test_sandbox_shells}, {"harness parity", test_harness_parity}, {"harness parity gaps", test_harness_parity_gaps}, {"agent loop", test_agent_loop}, {"small-model harness", test_small_model_harness}, {"no model, no send", test_no_model_no_send},
     };
     // MASON_TEST_ONLY=name runs the tests whose name contains it.
     const char* only = std::getenv("MASON_TEST_ONLY");

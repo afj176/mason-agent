@@ -73,7 +73,7 @@ static class LanguageChecks
 
             using (var store = new CodeStore(Path.Combine(root, "state"), home))
             {
-                // Through the engine: the server is not sandboxed, so starting it is asked about once for the request.
+                // Through the engine: the server runs with the user's account, so starting it is asked about once for the request.
                 // The checks run before each edit's result goes back here, so each result can be read on its own; the
                 // checks that run beside the model are in HarnessFollowChecks.
                 CodeEngine.ChecksAlongside = false;

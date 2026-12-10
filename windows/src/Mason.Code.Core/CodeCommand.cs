@@ -6,14 +6,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Mason.Code;
 
-public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncated)
-{
-    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    public CodeCommandFailure? Failure {get;init;}
-    /// <summary>Paths outside the writable areas a sandboxed command tried to write (docs/design/sandbox.md §2).</summary>
-    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string>? Refused {get;init;}
-}
+public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncated);
 
 /// <summary>Noninteractive Windows commands, assigned to a kill-on-close job before the first instruction runs.</summary>
 public static class CodeCommand
@@ -80,53 +73,20 @@ public static class CodeCommand
         }
         return null;
     }
-    public static Task<CodeCommandResult> Run(string executable, IReadOnlyList<string> arguments, string directory, CancellationToken cancellation, string? sandboxWorkspace = null, CodeNetworkAccess? network=null,
+    /// <summary>Runs a command with the user's account and environment (Windows has no command sandbox since 2026-12-10):
+    /// stdin is NUL or the terminal, stdout and stderr go to a bounded log, the whole tree ends with the job on timeout,
+    /// cancellation or exit.</summary>
+    public static async Task<CodeCommandResult> Run(string executable, IReadOnlyList<string> arguments, string directory, CancellationToken cancellation,
         TimeSpan? timeout=null,Action<Func<string>>? observeLog=null,Action<Func<int,bool>>? observeOwner=null,CodeTerminalInput? terminal=null)
     {
-        if(sandboxWorkspace==null)return RunCore(executable,arguments,directory,cancellation,null,null,timeout,observeLog,observeOwner,terminal);
-        // Windows debug events belong to the OS thread that created the process, not an async continuation.
-        var completion=new TaskCompletionSource<CodeCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        new Thread(()=>
-        {
-            try { completion.TrySetResult(RunCore(executable,arguments,directory,cancellation,sandboxWorkspace,network,timeout,observeLog,observeOwner,terminal).GetAwaiter().GetResult()); }
-            catch(OperationCanceledException){completion.TrySetCanceled(cancellation);}
-            catch(Exception error){completion.TrySetException(error);}
-        }) { IsBackground=true,Name="Mason Agent Auto compatibility broker" }.Start();
-        return completion.Task;
-    }
-    static async Task<CodeCommandResult> RunCore(string executable,IReadOnlyList<string> arguments,string directory,CancellationToken cancellation,string? sandboxWorkspace,CodeNetworkAccess? network,TimeSpan? timeout,Action<Func<string>>? observeLog,Action<Func<int,bool>>? observeOwner,CodeTerminalInput? terminal)
-    {
         cancellation.ThrowIfCancellationRequested();
-        using var sandbox = sandboxWorkspace == null ? null : new CodeSandbox(sandboxWorkspace,executable,cancellation);
-        cancellation.ThrowIfCancellationRequested();
-        bool windowsPowerShell = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
-        if (sandbox != null) executable = sandbox.Executable;
-        // Windows PowerShell 5.1 defaults to a single-threaded COM apartment, whose waits go through COM and fail under the
-        // fully restricted token (E_FAIL in the pipeline thread); the multithreaded apartment waits on the kernel directly.
-        if (sandbox is { FullyRestricted: true } && windowsPowerShell && !arguments.Any(a => a.Equals("-MTA", StringComparison.OrdinalIgnoreCase) || a.Equals("-STA", StringComparison.OrdinalIgnoreCase)))
-            arguments = ["-MTA", .. arguments];
-        if(sandbox?.Handoff is {} launch&&executable.Equals(launch.LogicalShell,StringComparison.OrdinalIgnoreCase))
-        {
-            arguments=[launch.LogicalShell,CommandLine(executable,arguments)];executable=launch.Bootstrap;
-        }
-        var log = Path.Combine(sandbox?.Scratch ?? Path.GetTempPath(), "mason-command-" + Guid.NewGuid().ToString("N") + ".log");
+        var log = Path.Combine(Path.GetTempPath(), "mason-command-" + Guid.NewGuid().ToString("N") + ".log");
         try
         {
             using var job = CreateJobObject(IntPtr.Zero, null); if (job.IsInvalid) throw new Win32Exception();
-            // Kill the whole tree when the job closes; a sandboxed command may run at most ProcessLimit processes at once (§8).
-            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = sandbox==null ? 0x2000u : SandboxLimitFlags, Active = ProcessLimit } };
+            // Kill the whole tree when the job closes.
+            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = 0x2000u } };
             if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>())) throw new Win32Exception();
-            // §7: with the administrator network setup in place every program uses Mason's proxy; without it the relay
-            // and the per-runtime adapters keep working as before.
-            bool viaProxy=sandbox!=null&&network!=null&&CodeSandboxNetwork.Ready;
-            using var proxy=viaProxy?new CodeNetworkProxy(network!,cancellation):null;
-            using var relay=sandbox!=null&&network!=null&&!viaProxy?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
-            bool localServers=sandbox!=null&&CodeSandboxNetwork.Ready&&CodeLocalServers.Enabled(CodeSandboxProject.SettingsRoot,sandboxWorkspace!);
-            if(proxy!=null)sandbox!.ConfigureProxy(proxy.Url,localServers);
-            if(relay!=null)sandbox!.ConfigureNetwork(relay.Path);
-            if(localServers)sandbox!.AllowLocalServers();
-            // The folders above the user profile (C:\Users, C:\) are readable only once the administrator setup granted them.
-            if(sandbox!=null&&CodeSandboxFolders.Applied)sandbox.AddCapability(CodeSandboxFolders.CapabilitySid);
             var security = new Security { Length = Marshal.SizeOf<Security>(), Inherit = true };
             var nativeLog=log.StartsWith(@"\\",StringComparison.Ordinal) ? @"\\?\UNC\"+log[2..] : @"\\?\"+log;
             using var output = CreateFile(nativeLog, 0x40000000, 3, ref security, 2, 0x80, IntPtr.Zero);
@@ -140,42 +100,25 @@ public static class CodeCommand
                     return Encoding.UTF8.GetString(bytes,0,RandomAccess.Read(live,bytes,size-bytes.Length));
                 }catch(ObjectDisposedException){return "";}
             });
-            using var input = CreateFile(sandbox==null?"NUL":@"\\?\GLOBALROOT\Device\Null", sandbox==null?0x80000000:0xc0000000, 3, ref security, 3, 0x80, IntPtr.Zero);
+            using var input = CreateFile("NUL", 0x80000000, 3, ref security, 3, 0x80, IntPtr.Zero);
             IntPtr stdin=terminal?.Child.DangerousGetHandle()??input.DangerousGetHandle();
             if (input.IsInvalid) throw new Win32Exception();
-            using var outputPipe=sandbox==null?null:new CodeOutputPipe();
-            var standardOutput=outputPipe?.Writer??output;
-            int attributeCount = sandbox == null ? 1 : 3;
-            IntPtr size = IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero, attributeCount, 0, ref size);
+            IntPtr size = IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
             var attributes = Marshal.AllocHGlobal(size); var handles = Marshal.AllocHGlobal(IntPtr.Size * 2);
             Info info = default; bool initialized = false;
-            var capabilities = IntPtr.Zero; var policy = IntPtr.Zero; var environment = IntPtr.Zero;
             try
             {
-                if (!InitializeProcThreadAttributeList(attributes, attributeCount, 0, ref size)) throw new Win32Exception();
+                if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)) throw new Win32Exception();
                 initialized = true;
-                Marshal.WriteIntPtr(handles, 0, stdin); Marshal.WriteIntPtr(handles, IntPtr.Size, standardOutput.DangerousGetHandle());
+                Marshal.WriteIntPtr(handles, 0, stdin); Marshal.WriteIntPtr(handles, IntPtr.Size, output.DangerousGetHandle());
                 if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20002, handles, (IntPtr)(IntPtr.Size * 2), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-                if (sandbox != null)
-                {
-                    capabilities = Marshal.AllocHGlobal(Marshal.SizeOf<Capabilities>());
-                    Marshal.StructureToPtr(new Capabilities { Sid = sandbox.Sid, CapabilitySids = sandbox.Capabilities, Count = sandbox.CapabilityCount }, capabilities, false);
-                    if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20009, capabilities, (IntPtr)Marshal.SizeOf<Capabilities>(), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-                    // A plain AppContainer, not LPAC (no PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY): LPAC cannot open the
-                    // Winsock driver, so no socket at all. The fully restricted token (CodeSandbox) bounds reads, writes and deletes.
-                    environment = sandbox.EnvironmentBlock();
-                }
-                var startup = new StartupEx { Startup = new Startup { Size = Marshal.SizeOf<StartupEx>(), Desktop = sandbox?.DesktopName, Flags = 0x100, Input = stdin, Output = standardOutput.DangerousGetHandle(), Error = standardOutput.DangerousGetHandle() }, Attributes = attributes };
+                var startup = new StartupEx { Startup = new Startup { Size = Marshal.SizeOf<StartupEx>(), Flags = 0x100, Input = stdin, Output = output.DangerousGetHandle(), Error = output.DangerousGetHandle() }, Attributes = attributes };
                 var command = new StringBuilder(CommandLine(executable, arguments));
-                bool created = sandbox == null
-                    ? CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004u, environment, directory, ref startup, out info)
-                    : CreateProcessAsUser(sandbox.RestrictedToken, executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080405u, environment, directory, ref startup, out info);
-                if (!created) throw new Win32Exception();
+                if (!CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004u, IntPtr.Zero, directory, ref startup, out info)) throw new Win32Exception();
             }
-            finally { if (initialized) DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); Marshal.FreeHGlobal(handles); Marshal.FreeHGlobal(capabilities); Marshal.FreeHGlobal(policy); Marshal.FreeHGlobal(environment); }
+            finally { if (initialized) DeleteProcThreadAttributeList(attributes); Marshal.FreeHGlobal(attributes); Marshal.FreeHGlobal(handles); }
             terminal?.Started();
             using var nativeProcess = new SafeFileHandle(info.Process, true);
-            var drain=outputPipe?.Drain(output)??Task.CompletedTask;
             try
             {
                 if (!AssignProcessToJobObject(job, info.Process)) throw new Win32Exception();
@@ -183,25 +126,15 @@ public static class CodeCommand
                     try{using var child=System.Diagnostics.Process.GetProcessById(pid);return IsProcessInJob(child.SafeHandle,job,out var inside)&&inside;}
                     catch(ArgumentException){return false;}catch(InvalidOperationException){return false;}catch(Win32Exception){return false;}
                 });
-                sandbox?.VerifyToken(info.Process);
                 if (ResumeThread(info.Thread) == uint.MaxValue) throw new Win32Exception();
             }
             catch { TerminateProcess(info.Process, 1); throw; }
             finally { CloseHandle(info.Thread); }
             var duration=timeout??TimeSpan.FromSeconds(120);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation); deadline.CancelAfter(duration);
-            bool truncated = false; uint nativeExit = 0;string nativeDiagnostics="";
-            IReadOnlyCollection<string> refusedOutside=[],writesInside=[];
+            bool truncated = false; uint nativeExit = 0;
             try
             {
-                if(sandbox!=null)
-                {
-                    using var broker=new CodeRuntimeBroker(sandbox,job.DangerousGetHandle(),input);
-                    (nativeExit,truncated)=broker.Pump(info.Id,log,deadline.Token);
-                    refusedOutside=broker.RefusedOutside.ToArray();writesInside=broker.WritesInside.ToArray();
-                    if(Environment.GetEnvironmentVariable("MASON_SANDBOX_DIAGNOSTICS") is "1" or "2")nativeDiagnostics=broker.Diagnostics;
-                }
-                else
                 while (true)
                 {
                     var wait = WaitForSingleObject(nativeProcess, 0);
@@ -213,23 +146,13 @@ public static class CodeCommand
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { throw new TimeoutException($"Command exceeded {duration.TotalSeconds:0} seconds and its owned process tree was stopped."); }
             // Close the job before reading so still-running descendants cannot continue writing to the log.
-            var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();proxy?.Dispose();job.Dispose();
-            await drain;
+            var exit = truncated ? -1 : unchecked((int)nativeExit);job.Dispose();
             using var read = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var (text, clipped) = await ReadHeadAndTail(read, cancellation);
-            if(nativeDiagnostics.Length>0)text+="\n[Owned runtime diagnostics]\n"+nativeDiagnostics;
-            if (sandbox != null && exit is unchecked((int)0xC0000022) or unchecked((int)0xC0000142)) text += "\nThe selected runtime could not initialize under Auto isolation. No unrestricted fallback was run.";
-            // §3: protected paths the command created are undone; §6: project files it was refused get the grant back.
-            if (sandbox?.AfterCommand(exit != 0 ? writesInside : []) is { } note) text += "\n" + note;
-            var touchedProtected = sandbox == null ? [] : sandbox.ProtectedTouched(exit != 0 ? writesInside : []);
-            string[] refused = [.. (exit != 0 ? refusedOutside : []), .. touchedProtected];
-            return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated)
-                {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null),Refused=refused.Length>0?refused:null};
+            return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated);
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
     }
-    /// <summary>How many processes a sandboxed command may run at once (docs/design/sandbox.md §8).</summary>
-    public const uint ProcessLimit = 512;
     public const int DefaultTimeoutSeconds = 120, MaxTimeoutSeconds = 600;
     /// <summary>The model's timeout_seconds (or timeout_ms) for run_shell/run_command: 1 to 600 seconds, 120 when absent.</summary>
     public static TimeSpan Timeout(System.Text.Json.JsonElement arguments)
@@ -243,9 +166,6 @@ public static class CodeCommand
         if (double.IsNaN(seconds) || seconds < 1 || seconds > MaxTimeoutSeconds) throw new ArgumentException($"timeout_seconds must be from 1 to {MaxTimeoutSeconds}.");
         return TimeSpan.FromSeconds(seconds);
     }
-    /// <summary>Kill on close and the process limit. No breakaway flag: no process leaves the job, whatever group or
-    /// session it starts, so the whole tree ends with the command (§8).</summary>
-    public const uint SandboxLimitFlags = 0x2008;
     /// <summary>How much of a command's output the model sees from each end: the first and the last 32 KiB.</summary>
     internal const int OutputEnd = 32 * 1024;
     /// <summary>All of a short output; for a longer one the first and last 32 KiB with "[… N KiB omitted …]" between, so a
@@ -324,7 +244,6 @@ public static class CodeCommand
         }
         return text.Append('\\', slashes * 2).Append('"').ToString();
     }
-    [StructLayout(LayoutKind.Sequential)] struct Capabilities { public IntPtr Sid, CapabilitySids; public uint Count, Reserved; }
     [StructLayout(LayoutKind.Sequential)] struct BasicLimit { public long PerProcess, PerJob; public uint LimitFlags; public UIntPtr MinWorking, MaxWorking; public uint Active; public UIntPtr Affinity; public uint Priority, Scheduling; }
     [StructLayout(LayoutKind.Sequential)] struct Io { public ulong A, B, C, D, E, F; }
     [StructLayout(LayoutKind.Sequential)] struct ExtendedLimit { public BasicLimit Basic; public Io Io; public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob; }
@@ -337,7 +256,6 @@ public static class CodeCommand
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFile(string path, uint access, uint share, ref Security security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcess(string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string directory, ref StartupEx startup, out Info info);
-    [DllImport("advapi32.dll",EntryPoint="CreateProcessAsUserW",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateProcessAsUser(IntPtr token,string application,StringBuilder command,IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,IntPtr environment,string directory,ref StartupEx startup,out Info info);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(SafeFileHandle process, out uint exit);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);

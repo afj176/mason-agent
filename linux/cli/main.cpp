@@ -157,6 +157,11 @@ private:
                 case live::ItemKind::Check: {
                     if (item.running()) break;
                     printed_.insert(item.id);
+                    // A compaction is one muted line, as on Windows (small-model-harness.md §6).
+                    if (item.state == kNoteState) {
+                        term::line(paint(term::dim, "  ── " + item.text + " ──"));
+                        break;
+                    }
                     const std::string mark = item.state == "completed" ? paint(term::green, "✓") : paint(term::red, "✗");
                     term::line("  " + mark + " " + paint(term::dim, item.text));
                     break;
@@ -1069,13 +1074,30 @@ private:
         if (!request.choices.empty()) return choose(request, cancel);
         const std::string tool = label_of(request.tool), bar = paint(term::yellow, "  ▌ ");
         term::line();
-        term::line(bar + paint(term::bold, "Review " + tool));
+        // small-model-harness.md §4: a command is headed "Run this command?" with the command as the model wrote it,
+        // wrapped (not clipped) up to about eight lines, and the shell and folder on a dim line under it.
+        const bool command = !request.heading.empty();
+        term::line(bar + paint(term::bold, command ? request.heading : "Review " + tool));
         const std::vector<std::string> title = split(request.title, '\n');
-        for (size_t i = 0; i < title.size() && i < 6; i++) term::line(bar + term::clip(title[i], term::width() - 6));
+        if (command) {
+            const size_t width = static_cast<size_t>(std::max(20, term::width() - 8));
+            std::vector<std::string> wrapped;
+            for (const std::string& line : title) {
+                std::string rest = line;
+                do {
+                    wrapped.push_back(utf8_prefix(rest, width));
+                    rest = rest.substr(wrapped.back().size());
+                } while (!rest.empty());
+            }
+            for (size_t i = 0; i < wrapped.size() && i < 8; i++) term::line(bar + paint(term::cyan, wrapped[i]));
+            if (wrapped.size() > 8) term::line(bar + paint(term::dim, "… " + std::to_string(wrapped.size() - 8) + " more lines"));
+        } else {
+            for (size_t i = 0; i < title.size() && i < 6; i++) term::line(bar + term::clip(title[i], term::width() - 6));
+        }
         const std::vector<std::string> detail = split(request.detail, '\n');
         for (size_t i = 0; i < detail.size() && i < 40; i++) {
             const std::string& row = detail[i];
-            term::line(bar + paint(starts_with(row, "+") ? term::green : starts_with(row, "-") ? term::red : term::dim, term::clip(row, term::width() - 6)));
+            term::line(bar + paint(!command && starts_with(row, "+") ? term::green : !command && starts_with(row, "-") ? term::red : term::dim, term::clip(row, term::width() - 6)));
         }
         if (detail.size() > 40) term::line(bar + paint(term::dim, "… " + std::to_string(detail.size() - 40) + " more lines"));
         if (!term::interactive) { term::line(bar + "Declined: there is no terminal to ask."); return false; }
@@ -2030,7 +2052,7 @@ private:
         }
         if (saved.rules().empty()) { term::line(paint(term::dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
         for (size_t i = 0; i < saved.rules().size(); i++) {
-            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + paint(term::green, "allow") + "  " + label_of(saved.rules()[i].tool) + "  " + paint(term::cyan, saved.rules()[i].prefix));
+            term::line("  " + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + (saved.rules()[i].allow ? paint(term::green, "allow") : paint(term::red, "deny ")) + "  " + label_of(saved.rules()[i].tool) + "  " + paint(term::cyan, saved.rules()[i].prefix));
         }
         term::line(paint(term::dim, "  Remove one with /rules revoke NUMBER. Rules never widen the sandbox."));
     }

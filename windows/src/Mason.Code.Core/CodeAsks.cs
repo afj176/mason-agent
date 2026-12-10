@@ -92,7 +92,7 @@ public static class CodeAsks
         [
             Level(CodePermission.WorkspaceEdits, "recommended · still asks before commands"),
             Level(CodePermission.ReviewEdits, "you OK each one"),
-            Level(CodePermission.Auto, "sandboxed to this project"),
+            Level(CodePermission.Auto, "edits without asking · commands still ask"),
             new("Stay in Plan", "describe it instead", StayMessage, null),
         ]
         : ask.Options.Select((o, i) => new CodeAskAnswer(o, i + 1 == ask.Recommended ? "recommended" : "", o, null)).ToArray();

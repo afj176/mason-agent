@@ -56,10 +56,8 @@ static class AgentLoopChecks
             (a, _) => { approvals.Add(a); return Task.FromResult(true); }, () => { }).Run(noDir, "Run echo.", default);
         var ran = noDir.Activities.FirstOrDefault(a => a.Tool == "run_command");
         check(ran is { State: "Completed", ExitCode: 0 } && ran.Result.Contains("here"), "§14 run_command runs from the workspace root without a directory: " + ran?.State + " " + ran?.Result);
-        check(approvals.Count == 1 && approvals[0].Detail.Contains("Deadline: 5 seconds", StringComparison.Ordinal) && !approvals[0].Detail.Contains("120 seconds"),
+        check(approvals.Count == 1 && approvals[0].Detail.Contains("Stops after 5 seconds", StringComparison.Ordinal) && !approvals[0].Detail.Contains("120 seconds"),
             "§14 the approval shows the real time limit: " + (approvals.FirstOrDefault()?.Detail ?? "no approval"));
-        check(CodeStepOut.Detail("why", ".", TimeSpan.FromMinutes(10)).Contains("Deadline: 10 minutes") && CodeStepOut.Deadline(TimeSpan.FromSeconds(120)) == "2 minutes",
-            "§14 the run-outside approval shows the real time limit too");
 
         // §12: unattended runs answer their own questions and remember a refusal for the run.
         var alone = Fresh("alone", new() { ["a.txt"] = "a\n" });
@@ -67,7 +65,7 @@ static class AgentLoopChecks
         {
             0 => Tool("ask_user", new { question = "Which colour?", options = new[] { "red", "blue" } }),
             1 => Tool("run_command", new { executable = "cmd.exe", arguments = new[] { "/c", "echo one" } }),
-            2 => Tool("run_command", new { executable = "cmd", arguments = new[] { "/c", "echo one" } }),
+            2 => Tool("run_command", new { executable = "cmd.exe", arguments = new[] { "/c", "echo one" } }),
             _ => Done("I assumed blue, and the command was refused.")
         });
         int asked = 0;
@@ -162,9 +160,8 @@ static class AgentLoopChecks
         // §6: no length refusals.
         var longText = new string('x', 5000);
         check(CodeAsks.ReadQuestion(JsonSerializer.SerializeToElement(new { question = longText, options = new[] { new string('o', 200), "b" } })).Text.Length == 5000 &&
-            CodeStepOut.Wanted(JsonSerializer.SerializeToElement(new { outside_sandbox = true, reason = new string('r', 600) }), CodePermission.Auto) &&
             !CodeSchema.Action().GetRawText().Contains("\"maxLength\":1600") && !CodeSchema.Action().GetRawText().Contains("\"maxLength\":300"),
-            "§6 questions, options, reasons and answers are never refused for their length");
+            "§6 questions, options and answers are never refused for their length");
 
         // §2: the handback words match macOS and Linux.
         check(CodeEngine.HandBack(["a", "b"]) == "Mason checked your work and found this:\n\na\n\nb\n\nFix what is real, then answer again.", "§2 Mason's findings go back in one message with the shared words");

@@ -9,6 +9,18 @@ public struct ApprovalRequest {
     /// Set for a question with named answers instead of allow or decline: the sandbox question (§6). The answer is the
     /// index of the choice.
     public var choices: [String] = []
+    /// For a command: the shell and the folder, under the command (small-model-harness.md §4): "zsh · in src".
+    public var place: String = ""
+
+    /// "zsh · in src", or "zsh · in the project" for the project folder.
+    public static func place(shell: String, directory: String?) -> String {
+        let folder = (directory ?? "").trimmingCharacters(in: .whitespaces)
+        return (shell.isEmpty ? "in " : shell + " · in ") + (folder.isEmpty || folder == "." ? "the project" : folder.hasSuffix("/") ? String(folder.dropLast()) : folder)
+    }
+    /// The shell commands run in, by name: "zsh".
+    public static var shellName: String { (Shell.path as NSString).lastPathComponent }
+    /// run_command runs the program itself, so its line names only the folder: "in src".
+    public static let noShell = ""
 }
 
 public enum AgentEvent {
@@ -43,11 +55,18 @@ public enum AgentEvent {
     /// A message the user sent while the model worked went into the conversation before the next model call
     /// (agent-loop.md §7).
     case steered(String)
+    /// The conversation was compacted to make room: one muted line in the thread (small-model-harness.md §6). Sent
+    /// again with the same id once the model's own count of the new prompt is known.
+    case compacted(Compacted)
 }
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
 public struct ApprovalRules {
-    public struct Rule: Codable, Equatable { public var tool: String; public var prefix: String }
+    /// A rule allows what it matches, or refuses it when `deny` is set.
+    public struct Rule: Codable, Equatable {
+        public var tool: String; public var prefix: String; public var deny: Bool?
+        public init(tool: String, prefix: String, deny: Bool? = nil) { self.tool = tool; self.prefix = prefix; self.deny = deny }
+    }
     let file: URL
     public private(set) var rules: [Rule] = []
 
@@ -57,14 +76,14 @@ public struct ApprovalRules {
         file = home.appendingPathComponent("approval-rules").appendingPathComponent(String(hash, radix: 16) + ".json")
         if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Rule].self, from: data) { rules = saved }
     }
-    public func allows(tool: String, subject: String) -> Bool {
-        rules.contains { $0.tool == tool && !$0.prefix.isEmpty && subject.hasPrefix($0.prefix) }
-    }
-    public mutating func add(tool: String, prefix: String) throws {
+    public func allows(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == true }
+    /// True when a saved rule refuses this request: it is declined without asking.
+    public func denies(tool: String, subject: String) -> Bool { ApprovalRules.decide(rules, tool: tool, subject: subject) == false }
+    public mutating func add(tool: String, prefix: String, deny: Bool = false) throws {
         let trimmed = prefix.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, trimmed.count <= 400 else { throw MasonError("A rule needs 1–400 characters to match.") }
         rules.removeAll { $0.tool == tool && $0.prefix == trimmed }
-        rules.append(Rule(tool: tool, prefix: trimmed))
+        rules.append(Rule(tool: tool, prefix: trimmed, deny: deny ? true : nil))
         try persist()
     }
     public mutating func remove(at index: Int) throws { rules.remove(at: index); try persist() }
@@ -72,11 +91,109 @@ public struct ApprovalRules {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(rules).write(to: file, options: .atomic)
     }
-    /// The program and its first argument for a command ("git status"), the folder for a file.
+    /// The broadest sensible rule to offer for "Always allow": for a command, the first part's program and its first
+    /// argument when that is not an option ("dotnet build", "git status", "npm test"), never a cd; the folder for a file.
     public static func suggestion(tool: String, subject: String) -> String {
-        if tool == "run_shell" { return subject.split(separator: " ").prefix(2).joined(separator: " ") }
+        if commandTools.contains(tool) {
+            guard let part = (parts(subject) ?? [words(subject)]).first(where: { !$0.isEmpty && !changesDirectory($0) }) else { return subject.trimmingCharacters(in: .whitespaces) }
+            let name = program(part[0])
+            return part.count > 1 && !part[1].hasPrefix("-") ? name + " " + part[1] : name
+        }
         if let slash = subject.lastIndex(of: "/") { return String(subject[...slash]) }
         return subject
+    }
+
+    // MARK: commands (small-model-harness.md §3)
+
+    /// Tools whose subject is a command line, matched part by part.
+    static let commandTools: Set<String> = ["run_shell", "run_command", "start_job", "start_terminal"]
+    /// Tools whose rules stand for one another: a rule saved for run_shell also answers run_command.
+    static let runTools: Set<String> = ["run_shell", "run_command"]
+
+    /// true: a rule allows it; false: a rule refuses it; nil: ask the user.
+    static func decide(_ rules: [Rule], tool: String, subject: String) -> Bool? {
+        guard commandTools.contains(tool) else {
+            let applying = rules.filter { $0.tool == tool && !$0.prefix.isEmpty && subject.hasPrefix($0.prefix) }
+            if applying.contains(where: { $0.deny == true }) { return false }
+            return applying.isEmpty ? nil : true
+        }
+        let mine = rules.filter { $0.tool == tool || (runTools.contains(tool) && runTools.contains($0.tool)) }
+        // A part with $( or a backtick could run anything: it always asks.
+        guard let parts = parts(subject) else { return nil }
+        // Any refused part refuses the command.
+        if parts.contains(where: { part in mine.contains { $0.deny == true && matches($0.prefix, part) } }) { return false }
+        // It runs without asking only when every part is allowed.
+        guard !parts.isEmpty else { return nil }
+        return parts.allSatisfy({ part in mine.contains { $0.deny != true && matches($0.prefix, part) } }) ? true : nil
+    }
+
+    /// A rule matches a part when its words start the part's words: "dotnet build" matches "dotnet build -c Release",
+    /// not "dotnet buildx". The program is compared by name, so "/usr/local/bin/dotnet build" is "dotnet build".
+    static func matches(_ rule: String, _ part: [String]) -> Bool {
+        let wanted = words(rule)
+        guard !wanted.isEmpty, wanted.count <= part.count else { return false }
+        for index in wanted.indices {
+            let have = index == 0 ? program(part[0]) : part[index], want = index == 0 ? program(wanted[0]) : wanted[index]
+            guard have == want else { return false }
+        }
+        return true
+    }
+
+    /// The program's own name, without its folder.
+    static func program(_ word: String) -> String {
+        let trimmed = word.hasSuffix("/") ? String(word.dropLast()) : word
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+    }
+
+    static func changesDirectory(_ part: [String]) -> Bool { ["cd", "pushd", "popd"].contains(part.first.map(program) ?? "") }
+
+    /// The command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
+    /// cd parts dropped; nil when the command has $( or a backtick outside single quotes.
+    public static func parts(_ command: String) -> [[String]]? {
+        var parts: [[String]] = [], current = ""
+        var quote: Character?
+        let characters = Array(command)
+        func close() {
+            let found = words(current)
+            current = ""
+            if !found.isEmpty, !changesDirectory(found) { parts.append(found) }
+        }
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            let next: Character? = index + 1 < characters.count ? characters[index + 1] : nil
+            defer { index += 1 }
+            if quote == "'" { if character == "'" { quote = nil }; current.append(character); continue }
+            if character == "`" || (character == "$" && next == "(") { return nil }
+            if quote == "\"" { if character == "\"" { quote = nil }; current.append(character); continue }
+            if character == "\\", let next { current.append(character); current.append(next); index += 1; continue }
+            if character == "\"" || character == "'" { quote = character; current.append(character); continue }
+            if character == ";" || character == "\n" || character == "\r" || character == "\r\n" { close(); continue }
+            if character == "|" { close(); if next == "|" { index += 1 }; continue }
+            if character == "&" {
+                // 2>&1 and &> are redirections, not separators.
+                let previous: Character? = index > 0 ? characters[index - 1] : nil
+                if previous == ">" || previous == "<" || next == ">" { current.append(character); continue }
+                close(); if next == "&" { index += 1 }; continue
+            }
+            current.append(character)
+        }
+        close()
+        return parts
+    }
+
+    /// A part's words, with quotes taken off.
+    static func words(_ text: String) -> [String] {
+        var words: [String] = [], current = ""
+        var quote: Character?, started = false
+        for character in text {
+            if let open = quote { if character == open { quote = nil } else { current.append(character) }; continue }
+            if character == "\"" || character == "'" { quote = character; started = true; continue }
+            if character.isWhitespace { if started || !current.isEmpty { words.append(current); current = ""; started = false }; continue }
+            current.append(character)
+        }
+        if started || !current.isEmpty { words.append(current) }
+        return words
     }
 }
 
@@ -870,6 +987,8 @@ public final class Agent {
             }
             let window = await model.contextWindow()
             session.contextWindow = window
+            // The compaction whose "after" waits for the model's count of the next prompt.
+            var measuring: UUID?
             for _ in 0..<stepLimit {
                 try Task.checkCancellation()
                 if !session.compactsAutomatically {
@@ -878,12 +997,17 @@ public final class Agent {
                 } else if Compaction.needed(session, window: window) {
                     emit(.check(LiveWords.compacting))
                     emit(.modelCallStarted("compaction"))
+                    let promptBefore = session.promptTokens, textBefore = Compaction.textSize(session.messages)
                     // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
                     // ends the run (agent-loop.md §17).
                     let done = try await Compaction.compactOrTrim(&session, model: model, keep: 6, window: window)
                     if !done.isEmpty {
-                        caught("compaction", done == "trimmed" ? "The summary failed twice, so the newest steps that fit were kept and the rest archived."
-                               : done == "smaller" ? "The conversation was summarized, more briefly after a failed try, to make room." : "The conversation was summarized to make room.", session: &session)
+                        // One muted line in the thread, not a "Mason caught" entry (small-model-harness.md §6).
+                        let mark = Compacted(at: session.activities.count, before: promptBefore,
+                                             after: Compacted.estimate(before: promptBefore, textBefore: textBefore, textAfter: Compaction.textSize(session.messages)))
+                        if !session.turns.isEmpty { session.turns[session.turns.count - 1].compacted = (session.turns[session.turns.count - 1].compacted ?? []) + [mark] }
+                        measuring = mark.id
+                        emit(.compacted(mark))
                         persist(session)
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
@@ -949,7 +1073,15 @@ public final class Agent {
                         continue
                     }
                 }
-                if let tokens = reply.promptTokens { session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens) }
+                if let tokens = reply.promptTokens {
+                    session.promptTokens = tokens; peakPrompt = max(peakPrompt, tokens)
+                    // The first prompt after a compaction is its real "after".
+                    if let id = measuring, !session.turns.isEmpty, let index = session.turns[session.turns.count - 1].compacted?.firstIndex(where: { $0.id == id }) {
+                        session.turns[session.turns.count - 1].compacted?[index].after = tokens
+                        if let mark = session.turns[session.turns.count - 1].compacted?[index] { emit(.compacted(mark)) }
+                    }
+                }
+                measuring = nil
                 session.messages.append(ChatMessage(role: "assistant", content: reply.text, toolCalls: reply.toolCalls.isEmpty ? nil : reply.toolCalls))
                 // The answer handed back for the build note stays in the thread, unless the model gave the same one again.
                 if let held = heldAnswer {
@@ -1091,7 +1223,8 @@ public final class Agent {
                         // Any completed change, command or other non-read step is progress: earlier reads may now differ.
                         unchangedReads.removeAll()
                     }
-                    session.messages.append(ChatMessage(role: "tool", content: result, toolCallId: call.id))
+                    // What the model reads is sized to its window; the activity keeps the full text (small-model-harness.md §2).
+                    session.messages.append(ChatMessage(role: "tool", content: ResultBudget.forModel(result, tool: call.name, window: window), toolCallId: call.id))
                     // A call that was refused, did not parse, needs the user or was declined ends the batch: the calls
                     // after it in the same response are answered as not run (harness-speed.md §2).
                     let endsBatch = batchStop || state == .denied || pendingAsk != nil
@@ -1457,7 +1590,7 @@ public final class Agent {
                 seen[key] = after
                 record(path: path, before: before, after: after, session: &session)
                 let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
-                return finish(.completed, Agent.changeResult(before == nil ? "Created" : "Edited", path: path, before: before, after: after, loose: loose) + said)
+                return finish(.completed, Agent.changeResult(before == nil ? "Created" : "Edited", path: path, before: before, after: after, loose: loose, region: call.name == "edit_file") + said)
             case "update_plan":
                 let steps = try PlanStep.parse(arguments)
                 session.planSteps = steps
@@ -1480,14 +1613,16 @@ public final class Agent {
                 let limit = Shell.timeout(arguments)
                 // The approval shows where it runs and its real time limit (agent-loop.md §11).
                 let folder = workspace.root.path + (text("directory").map { $0.isEmpty || $0 == "." ? "" : "/" + $0 } ?? "")
+                // The title is the command as the model wrote it; the shell and the folder go on the line under it.
+                let place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: text("directory"))
                 if outside {
                     let detail = StepOut.detail(text("reason") ?? "", directory: folder, limit: limit)
-                    if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + command, detail: detail, subject: command), session: &session)) {
+                    if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + command, detail: detail, subject: command, place: place), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 } else if !sandboxed {
-                    let detail = "Runs in \(folder) with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
-                    if !(await allowed(ApprovalRequest(tool: call.name, title: command, detail: detail, subject: command), session: &session)) {
+                    let detail = "Runs with your account and environment. It is not sandboxed. Limit: \(Int(limit)) seconds."
+                    if !(await allowed(ApprovalRequest(tool: call.name, title: command, detail: detail, subject: command, place: place), session: &session)) {
                         return finish(.denied, "The user declined this command. Do not retry it; ask what they want instead.")
                     }
                 }
@@ -1607,7 +1742,9 @@ public final class Agent {
     func allowed(_ request: ApprovalRequest, session: inout Session) async -> Bool {
         // A PreToolUse hook that allowed the call answers for the user.
         if hookAllows, request.tool != "hooks" { return true }
-        if ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace).allows(tool: request.tool, subject: request.subject) { return true }
+        let saved = ApprovalRules(home: store.folder.deletingLastPathComponent(), workspace: session.workspace)
+        if saved.denies(tool: request.tool, subject: request.subject) { return false }
+        if saved.allows(tool: request.tool, subject: request.subject) { return true }
         if !hooks.isEmpty {
             _ = await Hooks.run(hooks, event: "Notification", input: ["message": "Mason needs your permission: " + request.title],
                                 project: URL(fileURLWithPath: session.workspace), sessionId: session.id.uuidString)

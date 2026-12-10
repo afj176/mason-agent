@@ -20,7 +20,7 @@ struct ApprovalsPane: View {
                     LabeledContent {
                         Button("Revoke") { revoke(index) }
                     } label: {
-                        Text("Allow \(rule.tool.replacingOccurrences(of: "_", with: " "))")
+                        Text((rule.deny == true ? "Deny " : "Allow ") + rule.tool.replacingOccurrences(of: "_", with: " "))
                         Text("when it starts with  \(rule.prefix)").font(.system(.caption, design: .monospaced))
                     }
                 }

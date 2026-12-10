@@ -379,8 +379,8 @@ public static partial class CodeBackground
         "/bg discard N        Remove run N's worktree and branch\n" +
         "/bg stop N           Stop run N";
 
-    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices (the sandbox
-    /// question) needs the choice's number to allow; deny picks its last choice (Keep blocked). Returns what was answered.</summary>
+    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices needs the
+    /// choice's number to allow; deny picks its last choice, which keeps things as they are. Returns what was answered.</summary>
     public static string Answer(LocalTasks tasks, Guid id, TaskDecision waiting, bool allow, string? choice, string example)
     {
         var choices = waiting.Approval.Choices;

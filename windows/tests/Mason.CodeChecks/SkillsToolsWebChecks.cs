@@ -94,7 +94,7 @@ internal static class SkillsToolsWebChecks
             .Where(t => t.TryGetProperty("properties", out _)).Select(t => t.GetProperty("properties").GetProperty("name").GetProperty("const").GetString()!));
         await using (var services = new CodeRunServices(new CodeWorkspace(project), default, [], profile))
         {
-            var auto = new CodeSession { Workspace = project, Mode = "build", Permission = CodePermission.Auto, Network = CodeNetworkMode.Ask };
+            var auto = new CodeSession { Workspace = project, Mode = "build", Permission = CodePermission.Auto, Network = CodeNetworkMode.Default };
             foreach (var group in new[] { "code", "docs", "workflows", "jobs", "browser", "mcp", "web" }) services.Enable(group, auto);
             offered.UnionWith(services.Enabled);
         }
@@ -116,7 +116,7 @@ internal static class SkillsToolsWebChecks
         // ── Network off ───────────────────────────────────────────────────────────────────────────────
         await using (var services = new CodeRunServices(new CodeWorkspace(project), default, [], profile))
         {
-            var offline = new CodeSession { Workspace = project, Mode = "ask", Permission = CodePermission.ReadOnly, Network = CodeNetworkMode.Ask };
+            var offline = new CodeSession { Workspace = project, Mode = "ask", Permission = CodePermission.ReadOnly, Network = CodeNetworkMode.Default };
             CodeNetworkSettings.SessionCommand("off", offline, profile);
             bool refused = false;
             try { services.Enable("web", offline); } catch (UnauthorizedAccessException) { refused = true; }
@@ -130,14 +130,11 @@ internal static class SkillsToolsWebChecks
             var fresh = new CodeSession { Workspace = project, Mode = "build", Permission = CodePermission.Auto };
             services.Enable("web", fresh);
             var unset = Directory.CreateDirectory(Path.Combine(area, "unset")).FullName;
-            check(CodeNetworkSettings.Computer(unset) == CodeNetworkMode.Ask && CodeNetworkSettings.CommandsAsk(CodeNetworkSettings.Computer(unset)),
-                "With nothing set, commands in Auto ask before each new site, so a package restore asks instead of failing");
-            check(fresh.Network == CodeNetworkMode.Default && !CodeNetworkSettings.CommandsAsk(fresh.Network) && services.Enabled.IsSupersetOf(["web_fetch", "web_search"]),
-                "Web only leaves commands in Auto offline and still offers the web group");
-            check(CodeNetworkSettings.CommandsAsk(CodeNetworkMode.Ask) && !CodeNetworkSettings.CommandsAsk(CodeNetworkMode.Off) && !CodeNetworkSettings.WebOffered(CodeNetworkMode.Off),
-                "ask lets commands and the web tools ask; off gives neither");
+            check(CodeNetworkSettings.Computer(unset) == CodeNetworkMode.Default, "With nothing set, the web tools ask before each new site");
+            check(fresh.Network == CodeNetworkMode.Default && services.Enabled.IsSupersetOf(["web_fetch", "web_search"]), "The default offers the web group");
+            check(CodeNetworkSettings.WebOffered(CodeNetworkMode.Default) && !CodeNetworkSettings.WebOffered(CodeNetworkMode.Off), "off turns the web tools off");
             CodeNetworkSettings.SessionCommand("web", fresh, profile);
-            check(fresh.Network == CodeNetworkMode.Default && CodeNetworkSettings.SessionCommand("", fresh, profile).StartsWith("This session: Web only: commands in Auto are offline"), "/network web says plainly what it means");
+            check(fresh.Network == CodeNetworkMode.Default && CodeNetworkSettings.SessionCommand("", fresh, profile).StartsWith("This session: web_fetch/web_search ask"), "/network web says plainly what it means");
             CodeNetworkSettings.SessionCommand("default", fresh, profile);
             check(fresh.Network == CodeNetworkSettings.Computer(profile), "/network default takes the computer's setting");
         }
@@ -151,11 +148,11 @@ internal static class SkillsToolsWebChecks
             var legacy = store.Sessions.Single(s => s.Id == legacyId);
             await using var services = new CodeRunServices(new CodeWorkspace(project), default, [], profile);
             services.Enable("web", legacy);
-            check(legacy.Network == CodeNetworkMode.Default && services.Enabled.Contains("web_fetch") && !CodeNetworkSettings.CommandsAsk(legacy.Network),
+            check(legacy.Network == CodeNetworkMode.Default && services.Enabled.Contains("web_fetch"),
                 "A session saved with \"Network\":\"Offline\" reads as Default, with the web group offered");
             check(JsonSerializer.Deserialize<CodeNetworkMode>("0") == CodeNetworkMode.Default && JsonSerializer.Deserialize<CodeNetworkMode>("3") == CodeNetworkMode.Off &&
-                  JsonSerializer.Serialize(CodeNetworkMode.Off) == "3" && JsonSerializer.Deserialize<CodeNetworkMode>(JsonSerializer.Serialize(CodeNetworkMode.Ask)) == CodeNetworkMode.Ask,
-                "The explicit off is stored under a value older versions never wrote");
+                  JsonSerializer.Serialize(CodeNetworkMode.Off) == "3" && JsonSerializer.Deserialize<CodeNetworkMode>("1") == CodeNetworkMode.Default,
+                "The explicit off is stored under a value older versions never wrote; the retired Ask (1) reads as Default");
         }
 
         // ── A chat store shared by the app and mason chat ─────────────────────────────────────────────
@@ -179,13 +176,12 @@ internal static class SkillsToolsWebChecks
             app.State.Conversations.Remove(gone); app.Refresh(); app.Save();
             using (var after = new ChatLibrary(shared)) check(!app.State.Conversations.Contains(gone) && after.State.Conversations.All(c => c.Id != gone.Id), "A deleted conversation stays deleted when the store refreshes before it saves");
         }
-        using (var store = new CodeStore(Path.Combine(area, "store-default"), profile)) check(store.New(project).Network == CodeNetworkMode.Ask, "With nothing set, a new session lets commands ask for the internet");
+        using (var store = new CodeStore(Path.Combine(area, "store-default"), profile)) check(store.New(project).Network == CodeNetworkMode.Default, "With nothing set, a new session's web tools ask per site");
         CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Off);
         check(ChatTools.Offered(profile, new ChatToolSwitches()).All(t => !t.StartsWith("web_", StringComparison.Ordinal)), "When the computer's setting is off, Chat has no web tools");
         using (var store = new CodeStore(Path.Combine(area, "store-offline"), profile)) check(store.New(project).Network == CodeNetworkMode.Off, "A new session starts with the computer's setting");
         CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Default);
-        check(CodeNetworkSettings.Computer(profile) == CodeNetworkMode.Default, "The web-only setting is saved and read back");
-        CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Ask);
+        check(CodeNetworkSettings.Computer(profile) == CodeNetworkMode.Default, "The default setting is saved and read back");
         check(!File.Exists(Path.Combine(profile, "network.json")) && ChatTools.Offered(profile, new ChatToolSwitches()).Contains("web_fetch") && !ChatTools.Offered(profile, new ChatToolSwitches { Web = false }).Contains("web_fetch"), "Chat offers the web per conversation when the computer allows it");
 
         // ── Web hosts and redirects ───────────────────────────────────────────────────────────────────
@@ -274,6 +270,9 @@ internal static class SkillsToolsWebChecks
         check(CodeWeb.FormatResults(parsed).StartsWith("1. Learn Rust\n   https://www.rust-lang.org/learn?x=1&y=2\n   Get started with Rust & Cargo.\n\n2. "), "Results are a numbered list");
         check(CodeWeb.FormatResults(CodeWeb.ParseSearch("")) == CodeWeb.NoResults && CodeWeb.FormatResults(CodeWeb.ParseSearch("<html><body>Something new</body></html>")) == "No results, or DuckDuckGo changed its page.",
             "An empty or changed page gives the No results text");
+        // small-model-harness.md §5: DuckDuckGo's check for automated traffic is a refusal, not an empty search.
+        check(CodeWeb.Refused("<html><body><script src=\"/anomaly.js?sv=html&cc=sre\"></script></body></html>") && !CodeWeb.Refused(results) && !CodeWeb.Refused("<html><body>No results.</body></html>"),
+            "DuckDuckGo's anomaly check reads as refused, real pages do not");
         string searched = "";
         var searchWeb = new CodeWeb((_, _) => Task.FromResult(true), (r, _) => { searched = r.RequestUri!.AbsoluteUri; return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(results, Encoding.UTF8, "text/html") }); }, Public);
         var found = await searchWeb.Search("learn rust & cargo", default);

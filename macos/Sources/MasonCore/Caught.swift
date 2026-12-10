@@ -105,8 +105,16 @@ public enum LiveStrip {
 
     /// The request box's footer count: "5.4k / 32k", or "none yet" before the server has said.
     public static func contextCount(_ session: Session) -> String {
-        guard let used = session.promptTokens, let window = session.contextWindow, window > 0 else { return "none yet" }
+        guard let used = shownTokens(session), let window = session.contextWindow, window > 0 else { return "none yet" }
         return compact(used) + " / " + compact(window)
+    }
+
+    /// The prompt the reading shows: the last one the model accepted, never more than the window
+    /// (small-model-harness.md §6).
+    public static func shownTokens(_ session: Session) -> Int? {
+        guard let used = session.promptTokens else { return nil }
+        guard let window = session.contextWindow, window > 0 else { return used }
+        return min(used, window)
     }
 
     /// How full the context is, from 0 to 1.
@@ -121,7 +129,7 @@ public enum LiveStrip {
         let count = caught ?? (session.turns.last?.caught?.count ?? 0)
         if count > 0 { parts.append("Mason caught \(count)") }
         if let speed = session.tokensPerSecond, speed > 0 { parts.append(speed >= 10 ? "\(Int(speed.rounded())) tok/s" : String(format: "%.1f tok/s", speed)) }
-        if context, let used = session.promptTokens, let window = session.contextWindow, window > 0 {
+        if context, let used = shownTokens(session), let window = session.contextWindow, window > 0 {
             parts.append(ModelMemory.label(used) + " / " + ModelMemory.label(window))
         }
         return parts

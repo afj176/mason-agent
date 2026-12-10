@@ -205,7 +205,8 @@ public enum ModelRecords {
             for entry in caught { record.caught[entry.kind, default: 0] += 1 }
             if let window = session.contextWindow, window > 0 {
                 var context = record.contexts[String(window)] ?? ModelRecord.Context()
-                let compactions = caught.filter { $0.kind == "compaction" }.count
+                // Compactions are thread lines now; older sessions kept them on the ledger.
+                let compactions = (turn.compacted?.count ?? 0) + caught.filter { $0.kind == "compaction" }.count
                 context.runs += 1
                 context.peakPromptTokens = max(context.peakPromptTokens, peakPromptTokens, session.promptTokens ?? 0)
                 context.compactions += compactions

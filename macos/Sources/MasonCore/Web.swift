@@ -112,22 +112,26 @@ public final class WebReader {
         type.hasPrefix("text/") || accepted.contains(type) || type.hasSuffix("+json") || type.hasSuffix("+xml")
     }
 
-    /// web_fetch: the page as text from `offset`, up to 20,000 characters.
-    public func fetch(_ text: String, offset: Int = 0) async throws -> String {
+    /// web_fetch: the page as text from `offset`, up to 20,000 characters, or `pageCharacters` when the model's window
+    /// asks for less (small-model-harness.md §2).
+    public func fetch(_ text: String, offset: Int = 0, pageCharacters: Int = WebReader.pageCharacters) async throws -> String {
         let (url, response) = try await get(text)
         guard (200..<300).contains(response.status) else { throw MasonError("\(url.host ?? "The server") answered \(response.status) for \(url.absoluteString).") }
         let type = response.contentType.isEmpty ? "text/plain" : response.contentType
         guard WebReader.readable(type) else { throw MasonError("The page at \(url.absoluteString) is \(type), which web_fetch does not read.") }
         let body = String(decoding: response.body, as: UTF8.self)
         let page = type == "text/html" || type == "application/xhtml+xml" ? HTMLText.convert(body, base: url) : (title: "", text: body)
-        return WebReader.page(url: url, title: page.title, text: page.text, offset: offset, bytes: response.body.count)
+        return WebReader.page(url: url, title: page.title, text: page.text, offset: offset, bytes: response.body.count, pageCharacters: pageCharacters)
     }
 
+    /// The page size that fits a model's window: its tool result budget less room for the header, within 1,000–20,000.
+    public static func pageCharacters(window: Int?) -> Int { min(pageCharacters, max(1_000, ResultBudget.characters(window: window) - 500)) }
+
     /// The text web_fetch returns, with the part from `offset`.
-    static func page(url: URL, title: String, text: String, offset: Int, bytes: Int) -> String {
+    static func page(url: URL, title: String, text: String, offset: Int, bytes: Int, pageCharacters: Int = WebReader.pageCharacters) -> String {
         let characters = Array(text)
         let start = min(max(0, offset), characters.count)
-        let end = min(characters.count, start + pageCharacters)
+        let end = min(characters.count, start + max(1, pageCharacters))
         var said = "Source: \(url.absoluteString)\nTitle: \(title.isEmpty ? "(none)" : title)\nSize: \(size(bytes))\n\(untrusted)\n\n" + String(characters[start..<end])
         if end < characters.count { said += "\n\n(more: call web_fetch with offset \(end))" }
         return said
@@ -146,7 +150,7 @@ public final class WebReader {
         guard !trimmed.isEmpty, trimmed.count <= 500 else { throw MasonError("web_search needs a query of up to 500 characters.") }
         let (_, response) = try await get(WebReader.searchURL(trimmed))
         guard (200..<300).contains(response.status) else { throw MasonError("DuckDuckGo answered \(response.status).") }
-        return WebSearch.report(WebSearch.parse(String(decoding: response.body, as: UTF8.self)), query: trimmed)
+        return WebSearch.answer(status: response.status, html: String(decoding: response.body, as: UTF8.self), query: trimmed)
     }
 }
 
@@ -154,6 +158,21 @@ public final class WebReader {
 public enum WebSearch {
     public struct Result: Equatable { public let title: String; public let url: String; public let snippet: String }
     public static let noResults = "No results, or DuckDuckGo changed its page."
+    /// small-model-harness.md §5: DuckDuckGo answers automated searches it distrusts with a check (HTTP 202 and its
+    /// anomaly script). That is a refusal, not an empty search, and Mason does not retry it or try to get past it.
+    public static let refusal = "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch."
+
+    /// Whether a search answer is DuckDuckGo's bot check rather than results: HTTP 202, or a page with no results and
+    /// its anomaly script.
+    public static func refused(status: Int, html: String) -> Bool {
+        status == 202 || (parse(html).isEmpty && html.range(of: "anomaly", options: .caseInsensitive) != nil)
+    }
+
+    /// What web_search tells the model for one answer from DuckDuckGo.
+    public static func answer(status: Int, html: String, query: String) -> String {
+        if refused(status: status, html: html) { return refusal }
+        return report(parse(html), query: query)
+    }
 
     /// Up to eight results. Each link goes through DuckDuckGo's redirect; the real address is its uddg parameter.
     public static func parse(_ html: String) -> [Result] {
@@ -360,7 +379,7 @@ extension Agent {
             }
             guard let url = arguments["url"] as? String else { throw MasonError("web_fetch needs a url.") }
             emit(.status("Reading \(URL(string: url)?.host ?? url)"))
-            return (.completed, try await reader.fetch(url, offset: WebReader.offset(arguments["offset"])))
+            return (.completed, try await reader.fetch(url, offset: WebReader.offset(arguments["offset"]), pageCharacters: WebReader.pageCharacters(window: session.contextWindow)))
         } catch let denied as WebDenied {
             return (.denied, "The user did not allow Mason to read \(denied.host). Do not retry it; use what you have or ask the user.")
         }

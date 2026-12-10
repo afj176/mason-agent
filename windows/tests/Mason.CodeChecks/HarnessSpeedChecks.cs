@@ -3,7 +3,7 @@ using Mason;
 using Mason.Code;
 
 /// <summary>harness-speed: the frozen prompt prefix, several calls per response, edits without hashes, staleness,
-/// forgiving matches, changed-region results, search on a file, sandbox findings, the step limit with Continue and
+/// forgiving matches, changed-region results, search on a file, the step limit with Continue and
 /// the build-before-finishing note.</summary>
 static class HarnessSpeedChecks
 {
@@ -107,19 +107,6 @@ static class HarnessSpeedChecks
         check(found.Length == 2 && found[0].Result.Contains("a.cs") && !found[0].Result.Contains("b.cs") && !found[0].Result.Contains("notes.md"), "search_files with a file path searches only that file");
         check(found[1].Result.Contains("a.cs") && found[1].Result.Contains("b.cs") && !found[1].Result.Contains("notes.md"), "search_files with a glob searches only matching files");
         check(!CodeSchema.Available(new CodeSession()).Contains("create_directory") && CodeSchema.Canonical("search_text") == "search_files" && CodeSchema.Canonical("create_file") == "write_file", "create_directory is not offered and older tool names map to the new ones");
-
-        // §6 sandbox findings come from the output, not from the model.
-        var net = CodeSandboxFailure.Detect("dotnet restore", "error NU1301: Unable to load the service index for source https://api.nuget.org/v3/index.json.", @"C:\work");
-        check(net is { Network: true, Host: "api.nuget.org", Title: "This needs the internet" } && net.Detail.Contains("couldn't reach api.nuget.org"), "a sandboxed command that could not reach a host is found as needing the internet");
-        var write = CodeSandboxFailure.Detect("npm install -g x", "Error: EACCES: permission denied, mkdir 'C:\\Program Files\\nodejs\\x'", @"C:\work");
-        check(write is { Network: false, Title: "This was blocked by the sandbox" }, "a write outside the project from the sandbox is found as a sandbox block");
-        check(CodeSandboxFailure.Detect("npm test", "Error: expected 2 but got 3", @"C:\work") == null && CodeSandboxFailure.Detect("x", "Access to the path 'C:\\work\\obj\\a' is denied.", @"C:\work") == null, "an ordinary failure or a write inside the project is not a sandbox finding");
-        check(CodeSandboxFailure.NetworkChoices.SequenceEqual(["Allow internet for this project", "Run outside the sandbox", "Keep blocked"]), "the sandbox question offers three choices, the project allowance first");
-        check(CodeSandboxFailure.Choices(net!, false)[0] == "Allow api.nuget.org for this project" && CodeSandboxFailure.AllowsNetwork(CodeSandboxFailure.Choices(net!, false)[0]) && CodeSandboxFailure.Choices(net!, true).SequenceEqual(CodeSandboxFailure.BlockedChoices), "the network question names the host, and only when commands do not already ask per host");
-        var toolCache = Path.Combine(root, "tool-cache", "v1"); Directory.CreateDirectory(toolCache);
-        var refusedWrite = CodeSandboxFailure.Detect("tool --cache", "error: permission denied writing the cache", Path.Combine(root, "project"), refused: [Path.Combine(toolCache, "a.bin")]);
-        var firstChoice = refusedWrite == null ? "" : CodeSandboxFailure.Choices(refusedWrite, false)[0];
-        check(refusedWrite?.Folder is { } offered && firstChoice == "Allow writing to " + offered + " for this project" && CodeSandboxFailure.AllowedFolder(firstChoice) == offered && !CodeSandboxFailure.AllowsNetwork(firstChoice), "a write the sandbox refused asks to allow writing to its folder for this project: " + firstChoice);
 
         // §8 run_shell/run_command take timeout_seconds (1–600, 120 by default) like Linux and macOS; timeout_ms is accepted too.
         static TimeSpan T(string json) => CodeCommand.Timeout(System.Text.Json.JsonDocument.Parse(json).RootElement);

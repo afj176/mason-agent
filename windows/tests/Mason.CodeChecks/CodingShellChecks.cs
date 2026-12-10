@@ -19,19 +19,21 @@ static class CodingShellChecks
             check(session.State == "Completed" && approvals == 1 && File.ReadAllText(Path.Combine(workspace, "shell output.txt")).Contains("shell value with spaces"), "selected Git Bash executes quoting, redirection and a real workspace write after one review: " + session.Detail + " / " + JsonSerializer.Serialize(session.Activities));
             check(session.Activities[0].Authorization == "Allowed once" && session.Activities[0].Result.Contains("shell value with spaces"), "review decision and actual shell stdout are retained");
             session.Permission = CodePermission.Auto;
-            await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'auto-bash-ok' > 'auto bash output.txt'; cat 'auto bash output.txt'", directory = "." })), (_, _) => throw new Exception("Auto unexpectedly requested review"), () => { }).Run(session, "Verify admitted Git Bash Auto or fail-closed rejection.", default);
+            // Windows has no command sandbox: in Auto a command asks like at any other level (small-model-harness.md §1).
+            int autoAsks = 0; CodeApproval? autoAsk = null;
+            await new CodeEngine(store, new Actions(Action("run_shell", new { command = "printf 'auto-bash-ok' > 'auto bash output.txt'; cat 'auto bash output.txt'", directory = "." })), (request, _) => { autoAsks++; autoAsk = request; return Task.FromResult(true); }, () => { }).Run(session, "Run a Git Bash command in Auto.", default);
             var autoBash=session.Activities.Last(a=>a.Tool=="run_shell");
-            check(CodeSandboxTools.GitBashAutoAvailable
-                ? autoBash.State=="Completed" && autoBash.Result.Contains("auto-bash-ok") && File.ReadAllText(Path.Combine(workspace,"auto bash output.txt"))=="auto-bash-ok" && approvals==1
-                : autoBash.State=="Denied" && autoBash.Result.Contains("No unrestricted fallback") && !File.Exists(Path.Combine(workspace,"auto bash output.txt")),
-                "Git Bash Auto executes an admitted sandboxed shell without review, or fails closed without a file side effect");
+            check(autoAsks == 1 && autoBash.State=="Completed" && autoBash.Result.Contains("auto-bash-ok") && File.ReadAllText(Path.Combine(workspace,"auto bash output.txt"))=="auto-bash-ok",
+                "Auto asks before a command, then runs it with the user's account");
+            check(autoAsk?.Description == "printf 'auto-bash-ok' > 'auto bash output.txt'; cat 'auto bash output.txt'" && autoAsk.Detail.StartsWith("Git Bash · in the project", StringComparison.Ordinal) && !autoAsk.Description.Contains("bash.exe"),
+                "the ask shows the command as written, then the shell and folder, never the shell's own path: " + autoAsk?.Description + " / " + autoAsk?.Detail);
             session.Shell = CodeShellKind.CommandPrompt; session.ShellExecutable = CodeShells.Find(CodeShellKind.CommandPrompt);
             await new CodeEngine(store, new Actions(Action("open_preview", new { url = "http://127.0.0.1:5173/" })), (_, _) => throw new Exception(), () => { }).Run(session, "Verify Auto preview policy.", default);
             check(session.Activities.Last(a=>a.Tool=="open_preview").State=="Denied"&&!session.Tabs.Any(t=>t.Kind=="web"), "Auto cannot bypass network isolation through agent-initiated web previews");
             var cmd = CodeCommand.ResolveExecutable("cmd.exe", workspace);
-            await new CodeEngine(store, new Actions(Action("run_command", new { executable = cmd, arguments = new[] { "/d", "/c", "echo auto-direct-ok" }, directory = "." })), (_, _) => throw new Exception("Auto unexpectedly requested review"), () => { }).Run(session, "Run the Auto executable fixture.", default);
-            check(session.State == "Completed" && !session.Detail.Contains("0/") && session.Activities.Last(a=>a.Tool=="run_command").Result.Contains("auto-direct-ok"), "Auto executes direct tools; requirements with no automatic check are for you to try, so the run completes: " + session.Detail);
-            await new CodeEngine(store, new Actions(Action("run_shell", new { command = "exit /b 7", directory = "." })), (_, _) => throw new Exception(), () => { }).Run(session, "Record a failing shell command.", default);
+            await new CodeEngine(store, new Actions(Action("run_command", new { executable = cmd, arguments = new[] { "/d", "/c", "echo auto-direct-ok" }, directory = "." })), (_, _) => Task.FromResult(true), () => { }).Run(session, "Run the Auto executable fixture.", default);
+            check(session.State == "Completed" && !session.Detail.Contains("0/") && session.Activities.Last(a=>a.Tool=="run_command").Result.Contains("auto-direct-ok"), "Auto runs an allowed direct tool; requirements with no automatic check are for you to try, so the run completes: " + session.Detail);
+            await new CodeEngine(store, new Actions(Action("run_shell", new { command = "exit /b 7", directory = "." })), (_, _) => Task.FromResult(true), () => { }).Run(session, "Record a failing shell command.", default);
             check(session.Activities.Last(a => a.Tool == "run_shell") is { State: "Completed", ExitCode: 7 } shellRun && shellRun.Result.Contains("\"ExitCode\":7"), "Auto retains a nonzero exit code rather than claiming success");
             await new CodeEngine(store, new Actions(Action("create_file", new { path = "../escape-auto.txt", content = "must not write" }), Action("run_shell", new { command = "printf 'must-not-run'", directory = ".." })), (_, _) => throw new Exception(), () => { }).Run(session, "Verify Auto path validation.", default);
             check(session.Activities.Where(a => a.Tool is "run_shell" or "create_file").TakeLast(2).All(a => a.State == "Denied") && !File.Exists(Path.Combine(root, "escape-auto.txt")), "Auto does not bypass file-tool or command-working-directory traversal guards");
@@ -71,7 +73,7 @@ static class CodingShellChecks
             check(CodeShells.Describe(session).Contains("Windows") && CodeShells.Describe(session).Contains(bash) && CodeSchema.Action().GetRawText().Contains("run_shell"), "agent receives platform, exact preferred shell and schema-supported shell tool");
         }
         using var reopened = new CodeStore(state);
-        check(reopened.Sessions.Any(s => s.Permission == CodePermission.Auto && s.Shell == CodeShellKind.GitBash && s.Activities.Any(a => a.Authorization.StartsWith("Auto"))), "Auto, preferred shell and command authorization receipts survive restart");
+        check(reopened.Sessions.Any(s => s.Permission == CodePermission.Auto && s.Shell == CodeShellKind.GitBash && s.Activities.Any(a => a.Authorization == "Allowed once")), "Auto, preferred shell and command authorization receipts survive restart");
     }
     sealed class Actions(params CodeAction[] actions) : ICodeModel
     {

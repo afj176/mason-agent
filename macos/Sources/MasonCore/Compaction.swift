@@ -13,6 +13,11 @@ public enum Compaction {
     public static let outline = ["The request", "Decisions", "Files touched", "Commands and their results", "Errors", "What's left"]
     public static let heading = "Summary of the earlier conversation (the original messages are archived):"
 
+    /// The characters of a conversation, for estimating how much a compaction saved.
+    public static func textSize(_ messages: [ChatMessage]) -> Int {
+        messages.reduce(0) { $0 + $1.content.count + ($1.toolCalls ?? []).reduce(0) { $0 + $1.arguments.count } }
+    }
+
     public static func needed(_ session: Session, window: Int?) -> Bool { needed(promptTokens: session.promptTokens, window: window) }
 
     public static func needed(promptTokens: Int?, window: Int?) -> Bool {

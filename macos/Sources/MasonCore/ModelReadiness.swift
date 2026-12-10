@@ -51,6 +51,61 @@ public enum ModelChipState: Equatable {
     }
 }
 
+/// Whether the composer may send, in Coding and in Chat (small-model-harness.md §7, "No model, no send").
+public enum ComposerGate: Equatable {
+    /// A model is in use, or the choice is a server the user runs (Mason cannot tell whether it is up).
+    case ready
+    /// A model is loading or warming up: a message sent now is held.
+    case loading
+    /// The chosen model is one Mason runs and it is stopped; `model` is its name and `path` its file.
+    case stopped(model: String, path: String)
+    /// Mason ran the chosen model but cannot find its file any more.
+    case stoppedUnknown
+    /// No model is chosen.
+    case none
+
+    public static let stoppedLine = "No model is running."
+    public static let noneLine = "Choose a model to start."
+    public static let openModels = "Open Models"
+    public static func load(_ name: String) -> String { "Load \(name)" }
+
+    /// Send is disabled; typing still works and the draft is kept.
+    public var blocksSend: Bool {
+        switch self {
+        case .ready, .loading: return false
+        case .stopped, .stoppedUnknown, .none: return true
+        }
+    }
+
+    /// The line above the message box, when one shows.
+    public var line: String? {
+        switch self {
+        case .ready, .loading: return nil
+        case .stopped, .stoppedUnknown: return ComposerGate.stoppedLine
+        case .none: return ComposerGate.noneLine
+        }
+    }
+
+    /// Works out the gate.
+    /// - chip: the title-bar chip; loading or warming up wins.
+    /// - endpointInUse: a model endpoint is in use now.
+    /// - scanned: the first look for servers and model files has finished; before it nothing is gated.
+    /// - lastEndpoint: the endpoint used last (Preferences); a server the user runs is never gated.
+    /// - lastModelPath: the model file Mason started last (Preferences).
+    /// - failedPath: the model file whose load just failed, which is what the user chose.
+    /// - names: the startable model files on this computer, path to name.
+    public static func decide(chip: ModelChipState, endpointInUse: Bool, scanned: Bool, lastEndpoint: ModelEndpoint?,
+                              lastModelPath: String?, failedPath: String?, names: [String: String]) -> ComposerGate {
+        if chip.isLoading { return .loading }
+        if endpointInUse || !scanned { return .ready }
+        func known(_ path: String) -> ComposerGate { names[path].map { .stopped(model: $0, path: path) } ?? .stoppedUnknown }
+        if let failedPath { return known(failedPath) }
+        if let lastEndpoint, !ModelServer.isOwn(lastEndpoint) { return .ready }
+        if let lastModelPath { return known(lastModelPath) }
+        return lastEndpoint == nil ? .none : .stoppedUnknown
+    }
+}
+
 /// "Loaded" means ready: the server lists the model, its /health says ok, and it has answered a real reply.
 public enum ModelReadiness {
     public static let warmUpPrompt = "Reply with OK."

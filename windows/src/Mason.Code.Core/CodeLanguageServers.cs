@@ -10,9 +10,8 @@ namespace Mason.Code;
 // After each edit the file is handed to it, and the errors it reports go back to the model with the edit's result.
 // inspect_symbol asks the same server where a name is defined or used.
 //
-// A language server reads the project, and some run the project's build. The Windows sandbox admits only a few
-// runtimes and gives no live pipe to a program inside it, so a server runs with the user's account and is asked
-// about first, once a request, unless a saved rule already allows it. Mason ships none of them. /languages shows
+// A language server reads the project, and some run the project's build. A server runs with the user's account and
+// is asked about first, once a request, unless a saved rule already allows it. Mason ships none of them. /languages shows
 // which are installed and installs the ones a language's own tools can fetch.
 
 public sealed record CodeLanguageServer(string Name, string[] Command, string LanguageId);

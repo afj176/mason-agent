@@ -871,4 +871,49 @@ std::string thinking_for(const std::string& choice, Permission permission, bool 
     return "";
 }
 
+// ---- no model, no send ----------------------------------------------------------------------------------------------
+
+std::string SendGate::text() const {
+    if (kind == Kind::None) return "Choose a model to start.";
+    if (blocks()) return "No model is running.";
+    return "";
+}
+
+bool mason_alias(const std::string& model) { return starts_with(model, "mason-"); }
+
+SendGate send_gate(bool in_use, bool loading, const std::optional<ModelEndpoint>& last, const std::string& last_path,
+                   const std::vector<LocalModel>& library, bool file_here) {
+    SendGate gate;
+    if (in_use) {
+        gate.kind = SendGate::Kind::Ready;
+        return gate;
+    }
+    if (loading) {
+        gate.kind = SendGate::Kind::Loading;
+        return gate;
+    }
+    // A server the user runs themselves: Mason cannot tell whether it is up, so it is not gated.
+    if (last && !mason_alias(last->model)) {
+        gate.kind = SendGate::Kind::Ready;
+        return gate;
+    }
+    if (!last && last_path.empty()) return gate;  // nothing chosen yet
+    const auto known = std::find_if(library.begin(), library.end(), [&](const LocalModel& model) { return !last_path.empty() && model.path == last_path; });
+    if (known != library.end()) {
+        gate.kind = SendGate::Kind::StoppedKnown;
+        gate.name = known->name;
+        gate.path = known->path;
+        return gate;
+    }
+    if (!last_path.empty() && file_here) {
+        const fs::path file(last_path);
+        gate.kind = SendGate::Kind::StoppedKnown;
+        gate.name = to_lower(file.extension().string()) == ".gguf" ? file.stem().string() : file.filename().string();
+        gate.path = last_path;
+        return gate;
+    }
+    gate.kind = SendGate::Kind::StoppedUnknown;
+    return gate;
+}
+
 }  // namespace mason::models_view

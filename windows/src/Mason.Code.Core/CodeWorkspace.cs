@@ -22,7 +22,7 @@ public sealed class CodeWorkspace
     /// <summary>Reading and editing work on text files up to 2 MiB (docs/design/harness-parity.md §5); read_file pages larger ones.</summary>
     public const int FileLimit = 2 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
-    /// <summary>Per-command scratch folder created inside the project by the Auto sandbox.</summary>
+    /// <summary>Scratch folder the retired Windows Auto sandbox made inside a project; a leftover one stays excluded.</summary>
     internal const string SandboxFolder = ".mason-sandbox";
     // Earlier builds named the scratch folder ".dbcowboy-sandbox". Nothing is created there any more, but a leftover one stays excluded so it is never treated as project content.
     internal const string LegacySandboxFolder = ".dbcowboy-sandbox";

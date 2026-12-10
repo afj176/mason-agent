@@ -20,14 +20,14 @@ public static class CodeAccess
         new(CodePermission.ReadOnly, "Plan", "Reads and answers. Changes nothing, runs nothing.", "Plan", "plan"),
         new(CodePermission.ReviewEdits, "Ask before changes", "You OK each edit and each command.", "Ask before changes", "ask"),
         new(CodePermission.WorkspaceEdits, "Edit files", "Edits land; asks before running commands.", "Edit files", "edits"),
-        new(CodePermission.Auto, "Auto", "Edits and runs commands in a sandbox limited to this project.", "Auto", "auto"),
+        new(CodePermission.Auto, "Auto", "Edits files without asking. Commands ask unless a saved rule allows them; they run with your account and internet.", "Auto", "auto"),
     ];
 
     public static readonly CodeAccessInternet[] Internet =
     [
-        new(CodeNetworkMode.Off, "Off", "No internet. Web tools are off and commands stay offline.", "Offline", "off"),
-        new(CodeNetworkMode.Default, "Web asks", "Web search and page reading ask before each new site. Commands stay offline.", "Internet asks", "web"),
-        new(CodeNetworkMode.Ask, "All ask", "Web tools and commands both ask before each new site, HTTPS only.", "All ask", "all"),
+        // Windows: commands always have the user's own internet (no command sandbox), so this controls the web tools only.
+        new(CodeNetworkMode.Off, "Off", "Web search and page reading are off.", "Offline", "off"),
+        new(CodeNetworkMode.Default, "Web asks", "Web search and page reading ask before each new site.", "Internet asks", "web"),
     ];
 
     /// <summary>The permission in effect: Ask mode reads and answers only, whatever the stored permission says.</summary>
@@ -92,10 +92,10 @@ public static class CodeAccess
                "  Level     " + changes + "\n" +
                "  Internet  " + line + "\n" +
                "  Shell     " + Shell(session) + "\n" +
-               "/access plan|ask|edits|auto · /access internet off";
+               "/access plan|ask|edits|auto · /access internet off|web";
     }
 
-    public const string Usage = "Use /access plan|ask|edits|auto, or /access internet off|web|all.";
+    public const string Usage = "Use /access plan|ask|edits|auto, or /access internet off|web.";
 
     /// <summary>Reads the words after /access. Unknown words throw ArgumentException with the usage.</summary>
     public static CodeAccessRequest Parse(string rest)
@@ -106,6 +106,8 @@ public static class CodeAccess
         {
             if (words.Length < 2) throw new ArgumentException(Usage);
             var said = string.Join(' ', words.Skip(1));
+            // "all" was the retired choice that also let sandboxed commands ask; it reads as web now.
+            if (words[1] == "all") return new(null, CodeNetworkMode.Default);
             var choice = Internet.FirstOrDefault(c => c.Word == words[1] || c.Name.Equals(said, StringComparison.OrdinalIgnoreCase) || c.Short.Equals(said, StringComparison.OrdinalIgnoreCase))
                 ?? throw new ArgumentException(Usage);
             return new(null, choice.Mode);

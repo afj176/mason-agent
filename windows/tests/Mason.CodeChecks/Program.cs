@@ -19,12 +19,11 @@ if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
     var ws=new CodeWorkspace(args[1]);
     var marker="oracle-finished-"+Guid.NewGuid().ToString("N");
-    var run=await CodeCommand.Run(CodeCommand.ResolveExecutable("node",ws.Root),["-e","(async()=>{\n"+args[2]+"\nconsole.log('"+marker+"');\n})().catch(e=>{console.error(e);process.exitCode=1;});"],ws.Root,default,ws.Root);
+    var run=await CodeCommand.Run(CodeCommand.ResolveExecutable("node",ws.Root),["-e","(async()=>{\n"+args[2]+"\nconsole.log('"+marker+"');\n})().catch(e=>{console.error(e);process.exitCode=1;});"],ws.Root,default);
     Console.WriteLine(run.Output);
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
-if(args.Length==2 && args[0]=="--shell-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await ShellSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" shell checks ran.");return;}
 if(args.Length==2 && args[0]=="--engine-build-checks"){int count=0;await EngineBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" engine build checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent run checks passed.");return;}
 if(args.Length==2 && args[0]=="--agent-loop-checks"){int count=0;await AgentLoopChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent loop checks passed.");return;}
@@ -68,7 +67,6 @@ if(args.Length==2 && args[0]=="--cli-command-checks"){
 }
 if(args.Length==2 && args[0]=="--asks-checks"){
     var asksRoot=Path.GetFullPath(args[1]);Directory.CreateDirectory(asksRoot);Action<bool,string> asksCheck=(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);};
-    ThreadFirstChecks.Run(asksRoot,asksCheck);await AsksChecks.Run(asksRoot,asksCheck);await AccessToolsUpdateChecks.Run(asksRoot,asksCheck);await StepOutChecks.Run(asksRoot,asksCheck);FileMentionChecks.Run(asksCheck);return;
 }
 if(args.Length==2 && args[0]=="--access-tools-checks"){
     await AccessToolsUpdateChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
@@ -90,36 +88,10 @@ if(args.Length==2 && args[0]=="--language-checks"){
 if(args.Length==2 && args[0]=="--gap-feature-checks"){GapFeatureChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==3 && args[0]=="--embedded-llama-check"){await EmbeddedLlamaChecks.Run(Path.GetFullPath(args[1]),Path.GetFullPath(args[2]));return;}
 if(args.Length==2&&args[0]=="--snippet-recovery-checks"){await SnippetRecoveryChecks.Run(Path.GetFullPath(args[1]));return;}
-if(args.Length==2&&args[0]=="--node-path-checks"){await NodePathChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==4&&args[0]=="--evaluate-html"){await HtmlModelEvaluation.Run(args[1],args[2],args[3]);return;}
 if(args.Length==6&&args[0]=="--evaluate-html"){await HtmlModelEvaluation.Run(args[1],args[2],args[3],args[4],args[5]);return;}
 if(args.Length==3&&args[0]=="--resume-html"){await HtmlModelEvaluation.Resume(args[1],args[2]);return;}
-if(args.Length==2&&args[0]=="--powershell-checks"){await PowerShellChecks.Run(Path.GetFullPath(args[1]));return;}
-if(args.Length==2&&args[0]=="--network-lifecycle-checks"){await NetworkLifecycleChecks.Run(Path.GetFullPath(args[1]));return;}
-if(args.Length==4&&args[0]=="--package-network-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(3));
-    var network=new CodeNetworkAccess((host,_)=>{Console.WriteLine("QA destination: "+host);return Task.FromResult(new[]{"api.nuget.org","pypi.org","files.pythonhosted.org"}.Contains(host));});
-    try{var result=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],area),JsonSerializer.Deserialize<string[]>(File.ReadAllText(args[3]))!,area,deadline.Token,area,network);Console.WriteLine(JsonSerializer.Serialize(result));Environment.ExitCode=result.ExitCode;}
-    finally{foreach(var receipt in network.Receipts)Console.WriteLine(receipt);}return;
-}
-if(args.Length==2&&args[0]=="--network-isolation-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await NetworkIsolationChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==1&&args[0]=="--environment-checks"){EnvironmentChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)throw new Exception(name);});return;}
-if(args.Length==4&&args[0]=="--toolchain-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    var commandArguments=JsonSerializer.Deserialize<string[]>(File.ReadAllText(args[3]))!;
-    var result=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],area),commandArguments,area,default,area);
-    Console.WriteLine(JsonSerializer.Serialize(result));Environment.ExitCode=result.ExitCode;return;
-}
-if(args.Length==3&&args[0]=="--network-node-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    var network=new CodeNetworkAccess((host,_)=>{Console.WriteLine("QA destination: "+host);return Task.FromResult(host=="registry.npmjs.org");});
-    try{var result=await CodeCommand.Run(CodeCommand.ResolveExecutable("node.exe",area),["-e",File.ReadAllText(args[2])],area,default,area,network);Console.WriteLine(JsonSerializer.Serialize(result));Environment.ExitCode=result.ExitCode;}
-    finally{Console.WriteLine(JsonSerializer.Serialize(network.Receipts));}return;
-}
 if(args.Length==2&&args[0]=="--project-checks"){await CodingProjectChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)throw new Exception(name);});return;}
 if (args.Length == 4 && args[0] == "--evaluate-csv") { await CsvImportEvaluation.Run(args[1], args[2], args[3]); return; }
 if (args.Length == 5 && args[0] == "--resume-csv") { await CsvImportEvaluation.Resume(args[1], args[2], args[3], File.ReadAllText(args[4])); return; }
@@ -131,119 +103,12 @@ if (args.Length == 4 && args[0] == "--evaluate-create") { await RealCreateTaskEv
 if (args.Length == 4 && args[0] == "--evaluate-fix") { await RealSmallTaskEvaluation.Run(args[1], args[2], args[3], fixOnly:true); return; }
 if (args.Length == 4 && args[0] == "--evaluate-small") { await RealSmallTaskEvaluation.Run(args[1], args[2], args[3]); return; }
 if (args.Length == 4 && args[0] == "--probe-local") { await LocalPerformanceProbe.Run(args[1], args[2], args[3]); return; }
-if(args.Length==4&&args[0]=="--evaluate-local-bash"){await RealModelEvaluation.Run(args[1],args[2],args[3],"default",autoSandbox:true,gitBash:true);return;}
-if (args.Length == 4 && args[0] == "--evaluate-owned-flint-batch") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],batch:true); return; }
-if (args.Length == 4 && args[0] == "--evaluate-owned-native-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],batch:true,native:true); return; }
-if (args.Length == 4 && args[0] == "--evaluate-owned-native-flint-python") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],native:true); return; }
-if (args.Length == 4 && args[0] == "--evaluate-owned-native-flint-bash") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],native:true,gitBash:true); return; }
-if (args.Length == 4 && args[0] == "--resume-owned-native-flint-python") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,native:true); return; }
-if (args.Length == 4 && args[0] == "--resume-owned-native-flint-bash") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,native:true,gitBash:true); return; }
-if (args.Length == 4 && args[0] == "--resume-owned-native-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,batch:true,native:true); return; }
+if(args.Length==4&&args[0]=="--evaluate-local-bash"){await RealModelEvaluation.Run(args[1],args[2],args[3],"default",auto:true,gitBash:true);return;}
 if(args.Length==3&&args[0]=="--replay-native-failure"){await CodeNativeChecks.Replay(args[1],args[2]);return;}
-if(args.Length==1&&args[0]=="--git-profile-checks"){int failed=0;await GitUnderProfileChecks.Run((pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-// Runs one command in the Auto sandbox in a fresh folder under <folder> and prints its output (for diagnosing).
-if(args.Length>=3&&args[0]=="--sandbox-run-net"){var ws=Path.Combine(Path.GetFullPath(args[1]),"run-"+Guid.NewGuid().ToString("N")[..6]);Directory.CreateDirectory(ws);var net=new CodeNetworkAccess((_,_)=>Task.FromResult(true));var r=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],ws),args[3..],ws,default,ws,net,timeout:TimeSpan.FromSeconds(300));Console.WriteLine("exit "+r.ExitCode+Environment.NewLine+r.Output+Environment.NewLine+"receipts: "+string.Join(" | ",net.Receipts));return;}
-if(args.Length>=3&&args[0]=="--sandbox-run"){var ws=Path.Combine(Path.GetFullPath(args[1]),"run-"+Guid.NewGuid().ToString("N")[..6]);Directory.CreateDirectory(ws);var r=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],ws),args[3..],ws,default,ws,timeout:TimeSpan.FromSeconds(180));Console.WriteLine("exit "+r.ExitCode+Environment.NewLine+r.Output);return;}
-if(args.Length==2&&args[0]=="--network-proxy-checks"){int failed=0;await NetworkProxyChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--snapshot-checks"){int failed=0;await SnapshotChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--hidden-path-checks"){int failed=0;await HiddenPathChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--sandbox-network-checks"){int failed=0;await SandboxNetworkChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--user-programs-checks"){int failed=0;await UserProgramsChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--delete-escape-checks"){int failed=0;await DeleteEscapeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
-if(args.Length==2&&args[0]=="--runtime-checks"){await CodingRuntimeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)throw new Exception(name);});return;}
-if(args.Length==2&&args[0]=="--bash-cancellation-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await BashCancellationChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--runtime-alias-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeAliasChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--native-pipe-checks"){await NativePipeChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--quiescence-probe"){await QuiescenceChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--quiescence-denied-probe"){await QuiescenceChecks.Run(args[1],denied:true);return;}
-if(args.Length==2&&args[0]=="--quiescence-cancel-probe"){await QuiescenceChecks.Run(args[1],cancel:true);return;}
-if(args.Length==2&&args[0]=="--memory-reservation-probe"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await MemoryReservationChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--memory-adoption-probe"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await MemoryReservationChecks.Run(args[1],adopt:true);return;}
-if(args.Length==2&&args[0]=="--memory-multiple-probe"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await MemoryReservationChecks.Run(args[1],adopt:true,multipleReservations:true);return;}
-if(args.Length==2&&args[0]=="--memory-userheap-probe"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await MemoryReservationChecks.Run(args[1],adopt:true,multipleReservations:true,secondReservationBytes:0x20000000);return;}
-if(args.Length==2&&args[0]=="--memory-reservation-cancel"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await MemoryReservationChecks.Run(args[1],true);return;}
-if(args.Length==1&&args[0]=="--runtime-image-checks"){RuntimeImageChecks.Run((pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)throw new Exception(name);});return;}
-if(args.Length==2&&args[0]=="--handoff-image-checks"){HandoffImageChecks.Run(args[1]);return;}
-if(args.Length==1&&args[0]=="--handoff-request-checks"){HandoffRequestChecks.Run();return;}
-if(args.Length==1&&args[0]=="--handoff-admission-checks"){HandoffAdmissionChecks.Run();return;}
-if(args.Length==2&&args[0]=="--sandbox-cleanup-checks"){int count=0;SandboxCleanupChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" sandbox cleanup checks ran.");return;}
-if(args.Length==2&&args[0]=="--coding-sandbox-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await CodingSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" coding sandbox checks ran.");return;}
-if(args.Length==1&&args[0]=="--network-setup-checks"){int count=0;await NetworkSetupChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" network setup checks ran.");return;}
-if(args.Length==1&&args[0]=="--thread-census-checks"){ThreadCensusChecks.Run();return;}
-if(args.Length==2&&args[0]=="--native-payload-checks"){NativePayloadChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--context-preservation-checks"){await ContextPreservationChecks.Run(args[1]);return;}
-if(args.Length==5&&args[0]=="--handoff-stress"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await HandoffStressChecks.Run(args[1],args[2],int.Parse(args[3]),int.Parse(args[4]));return;}
-if(args.Length==5&&args[0]=="--handoff-batch-stress"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await HandoffStressChecks.Run(args[1],args[2],int.Parse(args[3]),int.Parse(args[4]),4);return;}
-if(args.Length==5&&args[0]=="--continuation-stress"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await HandoffStressChecks.Run(args[1],args[2],int.Parse(args[3]),int.Parse(args[4]),2,true);return;}
-if(args.Length==2&&args[0]=="--compatibility-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await CompatibilityChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--runtime-host-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeHostChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--runtime-host-profile-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeHostChecks.Run(args[1],true);return;}
-if(args.Length==3&&args[0]=="--runtime-host-worker"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeHostChecks.Worker(args[1],args[2]);return;}
-if(args.Length==2&&args[0]=="--bash-workspace-image-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await BashWorkspaceImageChecks.Run(args[1]);return;}
-if(args.Length==2&&args[0]=="--bash-section-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    var bash=CodeShells.Find(CodeShellKind.GitBash)??throw new Exception("Git Bash is required.");
-    var command="set -e; printf 'bash-core-ok\\n' > inside-bash.txt; IFS= read -r marker < inside-bash.txt; printf '%s\\n' \"$marker\"; python -c \"print('python-child-ok')\"; node -e \"console.log('node-child-ok')\"";
-    var result=await CodeCommand.Run(bash,["--noprofile","--norc","-c",command],area,default,area);Console.WriteLine(JsonSerializer.Serialize(result));
-    if(result.ExitCode!=0||!result.Output.Contains("bash-core-ok")||!result.Output.Contains("python-child-ok")||!result.Output.Contains("node-child-ok"))Environment.ExitCode=1;return;
-}
-if(args.Length==2&&args[0]=="--bash-stress-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);var bash=CodeShells.Find(CodeShellKind.GitBash)??throw new Exception("Git Bash is required.");
-    for(int attempt=0;attempt<40;attempt++)
-    {
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(25));
-        var result=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; value=$(printf 'repeat-ok\\n' | cat); [[ $value == repeat-ok ]]; printf 'repeat-ok\\n'"],area,deadline.Token,area);
-        File.WriteAllText(Path.Combine(area,"attempt-"+attempt+".json"),JsonSerializer.Serialize(result));
-        if(result.ExitCode!=0||result.Output.Split("\n[Owned runtime diagnostics]",StringSplitOptions.None)[0].Trim()!="repeat-ok")throw new Exception("Fresh fork failure at "+attempt+": "+result.Output);
-        Console.WriteLine("PASS fresh fork "+attempt);
-    }
-    return;
-}
-if(args.Length==3&&args[0]=="--bash-command-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);var bash=CodeShells.Find(CodeShellKind.GitBash)??throw new Exception("Git Bash is required.");
-    using var diagnosticDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(90));
-    var result=await CodeCommand.Run(bash,["--noprofile","--norc","-c",File.ReadAllText(args[2])],area,diagnosticDeadline.Token,area);Console.WriteLine(JsonSerializer.Serialize(result));Environment.ExitCode=result.ExitCode;return;
-}
-if(args.Length==2&&args[0]=="--node-child-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    var script="console.log('before-child');const cp=require('node:child_process');console.log('module-ready');const child=cp.spawnSync(process.execPath,['-e',\"console.log('child-ok')\"],{encoding:'utf8',timeout:5000});console.log('after-child',JSON.stringify({status:child.status,error:child.error?.code,output:child.stdout}));";
-    Console.WriteLine(JsonSerializer.Serialize(await CodeCommand.Run(CodeCommand.ResolveExecutable("node.exe",area),["-e",script],area,default,area)));return;
-}
 if(args.Length==2&&args[0]=="--native-protocol-checks")
 {
     var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(Path.Combine(area,"workspace"));int count=0;
     await CodeNativeChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" native protocol checks passed.");return;
-}
-if(args.Length==2&&args[0]=="--runtime-resource-probe")
-{
-    var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);
-    var script="""
-        import ctypes,json
-        k=ctypes.WinDLL('kernel32',use_last_error=True); n=ctypes.WinDLL('ntdll'); k.GetStdHandle.restype=ctypes.c_void_p
-        n.NtQueryObject.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.c_void_p,ctypes.c_ulong,ctypes.c_void_p]
-        result={}
-        for key in (-10,-11,-12):
-            h=k.GetStdHandle(key); b=ctypes.create_string_buffer(8192); count=ctypes.c_ulong(); status=n.NtQueryObject(h,1,b,len(b),ctypes.byref(count))
-            result[str(key)]={'status':hex(status&0xffffffff),'length':count.value}
-            if status>=0: result[str(key)]['name']=ctypes.wstring_at(ctypes.c_void_p.from_buffer(b,8).value,ctypes.c_ushort.from_buffer(b).value//2)
-        print(json.dumps(result))
-        """;
-    Console.WriteLine(JsonSerializer.Serialize(await CodeCommand.Run(CodeCommand.ResolveExecutable("python.exe",area),["-c",script],area,default,area)));return;
-}
-if (args.Length == 4 && args[0] == "--resume-owned-flint-batch") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,batch:true); return; }
-if (args.Length == 4 && args[0] == "--resume-owned-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true); return; }
-if (args.Length == 4 && args[0] == "--evaluate-owned-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3]); return; }
-if (args.Length == 2 && args[0] == "--sandbox-smoke")
-{
-    var sandboxRoot = Path.GetFullPath(args[1]); Directory.CreateDirectory(sandboxRoot);
-    var cmd = CodeCommand.ResolveExecutable(Environment.GetEnvironmentVariable("MASON_SMOKE_EXE") ?? "cmd.exe", sandboxRoot);
-    var commandArguments = Path.GetFileName(cmd).Equals("python.exe", StringComparison.OrdinalIgnoreCase) ? new[] { "-c", "import os,hashlib; print(hashlib.sha256(b'hello').hexdigest()); open('inside-python.txt','w').write('python-ok'); print('python-ok')" } : Path.GetFileName(cmd).Equals("node.exe",StringComparison.OrdinalIgnoreCase)?new[]{"-e","require('node:fs').writeFileSync('inside-node.txt','node-ok'); console.log(require('node:crypto').createHash('sha256').update('hello').digest('hex')); console.log('node-ok')"}: Path.GetFileName(cmd).Equals("bash.exe", StringComparison.OrdinalIgnoreCase) ? new[] { "--noprofile", "--norc", "-c", "printf 'bash-ok' > inside-bash.txt; cat inside-bash.txt" } : Path.GetFileName(cmd).Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase) ? new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'ps7-ok'" }: new[] { "/d", "/c", "echo sandbox-ok>inside.txt & type inside.txt" };
-    var result = await CodeCommand.Run(cmd, commandArguments, sandboxRoot, default, sandboxRoot);
-    Console.WriteLine(JsonSerializer.Serialize(result)); return;
 }
 var testRoot = Path.Combine(AppContext.BaseDirectory, "check-runs");
 var root = Path.Combine(testRoot, Guid.NewGuid().ToString("N"));
@@ -422,7 +287,6 @@ try
     var adapter = new CodeLocalModel(profile, "", "default", value => budget = value, () => new LocalAiClient(new ModelHandler(actionText)), generationProgress.Add);
     var reply = await adapter.Next([new("system", CodeProtocol.Instructions), new("user", "Reply.")], value => visible = value, default);
     Check(reply.Message == "Transport verified." && visible == reply.Message && budget.Contains("context"), "local adapter identity, exact budgeting, SSE and action parsing");
-    RuntimeImageChecks.Run(Check);
     await CodeNativeChecks.Run(root,Check);
     await HarnessSpeedChecks.Run(root,Check);
     await AgentLoopChecks.Run(root,Check);
@@ -596,7 +460,6 @@ try
     await LiveRunChecks.Run(root, Check);
     ThreadFirstChecks.Run(root, Check);
     await AsksChecks.Run(root, Check);
-    await StepOutChecks.Run(root, Check);
     FileMentionChecks.Run(Check);
     ModelAbilityChecks.Run(root, Check);
     ModelsPageChecks.Run(root, Check);
@@ -609,36 +472,18 @@ try
     await CodingCompactionChecks.Run(root, workspace, Check);
     await CodingPanelChecks.Run(root, workspace, Check);
     await CodingShellChecks.Run(root, workspace, Check);
-    // The checks that start sandboxed programs need a real PC: GitHub's runner works as a service under an elevated
-    // administrator with no sandbox setup, and they fail there for reasons that say nothing about Mason. The Windows
-    // workflow sets MASON_SKIP_SANDBOX_CHECKS=1; run them on a PC with windows/scripts/Run-Checks.ps1 before a release.
-    if (Environment.GetEnvironmentVariable("MASON_SKIP_SANDBOX_CHECKS") == "1") Console.WriteLine("NOTE the sandbox checks were skipped (MASON_SKIP_SANDBOX_CHECKS=1)");
-    else
-    {
-        await CodingSandboxChecks.Run(root, Check);
-        await DeleteEscapeChecks.Run(root, Check);
-        await GitUnderProfileChecks.Run(Check);
-        await UserProgramsChecks.Run(root, Check);
-        await SandboxNetworkChecks.Run(root, Check);
-        await NetworkProxyChecks.Run(root, Check);
-        await HiddenPathChecks.Run(root, Check);
-        await SnapshotChecks.Run(root, Check);
-        await ShellSandboxChecks.Run(root, Check);
-    }
-    await NetworkSetupChecks.Run(Check);
-    SandboxCleanupChecks.Run(root, Check);
     await CodingDeputyChecks.Run(root, Check);
     if(OperatingSystem.IsWindows())
     {
         var quotedRoot=Path.Combine(root,"quoted-cmd");Directory.CreateDirectory(quotedRoot);
-        var quotedCommand=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/d","/s","/c","echo quoted-ok>\"quoted file.txt\" & type \"quoted file.txt\""],quotedRoot,default,quotedRoot);
-        Check(quotedCommand.ExitCode==0&&File.Exists(Path.Combine(quotedRoot,"quoted file.txt"))&&quotedCommand.Output.Contains("quoted-ok"),"Auto CMD preserves literal quotes and file paths with spaces: "+JsonSerializer.Serialize(quotedCommand));
+        var quotedCommand=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/d","/s","/c","echo quoted-ok>\"quoted file.txt\" & type \"quoted file.txt\""],quotedRoot,default);
+        Check(quotedCommand.ExitCode==0&&File.Exists(Path.Combine(quotedRoot,"quoted file.txt"))&&quotedCommand.Output.Contains("quoted-ok"),"CMD preserves literal quotes and file paths with spaces: "+JsonSerializer.Serialize(quotedCommand));
         File.WriteAllText(Path.Combine(quotedRoot,"tool with spaces.cmd"),"@echo off\r\nif \"%~1\"==\"arg with spaces\" (echo arg-ok&exit /b 0)\r\nexit /b 2\r\n");
-        // Commands get the user's environment (sandbox spec §5); a NoDefaultCurrentDirectoryInExePath set by the shell
+        // Commands get the user's environment; a NoDefaultCurrentDirectoryInExePath set by the shell
         // running these checks would stop cmd finding the script in the current folder, so this check runs without it.
         var noCurrentFolder=Environment.GetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath");Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",null);
         CodeCommandResult quotedTool;
-        try { quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default,quotedRoot); }
+        try { quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default); }
         finally { Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",noCurrentFolder); }
         Check(quotedTool.ExitCode==0&&quotedTool.Output.Trim()=="arg-ok","CMD preserves a quoted script filename and argument while disabling AutoRun");
         Reject(()=>CodeCommand.CommandLine(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","echo safe\0ignored"]),"NUL command arguments are rejected rather than silently truncated");
@@ -649,7 +494,6 @@ try
 }
 // Retain disposable fixtures as evidence. Git creates read-only object files;
 // recursive deletion here masked the original exception during acceptance.
-// Production identity/job/ACL cleanup remains asserted by the sandbox checks.
 finally { Console.WriteLine("Coding check artifacts: " + root); }
 
 /// <summary>Throws an error from the model call, or cancels the request and waits to be stopped.</summary>
