@@ -460,5 +460,36 @@ final class SandboxEscapeTests: XCTestCase {
         let again = try await run("touch '\(outside.path)/made'")
         XCTAssertEqual(again.exitCode, 0, "after a yes the folder is writable for the project: " + again.output)
     }
+
+    /// Python's private folders (mkdir with mode 0o700, tempfile) and pytest's tmp_path work in the writable roots.
+    func testPythonPrivateFoldersAndPytestTmpPathWork() async throws {
+        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let python else { throw XCTSkip("No python3 on this computer.") }
+        let program = "import os, tempfile, pathlib\nos.mkdir('private', 0o700)\nos.makedirs(os.path.join(tempfile.gettempdir(), 'mason-private-probe'), mode=0o700, exist_ok=True)\n"
+            + "d = tempfile.mkdtemp(); pathlib.Path(d, 'f').write_text('x'); os.chmod(d, 0o700)\nprint('folders ok', oct(os.stat('private').st_mode & 0o777))"
+        let made = try await run(Shell.quote(python) + " -c " + Shell.quote(program))
+        XCTAssertTrue(made.output.contains("folders ok 0o700"), made.output)
+        let pytest = try await run(Shell.quote(python) + " -c 'import pytest'")
+        guard pytest.exitCode == 0 else { return }
+        try "def test_tmp(tmp_path):\n    (tmp_path / 'f.txt').write_text('x')\n    assert (tmp_path / 'f.txt').read_text() == 'x'\n"
+            .write(to: folder.appendingPathComponent("test_tmp.py"), atomically: true, encoding: .utf8)
+        let ran = try await run(Shell.quote(python) + " -m pytest -q -p no:cacheprovider test_tmp.py")
+        XCTAssertEqual(ran.exitCode, 0, "pytest's tmp_path works in the sandbox: " + ran.output)
+    }
+
+    /// A program given the relay as its proxy reaches an approved host through it, as npm and pip do (§7).
+    func testPythonReachesAHostThroughTheRelay() async throws {
+        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        guard let python else { throw XCTSkip("No python3 on this computer.") }
+        try "<h1>through the relay</h1>".write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        let site = try PagePreview(workspace: workspace)
+        defer { site.stop() }
+        let relay = try NetworkRelay(approve: { $0 == "pypi.example.org:80" }, resolve: { _ in [([127, 0, 0, 1], site.port)] }, publicOnly: false)
+        defer { relay.stop() }
+        let program = "import urllib.request; print(urllib.request.urlopen('http://pypi.example.org/index.html', timeout=10).read().decode())"
+        let fetched = try await run(Shell.quote(python) + " -c " + Shell.quote(program), network: relay)
+        XCTAssertTrue(fetched.output.contains("through the relay"), "the proxy variables take Python through the relay: " + fetched.output)
+        XCTAssertEqual(fetched.relay, relay.port)
+    }
 }
 #endif

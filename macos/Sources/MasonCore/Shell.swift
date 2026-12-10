@@ -15,6 +15,8 @@ public struct CommandResult: Equatable {
     public var denials: [SandboxDenial] = []
     /// Whether the sandbox's violation log was read for this run, so `denials` is the whole story (agent-loop.md §13).
     public var logged = false
+    /// The port of Mason's relay when the command was given it as its proxy (sandbox.md §7).
+    public var relay: Int? = nil
 }
 
 /// What one sandboxed run may do (docs/design/sandbox.md): the folders it writes, what it may not read, its network.
@@ -314,7 +316,7 @@ public enum Shell {
         try Task.checkCancellation()
         // Clipped output is not a failure: only the exit code (and the time limit) says that.
         return CommandResult(exitCode: process.terminationStatus, output: text + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
-                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log?.read ?? false)
+                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log?.read ?? false, relay: sandboxed ? network?.port : nil)
     }
 
     /// The longest a model may ask a command to run, and what it gets when it does not ask (§8).

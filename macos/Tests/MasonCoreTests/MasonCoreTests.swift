@@ -3081,13 +3081,14 @@ final class ToolGroupTests: XCTestCase {
         // At first the model is sent the everyday tools and enable_tools, and none of a group's tools.
         XCTAssertTrue(model.seenTools[0].contains("read_file") && model.seenTools[0].contains("edit_file") && model.seenTools[0].contains("enable_tools"))
         XCTAssertFalse(model.seenTools[0].contains("start_job") || model.seenTools[0].contains("git_status") || model.seenTools[0].contains("repository_map"))
-        // A loaded group's tools are sent from the next step on, and the others still wait.
-        XCTAssertTrue(model.seenTools[1].contains("start_job") && model.seenTools[1].contains("terminal_input") && model.seenTools[1].contains("enable_tools"))
-        XCTAssertFalse(model.seenTools[1].contains("git_status"))
-        // A group's tool called before its group was loaded loads the group rather than being turned away.
-        XCTAssertTrue(model.seenTools[2].contains("git_status") && model.seenTools[2].contains("repository_map"))
-        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed])
+        // The tool list is the same on every step of the run (agent-loop.md §15): a loaded group's definitions come
+        // back as the result of enable_tools instead.
+        guard model.seenTools.count == 4, session.activities.count == 3 else { return }
+        XCTAssertEqual(Set(model.seenTools.map { $0.joined(separator: ",") }).count, 1, "the tools never change during the run")
         XCTAssertTrue(session.activities[0].result.hasPrefix("Loaded the jobs tools: start_job"), session.activities[0].result)
+        XCTAssertTrue(session.activities[0].result.contains(#""name":"terminal_input""#) && session.activities[0].result.contains(#""parameters""#), "with their definitions")
+        // A group's tool called before its group was loaded still runs rather than being turned away.
+        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed])
         XCTAssertTrue(session.activities[2].result.contains("code, docs, workflows, jobs, mcp"), session.activities[2].result)
         XCTAssertTrue(session.messages[0].content.contains("More tools load on request. Call enable_tools with one of: code for"))
         XCTAssertEqual(Agent.group(of: "start_job"), "jobs")

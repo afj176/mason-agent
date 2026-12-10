@@ -121,7 +121,7 @@ public enum Compaction {
 
     /// Summarises everything before the most recent `keep` messages. Returns false when there was nothing to compact.
     @discardableResult
-    public static func compact(_ session: inout Session, model: ChatModel, keep: Int, window: Int? = nil) async throws -> Bool {
+    public static func compact(_ session: inout Session, model: ChatModel, keep: Int, window: Int? = nil, tokens: Int = Compaction.summaryTokens) async throws -> Bool {
         guard session.messages.count > 1, session.messages[0].role == "system" else { return false }
         let start = cut(session.messages, keep: keep)
         let older = session.messages[1..<start]
@@ -129,7 +129,9 @@ public enum Compaction {
         // The whole history, in chunks sized to the context, each folded into the summary so far (harness-parity §9).
         let headings = outline.map { "## " + $0 }.joined(separator: "\n")
         var summary = ""
-        for chunk in chunks(older, window: window) {
+        // A smaller summary (a retry after a failed one) also reads the history in smaller chunks.
+        let scaled = window.map { max(2_000, $0 * tokens / summaryTokens) }
+        for chunk in chunks(older, window: tokens < summaryTokens ? scaled : window) {
             let ask = [
                 ChatMessage(role: "system", content: "You condense a coding session so the same agent can continue it with less text. Reply with the summary only."),
                 ChatMessage(role: "user", content: """
@@ -137,14 +139,14 @@ public enum Compaction {
                     \(headings)
                     Keep what the user asked for and the constraints they set, decisions made, each file read or changed and its current state, \
                     commands run and what they showed, errors met, and what is still to do. Use exact paths, names and values. Do not invent anything. \
-                    Stay under about 2,000 words.
+                    Stay under about \(tokens * 2 / 3) words.
                     \(summary.isEmpty ? "" : "\nThe summary so far, of the earlier part:\n" + summary + "\n\nFold the next part of the session into it:\n")
                     \(chunk)
                     """),
             ]
             // A tool-less call without thinking, up to about 3K tokens.
             let reply = try await ModelPurpose.$current.withValue("digest") {
-                try await ModelPurpose.$maxTokens.withValue(Compaction.summaryTokens) {
+                try await ModelPurpose.$maxTokens.withValue(tokens) {
                     try await ModelPurpose.$thinkingOff.withValue(true) { try await model.complete(messages: ask, tools: []) { _ in } }
                 }
             }
@@ -167,6 +169,56 @@ public enum Compaction {
         } else {
             tail.insert(ChatMessage(role: "user", content: block), at: 0)
         }
+        session.messages = [session.messages[0]] + tail
+        session.promptTokens = nil
+        session.compactions = (session.compactions ?? 0) + 1
+        return true
+    }
+
+    /// Compaction that never ends a run (agent-loop.md §17): the usual summary, then a smaller one, then, when the
+    /// model could not summarise at all, the newest steps that fit with the older ones archived. Only Stop cancels it.
+    /// Returns what happened: "summarized", "smaller", "trimmed" or "" when there was nothing to do.
+    public static func compactOrTrim(_ session: inout Session, model: ChatModel, keep: Int, window: Int?) async throws -> String {
+        do { return try await compact(&session, model: model, keep: keep, window: window) ? "summarized" : "" }
+        catch is CancellationError { throw CancellationError() }
+        catch {}
+        try Task.checkCancellation()
+        do { return try await compact(&session, model: model, keep: keep, window: window, tokens: summaryTokens / 3) ? "smaller" : "" }
+        catch is CancellationError { throw CancellationError() }
+        catch {}
+        try Task.checkCancellation()
+        return trim(&session, window: window) ? "trimmed" : ""
+    }
+
+    /// Keeps the system message and the newest messages that fit in half the context (at about three characters a
+    /// token), archives the rest, and says so, with the files touched. Returns false when nothing could be dropped.
+    @discardableResult
+    public static func trim(_ session: inout Session, window: Int?) -> Bool {
+        guard session.messages.count > 2, session.messages[0].role == "system" else { return false }
+        let budget = max(4_000, (window ?? transcriptLimit / 3) * 3 / 2)
+        var start = session.messages.count - 1, used = 0
+        while start > 1 {
+            let size = session.messages[start].content.count + (session.messages[start].toolCalls ?? []).reduce(0) { $0 + $1.arguments.count }
+            if used + size > budget { break }
+            used += size; start -= 1
+        }
+        start += 1
+        // A tool result never loses the assistant message that asked for it.
+        while start > 1, start < session.messages.count, session.messages[start].role == "tool" { start += 1 }
+        if start >= session.messages.count { start = session.messages.count - 1 }
+        while start > 1, session.messages[start].role == "tool" { start -= 1 }
+        guard start > 1 else { return false }
+        let older = session.messages[1..<start]
+        var block = "The earlier steps of this session were archived without a summary to make room; the newest steps follow."
+        let touched = filesTouched(older, session: session)
+        if !touched.isEmpty { block += "\n\nFiles touched so far: " + touched.joined(separator: ", ") }
+        if let plan = session.planSteps, !plan.isEmpty { block += "\n\nThe current plan (update it with update_plan):\n" + PlanStep.text(plan) }
+        // The request itself stays: it is the first user message.
+        if let request = older.first(where: { $0.role == "user" }) { block = request.content + "\n\n" + block }
+        session.archived = (session.archived ?? []) + Array(older)
+        var tail = Array(session.messages[start...])
+        if tail.first?.role == "user" { tail[0].content = block + "\n\n" + tail[0].content }
+        else { tail.insert(ChatMessage(role: "user", content: block), at: 0) }
         session.messages = [session.messages[0]] + tail
         session.promptTokens = nil
         session.compactions = (session.compactions ?? 0) + 1

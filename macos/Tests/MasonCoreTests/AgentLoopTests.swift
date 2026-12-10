@@ -248,6 +248,114 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertTrue(details.first?.contains("Limit: 300 seconds.") == true, "\(details)")
         XCTAssertTrue(StepOut.detail("r", directory: "/p", limit: 45).contains("Deadline: 45 seconds."))
     }
+
+    // MARK: §13 sandbox hints only for refusals the failure can be tied to
+
+    func testOnlyRefusalsTheFailureCanBeTiedToCount() {
+        let workspace = "/Users/me/shop", data = "/Users/me/Library/Application Support/MasonAgent"
+        func ran(_ output: String, _ denials: [SandboxDenial], relay: Int? = nil) -> CommandResult {
+            CommandResult(exitCode: 1, output: output, truncated: false, timedOut: false, denials: denials, logged: true, relay: relay)
+        }
+        // A system service's own probe, a lookup, and Mason's own data are not the command's refusal.
+        let background = [SandboxDenial(process: "sandboxd", operation: "file-write-create", target: "/Users/me/x"),
+                          SandboxDenial(process: "node", operation: "mach-lookup", target: "com.apple.lsd.mapdb"),
+                          SandboxDenial(process: "node", operation: "file-read-data", target: data + "/sessions.json")]
+        XCTAssertNil(SandboxBlock.find(ran("1 test failed", background), output: "1 test failed", workspace: workspace, data: data))
+        // A file refusal the output never mentions, with no sign of a refusal, is not tied to the failure.
+        let unrelated = [SandboxDenial(process: "zsh", operation: "file-write-create", target: "/Users/me/.zsh_history")]
+        XCTAssertNil(SandboxBlock.find(ran("AssertionError: 2 != 3", unrelated), output: "AssertionError: 2 != 3", workspace: workspace, data: data))
+        // The one it names is.
+        let named = "touch: /Users/me/out/x: Operation not permitted"
+        if case .write(let path, _)? = SandboxBlock.find(ran(named, unrelated + [SandboxDenial(process: "touch", operation: "file-write-create", target: "/Users/me/out/x")]), output: named, workspace: workspace, data: data) {
+            XCTAssertEqual(path, "/Users/me/out/x")
+        } else { XCTFail("the named write is the refusal") }
+    }
+
+    func testARequestTheRelayCouldNotPassOffersTheInternet() {
+        let workspace = "/Users/me/shop"
+        func ran(_ output: String, relay: Int?) -> CommandResult {
+            CommandResult(exitCode: 1, output: output, truncated: false, timedOut: false, denials: [], logged: true, relay: relay)
+        }
+        let npm = "npm error code ECONNREFUSED\nnpm error errno ECONNREFUSED\nnpm error FetchError: request to https://registry.npmjs.org/left-pad failed, reason: connect ECONNREFUSED 127.0.0.1:50123"
+        XCTAssertEqual(SandboxBlock.find(ran(npm, relay: 50123), output: npm, workspace: workspace), .internet(host: "registry.npmjs.org"))
+        let pip = "WARNING: Retrying (Retry(total=4)) after connection broken by 'ProxyError('Cannot connect to proxy.', TimeoutError('timed out'))': /simple/requests/"
+        XCTAssertNotNil(SandboxBlock.find(ran(pip, relay: 50123), output: pip, workspace: workspace))
+        // A refused connection to the project's own server is not the relay's.
+        let db = "psycopg2.OperationalError: connection to server at \"127.0.0.1\", port 5432 failed: Connection refused"
+        XCTAssertNil(SandboxBlock.find(ran(db, relay: 50123), output: db, workspace: workspace))
+        XCTAssertNil(SandboxBlock.find(ran(npm, relay: nil), output: npm, workspace: workspace), "without the relay there is nothing to tie it to")
+    }
+
+    // MARK: §15 tools that don't change
+
+    func testTheToolsAreTheSameOnEveryStepWhateverTheProjectBecomes() async throws {
+        var (store, session) = try newSession()
+        let model = ScriptedModel([call("write_file", ["path": "sub/deep/a.txt", "content": "x"]), call("list_files", ["path": "."]),
+                                   call("enable_tools", ["group": "jobs"]), ModelReply(text: "Done.")])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Make a folder")
+        XCTAssertEqual(model.seenTools.count, 4)
+        XCTAssertEqual(Set(model.seenTools.map { $0.joined(separator: ",") }).count, 1, "the same tools on every step: \(model.seenTools)")
+        // The definitions, not only the names, are fixed for the run: the request body's tools are byte-identical.
+        let client = try OpenAIClient(ModelEndpoint(url: "http://127.0.0.1:1", model: "m"))
+        let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
+        let before = Agent.offered(Agent.tools + Agent.extraTools(session: session, workspace: try Workspace(path: folder.path), home: home), enabled: [])
+        try write("another/folder/b.txt", "y")
+        let after = Agent.offered(Agent.tools + Agent.extraTools(session: session, workspace: try Workspace(path: folder.path), home: home), enabled: [])
+        func bytes(_ tools: [ToolSpec]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: client.requestBody(messages: [], tools: tools)["tools"] ?? [], options: [.sortedKeys])
+        }
+        XCTAssertEqual(try bytes(before), try bytes(after), "no schema field depends on the project's folders")
+        _ = agent
+    }
+
+    // MARK: §16 reasoning is not sent back
+
+    func testTheModelsReasoningIsShownButNotSentBack() async throws {
+        var (store, session) = try newSession()
+        var first = call("list_files", ["path": "."])
+        first.reasoning = "THOUGHT-ONE " + String(repeating: "x", count: 2_000)
+        var second = ModelReply(text: "Done.")
+        second.reasoning = "THOUGHT-TWO"
+        let model = ScriptedModel([first, second])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Look")
+        XCTAssertEqual(model.seen.count, 2)
+        XCTAssertFalse(model.seen.last?.contains { $0.content.contains("THOUGHT-ONE") || ($0.reasoning ?? "").contains("THOUGHT-ONE") } ?? true, "the next step never carries the reasoning")
+        let wire = try JSONSerialization.data(withJSONObject: try OpenAIClient(ModelEndpoint(url: "http://127.0.0.1:1", model: "m")).requestBody(messages: session.messages, tools: []))
+        XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains("THOUGHT"), "nor does any request body")
+        XCTAssertTrue(session.turns.last?.reasoning?.contains("THOUGHT-ONE") == true, "it is kept for the thread to show")
+    }
+
+    // MARK: §17 when compaction fails
+
+    func testAFailedCompactionRetriesSmallerThenKeepsTheNewestStepsAndGoesOn() async throws {
+        var (store, session) = try newSession()
+        var full = call("write_file", ["path": "d.txt", "content": "4"])
+        full.promptTokens = 950
+        let model = ScriptedModel([call("write_file", ["path": "a.txt", "content": "1"]), call("write_file", ["path": "b.txt", "content": "2"]),
+                                   call("write_file", ["path": "c.txt", "content": "3"]), full,
+                                   ModelReply(text: ""), ModelReply(text: ""),   // the summary fails, then the smaller one
+                                   ModelReply(text: "All four files are written.")])
+        model.window = 1_000
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Write four files")
+        XCTAssertEqual(session.state, "Completed", session.detail)
+        XCTAssertEqual(session.turns.last?.answer, "All four files are written.", "the run goes on to the model's own answer")
+        XCTAssertEqual(session.compactions, 1)
+        XCTAssertFalse((session.archived ?? []).isEmpty, "the older steps are archived, not lost")
+        XCTAssertTrue(session.messages.contains { $0.role == "user" && $0.content.contains("Write four files") }, "the request stays")
+        XCTAssertTrue(session.caught?.contains { $0.kind == "compaction" } == true)
+    }
+
+    func testACutShortClosingSummaryKeepsTheWorkAndDoesNotFail() async throws {
+        var (store, session) = try newSession()
+        var cut = ModelReply(text: "I wrote a.txt and then I")
+        cut.finishReason = "length"
+        let model = ScriptedModel([call("write_file", ["path": "a.txt", "content": "1"]), cut])
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Write a file")
+        XCTAssertEqual(session.state, "Completed")
+        XCTAssertEqual(session.detail, Agent.cutShortNote)
+        XCTAssertTrue(session.turns.last?.answer.hasSuffix(Agent.cutShortNote) == true, session.turns.last?.answer ?? "")
+        XCTAssertEqual(try Workspace(path: folder.path).read("a.txt"), "1", "the work is kept")
+    }
 }
 
 /// The folders test commands ran in, safe to fill from the proof's task.

@@ -74,6 +74,11 @@ public enum SandboxBlock: Equatable {
                                 "Could not resolve host", "Temporary failure in name resolution", "No such host is known", "Network is unreachable",
                                 "nodename nor servname provided", "Name or service not known", "Could not resolve hostname", "getaddrinfo"]
     static let sandboxSigns = ["Operation not permitted", "Read-only file system", "sandbox-exec", "deny(1)"]
+    /// A request that could not get through Mason's relay (the proxy every sandboxed program is given): refused or
+    /// timed out there, it needs the internet the session does not have yet.
+    static let relaySigns = ["ProxyError", "Cannot connect to proxy", "Unable to connect to proxy", "Tunnel connection failed", "proxy refused", "407 Proxy",
+                             "ECONNREFUSED 127.0.0.1", "connect ECONNREFUSED", "ETIMEDOUT", "ESOCKETTIMEDOUT", "ConnectTimeoutError", "ReadTimeoutError",
+                             "Connection refused", "Connection timed out", "Operation timed out", "socket hang up"]
 
     public static let runOutside = "Run outside the sandbox"
     public static let allowInternet = "Allow internet for this project"
@@ -86,7 +91,8 @@ public enum SandboxBlock: Equatable {
     /// launch, a hidden read, any other refusal. Nil when there were none.
     /// `output` is the command's own output: of several refused writes, the one it names is the one it stopped on
     /// (a shell's history file or a tool's own lock may be refused along the way).
-    public static func from(_ denials: [SandboxDenial], workspace: String, host: String? = nil, data: String = DataHome.url.path, output: String = "") -> SandboxBlock? {
+    public static func from(_ all: [SandboxDenial], workspace: String, host: String? = nil, data: String = DataHome.url.path, output: String = "") -> SandboxBlock? {
+        let denials = tied(all, output: output, data: data, workspace: workspace)
         let writes = denials.filter { $0.operation.hasPrefix("file-write") || $0.operation == "file-link" }
         if let write = writes.first(where: { !$0.target.isEmpty && output.contains($0.target) }) ?? writes.first {
             let path = write.target
@@ -102,6 +108,32 @@ public enum SandboxBlock: Equatable {
         if let read = denials.first(where: { $0.operation.hasPrefix("file-read") }) { return .read(path: read.target) }
         if let other = denials.first { return .sandbox(line: "\(other.process): \(other.operation) \(other.target)") }
         return nil
+    }
+
+    /// System services that probe on their own while any command runs; what they are refused says nothing about it.
+    static let background: Set<String> = ["sandboxd", "launchd", "mds", "mds_stores", "mdworker", "mdworker_shared", "trustd", "cfprefsd", "syspolicyd",
+                                          "logd", "diagnosticd", "distnoted", "securityd", "opendirectoryd", "notifyd", "containermanagerd", "lsd", "tccd"]
+    /// Refusals of looking things up rather than doing them: a program tries these and carries on.
+    static let probes = ["mach-lookup", "sysctl", "iokit", "ipc-", "user-preference", "file-read-metadata", "file-ioctl", "signal", "process-info", "system-fsctl", "nvram"]
+
+    /// The refusals the command's failure can be tied to (agent-loop.md §13): not a system service's own probe, not
+    /// Mason's own data, and for a file, one the output names or a failure that says it was not permitted. Network
+    /// and launch refusals are the command's own.
+    static func tied(_ denials: [SandboxDenial], output: String, data: String, workspace: String = "") -> [SandboxDenial] {
+        let refusedWords = sandboxSigns + ["Permission denied", "EPERM", "EACCES"]
+        let saysRefused = refusedWords.contains { output.contains($0) }
+        return denials.filter { denial in
+            if background.contains(denial.process) { return false }
+            if probes.contains(where: { denial.operation.hasPrefix($0) }) { return false }
+            if !data.isEmpty, SandboxPaths.within(denial.target, data) || SandboxPaths.within(denial.target, realPath(data)) { return false }
+            if denial.operation.hasPrefix("file-") {
+                // Nothing but the command touches the project, so a refusal there is always its own.
+                if !workspace.isEmpty, SandboxPaths.within(denial.target, workspace) || SandboxPaths.within(denial.target, "/private" + workspace) { return true }
+                let name = (denial.target as NSString).lastPathComponent
+                return saysRefused || (!denial.target.isEmpty && output.contains(denial.target)) || (name.count > 2 && output.contains(name))
+            }
+            return true
+        }
     }
 
     /// What a failed sandboxed command's output says about the sandbox, or nil when nothing points at it. A write
@@ -129,18 +161,32 @@ public enum SandboxBlock: Equatable {
         if let result, result.logged {
             var host: String?
             if case .internet(let named)? = detect(output, workspace: workspace) { host = named }
-            return from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output)
+            if let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output + "\n" + result.output) { return found }
+            return throughRelay(result, output: output) ? .internet(host: host ?? self.host(in: output)) : nil
         }
+        if let result, throughRelay(result, output: output) { return .internet(host: self.host(in: output)) }
         let fromText = detect(output, workspace: workspace)
         var host: String?
         if case .internet(let named)? = fromText { host = named }
-        if let result, let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output) { return found }
+        if let result, let found = from(result.denials, workspace: workspace, host: host ?? self.host(in: output), data: data, output: output + "\n" + result.output) { return found }
         // Without the log, a write the output says was not permitted, to a folder that could be allowed, is offered.
         if case .sandbox? = fromText, let refused = refusedWrite(output, workspace: workspace),
            let folder = SandboxPaths.folder(for: refused, workspace: workspace, data: data) {
             return .write(path: refused, folder: folder)
         }
         return fromText
+    }
+
+    /// Whether a command that was given the relay as its proxy failed to get through it: the relay refused or the
+    /// request timed out there. A refused connection counts only when it names the relay's own port.
+    static func throughRelay(_ result: CommandResult, output: String) -> Bool {
+        guard let port = result.relay else { return false }
+        let address = "127.0.0.1:\(port)", local = "localhost:\(port)"
+        return output.split(whereSeparator: \.isNewline).contains { line in
+            let named = line.contains(address) || line.contains(local) || line.localizedCaseInsensitiveContains("proxy")
+            return relaySigns.contains { sign in line.contains(sign) && (named || !["Connection refused", "connect ECONNREFUSED", "ECONNREFUSED 127.0.0.1"].contains(sign)) }
+                && (named || line.contains("ETIMEDOUT") || line.contains("Timeout") || line.contains("timed out") || line.contains("socket hang up"))
+        }
     }
 
     /// The path in an "Operation not permitted" or "Read-only file system" line, outside the project.

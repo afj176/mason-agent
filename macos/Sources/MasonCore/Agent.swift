@@ -162,6 +162,21 @@ public final class Agent {
         return Derived.asksForChecks(request)
     }
 
+    /// What enable_tools answers: the group's tools with their definitions. The tool list itself never changes during
+    /// a run (agent-loop.md §15), so the definitions come back as the call's result.
+    static func loadedText(_ group: String, _ specs: [ToolSpec]) -> String {
+        let definitions = specs.map { spec -> String in
+            let object: [String: Any] = ["name": spec.name, "description": spec.description, "parameters": spec.parameters]
+            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        }
+        return "Loaded the \(group) tools: " + specs.map(\.name).joined(separator: ", ") + ". Call them by name from the next step, like the others. Their definitions:\n"
+            + definitions.joined(separator: "\n")
+    }
+
+    /// Said when the model's closing summary stopped at its output limit (agent-loop.md §17).
+    public static let cutShortNote = "The model's closing summary was cut short; the work is kept."
+
     /// The command a run_shell or run_command call ran.
     static func commandText(_ call: ToolCall) -> String {
         ((try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any])?["command"] as? String ?? ""
@@ -347,6 +362,11 @@ public final class Agent {
     var offeredNames: [String] = []
     /// The tool groups this request has loaded with enable_tools.
     var enabledGroups: Set<String> = []
+    /// The tools sent with every step of this run, fixed when it starts (agent-loop.md §15): loading a group answers
+    /// with the group's definitions instead of changing the list, so the start of the prompt never changes.
+    var runOffered: [ToolSpec] = []
+    /// Every tool this run may call, a loaded group's included.
+    var runAllowed: [ToolSpec] = []
     /// A question the model asked with ask_user, or the access it asked for with request_access. The request stops
     /// there and waits for the user's next message.
     var pendingAsk: OpenAsk?
@@ -899,6 +919,8 @@ public final class Agent {
         if !skills.isEmpty { enabledGroups.insert("workflows") }
         let loader = Agent.loaderTool(for: allowed, enabled: enabledGroups)
         offeredNames = allowed.map(\.name) + (loader == nil ? [] : ["enable_tools"])
+        runOffered = Agent.offered(allowed, enabled: enabledGroups)
+        runAllowed = allowed
         var prompt = helperScope == nil ? Agent.systemPrompt(session, servers: servers) : Agent.helperSystemPrompt()
         readonlyAsked = 0
         if loader != nil { prompt += "\n" + Agent.groupsNote(for: allowed, enabled: enabledGroups) }
@@ -1040,6 +1062,8 @@ public final class Agent {
             // Each read-only call made since anything last changed: what it returned and how many times in a row it
             // returned that, even with other calls in between. A cycle of reads that never changes anything is a loop too.
             var unchangedReads: [String: (result: String, count: Int)] = [:]
+            // Set when the closing summary stopped at the output limit (agent-loop.md §17).
+            var cutShort = false
             // Failed calls since the last one that succeeded, and rejected paths in a row: a model that cannot get
             // past the same failure, or cannot name a path inside the project, is stuck.
             var failures: [Failure] = [], rejectedPaths = 0
@@ -1058,8 +1082,12 @@ public final class Agent {
                 } else if Compaction.needed(session, window: window) {
                     emit(.check(LiveWords.compacting))
                     emit(.modelCallStarted("compaction"))
-                    if try await Compaction.compact(&session, model: model, keep: 6, window: window) {
-                        caught("compaction", "The conversation was summarized to make room.", session: &session)
+                    // A failed summary is retried smaller, then the newest steps that fit are kept: compaction never
+                    // ends the run (agent-loop.md §17).
+                    let done = try await Compaction.compactOrTrim(&session, model: model, keep: 6, window: window)
+                    if !done.isEmpty {
+                        caught("compaction", done == "trimmed" ? "The summary failed twice, so the newest steps that fit were kept and the rest archived."
+                               : done == "smaller" ? "The conversation was summarized, more briefly after a failed try, to make room." : "The conversation was summarized to make room.", session: &session)
                         persist(session)
                         // The summary drops file contents, so reading a file again is now needed, not a loop.
                         unchangedReads = [:]
@@ -1080,7 +1108,8 @@ public final class Agent {
                     }
                     persist(session)
                 }
-                let offered = Agent.offered(allowed, enabled: enabledGroups)
+                // The same tools, byte for byte, on every step (agent-loop.md §15).
+                let offered = runOffered
                 // What was saved so far is on disk while the model works: other processes and windows read it from there.
                 store.flush()
                 let askedAt = Date()
@@ -1108,7 +1137,7 @@ public final class Agent {
                 // A call the model wrote as text instead of through the tool-call channel is recovered, in the format
                 // its chat template uses (harness-parity §3). One that cannot be read goes back with the reason.
                 if reply.toolCalls.isEmpty {
-                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered, markers: await model.toolCallMarkers())
+                    let written = ToolCallRecovery.recoverAll(from: reply.text, tools: offered + runAllowed.filter { spec in !offered.contains { $0.name == spec.name } }, markers: await model.toolCallMarkers())
                     if !written.calls.isEmpty {
                         reply.toolCalls = written.calls
                         unreadableCalls = 0
@@ -1133,8 +1162,16 @@ public final class Agent {
                 }
                 // What the model said before its calls stays where it said it.
                 if !reply.toolCalls.isEmpty { note(reply.text, &session) }
+                cutShort = false
+                if reply.toolCalls.isEmpty, reply.finishReason == "length", session.turns[session.turns.count - 1].changes.isEmpty == false || (session.turns[session.turns.count - 1].notes ?? []).isEmpty == false {
+                    // The closing summary ran out of room: the work and the last complete answer are kept, the run
+                    // still completes, and the answer says it was cut short (agent-loop.md §17).
+                    cutShort = true
+                }
                 if reply.toolCalls.isEmpty {
-                    session.turns[session.turns.count - 1].answer = reply.text
+                    let cut = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lastComplete = session.turns[session.turns.count - 1].notes?.last?.text ?? ""
+                    session.turns[session.turns.count - 1].answer = cutShort ? (cut.isEmpty ? lastComplete : reply.text) + "\n\n" + Agent.cutShortNote : reply.text
                     answered = reply.text
                     // A Stop hook may send the model back to work, with its reason (at most three times a request).
                     if !hooks.isEmpty, stopBlocks < 3 {
@@ -1378,7 +1415,7 @@ public final class Agent {
                 session.state = "Needs your answer"; session.detail = "Mason asked a question. Reply to continue."
                 end("question", &session)
             } else if finished {
-                session.state = "Completed"; session.detail = ""
+                session.state = "Completed"; session.detail = cutShort ? Agent.cutShortNote : ""
                 let turn = session.turns[session.turns.count - 1]
                 if let proof = turn.testProof {
                     let failing = proof.blocking.count, proven = proof.proven
@@ -1644,7 +1681,7 @@ public final class Agent {
                 let loaded = group.tools.filter { offeredNames.contains($0) }
                 guard !loaded.isEmpty else { throw MasonError("The \(name) tools are not available in this session.") }
                 enabledGroups.insert(name)
-                return finish(.completed, "Loaded the \(name) tools: " + loaded.joined(separator: ", ") + ". They can be called from the next step.")
+                return finish(.completed, Agent.loadedText(name, runAllowed.filter { loaded.contains($0.name) }))
             case "list_files":
                 let limit = min(Agent.listLimit, max(1, Agent.integer(arguments["limit"]) ?? 800))
                 let glob = text("glob")
