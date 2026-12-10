@@ -662,6 +662,7 @@ void ChatPage::refresh() {
             // The message being answered, until the saved conversation holds it, then the answer as it is written.
             if (!trim(controller_.chat_sending).empty()) live_box_->append(*request_bubble(controller_.chat_sending));
             live_view_ = std::make_unique<LiveView>(true, chat_tables);
+            if (open_settings) live_view_->on_search_settings(open_settings);
             live_box_->append(live_view_->widget());
             live_view_->update(controller_.chat_turn);
             approval_slot_ = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
@@ -749,6 +750,7 @@ Gtk::Widget* ChatPage::message_widget(const ChatConversation& chat, size_t index
     auto* box = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 8);
     if (!items.items.empty()) {
         LiveView view(false, chat_tables);
+        if (open_settings) view.on_search_settings(open_settings);
         view.update(items);
         box->append(view.widget());
     }

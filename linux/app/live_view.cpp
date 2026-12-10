@@ -338,6 +338,17 @@ LiveView::Row LiveView::make(const live::Item& item) {
         // conversation). Clicking its header folds it.
         if (item.kind == live::ItemKind::Thinking) row.expander->set_expanded(true);
         row.root = row.expander;
+        if (item.kind == live::ItemKind::Tool && item.tool == "web_search" && search_settings_) {
+            // Under a search that fails: why, in the provider's words, and the way to change provider (search-providers.md §4).
+            auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 4);
+            column->append(*row.expander);
+            row.search_note = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 6);
+            row.search_note->add_css_class("step-search-failed");
+            row.search_note->set_margin_start(20);
+            row.search_note->set_visible(false);
+            column->append(*row.search_note);
+            row.root = column;
+        }
     } else {
         row.root = header;
     }
@@ -393,6 +404,22 @@ void LiveView::refresh(Row& row, const live::Item& item) {
             row.label->set_markup(escape(live::tool_label(item.tool, subject, item.activity ? 0 : item.lines, running)) +
                                   (item.state == "denied" ? "  <span alpha=\"60%\">· declined</span>" : item.state == "skipped" ? "  <span alpha=\"60%\">· skipped, repeated</span>" : ""));
             if (item.activity && !running) row.body->set_text(item.activity->result.empty() ? "No output." : utf8_prefix(item.activity->result, 6000));
+            if (row.search_note && item.state == "failed" && !row.search_note->get_visible()) {
+                const std::string why = item.activity ? trim(item.activity->result) : "";
+                if (!why.empty()) {
+                    auto* said = text_label(utf8_prefix(why, 300));
+                    said->add_css_class("step-note");
+                    said->set_hexpand(true);
+                    row.search_note->append(*said);
+                }
+                auto* link = Gtk::make_managed<Gtk::Button>("Search settings");
+                link->add_css_class("flat");
+                link->add_css_class("note-text-button");
+                link->set_valign(Gtk::Align::START);
+                link->signal_clicked().connect([open = search_settings_] { open(); });
+                row.search_note->append(*link);
+                row.search_note->set_visible(true);
+            }
             break;
         }
         case live::ItemKind::Text: break;
