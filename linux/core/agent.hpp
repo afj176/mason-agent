@@ -34,11 +34,9 @@ struct ApprovalRequest {
 /// Where a running request stands, for the live strip beside the context counter.
 struct RunProgress {
     int caught = 0;                       ///< Entries on this request's "Mason caught" ledger.
-    int checks_passed = 0, checks_total = 0;  ///< Mason's own checks, when it planned any.
-    bool checked = false;                 ///< The checks have run at least once; until then they are only planned.
     double tokens_per_second = 0;         ///< Of the latest reply, when the server reported it.
     int prompt_tokens = 0, window = 0;    ///< Context used by the latest request, and the model's window (0 when unknown).
-    /// "Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K": the parts that are known.
+    /// "Mason caught 2", "41.2 tok/s", "8.1K / 32K": the parts that are known.
     std::vector<std::string> strip() const;
 };
 
@@ -47,7 +45,7 @@ struct AgentEvent {
     /// Reasoning: thinking text as it streams. ModelCallStarted: a model call begins (`text` is its purpose: "step",
     /// "planning", "reviewer", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
-    /// `text`, their first bytes). Check: one of Mason's own checks (`id`, `text` its label, `state` running/completed/failed).
+    /// `text`, their first bytes). Check: a step Mason takes itself, such as compacting (`id`, `text` its label, `state` running/completed/failed).
     /// Steered: a steering message joined the running request (`text`), before its next model call.
     enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered } kind;
     std::string text;
@@ -105,14 +103,9 @@ public:
     std::chrono::milliseconds time_limit = std::chrono::milliseconds(0);
     /// The saved choice in minutes as a limit: 0 (nothing saved) is no limit, anything else is kept within 1–1440.
     static std::chrono::milliseconds time_limit_for(int minutes) { return minutes <= 0 ? std::chrono::milliseconds(0) : std::chrono::minutes(std::min(minutes, 1440)); }
-    /// "Prove changes with tests" (docs/design/agent-loop.md §2): the before-and-after test proof, off by default.
-    static constexpr const char* kProveLabel = "Prove changes with tests";
-    bool prove_changes = false;
     /// Nobody is watching this run (mason exec, a background or scheduled run): a question is answered with
     /// kNobodyToAsk and the run carries on (docs/design/agent-loop.md §12).
     bool unattended = false;
-    /// Whether a command line runs a project's tests (pytest, npm test, go test, cargo test, ctest, …).
-    static bool runs_tests(const std::string& command);
     /// Whether the request, or the session's last three, is about a web page: only then is check_page offered (§5).
     static bool about_a_page(const std::string& request, const Session& session);
     /// What enable_tools answers: the group's tools with their definitions as JSON, one a line. The tool list itself never
@@ -159,26 +152,7 @@ public:
     /// For tests: how web_fetch and web_search resolve names and read pages, instead of the network.
     void set_web(web::Resolve resolve, web::Fetch fetch) { web_resolve_ = std::move(resolve); web_fetch_ = std::move(fetch); }
     void set_reviewer(ChatModel* reviewer) { reviewer_ = reviewer; }
-    /// The model that looks at a picture of a page whose checks all passed, and its record key. Normally the visual
-    /// role, else the coding model when its server declares image input; a test supplies its own.
-    void set_judge(ChatModel* judge, std::string key = "") { judge_ = judge; judge_key_ = std::move(key); }
-    /// In Auto, after every check of a page passes, a model that reads images looks at the page. Tests may turn it off.
-    bool visual_checks = true;
-    /// Said when no model that reads images is set, so a page whose checks passed was not looked at.
-    static constexpr const char* kNoJudge = "No model that reads images is set, so the page was not looked at.";
-    /// What the judge is told before it looks.
-    static constexpr const char* kJudgeSystem = "You check a web page against a request. Reply with JSON only.";
-    /// The judge's reply as Mason reads it: verdict yes, no or unsure; anything else is unsure.
-    struct VisualVerdict {
-        std::string verdict = "unsure", reason, missing;
-    };
-    static VisualVerdict parse_verdict(const std::string& text);
-    /// What goes back to the coding model when the judge said no.
-    static std::string visual_hand_back(const VisualVerdict& verdict);
     void set_presenter(std::function<void(const std::string& kind, const std::string& path, int line)> present) { present_ = std::move(present); }
-    /// Acceptance checks run when the project defines them (mason.acceptance.json) or the user asks for them
-    /// (docs/design/agent-loop.md §1). No model call plans them. Tests may turn them off.
-    bool derives_checks = true;
     /// What reads and operates the attached window. Left unset, it is this computer's accessibility interface.
     void set_desktop(std::shared_ptr<DesktopAutomation> automation) { desktop_ = std::move(automation); }
     /// What looks at a picture of the attached window. Left unset, it is the running model, which must take images.
@@ -190,11 +164,9 @@ public:
     /// True when no background job from the last request is still held.
     bool jobs_empty() { return jobs_.empty(); }
     static constexpr size_t kFollowUpLimit = 16;
-    /// How many times Mason's own checks hand the work back to the model in one request: all of them together, once
-    /// (docs/design/agent-loop.md §2).
+    /// How many times what Mason has when the model stops (language-server errors, a failed hook, the reviewer's
+    /// findings) goes back to the model in one request: all of it together, once (docs/design/agent-loop.md §2).
     static constexpr int kRepairLimit = 1;
-    /// The name of the workflow in mason.workflows.json that Mason runs to verify a request.
-    static constexpr const char* kVerifyWorkflow = "verify";
     /// How many questions delegate_readonly answers in one request.
     static constexpr int kReadOnlyBudget = 4;
     /// Set on a helper's own engine: 1. A helper is never offered delegate_task, so helpers do not start helpers.
@@ -224,24 +196,6 @@ public:
 
 private:
     void run_turn(Session& session, const std::string& request, const CancelToken& cancel);
-    /// Builds a single-page offline store with the catalog component, and checks it. Returns false, having changed
-    /// nothing, when the request is not one the component fully covers; the request then takes the ordinary path.
-    bool build_catalog(const std::string& request, const Workspace& workspace, Session& session, const CancelToken& cancel);
-    /// The verify workflow's command, when the project defines one.
-    std::optional<std::string> verify_command(const Workspace& workspace) const;
-    /// Mason runs the workflow itself, so it needs the permission a command would: Auto, or a saved rule for "workflow verify".
-    bool may_verify(const Session& session) const;
-    /// Runs the verify workflow, or returns nothing when there is none or it may not be run.
-    std::optional<CommandResult> verify_run(const Workspace& workspace, const Session& session, const CancelToken& cancel);
-    /// After the model's answer: when the request changed files and the project has a verify workflow, the receipt.
-    std::optional<Verification> verify(const Workspace& workspace, const Session& session, const std::optional<CommandResult>& baseline, int repairs, const CancelToken& cancel);
-    /// The before-and-after test proof (docs/design/test-proof.md): the project's own suites, run on the change and on
-    /// the original source with the current tests. In Auto it runs in the sandbox; otherwise it is asked about once per
-    /// request (`approved` keeps the answer). Nothing when the project has no suite for the change.
-    std::optional<TestProofResult> prove_with_tests(const Workspace& workspace, Session& session, std::optional<bool>& approved, const CancelToken& cancel);
-    /// The project as it was when the request started, the "before" of the test proof, and whether it is complete.
-    std::optional<snapshot::Map> request_start_;
-    bool request_start_complete_ = true;
     std::string perform(const ToolCall& call, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// delegate_task: runs a helper with the same model, a fresh context and edits only to the listed files, and
     /// returns its report. `activity` is the call's own activity, whose card is updated as the helper works.
@@ -266,16 +220,11 @@ private:
     /// Asks the model for the next step, streaming what it sends as events (text, thinking, tool calls as they start),
     /// and keeps its thinking and any text before a tool call on the turn, so the thread shows them after the run too.
     ModelReply ask_model(Session& session, const std::vector<ToolSpec>& tools, const CancelToken& cancel);
-    /// One of Mason's own checks: a live row while it runs and, with a session, a note on the turn when it ends.
+    /// A step Mason takes itself (compacting, the reviewer): a live row while it runs and, with a session, a note on the turn when it ends.
     std::string begin_check(const std::string& label);
     void end_check(Session* session, const std::string& id, const std::string& label, const std::string& state);
     std::map<std::string, std::chrono::steady_clock::time_point> checks_started_;
-    /// After every check passed: a picture of each checked page at 1280 px, looked at by a model that reads images.
-    /// Returns what to hand back to the coding model when the judge said no, or an empty string.
-    std::string look_at_pages(Session& session, const Workspace& workspace, const std::string& request, const CancelToken& cancel);
-    ChatModel* judge_ = nullptr;
-    std::string judge_key_;
-    /// Sends where the request stands to the app: caught entries, checks, speed and context.
+    /// Sends where the request stands to the app: caught entries, speed and context.
     void report_progress(const Session& session);
     int window_ = 0;
     /// Records what a command created, changed or deleted, and returns the paths.
@@ -377,8 +326,6 @@ private:
     std::atomic<long long> waiting_since_ms_{0};
     /// Adds the steering messages that arrived since the last model call to the conversation.
     void take_steering(Session& session);
-    /// Set when the model ran tests that passed after its last change, so the test proof has nothing to add.
-    bool tests_passed_since_change_ = false;
     /// Set by perform when the latest tool call failed on a path the project does not allow.
     bool last_invalid_path_ = false;
     /// Set by run_command when the user allowed it to run outside the Auto sandbox (step_out), for its step's receipt.
@@ -404,17 +351,7 @@ private:
                                                                          const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
     /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
     bool resuming_ = false;
-    bool gate_ran_ = false;  // a beforeVerify hook ran at the latest answer: Mason built or ran something itself
 };
-
-/// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start, so the
-/// model is not sent every definition with every step.
-/// The project as each recent request found it (the test proof's "before"), kept per session in this process so
-/// /continue, which runs on a new agent, keeps the start the paused request had.
-namespace request_starts {
-void keep(const std::string& session, const snapshot::Map& start, bool complete);
-std::optional<std::pair<snapshot::Map, bool>> find(const std::string& session);
-}  // namespace request_starts
 
 /// What the model has read in each recent session (full path to text), kept in this process so the next request,
 /// even on a new agent, still knows it (docs/design/agent-loop.md §9).
@@ -423,6 +360,8 @@ void keep(const std::string& session, const std::map<std::string, std::string>& 
 std::optional<std::map<std::string, std::string>> find(const std::string& session);
 }  // namespace seen_files
 
+/// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start, so the
+/// model is not sent every definition with every step.
 namespace tool_groups {
 struct Group {
     std::string name, summary;

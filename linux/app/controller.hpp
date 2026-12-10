@@ -13,7 +13,7 @@
 #include <glibmm/dispatcher.h>
 #include <sigc++/sigc++.h>
 
-#include "acceptance.hpp"
+#include "review.hpp"
 #include "agent.hpp"
 #include "transfer.hpp"
 #include "planning.hpp"
@@ -236,8 +236,6 @@ public:
     /// Rewinds to before this request (docs/design/steps-and-rewind.md §4). Returns the request's text for the request
     /// box, or nothing when a run is going or the request is not found.
     std::optional<std::string> rewind(const std::string& turn_id, mason::keep::Rewind what);
-    /// A for-you-to-try item the user tried and says looks right.
-    void looks_right(const std::string& turn_id, const std::string& item);
     void rename_session(const std::string& id, const std::string& title);
     /// The session's reasoning level: "" for the server's default, or off, low, medium, high (as /reasoning).
     void set_session_reasoning(const std::string& level);

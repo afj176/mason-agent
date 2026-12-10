@@ -218,7 +218,6 @@ extension Agent {
         child.helperScope = files
         child.stepLimit = HelperWords.stepLimit
         child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
-        child.derivesChecks = false
         child.desktop = desktop; child.vision = vision; child.semantic = semantic
         child.webTransport = webTransport; child.webResolve = webResolve
         child.hooksNeedSandbox = hooksNeedSandbox
@@ -248,7 +247,7 @@ extension Agent {
         snapshot = Snapshot.capture(workspace, previous: snapshot).entries
 
         let done = helper.state == "Completed"
-        let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page", "verify_acceptance"].contains($0.tool) && $0.state != .skipped }
+        let checks = helper.activities.filter { ["run_shell", "run_command", "run_workflow", "check_page"].contains($0.tool) && $0.state != .skipped }
             .suffix(8).map { HelperCheck(what: (Activity.label($0.tool) + " " + $0.subject.replacingOccurrences(of: "\n", with: " ")).prefix(200).description, passed: $0.state == .completed) }
         var summary = (helper.turns.last?.answer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if summary.isEmpty { summary = helper.detail }

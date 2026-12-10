@@ -611,7 +611,7 @@ public sealed partial class MainWindow
             void Ability(bool on, string name, string detail) => can.Children.Add(Across(6, Txt(on ? "✓" : "○", 12, on ? Ink.Good : Ink.Faint), Txt(name, 12, strong: true), Txt("· " + detail, 12, Ink.Muted)));
             Ability(i.Declared?.ToolCalls == true, "Tool calls", (i.Declared?.ToolCalls == true ? "declared" : "not declared") + (right + wrong > 0 ? $" · {right} right, {wrong} wrong in your runs" : ""));
             bool pictures = i.Declared?.ReadsImages == true || i.Projector != null;
-            Ability(pictures, "Reads pictures", pictures ? "declared · " + ((i.Record?.Jobs.Visual.Looks ?? 0) > 0 ? $"looked at {i.Record!.Jobs.Visual.Looks} pages" : "not used yet") : "no picture reader");
+            Ability(pictures, "Reads pictures", pictures ? "declared" : "no picture reader");
             bool thinks = i.Declared?.Thinks == true || i.Declared?.Reasoning.Length > 0;
             Ability(thinks, "Thinking", thinks ? "declared" : "not declared");
             lines.Children.Add(can);

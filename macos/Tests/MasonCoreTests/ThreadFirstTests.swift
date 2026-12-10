@@ -1,7 +1,7 @@
 import XCTest
 @testable import MasonCore
 
-/// docs/design/thread-first.md §4–5: the honest result card, Mason's own page checks, keeping and undoing a file or a
+/// docs/design/thread-first.md §4–5: the result card for a run that changed files, keeping and undoing a file or a
 /// part of one, the mode for changes and the folded "Worked" line. Mirrors the Windows and Linux checks of the same names.
 final class ThreadFirstTests: XCTestCase {
     var folder: URL!
@@ -43,7 +43,7 @@ final class ThreadFirstTests: XCTestCase {
             FileChange(path: "logo.png", before: nil, after: "", afterBlob: "abc"),
             FileChange(path: "old.txt", before: "gone\n", after: "", afterMissing: true),
         ]
-        let card = try XCTUnwrap(RunCard.build(turn: turn, activities: [], mode: .review))
+        let card = try XCTUnwrap(RunCard.build(turn: turn, mode: .review))
         XCTAssertEqual(card.changed.map(\.path), ["list.txt", "site/index.HTML", "logo.png", "old.txt"])
         XCTAssertEqual(card.changed[0].added, 2); XCTAssertEqual(card.changed[0].removed, 1)
         XCTAssertFalse(card.changed[0].isPage)
@@ -58,106 +58,42 @@ final class ThreadFirstTests: XCTestCase {
         XCTAssertEqual(card.page, "site/index.HTML", "a changed page is the one Open preview shows")
 
         turn.undone = true
-        XCTAssertNil(RunCard.build(turn: turn, activities: [], mode: .review), "an undone run has nothing to look at")
+        XCTAssertNil(RunCard.build(turn: turn, mode: .review), "an undone run has no card")
     }
 
-    // MARK: honest status
+    // MARK: the card says only what changed
 
-    func testRequirementsWithNoCheckAreNotShownAndNeverFailTheRun() throws {
-        var turn = Turn(request: "Make five pages, each one fun")
-        turn.changes = [FileChange(path: "a.txt", before: nil, after: "a\n")]
-        turn.checks = DerivedReceipt(results: [], unverified: ["Make five pages", "each one fun"], repairs: 0)
-        XCTAssertEqual(Agent.finishedCode(turn), "done", "requirements with no check alone never make a run need verification")
-        let card = try XCTUnwrap(RunCard.build(turn: turn, activities: [], mode: .review))
-        // A run that changed files with no check is simply ready to review, with no check line.
-        XCTAssertEqual(card.state, .review)
-        XCTAssertEqual(card.headline, "Ready to review")
-        XCTAssertTrue(card.rows.isEmpty, "rows for you to try are gone")
-        XCTAssertEqual(card.filesText, "1 file changed +1 −0")
-        XCTAssertEqual(card.actions, [.reviewChanges, .keepAll, .undoAll, .commit], "no page, so no Open preview")
-        XCTAssertEqual(card.pose, .readyToReview)
-        let text = card.text()
-        XCTAssertEqual(text, "Ready to review  ·  1 file changed +1 −0")
-        for gone in ["try", "Couldn't check", "Not run", "Mason ran"] { XCTAssertFalse(text.contains(gone), gone) }
-    }
-
-    func testPageChecksTheAgentRanCountAsCheckedRowsNewestWins() throws {
+    func testTheCardHeadlineOnlyDescribesTheChanges() throws {
         var turn = Turn(request: "Make a page with a button")
         turn.changes = [FileChange(path: "index.html", before: nil, after: "<button>Add</button>\n")]
-        turn.checks = DerivedReceipt(results: [], unverified: ["It feels friendly"], repairs: 0)
-        var failing = Activity(tool: "check_page", subject: "index.html", state: .failed, result: "FAILED: index.html\n1. click: FAILED (nothing on the page matches)\nWhat the page shows:\n  (nothing)")
-        failing.clicked = ["Add"]
-        var passing = Activity(tool: "check_page", subject: "index.html", state: .completed, result: "PASSED: index.html\n1. click: ok\n2. click: ok\nWhat the page shows:\nAdd")
-        passing.clicked = ["Add", "Add"]
-        let about = Activity(tool: "check_page", subject: "./about.html", state: .completed, result: "PASSED: about.html\nWhat the page shows:\nAbout")
-        let rows = RunCard.pageRows([failing, about, passing])
-        XCTAssertEqual(rows.map(\.what), ["Clicking “Add” works", "about.html opens with no errors"])
-        XCTAssertEqual(rows.map(\.how), ["2 clicks tried", "browser"])
-        XCTAssertEqual(rows.map(\.mark), [.checked, .checked], "the newest result for a page wins")
-        let activities = [failing, about, passing]
-        XCTAssertEqual(Agent.finishedCode(turn, activities: activities), "done")
-        let review = try XCTUnwrap(RunCard.build(turn: turn, activities: activities, mode: .review))
+        let review = try XCTUnwrap(RunCard.build(turn: turn, mode: .review))
+        XCTAssertEqual(review.state, .review)
         XCTAssertEqual(review.headline, "Ready to review")
-        XCTAssertEqual(review.passedRows.map(\.what), ["Clicking “Add” works", "about.html opens with no errors"], "the footer's chips")
-        XCTAssertEqual(review.actions, [.reviewChanges, .keepAll, .undoAll, .commit, .openPreview], "a run with a page and nothing failed offers Open preview")
+        XCTAssertEqual(review.actions, [.reviewChanges, .keepAll, .undoAll, .commit, .openPreview], "a run that changed a page offers Open preview")
         XCTAssertEqual(review.primary, .reviewChanges)
         XCTAssertEqual(review.filesText, "1 file changed +1 −0")
         XCTAssertEqual(review.page, "index.html")
-        let kept = try XCTUnwrap(RunCard.build(turn: turn, activities: activities, mode: .keep))
+        XCTAssertEqual(review.pose, .readyToReview)
+        XCTAssertEqual(review.text(), "Ready to review  ·  1 file changed +1 −0")
+        let kept = try XCTUnwrap(RunCard.build(turn: turn, mode: .keep))
+        XCTAssertEqual(kept.state, .kept)
         XCTAssertEqual(kept.headline, "Kept 1 file")
         XCTAssertEqual(kept.actions, [.seeChanges, .undoRun, .openPreview])
+        XCTAssertNil(kept.primary)
+        XCTAssertEqual(kept.text(), "Kept 1 file  ·  1 file changed +1 −0")
 
-        // The newest result failing makes a failed row, and the run needs a look.
-        let broken = try XCTUnwrap(RunCard.build(turn: turn, activities: [passing, failing], mode: .review))
-        XCTAssertEqual(broken.headline, "1 check failed")
-        XCTAssertEqual(broken.actions, [.fixIt, .reviewAnyway], "no open-or-run button while anything failed")
-        XCTAssertEqual(broken.failedRows.first?.saw, "Nothing on the page matches it")
-        XCTAssertEqual(broken.failedRows.first?.expected, "Each click works")
-        XCTAssertEqual(Agent.finishedCode(turn, activities: [passing, failing]), "unverified")
+        turn.changes = [FileChange(path: "a.txt", before: nil, after: "a\n"), FileChange(path: "b.txt", before: nil, after: "b\n")]
+        XCTAssertEqual(RunCard.build(turn: turn, mode: .review)?.actions, [.reviewChanges, .keepAll, .undoAll, .commit], "no page, so no Open preview")
+        XCTAssertEqual(RunCard.build(turn: turn, mode: .keep)?.headline, "Kept 2 files")
+        XCTAssertEqual(RunCard.Action.allCases.map(\.title), ["See changes", "Undo run", "Review changes", "Keep all", "Undo all", "Commit…", "Open preview"])
     }
 
-    func testNoCardWhenNothingChangedAndTheCardText() throws {
-        var turn = Turn(request: "What does this do?")
-        turn.checks = nil
-        XCTAssertNil(RunCard.build(turn: turn, activities: [], mode: .review), "no files changed: no card")
-
-        var made = Turn(request: "Add a page")
-        made.changes = [FileChange(path: "index.html", before: nil, after: "<h1>Hi</h1>\n")]
-        made.checks = DerivedReceipt(results: [DerivedResult(check: DerivedCheck(unit: 1, feature: "Add a page", kind: "browser_heading", path: "index.html", expected: "Hi"), state: "passed", detail: ""),
-                                               DerivedResult(check: DerivedCheck(unit: 1, feature: "Add a page", kind: "browser_text", path: "index.html", expected: "Later"), state: "notRun", detail: "")],
-                                     unverified: ["Make it pretty"], repairs: 0)
-        made.confirmed = ["Make it pretty"]
-        let card = try XCTUnwrap(RunCard.build(turn: made, activities: [], mode: .keep))
-        XCTAssertEqual(card.rows.map(\.what), ["Heading reads “Hi”"], "a check that did not run is not shown")
-        let text = card.text()
-        XCTAssertEqual(text, "Kept 1 file  ·  1 file changed +1 −0\n  Mason ran  ✓ Heading reads “Hi”")
-        for hidden in ["browser_", "0/", "feature checks", "to try", "Make it pretty"] { XCTAssertFalse(text.contains(hidden), hidden) }
-
-        // A failed check shows even when no file is left changed.
-        var failedOnly = Turn(request: "Fix the page")
-        failedOnly.checks = DerivedReceipt(results: [DerivedResult(check: DerivedCheck(unit: 1, feature: "Fix", kind: "browser_heading", path: "index.html", expected: "Hi"), state: "failed", detail: "no visible heading reads exactly that")], unverified: [], repairs: 0)
-        let failed = try XCTUnwrap(RunCard.build(turn: failedOnly, activities: [], mode: .review))
-        XCTAssertEqual(failed.headline, "1 check failed")
-        XCTAssertEqual(failed.text(), "1 check failed\n  ✗ Heading reads “Hi”  · browser\n      Expected  Hi\n      Saw       No heading on the page reads that")
-    }
-
-    func testTheRawFeatureCountIsNeverShown() {
-        XCTAssertEqual(CheckWords.statusLine("0/5 feature checks passed. Look at the page yourself."), "look at the page yourself")
-        XCTAssertEqual(CheckWords.statusLine("3/5 feature checks passed."), "3 checked")
-        XCTAssertEqual(CheckWords.reason("0/5 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run."), "the extra review couldn't run on this page")
-        // The older card no longer says "take a look" because of rows nobody could check.
-        var receipt = DerivedReceipt(results: [DerivedResult(check: DerivedCheck(unit: 1, feature: "x", kind: "browser_heading", path: "a.html", expected: "A"), state: "passed", detail: "")], unverified: ["Feels right"], repairs: 0)
-        receipt.units = ["x", "Feels right"]
-        XCTAssertEqual(CheckWords.build(receipt, state: "Completed", detail: "", running: false).headline, "The check passed")
-    }
-
-    func testVerifyAcceptanceReadsAsCheckedTheRequest() {
-        let calls = [Activity(tool: "verify_acceptance", subject: "", state: .completed, result: "1 of 1 acceptance scenarios passed")]
-        let scenes = ActivityScenes.group(calls)
-        XCTAssertEqual(scenes.first.map { ActivityScenes.label($0, calls) }, "Checked the request")
-        let rows = RunCard.pageRows([Activity(tool: "verify_acceptance", subject: "", state: .failed, result: "1 of 2 acceptance scenarios passed, each at 390px and 1280px.\nPASSED cart — Adding shows one item (index.html)\nFAILED total — The total is right (index.html)\n  at 390px, step 2")])
-        XCTAssertEqual(rows.map(\.what), ["Adding shows one item", "The total is right"])
-        XCTAssertEqual(rows.map(\.mark), [.checked, .failed])
+    func testARunThatChangedNothingEndsWithTheReplyAlone() {
+        XCTAssertNil(RunCard.build(turn: Turn(request: "What does this do?"), mode: .review), "no files changed: no card")
+        // A file written and put back as it was is not a change.
+        var back = Turn(request: "Try it")
+        back.changes = [FileChange(path: "a.txt", before: "a\n", after: "a\n")]
+        XCTAssertNil(RunCard.build(turn: back, mode: .keep))
     }
 
     // MARK: the folded line

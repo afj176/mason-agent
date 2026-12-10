@@ -482,12 +482,8 @@ internal sealed partial class Interactive
     void Outcome(int firstActivity, int turnsBefore, TimeSpan elapsed, Exception? failure, LivePrinter? printer = null)
     {
         var added = session.Turns.Skip(turnsBefore).ToList();
-        var checkPlan = added.FirstOrDefault(t => t.Role == "user")?.Acceptance is { Checks.Count: > 0 } p ? p : null;
-        var proof = added.FirstOrDefault(t => t.Role == "user")?.TestProof;
-        // With a checks list below, the run's "N feature checks passed. ..." message would say the same thing twice.
-        bool checksMessage(string text) => (checkPlan != null || proof != null) && System.Text.RegularExpressions.Regex.IsMatch(text, @"^(\d+(/\d+)? feature checks? passed\.|\d+ tests? fails?\.|\d+ checks? (failed|couldn't run)|Completed · \d+ checked|Some checks still need to run)");
         // The answer already streamed into scrollback is not printed a second time.
-        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && !checksMessage(answer.Text) && printer?.Printed(answer.Text) != true)
+        if (added.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } answer && printer?.Printed(answer.Text) != true)
         {
             Term.Line();
             foreach (var line in Term.Markdown(answer.Text)) Term.Line("  " + line);
@@ -508,16 +504,15 @@ internal sealed partial class Interactive
                 Term.Line($"  {Term.Paint(Term.Accent, edit.Before == null ? "A" : "M")} {edit.Path}  {counts}");
             }
         }
-        // thread-first.md §4: the same headline and count line as the app's result card, then the rows as text.
-        if (request != null && session.Mode == "build" && (request.Edits.Count > 0 || checkPlan != null || proof != null || request.PageChecks.Count > 0))
+        // thread-first.md §4: the same headline as the app's result card.
+        if (request != null && session.Mode == "build" && request.Edits.Count > 0)
         {
             var touched = request.Edits.Select(e => e.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
             bool keep = CodeChangesSettings.ModeOf(session, host) == CodeChangesSettings.Keep;
-            var result = CodeCheckWords.ResultFor(checkPlan, request.PageChecks, proof, session.State, session.Detail, false, keep,
+            var result = CodeRunResult.ResultFor(false, keep,
                 CodeChangeDecisions.Size(session, session.Changes.Where(c => !c.Restored && touched.Contains(c.Path))));
-            if (result.Shown) ShowResult(result);
-            if (request.Edits.Count > 0)
-                Term.Line(Term.Paint(Term.Dim, keep ? "  /diff shows the changes · /undo puts everything from this request back"
+            if (result.Shown) { Term.Line(); Term.Line("  " + Term.Paint(Term.Bold, result.Headline) + Term.Paint(Term.Dim, CodeRunResult.Text(result)[result.Headline.Length..])); }
+            Term.Line(Term.Paint(Term.Dim, keep ? "  /diff shows the changes · /undo puts everything from this request back"
                     : "  /diff shows the changes · /keep keeps them · /undo FILE puts one back · /undo puts everything from this request back"));
         }
         Term.Line();
@@ -543,7 +538,7 @@ internal sealed partial class Interactive
         void Explain(string text) { foreach (var line in Wrap(text, Term.Width - 6)) Term.Line("    " + Term.Paint(Term.Dim, line)); }
         // The model looped: the outcome line already says so; underneath, what happened and that it was the model's doing.
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
-        else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
+        else if (detail.Length > 0) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
         if (CodeContinue.Offered(session)) Explain(CodeContinue.Hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
@@ -559,48 +554,6 @@ internal sealed partial class Interactive
         foreach (var (number, label, note) in CodeAsks.Lines(ask))
             Term.Line("  " + Term.Paint(Term.Accent, number) + "  " + label + (note.Length > 0 ? Term.Paint(Term.Dim, " · " + note) : ""));
         Term.Line(Term.Paint(Term.Dim, "  Type a number, or answer in your own words."));
-    }
-
-    /// <summary>The run's result in the same words as the app's result card (docs/design/thread-first.md §4).</summary>
-    static void ShowResult(CodeCheckWords.Result result)
-    {
-        Term.Line();
-        var lines = CodeCheckWords.Text(result).Split('\n');
-        string colour = result.Outcome switch { CodeCheckWords.Outcome.Failed => Term.Red, CodeCheckWords.Outcome.CouldNotCheck => Term.Yellow, _ => Term.Bold };
-        Term.Line("  " + Term.Paint(colour, result.Headline) + Term.Paint(Term.Dim, lines[0].TrimEnd('\r')[result.Headline.Length..]));
-        foreach (var raw in lines.Skip(1))
-        {
-            var line = raw.TrimEnd('\r'); var trimmed = line.TrimStart();
-            if (trimmed.Length == 0) continue;
-            string painted = trimmed[0] switch
-            {
-                '✓' or '◉' => Term.Paint(Term.Green, trimmed[..1]) + trimmed[1..],
-                '✗' => Term.Paint(Term.Red, trimmed[..1]) + trimmed[1..],
-                '·' => Term.Paint(Term.Dim, trimmed),
-                _ => Term.Paint(Term.Dim, trimmed)
-            };
-            Term.Line("  " + line[..(line.Length - trimmed.Length)] + Term.Clip(painted, Term.Width + 20));
-        }
-    }
-
-    /// <summary>The checks list in the same words as the app's checks card (docs/design/run-screen.md).</summary>
-    static void ShowChecks(CodeCheckWords.Card card)
-    {
-        Term.Line();
-        foreach (var raw in CodeCheckWords.Text(card).Split('\n'))
-        {
-            var line = raw.TrimEnd('\r');
-            if (line == card.Headline) { Term.Line("  " + Term.Paint(Term.Bold, line)); continue; }
-            var trimmed = line.TrimStart();
-            string painted = trimmed.Length == 0 ? "" : trimmed[0] switch
-            {
-                '✓' or '◉' => Term.Paint(Term.Green, trimmed[..1]) + trimmed[1..],
-                '✗' => Term.Paint(Term.Red, trimmed[..1]) + trimmed[1..],
-                _ when line.StartsWith("      ", StringComparison.Ordinal) || line.StartsWith("  ", StringComparison.Ordinal) && trimmed[0] == '·' => Term.Paint(Term.Dim, trimmed),
-                _ => trimmed
-            };
-            Term.Line(trimmed.Length == 0 ? "" : "  " + line[..(line.Length - trimmed.Length)] + Term.Clip(painted, Term.Width + 20));
-        }
     }
 
     // ---- approvals ---------------------------------------------------------------------------------------------
@@ -719,13 +672,9 @@ internal sealed partial class Interactive
             case "/changes" when rest.Trim().Length == 0 || rest.Trim().Split(' ')[0].ToLowerInvariant() is "ask" or "review" or "keep" or "commit":
                 Lines(CodeChangesSettings.Command(rest, session, host)); store.Save(session); return true;
             case "/diff" or "/changes": Diff(rest); return true;
-            // agent-loop.md §8 and §2, the same commands as Linux: a time limit per request, and Prove changes with tests.
+            // agent-loop.md §8, the same command as Linux: a time limit per request.
             case "/timelimit":
                 try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.TimeCommand(rest, store.SettingsRoot))); }
-                catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
-                return true;
-            case "/prove":
-                try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.ProveCommand(rest, store.SettingsRoot))); }
                 catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
                 return true;
             case "/files" or "/file": Files(rest); return true;
@@ -815,7 +764,6 @@ internal sealed partial class Interactive
             case "/milestone" or "/milestones": await Milestone(rest); return true;
             case "/deliver": await Deliver(rest); return true;
             case "/comment" or "/comments": await Comment(rest); return true;
-            case "/accept" or "/acceptance": await Accept(); return true;
             case "/window" or "/windows": Window(rest); return true;
             case "/embeddings": await Embeddings(rest); return true;
         }
@@ -874,7 +822,6 @@ internal sealed partial class Interactive
             ("/changes review|keep", "Review changes when done, or keep them automatically"),
             ("/changes commit on|off", "Also commit after each run"),
             ("/timelimit [MINUTES|off]", "Pause a request after this long (no limit by default; waiting for you never counts)"),
-            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
             ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),

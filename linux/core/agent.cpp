@@ -6,9 +6,8 @@
 #include "hooks.hpp"
 #include "instructions.hpp"
 #include "patch.hpp"
-#include "acceptance.hpp"
+#include "review.hpp"
 #include "browser.hpp"
-#include "derived.hpp"
 #include "keep.hpp"
 #include "abilities.hpp"
 #include "access.hpp"
@@ -21,7 +20,6 @@
 #include "notes.hpp"
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
-#include "test_proof.hpp"
 #include "visuals.hpp"
 #include "step_out.hpp"
 #include "edits.hpp"
@@ -458,10 +456,6 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
         list.push_back({"check_page", "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                         schema({{"path", text}, {"steps_json", text}}, {"path", "steps_json"})});
     }
-    if (!browser::find().empty() && acceptance::exists(workspace)) {
-        list.push_back({"verify_acceptance", "Run the project's acceptance scenarios from mason.acceptance.json in a real browser, at a phone width and a desktop width, and report which requirements hold. Run it after changing a page the scenarios cover.",
-                        schema(json::object(), {})});
-    }
     if (bundles::has_documents(home, workspace)) list.push_back({"read_documentation", "Look something up in the documentation that comes with this project (.mason/docs) and with the bundles the user installed. Give a few words; it returns the sections that mention them, each with where it came from, so you can cite it.", schema({{"query", text}}, {"query"})});
     if (!skills::list(workspace, home).empty()) list.push_back({"read_skill", "Read the project's instructions for one kind of work, by skill name.", schema({{"name", text}}, {"name"})});
     // Reading the web changes nothing here, so it is offered in every mode; every new host still asks.
@@ -625,19 +619,6 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
         if (!query) throw Error("semantic_search needs a query.");
         emit_({AgentEvent::Kind::Status, "Searching by meaning", {}});
         return Outcome{"completed", semantic::search(workspace, *models, *query, text("path").value_or("."), 8, cancel).report()};
-    }
-    if (call.name == "verify_acceptance") {
-        const AcceptanceContract contract = acceptance::read(workspace);
-        if (session.permission != Permission::Auto) {
-            const std::string detail = "Opens the pages of " + std::to_string(contract.scenarios.size()) + (contract.scenarios.size() == 1 ? " scenario" : " scenarios") +
-                                       " in a headless browser with a fresh profile and no network beyond this computer." +
-                                       (contract.application.empty() ? "" : " Runs the project's Python application " + contract.application + " in a throwaway copy of the project" +
-                                                                                (shell::sandbox_available() ? ", inside the sandbox." : ". The sandbox is unavailable here, so it runs with your account."));
-            if (!allowed({call.name, "Run the acceptance scenarios in a browser", detail, acceptance::kFilename}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
-        }
-        const std::vector<AcceptanceResult> results = acceptance::run(workspace, contract, [this](const std::string& status) { emit_({AgentEvent::Kind::Status, status, {}}); }, cancel, session.permission == Permission::Auto);
-        const bool passed = std::all_of(results.begin(), results.end(), [](const AcceptanceResult& result) { return result.passed; });
-        return Outcome{passed ? "completed" : "failed", acceptance::receipt(results)};
     }
     if (call.name == "check_page") {
         const auto path = text("path");
@@ -825,149 +806,6 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     return std::nullopt;
 }
 
-std::optional<std::string> Agent::verify_command(const Workspace& workspace) const {
-    try {
-        const std::map<std::string, ProjectWorkflow> known = workflows::load(workspace);
-        const auto found = known.find(kVerifyWorkflow);
-        if (found != known.end()) return workflows::command_line(found->second);
-    } catch (const std::exception&) {
-        // A manifest that cannot be read verifies nothing.
-    }
-    return std::nullopt;
-}
-
-bool Agent::may_verify(const Session& session) const {
-    if (session.ask_only || session.permission == Permission::ReadOnly) return false;
-    return session.permission == Permission::Auto || ApprovalRules(store_.home(), session.workspace).allows("run_workflow", std::string("workflow ") + kVerifyWorkflow);
-}
-
-std::optional<CommandResult> Agent::verify_run(const Workspace& workspace, const Session& session, const CancelToken& cancel) {
-    const std::optional<std::string> command = verify_command(workspace);
-    if (!command || !may_verify(session)) return std::nullopt;
-    emit_({AgentEvent::Kind::Status, "Verifying", {}});
-    const std::string row = begin_check("Running the verify workflow");
-    std::optional<CommandResult> result;
-    try {
-        result = shell::run(*command, workspace, session.permission == Permission::Auto, 120, cancel);
-    } catch (const Cancelled&) {
-        throw;
-    } catch (const std::exception&) {
-        // It could not be started: there is no result.
-    }
-    end_check(nullptr, row, "Ran the verify workflow", result && result->exit_code == 0 ? "completed" : "failed");
-    // Whatever the run left behind is not part of the request's changes.
-    snapshot_ = snapshot::capture(workspace, snapshot_);
-    return result;
-}
-
-std::optional<Verification> Agent::verify(const Workspace& workspace, const Session& session, const std::optional<CommandResult>& baseline, int repairs, const CancelToken& cancel) {
-    const std::optional<std::string> command = verify_command(workspace);
-    if (session.turns.back().changes.empty() || !command) return std::nullopt;
-    Verification receipt;
-    receipt.workflow = kVerifyWorkflow;
-    receipt.command = *command;
-    receipt.repairs = repairs;
-    if (!may_verify(session)) {
-        receipt.verdict = "notRun";
-        receipt.output = "Mason runs it by itself at the Auto level, or when you have chosen Always Allow for the verify workflow.";
-        return receipt;
-    }
-    check_cancel(cancel);
-    const std::optional<CommandResult> after = verify_run(workspace, session, cancel);
-    if (!after) return std::nullopt;
-    const bool passed = after->exit_code == 0 && !after->timed_out;
-    const std::optional<bool> before = baseline ? std::optional<bool>(baseline->exit_code == 0 && !baseline->timed_out) : std::nullopt;
-    receipt.verdict = passed ? (before && !*before ? "fixed" : "passed") : (!before ? "failed" : *before ? "regression" : "failingBefore");
-    receipt.exit_code = after->exit_code;
-    if (baseline) receipt.baseline_exit_code = baseline->exit_code;
-    receipt.output = utf8_suffix(after->output, 4000);
-    return receipt;
-}
-
-std::optional<TestProofResult> Agent::prove_with_tests(const Workspace& workspace, Session& session, std::optional<bool>& approved, const CancelToken& cancel) {
-    if (depth_ > 0 || session.ask_only || session.permission == Permission::ReadOnly || !request_start_ || session.turns.empty()) return std::nullopt;
-    std::vector<std::string> changed;
-    for (const FileChange& change : session.turns.back().changes) changed.push_back(change.path);
-    if (changed.empty()) return std::nullopt;
-    const auto has_workflow = [&workspace](const std::string& name) {
-        try {
-            return workflows::load(workspace).count(name) > 0;
-        } catch (const std::exception&) {
-            return false;
-        }
-    };
-    const std::vector<TestSuite> preview = test_frameworks::detect(workspace.root(), changed, has_workflow);
-    if (preview.empty()) return std::nullopt;
-    const bool sandboxed = session.permission == Permission::Auto;
-    if (sandboxed && hooks_need_sandbox_ && !shell::sandbox_available()) return std::nullopt;  // no unrestricted fallback
-    if (!sandboxed) {
-        if (!approved) {
-            std::string detail = "Mason runs the tests on your change, then runs them again on the code from before it (with the new tests) in a temporary Git worktree. "
-                                 "Your files are never swapped. A test that fails before and passes after proves the change works.\n";
-            for (const TestSuite& suite : preview) detail += "\n" + suite.label() + ": " + test_proof::command(suite, "<report>", "<reports>");
-            detail += "\n\nThey run in " + workspace.root() + " with your account and environment. They are not sandboxed.";
-            approved = allowed({"test_proof", "Run the project's tests before and after the change?", detail, "test_proof"}, session);
-        }
-        if (!*approved) return std::nullopt;
-    }
-    Activity activity;
-    activity.tool = "test_proof";
-    activity.subject = test_proof::subject(preview);
-    session.activities.push_back(activity);
-    emit_({AgentEvent::Kind::ActivityStarted, "", activity});
-    store_.save(session);
-    const auto finish = [&](const std::string& state, const std::string& result) {
-        session.activities.back().state = state;
-        session.activities.back().result = result;
-        emit_({AgentEvent::Kind::ActivityFinished, "", session.activities.back()});
-        // Whatever the runs left behind is not part of the request's changes.
-        try {
-            snapshot_ = snapshot::capture(workspace, snapshot_);
-        } catch (const std::exception&) {
-        }
-        store_.save(session);
-    };
-    NetworkRelay* through = sandboxed ? relay(session) : nullptr;
-    test_proof::Context context;
-    context.root = workspace.root();
-    context.home = store_.home();
-    context.start = *request_start_;
-    context.start_complete = request_start_complete_;
-    context.has_workflow = has_workflow;
-    const auto run_line = [&workspace, sandboxed, through](const std::string& line, const std::string& folder, double seconds, const CancelToken& stop) {
-        const CommandResult run = shell::run("cd -- " + shell::quote(folder) + " && " + line, workspace, sandboxed, seconds, stop, nullptr, -1, through);
-        return TestCommandResult{run.exit_code, run.output, run.timed_out, run.truncated};
-    };
-    context.run = [run_line](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& stop) {
-        return run_line(line, folder, static_cast<double>(limit.count()), stop);
-    };
-    context.workflow = [&workspace, run_line](const std::string& name, const CancelToken& stop) {
-        const std::map<std::string, ProjectWorkflow> known = workflows::load(workspace);
-        const auto found = known.find(name);
-        if (found == known.end()) throw Error("No workflow named " + name + " in mason.workflows.json.");
-        return run_line(workflows::command_line(found->second), workspace.root(), 600, stop);
-    };
-    context.progress = [this](const std::string& text) { emit_({AgentEvent::Kind::Status, text, {}}); };
-    std::optional<TestProofResult> proof;
-    try {
-        proof = test_proof::prove(context, cancel);
-    } catch (const Cancelled&) {
-        finish("failed", "The test run was stopped. Your change is in place.");
-        throw;
-    } catch (const std::exception& error) {
-        // The proof is evidence, not a gate: a failure to run it never fails the request.
-        finish("failed", std::string("The tests couldn't run: ") + error.what());
-        return std::nullopt;
-    }
-    if (!proof) {
-        finish("skipped", "No test covers this change.");
-        return std::nullopt;
-    }
-    session.turns.back().test_proof = proof;
-    finish(proof->blocking().empty() ? "completed" : "failed", test_proof::receipt(*proof));
-    return proof;
-}
-
 void Agent::send_while_running(const std::string& text, bool steer) {
     const std::string trimmed = trim(text);
     if (trimmed.empty() || utf8_length(trimmed) > 16000) throw Error("Write a message of 1–16,000 characters.");
@@ -1008,13 +846,6 @@ bool Agent::about_a_page(const std::string& request, const Session& session) {
     for (size_t i = session.turns.size() > 3 ? session.turns.size() - 3 : 0; i < session.turns.size(); i++) recent += "\n" + session.turns[i].request;
     static const std::regex page(R"re(\.html?\b|\b(web ?pages?|pages?|websites?|sites?|browsers?|css|html|front ?end|landing|dom|canvas|button|layout)\b)re", std::regex::icase);
     return std::regex_search(recent, page);
-}
-
-bool Agent::runs_tests(const std::string& command) {
-    static const std::regex tests(
-        R"re(\b(pytest|py\.test|nose2|tox|jest|vitest|mocha|ctest|phpunit|rspec|bats)\b|python3?\s+-m\s+(pytest|unittest)\b|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\b(go|cargo|dotnet|swift|mix|deno|zig|meson|ninja|flutter|dart)\s+test\b|\b(mvn|mvnw|gradle|gradlew)\b.*\btest\b|\bmake\s+(check|test)\b|\bmason-tests\b)re",
-        std::regex::icase);
-    return std::regex_search(command, tests);
 }
 
 namespace {
@@ -1165,50 +996,6 @@ void Agent::run(Session& session, const std::string& request, const CancelToken&
     }
 }
 
-bool Agent::build_catalog(const std::string& request, const Workspace& workspace, Session& session, const CancelToken& cancel) {
-    emit_({AgentEvent::Kind::Status, "Reading the offers", {}});
-    const std::optional<CatalogSpec> spec = catalog::extract(request, model_, cancel);
-    if (!spec || !catalog::complete(*spec, request)) return false;
-    emit_({AgentEvent::Kind::Status, "Writing the store", {}});
-    const CatalogDesign design = catalog::design(request, *spec, model_, cancel);
-    check_cancel(cancel);
-    const std::string page = catalog::render(*spec, design);
-    Activity activity;
-    activity.tool = "write_file";
-    activity.subject = "index.html";
-    session.activities.push_back(activity);
-    emit_({AgentEvent::Kind::ActivityStarted, "", activity});
-    workspace.write("index.html", page);
-    session.turns.back().changes.push_back({"index.html", std::nullopt, page});
-    activity.state = "completed";
-    activity.result = "Created index.html with Mason's catalog component: " + std::to_string(spec->items.size()) + " products, totals in whole cents.";
-    session.activities.back() = activity;
-    emit_({AgentEvent::Kind::ActivityFinished, "", activity});
-    emit_({AgentEvent::Kind::Status, "Checking the store", {}});
-    DerivedPlan plan;
-    for (const AcceptanceScenario& scenario : catalog::scenarios(*spec, request)) {
-        plan.units.push_back(scenario.requirement);
-        DerivedCheck check{static_cast<int>(plan.units.size()), scenario.requirement, "browser_flow", scenario.page, scenario.id, "All scenario assertions pass", {}, ""};
-        for (const AcceptanceStep& step : scenario.steps) check.steps.push_back({step.op, step.target, step.value});
-        plan.checks.push_back(std::move(check));
-    }
-    const DerivedReceipt receipt{derived::verify(plan, workspace, false, cancel), {}, 0};
-    session.turns.back().checks = receipt;
-    std::vector<std::string> offers;
-    for (const CatalogItem& item : spec->items) {
-        offers.push_back(item.name + " at $" + catalog::money(item.cents) + (item.threshold > 0 ? " ($" + catalog::money(item.sale_cents) + " each from " + std::to_string(item.threshold) + ")" : ""));
-    }
-    const bool ran = std::any_of(receipt.results.begin(), receipt.results.end(), [](const DerivedResult& result) { return result.state != "notRun"; });
-    const std::string answer = "I built index.html with Mason's catalog component, which computes totals in whole cents and makes the receipt in the browser. The offers, as the request states them: " + join(offers, ", ") + "." +
-                               (ran ? (derived::passed(receipt) ? " Mason then checked the page in a browser at a phone width and a desktop width: every offer, discount and the checkout hold."
-                                                                : " Mason checked the page in a browser and some checks failed; they are listed with this request.")
-                                    : " No browser was found on this computer, so the page was not checked: open it and try each offer and the checkout.");
-    session.messages.push_back({"assistant", answer, {}, ""});
-    session.turns.back().answer = answer;
-    emit_({AgentEvent::Kind::Text, answer, {}});
-    return true;
-}
-
 namespace {
 
 /// What an activity shows beside the tool's name: the command, path, query or other main argument of the call.
@@ -1256,21 +1043,6 @@ bool same_failure(const std::string& tool, const json& arguments, const std::str
     if (tool != prior_tool) return false;
     if (arguments == prior_arguments) return true;
     return result == prior_result && arguments.is_object() && prior_arguments.is_object() && arguments.contains("path") && prior_arguments.contains("path") && arguments["path"] == prior_arguments["path"];
-}
-
-/// A fingerprint of a request's changes so far, to tell whether a call changed anything.
-size_t change_print(const Turn& turn) {
-    size_t print = turn.changes.size();
-    for (const FileChange& change : turn.changes) print = print * 31 + std::hash<std::string>()(change.path) + std::hash<std::string>()(change.after) + std::hash<std::string>()(change.after_blob) + (change.after_missing ? 7 : 0);
-    return print;
-}
-
-/// A finished request whose checks failed, or whose verify workflow now fails, needs a check; otherwise it is done.
-std::string finished_code(const Turn& turn) {
-    if (turn.checks && !derived::passed(*turn.checks)) return "unverified";
-    if (turn.verification && (turn.verification->verdict == "regression" || turn.verification->verdict == "failed")) return "unverified";
-    if (turn.test_proof && !turn.test_proof->blocking().empty()) return "unverified";
-    return "done";
 }
 
 }  // namespace
@@ -1322,29 +1094,6 @@ std::optional<std::map<std::string, std::string>> find(const std::string& sessio
     return std::nullopt;
 }
 }  // namespace seen_files
-
-namespace request_starts {
-namespace {
-std::mutex starts_lock;
-std::deque<std::tuple<std::string, snapshot::Map, bool>> starts;  ///< newest last
-constexpr size_t kKept = 4;
-}  // namespace
-
-void keep(const std::string& session, const snapshot::Map& start, bool complete) {
-    std::lock_guard<std::mutex> guard(starts_lock);
-    starts.erase(std::remove_if(starts.begin(), starts.end(), [&](const auto& item) { return std::get<0>(item) == session; }), starts.end());
-    starts.emplace_back(session, start, complete);
-    while (starts.size() > kKept) starts.pop_front();
-}
-
-std::optional<std::pair<snapshot::Map, bool>> find(const std::string& session) {
-    std::lock_guard<std::mutex> guard(starts_lock);
-    for (const auto& item : starts) {
-        if (std::get<0>(item) == session) return std::make_pair(std::get<1>(item), std::get<2>(item));
-    }
-    return std::nullopt;
-}
-}  // namespace request_starts
 
 void Agent::run_turn(Session& session, const std::string& request, const CancelToken& cancel) {
     // /continue (the Continue button) resumes the request paused at its step or time limit, with a fresh step budget:
@@ -1450,9 +1199,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     // folders' files join the first time the model works there.
     instructions_seen_.clear();
     if (const std::string layered = instructions::context(workspace->root(), home_dir(), &instructions_seen_); !layered.empty()) prompt += "\n\n" + layered;
-    if (std::find(offered_names_.begin(), offered_names_.end(), "verify_acceptance") != offered_names_.end()) {
-        prompt += "\nThis project has acceptance scenarios in mason.acceptance.json. Run verify_acceptance after changing a page they cover, and do not edit that file unless asked.";
-    }
     last_observation_.clear();
     // The system message stays the same for the whole session (docs/design/agent-loop.md §3), so a follow-up only
     // processes its new message. What changes per request (notes, the plan, milestones, an attached window) goes at the
@@ -1559,38 +1305,12 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
     session.state = "Running";
     session.detail.clear();
     store_.save(session);
-    // A test proof that was stopped while the original code was back is put back first, then the project is read as
-    // the request finds it: the "before" of the test proof. A resumed request keeps the start it had.
-    if (!resuming) request_start_.reset();
-    if (resuming && !request_start_ && depth_ == 0) {
-        // A new agent for /continue: the start the paused request had is kept for its session.
-        if (std::optional<std::pair<snapshot::Map, bool>> kept = request_starts::find(session.id)) {
-            request_start_ = std::move(kept->first);
-            request_start_complete_ = kept->second;
-        }
-    }
-    // Only for the test proof, and only in a Git repository, where it is git status rather than a walk of the tree
-    // (docs/design/agent-loop.md §9).
-    if (!resuming && depth_ == 0 && prove_changes && git_state::is_repository(workspace->root()) && !session.ask_only && session.permission != Permission::ReadOnly) {
-        try {
-            test_proof::recover(store_.home(), workspace->root());
-            request_start_complete_ = true;
-            snapshot_ = snapshot::capture(*workspace, snapshot_, &request_start_complete_);
-            request_start_ = snapshot_;
-            request_starts::keep(session.id, *request_start_, request_start_complete_);
-        } catch (const std::exception&) {
-            request_start_.reset();
-        }
-    }
+    if (!resuming && depth_ == 0) snapshot::finish_interrupted_swap(store_.home(), *workspace);
 
     try {
-        bool finished = false, asked = false, baseline_taken = false;
-        bool proof_dirty = true, weak_tests_told = false;
-        std::optional<bool> tests_approved;
-        std::optional<CommandResult> baseline;
+        bool finished = false, asked = false;
         int repairs = 0;
         bool reviewed = false;
-        tests_passed_since_change_ = false;
         // The previous tool call of this request, with its arguments parsed, how many times in a row it was asked for,
         // and what each of those runs returned.
         std::optional<std::pair<std::string, json>> previous_call;
@@ -1613,18 +1333,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         // Thinking "On for planning only" is decided once for the whole request, so the cached prompt stays valid
         // from step to step: the request's steps are tool-call steps and do not think; Mason's planning calls do.
         const RequestThinking thinking(false);
-        // Acceptance checks only when the project defines them (mason.acceptance.json) or the user asks for them, and
-        // no model call plans them before the request (docs/design/agent-loop.md §1).
-        std::optional<DerivedPlan> plan;
-        if (!resuming && derives_checks && session.permission == Permission::Auto && !session.ask_only && derived::wanted(input, *workspace)) {
-            DerivedPlan made = derived::prepare(input, *workspace, nullptr, cancel, true);
-            if (!made.checks.empty()) {
-                session.messages.back().content += "\n\n" + made.brief();
-                session.turns.back().planned_checks = static_cast<int>(made.checks.size());
-                plan = std::move(made);
-            }
-        }
-        // With hooks on, the project's afterPlan workflows run once the checks are worked out and before any work.
+        // With hooks on, the project's afterPlan workflows run before any work.
         const std::string planned = resuming ? std::string() : run_hooks("afterPlan", *workspace, session, cancel);
         if (!planned.empty()) session.messages.back().content += "\n\nThe project's afterPlan hook failed before work began:\n" + planned;
         const int window = model_.context_window();
@@ -1752,10 +1461,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         continue;
                     }
                 }
-                // The model is done (docs/design/agent-loop.md §2). Mason reports what it already has or the project
-                // defines: language servers, the project's hooks and verify workflow, the test proof when "Prove changes
-                // with tests" is on, acceptance checks, and a reviewer when one is set up. Together they hand the work back
-                // at most once; the answer after that is accepted. Checks never end the run on the model's behalf.
+                // The model is done (docs/design/agent-loop.md §2). Mason reports what it already has: errors a language
+                // server found, a failed beforeVerify hook, and a reviewer's findings when one is set up. Together they
+                // go back to the model at most once; the answer after that is accepted.
                 const bool may_hand_back = repairs < kRepairLimit;
                 std::vector<std::string> findings;
                 // Errors a language server found in the last edit.
@@ -1763,69 +1471,9 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     if (const std::string found = collect_checks(session); !found.empty()) findings.push_back("Mason checked your last edit." + found);
                 }
                 // The project's beforeVerify hook.
-                gate_ran_ = false;
                 if (const std::string gate = run_hooks("beforeVerify", *workspace, session, cancel); !gate.empty()) {
                     note(session, "check_failed", "The project's beforeVerify hook failed.");
                     findings.push_back("The project's beforeVerify hook failed:\n" + gate);
-                }
-                // The project's verify workflow, before and after the change.
-                if (auto receipt = verify(*workspace, session, baseline, repairs, cancel)) {
-                    session.turns.back().verification = receipt;
-                    if (receipt->verdict == "regression") {
-                        note(session, "check_failed", "The verify workflow passed before the changes and fails now.");
-                        findings.push_back("Mason ran the project's verify workflow (" + receipt->command + "). It passed before your changes and fails now:\n" + receipt->output);
-                    }
-                }
-                // The before-and-after test proof, only when the user turned it on, and not when the model already ran
-                // tests that passed after its last change.
-                if (prove_changes && proof_dirty && !tests_passed_since_change_) {
-                    proof_dirty = false;
-                    if (const std::optional<TestProofResult> proof = prove_with_tests(*workspace, session, tests_approved, cancel)) {
-                        if (const std::optional<std::string> back = test_proof::handback(*proof)) {
-                            const ProofTest first = proof->blocking().front();
-                            std::string activity_id;
-                            for (auto it = session.activities.rbegin(); it != session.activities.rend(); ++it) {
-                                if (it->tool == "test_proof") { activity_id = it->id; break; }
-                            }
-                            note(session, first.verdict == "broke" ? "regression" : "check_failed", "Handed back: " + test_proof::display(first) + (first.verdict == "broke" ? " broke" : " fails"), activity_id);
-                            findings.push_back(*back);
-                        } else if (!weak_tests_told) {
-                            if (const std::optional<std::string> weak = test_proof::weak_tests(*proof)) {
-                                weak_tests_told = true;
-                                findings.push_back(*weak);
-                            }
-                        }
-                    }
-                }
-                // Acceptance checks the project defines or the user asked for.
-                if (plan) {
-                    emit_({AgentEvent::Kind::Status, "Checking the result", {}});
-                    const std::string checking = begin_check("Checking the result");
-                    DerivedReceipt receipt{derived::verify(*plan, *workspace, true, cancel), plan->unverified(), repairs};
-                    end_check(&session, checking, "Checked the result", derived::passed(receipt) ? "completed" : "failed");
-                    session.turns.back().checks = receipt;
-                    report_progress(session);
-                    if (!derived::passed(receipt)) {
-                        std::string failed;
-                        int failing = 0;
-                        bool scripts = false;
-                        for (const DerivedResult& result : receipt.results) {
-                            if (result.state != "failed") continue;
-                            failed += "\n- " + derived::description(result.check) + ": " + result.detail;
-                            failing++;
-                            scripts = scripts || contains_ci(result.detail, "script error") || contains_ci(result.detail, "Error:");
-                        }
-                        if (session.turns.back().changes.empty()) note(session, "early_finish", "The model said it was done before changing anything, and " + std::to_string(failing) + (failing == 1 ? " check fails." : " checks fail."));
-                        else note(session, "check_failed", std::to_string(failing) + (failing == 1 ? " check failed." : " checks failed."));
-                        if (scripts) note(session, "script_error", "The page raised a JavaScript error while Mason checked it.");
-                        findings.push_back("Mason ran the acceptance checks and this does not hold yet:" + failed);
-                    } else if (visual_checks) {
-                        // Every check of a page passed: a model that reads images looks at it against the request. After
-                        // the one hand-back its verdict is still recorded; it only goes to the model while it may.
-                        const std::string said = look_at_pages(session, *workspace, input, cancel);
-                        store_.save(session);
-                        if (!said.empty()) findings.push_back(said);
-                    }
                 }
                 // A separate reviewer, only when the user set one up. It reads what this session changed, once.
                 if (depth_ == 0 && session.permission == Permission::Auto && !session.ask_only && !reviewed && may_hand_back && (reviewer_ || roles::load(store_.home()).reviewer) && !session.turns.back().changes.empty()) {
@@ -1852,7 +1500,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 if (!findings.empty() && may_hand_back) {
                     repairs++;
-                    if (session.turns.back().checks) session.turns.back().checks->repairs = repairs;
                     session.messages.push_back({"user", join(findings, "\n\n") + "\n\nFix what is real, then answer again.", {}, ""});
                     store_.save(session);
                     continue;
@@ -1910,12 +1557,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     break;
                 }
                 const auto started = std::chrono::steady_clock::now();
-                const size_t changes_before = change_print(session.turns.back());
-                // Before the first step that can change the project, note whether it verifies as it stands.
-                if (!baseline_taken && changing.count(call.name)) {
-                    baseline_taken = true;
-                    baseline = verify_run(*workspace, session, cancel);
-                }
                 std::string result = perform(call, *workspace, session, cancel);
                 if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
                 if (!hooks_.empty() && !hook_denied_) {
@@ -1957,28 +1598,6 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         }
                     }
                     if (const std::string found = collect_checks(session, edited_again); !found.empty()) result += "\n[Checked after your earlier edit:]" + found;
-                }
-                // Anything that can change the project means the tests run again when the model next finishes.
-                if (changing.count(call.name)) proof_dirty = true;
-                {
-                    // Tests the model ran that passed after its last change make the test proof unnecessary (§2).
-                    const Activity& made = session.activities.back();
-                    static const std::set<std::string> edits_tools = {"edit_file", "write_file", "apply_edits", "apply_patch"};
-                    const json given = json::parse(call.arguments, nullptr, false);
-                    std::string line;
-                    if (given.is_object() && given.contains("command") && given["command"].is_string()) line = given["command"].get<std::string>();
-                    else if (call.name == "run_command" && given.is_object() && given.contains("program") && given["program"].is_string()) {
-                        line = given["program"].get<std::string>();
-                        if (given.contains("arguments") && given["arguments"].is_array()) {
-                            for (const json& part : given["arguments"]) {
-                                if (part.is_string()) line += " " + part.get<std::string>();
-                            }
-                        }
-                    }
-                    const bool command = call.name == "run_shell" || call.name == "run_command";
-                    if (command && runs_tests(line)) tests_passed_since_change_ = made.state == "completed";
-                    else if (edits_tools.count(call.name) && made.state == "completed") tests_passed_since_change_ = false;
-                    else if (changing.count(call.name) && changes_before != change_print(session.turns.back())) tests_passed_since_change_ = false;
                 }
                 {
                     // What Mason caught in this call goes on the ledger.
@@ -2101,14 +1720,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         } else if (finished) {
             session.state = "Completed";
             session.detail.clear();
-            // The status line carries the proof: "Completed · 3 files changed · proven by 2 tests".
-            if (const std::optional<TestProofResult>& proof = session.turns.back().test_proof) {
-                const size_t failing = proof->blocking().size();
-                const size_t files = session.turns.back().changes.size();
-                if (failing > 0) session.detail = failing == 1 ? "1 test fails. See activity." : std::to_string(failing) + " tests fail. See activity.";
-                else if (proof->proven() > 0) session.detail = std::to_string(files) + (files == 1 ? " file changed" : " files changed") + " · proven by " + std::to_string(proof->proven()) + (proof->proven() == 1 ? " test" : " tests");
-            }
-            end_run(session, finished_code(session.turns.back()));
+            end_run(session, "done");
         } else {
             session.state = "Stopped";
             session.detail = "Mason paused after " + std::to_string(action_limit) + " steps, its limit for one request.";
@@ -2209,7 +1821,6 @@ std::string Agent::run_hooks(const std::string& event, const Workspace& workspac
         emit_({AgentEvent::Kind::Status, "Running the " + name + " hook", {}});
         try {
             const CommandResult result = shell::run(workflows::command_line(workflow), workspace, hooks_need_sandbox_, 120, cancel);
-            if (event == "beforeVerify") gate_ran_ = true;
             if (result.exit_code != 0 || result.timed_out) {
                 failures += (failures.empty() ? "" : "\n") + ("The hook " + name + " (" + event + ") failed with exit " + std::to_string(result.exit_code) + ":\n" + (utf8_length(result.output) > 1500 ? utf8_suffix(result.output, 1500) : result.output));
             }
@@ -2494,8 +2105,6 @@ std::string Agent::run_helper(const json& arguments, const Workspace& workspace,
     helper.given_ = std::move(given);
     helper.action_limit = helpers::kStepBudget;
     helper.time_limit = time_limit;
-    helper.derives_checks = false;
-    helper.visual_checks = false;
     helper.hooks_need_sandbox_ = hooks_need_sandbox_;
     helper.web_resolve_ = web_resolve_;
     helper.web_fetch_ = web_fetch_;
@@ -3253,27 +2862,10 @@ std::optional<UndoResult> Agent::undo_latest(Session& session, SessionStore& sto
 
 namespace mason {
 
-namespace {
-std::string encode_base64(const std::string& bytes) {
-    static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string text;
-    for (size_t i = 0; i < bytes.size(); i += 3) {
-        const unsigned a = static_cast<unsigned char>(bytes[i]), b = i + 1 < bytes.size() ? static_cast<unsigned char>(bytes[i + 1]) : 0, c = i + 2 < bytes.size() ? static_cast<unsigned char>(bytes[i + 2]) : 0;
-        text += alphabet[a >> 2];
-        text += alphabet[((a & 3) << 4) | (b >> 4)];
-        text += i + 1 < bytes.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
-        text += i + 2 < bytes.size() ? alphabet[c & 63] : '=';
-    }
-    return text;
-}
-}  // namespace
-
 std::vector<std::string> RunProgress::strip() const {
     std::vector<std::string> parts;
     // No zero counters: nothing caught yet says nothing.
     if (caught > 0) parts.push_back("Mason caught " + std::to_string(caught));
-    if (checks_total > 0 && checked) parts.push_back(std::to_string(checks_passed) + " of " + std::to_string(checks_total) + " checks pass");
-    else if (checks_total > 0) parts.push_back(std::to_string(checks_total) + (checks_total == 1 ? " check planned" : " checks planned"));
     if (tokens_per_second > 0) {
         char speed[32];
         std::snprintf(speed, sizeof speed, "%.1f tok/s", tokens_per_second);
@@ -3377,14 +2969,7 @@ void Agent::end_check(Session* session, const std::string& id, const std::string
 void Agent::report_progress(const Session& session) {
     AgentEvent event{AgentEvent::Kind::Progress, "", {}};
     if (!session.turns.empty()) {
-        const Turn& turn = session.turns.back();
-        event.progress.caught = static_cast<int>(turn.caught.size());
-        event.progress.checks_total = turn.planned_checks;
-        if (turn.checks) {
-            event.progress.checks_total = static_cast<int>(turn.checks->results.size());
-            event.progress.checked = true;
-            event.progress.checks_passed = static_cast<int>(std::count_if(turn.checks->results.begin(), turn.checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
-        }
+        event.progress.caught = static_cast<int>(session.turns.back().caught.size());
     }
     event.progress.tokens_per_second = session.tokens_per_second;
     event.progress.prompt_tokens = session.prompt_tokens;
@@ -3400,138 +2985,6 @@ void Agent::note(Session& session, const std::string& kind, const std::string& d
     event.caught = entry;
     emit_(event);
     report_progress(session);
-}
-
-Agent::VisualVerdict Agent::parse_verdict(const std::string& text) {
-    VisualVerdict found;
-    const size_t start = text.find('{'), end = text.rfind('}');
-    const json object = start != std::string::npos && end != std::string::npos && start < end ? json::parse(text.substr(start, end - start + 1), nullptr, false) : json();
-    if (!object.is_object()) return found;
-    const auto field = [&](const char* key) {
-        const std::string value = object.contains(key) && object[key].is_string() ? trim(object[key].get<std::string>()) : "";
-        return utf8_length(value) > 300 ? utf8_prefix(value, 300) : value;
-    };
-    const std::string verdict = to_lower(field("verdict"));
-    found.verdict = verdict == "yes" || verdict == "no" ? verdict : "unsure";
-    found.reason = field("reason");
-    found.missing = field("missing");
-    return found;
-}
-
-std::string Agent::visual_hand_back(const VisualVerdict& verdict) {
-    return "A model that looked at the page says it does not match yet: " + (verdict.reason.empty() ? std::string("it gave no reason.") : verdict.reason) +
-           " Missing: " + (verdict.missing.empty() ? std::string("not said") : verdict.missing);
-}
-
-std::string Agent::look_at_pages(Session& session, const Workspace& workspace, const std::string& request, const CancelToken& cancel) {
-    Turn& turn = session.turns.back();
-    if (!turn.checks) return "";
-    // Only pages whose browser checks really ran and all passed are looked at.
-    std::vector<std::string> pages;
-    for (const DerivedResult& result : turn.checks->results) {
-        if (!starts_with(result.check.kind, "browser_") || result.state != "passed" || result.check.path.empty()) continue;
-        if (std::find(pages.begin(), pages.end(), result.check.path) == pages.end()) pages.push_back(result.check.path);
-    }
-    if (pages.empty()) return "";
-    // The judge: the visual role, else the coding model when its server declares image input.
-    std::unique_ptr<ChatModel> owned;
-    ChatModel* judge = judge_;
-    std::string key = judge_key_;
-    if (!judge) {
-        if (const std::optional<ModelEndpoint> visual = roles::load(store_.home()).visual) {
-            owned = std::make_unique<OpenAIClient>(*visual);
-            judge = owned.get();
-            key = abilities::key_for(*visual);
-        } else if (const std::optional<ModelEndpoint> endpoint = roles::endpoint_of(model_)) {
-            std::optional<DeclaredAbilities> declared = abilities::remembered(abilities::key_for(*endpoint), store_.home());
-            if (!declared) declared = abilities::read_server(*endpoint, store_.home());
-            if (declared->reads_images()) {
-                judge = &model_;
-                key = abilities::key_for(*endpoint);
-            }
-        }
-    }
-    const auto record = [&](Activity activity) {
-        session.activities.push_back(activity);
-        emit_({AgentEvent::Kind::ActivityStarted, "", activity});
-        emit_({AgentEvent::Kind::ActivityFinished, "", activity});
-    };
-    if (!judge) {
-        Activity skipped;
-        skipped.tool = "visual_check";
-        skipped.subject = join(pages, ", ");
-        skipped.state = "skipped";
-        skipped.result = kNoJudge;
-        record(skipped);
-        return "";
-    }
-    const std::vector<std::string> unverified = turn.checks->unverified;
-    std::string hand_back;
-    bool agreed = false, refused = false;
-    for (const std::string& page : pages) {
-        check_cancel(cancel);
-        emit_({AgentEvent::Kind::Status, "Looking at " + page, {}});
-        const fs::path folder = store_.home() / "screenshots";
-        std::error_code ignored;
-        fs::create_directories(folder, ignored);
-        const fs::path shot = folder / (session.id + "-" + new_id().substr(0, 8) + ".png");
-        Activity looked;
-        looked.tool = "visual_check";
-        looked.subject = page;
-        looked.judge = key;
-        try {
-            browser::run(workspace, page, json::array(), cancel, nullptr, shot);
-        } catch (const Cancelled&) {
-            throw;
-        } catch (const std::exception& error) {
-            looked.state = "failed";
-            looked.result = std::string("The page could not be captured: ") + error.what();
-            record(looked);
-            continue;
-        }
-        std::error_code failure;
-        if (!fs::exists(shot, failure) || fs::file_size(shot, failure) == 0 || fs::file_size(shot, failure) > 8 * 1024 * 1024) {
-            looked.state = "failed";
-            looked.result = "The browser made no picture of the page.";
-            record(looked);
-            continue;
-        }
-        looked.image = shot.string();
-        std::string asked = "The request:\n" + request + "\n\nRequirements still marked unverified:";
-        if (unverified.empty()) asked += "\n(none)";
-        for (const std::string& unit : unverified) asked += "\n- " + unit;
-        asked += "\n\nThe picture is " + page + " at 1280 px wide. Does the page match the request? Reply with JSON only: {\"verdict\":\"yes|no|unsure\",\"reason\":\"<=300 chars\",\"missing\":\"<=300 chars\"}";
-        ChatMessage message{"user", asked, {}, ""};
-        message.images.push_back("data:image/png;base64," + encode_base64(read_file(shot)));
-        VisualVerdict verdict;
-        try {
-            verdict = parse_verdict(judge->complete({ChatMessage{"system", kJudgeSystem, {}, ""}, message}, {}, [](const std::string&) {}, cancel).text);
-        } catch (const Cancelled&) {
-            throw;
-        } catch (const std::exception& error) {
-            looked.state = "failed";
-            looked.result = std::string("The model that reads images could not look: ") + error.what();
-            record(looked);
-            continue;
-        }
-        looked.verdict = verdict.verdict;
-        looked.state = verdict.verdict == "no" ? "failed" : "completed";
-        looked.result = (verdict.verdict == "yes" ? "Looks right" : verdict.verdict == "no" ? "Does not match yet" : "Not sure") + (verdict.reason.empty() ? std::string() : ": " + verdict.reason) +
-                        (verdict.missing.empty() ? std::string() : " · Missing: " + verdict.missing);
-        record(looked);
-        if (verdict.verdict == "yes") agreed = true;
-        if (verdict.verdict == "no" && !refused) {
-            refused = true;
-            hand_back = visual_hand_back(verdict);
-            note(session, "visual_no", page + ": " + verdict.reason, looked.id);
-        }
-    }
-    // A yes, with no page refused, checks the remaining requirements by looking.
-    if (agreed && !refused && !turn.checks->unverified.empty()) {
-        turn.checks->looked.insert(turn.checks->looked.end(), turn.checks->unverified.begin(), turn.checks->unverified.end());
-        turn.checks->unverified.clear();
-    }
-    return hand_back;
 }
 
 std::string Agent::language_note(const std::string& path, const Workspace& workspace, Session& session, const CancelToken& cancel) {

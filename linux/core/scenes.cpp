@@ -14,12 +14,12 @@ const std::set<std::string> kRead = {"delegate_readonly", "read_file", "open_fil
                                      "inspect_symbol", "navigate_code", "read_documentation", "read_skill", "git_status", "mcp_read", "mcp_resources"};
 const std::set<std::string> kEdit = {"edit_file", "write_file", "apply_edits"};
 const std::set<std::string> kCommand = {"run_command", "run_shell", "start_job", "poll_job", "stop_job", "start_terminal", "terminal_input", "terminal_status",
-                                        "terminal_stop", "run_workflow", "verify_acceptance", "test_proof"};
-const std::set<std::string> kPage = {"open_preview", "check_page", "visual_check", "desktop_visual", "desktop_observe", "desktop_act"};
+                                        "terminal_stop", "run_workflow"};
+const std::set<std::string> kPage = {"open_preview", "check_page", "desktop_visual", "desktop_observe", "desktop_act"};
 /// The calls whose subject is the project path they worked on (call_subject puts a path before a query).
 const std::set<std::string> kPathTools = {"read_file", "open_file", "read_lines", "list_files", "edit_file", "write_file", "apply_edits", "inspect_symbol", "open_preview", "check_page"};
 /// The calls that start a program: their scene is labelled "Ran …".
-const std::set<std::string> kRuns = {"run_command", "run_shell", "start_job", "start_terminal", "run_workflow", "test_proof"};
+const std::set<std::string> kRuns = {"run_command", "run_shell", "start_job", "start_terminal", "run_workflow"};
 
 std::string plural(size_t n, const char* one, const char* many) { return std::to_string(n) + " " + (n == 1 ? one : many); }
 
@@ -179,8 +179,6 @@ std::string label(const Scene& scene, const std::vector<Activity>& activities) {
         case Kind::Command: {
             if (items.size() > 1) return "Ran " + std::to_string(items.size()) + " commands";
             const Activity& call = *items[0];
-            // The request's acceptance scenarios: what Mason checked, not a program it ran.
-            if (call.tool == "verify_acceptance") return "Checked the request";
             if (!kRuns.count(call.tool)) return clip(replace_all(call.tool, "_", " ") + (call.subject.empty() ? "" : " " + call.subject), 48);
             // Name the program, not the folder it was found in: /usr/bin/python3 -m unittest → python3 -m unittest.
             std::string line = trim(replace_all(command_text(call), "\n", " "));
@@ -293,26 +291,6 @@ std::vector<FileChange> kept_changes(const Session& session) {
         }
     }
     return merged;
-}
-
-}  // namespace mason::scenes
-
-namespace mason::scenes {
-
-std::string checks_line(const Turn& turn, bool running) {
-    if (turn.checks) {
-        const auto& results = turn.checks->results;
-        const size_t ran = static_cast<size_t>(std::count_if(results.begin(), results.end(), [](const DerivedResult& result) { return result.state != "notRun"; }));
-        const size_t passed = static_cast<size_t>(std::count_if(results.begin(), results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
-        std::string line;
-        if (ran == 0) line = plural(results.size(), "check not run", "checks not run") + " · no browser on this computer";
-        else line = std::to_string(passed) + " of " + plural(results.size(), "check passed", "checks passed");
-        if (!turn.checks->looked.empty()) line += " · " + plural(turn.checks->looked.size(), "requirement checked by looking", "requirements checked by looking");
-        return line;
-    }
-    if (turn.planned_checks > 0 && running) return plural(static_cast<size_t>(turn.planned_checks), "check planned", "checks planned") + " · run when the work is done";
-    if (turn.planned_checks > 0) return plural(static_cast<size_t>(turn.planned_checks), "check not run", "checks not run") + " · the request stopped before checking";
-    return "";
 }
 
 }  // namespace mason::scenes

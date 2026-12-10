@@ -5,10 +5,10 @@
 #include "background.hpp"
 #include "experiments.hpp"
 #include "desktop.hpp"
-#include "acceptance.hpp"
 #include "browse.hpp"
 #include "navigation.hpp"
 #include "preview.hpp"
+#include "review.hpp"
 #include "roles.hpp"
 #include "shell.hpp"
 
@@ -381,7 +381,6 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             const Preferences chosen = Preferences::load();
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
-            agent.prove_changes = chosen.prove_changes;
             agent.unattended = true;
         }
         agent.run(*session, prompt, cancel);

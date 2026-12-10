@@ -88,70 +88,43 @@ extension FileChange {
     }
 }
 
-/// The project's files as they were at one moment, kept on disk by content hash, so they can be read back or restored
-/// later (docs/design/test-proof.md, "Putting the change back safely"). A manifest names each file and its SHA-256; the
-/// contents are kept once per project in the profile's snapshots folder. Older snapshots are pruned as new ones are taken.
+/// The project's files as an older version of Mason recorded them on disk by content hash: a manifest names each file
+/// and its SHA-256, and the contents are kept once per project in the profile's snapshots folder. Mason no longer
+/// takes these; it reads them only to put back a change that an older version set aside and never restored.
 public enum StoredSnapshots {
     public struct File: Codable, Equatable, Sendable { public var path: String; public var hash: String }
     public struct Manifest: Codable, Equatable, Sendable {
         public var id: UUID
         public var files: [File]
         public var complete: Bool
-        public func hash(_ path: String) -> String? { files.first { $0.path == path }?.hash }
     }
     public struct Restore: Equatable, Sendable { public var restored: [String] = []; public var conflicts: [String] = [] }
-    /// How many snapshots of one project are kept.
-    public static let keep = 8
 
     /// A short key for a project folder: the first 24 hex digits of its path's SHA-256.
     public static func key(_ root: String) -> String {
-        var hasher = Sha256(); hasher.update(Data(TestFrameworks.trimmed(root).lowercased().utf8))
+        var path = URL(fileURLWithPath: root).standardizedFileURL.path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        var hasher = Sha256(); hasher.update(Data(path.lowercased().utf8))
         return String(hasher.hex().prefix(24))
     }
     static func folder(_ home: URL, _ root: String) -> URL { home.appendingPathComponent("snapshots").appendingPathComponent(key(root)) }
-    static func blob(_ home: URL, _ root: String, _ hash: String) -> URL { folder(home, root).appendingPathComponent("blobs").appendingPathComponent(hash) }
 
     public static func hash(_ data: Data) -> String { var hasher = Sha256(); hasher.update(data); return hasher.hex() }
 
-    /// Reads and records the project (the same files the file tools see). `keeping` names snapshots pruning must not drop.
-    public static func capture(home: URL, workspace: Workspace, keeping: [UUID] = []) throws -> Manifest {
-        let listing = try workspace.files(limit: Snapshot.maxFiles)
-        var files: [File] = []
-        var complete = !listing.truncated, total = 0
-        let blobs = folder(home, workspace.root.path).appendingPathComponent("blobs")
-        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
-        for path in listing.paths {
-            let url = workspace.root.appendingPathComponent(path)
-            guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber else { continue }
-            if size.intValue > Snapshot.maxFileBytes || total + size.intValue > Snapshot.maxTotalBytes { complete = false; continue }
-            guard let data = try? Data(contentsOf: url) else { complete = false; continue }
-            total += data.count
-            let name = hash(data)
-            let target = blobs.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: target.path) { try data.write(to: target, options: .atomic) }
-            files.append(File(path: path, hash: name))
-        }
-        let manifest = Manifest(id: UUID(), files: files, complete: complete)
-        let file = folder(home, workspace.root.path).appendingPathComponent(manifest.id.uuidString + ".json")
-        try JSONEncoder().encode(manifest).write(to: file, options: .atomic)
-        prune(home: home, root: workspace.root.path, keeping: keeping + [manifest.id])
-        return manifest
-    }
-
-    public static func read(home: URL, root: String, id: UUID) -> Manifest? {
+    static func read(home: URL, root: String, id: UUID) -> Manifest? {
         let file = folder(home, root).appendingPathComponent(id.uuidString + ".json")
         return (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Manifest.self, from: $0) }
     }
 
     /// A file's content as a snapshot recorded it, by its hash.
-    public static func content(home: URL, root: String, hash: String) -> Data? {
+    static func content(home: URL, root: String, hash: String) -> Data? {
         guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { return nil }
-        return try? Data(contentsOf: blob(home, root, hash))
+        return try? Data(contentsOf: folder(home, root).appendingPathComponent("blobs").appendingPathComponent(hash))
     }
 
     /// Moves the project from snapshot `from` to snapshot `to`. Only a file still exactly as `from` recorded it is
     /// touched; one that changed since (and is not already as `to` has it) is left alone and reported.
-    public static func restore(home: URL, workspace: Workspace, from: UUID, to: UUID) throws -> Restore {
+    static func restore(home: URL, workspace: Workspace, from: UUID, to: UUID) throws -> Restore {
         let root = workspace.root.path
         guard let a = read(home: home, root: root, id: from), let b = read(home: home, root: root, id: to) else {
             throw MasonError("The workspace snapshot is no longer available.")
@@ -175,25 +148,28 @@ public enum StoredSnapshots {
         return result
     }
 
-    /// Keeps the newest snapshots of a project (and those named), and the contents they still refer to.
-    static func prune(home: URL, root: String, keeping: [UUID]) {
-        let base = folder(home, root)
-        let manager = FileManager.default
-        guard let names = try? manager.contentsOfDirectory(atPath: base.path) else { return }
-        let manifests = names.filter { $0.hasSuffix(".json") }.map { base.appendingPathComponent($0) }
-            .map { ($0, ((try? manager.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date) ?? .distantPast) }
-            .sorted { $0.1 > $1.1 }
-        guard manifests.count > keep else { return }
-        let kept = Set(keeping.map { $0.uuidString + ".json" })
-        var used = Set<String>()
-        for (index, (url, _)) in manifests.enumerated() {
-            if index < keep || kept.contains(url.lastPathComponent) {
-                if let data = try? Data(contentsOf: url), let manifest = try? JSONDecoder().decode(Manifest.self, from: data) { used.formUnion(manifest.files.map(\.hash)) }
-            } else { try? manager.removeItem(at: url) }
+    /// The journal an older version wrote before it put a project's original code back to run its tests on it:
+    /// restoring from `from` to `after` puts the user's change back.
+    struct Swap: Codable { var after: UUID; var from: UUID }
+    static func journal(_ home: URL, _ root: String) -> URL {
+        home.appendingPathComponent("test-proof").appendingPathComponent(key(root) + ".json")
+    }
+
+    /// Puts the user's change back in every project where an older version stopped while the original code was in
+    /// place, then drops the journal. A file that changed since is left alone. Returns the projects it touched.
+    @discardableResult
+    public static func putBackInterrupted(home: URL, workspaces: [String]) -> [String] {
+        var touched: [String] = []
+        for path in Set(workspaces) {
+            guard let workspace = try? Workspace(path: path) else { continue }
+            let journal = journal(home, workspace.root.path)
+            guard FileManager.default.fileExists(atPath: journal.path) else { continue }
+            if let data = try? Data(contentsOf: journal), let swap = try? JSONDecoder().decode(Swap.self, from: data) {
+                _ = try? restore(home: home, workspace: workspace, from: swap.from, to: swap.after)
+            }
+            try? FileManager.default.removeItem(at: journal)
+            touched.append(path)
         }
-        let blobs = base.appendingPathComponent("blobs")
-        for name in (try? manager.contentsOfDirectory(atPath: blobs.path)) ?? [] where !used.contains(name) {
-            try? manager.removeItem(at: blobs.appendingPathComponent(name))
-        }
+        return touched
     }
 }

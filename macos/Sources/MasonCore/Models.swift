@@ -491,8 +491,6 @@ public struct Preferences: Codable {
     public var stepLimit: Int?
     /// The minutes a request may run before it pauses, saved as timeLimitMinutes; absent or 0 is no limit (docs/design/agent-loop.md §8).
     public var timeLimitMinutes: Int?
-    /// Settings › Prove changes with tests: the before-and-after test proof, off unless the user turns it on (agent-loop.md §2).
-    public var proveChangesWithTests: Bool?
 
     static var file: URL { DataHome.url.appendingPathComponent("preferences.json") }
     public static func load() -> Preferences {

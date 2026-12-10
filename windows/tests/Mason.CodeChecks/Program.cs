@@ -36,12 +36,7 @@ if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(P
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==4 && args[0]=="--worker-check"){await ModernHarnessChecks.LiveWorker(args[1],args[2],Path.GetFullPath(args[3]));return;}
 
-if(args.Length==2 && args[0]=="--checkout-controls"){await CheckoutEvaluation.Run(Path.GetFullPath(args[1]),new ScriptedModel());return;}
-if(args.Length==4 && args[0]=="--concurrent-repair"){await ConcurrentRepairEvaluation.Run(args[1],args[2],Path.GetFullPath(args[3]));return;}
-if(args.Length==4 && args[0]=="--double-checkout"){await DoubleCheckoutEvaluation.Run(args[1],args[2],Path.GetFullPath(args[3]));return;}
 if(args.Length==4 && args[0]=="--visual-check"){await VisualEvaluation.Run(args[1],args[2],Path.GetFullPath(args[3]));return;}
-if(args.Length==6 && args[0]=="--model-benchmark"){await ModelBenchmark.Run(args[1],args[2],Path.GetFullPath(args[3]),int.Parse(args[4]),args[5]);return;}
-if(args.Length==7 && args[0]=="--model-scenario"){await ModelBenchmark.Run(args[1],args[2],Path.GetFullPath(args[3]),int.Parse(args[4]),args[5],args[6]);return;}
 
 if (args.Length == 2 && args[0] == "--prepare-ui") { await UiFixture.Prepare(args[1]); return; }
 if (args.Length == 2 && args[0] == "--harness-recovery-checks")
@@ -81,10 +76,6 @@ if(args.Length==2 && args[0]=="--access-tools-checks"){
 if(args.Length==2 && args[0]=="--skills-tools-checks"){
     await SkillsToolsWebChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
-if(args.Length==2 && args[0]=="--test-proof-checks"){
-    Directory.CreateDirectory(args[1]);
-    await TestProofChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
-}
 if(args.Length==2 && args[0]=="--agents-checks"){
     await AgentsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name);Console.WriteLine("PASS "+name);});return;
 }
@@ -98,14 +89,6 @@ if(args.Length==2 && args[0]=="--language-checks"){
 }
 if(args.Length==2 && args[0]=="--gap-feature-checks"){GapFeatureChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==3 && args[0]=="--embedded-llama-check"){await EmbeddedLlamaChecks.Run(Path.GetFullPath(args[1]),Path.GetFullPath(args[2]));return;}
-if (args.Length == 4 && args[0] == "--evaluate-acceptance")
-{
-    await HarnessRecoveryChecks.EvaluateEmptyProject(args[1],args[2],Path.GetFullPath(args[3]),acceptanceTrial:true); return;
-}
-if (args.Length==2 && args[0]=="--acceptance-runner-checks")
-{
-    await HarnessRecoveryChecks.CheckNamedTests(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception(name); Console.WriteLine("PASS "+name);}); return;
-}
 if(args.Length==2&&args[0]=="--snippet-recovery-checks"){await SnippetRecoveryChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2&&args[0]=="--node-path-checks"){await NodePathChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==4&&args[0]=="--evaluate-html"){await HtmlModelEvaluation.Run(args[1],args[2],args[3]);return;}
@@ -413,8 +396,8 @@ try
         var openedOnly = store.New(workspace); openedOnly.Permission = CodePermission.WorkspaceEdits;
         await new CodeEngine(store, new ScriptedModel(Tool("open_file", new { path = "README.md" }), Done("Please review the file.")), (_, _) => Task.FromResult(true), () => { }).Run(openedOnly, "Implement the change and open the README.", default);
         Check(openedOnly.State == "Completed" && !openedOnly.Activities.Any(a => a.Tool == "completion_check") && openedOnly.Turns.Last().Text == "Please review the file." &&
-            CodeCheckWords.ResultFor(openedOnly.Turns.Last(t => t.Role == "user").Acceptance, null, null, openedOnly.State, openedOnly.Detail, false, false, (0, 0, 0)) is var openedCard && !openedCard.Headline.Contains("Works"),
-            "opening a file and answering ends the run; with no check that ran, the card never claims it works");
+            !CodeRunResult.ResultFor(false, false, (0, 0, 0)).Shown,
+            "opening a file and answering ends the run with the answer alone");
         var ask = store.New(workspace); ask.Mode = "ask"; ask.Permission = CodePermission.WorkspaceEdits;
         await new CodeEngine(store, new ScriptedModel(Tool("create_file", new { path = "ask-must-not-write.txt", content = "bad" }), Done("Ask is read-only.")), (_, _) => Task.FromResult(true), () => { }).Run(ask, "Explain the code.", default);
         Check(!File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")) && ask.Activities[0].State == "Denied", "Ask cannot write despite a stored workspace-edit permission");
@@ -523,7 +506,7 @@ try
             CodeActivity Call(string tool,object arguments,string result="",string state="Completed")=>new(){Tool=tool,Arguments=JsonSerializer.Serialize(arguments),Result=result,State=state};
             var testRun=JsonSerializer.Serialize(new{ExitCode=1,Output="PASS auth.test.ts\nFAIL tests/upload.test.ts\n  ✕ returns 429 after the 10th upload (12 ms)\nTests:       1 failed, 41 passed, 42 total\n",Truncated=false});
             var mixed=new[]{Call("read_file",new{path="src/a.ts"}),Call("search_text",new{query="limit"}),Call("read_file",new{path="tests\\a.test.ts"}),
-                Call("edit_file",new{path="./src/a.ts"}),Call("create_file",new{path="src/b.ts"}),Call("run_command",new{command="npm test"},testRun,"Failed"),Call("browser_load",new{url="http://127.0.0.1:5173/"}),Call("suggest_note",new{note="x"})};
+                Call("edit_file",new{path="./src/a.ts"}),Call("create_file",new{path="src/b.ts"}),Call("run_command",new{command="npm test"},testRun,"Failed"),Call("check_page",new{path="index.html"}),Call("suggest_note",new{note="x"})};
             var scenes=CodeScenes.Group(mixed);
             Check(scenes.Select(s=>s.Kind).SequenceEqual(new[]{CodeSceneKind.Read,CodeSceneKind.Edit,CodeSceneKind.Command,CodeSceneKind.Page,CodeSceneKind.Other})&&scenes.Sum(s=>s.Count)==mixed.Length,"each call lands in exactly one scene, grouped by kind in order");
             Check(CodeScenes.Label(scenes[0],mixed)=="Read 2 files, searched 1 time"&&CodeScenes.Label(scenes[1],mixed)=="Edited 2 files"&&CodeScenes.Label(scenes[2],mixed)=="Ran npm test","scene labels count distinct files and name the command");
@@ -575,7 +558,7 @@ try
 
         // Every ending maps to one look, unknown codes fall back, and each way out of a request records its ending.
         Check(CodeRunEnding.Codes.All(c=>CodeRunEnding.Look(c) is {Headline.Length:>0})&&CodeRunEnding.Look("from_the_future")==null&&CodeRunEnding.Look(null)==null&&
-            CodeRunEnding.Codes.Distinct().Count()==12&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
+            CodeRunEnding.Codes.Distinct().Count()==11&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
             "the ending table covers every code, keeps red for breakage only, and has no look for an unknown code");
         Check(new CodeRunEnding(CodeRunEnding.ModelLoop,2).KeptText=="2 files kept"&&new CodeRunEnding(CodeRunEnding.Done,2).KeptText==null&&new CodeRunEnding(CodeRunEnding.Stopped,0).KeptText==null&&
             CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable).Contains("/models")&&!CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable,terminal:false).Contains('/'),
@@ -611,12 +594,10 @@ try
     await HarnessRecoveryChecks.Run(root, Check);
     await AgentRunChecks.Run(root, Check);
     await LiveRunChecks.Run(root, Check);
-    CheckWordsChecks.Run(Check);
     ThreadFirstChecks.Run(root, Check);
     await AsksChecks.Run(root, Check);
     await StepOutChecks.Run(root, Check);
     FileMentionChecks.Run(Check);
-    await TestProofChecks.Run(root, Check);
     ModelAbilityChecks.Run(root, Check);
     ModelsPageChecks.Run(root, Check);
     await EngineBuildChecks.Run(root, Check);
@@ -625,7 +606,6 @@ try
     await CliCommandChecks.Run(root, Check);
     await AgentsChecks.Run(root, Check);
     await ModelCatalogChecks.Run(root, Check);
-    if (OperatingSystem.IsWindows()) await HarnessRecoveryChecks.CheckNamedTests(root,Check);
     await CodingCompactionChecks.Run(root, workspace, Check);
     await CodingPanelChecks.Run(root, workspace, Check);
     await CodingShellChecks.Run(root, workspace, Check);
@@ -690,10 +670,8 @@ sealed class GrowingModel(Func<CodeAction> step, int times) : ICodeModel
     public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation) =>
         Task.FromResult(calls++ < times ? step() : new CodeAction("Watched.", null, default));
 }
-sealed class ScriptedModel(params CodeAction[] actions) : ICodeModel, ICodeAcceptancePlanner
+sealed class ScriptedModel(params CodeAction[] actions) : ICodeModel
 {
-    public Task<List<AcceptanceCheck>> PlanAcceptance(string request, string[] units, CodeFiles files, CancellationToken ct) =>
-        Task.FromResult<List<AcceptanceCheck>>(request == "Document cursor pagination." ? [new(1, "Cursor pagination documented", "document_text", "README.md", "", "Cursor pagination")] : []);
     int index;
     public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation)
     {

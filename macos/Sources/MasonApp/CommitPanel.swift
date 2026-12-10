@@ -196,11 +196,11 @@ struct CommitPanel: View {
 
     func makeCommit() {
         guard let workspace, let revision, !busy else { return }
-        let target = base.trimmingCharacters(in: .whitespaces), name = title, picked = chosen, receipt = session.passedReceipt, home = model.dataHome
+        let target = base.trimmingCharacters(in: .whitespaces), name = title, picked = chosen, home = model.dataHome
         busy = true; said = ""
         Task {
             do {
-                draft = try await Delivery.draft(workspace, base: target, pinned: revision, title: name, selected: picked, receipt: receipt, home: home)
+                draft = try await Delivery.draft(workspace, base: target, pinned: revision, title: name, selected: picked, home: home)
                 said = "Made the commit onto \(target). Publish it when you're ready."
                 feedback = []; feedbackRequest = nil
             } catch {

@@ -25,7 +25,7 @@ public static class CodeSteps
 
     /// <summary>The rows for the calls <paramref name="start"/> up to <paramref name="end"/>: one per scene, consecutive
     /// reads as one row, in the order they happened.</summary>
-    public static IReadOnlyList<CodeStep> For(CodeSession session, int start, int end, IReadOnlyList<CodePageResult>? pages = null)
+    public static IReadOnlyList<CodeStep> For(CodeSession session, int start, int end)
     {
         var all = session.Activities;
         end = Math.Min(end, all.Count); start = Math.Clamp(start, 0, end);
@@ -90,12 +90,9 @@ public static class CodeSteps
                 case CodeSceneKind.Page:
                 {
                     var urls = calls.Select(a => CodeScenes.Argument(a, "page") ?? CodeScenes.Argument(a, "url") ?? CodeScenes.PathOf(a)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                    int clicks = pages?.Sum(p => p.Clicks) ?? 0;
-                    if (clicks == 0) clicks = calls.Count(a => a.Tool == "browser_click");
-                    int errors = calls.Count(CodeScenes.Failed) + (pages?.Count(p => !p.Passed) ?? 0);
+                    int errors = calls.Count(CodeScenes.Failed);
                     var parts = new List<string>();
-                    if (urls.Length > 0) parts.Add(Count(Math.Max(urls.Length, pages?.Count ?? 0), "page", "pages"));
-                    if (clicks > 0) parts.Add(Count(clicks, "click", "clicks") + " tried");
+                    if (urls.Length > 0) parts.Add(Count(urls.Length, "page", "pages"));
                     if (!running) parts.Add(errors == 0 ? "no errors" : Count(errors, "error", "errors"));
                     rows.Add(new(scene, CodeStepKind.Browser, "Checked in a browser", null, string.Join(" · ", parts), 0, 0, errors > 0, running, urls));
                     break;

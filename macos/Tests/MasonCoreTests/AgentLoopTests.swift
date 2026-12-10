@@ -33,11 +33,11 @@ final class AgentLoopTests: XCTestCase {
 
     // MARK: §1 finishing
 
-    func testAFailedCommandIsInformationAndNoChecksArePlannedUnasked() async throws {
+    func testAFailedCommandIsInformationAndNoModelCallComesBeforeTheRequest() async throws {
         var (autoStore, auto) = try newSession(.auto)
         let answering = ScriptedModel([ModelReply(text: "It is a parser.")])
         await Agent(store: autoStore, model: answering, approve: { _ in true }, emit: { _ in }).run(&auto, request: "What is this project?")
-        XCTAssertEqual(answering.seen.count, 1, "no model call plans acceptance checks before the request")
+        XCTAssertEqual(answering.seen.count, 1, "the request is the first model call")
         XCTAssertEqual(auto.ending?.code, "done", "a question gets an answer in every mode")
         var (store, session) = try newSession()
         let model = ScriptedModel([call("run_shell", ["command": "exit 3"]), ModelReply(text: "The command fails; nothing else to do.")])
@@ -47,17 +47,11 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertTrue(model.seen[1].last!.content.hasPrefix("exit 3"), model.seen[1].last!.content)
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(session.turns.last?.answer, "The command fails; nothing else to do.")
-        let workspace = try Workspace(path: folder.path)
-        XCTAssertFalse(Agent.wantsAcceptance("Make the button blue", workspace: workspace))
-        XCTAssertTrue(Agent.wantsAcceptance("Make the button blue and run acceptance checks", workspace: workspace))
-        try write("mason.acceptance.json", "{}")
-        XCTAssertTrue(Agent.wantsAcceptance("Make the button blue", workspace: workspace), "the project defines them")
     }
 
     // MARK: §2 after the model is done
 
-    func testProveChangesWithTestsIsOffByDefaultAndChecksHandBackAtMostOnce() async throws {
-        XCTAssertEqual(Agent.proveSettingTitle, "Prove changes with tests")
+    func testFindingsHandTheWorkBackAtMostOnce() async throws {
         // Two findings in a row: only the first hands the work back; the second answer is final.
         var (store, session) = try newSession()
         let model = ScriptedModel([call("write_file", ["path": "a.txt", "content": "one"]), ModelReply(text: "Done."),
@@ -66,40 +60,9 @@ final class AgentLoopTests: XCTestCase {
         agent.reviewer = ScriptedModel([ModelReply(text: #"{"comments": [{"path": "a.txt", "line": 1, "quote": "one", "note": "Should say two."}]}"#)])
         await agent.run(&session, request: "Write a.txt")
         let handed = session.messages.filter { $0.role == "user" && $0.content.hasPrefix("Mason checked your work") }
-        XCTAssertLessThanOrEqual(handed.count, 1, "all checks together hand back at most once")
-        XCTAssertFalse(session.activities.contains { $0.tool == "test_proof" }, "the test proof is off unless the user turns it on")
+        XCTAssertLessThanOrEqual(handed.count, 1, "the findings together hand back at most once")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertTrue(Agent.handBack(["x"]).hasSuffix("Fix what is real, then answer again."))
-        XCTAssertTrue(Agent.isTestCommand("swift test --filter X") && Agent.isTestCommand("npm test") && Agent.isTestCommand("python -m pytest -q"))
-        XCTAssertFalse(Agent.isTestCommand("ls tests"))
-    }
-
-    func testTheBeforeRunIsInATemporaryWorktreeAndTheUsersFilesAreUntouched() async throws {
-        let workspace = try Workspace(path: folder.path)
-        let unittest = try XCTUnwrap(TestFrameworks.catalog.first { $0.key == "unittest" })
-        try XCTSkipIf(TestFrameworks.findProgram(unittest, folder: workspace.root.path) == nil, "no Python on this computer")
-        try write("calc.py", "def total(xs):\n    return sum(xs) - 1\n")
-        try write("test_calc.py", "import unittest\nfrom calc import total\n\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(total([1]), 0)\n")
-        let made = try await Shell.run("git init -q && git add -A && git -c user.name=t -c user.email=t@t.invalid commit -qm start", in: workspace, sandboxed: false)
-        try XCTSkipIf(made.exitCode != 0, "git is not available")
-        let start = try StoredSnapshots.capture(home: home, workspace: workspace)
-        try write("calc.py", "def total(xs):\n    return sum(xs)\n")
-        try write("test_calc.py", "import unittest\nfrom calc import total\n\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n")
-        let folders = Folders()
-        var context = TestProofContext(workspace: workspace, home: home, startSnapshot: start.id) { line, folder, limit in
-            folders.add(folder)
-            // While the before run goes on, the user's own file still holds the change.
-            if folder.contains("/before") { folders.userFile = try? workspace.read("calc.py") }
-            let r = try await Shell.run(line, in: workspace, sandboxed: false, timeout: limit, folder: URL(fileURLWithPath: folder))
-            return TestCommandResult(exitCode: Int(r.exitCode), output: r.output, timedOut: r.timedOut, truncated: r.truncated)
-        }
-        context.git = { arguments in try await Experiments.git(workspace, arguments, identity: false) }
-        let proof = try await TestProof.prove(context)
-        XCTAssertTrue(proof?.tests.contains { $0.id.hasSuffix("test_total") && $0.verdict == TestVerdicts.proven } == true, "\(String(describing: proof))")
-        XCTAssertTrue(folders.list.contains { $0.contains(".mason-sandbox/test-proof-") && $0.hasSuffix("/before") }, "\(folders.list)")
-        XCTAssertEqual(folders.userFile, "def total(xs):\n    return sum(xs)\n", "the before run never puts the old code in the user's files")
-        let trees = try await Experiments.git(workspace, ["worktree", "list"], identity: false)
-        XCTAssertEqual(trees.split(separator: "\n").count, 1, "the temporary worktree is gone: \(trees)")
     }
 
     // MARK: §3 a system message that doesn't change
@@ -356,13 +319,4 @@ final class AgentLoopTests: XCTestCase {
         XCTAssertTrue(session.turns.last?.answer.hasSuffix(Agent.cutShortNote) == true, session.turns.last?.answer ?? "")
         XCTAssertEqual(try Workspace(path: folder.path).read("a.txt"), "1", "the work is kept")
     }
-}
-
-/// The folders test commands ran in, safe to fill from the proof's task.
-final class Folders: @unchecked Sendable {
-    private let lock = NSLock()
-    private var items: [String] = []
-    var userFile: String?
-    func add(_ folder: String) { lock.lock(); items.append(folder); lock.unlock() }
-    var list: [String] { lock.lock(); defer { lock.unlock() }; return items }
 }

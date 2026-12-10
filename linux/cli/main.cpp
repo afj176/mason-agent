@@ -16,12 +16,11 @@
 #include "notes.hpp"
 #include "language.hpp"
 #include "agent.hpp"
-#include "derived.hpp"
-#include "check_words.hpp"
+#include "changes_card.hpp"
 #include "keep.hpp"
 #include "downloads.hpp"
 #include "transfer.hpp"
-#include "acceptance.hpp"
+#include "review.hpp"
 #include "planning.hpp"
 #include "schedules.hpp"
 #include "script.hpp"
@@ -794,7 +793,6 @@ private:
         const Preferences chosen = Preferences::load();
         agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
         agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
-        agent.prove_changes = chosen.prove_changes;                                 // /prove
         std::thread worker([&] {
             agent.run(session_, input, cancel);
             std::lock_guard<std::mutex> guard(feed.lock);
@@ -955,16 +953,9 @@ private:
         if (seconds < 90) std::snprintf(elapsed, sizeof elapsed, "%ds", static_cast<int>(seconds));
         else std::snprintf(elapsed, sizeof elapsed, "%.1f min", seconds / 60);
         if (turn) {
-            // The checks in the same sentences as the app's card (docs/design/run-screen.md): the headline, then one line
-            // per check with its mark, the how-line beneath, and Expected / Saw for a failure.
-            std::string judge;
-            for (size_t i = turn->first_activity; i < session_.activities.size(); i++) {
-                if (session_.activities[i].tool == "visual_check" && session_.activities[i].verdict == "yes") judge = session_.activities[i].judge;
-            }
-            (void)judge;
-            // The result card (docs/design/thread-first.md §4): the same headline and count line as the app, then the rows.
+            // The changes card (docs/design/thread-first.md §4): the same headline and files figure as the app.
             std::vector<Activity> steps(session_.activities.begin() + static_cast<std::ptrdiff_t>(std::min(turn->first_activity, session_.activities.size())), session_.activities.end());
-            check_words::RunFacts facts;
+            changes_card::RunFacts facts;
             for (const keep::File& file : keep::files_of(session_, store_.home(), turn->id)) {
                 facts.files++;
                 facts.added += file.added;
@@ -977,35 +968,16 @@ private:
             facts.mode = keep::key(keep::mode_of(session_, store_.home()));
             facts.ask_only = session_.ask_only || session_.permission == Permission::ReadOnly;
             // Nothing for a run that changed no files (docs/design/asks.md §5).
-            if (const std::optional<check_words::Result> card = check_words::result(*turn, steps, facts)) {
-                const std::string tone = card->outcome == check_words::Outcome::Failed ? term::red : term::green;
+            if (const std::optional<changes_card::Card> card = changes_card::build(*turn, steps, facts)) {
                 bool first = true;
-                for (const std::string& line : split(check_words::result_text(*card), '\n')) {
-                    if (first) term::line("  " + paint(tone, line));
-                    else if (starts_with(line, "      ")) term::line("  " + paint(term::dim, line));
-                    else if (starts_with(line, "  ✓ ")) term::line("  " + paint(term::green, line.substr(0, 5)) + line.substr(5));
-                    else if (starts_with(line, "  ✗ ")) term::line("  " + paint(term::red, line.substr(0, 5)) + line.substr(5));
-                    else term::line(line.empty() ? std::string() : "  " + line);
+                for (const std::string& line : split(changes_card::text(*card), '\n')) {
+                    term::line("  " + (first ? paint(term::green, line) : line));
                     first = false;
                 }
-                if (card->outcome == check_words::Outcome::Ready) term::line(paint(term::dim, "  /changes keep all · /changes undo <file> · /changes to list them"));
-                else if (card->outcome == check_words::Outcome::Kept) term::line(paint(term::dim, "  /changes undo run puts the run back"));
+                if (card->outcome == changes_card::Outcome::Ready) term::line(paint(term::dim, "  /changes keep all · /changes undo <file> · /changes to list them"));
+                else if (card->outcome == changes_card::Outcome::Kept) term::line(paint(term::dim, "  /changes undo run puts the run back"));
                 term::line();
             }
-        }
-        if (turn && turn->verification) {
-            // What Mason found when it ran the project's verify workflow itself.
-            const Verification& receipt = *turn->verification;
-            const bool good = receipt.verdict == "passed" || receipt.verdict == "fixed";
-            const bool quiet = receipt.verdict == "notRun" || receipt.verdict == "failingBefore";
-            term::line("  " + paint(good ? term::green : quiet ? term::yellow : term::red, std::string(good ? "✓ " : quiet ? "· " : "✗ ") + "Verified by Mason: " + receipt.summary()) +
-                       (receipt.repairs > 0 ? paint(term::dim, "  ·  after " + std::to_string(receipt.repairs) + (receipt.repairs == 1 ? " repair" : " repairs")) : ""));
-            if (!good) {
-                const std::vector<std::string> lines = split(receipt.output, '\n', false);
-                const size_t shown = receipt.verdict == "notRun" ? 2 : 6;
-                for (size_t i = lines.size() > shown ? lines.size() - shown : 0; i < lines.size(); i++) term::line(paint(term::dim, "    │ " + term::clip(lines[i], term::width() - 8)));
-            }
-            term::line();
         }
         // A repeat Mason skipped is not a step the model took, nor a failed one: it is counted on its own.
         const size_t skipped = static_cast<size_t>(std::count_if(session_.activities.begin() + static_cast<std::ptrdiff_t>(std::min(first_activity, session_.activities.size())), session_.activities.end(),
@@ -1310,18 +1282,6 @@ private:
                        paint(term::dim, "  ·  time waiting for you never counts · /timelimit MINUTES|off"));
             return true;
         }
-        if (name == "/prove") {
-            Preferences preferences = Preferences::load();
-            const std::string word = to_lower(trim(rest));
-            if (word == "on" || word == "off") {
-                preferences.prove_changes = word == "on";
-                preferences.save();
-            } else if (!word.empty()) {
-                throw Error("Use /prove on or /prove off.");
-            }
-            term::line(std::string("  ") + Agent::kProveLabel + ": " + (preferences.prove_changes ? "on" : "off") + paint(term::dim, "  ·  tests run before and after a change, the before in a temporary Git worktree"));
-            return true;
-        }
         if (name == "/theme") { theme_command(rest); return true; }
         if (name == "/diff") { diff(rest); return true; }
         if (name == "/files" || name == "/file") { files_command(rest); return true; }
@@ -1471,7 +1431,7 @@ private:
             return true;
         }
         if (name == "/deliver") {
-            const delivery::Said said = delivery::command(rest, workspace_, store_.home(), derived::passed_receipt(session_));
+            const delivery::Said said = delivery::command(rest, workspace_, store_.home());
             for (const std::string& line : split(said.text, '\n')) term::line("  " + line);
             if (!said.request.empty()) send(said.request);
             return true;
@@ -1493,13 +1453,6 @@ private:
                 : milestones::command(rest, workspace_, session_, store_.home());
             for (const std::string& line : split(said, '\n')) term::line("  " + line);
             store_.save(session_);
-            return true;
-        }
-        if (name == "/accept" || name == "/acceptance") {
-            const std::vector<AcceptanceResult> results = busy<std::vector<AcceptanceResult>>("Running the acceptance scenarios", [&](const auto& progress, const CancelToken& cancel) {
-                return acceptance::run(workspace_, acceptance::read(workspace_), progress, cancel);
-            });
-            for (const std::string& line : split(acceptance::receipt(results), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/review") {
@@ -1632,7 +1585,6 @@ private:
             {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
             {"/steps [1-500]", "Show or set the step limit for one request (200 unless you choose)"},
             {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
-            {"/prove on|off", "Prove changes with tests: run the tests before and after a change (off unless you choose)"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
             {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},
             {"/agent [name|none]", "List your custom agents, or use one for this session"},
@@ -1670,7 +1622,6 @@ private:
             {"/deliver", "Build one commit from the hunks you choose and open a draft pull request; bring CI results back (see /deliver help)"},
             {"/experiment", "Try something in a copy of the project in its own worktree, then apply the hunks you want (see /experiment help)"},
             {"/review changes", "Have the model read what this session changed and pin what it finds as comments"},
-            {"/accept", "Run the scenarios in mason.acceptance.json in a real browser, at phone and desktop widths"},
             {"/rewind [NUMBER] [files|conversation|both]", "Go back to before one of your messages (also Esc Esc, then Enter); the message comes back to change and send"},
             {"/fork NUMBER [files]", "A new session from before an earlier request; \"files\" also puts the project back"},
             {"/export FILE [sanitized] · /import FILE", "Save this session as a file, or add an exported one to this project"},

@@ -49,8 +49,8 @@ json files_json(const std::vector<ChangedFile>& files) {
 
 json to_json(const TaskStatus& status, const std::vector<ChangedFile>& files) {
     json value = {{"state", status.state}, {"detail", status.detail}, {"pid", status.pid}, {"started", static_cast<long long>(status.started)}, {"session", status.session},
-                  {"step", status.step}, {"caught", status.caught}, {"checksPassed", status.checks_passed}, {"checksTotal", status.checks_total},
-                  {"ending", status.ending}, {"verdict", status.verdict}, {"files", files_json(files)}};
+                  {"step", status.step}, {"caught", status.caught},
+                  {"ending", status.ending}, {"files", files_json(files)}};
     if (status.approval) value["approval"] = {{"id", status.approval->id}, {"tool", status.approval->tool}, {"title", status.approval->title}, {"detail", status.approval->detail}, {"subject", status.approval->subject}, {"choices", status.approval->choices}};
     return value;
 }
@@ -316,10 +316,7 @@ TaskStatus status(const std::string& id, const fs::path& home) {
     found.session = value->value("session", "");
     found.step = value->value("step", 0);
     found.caught = value->value("caught", 0);
-    found.checks_passed = value->value("checksPassed", 0);
-    found.checks_total = value->value("checksTotal", 0);
     found.ending = value->value("ending", "");
-    found.verdict = value->value("verdict", "");
     if (value->contains("files")) found.files = files_from((*value)["files"]);
     if (value->contains("approval") && (*value)["approval"].is_object()) {
         const json& approval = (*value)["approval"];
@@ -570,11 +567,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                     [&](const AgentEvent& event) {
                         if (event.kind == AgentEvent::Kind::ActivityStarted) change([](TaskStatus& status) { status.step++; });
                         if (event.kind == AgentEvent::Kind::Caught || event.kind == AgentEvent::Kind::Progress) {
-                            change([&](TaskStatus& status) {
-                                status.caught = event.progress.caught;
-                                status.checks_passed = event.progress.checks_passed;
-                                status.checks_total = event.progress.checked ? event.progress.checks_total : 0;
-                            });
+                            change([&](TaskStatus& status) { status.caught = event.progress.caught; });
                         }
                         if (event.kind != AgentEvent::Kind::ActivityFinished) return;
                         log("tool.result", {{"tool", event.activity.tool}, {"subject", event.activity.subject}, {"state", event.activity.state},
@@ -584,16 +577,11 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
             const Preferences chosen = Preferences::load();
             agent.action_limit = Agent::step_limit(chosen.step_limit);
             agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
-            agent.prove_changes = chosen.prove_changes;
             agent.unattended = true;
         }
         agent.run(session, spec->prompt, cancelling);
         const bool stopped = cancelling->load();
         const std::string state = stopped ? kStopped : session.state == "Completed" ? kDone : session.state == "Failed" ? kFailed : kStopped;
-        std::string verdict;
-        for (const Activity& activity : session.activities) {
-            if (activity.tool == "visual_check" && !activity.verdict.empty()) verdict = activity.verdict;
-        }
         try {
             if (spec->isolated()) files = changed_files(*spec);
             else if (!session.turns.empty()) {
@@ -609,12 +597,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
             status.detail = session.detail;
             status.approval.reset();
             status.ending = session.ending ? session.ending->code : "";
-            status.verdict = verdict;
             status.caught = static_cast<int>(session.turns.empty() ? 0 : session.turns.back().caught.size());
-            if (!session.turns.empty() && session.turns.back().checks) {
-                status.checks_total = static_cast<int>(session.turns.back().checks->results.size());
-                status.checks_passed = static_cast<int>(std::count_if(session.turns.back().checks->results.begin(), session.turns.back().checks->results.end(), [](const DerivedResult& result) { return result.state == "passed"; }));
-            }
         });
         log("task.finished", {{"state", state}, {"detail", session.detail}, {"answer", session.turns.empty() ? "" : session.turns.back().answer}});
         code = state == kDone ? 0 : 2;
@@ -636,7 +619,6 @@ std::string progress_words(const TaskStatus& status) {
     std::vector<std::string> parts;
     if (status.step > 0) parts.push_back("step " + std::to_string(status.step));
     parts.push_back("Mason caught " + std::to_string(status.caught));
-    if (status.checks_total > 0) parts.push_back(std::to_string(status.checks_passed) + " of " + std::to_string(status.checks_total) + " checks pass");
     return join(parts, " · ");
 }
 
@@ -651,8 +633,6 @@ std::string state_line(const BackgroundTask&, const TaskStatus& status) {
 std::string done_line(const BackgroundTask& task, const TaskStatus& status) {
     std::string line = task.isolated() ? "In worktree " + task.branch : "In the project folder";
     line += " · Mason caught " + std::to_string(status.caught);
-    if (status.checks_total > 0) line += " · " + std::to_string(status.checks_passed) + " of " + std::to_string(status.checks_total) + " checks pass";
-    if (!status.verdict.empty()) line += " · Visual check: " + status.verdict;
     return line;
 }
 

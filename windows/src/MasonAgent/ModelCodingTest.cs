@@ -5,15 +5,18 @@ namespace Mason;
 
 /// <summary>
 /// Mason's coding test (shared/model-test, the same on every platform): a tiny chores page with three bugs and a
-/// one-paragraph request. Mason copies it to a temp folder, sends the request as a normal Build request in Auto with
-/// the normal agent loop, then runs the four scenarios of the fixture's mason.acceptance.json in a real browser. The
-/// score is Mason's own checks, not the model's opinion, and goes into model-records.json at models[key].jobs.test.
+/// one-paragraph request. Mason copies the project, without the scenarios that score it, to a temp folder, sends the
+/// request as a normal Build request in Auto with the normal agent loop, then scores the page against the fixture's four
+/// scenarios in a real browser. The score is that measurement, not the model's opinion, and goes into
+/// model-records.json at models[key].jobs.test.
 /// </summary>
 public static class ModelCodingTest
 {
     public const int Scenarios = 4;
-    /// <summary>The fixture's files, embedded from shared/model-test (README.md is not part of the copy).</summary>
-    public static readonly string[] Files = ["index.html", "app.js", "style.css", "mason.acceptance.json", "request.txt"];
+    /// <summary>The project the model works on, embedded from shared/model-test.</summary>
+    public static readonly string[] Files = ["index.html", "app.js", "style.css", "request.txt"];
+    /// <summary>The fixture's scenarios. They stay embedded and are never copied into the project.</summary>
+    const string ScenariosFile = "mason.acceptance.json";
     /// <summary>A test that has not finished by then is stopped and scored as it stands.</summary>
     public static readonly TimeSpan Limit = TimeSpan.FromMinutes(20);
 
@@ -34,26 +37,8 @@ public static class ModelCodingTest
         return folder;
     }
 
-    /// <summary>The fixture's four scenarios as browser checks, read from the embedded copy so an edit the model made to
-    /// the project's mason.acceptance.json can't change its own score.</summary>
-    public static CodeAcceptancePlan Plan(CodeWorkspace scope)
-    {
-        var contract = BrowserContract.Parse(scope, Read(BrowserContract.Filename));
-        return new CodeAcceptancePlan
-        {
-            Request = Request, Units = contract.Scenarios.Select(s => s.Requirement).ToArray(),
-            Checks = contract.Scenarios.Select((s, i) => new AcceptanceCheck(i + 1, s.Requirement, "browser_flow", s.Page, s.Id, "All scenario assertions pass") { Steps = s.Steps, FromContract = true }).ToList()
-        };
-    }
-
-    /// <summary>Runs the four scenarios against the folder; returns how many pass.</summary>
-    public static async Task<int> Verify(string folder, CancellationToken ct)
-    {
-        var scope = new CodeWorkspace(folder);
-        var plan = Plan(scope);
-        await CodeAcceptance.Verify(plan, scope, CodePermission.Auto, ct, browserApproved: true);
-        return plan.Results.Count(r => r.Passed);
-    }
+    /// <summary>Scores the folder against the fixture's scenarios; returns how many hold.</summary>
+    public static Task<int> Verify(string folder, CancellationToken ct) => ModelTestScorer.Passing(folder, ModelTestScorer.Parse(Read(ScenariosFile)), ct);
 
     /// <summary>The score of one run: finished when every scenario passes after a run that ended on its own; tool calls
     /// right and wrong (the model's own calls) and fixed (calls Mason repaired: malformed replies, recovered calls,
@@ -101,7 +86,7 @@ public static class ModelCodingTest
                 catch (Exception e) when (e is not OperationCanceledException) { session.Detail = e.Message; }
                 clock.Stop();
                 ct.ThrowIfCancellationRequested();
-                progress?.Invoke("Running the four checks in a browser");
+                progress?.Invoke("Scoring the page in a browser");
                 int passing = await Verify(folder, ct);
                 result = Score(session, 0, clock.Elapsed, passing, timedOut, DateTimeOffset.UtcNow);
             }

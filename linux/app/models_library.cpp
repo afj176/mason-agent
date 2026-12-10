@@ -399,7 +399,7 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
         const bool tools = declared.tool_calls.value_or(false);
         item(tools, "Tool calls", std::string(tools ? "declared" : "not declared") + (right + wrong > 0 ? " · " + std::to_string(right) + " right, " + std::to_string(wrong) + " wrong in your runs" : " · not used yet"));
         const bool images = declared.reads_images();
-        item(images, "Reads pictures", std::string(images ? "declared" : "not declared") + (images ? (record && record->visual.looks > 0 ? " · looked at " + std::to_string(record->visual.looks) + " pages" : " · not used yet") : ""));
+        item(images, "Reads pictures", images ? "declared" : "not declared");
         const bool thinks = declared.reasons || !declared.reasoning.empty();
         item(thinks, "Thinking", thinks ? "declared" : "not declared");
         panel->append(*list);

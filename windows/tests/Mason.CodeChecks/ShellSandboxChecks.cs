@@ -18,7 +18,7 @@ static class ShellSandboxChecks
         var bash = CodeShells.Find(CodeShellKind.GitBash);
         string? Resolve(string name) { try { return CodeCommand.ResolveExecutable(name, root); } catch (Exception e) when (e is FileNotFoundException or InvalidOperationException or ArgumentException or UnauthorizedAccessException) { return null; } }
         var python = Resolve("python.exe"); var node = Resolve("node.exe");
-        var pwsh = Resolve("pwsh.exe") ?? new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles) }.Select(p => Path.Combine(p, "PowerShell", "7", "pwsh.exe")).FirstOrDefault(File.Exists);
+        var pwsh = CodeShells.PowerShell7();
         static string Js(string s) => System.Text.Json.JsonSerializer.Serialize(s);
         var shells = new List<Shell>
         {

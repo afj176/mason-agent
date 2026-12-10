@@ -213,8 +213,6 @@ struct Preferences {
     int step_limit = 0;
     /// The time limit for one request in minutes (docs/design/agent-loop.md §8); 0, the default, is none.
     int time_limit_minutes = 0;
-    /// "Prove changes with tests" (docs/design/agent-loop.md §2), off by default.
-    bool prove_changes = false;
     static Preferences load();
     void save() const;
 };

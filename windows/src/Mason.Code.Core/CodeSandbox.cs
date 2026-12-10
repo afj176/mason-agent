@@ -492,12 +492,20 @@ public sealed partial class CodeSandbox : IDisposable
         var path=new System.Text.StringBuilder(1024);
         if(!GetAppContainerNamedObjectPath(token,IntPtr.Zero,1024,path,out _))throw new Win32Exception();
         var name=path.ToString();if(!name.StartsWith('\\'))name=$"\\Sessions\\{System.Diagnostics.Process.GetCurrentProcess().SessionId}\\"+name;
+        // Windows keeps the container's local RPC endpoints in the "RPC Control" folder below it. That folder exists before
+        // Mason adds the write SID above it, so it never inherits the entry and a write-restricted command could create no
+        // endpoint there: COM on a single-threaded apartment then fails, which is how PowerShell 7 starts.
+        var rpc=GrantObjectDirectory(name+@"\RPC Control",optional:true);if(rpc!=IntPtr.Zero)CloseHandle(rpc);
+        ObjectDirectory=GrantObjectDirectory(name,optional:false);ObjectDirectoryName=name;
+    }
+    IntPtr GrantObjectDirectory(string name,bool optional)
+    {
         var nameMemory=Marshal.StringToHGlobalUni(name);var unicode=new UnicodeString { Length=(ushort)(name.Length*2),MaximumLength=(ushort)((name.Length+1)*2),Buffer=nameMemory };
         var unicodeMemory=Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());IntPtr handle=IntPtr.Zero;
         try
         {
             Marshal.StructureToPtr(unicode,unicodeMemory,false);var attributes=new ObjectAttributes { Length=Marshal.SizeOf<ObjectAttributes>(),Name=unicodeMemory,Attributes=64 };
-            int status=NtOpenDirectoryObject(out handle,0x0006000f,ref attributes);if(status<0)throw new Win32Exception((int)RtlNtStatusToDosError(status),"Cannot secure private sandbox object namespace: "+name);
+            int status=NtOpenDirectoryObject(out handle,0x0006000f,ref attributes);if(status<0&&optional)return IntPtr.Zero;if(status<0)throw new Win32Exception((int)RtlNtStatusToDosError(status),"Cannot secure private sandbox object namespace: "+name);
             uint error=GetSecurityInfo(handle,6,4,out _,out _,out var dacl,out _,out var descriptor);if(error!=0)throw new Win32Exception((int)error);
             try
             {
@@ -520,7 +528,7 @@ public sealed partial class CodeSandbox : IDisposable
         }
         catch { if(handle!=IntPtr.Zero)CloseHandle(handle);throw; }
         finally { Marshal.FreeHGlobal(unicodeMemory);Marshal.FreeHGlobal(nameMemory); }
-        ObjectDirectory=handle;ObjectDirectoryName=name;
+        return handle;
     }
     /// <summary>After the command: undoes protected paths it created (§3) and gives back grants to project files it was
     /// refused (moved in with their own ACL). Returns a note for the command's output, or null.</summary>

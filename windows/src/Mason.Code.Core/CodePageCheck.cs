@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace Mason.Code;
 
-/// <summary>check_page: loads one of the project's HTML pages in the isolated Edge used for acceptance checks, carries out
+/// <summary>check_page: loads one of the project's HTML pages in an isolated Edge, carries out
 /// the model's steps in order and reports what happened in plain text, the same report macOS and Linux give.</summary>
 public static class CodePageCheck
 {
@@ -102,7 +102,7 @@ public static class CodePageCheck
         string title = "", text = "", canvas = "";
         string[] controls = [];
         bool canvasMeasured = false;
-        await CodeBrowserVerification.Interact(scope, relative, async (page, token) =>
+        await CodeIsolatedBrowser.Interact(scope, relative, async (page, token) =>
         {
             foreach (var step in steps)
             {
@@ -138,7 +138,7 @@ public static class CodePageCheck
     {
         // Give requestAnimationFrame loops time to draw, then count the colours each visible canvas shows.
         await page.WaitForTimeoutAsync(1500);
-        try { return (true, CodeBrowserVerification.CanvasVerdict(await page.EvaluateAsync<string>(CodeBrowserVerification.CanvasSample), 1280)); }
+        try { return (true, CodeIsolatedBrowser.CanvasVerdict(await page.EvaluateAsync<string>(CodeIsolatedBrowser.CanvasSample), 1280)); }
         catch (InvalidDataException e) { return (false, e.Message); }
     }
 

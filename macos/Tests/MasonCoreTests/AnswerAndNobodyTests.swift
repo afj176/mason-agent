@@ -38,7 +38,6 @@ final class AnswerAndNobodyTests: XCTestCase {
             ModelReply(text: "I assumed blue and used it."),
         ])
         let agent = Agent(store: store, model: model, approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         agent.unattended = true
         await agent.run(&run, request: "Pick a colour.")
         let asked = try XCTUnwrap(run.activities.first { $0.tool == "ask_user" })
@@ -56,7 +55,6 @@ final class AnswerAndNobodyTests: XCTestCase {
             ModelReply(text: "I stayed in Plan and described the edit."),
         ])
         let agent = Agent(store: store, model: model, approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         agent.unattended = true
         await agent.run(&run, request: "Fix the README.")
         XCTAssertEqual(run.activities.first { $0.tool == "request_access" }?.result, Asks.nobodyToAsk)
@@ -67,7 +65,6 @@ final class AnswerAndNobodyTests: XCTestCase {
     func testAWatchedRunStillStopsOnAQuestion() async throws {
         var (store, run) = try session(.workspaceEdits)
         let agent = Agent(store: store, model: ScriptedModel([tool("ask_user", ["question": "Which colour?"])]), approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&run, request: "Pick a colour.")
         XCTAssertEqual(run.ask?.question, "Which colour?")
         XCTAssertEqual(run.state, "Needs your answer")
@@ -82,7 +79,6 @@ final class AnswerAndNobodyTests: XCTestCase {
             ModelReply(text: "The command was refused, so I left it."),
         ])
         let agent = Agent(store: store, model: model, approve: { _ in asked += 1; return false }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&run, request: "Run it.")
         XCTAssertEqual(asked, 1, "the refusal is remembered for the run")
         XCTAssertEqual(run.activities.filter { $0.tool == "run_shell" }.map(\.state), [.denied, .denied])
@@ -90,7 +86,6 @@ final class AnswerAndNobodyTests: XCTestCase {
         // A new run asks again.
         let next = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "echo refused-once"]), ModelReply(text: "Done.")]),
                          approve: { _ in asked += 1; return false }, emit: { _ in })
-        next.derivesChecks = false
         await next.run(&run, request: "Try once more.")
         XCTAssertEqual(asked, 2)
     }
@@ -104,7 +99,6 @@ final class AnswerAndNobodyTests: XCTestCase {
             ModelReply(text: "Ran it twice."),
         ])
         let agent = Agent(store: store, model: model, approve: { _ in asked += 1; return true }, emit: { _ in })
-        agent.derivesChecks = false
         agent.unattended = true
         await agent.run(&run, request: "Run it twice.")
         XCTAssertEqual(asked, 1)
@@ -132,13 +126,12 @@ final class AnswerAndNobodyTests: XCTestCase {
         var (store, run) = try session(.workspaceEdits)
         let agent = Agent(store: store, model: ScriptedModel([ModelReply(text: "Needs verification: I could not run the tests, but the edit is in.")]),
                           approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&run, request: "Fix it.")
         XCTAssertEqual(run.turns.last?.answer, "Needs verification: I could not run the tests, but the edit is in.", "even an answer that reads like a status is shown as the answer")
     }
 
     func testTheOneHandbackEndsLikeLinux() {
-        XCTAssertTrue(Agent.handBack(["The verify workflow fails."]).hasSuffix("\n\nFix what is real, then answer again."))
+        XCTAssertTrue(Agent.handBack(["The reviewer reports a defect."]).hasSuffix("\n\nFix what is real, then answer again."))
     }
 
     func testATimeLimitOfZeroIsNone() throws {
@@ -173,7 +166,6 @@ final class AnswerAndNobodyTests: XCTestCase {
         var (store, run) = try session(.auto)
         let agent = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "echo '1 test failed'; exit 1"]), ModelReply(text: "One test fails.")]),
                           approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&run, request: "Run the tests.")
         let ran = try XCTUnwrap(run.activities.first { $0.tool == "run_shell" })
         if Shell.sandboxAvailable {

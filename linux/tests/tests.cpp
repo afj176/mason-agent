@@ -24,13 +24,12 @@
 #include "agent.hpp"
 #include "live.hpp"
 #include "../cli/terminal.hpp"
-#include "derived.hpp"
-#include "check_words.hpp"
 #include "keep.hpp"
 #include "visuals.hpp"
 #include "navigation.hpp"
 #include "transfer.hpp"
-#include "acceptance.hpp"
+#include "changes_card.hpp"
+#include "review.hpp"
 #include "browser.hpp"
 #include "planning.hpp"
 #include "chat.hpp"
@@ -41,7 +40,6 @@
 #include "delivery.hpp"
 #include "background.hpp"
 #include "roles.hpp"
-#include "project_tests.hpp"
 #include "preview.hpp"
 #include "network.hpp"
 #include "bundles.hpp"
@@ -63,7 +61,6 @@
 #include "helpers.hpp"
 #include "gpu_lock.hpp"
 #include "step_out.hpp"
-#include "test_proof.hpp"
 #include "models_view.hpp"
 #include "model_test.hpp"
 #include "downloads.hpp"
@@ -1639,55 +1636,6 @@ static void test_extra_tools() {
         CHECK(roles::reviewer(main_model, &workspace, box.home)->complete({}, {}, [](const std::string&) {}, nullptr).text == "from the main model");  // without a reviewer the main model reviews
     }
 
-    // A project's own test is pinned and is the evidence for its requirement.
-    {
-        Sandbox box;
-        box.write("mason.workflows.json", R"({"version": 1, "workflows": {"test": {"executable": "sh", "arguments": ["run-tests.sh"]}}})");
-        box.write("run-tests.sh", "if grep -q 'a + b' calc.py; then echo 'ok 1 - adds'; else echo 'not ok 1 - adds'; fi\necho 'ok 2 - other'\n");
-        fs::create_directories(box.project / ".mason");
-        box.write(".mason/tests.json", R"([{"requirement": "Make add return the sum", "workflow": "test", "format": "tap", "report": "", "test": "adds", "testFiles": ["run-tests.sh"], "inputs": ["calc.py"]}])");
-        const Workspace workspace(box.project.string());
-        CHECK(project_tests::load(workspace).size() == 1 && project_tests::load(workspace)[0].test == "adds");
-
-        const DerivedPlan plan = derived::prepare("Make add return the sum.", workspace, nullptr);
-        CHECK(plan.checks.size() == 1 && plan.checks[0].kind == "project_test");
-        if (plan.checks.size() == 1) {
-            bool baseline_failed = false;
-            for (const auto& step : plan.checks[0].steps) baseline_failed = baseline_failed || step == std::vector<std::string>{"baseline", "failed"};
-            CHECK(baseline_failed);  // the baseline is run before any work
-            std::vector<DerivedResult> results = derived::verify(plan, workspace);
-            CHECK(results[0].state == "failed" && results[0].detail.find("baseline: failed; now: failed") != std::string::npos);
-            box.write("calc.py", "def add(a, b):\n    return a + b\n");
-            results = derived::verify(plan, workspace);
-            CHECK(results[0].state == "passed" && results[0].detail.find("baseline: failed; now: passed") != std::string::npos);
-            // Making the test itself say yes is not passing it.
-            box.write("calc.py", "def add(a, b):\n    return a - b\n");
-            box.write("run-tests.sh", "echo 'ok 1 - adds'\n");
-            results = derived::verify(plan, workspace);
-            CHECK(results[0].state == "failed" && results[0].detail.find("pinned") != std::string::npos);
-        }
-        bool bound_other = false;
-        for (const DerivedCheck& check : derived::prepare("Rename the function.", workspace, nullptr).checks) bound_other = bound_other || check.kind == "project_test";
-        CHECK(!bound_other);  // only the stated requirement is bound
-        box.write(".mason/tests.json", R"([{"requirement": "x", "workflow": "missing", "format": "tap", "test": "t", "testFiles": ["a"], "inputs": ["b"]}])");
-        bool refused = false;
-        try { project_tests::load(workspace); } catch (const Error&) { refused = true; }
-        CHECK(refused);  // a test must name a workflow the project has
-
-        using Outcomes = std::map<std::string, std::string>;
-        CHECK(project_tests::outcomes("junit", R"(<testsuite><testcase classname="Price" name="discount"/><testcase classname="Price" name="tax &amp; total"><failure message="no"/></testcase><testcase name="later"><skipped/></testcase></testsuite>)") ==
-              (Outcomes{{"discount", "passed"}, {"Price.discount", "passed"}, {"tax & total", "failed"}, {"Price.tax & total", "failed"}, {"later", "skipped"}}));
-        CHECK(project_tests::outcomes("trx", R"(<UnitTestResult testName="Adds" outcome="Passed" /><UnitTestResult testName="Subtracts" outcome="Failed">)") == (Outcomes{{"Adds", "passed"}, {"Subtracts", "failed"}}));
-        CHECK(project_tests::outcomes("go-json", "{\"Action\":\"run\",\"Test\":\"TestAdd\"}\n{\"Action\":\"pass\",\"Test\":\"TestAdd\"}\n{\"Action\":\"fail\",\"Test\":\"TestSub\"}\n{\"Action\":\"pass\"}") ==
-              (Outcomes{{"TestAdd", "passed"}, {"TestSub", "failed"}}));
-        CHECK(project_tests::outcomes("flutter-json", "{\"type\":\"testStart\",\"test\":{\"id\":1,\"name\":\"adds\"}}\n{\"type\":\"testDone\",\"testID\":1,\"result\":\"success\",\"skipped\":false}\n{\"type\":\"testStart\",\"test\":{\"id\":2,\"name\":\"draws\"}}\n{\"type\":\"testDone\",\"testID\":2,\"result\":\"failure\"}") ==
-              (Outcomes{{"adds", "passed"}, {"draws", "failed"}}));
-        const Outcomes tap = project_tests::outcomes("tap", "TAP version 13\n    ok 1 - inner\nok 1 - suite discount\nnot ok 2 - tax\nok 3 - later # SKIP not yet\nok 4 - tax\n");
-        CHECK(tap == (Outcomes{{"inner", "passed"}, {"suite discount", "passed"}, {"tax", "failed"}, {"later", "skipped"}}));
-        CHECK(project_tests::outcome_of("discount", tap) == std::optional<std::string>("passed"));  // a name is found at the end of a longer one
-        CHECK(!project_tests::outcome_of("missing", tap));
-    }
-
     // The Website tab's pieces, and the tools that show things to the user.
     {
         Sandbox box;
@@ -1847,7 +1795,6 @@ static void test_extra_tools() {
                              call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Fixed.")};
             Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
             agent.set_hooks_need_sandbox(false);
-            agent.derives_checks = false;
             agent.run(session, "Fix add");
             CHECK(session.activities.size() >= 2 && session.activities[0].result.find("does not allow run_shell") != std::string::npos && session.activities[1].result.find("does not allow the workflow deploy") != std::string::npos);
             CHECK(!fs::exists(box.project / "made") && !fs::exists(box.project / "deployed"));
@@ -1868,7 +1815,6 @@ static void test_extra_tools() {
             model.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a - b\n"}}), say("Done."), say("Done."), say("Done."), say("Done.")};
             Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
             agent.set_hooks_need_sandbox(false);
-            agent.derives_checks = false;
             agent.run(stuck, "Fix add");
             const auto handed = std::count_if(stuck.messages.begin(), stuck.messages.end(), [](const ChatMessage& m) { return m.role == "user" && m.content.find("The hook gate (beforeVerify) failed") != std::string::npos; });
             CHECK(stuck.state == "Completed" && handed == 1 && model.replies.size() == 2);
@@ -2076,7 +2022,6 @@ static void test_extra_tools() {
         worker.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a * b\n"}}), say("Done."), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Fixed after review.")};
         judge.replies = {say(R"J([{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies instead of adding."}])J")};
         Agent agent(store, worker, [](const ApprovalRequest&) { return true; }, quiet);
-        agent.derives_checks = false;
         agent.set_reviewer(&judge);
         agent.run(session, "Make add return the sum");
         CHECK(session.state == "Completed" && session.turns.back().answer == "Fixed after review.");
@@ -2087,28 +2032,11 @@ static void test_extra_tools() {
         CHECK(box.read("calc.py") == "def add(a, b):\n    return a + b\n");
     }
 
-    // Probes go beyond a pinned test, and an afterPlan hook runs first.
+    // An afterPlan hook runs first.
     {
         Sandbox box;
-        box.write("mason.workflows.json", R"J({"version": 1, "workflows": {"test": {"executable": "sh", "arguments": ["-c", "echo 'ok 1 - joins'"]}, "note": {"executable": "sh", "arguments": ["-c", "echo planned >> plan.log; exit 1"], "events": ["afterPlan"]}}})J");
-        box.write("join.cjs", "exports.join = function (a, b) { return a + '-' + b; };\n");
-        box.write("join.test.cjs", "const { join } = require('./join.cjs');\nconsole.log(join('x', \"y\") === 'x-y' ? 'ok 1 - joins' : 'not ok 1 - joins');\n");
-        fs::create_directories(box.project / ".mason");
-        box.write(".mason/tests.json", R"J([{"requirement": "Join two words", "workflow": "test", "format": "tap", "test": "joins", "testFiles": ["join.test.cjs"], "inputs": ["join.cjs"], "argumentOrder": "interchangeable", "roundTrip": {"module": "join.cjs", "encode": "join", "decode": "join", "alphabet": "ab"}}])J");
+        box.write("mason.workflows.json", R"J({"version": 1, "workflows": {"note": {"executable": "sh", "arguments": ["-c", "echo planned >> plan.log; exit 1"], "events": ["afterPlan"]}}})J");
         const Workspace workspace(box.project.string());
-        const std::vector<ProjectTest> listed = project_tests::load(workspace);
-        CHECK(listed.size() == 1);
-        if (listed.size() == 1) CHECK(project_tests::example(listed[0], workspace) == (std::vector<std::string>{"join.cjs", "join", "\"x\"", "\"y\""}));  // the example is taken from the test's own call
-        const DerivedPlan plan = derived::prepare("Join two words", workspace, nullptr);
-        CHECK(plan.checks.size() == 1);
-        if (plan.checks.size() == 1) {
-            const DerivedResult result = derived::verify(plan, workspace)[0];
-            if (shell::run("command -v node", workspace, false, 10).exit_code == 0) {
-                CHECK(result.state == "failed" && result.detail.find("argument order: join(\"x\", \"y\") gives \"x-y\" but exchanged it gives \"y-x\"") != std::string::npos && result.detail.find("round trip:") != std::string::npos);
-            } else {
-                CHECK(result.detail.find("not run") != std::string::npos);
-            }
-        }
         // afterPlan runs once, before the model is asked, and its failure is told to the model.
         policies::command("hooks on", workspace, box.home);
         SessionStore store(box.home);
@@ -2117,7 +2045,6 @@ static void test_extra_tools() {
         model.replies = {say("Nothing to do.")};
         Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
         agent.set_hooks_need_sandbox(false);
-        agent.derives_checks = false;
         agent.run(session, "Look around");
         CHECK(box.read("plan.log") == "planned\n");
         CHECK(!model.seen.empty() && model.seen[0].back().content.find("The project's afterPlan hook failed before work began") != std::string::npos);
@@ -2344,13 +2271,8 @@ static void test_browser() {
     CHECK(sea.passed() && sea.steps.size() == 1 && std::regex_match(sea.steps[0].detail, std::regex(R"(canvas #sea draws (?:[2-9]|[1-5][0-9]|6[0-3]|64\+) colours)")));
     std::cout << "  expect_canvas on site/sea.html: " << (sea.steps.empty() ? std::string("no step") : sea.steps[0].detail) << "\n";
     if (!sea.passed() || sea.steps.empty()) std::cerr << "  sea.html: " << browser::report(sea, "site/sea.html") << "\n";
-    DerivedPlan canvases;
-    canvases.units = {"waves", "moonlight"};
-    canvases.checks = {DerivedCheck{1, "Waves", "browser_canvas", "site/sea.html", "", derived::kCanvasExpected, {}, ""}, DerivedCheck{2, "Moonlight", "browser_canvas", "site/black.html", "", derived::kCanvasExpected, {}, ""}};
-    const std::vector<DerivedResult> drawn = derived::verify(canvases, workspace);
-    CHECK(drawn.size() == 2 && drawn[0].state == "passed");
-    CHECK(drawn.size() == 2 && drawn[1].state == "failed" && drawn[1].detail.find("Canvas #moonlight shows a single colour at 1280px: nothing visible is drawn.") != std::string::npos);
-    for (const DerivedResult& result : drawn) std::cout << "  canvas check " << result.check.path << ": " << result.state << (result.detail.empty() ? "" : " (" + result.detail + ")") << "\n";
+    const browser::Result black = browser::run(workspace, "site/black.html", json::array({{{"action", "expect_canvas"}}}));
+    CHECK(!black.passed() && black.steps.size() == 1 && black.steps[0].detail.find("shows a single colour") != std::string::npos);
 }
 
 /// Embeds text as counts of a few known words, so ranking is predictable.
@@ -2766,7 +2688,8 @@ static void test_desktop() {
     CHECK(desktop::command("off", session, desktop) == "No window is attached to this session." && !session.desktop);
 }
 
-static void test_acceptance() {
+/// The reviewer's findings, and the scenarios that score Mason's own model test, which a request cannot reach.
+static void test_review_and_scoring() {
     Sandbox box;
     const Workspace workspace(box.project.string());
     // A small shop: three products, ten percent off at three units, and an order number that survives a reload.
@@ -2788,17 +2711,6 @@ document.getElementById('checkout').onclick = function () { var id = 'ORD-' + (N
                      {"Op": "reload", "Target": "", "Value": ""}, {"Op": "same", "Target": "#order", "Value": ""}, {"Op": "click", "Target": "#checkout"}, {"Op": "new_id", "Target": "#order", "Value": "ORD-"}]}
         ]})";
     };
-
-    // A contract is checked before it is run.
-    const AcceptanceContract parsed = acceptance::parse(workspace, contract("27.00"));
-    CHECK(parsed.scenarios.size() == 3 && parsed.scenarios[2].steps.size() == 7 && parsed.application.empty());
-    const auto one = [](const std::string& page, const std::string& steps) { return R"({"Version": 1, "Scenarios": [{"Id": "a", "Requirement": "r", "Page": ")" + page + R"(", "Steps": [)" + steps + "]}]}"; };
-    CHECK_THROWS(acceptance::parse(workspace, R"({"Version": 2, "Scenarios": []})"));
-    CHECK_THROWS(acceptance::parse(workspace, one("index.html", R"({"Op": "click", "Target": "#x"})")));  // must end with an assertion
-    CHECK_THROWS(acceptance::parse(workspace, one("index.html", R"({"Op": "same", "Target": "#x"})")));   // nothing was captured to compare
-    CHECK_THROWS(acceptance::parse(workspace, one("../x.html", R"({"Op": "text", "Target": "#x", "Value": "y"})")));  // the page must be in the project
-    CHECK_THROWS(acceptance::parse(workspace, one("index.html", R"({"Op": "hover", "Target": "#x"}, {"Op": "text", "Target": "#x", "Value": "y"})")));
-    CHECK_THROWS(acceptance::parse(workspace, one("index.html", R"({"Op": "money", "Target": "#x", "Value": "ten"})")));
 
     // A review keeps only findings that quote the line they name.
     {
@@ -2822,32 +2734,35 @@ document.getElementById('checkout').onclick = function () { var id = 'ORD-' + (N
         CHECK(review::summary(review::findings(session, workspace, model)) == "The review of calc.py found nothing to report.");
     }
 
+    // A scenarios file in a project is an ordinary file: a request is offered no tool for it and is told nothing of it.
+    {
+        box.write("mason.acceptance.json", contract("27.00"));
+        SessionStore store(box.home);
+        Session session = store.create(workspace.root(), Permission::Auto);
+        ScriptedModel model;
+        model.replies = {call("verify_acceptance", json::object()), say("Done.")};
+        std::vector<std::string> asked;
+        Agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request.subject); return true; }, [](const AgentEvent&) {}).run(session, "Check the shop");
+        CHECK(asked.empty() && session.activities.size() == 1 && session.activities[0].state != "completed");
+        CHECK(!model.seen.empty() && model.seen[0][0].content.find("mason.acceptance.json") == std::string::npos && session.ending && session.ending->code == "done");
+        fs::remove(box.project / "mason.acceptance.json");
+    }
+
+    // The model test's scorer: scenarios are read from the fixture's folder and run against the project's folder.
+    const fs::path fixture = box.base / "scorer";
+    fs::create_directories(fixture);
+    write_file_atomic(fixture / "mason.acceptance.json", R"({"Version": 2, "Scenarios": []})");
+    CHECK_THROWS(model_test::score(fixture, box.project));  // nothing to score with
     if (browser::find().empty()) {
         std::cout << "  (no browser on this computer: the scenarios were not run)\n";
         return;
     }
-    const std::vector<AcceptanceResult> passed = acceptance::run(workspace, parsed);
-    CHECK(passed.size() == 3 && passed[0].passed && passed[1].passed && passed[2].passed);
-    if (passed.size() == 3 && !(passed[0].passed && passed[1].passed && passed[2].passed)) std::cerr << acceptance::receipt(passed) << "\n";
-    CHECK(starts_with(acceptance::receipt(passed), "3 of 3 acceptance scenarios passed, each at 390px and 1280px."));
-    CHECK(std::find(passed[1].detail.begin(), passed[1].detail.end(), "money #total = Total: $27.00") != passed[1].detail.end());
-    CHECK(std::find(passed[2].detail.begin(), passed[2].detail.end(), "new_id #order = ORD-2") != passed[2].detail.end());
-    const std::vector<AcceptanceResult> failed = acceptance::run(workspace, acceptance::parse(workspace, contract("30.00")));
-    CHECK(failed[0].passed && !failed[1].passed && failed[2].passed);
-    CHECK(failed[1].detail == std::vector<std::string>{"at 390px, step 2, money #total: expected '30.00', observed 'Total: $27.00' (1 visible)"});
-
-    // The agent runs them as a tool, asking first outside Auto.
-    box.write(acceptance::kFilename, contract("27.00"));
-    SessionStore store(box.home);
-    Session session = store.create(workspace.root(), Permission::ReviewEdits);
-    ScriptedModel model;
-    model.replies = {call("verify_acceptance", json::object()), say("All three hold.")};
-    std::vector<std::string> asked;
-    Agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request.subject); return true; }, [](const AgentEvent&) {}).run(session, "Check the shop");
-    CHECK(asked == std::vector<std::string>{"mason.acceptance.json"});
-    CHECK(session.activities.size() == 1 && session.activities[0].state == "completed");
-    CHECK(session.activities[0].result.find("PASSED order — Checkout makes an order number that survives a reload (index.html)") != std::string::npos);
-    CHECK(model.seen[0][0].content.find("acceptance scenarios in mason.acceptance.json") != std::string::npos);
+    write_file_atomic(fixture / "mason.acceptance.json", contract("27.00"));
+    const model_test::Score holds = model_test::score(fixture, box.project);
+    CHECK(holds.total == 3 && holds.passing == 3);
+    write_file_atomic(fixture / "mason.acceptance.json", contract("30.00"));
+    const model_test::Score wrong = model_test::score(fixture, box.project);
+    CHECK(wrong.total == 3 && wrong.passing == 2);
 }
 
 static void test_transfer() {
@@ -2940,181 +2855,6 @@ static void test_navigation() {
         CHECK(session.activities[1].result.find("\"references\"") != std::string::npos);
     }
     unsetenv("MASON_LANGUAGE_TOOLS");
-}
-
-static void test_verification_app() {
-    // The checkout fixture the Windows tests use: a WSGI shop with an order database.
-    Sandbox box;
-    const fs::path fixture = fs::path(__FILE__).parent_path().parent_path().parent_path() / "windows" / "tests" / "fixtures" / "checkout";
-    fs::remove(box.project / "calc.py");
-    for (const char* name : {"index.html", "store.py", "mason.acceptance.json"}) fs::copy_file(fixture / name, box.project / name);
-    const Workspace workspace(box.project.string());
-    if (transformers::python().empty()) {
-        std::cout << "  (no python3 on this computer: the application was not run)\n";
-        return;
-    }
-    CHECK_THROWS(VerificationApp(workspace, "store; import os", false));  // only module:callable
-    fs::path copy;
-    {
-        VerificationApp app(workspace, "store:application", shell::sandbox_available());
-        copy = app.folder();
-        CHECK(starts_with(copy.filename().string(), "mason-verify-") && fs::exists(copy / "store.py"));
-        CHECK(!app.answer("GET", "/__mason/harness?page=x", {}, ""));  // the harness stays with the page server
-        const auto page = app.answer("GET", "/index.html", {}, "");
-        CHECK(page && page->status == 200 && page->body.find("window.__masonErrors") != std::string::npos && page->body.find("<li>Honey</li>") != std::string::npos);
-        const auto price = app.answer("GET", "/price?quantity=3", {}, "");
-        CHECK(price && price->body == R"({"total": 27.0})");
-        const auto missing = app.answer("GET", "/missing", {}, "");
-        CHECK(missing && missing->status == 404);
-        CHECK_THROWS(app.check("response_count", "POST /checkout", "1", ""));  // nothing was ordered yet
-        const auto order = app.answer("POST", "/checkout", {{"content-type", "application/json"}}, "{}");
-        const std::string id = order ? json::parse(order->body, nullptr, false).value("id", "") : "";
-        CHECK(starts_with(id, "ORD-"));
-        CHECK(app.check("response_count", "POST /checkout", "1", "") == "1 responses");
-        CHECK(app.check("response_same", "POST /checkout", "id", id) == "1 responses matched " + id);
-        CHECK_THROWS(app.check("response_same", "POST /checkout", "id", "ORD-other"));
-        CHECK(app.check("sqlite_count", "orders.sqlite#orders", "1", "") == "1 rows");
-        CHECK_THROWS(app.check("sqlite_count", "orders.sqlite#orders", "2", ""));
-        CHECK_THROWS(app.check("sqlite_count", "../x.sqlite#orders", "1", ""));
-    }
-    CHECK(!fs::exists(copy));                            // the copy and its database are thrown away
-    CHECK(!fs::exists(box.project / "orders.sqlite"));  // the project itself was never written to
-
-    if (browser::find().empty()) {
-        std::cout << "  (no browser on this computer: the checkout contract was not run)\n";
-        return;
-    }
-    const std::vector<AcceptanceResult> passed = acceptance::run(workspace, acceptance::read(workspace));
-    const bool all = std::all_of(passed.begin(), passed.end(), [](const AcceptanceResult& result) { return result.passed; });
-    CHECK(all);
-    if (!all) std::cerr << acceptance::receipt(passed) << "\n";
-    // An order that is shown but never saved must fail the scenario that reloads the order page.
-    box.write("store.py", replace_all(box.read("store.py"), "SAVE_ORDER = True", "SAVE_ORDER = False"));
-    const std::vector<AcceptanceResult> broken = acceptance::run(workspace, acceptance::read(workspace));
-    CHECK(!std::all_of(broken.begin(), broken.end(), [](const AcceptanceResult& result) { return result.passed; }));
-}
-
-static void test_derived() {
-    Sandbox box;
-    fs::remove(box.project / "calc.py");
-    const Workspace workspace(box.project.string());
-    using Names = std::vector<std::string>;
-    const auto kinds = [](const DerivedPlan& plan) { Names found; for (const DerivedCheck& check : plan.checks) found.push_back(check.kind); return found; };
-
-    // Requirements with an exact outcome become checks without a model. Quoted text is kept whole.
-    CHECK(derived::units(R"(Show a heading "Orders, and more" and clicking "Add" must show "Added". Keep it tidy)") == (Names{R"(Show a heading "Orders, and more")", R"(clicking "Add" must show "Added")", "Keep it tidy"}));
-    const DerivedPlan plan = derived::prepare(R"(In index.html show a heading "Orders"; clicking "Add" must show "Added"; write notes.md containing "Shipped")", workspace, nullptr);
-    CHECK(kinds(plan) == (Names{"browser_heading", "browser_click", "document_text"}));
-    CHECK(derived::description(plan.checks[0]) == "index.html shows a heading that reads “Orders”" && derived::description(plan.checks[1]) == "in index.html, clicking “Add” makes “Added” appear");
-    CHECK(plan.unverified().empty() && starts_with(plan.brief(), "Mason will check these itself when you say you are done:\n- index.html shows a heading"));
-    const DerivedPlan vague = derived::prepare("Make the totals right and tidy up", workspace, nullptr);
-    CHECK(vague.checks.empty() && vague.unverified() == (Names{"Make the totals right", "tidy up"}));
-    box.write("notes.md", "Shipped on Monday");
-    DerivedPlan documents;
-    documents.units = {"x"};
-    documents.checks = {plan.checks[2], DerivedCheck{1, "x", "document_text", "missing.txt", "", "y", {}, ""}};
-    const std::vector<DerivedResult> read = derived::verify(documents, workspace);
-    CHECK(read.size() == 2 && read[0].state == "passed" && read[1].state == "failed");
-
-    // A model's proposals are kept only when Mason can run them and they quote the request.
-    {
-        ScriptedModel model;
-        model.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Banner text", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Open today"},
-            {"Unit": 1, "Feature": "Invented", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Welcome back"},
-            {"Unit": 2, "Feature": "Hiding", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Hide"},
-            {"Unit": 2, "Feature": "Unknown kind", "Kind": "screenshot", "Path": "shop.html", "Target": "", "Expected": "Hide"},
-            {"Unit": 9, "Feature": "No such requirement", "Kind": "browser_text", "Path": "shop.html", "Target": "", "Expected": "Hide"}]})")};
-        const DerivedPlan proposed = derived::prepare(R"(In shop.html the banner should say "Open today" and clicking the "Hide" button hides it)", workspace, &model);
-        CHECK(proposed.units.size() == 2 && proposed.checks.size() == 1 && proposed.checks[0].expected == "Open today");
-        CHECK(proposed.unverified() == (Names{R"(clicking the "Hide" button hides it)"}));
-        CHECK(model.seen[0][1].content.find("1. In shop.html the banner should say") != std::string::npos);
-    }
-
-    if (browser::find().empty()) {
-        std::cout << "  (no browser on this computer: the checks were not run in one)\n";
-        return;
-    }
-    // In Auto, when the user asks for checks (agent-loop.md §1), a failed one goes back to the model once, and the
-    // receipt says what Mason found.
-    SessionStore store(box.home);
-    Session session = store.create(workspace.root(), Permission::Auto);
-    const std::string wrong = "<!doctype html><h1>Order</h1><button onclick=\"document.getElementById('o').textContent='Added'\">Add</button><p id=o></p>";
-    ScriptedModel model;
-    model.replies = {call("write_file", {{"path", "index.html"}, {"content", wrong}}), say("Done."), call("write_file", {{"path", "index.html"}, {"content", replace_all(wrong, "<h1>Order</h1>", "<h1>Orders</h1>")}}), say("Fixed the heading.")};
-    Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, R"(In index.html show a heading "Orders"; clicking "Add" must show "Added". Check it in the browser.)");
-    CHECK(model.seen[0].back().content.find("Mason will check these itself") != std::string::npos);  // the model is told what will be checked
-    CHECK(model.seen.size() == 4 && model.seen[2].back().content.find("this does not hold yet:\n- index.html shows a heading that reads “Orders”") != std::string::npos);
-    CHECK(session.turns[0].checks && session.turns[0].checks->results.size() == 2 && derived::passed(*session.turns[0].checks) && session.turns[0].checks->repairs == 1);
-    if (session.turns[0].checks) CHECK(derived::summary(*session.turns[0].checks) == "Mason checked 2 requirements itself: all hold · handed back 1 time");
-    CHECK(session.turns[0].answer == "Fixed the heading.");
-    const std::vector<Session> saved = SessionStore(box.home).sessions();
-    CHECK(saved.front().turns[0].checks && saved.front().turns[0].checks->results[1].check.kind == "browser_click");  // the receipt is saved with the session
-
-    // Outside Auto nothing is derived or run.
-    Session reviewed = store.create(workspace.root(), Permission::WorkspaceEdits);
-    ScriptedModel plain;
-    plain.replies = {say("Ok.")};
-    Agent(store, plain, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(reviewed, R"(In index.html show a heading "Nope")");
-    CHECK(!reviewed.turns[0].checks);
-}
-
-static void test_catalog() {
-    const std::string request = "Build a whimsical bear market as a single offline index.html in this directory. Honey costs $8 each. Berries are $3 each; buy three or more Berries and they are $2.50 each. Salmon is $12 each.\n"
-                                "Shoppers can add items to a cart and see the total. Checkout must clear the cart and show a new receipt that starts with BEAR-, and the receipt persists after reload.";
-    const std::string extraction = R"({"Items": [{"Name": "Honey", "Price": 8, "SalePrice": 8, "Threshold": 0}, {"Name": "Berries", "Price": 3, "SalePrice": 2.5, "Threshold": 3}, {"Name": "Salmon", "Price": 12, "SalePrice": 2.5, "Threshold": 3}], "ReceiptPrefix": "BEAR-", "PersistReceipt": true, "ClearCart": true, "OtherRequirements": ["Shoppers can add items to a cart and see the total."]})";
-    const std::string design = R"rx({"Title": "The Bear Market", "Introduction": "Provisions for discerning bears, only $1!", "Accent": "#3b2f1e", "Background": "not a colour", "Descriptions": ["Golden <b>honey</b>", "Wild berries", "River salmon"]})rx";
-    using Names = std::vector<std::string>;
-
-    // The offers are read from the request and checked against it.
-    CHECK(catalog::amounts(request) == (std::set<int>{800, 300, 250, 1200}));
-    CHECK(catalog::explicit_receipt_prefix(request) == std::optional<std::string>("BEAR-") && catalog::requires_fresh_receipt(request));
-    ScriptedModel reader;
-    reader.replies = {say(extraction), say(replace_all(extraction, R"("Price": 12)", R"("Price": 11)")), say(replace_all(extraction, "Salmon", "Trout")),
-                      say(replace_all(extraction, "Shoppers can add items to a cart and see the total.", "Email the receipt to the shopper."))};
-    const std::optional<CatalogSpec> spec = catalog::extract(request, reader);
-    // The discount the model copied onto Salmon is dropped: the request gives it only to Berries.
-    CHECK(spec && spec->items == (std::vector<CatalogItem>{{"Honey", 800, 800, 0}, {"Berries", 300, 250, 3}, {"Salmon", 1200, 1200, 0}}));
-    if (!spec) return;
-    CHECK(spec->other_requirements.empty() && catalog::complete(*spec, request));  // a clause the component already covers is not an extra requirement
-    const std::optional<CatalogSpec> corrected = catalog::extract(request, reader);
-    CHECK(corrected && corrected->items.back() == (CatalogItem{"Salmon", 1200, 1200, 0}));  // a wrong price is put right from the request's own words
-    CHECK(!catalog::extract(request, reader));                                              // a product the request never names is refused
-    const std::optional<CatalogSpec> more = catalog::extract(request, reader);
-    CHECK(more && !catalog::complete(*more, request));  // something the component does not do keeps the request on the ordinary path
-
-    const std::vector<AcceptanceScenario> scenarios = catalog::scenarios(*spec, request);
-    Names ids, discount, order;
-    for (const AcceptanceScenario& scenario : scenarios) ids.push_back(scenario.id);
-    CHECK(ids == (Names{"offer-0", "offer-1", "discount-1", "offer-2", "order"}));
-    for (const AcceptanceStep& step : scenarios[2].steps) discount.push_back(step.op + " " + step.value);
-    CHECK(discount == (Names{"click ", "click ", "money 6.00", "click ", "money 7.50"}));  // two at the full price, then three at the sale price
-    for (const AcceptanceStep& step : scenarios[4].steps) order.push_back(step.op);
-    CHECK(order == (Names{"click", "click", "capture", "money", "empty", "reload", "same", "click", "click", "new_id", "reload", "same"}));
-
-    ScriptedModel writer;
-    writer.replies = {say(design)};
-    const CatalogDesign made = catalog::design(request, *spec, writer);
-    CHECK(made.introduction.empty());  // copy that states a price is left out
-    const std::string page = catalog::render(*spec, made);
-    CHECK(page.find("<h1>The Bear Market</h1>") != std::string::npos && page.find("--accent: #3b2f1e") != std::string::npos && page.find("--paper: #f6f1e2") != std::string::npos);
-    CHECK(page.find("Golden &lt;b&gt;honey&lt;/b&gt;") != std::string::npos && page.find(R"({name: "Berries", cents: 300, saleCents: 250, threshold: 3})") != std::string::npos);
-    CHECK(page.find(R"(const prefix = "BEAR-";)") != std::string::npos && page.find("<p>Buy 3 or more for $2.50 each.</p>") != std::string::npos && page.find("@") == std::string::npos);
-
-    // An empty project gets the store, and it passes its own scenarios.
-    Sandbox box;
-    fs::remove(box.project / "calc.py");
-    const Workspace workspace(box.project.string());
-    CHECK(catalog::applies(request, workspace) && !catalog::applies("Fix the login bug", workspace));
-    // The agent never builds it on the model's behalf (docs/design/agent-loop.md §1): no model call runs before the
-    // request, and the model decides what to write.
-    SessionStore store(box.home);
-    Session session = store.create(workspace.root(), Permission::Auto);
-    ScriptedModel model;
-    model.replies = {say("Which colours should the store use?")};
-    Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(session, request);
-    CHECK(session.state == "Completed" && model.seen.size() == 1 && !fs::exists(box.project / "index.html") && !session.turns[0].checks);
-    box.write("index.html", "<h1>Shop</h1>\n");
-    CHECK(!catalog::applies(request, workspace));  // only an empty project gets the component
 }
 
 static void test_project_notes() {
@@ -3669,7 +3409,7 @@ static void test_tool_catalogue() {
     for (const ToolSpec& tool : Agent::mcp_tools()) offered.insert(tool.name);
     for (const ToolSpec& tool : web::tools()) offered.insert(tool.name);
     // Tools that depend on what this computer has installed.
-    for (const char* name : {"inspect_symbol", "check_page", "verify_acceptance", "enable_tools"}) offered.insert(name);
+    for (const char* name : {"inspect_symbol", "check_page", "enable_tools"}) offered.insert(name);
     for (const tool_groups::Group& group : tool_groups::all()) offered.insert(group.tools.begin(), group.tools.end());
     ChatConversation conversation;
     conversation.mcp = true;
@@ -4018,93 +3758,6 @@ static void test_language_servers() {
     if (failures) std::cerr << found << "\n" << definition << "\n" << diagnostics << "\n";
 }
 
-static void test_verification() {
-    const auto approve = [](const ApprovalRequest&) { return true; };
-    const auto edit = [] { return std::deque<ModelReply>{call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Done.")}; };
-    // A project whose verify workflow passes when calc.py contains the needle, with the rule that lets Mason run it.
-    auto prepare = [](Sandbox& box, SessionStore& store, const std::string& needle, bool allowed) {
-        box.write("mason.workflows.json", R"({"version": 1, "workflows": {"verify": {"executable": "grep", "arguments": ["-q", ")" + needle + R"(", "calc.py"]}}})");
-        Session session = store.create(Workspace(box.project.string()).root(), Permission::WorkspaceEdits);
-        if (allowed) ApprovalRules(store.home(), session.workspace).add("run_workflow", "workflow verify");
-        return session;
-    };
-
-    // A regression is handed back to the model, and the receipt records the repair.
-    {
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = prepare(box, store, "def add", true);
-        ScriptedModel model;
-        model.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", "def plus(a, b):\n    return a + b\n"}}), say("Renamed it."),
-                         call("write_file", {{"path", "calc.py"}, {"content", "def add(a, b):\n    return a + b\n"}}), say("Kept the name and fixed the sum.")};
-        int verifying = 0;
-        Agent(store, model, approve, [&](const AgentEvent& event) { verifying += event.kind == AgentEvent::Kind::Status && event.text == "Verifying" ? 1 : 0; }).run(session, "Fix add");
-        const auto& receipt = session.turns[0].verification;
-        CHECK(session.state == "Completed" && receipt && receipt->verdict == "passed" && receipt->repairs == 1 && receipt->baseline_exit_code == std::optional<int>(0));
-        CHECK(session.turns[0].answer == "Kept the name and fixed the sum." && receipt && receipt->summary() == "verify passed");
-        CHECK(model.seen[3].back().content.find("It passed before your changes and fails now") != std::string::npos);
-        CHECK(verifying == 3);  // once before the first change, and once after each answer
-        const SessionStore reloaded(box.home);
-        CHECK(reloaded.sessions()[0].turns[0].verification && reloaded.sessions()[0].turns[0].verification->verdict == "passed");
-    }
-
-    // The receipt tells a regression from a failure that was already there.
-    {
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = prepare(box, store, "never-in-the-file", true);
-        ScriptedModel model;
-        model.replies = edit();
-        Agent(store, model, approve, [](const AgentEvent&) {}).run(session, "Fix add");
-        CHECK(session.turns[0].verification && session.turns[0].verification->verdict == "failingBefore" && model.seen.size() == 3);  // not sent back
-    }
-    {
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = prepare(box, store, "a + b", true);
-        ScriptedModel model;
-        model.replies = edit();
-        Agent(store, model, approve, [](const AgentEvent&) {}).run(session, "Fix add");
-        CHECK(session.turns[0].verification && session.turns[0].verification->verdict == "fixed");
-    }
-    {
-        // A regression the model cannot repair is recorded as one, after one hand-back (agent-loop.md §2).
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = prepare(box, store, "def add", true);
-        ScriptedModel model;
-        model.replies.push_back(call("read_file", {{"path", "calc.py"}}));
-        for (int number = 1; number <= 3; number++) {
-            model.replies.push_back(call("write_file", {{"path", "calc.py"}, {"content", "broken " + std::to_string(number) + "\n"}}));
-            model.replies.push_back(say("Attempt."));
-        }
-        Agent(store, model, approve, [](const AgentEvent&) {}).run(session, "Break it");
-        CHECK(session.state == "Completed" && session.turns[0].verification && session.turns[0].verification->verdict == "regression" && session.turns[0].verification->repairs == 1 && model.replies.size() == 2);
-    }
-
-    // Verification needs permission and a change.
-    {
-        Sandbox box;
-        SessionStore store(box.home);
-        Session session = prepare(box, store, "def add", false);
-        ScriptedModel model;
-        model.replies = edit();
-        Agent(store, model, approve, [](const AgentEvent&) {}).run(session, "Change it");
-        CHECK(session.turns[0].verification && session.turns[0].verification->verdict == "notRun");
-        ApprovalRules(store.home(), session.workspace).add("run_workflow", "workflow verify");
-        ScriptedModel reading;
-        reading.replies = {call("read_file", {{"path", "calc.py"}}), say("It adds.")};
-        Agent(store, reading, approve, [](const AgentEvent&) {}).run(session, "Explain it");
-        CHECK(!session.turns[1].verification);  // nothing changed, so nothing to verify
-        fs::remove(box.project / "mason.workflows.json");
-        ScriptedModel again;
-        again.replies = edit();
-        again.replies[0] = call("write_file", {{"path", "calc.py"}, {"content", "y\n"}});
-        Agent(store, again, approve, [](const AgentEvent&) {}).run(session, "Change it");
-        CHECK(!session.turns[2].verification);  // no verify workflow, no receipt
-    }
-}
-
 /// A scripted model with the name its server reports.
 struct NamedModel : ScriptedModel {
     std::string called;
@@ -4281,24 +3934,6 @@ static void test_agent_run_regressions() {
         CHECK(count_containing(session, Agent::kUnchangedReadWarning) == 0);
     }
 
-    // 2. A WebGL or canvas request is checked by what the canvas draws, without depending on a model to plan it.
-    {
-        const Workspace workspace(box.project.string());
-        const DerivedPlan planned = derived::prepare("build a website that uses WebGL", workspace, nullptr);
-        CHECK(planned.checks.size() == 1 && planned.checks[0].kind == "browser_canvas" && planned.checks[0].path == "index.html" && planned.checks[0].expected == derived::kCanvasExpected);
-        CHECK(derived::description(planned.checks[0]) == "a visible canvas in index.html draws at least two colours");
-        CHECK(derived::canvas_request("a Three.js scene") && derived::canvas_request("GLSL shaders") && derived::canvas_request("a 2D canvas game") && !derived::canvas_request("a canvassing tool") && !derived::canvas_request("a shop page"));
-        // A model may propose a canvas check only for a request about a canvas; "visible" as Expected is fine for one.
-        ScriptedModel model;
-        model.replies = {say(R"({"checks": [{"Unit": 2, "Feature": "Waves", "Kind": "browser_canvas", "Path": "index.html", "Target": "", "Expected": "visible"}]})")};
-        const DerivedPlan proposed = derived::prepare("Build a shader demo. Show calm waves", workspace, &model);
-        CHECK(proposed.checks.size() == 2 && proposed.checks[0].kind == "browser_canvas" && proposed.checks[1].kind == "browser_canvas" && proposed.checks[1].unit == 2);
-        CHECK(model.seen.size() == 1 && model.seen[0][0].content.find("browser_canvas checks that a visible canvas on the page") != std::string::npos);
-        ScriptedModel other;
-        other.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Banner", "Kind": "browser_canvas", "Path": "index.html", "Target": "", "Expected": "A visible canvas draws at least two colours"}]})")};
-        CHECK(derived::prepare("Make the banner friendlier", workspace, &other).checks.empty());
-    }
-
     // 5. A write whose line breaks were escaped twice is refused, so the model sends it again with real line breaks.
     {
         const std::string twice = "<!DOCTYPE html>\\n<html lang=\"en\">\\n<head>\\n    <style>\\n        body { margin: 0; }\\n    </style>\\n</head>\\n<body><canvas></canvas></body>\\n</html>";
@@ -4417,7 +4052,7 @@ struct BrokenModel : ChatModel {
 
 static void test_run_endings() {
     // The one table: every code maps, and an unknown one falls back to the state.
-    for (const char* code : {"done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped", "model_unavailable", "failed"}) {
+    for (const char* code : {"done", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped", "model_unavailable", "failed"}) {
         const auto look = ending_style(code);
         CHECK(look && !look->glyph.empty() && !look->headline.empty() && !look->cause.empty());
         CHECK(look && (look->tone == "success" || look->tone == "warning" || look->tone == "accent" || look->tone == "neutral" || look->tone == "danger"));
@@ -5330,7 +4965,6 @@ static void test_harness_fixes() {
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "seq 1 40000"}}), say("Counted.")};
         Agent agent(store, model, never, [](const AgentEvent&) {});
-        agent.derives_checks = false;
         agent.set_hooks_need_sandbox(false);
         if (shell::sandbox_available()) {
             agent.run(session, "Count.");
@@ -5494,32 +5128,28 @@ static void test_model_abilities_and_records() {
     session.activities.push_back({"a5", "desktop_act", "window", "completed", ""});
     session.activities.push_back({"a6", "desktop_act", "window", "failed", ""});
     session.activities.push_back({"a7", "read_file", "x", "skipped", ""});
-    Activity looked{"a8", "visual_check", "index.html", "completed", "Looks right"};
-    looked.verdict = "yes";
-    looked.judge = "judge.gguf";
-    session.activities.push_back(looked);
     session.ending = RunEnding{"done", 1};
-    std::map<std::string, ModelRecord> judges;
-    const ModelRecord delta = records::from_turn(session, 1, 32768, "Coder", &judges);
+    const ModelRecord delta = records::from_turn(session, 1, 32768, "Coder");
     CHECK(delta.coding.runs == 1 && delta.coding.completed == 1 && delta.tools.at("edit").ok == 1 && delta.tools.at("edit").failed == 1 && delta.tools.at("command").ok == 1 && delta.tools.at("page").ok == 1);
     CHECK(delta.tools.count("read") == 0 && delta.computer_use.steps == 2 && delta.computer_use.worked == 1 && delta.caught.at("loop") == 2 && delta.caught.at("script_error") == 1);
     CHECK(delta.contexts.at(32768).runs == 1 && delta.contexts.at(32768).peak_prompt_tokens == 21400 && delta.contexts.at(32768).ran_out_of_room == 0);
-    CHECK(judges.size() == 1 && judges["judge.gguf"].visual.looks == 1 && judges["judge.gguf"].visual.yes == 1);
     records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
-    session.ending = RunEnding{"unverified", 0};
+    session.ending = RunEnding{"stopped", 0};
     session.turns.back().compactions = 4;  // more than three compactions: it ran out of room
     session.turns.back().peak_prompt_tokens = 30000;
     records::record_run(box.home, "coder.gguf", "Coder", session, 32768);
     records::record_start(box.home, "coder.gguf", "Coder", 65536, false, "out of memory", std::nullopt);
     records::record_start(box.home, "coder.gguf", "Coder", 32768, true, "", 18.0);
     const json file = json::parse(read_file(box.home / "model-records.json"));
-    CHECK(file["version"] == 1 && file["models"].contains("coder.gguf") && file["models"].contains("judge.gguf"));
+    CHECK(file["version"] == 1 && file["models"].contains("coder.gguf"));
     const json& saved = file["models"]["coder.gguf"];
-    CHECK(saved["jobs"]["coding"] == json({{"runs", 2}, {"completed", 1}, {"needsVerification", 1}, {"stopped", 0}, {"failed", 0}}));
+    CHECK(saved["jobs"]["coding"] == json({{"runs", 2}, {"completed", 1}, {"stopped", 1}, {"failed", 0}}));
     CHECK(saved["jobs"]["computerUse"] == json({{"steps", 4}, {"worked", 2}}) && saved["tools"]["edit"] == json({{"ok", 2}, {"failed", 2}}) && saved["caught"]["loop"] == 4);
     CHECK(saved["contexts"]["32768"]["runs"] == 2 && saved["contexts"]["32768"]["peakPromptTokens"] == 30000 && saved["contexts"]["32768"]["ranOutOfRoom"] == 1 && saved["contexts"]["32768"]["memoryGiB"] == 18.0);
     CHECK(saved["contexts"]["65536"]["startFailures"] == 1 && saved["contexts"]["65536"]["lastStartError"] == "out of memory" && saved["contexts"]["65536"]["memoryGiB"].is_null());
-    CHECK(file["models"]["judge.gguf"]["jobs"]["visual"] == json({{"looks", 2}, {"yes", 2}, {"no", 0}, {"unsure", 0}}));
+    // A record an older version saved, with its results of checks Mason no longer runs, still loads.
+    const ModelRecord older = records::from_json(json::parse(R"({"name": "Old", "jobs": {"coding": {"runs": 5, "completed": 3, "needsVerification": 1, "stopped": 1, "failed": 0}, "visual": {"looks": 2, "yes": 2, "no": 0, "unsure": 0}, "computerUse": {"steps": 1, "worked": 1}}})"));
+    CHECK(older.name == "Old" && older.coding.runs == 5 && older.coding.completed == 3 && older.coding.stopped == 1 && older.computer_use.steps == 1 && !records::to_json(older)["jobs"].contains("visual"));
     const std::optional<ModelRecord> coder = records::find("coder.gguf", box.home);
     CHECK(coder && records::from_json(records::to_json(*coder)).coding.runs == 2);
     ModelRecord merged = *coder;
@@ -5648,7 +5278,7 @@ static void test_caught_ledger() {
     CHECK(saved.caught.size() == session.caught.size() && saved.turns.back().caught.size() == session.caught.size() && saved.turns.back().steps_saved == session.turns.back().steps_saved);
     const std::string said = caught::outcome(session.caught);
     CHECK(starts_with(said, "Mason caught " + std::to_string(kinds.size()) + ": ") && said.find("loops stopped") != std::string::npos && said.find("1 escaped write refused") != std::string::npos);
-    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::label("compaction") == "Compacted the context" && caught::kinds().size() == 13);
+    CHECK(caught::label("script_error") == "Caught a JavaScript error" && caught::label("compaction") == "Compacted the context" && caught::kinds().size() == 10);
     CHECK(caught::outcome({{"loop", "", "", ""}, {"loop", "", "", ""}, {"script_error", "", "", ""}}) == "Mason caught 3: 2 loops stopped, 1 JavaScript error");
     // The run is on the model's record, with what was caught.
     const std::optional<ModelRecord> record = records::find("ledger-model", box.home);
@@ -5656,126 +5286,12 @@ static void test_caught_ledger() {
     // The live strip.
     RunProgress strip;
     strip.caught = 2;
-    strip.checks_total = 3;
-    strip.checks_passed = 1;
-    CHECK(strip.strip()[1] == "3 checks planned");  // before the checks run they are only planned
-    strip.checked = true;
     strip.tokens_per_second = 41.25;
     strip.prompt_tokens = 8100;
     strip.window = 32768;
-    CHECK(strip.strip() == (std::vector<std::string>{"Mason caught 2", "1 of 3 checks pass", "41.2 tok/s", "8.1K / 32K"}));
+    CHECK(strip.strip() == (std::vector<std::string>{"Mason caught 2", "41.2 tok/s", "8.1K / 32K"}));
     strip.caught = 0;
-    CHECK(strip.strip().front() == "1 of 3 checks pass");  // no zero counters
-    // A request that planned checks and stopped before them says so instead of "0 of N checks passed".
-    Turn stopped;
-    stopped.planned_checks = 3;
-    CHECK(scenes::checks_line(stopped) == "3 checks not run · the request stopped before checking");
-    CHECK(scenes::checks_line(stopped, true) == "3 checks planned · run when the work is done");
-}
-
-/// A click check whose expected text is a bare count clicks that many times before looking.
-static void test_click_counts() {
-    const DerivedCheck twice{1, "click Add twice and the count shows 2", "browser_click", "index.html", "Add", "2", {}, ""};
-    CHECK(derived::clicks_for(twice) == 2);
-    CHECK(derived::description(twice) == "in index.html, clicking “Add” 2 times makes “2” appear");
-    DerivedCheck once = twice;
-    once.expected = "Added";
-    CHECK(derived::clicks_for(once) == 1 && derived::description(once) == "in index.html, clicking “Add” makes “Added” appear");
-    for (const char* text : {"1", "21", "0", "2.5", " 3 "}) {
-        DerivedCheck other = twice;
-        other.expected = text;
-        CHECK(derived::clicks_for(other) == (std::string(text) == " 3 " ? 3 : 1));
-    }
-    DerivedCheck heading = twice;
-    heading.kind = "browser_text";
-    CHECK(derived::clicks_for(heading) == 1);
-    {
-        // A word like "Tap" inside quoted text the page shows is not an interaction: the heading check is kept.
-        Sandbox quiet;
-        const Workspace workspace(quiet.project.string());
-        const std::string request = R"(Create counter.html with a heading "Tap counter")";
-        ScriptedModel model;
-        model.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Heading", "Kind": "browser_heading", "Path": "counter.html", "Target": "", "Expected": "Tap counter"}]})")};
-        const DerivedPlan plan = derived::prepare(request, workspace, &model);
-        CHECK(plan.checks.size() == 1 && plan.checks[0].kind == "browser_heading" && plan.checks[0].expected == "Tap counter" && plan.unverified().empty());
-        // A real interaction outside quotes still needs a click check.
-        ScriptedModel clicking;
-        clicking.replies = {say(R"({"checks": [{"Unit": 1, "Feature": "Count", "Kind": "browser_text", "Path": "counter.html", "Target": "", "Expected": "1"}]})")};
-        const DerivedPlan taps = derived::prepare(R"(In counter.html tapping the button makes the count go up to "1")", workspace, &clicking);
-        CHECK(std::none_of(taps.checks.begin(), taps.checks.end(), [](const DerivedCheck& check) { return check.kind == "browser_text"; }));
-    }
-    if (browser::find().empty()) {
-        std::cout << "  (no browser on this computer: the counter page was not clicked)\n";
-        return;
-    }
-    Sandbox box;
-    box.write("index.html", "<!doctype html><button onclick=\"var c=document.getElementById('c');c.textContent=Number(c.textContent)+1\">Add</button><p>Count: <span id=c>0</span></p>");
-    const Workspace workspace(box.project.string());
-    DerivedPlan plan;
-    plan.units = {twice.feature};
-    plan.checks = {twice};
-    std::vector<DerivedResult> results = derived::verify(plan, workspace);
-    CHECK(results.size() == 1 && results[0].state == "passed");
-    plan.checks[0].expected = "5";
-    plan.checks[0].feature = "click Add and the count shows 5";
-    box.write("index.html", "<!doctype html><button onclick=\"document.getElementById('c').textContent='1'\">Add</button><p>Count: <span id=c>0</span></p>");
-    results = derived::verify(plan, workspace);
-    CHECK(results.size() == 1 && results[0].state == "failed" && results[0].detail == "Clicked 'Add' 5 times. The page never displayed '5'.");
-}
-
-/// A8: after every check of a page passes, a model that reads images looks at it, and a "no" goes back once.
-static void test_visual_judgement() {
-    // The judge's reply, read strictly.
-    CHECK(Agent::parse_verdict(R"(Here: {"verdict":"no","reason":"The heading is grey on grey.","missing":"A visible heading"})").verdict == "no");
-    CHECK(Agent::parse_verdict("yes it looks fine").verdict == "unsure" && Agent::parse_verdict(R"({"verdict":"maybe"})").verdict == "unsure");
-    const Agent::VisualVerdict refused = Agent::parse_verdict(R"({"verdict":"no","reason":"The heading is grey on grey.","missing":"A visible heading"})");
-    CHECK(Agent::visual_hand_back(refused) == "A model that looked at the page says it does not match yet: The heading is grey on grey. Missing: A visible heading");
-    if (browser::find().empty()) {
-        std::cout << "  (no browser on this computer: the page was not captured or looked at)\n";
-        return;
-    }
-    Sandbox box;
-    SessionStore store(box.home);
-    const auto allow = [](const ApprovalRequest&) { return true; };
-    // The user asks for checks (agent-loop.md §1); no model call plans them before the request.
-    const std::string request = R"(In index.html show a heading "Orders". Make it look calm. Check it in the browser.)";
-    const std::string page = "<!doctype html><h1>Orders</h1>";
-    {
-        // The judge says no, then yes: the model is handed the reason once, and the unverified requirement is checked by looking.
-        Session session = store.create(box.project.string(), Permission::Auto);
-        ScriptedModel model, judge;
-        model.replies = {call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done."),
-                         call("write_file", {{"path", "index.html"}, {"content", "<!doctype html><body style=\"background:#eef\"><h1>Orders</h1></body>"}}), say("Calmer now.")};
-        judge.replies = {say(R"({"verdict":"no","reason":"The page is plain white.","missing":"A calm colour"})"), say(R"({"verdict":"yes","reason":"Calm blue page with the heading.","missing":""})")};
-        Agent agent(store, model, allow, [](const AgentEvent&) {});
-        agent.set_judge(&judge, "judge-model");
-        agent.run(session, request);
-        // One hand-back (agent-loop.md §2); the second look is still recorded.
-        CHECK(session.state == "Completed" && model.seen.size() == 4 && judge.seen.size() == 2);
-        CHECK(starts_with(model.seen[2].back().content, "A model that looked at the page says it does not match yet: The page is plain white. Missing: A calm colour") &&
-              ends_with(model.seen[2].back().content, "Fix what is real, then answer again."));
-        CHECK(judge.seen[0][0].content == Agent::kJudgeSystem && judge.seen[0][1].images.size() == 1 && starts_with(judge.seen[0][1].images[0], "data:image/png;base64,"));
-        CHECK(judge.seen[0][1].content.find("Make it look calm") != std::string::npos);
-        std::vector<const Activity*> looks;
-        for (const Activity& activity : session.activities) {
-            if (activity.tool == "visual_check") looks.push_back(&activity);
-        }
-        CHECK(looks.size() == 2 && looks[0]->verdict == "no" && looks[1]->verdict == "yes" && looks[0]->judge == "judge-model" && fs::exists(looks[1]->image));
-        CHECK(std::count_if(session.caught.begin(), session.caught.end(), [](const Caught& entry) { return entry.kind == "visual_no"; }) == 1);
-        CHECK(session.turns.back().checks && session.turns.back().checks->unverified.empty() && session.turns.back().checks->looked == (std::vector<std::string>{"Make it look calm"}));
-        CHECK(scenes::kind_of("visual_check") == scenes::Kind::Page);
-        const std::optional<ModelRecord> judged = records::find("judge-model", box.home);
-        CHECK(judged && judged->visual.looks == 2 && judged->visual.no == 1 && judged->visual.yes == 1);
-    }
-    {
-        // No model that reads images: the page is not looked at, and the run says so.
-        Session session = store.create(box.project.string(), Permission::Auto);
-        ScriptedModel model;
-        model.replies = {call("write_file", {{"path", "index.html"}, {"content", page}}), say("Done.")};
-        Agent(store, model, allow, [](const AgentEvent&) {}).run(session, request);
-        CHECK(session.state == "Completed" && session.activities.back().tool == "visual_check" && session.activities.back().result == Agent::kNoJudge && session.activities.back().state == "skipped");
-        CHECK(session.turns.back().checks && session.turns.back().checks->unverified == (std::vector<std::string>{"Make it look calm"}));
-    }
+    CHECK(strip.strip().front() == "41.2 tok/s");  // no zero counters
 }
 
 /// The JSON report a delegate_task call handed back to the run, from the run's own messages.
@@ -6141,460 +5657,6 @@ static void test_background_without_git() {
     CHECK(shell::run("git status --porcelain", fresh, false).output.find("?? calc.py") != std::string::npos);  // the user's files are left as they were
 }
 
-// ---- the before-and-after test proof (docs/design/test-proof.md), as Windows' TestProofChecks -------------------
-
-/// shared/test-proof in the repository, found from the source folder meson names (the tests may be built elsewhere).
-static fs::path shared_test_proof() {
-#ifdef MASON_SOURCE_DIR
-    const fs::path from_source = fs::path(MASON_SOURCE_DIR).parent_path() / "shared" / "test-proof";
-    if (fs::exists(from_source / "frameworks.json")) return from_source;
-#endif
-    for (fs::path dir = fs::absolute(fs::path(__FILE__)).parent_path(); !dir.empty() && dir != dir.parent_path(); dir = dir.parent_path()) {
-        if (fs::exists(dir / "shared" / "test-proof" / "frameworks.json")) return dir / "shared" / "test-proof";
-    }
-    return {};
-}
-
-static std::string json_text(const json& item, const char* key) { return item.contains(key) && item[key].is_string() ? item[key].get<std::string>() : ""; }
-
-static TestRun proof_run_of(const json& results, bool usable = true) {
-    TestRun run{usable, usable ? "" : "it didn't build", {}, 0};
-    for (const json& r : results) {
-        TestOutcome outcome{r[0].get<std::string>(), r[1].get<std::string>(), "", std::nullopt};
-        if (r.size() > 2) outcome.file = r[2].get<std::string>();
-        run.results.push_back(outcome);
-    }
-    return run;
-}
-
-static void test_test_proof() {
-    const fs::path shared = shared_test_proof();
-    CHECK(!shared.empty());
-    if (shared.empty()) return;
-    Sandbox box;
-
-    // The catalog: the build carries the shared file byte for byte (as Git stores it, with LF line endings).
-    {
-        const std::string file = replace_all(read_file(shared / "frameworks.json"), "\r\n", "\n");
-        CHECK(std::string(test_frameworks::catalog_text()) == file);
-        const std::vector<TestFramework>& rows = test_frameworks::catalog();
-        const std::vector<TestFramework> parsed = test_frameworks::parse(file);
-        CHECK(rows.size() == parsed.size() && rows.size() >= 45);
-        const std::set<std::string> readers = {"junit", "trx", "tap", "go-json", "dart-json", "jest-json", "rspec-json", "cargo-text", "nextest-text", "unittest-text", "minitest-text", "exit"};
-        std::set<std::string> keys;
-        for (const TestFramework& row : rows) {
-            CHECK(readers.count(row.reader) && !row.markers.empty() && !row.program.empty() && !row.command.empty() && !row.report.empty());
-            CHECK(keys.insert(row.key).second);
-            if (row.command.find("{report}") != std::string::npos) CHECK(row.report.find("{report}") != std::string::npos);
-            if (row.build_dirs) CHECK(row.command.find("{buildDir}") != std::string::npos);
-        }
-        const auto glob = [](const std::string& pattern, const std::string& path) { return std::regex_match(path, test_frameworks::glob_regex(pattern)); };
-        CHECK(glob("**/test_*.py", "test_a.py") && glob("**/test_*.py", "a/b/test_a.py") && !glob("**/test_*.py", "a/b/atest_a.py"));
-        CHECK(glob("src/*.ts", "src/a.ts") && !glob("src/*.ts", "src/x/a.ts") && glob("**/__tests__/**", "src/__tests__/a/b.js"));
-    }
-
-    // Readers: every shared case.
-    {
-        const json document = json::parse(read_file(shared / "fixtures" / "readers.json"));
-        for (const json& c : document["cases"]) {
-            std::vector<std::string> documents;
-            for (const json& d : c["documents"]) documents.push_back(d.get<std::string>());
-            const std::vector<TestOutcome> results = test_reports::read(c["reader"].get<std::string>(), documents);
-            bool ok = results.size() == c["expected"].size();
-            for (const json& e : c["expected"]) {
-                const auto found = std::find_if(results.begin(), results.end(), [&](const TestOutcome& r) { return r.id == e["id"].get<std::string>(); });
-                ok = ok && found != results.end() && found->outcome == e["outcome"].get<std::string>() &&
-                     (!e.contains("file") || found->file == std::optional<std::string>(e["file"].get<std::string>())) &&
-                     (!e.contains("message") || found->message.find(e["message"].get<std::string>()) != std::string::npos);
-            }
-            if (!ok) {
-                std::cerr << "  reader case: " << c["name"].get<std::string>() << " →";
-                for (const TestOutcome& r : results) std::cerr << " " << r.id << "=" << r.outcome << (r.file ? "@" + *r.file : "") << ";";
-                std::cerr << "\n";
-            }
-            CHECK(ok);
-        }
-    }
-
-    // Detection: every shared case, with every program counted as installed unless the case lists it as missing.
-    {
-        const json document = json::parse(read_file(shared / "fixtures" / "detection.json"));
-        int n = 0;
-        for (const json& c : document["cases"]) {
-            const fs::path project = box.base / "detect" / std::to_string(++n);
-            fs::create_directories(project);
-            for (const auto& [name, content] : c["files"].items()) {
-                fs::create_directories((project / name).parent_path());
-                std::ofstream(project / name, std::ios::binary) << content.get<std::string>();
-            }
-            std::set<std::string> missing;
-            if (c.contains("missing")) for (const json& m : c["missing"]) missing.insert(m.get<std::string>());
-            std::vector<std::string> changed;
-            for (const json& x : c["changed"]) changed.push_back(x.get<std::string>());
-            const std::vector<TestSuite> suites = test_frameworks::detect(project.string(), changed, [](const std::string&) { return true; },
-                                                                          [&](const TestFramework& framework, const std::string&) { return missing.count(framework.key) ? std::nullopt : std::optional<std::string>(framework.key); });
-            std::vector<std::string> expected, found;
-            for (const json& e : c["expected"]) expected.push_back(e["key"].get<std::string>() + "@" + e["folder"].get<std::string>());
-            for (const TestSuite& suite : suites) found.push_back(suite.framework.key + "@" + suite.relative);
-            bool ok = found == expected;
-            if (ok && !suites.empty() && c.contains("tests")) for (const json& t : c["tests"]) ok = ok && test_frameworks::is_test_file(suites[0], project.string(), t.get<std::string>());
-            if (ok && !suites.empty() && c.contains("sources")) for (const json& t : c["sources"]) ok = ok && !test_frameworks::is_test_file(suites[0], project.string(), t.get<std::string>());
-            if (!ok) std::cerr << "  detection case: " << c["name"].get<std::string>() << " → " << join(found, ", ") << "\n";
-            CHECK(ok);
-        }
-    }
-
-    // Verdicts: every shared case.
-    {
-        const json document = json::parse(read_file(shared / "fixtures" / "verdicts.json"));
-        const auto pytest = std::find_if(test_frameworks::catalog().begin(), test_frameworks::catalog().end(), [](const TestFramework& f) { return f.key == "pytest"; });
-        CHECK(pytest != test_frameworks::catalog().end());
-        const std::string folder = fs::absolute(box.base).lexically_normal().string();
-        const TestSuite suite{*pytest, folder, "python", std::nullopt, ""};
-        for (const json& c : document["cases"]) {
-            const TestRun after = proof_run_of(c["after"]);
-            std::optional<TestRun> before, confirm;
-            if (!c["before"].is_null()) before = proof_run_of(c["before"]["results"], c["before"]["usable"].get<bool>());
-            if (c.contains("confirm")) confirm = proof_run_of(c["confirm"]);
-            std::set<std::string> tests, sources, flaky, fresh;
-            for (const json& x : c["testFiles"]) tests.insert(x.get<std::string>());
-            for (const json& x : c["sourceFiles"]) sources.insert(x.get<std::string>());
-            if (c.contains("flaky")) for (const json& x : c["flaky"]) flaky.insert(x.get<std::string>());
-            if (c.contains("newTests")) for (const json& x : c["newTests"]) fresh.insert(x.get<std::string>());
-            const test_proof::Judged judged = test_proof::judge(suite, after, before ? &*before : nullptr, confirm ? &*confirm : nullptr, tests, sources, folder,
-                                                                [&](const std::string& id) { return flaky.count(id) > 0; }, [&](const TestOutcome& t) { return fresh.count(t.id) > 0; });
-            bool ok = judged.tests.size() == c["expected"].size() && judged.still_passing == c["still"].get<int>() && judged.uncompared == c["uncompared"].get<int>();
-            for (size_t i = 0; ok && i < judged.tests.size(); i++) {
-                const json& e = c["expected"][i];
-                ok = judged.tests[i].id == json_text(e, "id") && judged.tests[i].verdict == json_text(e, "verdict") && judged.tests[i].before == json_text(e, "before");
-            }
-            if (!ok) {
-                std::cerr << "  verdict case: " << c["name"].get<std::string>() << " →";
-                for (const ProofTest& t : judged.tests) std::cerr << " " << t.id << "=" << t.verdict << "/" << t.before << ";";
-                std::cerr << " still " << judged.still_passing << " uncompared " << judged.uncompared << "\n";
-            }
-            CHECK(ok);
-        }
-    }
-
-    // The flaky record: passed and failed on the same code, kept across a reload; unusable runs are not recorded.
-    {
-        const std::string project = box.project.string();
-        TestRecords records = TestRecords::load(box.home, project);
-        records.add("pytest", TestRun{true, "", {{"a", "passed"}, {"b", "passed"}}, 0}, "fp1");
-        records.add("pytest", TestRun{true, "", {{"a", "failed"}, {"b", "failed"}}, 1}, "fp2");
-        records.save();
-        TestRecords again = TestRecords::load(box.home, project);
-        CHECK(!again.is_flaky("pytest", "a"));
-        again.add("pytest", TestRun{true, "", {{"a", "passed"}}, 0}, "fp2");
-        CHECK(again.is_flaky("pytest", "a") && !again.is_flaky("pytest", "b"));
-        again.add("pytest", TestRun{false, "it didn't run", {{"b", "passed"}}, 1}, "fp2");
-        CHECK(!again.is_flaky("pytest", "b"));
-    }
-
-    // The card: a Tests group in plain words, no verdict codes or reader names.
-    {
-        namespace words = check_words;
-        TestProofResult proof;
-        ProofSuite suite{"pytest", "pytest", "", "python -m pytest", "junit"};
-        suite.compared_before = true;
-        suite.still_passing = 41;
-        proof.suites = {suite};
-        proof.tests = {ProofTest{"pytest", "tests.test_calc.test_total", "proven", "", std::string("tests/test_calc.py"), "failed"},
-                       ProofTest{"pytest", "tests.test_calc.test_weak", "doesnt-prove", "", std::string("tests/test_calc.py"), ""},
-                       ProofTest{"pytest", "tests.test_cart.test_add", "broke", "AssertionError: assert 2 == 3\nmore", std::string("tests/test_cart.py"), "passed"}};
-        const words::Card card = words::build(nullptr, {}, &proof, "Needs verification", "1 test fails. See activity.", false);
-        CHECK(card.groups.size() == 1);
-        if (card.groups.size() == 1) {
-            const std::vector<words::Row>& rows = card.groups[0].rows;
-            CHECK(card.groups[0].label == "Tests · pytest" && rows.size() == 4);
-            if (rows.size() == 4) {
-                CHECK(rows[0].what == "`test_add` broke" && rows[0].saw == std::optional<std::string>("AssertionError: assert 2 == 3") && rows[0].expected == std::optional<std::string>("Passes, as before"));
-                CHECK(rows[1].what == "`test_total` proves the change" && rows[1].how == "Failed before your change, passes now");
-                CHECK(rows[2].what == "`test_weak` passes with or without your change" && rows[3].what == "41 other tests still pass" && rows[3].how == "Ran before and after your change");
-            }
-        }
-        CHECK(card.headline == "1 of 4 checks failed" && card.tone == words::Tone::Bad);
-        const std::string text = words::text(card);
-        CHECK(text.find("doesnt-prove") == std::string::npos && text.find("junit") == std::string::npos && text.find("Tests · pytest") != std::string::npos);
-        TestProofResult only;
-        ProofSuite zig{"zig", "zig build test", "", "zig build test", "exit"};
-        zig.compared_before = true;
-        only.suites = {zig};
-        only.tests = {ProofTest{"zig", "", "proven", "", std::nullopt, "failed"}};
-        const words::Card whole = words::build(nullptr, {}, &only, "Completed", "", false);
-        CHECK(whole.groups.size() == 1 && whole.groups[0].rows.size() == 1 && whole.groups[0].rows[0].what == "The project's tests prove the change" && whole.headline == "The check passed");
-        // A request with a proof and no other checks still has a card, and the proof survives a save.
-        Turn turn;
-        turn.request = "Fix total";
-        turn.test_proof = proof;
-        CHECK(words::for_turn(turn, "Completed", "", false).has_value());
-        const TestProofResult round = test_proof_from_json(json::parse(test_proof_json(proof).dump()));
-        CHECK(round.tests.size() == 3 && round.tests[2].before == "passed" && round.tests[0].file == std::optional<std::string>("tests/test_calc.py") && round.suites[0].still_passing == 41);
-        CHECK(test_proof::short_name("lib::tests::sums") == "sums" && test_proof::short_name("CartTest#test_totals") == "test_totals" && test_proof::short_name("cart adds an item") == "cart adds an item");
-        CHECK(test_proof::mentions("it('adds an item', ...)", "cart adds an item") && !test_proof::mentions("def test_old", "t.test_new"));
-    }
-
-    // A real Python project: the proof puts the original code back, runs unittest, and restores the change.
-    const auto unittest = std::find_if(test_frameworks::catalog().begin(), test_frameworks::catalog().end(), [](const TestFramework& f) { return f.key == "unittest"; });
-    const fs::path project = box.base / "python";
-    fs::create_directories(project);
-    if (!test_frameworks::find_program(*unittest, project.string())) {
-        std::cout << "  (no python3 on this computer: the test proof was not run end to end)\n";
-        return;
-    }
-    const Workspace workspace(project.string());
-    const fs::path home = box.home;
-    int runs = 0;
-    const auto run = [&](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& cancel) {
-        runs++;
-        const CommandResult result = shell::run("cd -- " + shell::quote(folder) + " && " + line, workspace, false, static_cast<double>(limit.count()), cancel);
-        return TestCommandResult{result.exit_code, result.output, result.timed_out, result.truncated};
-    };
-    const auto write = [&](const std::string& name, const std::string& content) { std::ofstream(project / name, std::ios::binary) << content; };
-    const auto read = [&](const std::string& name) { return read_file(project / name); };
-    const auto calc = [](const std::string& body) { return "def total(xs):\n    " + body + "\n"; };
-    const std::string old_tests = "import unittest\nfrom calc import total\n\nclass CalcTest(unittest.TestCase):\n    def test_type(self):\n        self.assertIsInstance(total([1]), int)\n";
-    const std::string new_tests = old_tests + "\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n";
-    write("calc.py", calc("return sum(xs) - 1"));
-    write("test_calc.py", old_tests);
-    // The "before" side runs in a temporary Git worktree (docs/design/agent-loop.md §2), so the project is a repository.
-    const auto git_init = [](const Workspace& where) {
-        return shell::run("git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -q -m start", where, false, 30).exit_code == 0;
-    };
-    CHECK(git_init(workspace));
-    // The user's files are never swapped: every run sees the change on disk.
-    std::vector<std::string> folders;
-    bool swapped_on_disk = false;
-    std::string expected_on_disk = calc("return sum(xs) - 1");
-    const auto watched = [&](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& cancel) {
-        folders.push_back(folder);
-        if (read("calc.py") != expected_on_disk) swapped_on_disk = true;
-        return run(line, folder, limit, cancel);
-    };
-    const auto context = [&](const snapshot::Map& start) {
-        test_proof::Context c;
-        c.root = project.string();
-        c.home = home;
-        c.start = start;
-        c.run = watched;
-        return c;
-    };
-    const auto ends = [](const std::string& id, const std::string& name) { return ends_with(id, name); };
-
-    // 1. The fix and a new test: the new test failed on the original code and passes now.
-    snapshot::Map start = snapshot::capture(workspace);
-    write("calc.py", calc("return sum(xs)"));
-    write("test_calc.py", new_tests);
-    expected_on_disk = calc("return sum(xs)");
-    std::optional<TestProofResult> proof = test_proof::prove(context(start));
-    CHECK(!swapped_on_disk && folders.size() == 2 && folders[1].find("/.mason-sandbox/test-proof-") != std::string::npos);
-    CHECK(proof && proof->tests.size() == 1 && ends(proof->tests[0].id, "test_total") && proof->tests[0].verdict == "proven" && proof->tests[0].before == "failed" &&
-          proof->suites.size() == 1 && proof->suites[0].still_passing == 1 && proof->blocking().empty());
-    if (proof && !proof->suites.empty() && (proof->tests.size() != 1 || !proof->suites[0].problem.empty())) std::cerr << "  proof: " << proof->suites[0].problem << proof->suites[0].before_problem << "\n";
-    CHECK(read("calc.py") == calc("return sum(xs)") && read("test_calc.py") == new_tests && fs::is_empty(project / ".mason-sandbox"));
-
-    // 2. A change that breaks a passing test is a break, confirmed by one more run.
-    start = snapshot::capture(workspace);
-    write("calc.py", calc("return sum(xs) * 2"));
-    expected_on_disk = calc("return sum(xs) * 2");
-    runs = 0;
-    proof = test_proof::prove(context(start));
-    const std::vector<ProofTest> blocking = proof ? proof->blocking() : std::vector<ProofTest>{};
-    CHECK(blocking.size() == 1 && ends(blocking[0].id, "test_total") && blocking[0].verdict == "broke" && runs == 3);
-    CHECK(proof && test_proof::handback(*proof) && test_proof::handback(*proof)->find("passed before your change and fails now") != std::string::npos);
-
-    // 3. Stopped while the original code is back: the change is restored anyway.
-    start = snapshot::capture(workspace);
-    write("calc.py", calc("return sum(xs) + 0"));
-    expected_on_disk = calc("return sum(xs) + 0");
-    {
-        const CancelToken stop = make_cancel();
-        int calls = 0;
-        test_proof::Context stopping = context(start);
-        stopping.run = [&](const std::string& line, const std::string& folder, std::chrono::seconds limit, const CancelToken& cancel) {
-            if (++calls == 2) {
-                stop->store(true);
-                throw Cancelled();
-            }
-            return run(line, folder, limit, cancel);
-        };
-        bool stopped = false;
-        try {
-            test_proof::prove(stopping, stop);
-        } catch (const Cancelled&) {
-            stopped = true;
-        }
-        CHECK(stopped && read("calc.py") == calc("return sum(xs) + 0"));
-    }
-
-    // 4. A crash while the original code is back: the next run's recovery puts the change back, and never overwrites a
-    // file that changed since Mason left it.
-    {
-        const snapshot::Stored from = snapshot::store(home, workspace, start);
-        const snapshot::Stored after = snapshot::store(home, workspace, snapshot::capture(workspace));
-        write("calc.py", calc("return 42"));
-        const fs::path journal = test_proof::journal_path(home, project.string());
-        fs::create_directories(journal.parent_path());
-        write_file_atomic(journal, json{{"after", after.id}, {"from", from.id}}.dump());
-        const std::vector<std::string> conflicts = test_proof::recover(home, project.string());
-        CHECK(read("calc.py") == calc("return 42") && conflicts == std::vector<std::string>{"calc.py"} && !fs::exists(journal));
-        write("calc.py", calc("return sum(xs) * 2"));
-        write_file_atomic(journal, json{{"after", after.id}, {"from", from.id}}.dump());
-        test_proof::recover(home, project.string());
-        CHECK(read("calc.py") == calc("return sum(xs) + 0") && !fs::exists(journal));
-    }
-
-    // 5. Only tests changed: nothing to compare, the tests just run.
-    start = snapshot::capture(workspace);
-    write("test_calc.py", old_tests + "\n    def test_empty(self):\n        self.assertEqual(total([]), 0)\n");
-    runs = 0;
-    proof = test_proof::prove(context(start));
-    CHECK(proof && proof->only_tests_changed && runs == 1 && proof->suites.size() == 1 && proof->suites[0].still_passing == 2);
-
-    // A test program that stops with an error and prints nothing (one that can't start, say) is a problem with a reason.
-    start = snapshot::capture(workspace);
-    write("calc.py", calc("return sum(xs) + 1"));
-    expected_on_disk = calc("return sum(xs) + 1");
-    {
-        test_proof::Context silent = context(start);
-        silent.run = [](const std::string&, const std::string&, std::chrono::seconds, const CancelToken&) { return TestCommandResult{139, "", false, false}; };
-        proof = test_proof::prove(silent);
-        CHECK(proof && proof->suites.size() == 1 && proof->suites[0].problem == "it stopped without printing anything" && proof->tests.empty());
-    }
-
-    // Through the agent: outside Auto Mason asks once with the commands, runs the proof when the model finishes, and the
-    // status line and the activity say what it proved.
-    {
-        Sandbox agent_box;
-        agent_box.write("calc.py", calc("return sum(xs) - 1"));
-        agent_box.write("test_calc.py", old_tests);
-        CHECK(git_init(Workspace(agent_box.project.string())));
-        SessionStore store(agent_box.home);
-        Session session = store.create(agent_box.project.string(), Permission::WorkspaceEdits);
-        // "Prove changes with tests" is off by default: nothing runs, nothing is asked.
-        {
-            ScriptedModel plain;
-            plain.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs) - 2")}}), say("Changed.")};
-            std::vector<std::string> asked;
-            Agent off(store, plain, [&](const ApprovalRequest& request) { asked.push_back(request.title); return true; }, [](const AgentEvent&) {});
-            CHECK(!off.prove_changes && std::string(Agent::kProveLabel) == "Prove changes with tests");
-            off.run(session, "Change total.");
-            CHECK(asked.empty() && !session.turns.back().test_proof && std::none_of(session.activities.begin(), session.activities.end(), [](const Activity& a) { return a.tool == "test_proof"; }));
-            Agent::undo_latest(session, store);
-        }
-        // Skipped when the model already ran tests that passed after its last edit.
-        {
-            ScriptedModel tested;
-            tested.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs) - 1")}}), call("run_shell", {{"command", "python3 -m unittest -q"}}), say("Tests pass.")};
-            Agent skipping(store, tested, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
-            skipping.prove_changes = true;
-            skipping.run(session, "Keep total.");
-            CHECK(!session.turns.back().test_proof && Agent::runs_tests("python3 -m unittest -q") && Agent::runs_tests("npm test") && !Agent::runs_tests("ls tests"));
-        }
-        ScriptedModel model;
-        model.replies = {call("read_file", {{"path", "calc.py"}}), call("read_file", {{"path", "test_calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs)")}}), call("write_file", {{"path", "test_calc.py"}, {"content", new_tests}}), say("Fixed total.")};
-        std::vector<std::string> titles;
-        Agent agent(store, model, [&](const ApprovalRequest& request) { titles.push_back(request.title); return true; }, [](const AgentEvent&) {});
-        agent.prove_changes = true;
-        agent.run(session, "Fix total and add a test.");
-        CHECK(titles == std::vector<std::string>{"Run the project's tests before and after the change?"});
-        const Turn& turn = session.turns.back();
-        CHECK(turn.test_proof && turn.test_proof->proven() == 1);
-        CHECK(session.state == "Completed" && session.detail == "2 files changed · proven by 1 test" && session.ending && session.ending->code == "done");
-        const auto activity = std::find_if(session.activities.begin(), session.activities.end(), [](const Activity& a) { return a.tool == "test_proof"; });
-        CHECK(activity != session.activities.end() && activity->subject == "unittest before and after your change" && activity->state == "completed" && activity->result.find("proves the change") != std::string::npos);
-        CHECK(scenes::label(scenes::group(session.activities).back(), session.activities) == "Ran unittest before and after your change");
-        const std::optional<Session> saved = store.reload(session.id);
-        CHECK(saved && saved->turns.back().test_proof && saved->turns.back().test_proof->proven() == 1);
-
-        // A change that breaks the test goes back to the model, as a regression on the ledger.
-        ScriptedModel breaking;
-        breaking.replies = {call("read_file", {{"path", "calc.py"}}), call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs) * 2")}}), say("Done."), say("Done.")};
-        Agent breaker(store, breaking, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {});
-        breaker.prove_changes = true;
-        breaker.run(session, "Double it.");
-        const bool handed = std::any_of(session.messages.begin(), session.messages.end(), [](const ChatMessage& m) { return m.role == "user" && m.content.find("passed before your change and fails now") != std::string::npos; });
-        CHECK(handed && std::any_of(session.turns.back().caught.begin(), session.turns.back().caught.end(), [](const Caught& c) { return c.kind == "regression"; }));
-        CHECK(session.ending && session.ending->code == "unverified");
-        // Declined: the proof does not run.
-        ScriptedModel declined;
-        declined.replies = {call("write_file", {{"path", "calc.py"}, {"content", calc("return sum(xs)")}}), say("Done.")};
-        Agent decliner(store, declined, [](const ApprovalRequest&) { return false; }, [](const AgentEvent&) {});
-        decliner.prove_changes = true;
-        decliner.run(session, "Put it back.");
-        CHECK(!session.turns.back().test_proof);
-    }
-}
-
-// The checks card in plain words (docs/design/run-screen.md §1), as Windows' CheckWordsChecks: headlines follow the
-// run's state, rows say what was checked and how, failures show Expected / Saw, and no internal identifiers reach the text.
-static void test_check_words() {
-    namespace words = check_words;
-    const DerivedCheck heading{1, "About page creation", "browser_heading", "about.html", "", "About", {}, ""};
-    const DerivedCheck text{1, "About page content", "browser_text", "about.html", "", "Made with Mason", {}, ""};
-    const DerivedCheck duplicate{1, "About page creation again", "browser_heading", "./about.html", "", "About", {}, ""};
-    const std::vector<std::string> units = {"Create about.html with a heading \"About\"", "Style the heading dark blue"};
-    DerivedReceipt receipt;
-    receipt.results = {{heading, "passed", ""}, {text, "passed", ""}, {duplicate, "passed", ""}};
-    receipt.looked = {"Style the heading dark blue"};
-    const words::Card card = words::build(receipt, units, "Needs verification",
-        "6 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself, or run again with a larger model.", false,
-        "mason-chat-2ab9a710f231");
-    std::vector<words::Row> rows;
-    for (const words::Group& group : card.groups) rows.insert(rows.end(), group.rows.begin(), group.rows.end());
-    // The headline comes from the checks, never from the session's state on its own (docs/design/thread-first.md §4).
-    CHECK(card.headline == "All 3 checks passed" && card.tone == words::Tone::Good);
-    // Rows say what was checked and how, and a repeated check shows once.
-    CHECK(rows.size() == 3 && rows[0].what == "Heading reads “About”" && rows[0].how == "Opened about.html in Chromium · desktop width" && rows[1].what == "Page says “Made with Mason”");
-    // A model's look is named plainly, never by its served alias.
-    CHECK(rows[2].mark == words::Mark::Looked && rows[2].how == "The model looked at the page");
-    const std::string everything = words::text(card, true);
-    CHECK(everything.find("browser_") == std::string::npos && everything.find("SHA-256") == std::string::npos && everything.find("2ab9a710") == std::string::npos &&
-          everything.find("unverified") == std::string::npos);
-
-    // A failure shows Expected and Saw in plain words, not the raw timeout or step name.
-    const DerivedCheck cart{1, "Add to cart", "browser_click", "index.html", "Add", "1 item", {}, ""};
-    DerivedReceipt failing;
-    failing.results = {{cart, "failed", "expect_text: the page does not show it"}};
-    const words::Card failed = words::build(failing, {"A shop"}, "Completed", "", false);
-    const words::Row& row = failed.groups.at(0).rows.at(0);
-    CHECK(failed.headline == "1 of 1 check failed" && failed.tone == words::Tone::Bad && row.what == "Clicking “Add” shows “1 item”" && row.expected == std::optional<std::string>("1 item") &&
-          row.saw == std::optional<std::string>("Not on the page") && failed.subline == row.what);
-    CHECK(words::saw(cart, "index.html · click 'Add' and observe new visible text '1 item' · Timeout 2200ms exceeded.") == "Not on the page after 2.2 seconds");
-    CHECK(words::saw(cart, "Clicked 'Add' 3 times. The page never displayed '3'.") == "Not on the page after 3 clicks");
-    // A scenario step's failure becomes a sentence, in the Linux form and in the Windows one.
-    const DerivedCheck flow{1, "Independent review · cart", "browser_flow", "index.html", "independent-1", "", {}, ""};
-    CHECK(words::saw(flow, "at 390px, step 2, text #cart: expected '1 item', observed '' (0 visible)") == "Nothing matching was on the page, at step 2");
-    CHECK(words::saw(flow, "index.html · Step 2 after click #add, text #cart: expected '1 item', observed '' (0 visible).") == "Nothing matching was on the page, at step 2");
-    CHECK(words::what(flow) == "Cart");
-
-    // Replaced checks drop their kind; the status line keeps one short line.
-    CHECK(words::replaced("Page [browser_heading] · expected: Tap counter") == "Page · “Tap counter”");
-    CHECK(words::status_line("6 feature checks passed. The model could not design valid independent browser tests, so that extra review did not run. Look at the page yourself.") ==
-              "6 checks passed · the extra review couldn't run on this page" &&
-          words::status_line("Running step 3") == "Running step 3");
-    // A clean pass reads as one.
-    DerivedReceipt clean;
-    clean.results = {{heading, "passed", ""}};
-    const words::Card good = words::build(clean, {"A page"}, "Completed", "", false);
-    CHECK(good.headline == "The check passed" && good.tone == words::Tone::Good && good.subline == "In Chromium at desktop width");
-    // No browser here: the checks did not run, and the reason is said plainly.
-    DerivedReceipt nobrowser;
-    nobrowser.results = {{heading, "notRun", "No Chrome, Chromium, Edge or Brave on this computer."}};
-    const words::Card idle = words::build(nobrowser, {"A page"}, "Completed", "", false);
-    CHECK(idle.headline == "Checks didn't run" && idle.tone == words::Tone::Idle && idle.groups.at(0).rows.at(0).how == "No browser on this computer to open the page");
-    // While the request runs, planned checks read as still to check.
-    Turn running;
-    running.request = "Add a heading";
-    running.planned_checks = 2;
-    const std::optional<words::Card> live = words::for_turn(running, "Running", "", true);
-    CHECK(live && live->headline == "Checking…" && live->subline == "0 of 2 done" && live->tone == words::Tone::Running);
-    CHECK(words::model_name("http://127.0.0.1:8099|mason-chat-2ab9a710f231") == "The model" && words::model_name("Gemma 4") == "Gemma 4");
-    const std::string listed = words::text(failed);
-    CHECK(listed.find("  ✗ Clicking “Add” shows “1 item”\n      Opened index.html in Chromium · desktop width\n      Expected  1 item\n      Saw       Not on the page") != std::string::npos);
-}
-
 // ---- the Models page (docs/design/models-page.md) ------------------------------------------------------------------
 
 static models_view::Machine card_machine(double gib) {
@@ -6845,20 +5907,27 @@ static void test_models_page_coding_test() {
     const TestRecord scored = score(session, 3, 4, 250);
     CHECK(scored.tools_right == 3 && scored.tools_fixed == 1 && scored.tools_wrong == 1 && scored.passing == 3 && scored.of == 4 && !scored.finished && scored.seconds == 250 && scored.tokens_per_second == 44);
     CHECK(score(session, 4, 4, 100).finished && score(session, 9, 4, 1).passing == 4);
-    // The fixture: Mason's coding test ships with four scenarios and a request; the copy leaves out the README.
+    // The fixture: Mason's coding test ships with a request and the four scenarios that score it. The copy the model
+    // works in leaves out the README and the scenarios, which only the scorer reads.
     const fs::path fixture = model_test::fixture_folder();
     CHECK(!fixture.empty());
     if (!fixture.empty()) {
         const fs::path copy = model_test::prepare(fixture, box.base);
-        CHECK(fs::exists(copy / "request.txt") && fs::exists(copy / acceptance::kFilename) && !fs::exists(copy / "README.md"));
-        CHECK(acceptance::read(Workspace(copy.string())).scenarios.size() == 4);
+        CHECK(fs::exists(copy / "request.txt") && fs::exists(copy / "index.html") && !fs::exists(copy / "mason.acceptance.json") && !fs::exists(copy / "README.md"));
+        CHECK_THROWS(model_test::score(box.base, copy));  // a folder without the scenarios scores nothing
+        if (browser::find().empty()) {
+            std::cout << "  (no browser on this computer: the fixture was not scored)\n";
+        } else {
+            // The page as it ships has its three bugs, so it does not pass; the scorer reads the fixture, not the copy.
+            const model_test::Score untouched = model_test::score(fixture, copy);
+            CHECK(untouched.total == 4 && untouched.passing < 4);
+        }
     }
 }
 
-// The result card and its honest status (docs/design/thread-first.md §4): the headline comes only from the checks, a
-// requirement with no automatic check is for you to try, Mason's own page checks count, and nothing says "0/5".
-static void test_honest_status() {
-    namespace words = check_words;
+// The changes card (docs/design/thread-first.md §4): only a run that changed files gets one, its headline says where
+// the changes stand, and nothing on it comes from a check.
+static void test_changes_card() {
     const auto page_check = [](const std::string& page, const std::string& state, const std::string& result) {
         Activity activity;
         activity.tool = "check_page";
@@ -6867,105 +5936,129 @@ static void test_honest_status() {
         activity.result = result;
         return activity;
     };
-    words::RunFacts six;
+    changes_card::RunFacts six;
     six.files = 6;
     six.added = 620;
     six.undecided = 6;
 
-    // Only unverified requirements: no rows, no "for you to try", no "Couldn't check this one"; simply Ready to review
-    // with no check line (docs/design/asks.md §3). Never failed, never "0 passed".
-    Turn untried;
-    untried.request = "Make each page feel like its part of the Earth, and make it fun";
-    DerivedReceipt nothing;
-    nothing.unverified = {"Make each page feel like its part of the Earth", "make it fun"};
-    untried.checks = nothing;
-    std::optional<words::Result> card = words::result(untried, {}, six);
-    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->failed == 0 && card->checked == 0 && card->count.empty() &&
-          card->rows.empty() && card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"}) && card->pose == "ready-to-review");
-    CHECK(card->files == "6 files changed +620 −0" && words::ran(*card).empty());
-    CHECK(words::result_text(*card) == "Ready to review  ·  6 files changed +620 −0");
-    for (const char* gone : {"0 passed", "0/", "try", "Try it", "Not run", "Couldn't check", "Looks right", "Not quite"}) CHECK(words::result_text(*card).find(gone) == std::string::npos);
-    // A changed page offers Open preview when nothing failed.
-    words::RunFacts paged = six;
+    // Review when done, nothing decided yet: Ready to review, with the files figure.
+    Turn built;
+    built.request = "Make each page feel like its part of the Earth, and make it fun";
+    std::optional<changes_card::Card> card = changes_card::build(built, {}, six);
+    CHECK(card && card->outcome == changes_card::Outcome::Ready && card->headline == "Ready to review" && card->count.empty() && card->primary &&
+          card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Commit…"}) && card->pose == "ready-to-review");
+    CHECK(card->files == "6 files changed +620 −0" && changes_card::text(*card) == "Ready to review  ·  6 files changed +620 −0");
+    // A changed page offers Open preview.
+    changes_card::RunFacts paged = six;
     paged.page = "index.html";
-    card = words::result(untried, {}, paged);
+    card = changes_card::build(built, {}, paged);
     CHECK(card && card->page == "index.html" && card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Open preview", "Commit…"}));
 
-    // Mason's own page checks count: one row per page, newest result wins; clicks say how many were tried.
+    // A page the model checked itself is the page Open preview shows; how its check went changes nothing on the card.
     const std::vector<Activity> steps = {
         page_check("atmosphere.html", "failed", "FAILED: atmosphere.html\n1. click Next: FAILED (nothing on the page matches)"),
-        page_check("atmosphere.html", "completed", "PASSED: atmosphere.html\n1. click Next: ok\n2. click Next: ok\nWhat the page shows:\n  Layers"),
         page_check("index.html", "completed", "PASSED: index.html  ·  title: Earth\nWhat the page shows:\n  Home"),
-        page_check("biosphere.html", "running", ""),
     };
-    const std::vector<words::ResultRow> rows = words::page_rows(steps);
-    CHECK(rows.size() == 2 && rows[0].what == "Clicking “Next” works" && rows[0].how == "2 clicks tried" && rows[0].mark == words::Mark::Passed);
-    CHECK(rows[1].what == "index.html opens with no errors" && rows[1].how == "browser");
-    card = words::result(untried, steps, six);
-    CHECK(card && card->outcome == words::Outcome::Ready && card->headline == "Ready to review" && card->count.empty() && card->checked == 2 && card->primary &&
-          card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Open preview", "Commit…"}) && card->pose == "ready-to-review" && card->page == "atmosphere.html");
-    // The footer's "Mason ran" chips are the checks that passed; the CLI text lists them, and nothing to try.
-    CHECK(words::ran(*card) == (std::vector<std::string>{"Clicking “Next” works", "index.html opens with no errors"}));
-    CHECK(words::result_text(*card) == "Ready to review  ·  6 files changed +620 −0\n  ✓ Clicking “Next” works\n  ✓ index.html opens with no errors");
-    // A failing page check is a failed row, with what was expected and what was seen.
-    const std::vector<Activity> broken = {page_check("biosphere.html", "failed", "FAILED: biosphere.html\n1. click Desert: ok\nScript errors:\n  TypeError: climate is undefined\nWhat the page shows:\n  Tundra"),
-                                          page_check("index.html", "completed", "PASSED: index.html")};
-    card = words::result(untried, broken, six);
-    // No Open preview while anything failed.
-    CHECK(card && card->outcome == words::Outcome::Failed && card->headline == "1 check failed" && card->count.empty() && card->actions == (std::vector<std::string>{"Fix it", "Review anyway"}) &&
-          card->pose == "needs-attention" && card->page.empty());
-    CHECK(card->rows[0].mark == words::Mark::Failed && card->rows[0].saw && card->rows[0].saw->find("climate is undefined") != std::string::npos && card->rows[0].expected);
-    CHECK(words::result_text(*card).find("      Expected  ") != std::string::npos && words::result_text(*card).find("      Saw       ") != std::string::npos &&
-          words::result_text(*card).find("  ✓ index.html opens with no errors") != std::string::npos);
+    card = changes_card::build(built, steps, six);
+    CHECK(card && card->outcome == changes_card::Outcome::Ready && card->headline == "Ready to review" && card->page == "atmosphere.html" &&
+          card->actions == (std::vector<std::string>{"Review changes", "Keep all", "Undo all", "Open preview", "Commit…"}));
+    CHECK(changes_card::text(*card) == "Ready to review  ·  6 files changed +620 −0");
 
-    // Keep automatically: "Kept N files" with See changes and Undo run; a request's checks and tried items count.
-    Turn built;
-    built.request = "Add a heading \"About\", and make it look calm";
-    DerivedReceipt receipt;
-    receipt.results = {{DerivedCheck{1, "About", "browser_heading", "about.html", "", "About", {}, ""}, "passed", ""}};
-    receipt.unverified = {"make it look calm"};
-    built.checks = receipt;
-    words::RunFacts kept;
+    // Keep automatically: "Kept N files" with See changes and Undo run.
+    changes_card::RunFacts kept;
     kept.files = 2;
     kept.mode = "keep";
     kept.undecided = 2;
-    card = words::result(built, {}, kept);
-    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 2 files" && card->count.empty() && card->checked == 1 && card->rows.size() == 1 &&
-          card->actions == (std::vector<std::string>{"See changes", "Undo run"}));
+    card = changes_card::build(built, {}, kept);
+    CHECK(card && card->outcome == changes_card::Outcome::Kept && card->headline == "Kept 2 files" && card->count.empty() && !card->primary && card->actions == (std::vector<std::string>{"See changes", "Undo run"}));
     // Review when done, every file decided: it reads as kept.
-    words::RunFacts decided;
+    changes_card::RunFacts decided;
     decided.files = 2;
     decided.kept = 1;
     decided.undone = 1;
-    card = words::result(built, {}, decided);
-    CHECK(card && card->outcome == words::Outcome::Kept && card->headline == "Kept 1 file");
-    // No files changed: no card ("Nothing changed" is gone), unless a check failed, which still offers Fix it.
+    card = changes_card::build(built, {}, decided);
+    CHECK(card && card->outcome == changes_card::Outcome::Kept && card->headline == "Kept 1 file");
+    // An undone run says so, with no files figure and nothing to press.
+    Turn undone = built;
+    undone.undone = true;
+    card = changes_card::build(undone, {}, six);
+    CHECK(card && card->outcome == changes_card::Outcome::Undone && card->headline == "Run undone" && card->pose == "restored" && card->files.empty() && card->actions.empty());
+    CHECK(changes_card::text(*card) == "Run undone\n  Its files were put back");
+    // No files changed: no card, whatever the model's own checks said. The reply ends the turn.
     Turn answered;
     answered.request = "What does this do?";
-    CHECK(!words::result(answered, {}, words::RunFacts{}));
-    CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, words::RunFacts{}));
-    const auto failed_only = words::result(answered, broken, words::RunFacts{});
-    CHECK(failed_only && failed_only->outcome == words::Outcome::Failed && failed_only->actions.front() == "Fix it");
+    CHECK(!changes_card::build(answered, {}, changes_card::RunFacts{}));
+    CHECK(!changes_card::build(answered, steps, changes_card::RunFacts{}));
     // A Plan request gets no card.
-    words::RunFacts asking;
+    changes_card::RunFacts asking = six;
     asking.ask_only = true;
-    CHECK(!words::result(answered, {page_check("index.html", "completed", "PASSED: index.html")}, asking));
+    CHECK(!changes_card::build(answered, steps, asking));
+}
 
-    // The detail's raw counts never reach the status line.
-    CHECK(words::status_line("0/5 feature checks passed.").find("0/5") == std::string::npos && words::status_line("0/5 feature checks passed.").find("0 ") == std::string::npos);
-    CHECK(words::status_line("0 feature checks passed. Mason stopped a loop.") == "Mason stopped a loop");
-    CHECK(words::reason("3/5 feature checks passed. The page did not load.") == "the page did not load");
-    // The old card counts a for-you-to-try requirement neither as failed nor as checked.
-    DerivedReceipt only_try;
-    only_try.unverified = {"It feels right"};
-    const words::Card old = words::build(only_try, {"It feels right"}, "Completed", "", false);
-    CHECK(old.total == 0 && old.failed == 0 && old.headline.find("0") == std::string::npos);
+// What older versions left behind: a saved session with results of checks Mason no longer runs still opens, and a
+// swap of files that 2.13 to 2.21 did not finish is put right before the next request.
+static void test_older_versions() {
+    Sandbox box;
+    const Workspace workspace(box.project.string());
+    SessionStore store(box.home);
+    Session session = store.create(workspace.root(), Permission::Auto);
+    Turn turn;
+    turn.request = "Add a heading";
+    turn.answer = "Added.";
+    turn.caught = {{"loop", "", now_iso(), ""}};
+    session.turns.push_back(turn);
+    session.activities.push_back({"a0", "write_file", "index.html", "completed", ""});
+    json saved = to_json(session);
+    saved["ending"] = {{"code", "unverified"}, {"kept", 1}};
+    saved["state"] = "Completed";
+    saved["activities"][0]["verdict"] = "yes";
+    saved["activities"][0]["judge"] = "judge.gguf";
+    saved["activities"].push_back({{"id", "a1"}, {"tool", "visual_check"}, {"subject", "index.html"}, {"state", "completed"}, {"result", "Looks right"}});
+    json& old = saved["turns"][0];
+    old["plannedChecks"] = 2;
+    old["lookedRight"] = {"index.html"};
+    old["verification"] = {{"workflow", "verify"}, {"command", "make test"}, {"verdict", "passed"}, {"output", "ok"}, {"repairs", 0}, {"exitCode", 0}};
+    old["checks"] = {{"results", json::array({{{"unit", 1}, {"feature", "Heading"}, {"kind", "browser_heading"}, {"path", "index.html"}, {"state", "passed"}}})}, {"unverified", {"make it calm"}}, {"repairs", 1}};
+    old["testProof"] = {{"suites", json::array()}, {"verdict", "proven"}};
+    old["caught"].push_back({{"kind", "visual_no"}, {"detail", "The page did not look right."}, {"at", now_iso()}});
+    old["caught"].push_back({{"kind", "regression"}, {"detail", "A test broke."}, {"at", now_iso()}});
+    const Session opened = session_from_json(saved);
+    CHECK(opened.turns.size() == 1 && opened.turns[0].request == "Add a heading" && opened.turns[0].answer == "Added." && opened.activities.size() == 2 && opened.state == "Completed");
+    CHECK(opened.turns[0].caught.size() == 1 && opened.turns[0].caught[0].kind == "loop");  // what those checks caught is not counted any more
+    CHECK(opened.ending && !ending_style(opened.ending->code));  // an ending Mason no longer gives reads as the session's state
+    const json again = to_json(opened);
+    for (const char* gone : {"plannedChecks", "lookedRight", "verification", "checks", "testProof"}) CHECK(!again["turns"][0].contains(gone));
+    CHECK(!again["activities"][0].contains("verdict") && !again["activities"][0].contains("judge"));
 
-    // verify_acceptance reads as "Checked the request" in Moments.
-    Activity acceptance;
-    acceptance.tool = "verify_acceptance";
-    acceptance.state = "completed";
-    CHECK(scenes::label(scenes::group({acceptance}).back(), {acceptance}) == "Checked the request");
+    // An interrupted swap: calc.py holds the code from before the change, and the record names both captures.
+    const std::string before = "def add(a, b):\n    return a - b\n", after = "def add(a, b):\n    return a + b\n", note = "mine\n";
+    const BlobStore blobs(box.home);
+    const std::string key = sha256_hex(workspace.root()).substr(0, 24);
+    const auto capture = [&](const std::string& id, const json& files) {
+        fs::create_directories(box.home / "snapshots" / key);
+        write_file_atomic(box.home / "snapshots" / key / (id + ".json"), json{{"files", files}}.dump());
+    };
+    capture("original", {{"calc.py", blobs.put(before)}, {"notes.txt", blobs.put("old\n")}});
+    capture("changed", {{"calc.py", blobs.put(after)}, {"notes.txt", blobs.put("new\n")}, {"made.py", blobs.put("x = 1\n")}});
+    fs::create_directories(box.home / "test-proof");
+    const fs::path record = box.home / "test-proof" / (key + ".json");
+    write_file_atomic(record, json{{"from", "original"}, {"after", "changed"}}.dump());
+    box.write("calc.py", before);
+    box.write("notes.txt", note);  // edited by the user since: left alone
+    ScriptedModel model;
+    model.replies = {say("Hello.")};
+    Session next = store.create(workspace.root(), Permission::Auto);
+    Agent(store, model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(next, "Hi");
+    CHECK(box.read("calc.py") == after && box.read("made.py") == "x = 1\n" && box.read("notes.txt") == note && !fs::exists(record));
+    CHECK(next.turns.back().changes.empty());  // putting the files right is not a change of this request
+    // A record that cannot be read is removed and nothing is touched; with no record nothing happens.
+    write_file_atomic(record, "not json");
+    box.write("calc.py", before);
+    CHECK(snapshot::finish_interrupted_swap(box.home, workspace).empty() && !fs::exists(record) && box.read("calc.py") == before);
+    CHECK(snapshot::finish_interrupted_swap(box.home, workspace).empty());
+    write_file_atomic(record, json{{"from", "original"}, {"after", "changed"}}.dump());
+    fs::remove(box.project / "made.py");
+    CHECK(snapshot::finish_interrupted_swap(box.home, workspace) == std::vector<std::string>{"notes.txt"} && box.read("calc.py") == after && fs::exists(box.project / "made.py"));
 }
 
 // Keeping and undoing (docs/design/thread-first.md §4): Keep, Keep all, Undo of a file, of one part and of a run, each
@@ -7535,20 +6628,6 @@ static void test_thinking_for_planning() {
     }
     CHECK(bodies.size() == 3 && !bodies[0].contains("chat_template_kwargs") && bodies[1]["chat_template_kwargs"]["enable_thinking"] == false &&
           bodies[2]["chat_template_kwargs"]["enable_thinking"] == false && !always.thinking_for_planning());
-    // Mason's own planning calls (here the catalog offers) are marked as planning calls.
-    {
-        struct Watching : ChatModel {
-            std::vector<bool> planning;
-            std::string name() const override { return "watching"; }
-            ModelReply complete(const std::vector<ChatMessage>&, const std::vector<ToolSpec>&, const std::function<void(const std::string&)>&, const CancelToken&) override {
-                planning.push_back(in_planning_call());
-                return ModelReply{"{}", {}, 0, "stop", 0, ""};
-            }
-        } watching;
-        catalog::extract("A catalog page with three products", watching, nullptr);
-        CHECK(watching.planning == std::vector<bool>{true});
-    }
-
     // Kept per model file in model-thinking.json, by full path; the older single choice is the default for files
     // without their own, and On when there is neither.
     using namespace models_view;
@@ -8219,7 +7298,6 @@ static void test_step_out() {
         model.replies = {call("run_shell", {{"command", "echo stepped-out"}, {"outside_sandbox", true}, {"reason", "The restore needs registry.npmjs.org."}}),
                          call("run_command", {{"program", "sh"}, {"arguments", json::array({"-c", "echo command-out"})}, {"directory", "."}, {"outside_sandbox", true}, {"reason", "The compiler is refused."}}), say("Done.")};
         Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, quiet);
-        agent.derives_checks = false;
         agent.run(automatic, "Restore the packages.");
         CHECK(asked.size() == 2);
         if (asked.size() == 2) {
@@ -8242,7 +7320,6 @@ static void test_step_out() {
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "touch should-not-run"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Stopped.")};
         Agent agent(store, model, [](const ApprovalRequest&) { return false; }, quiet);
-        agent.derives_checks = false;
         agent.run(declined, "Restore the packages.");
         CHECK(!declined.activities.empty() && declined.activities[0].state == "denied" && !fs::exists(box.project / "should-not-run"));
 
@@ -8253,7 +7330,6 @@ static void test_step_out() {
         ScriptedModel again;
         again.replies = {call("run_shell", {{"command", "echo ruled out"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Done.")};
         Agent ruled_agent(store, again, [&](const ApprovalRequest&) { questions++; return false; }, quiet);
-        ruled_agent.derives_checks = false;
         ruled_agent.run(ruled, "Restore the packages.");
         CHECK(questions == 0 && !ruled.activities.empty() && ruled.activities[0].state == "completed" && ruled.activities[0].result.find("ruled out") != std::string::npos);
     }
@@ -8265,7 +7341,6 @@ static void test_step_out() {
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "echo reviewed"}, {"outside_sandbox", true}, {"reason", "Needs the internet."}}), say("Done.")};
         Agent agent(store, model, [&](const ApprovalRequest& request) { asked.push_back(request); return true; }, quiet);
-        agent.derives_checks = false;
         agent.run(reviewed, "Run it.");
         CHECK(asked.size() == 1 && !asked.empty() && asked[0].title == "echo reviewed" && !reviewed.activities.empty() && !starts_with(reviewed.activities[0].subject, "Outside the sandbox"));
     }
@@ -8277,7 +7352,6 @@ static void test_step_out() {
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "exit 3"}}), say("Failed.")};
         Agent agent(store, model, [](const ApprovalRequest&) { return true; }, quiet);
-        agent.derives_checks = false;
         agent.run(automatic, "Run it.");
         bool told = false;
         for (const ChatMessage& message : automatic.messages) told = told || (message.role == "tool" && message.content.find("run the same command again with outside_sandbox true") != std::string::npos);
@@ -8302,7 +7376,6 @@ static void test_step_out() {
         reply.reasoning = "  The user asks what the app is called; README.md says Avixar.  ";
         model.replies = {reply};
         Agent agent(store, model, [](const ApprovalRequest&) { return false; }, quiet);
-        agent.derives_checks = false;
         agent.run(thinking, "What is the app called?");
         const Turn& turn = thinking.turns.back();
         const auto thought = std::find_if(turn.notes.begin(), turn.notes.end(), [](const TurnNote& note) { return note.kind == "thinking"; });
@@ -8827,7 +7900,7 @@ static void test_review_fixes() {
     const auto never = [](const ApprovalRequest&) { return false; };
     const auto quiet = [](const AgentEvent&) {};
 
-    // 5. Continue on a new agent: the files the paused request wrote count as seen, its start is kept, and it finishes.
+    // 5. Continue on a new agent: the files the paused request wrote count as seen, and it finishes.
     {
         Session session = store.create(root, Permission::WorkspaceEdits);
         ScriptedModel first;
@@ -8836,8 +7909,6 @@ static void test_review_fixes() {
         paused.action_limit = 1;
         paused.run(session, "Make made.txt.");
         CHECK(session.ending && session.ending->code == "step_limit");
-        const std::optional<std::pair<snapshot::Map, bool>> start = request_starts::find(session.id);
-        CHECK(!start);  // the request's start is read only for the test proof, in a Git repository (agent-loop.md §9)
         session.turns.back().finished.clear();
         ScriptedModel second;
         second.replies = {call("write_file", {{"path", "made.txt"}, {"content", "two\n"}}), say("Made it.")};
@@ -9957,21 +9028,16 @@ static void test_agent_loop() {
     };
     const bool have_git = shell::run("git --version", Workspace(fs::temp_directory_path().string()), false, 10).exit_code == 0;
 
-    // §1 Acceptance checks only when the project defines them or the user asks; no model call plans them first.
+    // §1 No model call plans anything before a request, and a reply that changed nothing ends it.
     {
         Sandbox box;
         const Workspace workspace(box.project.string());
-        CHECK(!derived::wanted("Make add return the sum", workspace) && !derived::wanted("Add a page index.html with a title", workspace));
-        CHECK(derived::wanted("Fix the page and check it in the browser", workspace) && derived::wanted("Run the acceptance checks after the fix", workspace));
-        box.write("mason.acceptance.json", "{}");
-        CHECK(derived::wanted("Make add return the sum", workspace));
-        fs::remove(box.project / "mason.acceptance.json");
         SessionStore store(box.home);
         Session session = store.create(workspace.root(), Permission::Auto);
         ScriptedModel model;
         model.replies = {say("It subtracts. Nothing changed.")};
         Agent(store, model, yes, quiet).run(session, "Add a page index.html with the heading Shop");
-        CHECK(model.seen.size() == 1 && session.state == "Completed" && session.turns.back().planned_checks == 0 && session.ending && session.ending->code == "done");
+        CHECK(model.seen.size() == 1 && session.state == "Completed" && session.turns.back().changes.empty() && session.ending && session.ending->code == "done");
     }
 
     // §2 All of Mason's checks together hand the work back at most once: here the project's beforeVerify hook and the
@@ -9989,7 +9055,6 @@ static void test_agent_loop() {
         judge.replies = {say(R"J([{"path": "calc.py", "line": 2, "evidence": "return a * b", "problem": "It multiplies."}])J")};
         Agent agent(store, worker, yes, quiet);
         agent.set_hooks_need_sandbox(false);
-        agent.derives_checks = false;
         agent.set_reviewer(&judge);
         agent.run(session, "Make add return the sum");
         std::vector<std::string> handed;
@@ -10219,7 +9284,6 @@ static void test_agent_loop() {
         ScriptedModel model;
         model.replies = {call("run_shell", {{"command", "exit 3"}}), call("run_shell", {{"command", "git --version && python3 -c 'import site; print(site.ENABLE_USER_SITE)'"}}), say("Done.")};
         Agent agent(store, model, yes, quiet);
-        agent.derives_checks = false;
         agent.run(session, "Fail once");
         CHECK(session.activities.size() == 2);
         if (session.activities.size() == 2) {
@@ -10238,7 +9302,6 @@ static void test_agent_loop() {
         model.replies = {call("write_file", {{"path", "src/app/main.py"}, {"content", "print(1)\n"}}), call("write_file", {{"path", "docs/notes.md"}, {"content", "x\n"}}),
                          call("list_files", {{"path", "src"}}), say("Added the files.")};
         Agent agent(store, model, yes, quiet);
-        agent.derives_checks = false;
         agent.run(session, "Add src/app/main.py and docs/notes.md");
         CHECK(model.seen_tool_bytes.size() == 4 && !model.seen_tool_bytes[0].empty());
         for (const std::string& bytes : model.seen_tool_bytes) CHECK(bytes == model.seen_tool_bytes.front());
@@ -10257,7 +9320,6 @@ static void test_agent_loop() {
         answer.reasoning = "MASON-REASONING-MARKER again";
         model.replies = {thought, answer, say("Still subtracts.")};
         Agent agent(store, model, yes, quiet);
-        agent.derives_checks = false;
         agent.run(session, "What does add do?");
         agent.run(session, "And now?");
         CHECK(model.seen.size() == 3);
@@ -10298,7 +9360,6 @@ static void test_agent_loop() {
         closing.finish_reason = "length";
         model.replies.push_back(closing);
         Agent agent(store, model, yes, quiet);
-        agent.derives_checks = false;
         agent.run(session, "Write six parts");
         CHECK(session.state == "Completed" && model.digests >= 2 && fs::exists(box.project / "part5.txt"));
         bool noted = false;
@@ -10331,7 +9392,7 @@ int main(int argc, char** argv) {
     const std::pair<const char*, void (*)()> tests[] = {
         {"workspace", test_workspace}, {"diff", test_diff}, {"stream and endpoint", test_stream_and_endpoint}, {"tool call recovery", test_recovery},
         {"agent edit and undo", test_agent_edit_undo}, {"agent refusals", test_agent_refusals}, {"repeat stop", test_repeat_stop}, {"agent run regressions", test_agent_run_regressions}, {"run endings", test_run_endings}, {"scenes", test_scenes}, {"moments", test_moments},{"stuck models and the time limit", test_stuck_and_time_limit},{"commands and rules", test_commands_and_rules},
-        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"verification", test_verification}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"acceptance scenarios and review", test_acceptance}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"an application under test", test_verification_app}, {"checks derived from a request", test_derived}, {"the catalog component", test_catalog}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"visual judgement", test_visual_judgement}, {"click counts", test_click_counts}, {"check words", test_check_words}, {"honest status", test_honest_status}, {"keep and undo", test_keep_and_undo},{"test proof", test_test_proof},
+        {"undo of command changes", test_undo_of_command_changes}, {"snapshot same-tick edit", test_snapshot_same_tick_edit}, {"custom agents and commands", test_custom_agents_and_commands}, {"CLI parity", test_cli_parity}, {"automatic compaction toggle", test_automatic_compaction_toggle}, {"a server that refuses tools", test_tool_refusal}, {"compaction", test_compaction}, {"MCP servers", test_mcp}, {"chat", test_chat}, {"queue and steer", test_queue_and_steer}, {"schedules", test_schedules}, {"extra tools", test_extra_tools}, {"browser checks", test_browser}, {"comments, milestones and search by meaning", test_planning}, {"Transformers models", test_transformers}, {"attached windows", test_desktop}, {"a window by sight", test_desktop_vision}, {"review and scoring", test_review_and_scoring}, {"fork, export and import", test_transfer}, {"code navigation", test_navigation}, {"project notes", test_project_notes}, {"note limits", test_note_limits}, {"suggest_note", test_suggest_note}, {"dismissed notes", test_dismissed_notes}, {"palette", test_palette}, {"theme families", test_theme_families}, {"graphics reading", test_gpu_reading}, {"generation settings", test_generation_settings}, {"tool groups", test_tool_groups}, {"skills", test_skills}, {"the web tools", test_web}, {"the tool catalogue", test_tool_catalogue}, {"chat tools", test_chat_tools}, {"language servers", test_language_servers}, {"access and tools", test_access_and_tools}, {"update notices", test_update_notices}, {"stoppable daily checks", test_stoppable_checks}, {"updates, llama.cpp and ready models", test_updates_and_models}, {"harness fixes", test_harness_fixes}, {"model abilities and records", test_model_abilities_and_records}, {"the caught ledger", test_caught_ledger}, {"the changes card", test_changes_card}, {"what older versions left", test_older_versions}, {"keep and undo", test_keep_and_undo},
         {"helpers", test_helpers}, {"GPU turns", test_gpu_turns}, {"background runs", test_background_runs}, {"background runs without Git", test_background_without_git},
         {"shell", test_shell}, {"model logs", test_model_logs}, {"sandbox", test_sandbox}, {"sha-256 and models", test_sha_and_models}, {"model memory and fit", test_model_memory},
         {"Models page: picks and fit", test_models_page_picks}, {"Models page: library and abilities", test_models_page_library}, {"Models page: the coding test", test_models_page_coding_test},

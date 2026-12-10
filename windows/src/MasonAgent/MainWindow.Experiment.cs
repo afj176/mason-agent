@@ -14,7 +14,6 @@ public sealed partial class MainWindow
         var list=new ComboBox{Header="Hunk",HorizontalAlignment=HorizontalAlignment.Stretch};
         var preview=new TextBox{IsReadOnly=true,AcceptsReturn=true,MaxHeight=360,TextWrapping=TextWrapping.NoWrap};
         var status=CodeNote("");
-        var checks=CodeNote("");
         var siblings=codeStore.Sessions.Where(s=>s.Experiment?.Session==parent.Id && s.Experiment.Turn==origin.Turn).ToArray();
         var forkChoice=new ComboBox{Header="Experiment",ItemsSource=siblings.Select(s=>s.Title).ToArray(),SelectedIndex=Array.FindIndex(siblings,s=>s.Id==session.Id)};
         ExperimentHunk[] hunks=[];int generation=0;
@@ -26,7 +25,6 @@ public sealed partial class MainWindow
             var changed=await CodeExperiment.Changed(new CodeWorkspace(branch.Workspace),branch.Experiment!,entry.Cancellation.Token);
             if(now!=generation)return;
             list.ItemsSource=null;preview.Text="";hunks=[];files.ItemsSource=changed;files.SelectedIndex=changed.Length>0?0:-1;
-            checks.Text=branch.Turns.LastOrDefault(t=>t.Acceptance!=null)?.Acceptance is {} plan ? CodeAcceptance.Receipt(plan):"No acceptance receipts in this experiment session.";
             status.Text=changed.Length+" changed files";
         }
         async Task Guard(Func<Task> action){try{await action();}catch(Exception e){status.Text=e.Message;}}
@@ -49,7 +47,7 @@ public sealed partial class MainWindow
             await CodeExperiment.Apply(new CodeWorkspace(branch.Workspace),branch.Experiment!,path,hunk.Id,entry.Cancellation.Token);
             status.Text="Applied "+path+" to "+parent.Workspace;
         }));
-        var body=Stack(Heading("Review experiment"),forkChoice,CodeNote("Parent · "+parent.Workspace),files,list,preview,checks,
+        var body=Stack(Heading("Review experiment"),forkChoice,CodeNote("Parent · "+parent.Workspace),files,list,preview,
             Button("Refresh patch",async (_,_)=>await Guard(LoadFiles)),apply,status);
         body.Padding=new Thickness(18);body.Loaded+=async (_,_)=>await Guard(LoadFiles);
         return CodeScroll(body);

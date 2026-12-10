@@ -3,15 +3,13 @@ using System.Text.Json.Serialization;
 
 namespace Mason.Code;
 
-public sealed class CodingJobRecord { public int Runs { get; set; } public int Completed { get; set; } public int NeedsVerification { get; set; } public int Stopped { get; set; } public int Failed { get; set; } }
-public sealed class VisualJobRecord { public int Looks { get; set; } public int Yes { get; set; } public int No { get; set; } public int Unsure { get; set; } }
+public sealed class CodingJobRecord { public int Runs { get; set; } public int Completed { get; set; } public int Stopped { get; set; } public int Failed { get; set; } }
 public sealed class ComputerUseJobRecord { public int Steps { get; set; } public int Worked { get; set; } }
 /// <summary>H1: helpers the model ran with delegate_task, and how many finished their task.</summary>
 public sealed class HelperJobRecord { public int Runs { get; set; } public int Done { get; set; } }
 public sealed class ModelJobRecords
 {
     public CodingJobRecord Coding { get; set; } = new();
-    public VisualJobRecord Visual { get; set; } = new();
     public ComputerUseJobRecord ComputerUse { get; set; } = new();
     public HelperJobRecord Helper { get; set; } = new();
     /// <summary>Mason's coding test (shared/model-test): the latest result and how many runs, or null when never tested.</summary>
@@ -52,7 +50,7 @@ public sealed class ModelRecord
     public Dictionary<string, int> Caught { get; set; } = [];
     public Dictionary<string, ContextRecord> Contexts { get; set; } = [];
     public DateTimeOffset Updated { get; set; } = DateTimeOffset.UtcNow;
-    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.Visual.Looks == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
+    [JsonIgnore] public bool Empty => Jobs.Coding.Runs == 0 && Jobs.ComputerUse.Steps == 0 && Jobs.Test == null;
     public ContextRecord? At(int tokens) => Contexts.GetValueOrDefault(tokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
 }
 /// <summary>One row of the image-model chooser. Local means a library file that "Use" starts first.</summary>
@@ -67,13 +65,9 @@ public sealed class ModelRecordFile
 /// <summary>What one run adds to a model's record. Built from the session's activities by <see cref="ModelRecords.FromRun"/>.</summary>
 public sealed record ModelRunDelta
 {
-    public string Outcome { get; init; } = "";   // completed, needsVerification, stopped, failed, or "" (not a coding run)
+    public string Outcome { get; init; } = "";   // completed, stopped, failed, or "" (not a coding run)
     public Dictionary<string, (int Ok, int Failed)> Tools { get; init; } = [];
     public Dictionary<string, int> Caught { get; init; } = [];
-    public int VisualLooks { get; init; }
-    public int VisualYes { get; init; }
-    public int VisualNo { get; init; }
-    public int VisualUnsure { get; init; }
     public int ComputerSteps { get; init; }
     public int ComputerWorked { get; init; }
     public int HelperRuns { get; init; }
@@ -181,7 +175,7 @@ public static class ModelRecords
         "search_text" or "search_files" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" => "search",
         "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "apply_patch" or "replace_file" => "edit",
         "run_command" or "run_shell" or "run_workflow" or "start_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_stop" => "command",
-        "open_preview" or "verify_acceptance" or "check_page" => "page",
+        "open_preview" or "check_page" => "page",
         "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
         "ask_user" or "request_access" or "suggest_note" or "update_plan" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
@@ -192,7 +186,6 @@ public static class ModelRecords
     public static string Outcome(string? endingCode, string state) => (endingCode ?? CodeRunEnding.FromState(state)) switch
     {
         CodeRunEnding.Done => "completed",
-        CodeRunEnding.Unverified => "needsVerification",
         // A loop or stuck model was stopped by Mason with its work kept: stopped, not a failure of the run.
         CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
         _ => "failed"
@@ -212,18 +205,10 @@ public static class ModelRecords
         var helpers = session.Helpers.Where(h => ids.Contains(h.ActivityId)).ToArray();
         var activities = mine.Concat(helpers.SelectMany(h => h.Activities)).ToArray();
         var tools = new Dictionary<string, (int Ok, int Failed)>();
-        int looks = 0, yes = 0, no = 0, unsure = 0, steps = 0, worked = 0, compactions = 0;
+        int steps = 0, worked = 0, compactions = 0;
         foreach (var a in activities)
         {
             if (a.Tool == "context_compaction" && a.State == "Completed") compactions++;
-            // A look counts only when a judge gave a verdict; "no model that reads images" is not a look.
-            if (a.Tool == "visual_check" && a.State is "Completed" or "Failed")
-                switch (Verdict(a))
-                {
-                    case "yes": looks++; yes++; break;
-                    case "no": looks++; no++; break;
-                    case "unsure": looks++; unsure++; break;
-                }
             if (a.Tool is "computer_use" or "desktop_act" && a.State is "Completed" or "Failed") { steps++; if (a.State == "Completed") worked++; }
             if (Family(a.Tool) is not { } family || a.State is not ("Completed" or "Failed")) continue;
             var (ok, failed) = tools.GetValueOrDefault(family);
@@ -237,27 +222,12 @@ public static class ModelRecords
         {
             Outcome = ran ? Outcome(session.Ending?.Code, session.State) : "",
             HelperRuns = helpers.Count(h => h.Report != null), HelperDone = helpers.Count(h => h.Report?.Done == true),
-            Tools = tools, Caught = caught, VisualLooks = looks, VisualYes = yes, VisualNo = no, VisualUnsure = unsure, ComputerSteps = steps, ComputerWorked = worked,
+            Tools = tools, Caught = caught, ComputerSteps = steps, ComputerWorked = worked,
             ContextTokens = session.ContextTokens is > 0 ? session.ContextTokens : null,
             PeakPromptTokens = Math.Max(peakPromptTokens ?? 0, session.PromptTokens ?? 0), Compactions = compactions,
             RanOutOfRoom = RanOutOfRoom(compactions, failure ?? session.Detail)
         };
     }
-    static string Verdict(CodeActivity a)
-    {
-        foreach (var text in new[] { a.Result, a.Arguments })
-        {
-            if (string.IsNullOrWhiteSpace(text) || !text.TrimStart().StartsWith('{')) continue;
-            try
-            {
-                using var doc = JsonDocument.Parse(text);
-                if (doc.RootElement.TryGetProperty("verdict", out var v) && v.ValueKind == JsonValueKind.String) return v.GetString()!.ToLowerInvariant();
-            }
-            catch (JsonException) { }
-        }
-        return "";
-    }
-
     /// <summary>Adds a run to a record. Visual and computer-use counts go to <paramref name="visual"/> when a separate
     /// visual model did that work, else to the coding model's record.</summary>
     public static void Apply(ModelRecord record, ModelRunDelta run, bool includeVisual = true, bool includeCoding = true)
@@ -271,7 +241,6 @@ public static class ModelRecords
                 switch (run.Outcome)
                 {
                     case "completed": coding.Completed++; break;
-                    case "needsVerification": coding.NeedsVerification++; break;
                     case "stopped": coding.Stopped++; break;
                     default: coding.Failed++; break;
                 }
@@ -293,8 +262,6 @@ public static class ModelRecords
         }
         if (includeVisual)
         {
-            var visual = record.Jobs.Visual;
-            visual.Looks += run.VisualLooks; visual.Yes += run.VisualYes; visual.No += run.VisualNo; visual.Unsure += run.VisualUnsure;
             record.Jobs.ComputerUse.Steps += run.ComputerSteps; record.Jobs.ComputerUse.Worked += run.ComputerWorked;
         }
     }
@@ -307,7 +274,7 @@ public static class ModelRecords
         {
             bool separate = visualKey != null && visualKey != key;
             Change(dataRoot, key, name, record => Apply(record, run, includeVisual: !separate));
-            if (separate && (run.VisualLooks > 0 || run.ComputerSteps > 0)) Change(dataRoot, visualKey!, visualName, record => Apply(record, run, includeCoding: false));
+            if (separate && run.ComputerSteps > 0) Change(dataRoot, visualKey!, visualName, record => Apply(record, run, includeCoding: false));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
     }
@@ -350,12 +317,11 @@ public static class ModelRecords
     /// <summary>B2: the jobs a model can take and their state. Once a job has any record, "not tried yet" never shows again.</summary>
     public static (string Job, string State, bool Can)[] Jobs(ModelDeclaration? declared, ModelRecord? record)
     {
-        var coding = record?.Jobs.Coding; var visual = record?.Jobs.Visual; var computer = record?.Jobs.ComputerUse;
+        var coding = record?.Jobs.Coding; var computer = record?.Jobs.ComputerUse;
         bool images = declared?.ReadsImages == true;
         string Coding() => coding is { Runs: > 0 } c ? $"Completed {c.Completed} of {c.Runs} {(c.Runs == 1 ? "run" : "runs")}" : declared?.ToolCalls == true ? NotTried : ActionFormat;
-        string Visual() => visual is { Looks: > 0 } v ? $"Looked at {v.Looks} {(v.Looks == 1 ? "page" : "pages")}" : images ? NotTried : NotDeclared;
         string Computer() => computer is { Steps: > 0 } s ? $"{s.Worked} of {s.Steps} steps worked" : images ? NotTried : NotDeclared;
-        (string, string, bool)[] jobs = [("Coding agent", Coding(), true), ("Visual checks", Visual(), images || visual is { Looks: > 0 }), ("Computer use", Computer(), images || computer is { Steps: > 0 })];
+        (string, string, bool)[] jobs = [("Coding agent", Coding(), true), ("Visual checks", images ? "Declared" : NotDeclared, images), ("Computer use", Computer(), images || computer is { Steps: > 0 })];
         // H1: helpers appear once the model has run one, with its record.
         return record?.Jobs.Helper is { Runs: > 0 } h ? [.. jobs, ("Helpers", $"Finished {h.Done} of {h.Runs} helper {(h.Runs == 1 ? "task" : "tasks")}", true)] : jobs;
     }
@@ -376,17 +342,16 @@ public static class ModelRecords
             runs == 0 ? ("Mason caught per run", null, "none yet") : ("Mason caught per run", Math.Min(1, caught / (double)runs / 5), $"{caught / (double)runs:0.#}")
         ];
     }
-    /// <summary>B6: a model's record for one job ("visual" or "computerUse"), or "not tried for this yet".</summary>
-    public static string JobRecord(ModelRecord? record, string job) => job == "computerUse"
-        ? record is { Jobs.ComputerUse.Steps: > 0 } c ? $"{c.Jobs.ComputerUse.Worked} of {c.Jobs.ComputerUse.Steps} steps worked" : "not tried for this yet"
-        : record is { Jobs.Visual.Looks: > 0 } v ? $"Looked at {v.Jobs.Visual.Looks} {(v.Jobs.Visual.Looks == 1 ? "page" : "pages")}" : "not tried for this yet";
+    /// <summary>B6: a model's record of looking at pages and windows (computer use), or "not tried for this yet".</summary>
+    public static string JobRecord(ModelRecord? record) =>
+        record is { Jobs.ComputerUse.Steps: > 0 } c ? $"{c.Jobs.ComputerUse.Worked} of {c.Jobs.ComputerUse.Steps} steps worked" : "not tried for this yet";
 
     /// <summary>B6: every model the user has that declares image input, saved connections and local library models
     /// alike, one row per record key (a connection to a local file is the same model, and is listed once, as the
     /// connection, since it is ready to use). <see cref="ImageChoice.Index"/> points back into the candidates.</summary>
     public static ImageChoice[] ImageChoices(IReadOnlyList<(string Name, string Key, bool ReadsImages, bool Local)> candidates, IReadOnlyDictionary<string, ModelRecord> records, string job) =>
         candidates.Select((c, i) => (c, i)).Where(x => x.c.ReadsImages).OrderBy(x => x.c.Local ? 1 : 0).DistinctBy(x => x.c.Key)
-            .Select(x => new ImageChoice(x.c.Name, x.c.Key, JobRecord(records.GetValueOrDefault(x.c.Key), job), x.c.Local, x.i)).ToArray();
+            .Select(x => new ImageChoice(x.c.Name, x.c.Key, JobRecord(records.GetValueOrDefault(x.c.Key)), x.c.Local, x.i)).ToArray();
 
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
@@ -458,21 +423,10 @@ public static class CodeRunStrip
     {
         var parts = new List<string>();
         if (caught > 0) parts.Add($"Mason caught {caught}");
-        var plan = session.Turns.LastOrDefault(t => t.Role == "user" && t.Acceptance != null)?.Acceptance;
-        if (plan is { Checks.Count: > 0 } && plan.Results.Count > 0) parts.Add($"{plan.Results.Count(r => r.Passed)} of {plan.Checks.Count} checks pass");
         if (TokensPerSecond(session) is { } speed) parts.Add($"{speed:0.0} tok/s");
         if (context && session.PromptTokens is int used && session.ContextTokens is int window && window > 0) parts.Add($"{ModelDeclaration.Tokens(used)} / {ModelDeclaration.Tokens(window)}");
         return parts.ToArray();
     }
-    /// <summary>The checks headline. While the run is going, checks that have not run yet are planned, not missed;
-    /// "not run" is said only after the run ended without running them.</summary>
-    public static string ChecksHeadline(int planned, int ran, int passed, bool running)
-    {
-        string Checks(int n) => n + (n == 1 ? " check" : " checks");
-        if (ran == 0 && planned > 0) return running ? Checks(planned) + " planned · run when the work is done" : Checks(planned) + " not run · the request stopped before checking";
-        return $"{passed} of {planned} checks passed" + (running && ran < planned ? $" · {planned - ran} still to run" : "");
-    }
-
     /// <summary>"Mason caught 3: 2 loops stopped, 1 JavaScript error", or null when nothing was caught.</summary>
     public static string? CaughtLine(IEnumerable<string> kinds)
     {
@@ -494,8 +448,6 @@ public static class CodeRunStrip
             CodeCaught.PathFix => s("path corrected", "paths corrected"),
             CodeCaught.StaleEdit => s("re-read of a changed file", "re-reads of changed files"),
             CodeCaught.CheckFailed => s("failed check handed back", "failed checks handed back"),
-            CodeCaught.VisualNo => s("visual check said no", "visual checks said no"),
-            CodeCaught.Regression => s("breaking change blocked", "breaking changes blocked"),
             CodeCaught.TypeNote => s("type error report", "type error reports"),
             CodeCaught.RecoveredCall => s("tool call recovered", "tool calls recovered"),
             CodeCaught.Compaction => s("context compaction", "context compactions"),

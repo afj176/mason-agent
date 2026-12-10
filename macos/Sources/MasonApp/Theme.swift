@@ -81,7 +81,6 @@ enum Brand {
     static func endingIcon(_ code: String) -> String {
         switch code {
         case "done": return "checkmark.circle.fill"
-        case "unverified": return "circle.lefthalf.filled"
         case "question": return "questionmark.circle"
         case "model_loop": return "arrow.triangle.2.circlepath"
         case "model_stuck", "blocked": return "nosign"
@@ -278,7 +277,7 @@ struct WelcomeView: View {
             } else {
                 PoseImage(pose: .openProject, height: 88)
             }
-            Text("Make the next move clear").font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.ink)
+            Text("Open a project to start").font(.system(size: 26, weight: .semibold)).foregroundStyle(Brand.ink)
             Text("Add a project folder and ask Mason to read, explain or change it. It runs on your own local model.")
                 .font(.system(size: Size.ui)).foregroundStyle(Brand.muted).multilineTextAlignment(.center)
             Button("Add project…") { model.openFolder() }

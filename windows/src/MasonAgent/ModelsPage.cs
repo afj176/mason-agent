@@ -426,14 +426,13 @@ public static class ModelsPage
         int? max = maxContext ?? (declared?.TrainContext is { } t && t > 0 ? (int)Math.Min(int.MaxValue, t) : null);
         bool images = pictureReader || declared?.ReadsImages == true;
         var proven = ProvenContext(record);
-        var looks = record?.Jobs.Visual.Looks ?? 0;
         return
         [
             ("Calls tools", tools, right + wrong > 0 ? $"proven · {coding?.Runs ?? 0} runs" : "not yet used", right + wrong > 0),
             ("Finishes coding requests", "—", coding is { Runs: > 0 } c ? $"{c.Completed} of {c.Runs}" : "not yet used", coding is { Runs: > 0 } d && d.Completed * 2 >= d.Runs),
             ("Long context", max is { } m ? K(m) + " declared" : "not declared", proven is { } p ? "proven to " + K(p) : "not yet used", proven != null),
             ("Thinking", thinking, "not yet used", false),
-            ("Looks at pages", images ? "declared" : "no picture reader", looks > 0 ? $"proven · {looks} pages" : images ? "not yet used" : "Pick a helper", looks > 0)
+            ("Looks at pages", images ? "declared" : "no picture reader", images ? "not yet used" : "Pick a helper", false)
         ];
     }
     public const string CanDoFootnote = "Declared comes from the model file and server. Proven comes from Mason's record of your own runs on this PC.";

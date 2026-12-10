@@ -29,6 +29,7 @@ public sealed partial class MainWindow
     Action<CodeProject>? openCodeProject;
     Func<Task>? addCodeProject;
     Action<ChatConversation>? openChatConversation;
+    Func<ChatConversation, Task>? deleteChatConversation;
     Action? newNativeChat;
 
     [Microsoft.UI.Xaml.Data.Bindable]

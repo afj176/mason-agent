@@ -20,13 +20,12 @@ public sealed partial class MainWindow
         diff.Tab.Content = null;
 
         var runTitle = Heading("", 25);
-        var checks = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var model = Muted("");
         var permissions = Muted("");
         var network = Muted("");
         var comments = Button("Review comments", (_, _) => {});
         var submit = Button("Send review", async (_, _) => await sendReview(), true);
-        var inspector = Stack(runTitle, Text(owner.Title, 16), comments, submit, checks, Heading("Model & run", 18), model, permissions, network);
+        var inspector = Stack(runTitle, Text(owner.Title, 16), comments, submit, Heading("Model & run", 18), model, permissions, network);
         inspector.Padding = new Thickness(22, 20, 16, 16);
         inspector.Spacing = 14;
         var scroll = CodeScroll(inspector);
@@ -35,7 +34,7 @@ public sealed partial class MainWindow
         desk.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         desk.RowDefinitions.Add(new() { Height = GridLength.Auto });
         desk.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        var section = new ComboBox { ItemsSource = new[] { "Diff", "Checks and review" }, SelectedIndex = 0 };
+        var section = new ComboBox { ItemsSource = new[] { "Diff", "Review" }, SelectedIndex = 0 };
         AutomationProperties.SetName(section, "Review pane");
         desk.Children.Add(section);
         Grid.SetRow(diffContent, 1); desk.Children.Add(diffContent);
@@ -51,10 +50,6 @@ public sealed partial class MainWindow
         }
         desk.SizeChanged += (_, _) => ArrangeDesk();
         section.SelectionChanged += (_, _) => ArrangeDesk();
-        CodeAcceptancePlan? displayed = null;
-        string? revision = null;
-        AcceptanceCheck[] criteria = [];
-        AcceptanceResult[] observations = [];
         CodeReviewComment[]? pending = null;
         void Refresh()
         {
@@ -63,15 +58,6 @@ public sealed partial class MainWindow
             model.Text = "Selected model    " + modelName();
             permissions.Text = "Permissions    " + owner.Permission;
             network.Text = "Network    " + owner.Network;
-            var plan = owner.Turns.LastOrDefault(t => t.Role == "user")?.Acceptance;
-            if (checks.Content == null || displayed != plan || revision != plan?.VerifiedRevision + (owner.State is "Running" or "Awaiting review" ? "|running" : "") ||
-                !criteria.SequenceEqual(plan?.Checks ?? []) || !observations.SequenceEqual(plan?.Results ?? []))
-            {
-                checks.Content = plan is { Checks.Count: > 0 } ? CheckEvidence(plan, true, CodeWorkspaceView.Review, owner.State is "Running" or "Awaiting review").Layout
-                    : Muted("This turn has no recorded feature checks.");
-                displayed = plan; revision = plan?.VerifiedRevision + (owner.State is "Running" or "Awaiting review" ? "|running" : "");
-                criteria = plan?.Checks.ToArray() ?? []; observations = plan?.Results.ToArray() ?? [];
-            }
             if (pending == null || !pending.SequenceEqual(owner.ReviewComments))
             {
                 pending = owner.ReviewComments.ToArray();

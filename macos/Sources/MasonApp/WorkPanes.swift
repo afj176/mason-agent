@@ -28,7 +28,7 @@ extension AppModel {
         case "/sandbox": return (try SandboxSettings.command(rest, workspace: session.listedProject, home: home), nil)
         case "/notes": return (try ProjectNotes.command(rest, workspace: workspace, home: home), nil)
         case "/experiment": return (try await Experiments.command(rest, workspace: workspace, home: home), nil)
-        case "/deliver": return try await Delivery.command(rest, workspace: workspace, receipt: session.passedReceipt, home: home)
+        case "/deliver": return try await Delivery.command(rest, workspace: workspace, home: home)
         case "/task": return (try await BackgroundTasks.taskCommand(rest, workspace: (try? Workspace(path: session.listedProject)) ?? workspace, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home), nil)
         case "/bg": return (try await BackgroundTasks.command(rest, workspace: (try? Workspace(path: session.listedProject)) ?? workspace, endpoint: endpoint, permission: session.askOnly ? .readOnly : session.permission, program: masonProgram, home: home), nil)
         default: throw MasonError("Unknown command \(name).")

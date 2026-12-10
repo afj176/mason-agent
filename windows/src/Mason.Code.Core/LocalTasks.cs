@@ -23,7 +23,7 @@ public sealed record TaskDecision(Guid Id, CodeApproval Approval);
 /// question), which one; -1 when none was picked.</summary>
 public sealed record TaskAnswer(bool Allow, int Chosen = -1);
 public sealed record LocalTaskStatus(string State, string Detail, int Pid, long Started, Guid? Session = null, TaskDecision? Decision = null,
-    int Step = 0, int Caught = 0, int ChecksPassed = 0, int ChecksTotal = 0, int Files = 0, string? Ending = null, bool GpuWait = false, string? WaitingFor = null)
+    int Step = 0, int Caught = 0, int Files = 0, string? Ending = null, bool GpuWait = false, string? WaitingFor = null)
 {
     public bool Active => State is "Starting" or "Running" or "Waiting for approval";
 }

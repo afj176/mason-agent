@@ -22,7 +22,7 @@ endif
 
 core_sources = files(
   'core/util.cpp', 'core/workspace.cpp', 'core/session.cpp', 'core/model.cpp',
-  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/acceptance.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/project_tests.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/derived.cpp', 'core/check_words.cpp', 'core/test_reports.cpp', 'core/test_proof.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/asks.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp', 'core/models_view.cpp', 'core/model_test.cpp', 'core/keep.cpp', 'core/live.cpp', 'core/downloads.cpp', 'core/visuals.cpp', 'core/step_out.cpp', 'core/file_mentions.cpp', 'core/edits.cpp', 'core/sandbox.cpp', 'core/ignore.cpp', 'core/instructions.cpp', 'core/patch.cpp', 'core/hooks.cpp', 'core/documents.cpp', 'core/mcp_oauth.cpp', 'core/json_schema.cpp', 'core/git_state.cpp',
+  'core/shell.cpp', 'core/harness.cpp', 'core/tools.cpp', 'core/browser.cpp', 'core/planning.cpp', 'core/semantic.cpp', 'core/desktop.cpp', 'core/review.cpp', 'core/transfer.cpp', 'core/navigation.cpp', 'core/language.cpp', 'core/generation.cpp', 'core/gpu.cpp', 'core/notes.cpp', 'core/palette.cpp', 'core/script.cpp', 'core/experiments.cpp', 'core/delivery.cpp', 'core/background.cpp', 'core/roles.cpp', 'core/preview.cpp', 'core/network.cpp', 'core/policy.cpp', 'core/bundles.cpp', 'core/browse.cpp', 'core/changes_card.cpp', 'core/mcp.cpp', 'core/web.cpp', 'core/catalogue.cpp', 'core/chat.cpp', 'core/schedules.cpp', 'core/agent.cpp', 'core/models.cpp', 'core/model_memory.cpp', 'core/theme.cpp', 'core/scenes.cpp', 'core/access.cpp', 'core/asks.cpp', 'core/updates.cpp', 'core/abilities.cpp', 'core/gpu_lock.cpp', 'core/helpers.cpp', 'core/models_view.cpp', 'core/model_test.cpp', 'core/keep.cpp', 'core/live.cpp', 'core/downloads.cpp', 'core/visuals.cpp', 'core/step_out.cpp', 'core/file_mentions.cpp', 'core/edits.cpp', 'core/sandbox.cpp', 'core/ignore.cpp', 'core/instructions.cpp', 'core/patch.cpp', 'core/hooks.cpp', 'core/documents.cpp', 'core/mcp_oauth.cpp', 'core/json_schema.cpp', 'core/git_state.cpp',
 )
 version_define = '-DMASON_VERSION="' + meson.project_version() + '"'
 shared_source_define = '-DMASON_SHARED_SOURCE="' + (meson.project_source_root() / '..' / 'shared') + '"'
@@ -35,6 +35,7 @@ executable('mason', files('cli/main.cpp'), dependencies: core_dep, cpp_args: ver
 install_data('../windows/scripts/Serve-Transformers.py', '../windows/scripts/ModelAdapters.json', install_dir: get_option('datadir') / 'mason-agent' / 'transformers')
 
 # Mason's model coding test: the same fixture on every platform (shared/model-test), found beside the program.
+# mason.acceptance.json holds the scenarios that score it.
 install_data('../shared/model-test/app.js', '../shared/model-test/index.html', '../shared/model-test/mason.acceptance.json', '../shared/model-test/request.txt', '../shared/model-test/style.css',
   install_dir: get_option('datadir') / 'mason-agent' / 'model-test')
 
@@ -48,8 +49,7 @@ if fs.is_dir('language-tools/typescript')
   install_subdir('language-tools/typescript', install_dir: get_option('datadir') / 'mason-agent' / 'language-tools')
 endif
 
-# The tests read the shared fixtures (shared/test-proof) from the source tree, wherever the build folder is.
-tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep, cpp_args: '-DMASON_SOURCE_DIR="' + meson.project_source_root() + '"')
+tests = executable('mason-tests', files('tests/tests.cpp'), dependencies: core_dep)
 # A busy build machine (the release packaging runs beside other jobs) can be slow to start a headless browser, so the
 # tests give each browser two minutes instead of the usual 45 seconds, and the whole run room for that.
 test('engine', tests, timeout: 600, env: ['MASON_BROWSER_SECONDS=120'])
@@ -62,7 +62,7 @@ if get_option('app')
   app_args = webkit.found() ? ['-DMASON_HAVE_WEBKIT'] : []
   gnome = import('gnome')
   app_resources = gnome.compile_resources('mason-resources', 'app/mason.gresource.xml', source_dir: ['packaging', '../windows/src/MasonAgent/Assets'])
-  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_library.cpp', 'app/models_discover.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/access_tools.cpp', 'app/checks_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp', 'app/live_view.cpp', 'app/rich_view.cpp', 'app/steps_view.cpp', 'app/thread_actions.cpp', 'app/asks_panel.cpp', 'app/files_panel.cpp')
+  app_sources = files('app/main.cpp', 'app/window.cpp', 'app/style.cpp', 'app/models_page.cpp', 'app/models_library.cpp', 'app/models_discover.cpp', 'app/chat_page.cpp', 'app/settings_page.cpp', 'app/controller.cpp', 'app/controller_models.cpp', 'app/update_card.cpp', 'app/panels.cpp', 'app/notes_tray.cpp', 'app/access_tools.cpp', 'app/changes_card.cpp', 'app/controller_keep.cpp', 'app/review_panel.cpp', 'app/live_view.cpp', 'app/rich_view.cpp', 'app/steps_view.cpp', 'app/thread_actions.cpp', 'app/asks_panel.cpp', 'app/files_panel.cpp')
   executable('mason-agent', app_sources, app_resources, dependencies: [core_dep, gtkmm, adwaita, webkit], cpp_args: app_args, install: true)
   install_data('packaging/site.masonagent.MasonAgent.desktop', install_dir: get_option('datadir') / 'applications')
   install_data('packaging/site.masonagent.MasonAgent.metainfo.xml', install_dir: get_option('datadir') / 'metainfo')

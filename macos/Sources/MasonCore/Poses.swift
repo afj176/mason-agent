@@ -35,7 +35,7 @@ public enum Pose: String, CaseIterable, Sendable {
             switch ending {
             case "done": return reviewableChanges ? .readyToReview : .connected
             case "question": return asksAccess ? .awaitingApproval : .listening
-            case "unverified", "model_unavailable", "failed": return .checkFailed
+            case "model_unavailable", "failed": return .checkFailed
             default: return nil
             }
         }
@@ -43,7 +43,7 @@ public enum Pose: String, CaseIterable, Sendable {
         case "Awaiting review": return .awaitingApproval
         case "Waiting for input": return .listening
         case "Completed": return reviewableChanges ? .readyToReview : .connected
-        case "Failed", "Blocked", "Needs verification": return .checkFailed
+        case "Failed", "Blocked": return .checkFailed
         default: return nil
         }
     }

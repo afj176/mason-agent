@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>site.masonagent.MasonAgent</id>
   <name>Mason Agent</name>
-  <summary>A coding workspace that runs on your own local models</summary>
+  <summary>A coding agent that runs on your own models</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <developer id="site.masonagent">

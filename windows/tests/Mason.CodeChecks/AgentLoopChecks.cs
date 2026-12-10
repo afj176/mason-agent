@@ -35,16 +35,12 @@ static class AgentLoopChecks
             var session = store.New(workspace); session.Permission = CodePermission.WorkspaceEdits; session.Mode = mode; return session;
         }
 
-        // §1 and §11: a Build request that changes nothing may finish; no acceptance planning without a contract or an ask.
+        // §1 and §11: a Build request that changes nothing may finish.
         var plain = Fresh("plain", new() { ["a.txt"] = "alpha\n" });
         var plainModel = new StepModel((_, step) => step == 0 ? Tool("read_file", new { path = "a.txt" }) : Done("a.txt already says alpha; nothing to change."));
         await new CodeEngine(store, plainModel, (_, _) => Task.FromResult(true), () => { }).Run(plain, "Make sure a.txt says alpha.", default);
         check(plain.State == "Completed" && plain.Turns.Last().Text == "a.txt already says alpha; nothing to change." && plainModel.Calls == 2,
             "§1 a Build request may finish without a change, and the model's answer is what the user gets: " + plain.State + " · " + plain.Turns.Last().Text);
-        check(plain.Turns.First(t => t.Role == "user").Acceptance == null && !plain.Activities.Any(a => a.Tool is "acceptance_checks" or "completion_check"),
-            "§1 no acceptance checks are planned when the project has no mason.acceptance.json and the user did not ask");
-        check(CodeAcceptance.UserAsks("Add a button. Check it yourself.") && CodeAcceptance.UserAsks("write acceptance tests first") && !CodeAcceptance.UserAsks("Add a test for the parser"),
-            "§1 acceptance checks run when the user asks for them in so many words");
 
         // §1: a failed command does not hold the run open; the model decides what it means.
         var failing = Fresh("failing", new() { ["x.txt"] = "x\n" });
@@ -100,11 +96,12 @@ static class AgentLoopChecks
 
         // §8: no time limit by default; waiting for the user never counts; a set limit pauses work.
         var settingsRoot = Path.Combine(root, "settings"); Directory.CreateDirectory(settingsRoot);
-        check(CodeLoopSettings.Read(settingsRoot) is { TimeLimit: null, ProveChanges: false } && CodeLoopSettings.Words(null) == "No time limit" && CodeLoopSettings.Words(TimeSpan.FromMinutes(20)) == "A request pauses after 20 min",
-            "§8 and §2 there is no time limit and no test proof by default");
-        CodeLoopSettings.TimeCommand("45", settingsRoot); CodeLoopSettings.ProveCommand("on", settingsRoot);
-        check(CodeLoopSettings.Read(settingsRoot) is { TimeLimit.TotalMinutes: 45, ProveChanges: true } && CodeLoopSettings.TimeCommand("off", settingsRoot).StartsWith("Time limit: none", StringComparison.Ordinal) &&
-            CodeLoopSettings.Read(settingsRoot).TimeLimit == null, "§8 /timelimit and /prove set the saved settings");
+        check(CodeLoopSettings.Read(settingsRoot) is { TimeLimit: null } && CodeLoopSettings.Words(null) == "No time limit" && CodeLoopSettings.Words(TimeSpan.FromMinutes(20)) == "A request pauses after 20 min",
+            "§8 there is no time limit by default");
+        CodeLoopSettings.TimeCommand("45", settingsRoot);
+        File.WriteAllText(Path.Combine(settingsRoot, "loop.json"), "{\"timeLimitMinutes\":45,\"proveChangesWithTests\":true}");
+        check(CodeLoopSettings.Read(settingsRoot) is { TimeLimit.TotalMinutes: 45 } && CodeLoopSettings.TimeCommand("off", settingsRoot).StartsWith("Time limit: none", StringComparison.Ordinal) &&
+            CodeLoopSettings.Read(settingsRoot).TimeLimit == null, "§8 /timelimit sets the saved setting, and a file an older Mason wrote still reads");
         check(new CodeEngine(store, plainModel, (_, _) => Task.FromResult(true), () => { }).TimeLimit == null, "§8 an engine has no time limit unless one is set");
         var waits = Fresh("waits", new() { ["a.txt"] = "a\n" });
         await new CodeEngine(store, new StepModel((_, step) => step == 0 ? Tool("run_command", new { executable = "cmd.exe", arguments = new[] { "/c", "echo ok" } }) : Done("Ran it after the approval.")),
@@ -150,7 +147,6 @@ static class AgentLoopChecks
         check(requests.Length == 2 && requests.All(r => r.Content.StartsWith("{\"context\":", StringComparison.Ordinal)) && requests[0].Content.Contains("Access level: Plan") &&
             requests[1].Content.Contains("Access level: Edit") && requests[1].Content.Contains("a.txt") && !ctxModel.Systems[0].Contains("Workspace files (bounded)"),
             "§3 the access level and file listing travel at the start of each request's message");
-        check(CodeAcceptance.SubstantiveRequest(ctx.Messages) == "Second request.", "§3 earlier requests are still found under the context");
 
         // §5 and §4: native mode describes tools once, results are plain, sampling is the model's own.
         var projected = CodeNativeProtocol.Project(new CodeMessage[] { new("system", ctxModel.Systems[0]), new("user", "{\"request\":\"x\"}") });
@@ -170,11 +166,8 @@ static class AgentLoopChecks
             !CodeSchema.Action().GetRawText().Contains("\"maxLength\":1600") && !CodeSchema.Action().GetRawText().Contains("\"maxLength\":300"),
             "§6 questions, options, reasons and answers are never refused for their length");
 
-        // §2: the handback words and the test-command pattern match macOS and Linux.
+        // §2: the handback words match macOS and Linux.
         check(CodeEngine.HandBack(["a", "b"]) == "Mason checked your work and found this:\n\na\n\nb\n\nFix what is real, then answer again.", "§2 Mason's findings go back in one message with the shared words");
-        check(CodeEngine.IsTestCommand("dotnet test --filter X") && CodeEngine.IsTestCommand("npm test") && CodeEngine.IsTestCommand("python -m pytest -q") && !CodeEngine.IsTestCommand("dir tests"),
-            "§2 a test run is recognised as test runners are usually started");
-        check(CodeLoopSettings.ProveTitle == "Prove changes with tests", "§2 the setting is named Prove changes with tests");
 
         // §10: the commit message comes from the answer and the file list; only the run's files, in Mason's versions.
         check(CodeChangeDecisions.CommitMessage("I've added a dark theme toggle to the header. It saves the choice.", ["src/app.css", "src/theme.js"], ["src/theme.js"]) ==

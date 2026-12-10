@@ -6,7 +6,6 @@ using System.Text.Json.Serialization;
 namespace Mason.Code;
 
 public enum CodePermission { ReadOnly, ReviewEdits, WorkspaceEdits, Auto }
-public sealed record SourceEditTask(CodeFile File,string Request,string Evidence);
 public sealed record CodeMessage(string Role, string Content)
 {
     [JsonIgnore] public IReadOnlySet<string>? AvailableTools { get; init; }
@@ -14,10 +13,6 @@ public sealed record CodeMessage(string Role, string Content)
     /// <summary>On the system message: the request's access level lets the run change files. The level itself travels with
     /// the request (agent-loop.md §3), so the system message stays the same for the session.</summary>
     [JsonIgnore] public bool AllowsChanges { get; init; }
-    [JsonIgnore] public bool RepairingAcceptance { get; init; }
-    [JsonIgnore] public SourceEditTask? SourceEdit { get; init; }
-    [JsonIgnore] public CodePageRepair? PageRepair { get; init; }
-    [JsonIgnore] public CodePageDraft? PageDraft { get; init; }
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public string? ReasoningContent { get; init; }
     /// <summary>The tools allowed for this one step (harness-speed §1): the offered tools stay in <see cref="AvailableTools"/>
@@ -36,7 +31,6 @@ public sealed class CodeTurn
     public List<TurnEdit> Edits {get;set;}=[];
     public bool Rewound {get;set;}
     public bool RewindPending {get;set;}
-    public bool PlanningInterrupted {get;set;}
     /// <summary>Workspace snapshots around this request, for undo and redo of everything the turn changed.</summary>
     /// <summary>Index of this request in <see cref="CodeSession.Messages"/>, so a fork can keep exactly what came before it.</summary>
     public int? MessageIndex {get;set;}
@@ -55,14 +49,6 @@ public sealed class CodeTurn
     public int ActivityCount { get; set; }
     public DeveloperEvidence[] Evidence { get; set; } = [];
     public CodeReviewComment[] SubmittedReview { get; set; } = [];
-    public CodeAcceptancePlan? Acceptance { get; set; }
-    /// <summary>The before-and-after test proof for this request (docs/design/test-proof.md), when the project has tests.</summary>
-    public TestProofResult? TestProof { get; set; }
-    /// <summary>The project pages Mason checked in a browser during this request (check_page), newest result per page.</summary>
-    public List<CodePageResult> PageChecks { get; set; } = [];
-    /// <summary>For-you-to-try items the user tried and marked "Looks right" (the row's words).</summary>
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    public List<string>? TriedOk { get; set; }
     /// <summary>Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).</summary>
     public List<string>? Steering { get; set; }
 }
@@ -74,9 +60,9 @@ public sealed record CodeFollowUp(Guid Id,string Text,bool Steer)
 public sealed record CodeCaught(string Kind, Guid? ActivityId, DateTimeOffset At, string Detail)
 {
     public const string Format = "format", EarlyFinish = "early_finish", ScriptError = "script_error", Loop = "loop", EscapedWrite = "escaped_write",
-        PathFix = "path", StaleEdit = "stale_edit", CheckFailed = "check_failed", VisualNo = "visual_no", Regression = "regression",
+        PathFix = "path", StaleEdit = "stale_edit", CheckFailed = "check_failed",
         TypeNote = "type_note", RecoveredCall = "recovered_call", Compaction = "compaction";
-    public static readonly string[] Kinds = [Format, EarlyFinish, ScriptError, Loop, EscapedWrite, PathFix, StaleEdit, CheckFailed, VisualNo, Regression, TypeNote, RecoveredCall, Compaction];
+    public static readonly string[] Kinds = [Format, EarlyFinish, ScriptError, Loop, EscapedWrite, PathFix, StaleEdit, CheckFailed, TypeNote, RecoveredCall, Compaction];
     /// <summary>The short user label for a kind, the same words on every platform.</summary>
     public static string Label(string kind) => kind switch
     {
@@ -88,8 +74,6 @@ public sealed record CodeCaught(string Kind, Guid? ActivityId, DateTimeOffset At
         PathFix => "Corrected a path",
         StaleEdit => "Made it re-read a changed file",
         CheckFailed => "Handed back a failed check",
-        VisualNo => "Visual check said no",
-        Regression => "Blocked a change that broke a check",
         TypeNote => "Reported type errors",
         RecoveredCall => "Recovered a tool call",
         Compaction => "Compacted the context",
@@ -136,16 +120,15 @@ public sealed record CodeEndingLook(string Glyph, CodeEndingTone Tone, string He
 /// <summary>How a request ended. The code is stable and stored; <see cref="Look"/> is the one table every surface draws from.</summary>
 public sealed record CodeRunEnding(string Code, int Kept)
 {
-    public const string Done = "done", Unverified = "unverified", Question = "question", ModelLoop = "model_loop", ModelStuck = "model_stuck",
+    public const string Done = "done", Question = "question", ModelLoop = "model_loop", ModelStuck = "model_stuck",
         StepLimit = "step_limit", TimeLimit = "time_limit", Blocked = "blocked", Stopped = "stopped", ModelUnavailable = "model_unavailable", Failed = "failed";
     /// <summary>harness-parity §2: the model server kept dropping the step after every retry; Continue asks for it again.</summary>
     public const string ModelDropped = "model_dropped";
-    public static readonly string[] Codes = [Done, Unverified, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, Blocked, Stopped, ModelUnavailable, Failed];
+    public static readonly string[] Codes = [Done, Question, ModelLoop, ModelStuck, StepLimit, TimeLimit, ModelDropped, Blocked, Stopped, ModelUnavailable, Failed];
     /// <summary>The look for a code, or null for one this version does not know (then surfaces fall back to the state).</summary>
     public static CodeEndingLook? Look(string? code) => code switch
     {
         Done => new("✓", CodeEndingTone.Success, "Done", "model finished"),
-        Unverified => new("◐", CodeEndingTone.Warning, "Needs a look", "checks"),
         Question => new("?", CodeEndingTone.Accent, "Needs your answer", "model asked"),
         ModelLoop => new("↻", CodeEndingTone.Warning, "Model looped", "model"),
         ModelStuck => new("⊘", CodeEndingTone.Warning, "Model stuck", "model"),
@@ -161,7 +144,7 @@ public sealed record CodeRunEnding(string Code, int Kept)
     /// <summary>The ending implied by a state when no more specific code was decided.</summary>
     public static string FromState(string state) => state switch
     {
-        "Completed" => Done, "Needs verification" => Unverified, "Waiting for input" => Question,
+        "Completed" => Done, "Waiting for input" => Question,
         "Blocked" => ModelStuck, "Stopped" => Stopped, _ => Failed
     };
     /// <summary>The line under the outcome that says what to do next, or empty.</summary>
@@ -222,7 +205,6 @@ public sealed class CodeSession
     /// <summary>The plan the model keeps with update_plan (harness-parity §10). Saved, so it survives compaction and Continue.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<CodePlanStep>? PlanSteps { get; set; }
-    [JsonIgnore] public string? RepairingFile { get; set; }
     public List<CodeReviewComment> ReviewComments { get; set; } = [];
     public List<CodeFollowUp> PendingInput {get;set;}=[];
     public int Version { get; set; } = 1;
@@ -384,10 +366,33 @@ public sealed partial class CodeStore : IDisposable
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
+    /// <summary>What Mason 2.x saved on a request for the checks it ran itself. A session that still has them opens
+    /// without them.</summary>
+    static readonly string[] RetiredTurnFields = ["Acceptance", "TestProof", "PageChecks", "PlanningInterrupted", "TriedOk"];
+    static CodeSession? Read(string text)
+    {
+        try { return JsonSerializer.Deserialize<CodeSession>(text, Json); }
+        catch (JsonException) when (RetiredTurnFields.Any(text.Contains))
+        {
+            var root = System.Text.Json.Nodes.JsonNode.Parse(text);
+            Drop(root);
+            return root.Deserialize<CodeSession>(Json);
+            // A helper's session is saved inside its parent's, so requests are found at any depth.
+            static void Drop(System.Text.Json.Nodes.JsonNode? node)
+            {
+                if (node is System.Text.Json.Nodes.JsonArray items) { foreach (var item in items) Drop(item); return; }
+                if (node is not System.Text.Json.Nodes.JsonObject found) return;
+                if (found["Turns"] is System.Text.Json.Nodes.JsonArray turns)
+                    foreach (var turn in turns.OfType<System.Text.Json.Nodes.JsonObject>())
+                        foreach (var field in RetiredTurnFields) turn.Remove(field);
+                foreach (var child in found.ToArray()) Drop(child.Value);
+            }
+        }
+    }
     CodeSession LoadFile(string path)
     {
         if (new FileInfo(path).Length > 24 * 1024 * 1024) throw new InvalidDataException("Code session exceeds 24 MiB: " + path);
-        var session = JsonSerializer.Deserialize<CodeSession>(File.ReadAllText(path), Json) ?? throw new InvalidDataException("Empty code session: " + path);
+        var session = Read(File.ReadAllText(path)) ?? throw new InvalidDataException("Empty code session: " + path);
         if (session.Version != 1 || session.ActionLimit is <1 or >CodeSession.MaxActionLimit || session.Mode is not ("build" or "ask") || !Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell) || !Enum.IsDefined(session.Network) || session.Tabs.Count > 12 || session.References.Count > 6 || session.Checkpoints.Count > 256 || System.IO.Path.GetFileNameWithoutExtension(path) != session.Id.ToString("N")) throw new InvalidDataException("Unsupported or mismatched code session: " + path);
         foreach (var checkpoint in session.Checkpoints) checkpoint.Validate();
         CodePanels.Migrate(session);

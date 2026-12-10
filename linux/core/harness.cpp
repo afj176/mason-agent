@@ -217,6 +217,12 @@ std::string sha_of(const std::string& data) {
     hasher.update(data.data(), data.size());
     return hasher.hex();
 }
+/// A short stable name for a project folder: the first 24 hex digits of the SHA-256 of its path.
+std::string project_key(const std::string& root) {
+    std::string path = root;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return sha_of(path).substr(0, 24);
+}
 fs::path manifest_path(const fs::path& home, const Workspace& workspace, const std::string& id) {
     if (id.empty() || id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz-") != std::string::npos) throw Error("Not a snapshot id.");
     return home / "snapshots" / project_key(workspace.root()) / (id + ".json");
@@ -229,36 +235,16 @@ bool inside(const std::string& path) {
     }
     return true;
 }
-}  // namespace
 
-std::string project_key(const std::string& root) {
-    std::string path = root;
-    while (path.size() > 1 && path.back() == '/') path.pop_back();
-    return sha_of(path).substr(0, 24);
-}
-
-Stored store(const fs::path& home, const Workspace& workspace, const Map& map) {
-    const BlobStore blobs(home);
-    Stored stored;
-    stored.id = new_id();
-    json files = json::object();
-    for (const auto& [path, entry] : map) {
-        if (!entry.data) continue;
-        const std::string hash = blobs.put(*entry.data);
-        stored.files[path] = hash;
-        files[path] = hash;
-    }
-    const fs::path file = manifest_path(home, workspace, stored.id);
-    fs::create_directories(file.parent_path());
-    write_file_atomic(file, json{{"id", stored.id}, {"files", files}}.dump());
-    return stored;
-}
+/// A capture an older version kept on disk: each file's SHA-256, with the contents in the blob store.
+struct Stored {
+    std::map<std::string, std::string> files;  ///< path → SHA-256
+};
 
 std::optional<Stored> load(const fs::path& home, const Workspace& workspace, const std::string& id) {
     try {
         const json saved = json::parse(read_file(manifest_path(home, workspace, id)));
         Stored stored;
-        stored.id = id;
         for (const auto& [path, hash] : saved.at("files").items()) {
             if (hash.is_string() && inside(path)) stored.files[path] = hash.get<std::string>();
         }
@@ -268,16 +254,8 @@ std::optional<Stored> load(const fs::path& home, const Workspace& workspace, con
     }
 }
 
-void discard(const fs::path& home, const Workspace& workspace, const std::string& id) {
-    std::error_code ignored;
-    try {
-        fs::remove(manifest_path(home, workspace, id), ignored);
-    } catch (const Error&) {
-    }
-}
-
-std::optional<std::string> content(const fs::path& home, const std::string& hash) { return BlobStore(home).get(hash); }
-
+/// Puts each file that differs between the stored captures `from` and `to` as it is in `to`, but only a file that is
+/// still exactly as in `from`. Returns the files that changed meanwhile.
 std::vector<std::string> restore(const fs::path& home, const Workspace& workspace, const std::string& from, const std::string& to) {
     const std::optional<Stored> source = load(home, workspace, from), target = load(home, workspace, to);
     if (!source || !target) return {};
@@ -312,7 +290,7 @@ std::vector<std::string> restore(const fs::path& home, const Workspace& workspac
             if (new_hash.empty()) {
                 fs::remove(file);
             } else {
-                const std::optional<std::string> data = content(home, new_hash);
+                const std::optional<std::string> data = BlobStore(home).get(new_hash);
                 if (!data) {
                     conflicts.push_back(path);
                     continue;
@@ -324,6 +302,23 @@ std::vector<std::string> restore(const fs::path& home, const Workspace& workspac
             conflicts.push_back(path);
         }
     }
+    return conflicts;
+}
+
+}  // namespace
+
+std::vector<std::string> finish_interrupted_swap(const fs::path& home, const Workspace& workspace) {
+    const fs::path record = home / "test-proof" / (project_key(fs::absolute(workspace.root()).lexically_normal().string()) + ".json");
+    std::error_code failure;
+    if (!fs::exists(record, failure)) return {};
+    std::vector<std::string> conflicts;
+    try {
+        const json swap = json::parse(read_file(record));
+        conflicts = restore(home, workspace, swap.at("from").get<std::string>(), swap.at("after").get<std::string>());
+    } catch (const std::exception&) {
+        // A record Mason cannot read names nothing to put back.
+    }
+    fs::remove(record, failure);
     return conflicts;
 }
 

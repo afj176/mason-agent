@@ -4,25 +4,25 @@
 
 # Mason Agent
 
-**Make the next move clear.** A coding agent that runs on your own local models, as a native app for Windows, macOS and Linux and as `mason` in your terminal.
+**A coding agent that runs on your own models.** A native app for Windows, macOS and Linux, and `mason` in your terminal.
 
 [Website](https://masonagent.site) · [All releases](https://github.com/afj176/mason-agent/releases)
 
-**Download:** [Windows installer](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-Setup-x64.exe) · [macOS installer](https://github.com/afj176/mason-agent/releases/download/preview/MasonAgent-macos.pkg) · [Linux .deb](https://github.com/afj176/mason-agent/releases/download/preview/mason-agent-linux-amd64.deb) · [more options](#install)
+**Download:** [Windows installer](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-Setup-x64.exe) · [macOS installer](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-macos.pkg) · [Linux .deb](https://github.com/afj176/mason-agent/releases/latest/download/mason-agent-linux-amd64.deb) · [other downloads](#install)
 
 </div>
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, the three changed files, the tests Mason ran, and Review changes, Keep all and Undo all"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/code-dark.png"><img src="docs/images/code-light.png" alt="A Mason Agent session on Windows: projects, sessions and chats in the sidebar, the conversation in the centre, and the result card: Ready to review, the three changed files, and Review changes, Keep all and Undo all"></picture>
 
-Add a project folder, ask for a change, and review every edit before you keep it. Your code and your conversations stay on your computer: models are reached only on localhost, and there is no account and no telemetry.
+Add a project folder, ask for a change, and review every edit before you keep it. Your code and conversations stay on your computer: the models run locally, and there is no account and no telemetry.
 
 ## Quick start
 
 1. [Install](#install) the app for your system.
-2. Open **Models**. **Picks for this PC** suggests three coding models sized to your computer; choose **Download and use**. If Mason has no llama.cpp yet, set it up under **Engines**.
+2. Open **Models**. **Picks for this PC** suggests three coding models that fit your computer; choose **Download and use**. If llama.cpp isn't installed yet, set it up under **Engines**.
 3. Add a project folder and describe a change.
 
-Or in a terminal, with no options:
+Or in a terminal:
 
 ```sh
 cd my-project
@@ -33,98 +33,123 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 
 ## What it does
 
-- **One window.** Projects, their sessions and your chats in the sidebar; one conversation in the centre.
-- **An honest result.** A run that changed files ends with one card: the files, the checks Mason actually ran, and Review, Keep or Undo. A run reads as passed only when a check proved it.
-- **Questions you click.** Mason asks in plain words and offers short answers on the message box; at Plan it asks for access the same way.
-- **One access level.** A chip under the message box sets what Mason may do in the session: Plan, Ask before changes, Edit files or Auto. Shift+Tab switches it. Changes can wait for your review when a run is done, and Mason can commit after each run. The review panel has Changes, Preview and Files: keep or undo each file or each part, and comment on a line to ask Mason to fix it.
-- **Auto, with no review.** Switch review off and pick Auto, and Mason keeps each change as it lands: the card says **Kept N files**, and **Undo run** puts the whole run back.
-- **A sandbox for Auto.** In Auto, commands run in your system's sandbox, limited to the project and with no network unless you allow a destination.
-- **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you edited since are left alone.
-- **Your own models.** GGUF models run through llama.cpp, with no separate server to start. Transformers weights and any OpenAI-compatible server on localhost work too.
-- **Models sized to your computer.** Picks for this PC are read live from Hugging Face and sized to your memory, and Mason's coding test shows how your own models really do. A model shows Ready only once it answers; a message you send while it loads waits and sends when it's ready.
-- **Updates in the app.** Mason offers new versions and downloads and installs them for you. It tells you when a newer llama.cpp is out, and a model that needs one offers **Update and load**.
-- **Checks before it says done.** Language servers check each edit, and your project's tests run before a request finishes, so the model fixes what they catch.
-- **Your agents, commands and MCP servers.** Markdown agents and slash commands in `.mason/`, and the ones you keep in `.claude/` and `.opencode/`. MCP tools are called only when you switch them on.
-- **Chat.** Talk a problem through with a model, apart from your coding sessions, with documents and pictures attached. Chats are listed in the sidebar.
-- **Notes.** Keep short facts about the project in Notes. Mason reads every one with each request, and can suggest one for you to keep.
-- **Schedules and notifications.** Run a request hourly, daily or weekly, unattended. Your system tells you when a session finishes or needs you.
+- **One window.** Your projects, sessions and chats are in the sidebar, and the conversation is in the centre.
+- **You set the access.** A chip under the message box sets what Mason may do in the session: Plan (read and answer only), Ask before changes, Edit files or Auto. Shift+Tab switches it.
+- **Review what changed.** A run that changes files ends with a card listing them. Open the diff, then keep or undo each file or each part of one. Comment on a line to ask Mason to fix it.
+- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. Commands run in your system's sandbox: they can change only the project, and have no network unless you allow a destination.
+- **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you have edited since are left alone.
+- **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
+- **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
+- **Your own models.** Mason runs GGUF models through llama.cpp and starts it for you. Transformers weights and any OpenAI-compatible server on localhost work too.
+- **Models that fit your computer.** Picks for this PC come from Hugging Face and are matched to your memory. Mason's coding test shows how well each of your models does.
+- **Chat.** Talk a problem through with a model, separately from your coding sessions. You can attach documents and pictures.
 - **Themes.** Five theme families, each in light and dark, shared by the app and `mason`.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/modes-dark.png"><img src="docs/images/modes-light.png" alt="Two result cards for the same run. Left, Edit files with review when done: Ready to review, with Review changes, Keep all and Undo all. Right, Auto with no review: Kept 3 files, with See changes and Undo run."></picture>
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
+
+### Also
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/themes-dark.png"><img src="docs/images/themes-light.png" alt="The same coding session in each theme family, light above dark: Blueprint, Evergreen, Graphite, Kiln and Retro Neon"></picture>
-
-There is much more: experiments in worktrees, pull request drafts, background tasks, pages checked in a real browser. See [everything Mason Agent does](docs/features.md).
+- **Your files.** A file tree beside the conversation, `@` in the message box to attach a file, and Ctrl+K (⌘K) to search sessions, projects and files.
+- **Long work.** Queue a follow-up while Mason works, or steer it to do something else. A request pauses after 200 steps and **Continue** carries on. Older messages are summarized when the context fills.
+- **Background agents.** Run a request in its own copy of the project, then review and apply what it did.
+- **Pull requests.** Build a draft pull request from the changes you choose and publish it with the GitHub CLI.
+- **A browser and the web.** The model can open a project page in a browser and click through it, read a web page and search the web. It asks before each new site.
+- **Agents, commands, skills and MCP servers.** Write them as Markdown files in `.mason/`. Mason also reads the ones you keep in `.claude/` and `.opencode/`. MCP tools are used only when you switch them on.
+- **Notes.** Keep short facts about a project in Notes. Mason reads them with every request, and can suggest new ones.
+- **More than one model.** Use a second model to review changes and one that can see pictures.
+- **Schedules and notifications.** Run a request every hour, day or week. You get a system notification when a session finishes or needs you.
+- **Updates.** Mason checks GitHub once a day, tells you when a new version is out and installs it for you. It does the same for llama.cpp. You can switch the check off in Settings.
 
 ## Install
 
+All downloads are on the [latest release](https://github.com/afj176/mason-agent/releases/latest).
+
 ### Windows
 
-Download from the [latest release](https://github.com/afj176/mason-agent/releases/latest):
+- **Installer** ([`MasonAgent-Setup-x64.exe`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-Setup-x64.exe)): installs for your Windows account with no administrator rights, and can add `mason` to your PATH. Requires Windows 11.
+- **Portable ZIP** ([`MasonAgent-win-x64.zip`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-win-x64.zip)): extract it anywhere and run `MasonAgent.exe`. Runs on Windows 11 and on Windows 10 version 2004 or later. Add its `bin` folder to your PATH for `mason`.
 
-- **Installer** (`MasonAgent-Setup-x64.exe`): installs for your Windows account with no administrator rights, and can add `mason` to your PATH. Requires Windows 11.
-- **Portable ZIP** (`MasonAgent-win-x64.zip`): extract the folder anywhere and run `MasonAgent.exe`. Runs on Windows 11 and on Windows 10 version 2004 or later. Add its `bin` folder to your PATH for `mason`.
+Both are x64 and need nothing else installed. Releases are not code-signed yet, so Windows SmartScreen may warn the first time: choose **More info → Run anyway**.
 
-Both are x64 and need nothing else installed. Releases are not code-signed yet, so Windows SmartScreen may warn on first run: choose **More info → Run anyway**.
-
-Settings and sessions are kept in `%LOCALAPPDATA%\MasonAgent`. To keep them beside a portable copy, put an empty file named `portable.flag` next to `MasonAgent.exe`.
+Git for Windows is optional and lets commands run in Git Bash. Running PowerShell in Auto needs a one-time setup that asks for administrator approval.
 
 ### macOS
 
-For macOS 14 or later on Apple silicon and Intel. Download from the [release page](https://github.com/afj176/mason-agent/releases/tag/preview):
+For macOS 14 or later, on Apple silicon and Intel.
 
-- **Installer** ([`MasonAgent-macos.pkg`](https://github.com/afj176/mason-agent/releases/download/preview/MasonAgent-macos.pkg)): puts Mason Agent in Applications and `mason` in `/usr/local/bin`.
-- **App only** ([`MasonAgent-macos.zip`](https://github.com/afj176/mason-agent/releases/download/preview/MasonAgent-macos.zip)): drag the app into Applications, then choose **Agent → Install Command Line Tool…** if you want `mason`.
+- **Installer** ([`MasonAgent-macos.pkg`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-macos.pkg)): puts Mason Agent in Applications and `mason` in `/usr/local/bin`.
+- **App only** ([`MasonAgent-macos.zip`](https://github.com/afj176/mason-agent/releases/latest/download/MasonAgent-macos.zip)): drag the app into Applications, then choose **Agent → Install Command Line Tool…** if you want `mason`.
 
 The app is not notarized by Apple, so macOS blocks it the first time. Open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-Settings and sessions are kept in `~/Library/Application Support/MasonAgent`.
-
 ### Linux
 
-For x64. Download from the [release page](https://github.com/afj176/mason-agent/releases/tag/preview):
+For x64.
 
-- **Debian and Ubuntu** ([`mason-agent-linux-amd64.deb`](https://github.com/afj176/mason-agent/releases/download/preview/mason-agent-linux-amd64.deb)), for Ubuntu 24.04 or newer:
+- **Debian and Ubuntu** ([`mason-agent-linux-amd64.deb`](https://github.com/afj176/mason-agent/releases/latest/download/mason-agent-linux-amd64.deb)), for Ubuntu 24.04 or newer:
 
   ```sh
   sudo apt install ./mason-agent-linux-amd64.deb
   ```
 
-- **Other distributions** ([`mason-agent-linux-amd64.tar.gz`](https://github.com/afj176/mason-agent/releases/download/preview/mason-agent-linux-amd64.tar.gz)): installs for your user under `~/.local`. It needs GTK 4, gtkmm 4.10, libadwaita 1.4 and libcurl, and lists any that are missing.
+- **Other distributions** ([`mason-agent-linux-amd64.tar.gz`](https://github.com/afj176/mason-agent/releases/latest/download/mason-agent-linux-amd64.tar.gz)): installs for your user under `~/.local`. It needs GTK 4, gtkmm 4.10, libadwaita 1.4 and libcurl, and lists any that are missing. `./install.sh --uninstall` removes it.
 
   ```sh
   tar -xzf mason-agent-linux-amd64.tar.gz
   cd mason-agent-*-linux-amd64 && ./install.sh
   ```
 
-Install bubblewrap to use Auto; without it, Auto refuses to run commands instead of running them unprotected. Mason Agent is tested on Ubuntu 24.04 and has not been tried on other distributions yet.
+Install bubblewrap to use Auto. Without it, Auto refuses to run commands instead of running them unprotected. Mason Agent is tested on Ubuntu 24.04 and has not been tried on other distributions yet.
 
-Settings and sessions are kept in `~/.local/share/MasonAgent`.
+### Getting a model
+
+Mason Agent doesn't include a model. **Models → Picks for this PC** suggests three that fit your computer and downloads the one you choose. In a terminal, `mason` offers the same. You can also use:
+
+- **GGUF files you already have.** Mason finds them and runs them with llama.cpp.
+- **A server you already run**, such as llama.cpp, LM Studio or Ollama, on this computer.
+- **Transformers weights**, through your own Python with PyTorch and Transformers installed.
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png"><img src="docs/images/models-light.png" alt="The Models page: the best model on this PC with a Load button, the jobs each model does, and this PC's memory, processor and llama.cpp"></picture>
+
+### Where your data is kept
+
+| | |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\MasonAgent` |
+| macOS | `~/Library/Application Support/MasonAgent` |
+| Linux | `~/.local/share/MasonAgent` |
+
+Set `MASON_DATA_HOME` to use another folder. With the Windows portable ZIP, an empty file named `portable.flag` next to `MasonAgent.exe` keeps everything in a `data` folder beside the app.
 
 ## The mason command line
 
-`mason` is the same agent in your terminal. Run it in a project folder: it uses a model that is already running, restarts the one you used last, or helps you pick or download one.
+`mason` is the same agent in your terminal. Run it in a project folder. It uses a model that is already running, starts the one you used last, or helps you download one.
 
-Type a request and each step prints as it finishes. Approvals take one key: `y` once, `a` always for this project, `n` decline. Esc stops a run.
+Type a request and each step is printed as it finishes. To approve a step, press `y` (once), `a` (always, for this project) or `n` (decline). Esc stops a run.
 
 | In a session | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
-| `/access` · `/access plan\|ask\|edits\|auto` | What Mason may do: Plan, Ask before changes, Edit files or Auto, plus internet and shell |
-| `/changes review\|keep` · `/changes commit on\|off` | Review changes when a run is done, or keep them; commit after each run |
+| `/access plan\|ask\|edits\|auto` | Set what Mason may do: Plan, Ask before changes, Edit files or Auto |
+| `/changes review\|keep` | Review changes when a run is done, or keep them |
+| `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
-| `/models` | The model in use and its jobs; `picks`, `library`, `test`, `connections` and `list` show the rest, and `start`, `search`, `download` and `setup` manage them |
+| `/models` | The model in use; `picks`, `library`, `test`, `start`, `search`, `download` and `setup` do the rest |
 | `/update` | Check for a newer Mason; `/update install` installs it |
-| `/notes` · `/note TEXT` | The notes Mason reads with every request; add one, `/notes remove N`, `/notes clear` |
 | `/theme` | Choose the theme the app and `mason` share |
-| `/help` | Everything else |
+| `/help` | Every other command |
 
-[More on the command line](docs/cli.md), including options and use in scripts.
+`mason chat` is a plain conversation that shares its history with the app's Chat.
 
-## More
+**Options.** `mason --workspace PATH` opens another folder and `--resume` continues the last session. `--plan`, `--review`, `--edits` or `--auto` sets the access level. To use a server Mason didn't start, pass `--endpoint URL --model ID`.
 
-- [Everything Mason Agent does](docs/features.md)
-- [Install details](docs/install.md): getting a model, where your data is kept, requirements
+**In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It runs at Plan unless you pass `--auto`.
+
+```sh
+mason exec --workspace . --endpoint http://127.0.0.1:8080 --model MODEL_ID --auto --prompt-file request.txt
+```
 
 ## Build from source
 
@@ -132,7 +157,9 @@ Each platform is its own native project: WinUI 3 and C# in [`windows/`](windows)
 
 ## Privacy
 
-Everything stays on your computer: projects, sessions, chats and settings live in your local profile, and models are reached only on localhost. Mason Agent connects to the internet only for these: a daily check on GitHub for a newer Mason (which you can switch off) and llama.cpp, reading model picks from Hugging Face on the Models page, and what you ask for: searching or downloading models, installing an update, setting up the optional quantized runtime, or allowing a specific destination for a sandboxed command. There is no telemetry.
+Everything stays on your computer. Projects, sessions, chats and settings are kept in your user profile, and models are reached only on localhost. Mason Agent connects to the internet only to check GitHub once a day for a newer Mason and a newer llama.cpp (you can switch this off), to read model picks from Hugging Face on the Models page, and to do what you ask for: search or download models, install an update, or reach a destination you allow.
+
+There is no account and no telemetry.
 
 ## License
 

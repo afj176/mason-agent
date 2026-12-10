@@ -376,27 +376,15 @@
         <Setter Property="Background" Value="{ThemeResource SystemFillColorSuccessBackgroundBrush}"/>
         <Setter Property="Foreground" Value="{ThemeResource SystemFillColorSuccessBrush}"/>
     </Style>
-    <Style x:Key="MasonCheckDot" TargetType="Border">
-        <Setter Property="Width" Value="16"/>
-        <Setter Property="Height" Value="16"/>
-        <Setter Property="CornerRadius" Value="8"/>
-        <Setter Property="VerticalAlignment" Value="Center"/>
-    </Style>
     <!-- asks.md §4: the sidebar pill on a session that waits on a question or on access. -->
     <Style x:Key="MasonAsksPill" TargetType="Border"><Setter Property="Height" Value="18"/><Setter Property="CornerRadius" Value="9"/><Setter Property="Padding" Value="6,0,6,0"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Background" Value="{ThemeResource AccentFillColorTertiaryBrush}"/></Style>
     <Style x:Key="MasonAsksPillText" TargetType="TextBlock"><Setter Property="FontSize" Value="10"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/></Style>
-    <!-- asks.md §3: a check that ran, as a chip in the result card's footer. -->
-    <Style x:Key="MasonRanChip" TargetType="Border"><Setter Property="Height" Value="24"/><Setter Property="CornerRadius" Value="12"/><Setter Property="Padding" Value="9,0,10,0"/><Setter Property="Background" Value="{ThemeResource SystemFillColorSuccessBackgroundBrush}"/></Style>
     <Style x:Key="MasonAskRow" TargetType="Border"><Setter Property="Padding" Value="10,0,10,0"/><Setter Property="CornerRadius" Value="8"/><Setter Property="Background" Value="Transparent"/></Style>
     <Style x:Key="MasonAskRowOn" TargetType="Border" BasedOn="{StaticResource MasonAskRow}"><Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/></Style>
     <Style x:Key="MasonAskNumber" TargetType="TextBlock"><Setter Property="FontFamily" Value="Cascadia Mono, Consolas"/><Setter Property="FontSize" Value="11"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="{ThemeResource TextFillColorTertiaryBrush}"/></Style>
     <Style x:Key="MasonAskNumberOn" TargetType="TextBlock" BasedOn="{StaticResource MasonAskNumber}"><Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}"/></Style>
     <Style x:Key="MasonAskOwnWords" TargetType="Border"><Setter Property="Margin" Value="6"/><Setter Property="Padding" Value="10,0,10,0"/><Setter Property="BorderThickness" Value="0,1,0,0"/><Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/></Style>
     <Style x:Key="MasonFileLinkText" TargetType="TextBlock"><Setter Property="FontFamily" Value="Cascadia Mono, Consolas"/><Setter Property="FontSize" Value="12"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}"/></Style>
-    <Style x:Key="MasonRanChipText" TargetType="TextBlock"><Setter Property="Foreground" Value="{ThemeResource SystemFillColorSuccessBrush}"/></Style>
-    <Style x:Key="MasonCheckDotPassed" TargetType="Border" BasedOn="{StaticResource MasonCheckDot}"><Setter Property="Background" Value="{ThemeResource SystemFillColorSuccessBackgroundBrush}"/></Style>
-    <Style x:Key="MasonCheckDotFailed" TargetType="Border" BasedOn="{StaticResource MasonCheckDot}"><Setter Property="Background" Value="{ThemeResource SystemFillColorCriticalBackgroundBrush}"/></Style>
-    <Style x:Key="MasonCheckDotOpen" TargetType="Border" BasedOn="{StaticResource MasonCheckDot}"><Setter Property="BorderThickness" Value="1.5"/><Setter Property="BorderBrush" Value="{ThemeResource TextFillColorTertiaryBrush}"/></Style>
     <Style x:Key="MasonMarkGlyphPassed" TargetType="TextBlock"><Setter Property="FontSize" Value="10"/><Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="{ThemeResource SystemFillColorSuccessBrush}"/></Style>
     <Style x:Key="MasonMarkGlyphFailed" TargetType="TextBlock" BasedOn="{StaticResource MasonMarkGlyphPassed}"><Setter Property="Foreground" Value="{ThemeResource SystemFillColorCriticalBrush}"/></Style>
     <Style x:Key="MasonAddedText" TargetType="TextBlock"><Setter Property="FontFamily" Value="Cascadia Mono, Consolas"/><Setter Property="FontSize" Value="11"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="{ThemeResource SystemFillColorSuccessBrush}"/></Style>

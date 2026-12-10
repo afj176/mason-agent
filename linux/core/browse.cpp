@@ -33,7 +33,7 @@ std::string describe(const json& step);
 
 void check(BrowseOutcome& outcome, const Workspace& workspace, const std::string& page, const std::string& task, ChatModel& reviewer, bool picture, const CancelToken& cancel) {
     const fs::path shot = picture ? fs::temp_directory_path() / ("mason-page-" + new_id() + ".png") : fs::path();
-    const browser::Result result = browser::run(workspace, page, outcome.steps, cancel, nullptr, shot);
+    const browser::Result result = browser::run(workspace, page, outcome.steps, cancel, shot);
     std::string shown = "Task: " + task + "\n\nSteps taken:";
     if (outcome.steps.empty()) shown += "\n(none)";
     for (size_t i = 0; i < outcome.steps.size(); i++) shown += "\n" + std::to_string(i + 1) + ". " + describe(outcome.steps[i]);

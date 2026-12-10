@@ -63,7 +63,7 @@ struct ThreadView: View {
                     // A request that failed or stopped says why, once, where no card says it already.
                     if !model.runningHere, !session.detail.isEmpty, !RunEnding.carded.contains(session.ending?.code ?? ""),
                        ["Failed", "Stopped", "Needs your answer", "Interrupted"].contains(session.state) {
-                        Label(CheckWords.statusLine(session.detail), systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
+                        Label(session.detail, systemImage: session.state == "Failed" ? "xmark.octagon" : "info.circle")
                             .font(.system(size: Size.ui))
                             .foregroundStyle(session.state == "Failed" ? Brand.critical : Brand.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -108,10 +108,10 @@ struct ThreadTurn: View {
     let live: Bool
     let last: Bool
 
-    /// No card while the run goes, and none when there is nothing to look at (docs/design/asks.md §3).
+    /// No card while the run goes, and none when the run changed no file (docs/design/asks.md §3).
     var card: RunCard? {
         guard !live, let session = model.session else { return nil }
-        return RunCard.build(turn: turn, activities: activities, mode: session.changes)
+        return RunCard.build(turn: turn, mode: session.changes)
     }
 
     var body: some View {
@@ -327,9 +327,8 @@ struct RewindPicker: View {
 
 // MARK: result card
 
-/// The result card (docs/design/asks.md §3, board Q3), only when there is something to look at: the pose (28 points),
-/// the headline and `N files changed +A −D`; the first three changed files, then `N more files`; each failed check with
-/// what was expected and what was seen; then the footer: `Mason ran` with a chip per passed check, and the actions.
+/// The result card (docs/design/asks.md §3, board Q3), only when the run changed files: the pose (28 points), the
+/// headline and `N files changed +A −D`; the first three changed files, then `N more files`; then the actions.
 struct ResultCard: View {
     @EnvironmentObject var model: AppModel
     let turn: Turn
@@ -338,62 +337,28 @@ struct ResultCard: View {
     var body: some View {
         VStack(spacing: 0) {
             ResultCardHeader(card: card)
-            if !card.changed.isEmpty {
-                seam
-                ResultCardFiles(card: card, open: open, more: { model.openChanges(turn.changes.first?.path) })
-            }
-            if !card.failedRows.isEmpty {
-                seam
-                failures
-            }
+            seam
+            ResultCardFiles(card: card, open: open, more: { model.openChanges(turn.changes.first?.path) })
             seam
             footer
         }
         .background(Brand.surface)
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        // A card with a failed check has a faint red edge, as on the boards.
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(card.failed > 0 ? Brand.critical.opacity(0.3) : Brand.seam, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(card.headline)
     }
 
     var seam: some View { Rectangle().fill(Brand.seam.opacity(0.6)).frame(height: 1) }
 
-    var failures: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(card.failedRows.enumerated()), id: \.offset) { _, row in FailedCheckRow(row: row) }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 6)
-    }
-
     func open(_ file: RunCard.ChangedFile) {
         if file.isPage { model.openPreview(file.path) } else { model.openFile(file.path) }
     }
 
-    @ViewBuilder
     var footer: some View {
-        if turn.undone {
-            HStack(spacing: 8) {
-                Text("Undone").font(.system(size: Size.ui)).foregroundStyle(Brand.muted)
-                Spacer()
-                Button("Redo run") { model.undo(redo: true) }.buttonStyle(ShellButtonStyle(height: 30, size: 13)).disabled(model.running)
-            }
+        HStack(spacing: 8) { Spacer(minLength: 8); actions }
             .padding(.horizontal, 14).padding(.vertical, 10)
             .background(Brand.background)
-        } else {
-            // One row when it fits; else the checks above the actions.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { ranChips; Spacer(minLength: 8); actions }
-                VStack(alignment: .leading, spacing: 8) { ranChips; HStack(spacing: 8) { Spacer(minLength: 0); actions } }
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-            .background(Brand.background)
-        }
-    }
-
-    @ViewBuilder
-    var ranChips: some View {
-        if !card.passedRows.isEmpty { RanChips(rows: card.passedRows) }
     }
 
     var actions: some View {
@@ -414,13 +379,12 @@ struct ResultCard: View {
 
     func perform(_ action: RunCard.Action) {
         switch action {
-        case .seeChanges, .reviewChanges, .reviewAnyway: model.openChanges(turn.changes.first?.path)
+        case .seeChanges, .reviewChanges: model.openChanges(turn.changes.first?.path)
         case .undoRun: model.undoRun(turn.id)
         case .keepAll: model.keepAllFiles()
         case .undoAll: model.undoAllFiles()
         case .commit: model.openCommit()
-        case .fixIt: model.fixFailures(card)
-        case .openPreview: model.openPreview(card.page ?? model.previewPage(of: turn, rows: card.rows))
+        case .openPreview: model.openPreview(card.page)
         }
     }
 }
@@ -448,7 +412,7 @@ struct ResultCardHeader: View {
             PoseImage(pose: card.pose, height: 28)
             Text(card.headline).font(.system(size: 14, weight: .semibold)).foregroundStyle(Brand.ink).lineLimit(1)
             Spacer(minLength: 8)
-            if card.files > 0 { counts }
+            counts
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
     }
@@ -505,57 +469,6 @@ struct ResultCardFileRow: View {
             }
         }
         .frame(minHeight: 28)
-    }
-}
-
-/// A failed check: the red mark, what was checked and how, then what was expected and what was seen.
-struct FailedCheckRow: View {
-    let row: RunCard.Row
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 10) {
-                Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Brand.critical)
-                    .frame(width: 16, height: 16).background(Brand.critical.opacity(0.15), in: Circle())
-                    .accessibilityLabel("Failed")
-                Text(row.what).font(.system(size: Size.ui)).foregroundStyle(Brand.ink).lineLimit(2)
-                Spacer(minLength: 8)
-                Text(row.how).font(.system(size: 12)).foregroundStyle(Brand.muted).lineLimit(1)
-            }
-            .frame(minHeight: Size.row)
-            if let expected = row.expected {
-                Text("Expected " + expected).font(.system(size: 12)).foregroundStyle(Brand.muted).padding(.leading, 26)
-            }
-            if let saw = row.saw {
-                Text("Saw " + saw).font(.system(size: 12)).foregroundStyle(Brand.ink.opacity(0.8)).padding(.leading, 26).padding(.bottom, 4)
-            }
-        }
-    }
-}
-
-/// `Mason ran` and one chip per passed check: ✓ and the check's short sentence, in the green tint.
-struct RanChips: View {
-    let rows: [RunCard.Row]
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(RunCard.ranLabel).font(.system(size: 12)).foregroundStyle(Brand.muted)
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in RanChip(text: row.what) }
-        }
-    }
-}
-
-struct RanChip: View {
-    let text: String
-
-    var body: some View {
-        Text("✓ " + text)
-            .font(.system(size: 12))
-            .foregroundStyle(Brand.success)
-            .lineLimit(1)
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Brand.success.opacity(0.10), in: Capsule())
-            .accessibilityLabel("Passed: " + text)
     }
 }
 

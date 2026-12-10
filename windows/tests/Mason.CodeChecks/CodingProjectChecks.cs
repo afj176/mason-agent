@@ -156,10 +156,8 @@ static class CodingProjectChecks
         RejectCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace=a},new{Id=Guid.NewGuid(),Workspace=Path.Combine(a,".")}}}))!.AsObject());
         RejectCatalog(JsonNode.Parse(JsonSerializer.Serialize(new{Version=1,Projects=new[]{new{Id=Guid.NewGuid(),Workspace="relative"}}}))!.AsObject());
     }
-    sealed class EditModel(string hash):ICodeModel, ICodeAcceptancePlanner
+    sealed class EditModel(string hash):ICodeModel
     {
-        public Task<List<AcceptanceCheck>> PlanAcceptance(string request,string[] units,CodeFiles files,CancellationToken ct) =>
-            Task.FromResult<List<AcceptanceCheck>>([new(1,"Route in A","document_text","route.txt","","project A edited")]);
         int action;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages,Action<string> update,CancellationToken cancellation)=>Task.FromResult(action++==0
             ?new CodeAction("Updating the selected session's file.","edit_file",JsonSerializer.SerializeToElement(new{path="route.txt",expected_sha256=hash,old_text="project A",new_text="project A edited"}))

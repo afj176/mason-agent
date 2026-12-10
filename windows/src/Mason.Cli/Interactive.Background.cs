@@ -175,7 +175,7 @@ internal sealed partial class Interactive
         var journal = CodeBackground.Journal(tasks, id, status);
         var files = await Busy("Reading what it changed", token => CodeBackground.Files(spec, journal, token));
         Term.Line("  " + Term.Paint(Term.Bold, spec.Name));
-        Term.Line(Term.Paint(Term.Dim, "  " + CodeBackground.DoneLine(spec, status, journal)));
+        Term.Line(Term.Paint(Term.Dim, "  " + CodeBackground.DoneLine(spec, status)));
         if (files.Length == 0) { Lines("It did not change any files."); return; }
         for (int i = 0; i < files.Length; i++)
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {files[i].Path}  {Term.Paint(Term.Green, "+" + files[i].Added)} {Term.Paint(Term.Red, "−" + files[i].Removed)}" +

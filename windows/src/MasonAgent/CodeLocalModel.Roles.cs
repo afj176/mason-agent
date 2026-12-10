@@ -8,22 +8,22 @@ namespace Mason;
 public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel reviewer, CodeLocalModel visual,
     string profileRoot, Action<string>? progress = null, string? traceDirectory = null, bool inspectBrowserFrames = false,Func<CodeLocalModel,CancellationToken,Task>? prepare = null,int roleLimit=64,
     bool background = false, Action<bool>? waitingForGpu = null) :
-    ICodeContextModel, ICodeAcceptancePlanner, ICodeCatalogPlanner, ICodeBrowserOperator, ICodeChangeReviewer, IReviewPrediction,
-    ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer, ICodeVisualJudge, ICodeImageReader
+    ICodeContextModel, ICodeBrowserOperator, ICodeChangeReviewer,
+    ICodeInvestigator, ICodeVisualVerifier, ICodeVisualJudge, ICodeImageReader
 {
     /// <summary>harness-parity §13: read_file returns a picture when the coding model's server declares image input.</summary>
     public Task<bool> ReadsImages(CancellationToken ct) => implementer.CanSeeImages(ct);
-    /// <summary>The judge for A8: the visual role model when one is set and its server reads images, otherwise the coding model when its server does.</summary>
+    /// <summary>The model that looks at a page: the visual role model when one is set and its server reads images, otherwise the coding model when its server does.</summary>
     async Task<CodeLocalModel?> Judge(CancellationToken ct)
     {
         if (inspectBrowserFrames && await visual.CanSeeImages(ct)) return visual;
         return await implementer.CanSeeImages(ct) ? implementer : null;
     }
     public async Task<string?> VisualJudge(CancellationToken ct) => (await Judge(ct))?.ModelIdentity;
-    public async Task<CodeVisualVerdict> JudgePage(string request, IReadOnlyList<string> unverified, DesktopFrame frame, CancellationToken ct)
+    public async Task<CodeVisualVerdict> JudgePage(string request, DesktopFrame frame, CancellationToken ct)
     {
         var judge = await Judge(ct) ?? throw new InvalidOperationException(CodeVisualCheck.NoJudge);
-        return await Invoke("Visual verifier", judge, () => judge.JudgePage(request, unverified, frame, ct), ct,"Looking at the page");
+        return await Invoke("Visual verifier", judge, () => judge.JudgePage(request, frame, ct), ct,"Looking at the page");
     }
     readonly Dictionary<string,int> calls=new(StringComparer.Ordinal);
     public bool Enabled => inspectBrowserFrames;
@@ -61,22 +61,12 @@ public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel review
         Invoke("Context",implementer,()=>implementer.Measure(messages,digest,ct),ct);
     public Task<CodeDigest> Summarize(IReadOnlyList<CodeMessage> messages,CancellationToken ct)=>
         Invoke("Context",implementer,()=>implementer.Summarize(messages,ct),ct,"Compacting the conversation");
-    public Task<CatalogSpec> ExtractCatalog(string request,CancellationToken ct)=>
-        Invoke("Implementer",implementer,()=>implementer.ExtractCatalog(request,ct),ct,"Reading the request");
-    public Task<bool> ArgumentsInterchangeable(string request,ExampleProbe example,bool sourceSymmetric,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.ArgumentsInterchangeable(request,example,sourceSymmetric,ct),ct,"Having the reviewer check an example");
-    public Task<List<AcceptanceCheck>> PlanAcceptance(string request,string[] units,CodeFiles inventory,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.PlanAcceptance(request,units,inventory,ct),ct,"Checking the request");
     public Task<ReviewFinding[]> ReviewChanges(string request,IReadOnlyList<ReviewSource> sources,CancellationToken ct)=>
         Invoke("Reviewer",reviewer,()=>reviewer.ReviewChanges(request,sources,ct),ct,"Having the reviewer read the changes");
-    public Task<ReviewPrediction> Predict(ReviewFinding finding,IReadOnlyDictionary<string,AcceptanceCheck> cases,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.Predict(finding,cases,ct),ct,"Having the reviewer check a finding");
     public Task<WorkerFinding[]> Investigate(string question,CodeFile[] files,CancellationToken ct)=>
         Invoke("Reviewer",reviewer,()=>reviewer.Investigate(question,files,ct),ct,"Having the reviewer look into it");
     public Task<ComputerAction> ChooseAction(string task,ComputerObservation observation,IReadOnlyList<string> history,CancellationToken ct)=>
         Invoke("Browser verifier",visual,()=>visual.ChooseAction(task,observation,history,ct),ct,"Trying the page in a browser");
-    public Task<BrowserScenario[]> DesignReview(string request,string path,ComputerObservation observation,CancellationToken ct)=>
-        Invoke("Reviewer",reviewer,()=>reviewer.DesignReview(request,path,observation,ct),ct,"Having the reviewer look at the page");
     public Task<PixelDecision> See(string task,DesktopFrame frame,bool observeOnly,CancellationToken ct)=>
         Invoke("Visual verifier",visual,()=>visual.See(task,frame,observeOnly,ct),ct,"Looking at the page");
 }

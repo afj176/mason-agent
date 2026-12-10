@@ -208,3 +208,14 @@ public struct Workspace {
         try search(SearchQuery(query), in: paths, limit: limit, skip: skip, from: from)
     }
 }
+
+/// A small wrapper over NSRegularExpression: each match as its groups, by number.
+enum Rx {
+    static func matches(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> [[String]] {
+        guard let expression = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
+        return expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
+            (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
+        }
+    }
+    static func first(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> [String]? { matches(pattern, in: text, options: options).first }
+}

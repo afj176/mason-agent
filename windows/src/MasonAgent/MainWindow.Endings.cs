@@ -22,7 +22,7 @@ public sealed partial class MainWindow
     /// <summary>Segoe Fluent glyphs for each ending; the terminal uses the table's text glyphs instead.</summary>
     static string EndingIcon(string code) => code switch
     {
-        CodeRunEnding.Done => "", CodeRunEnding.Unverified => "", CodeRunEnding.Question => "",
+        CodeRunEnding.Done => "", CodeRunEnding.Question => "",
         CodeRunEnding.ModelLoop => "", CodeRunEnding.ModelStuck or CodeRunEnding.Blocked => "",
         CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped =>"", CodeRunEnding.Stopped => "", _ => ""
     };

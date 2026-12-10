@@ -296,8 +296,6 @@ std::string tool_label(const std::string& tool, const std::string& subject, size
     else if (tool == "fetch_url" || tool == "read_page" || tool == "web_fetch") verb = "Reading", nothing = "a page";
     else if (tool == "check_page") verb = "Opening in a browser", nothing = "";
     else if (tool == "delegate_task") verb = "Helper:", nothing = "working";
-    else if (tool == "verify_acceptance") verb = "Checking the request", nothing = "";
-    else if (tool == "test_proof") verb = "Running the tests", nothing = "";
     else {
         verb = replace_all(tool, "_", " ");
         if (!verb.empty()) verb[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(verb[0])));

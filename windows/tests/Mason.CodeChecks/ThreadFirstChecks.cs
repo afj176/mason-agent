@@ -1,64 +1,31 @@
 using Mason.Code;
-using Words = Mason.Code.CodeCheckWords;
+using Words = Mason.Code.CodeRunResult;
 
-/// <summary>docs/design/thread-first.md §4–5: the result card's headline comes only from the checks, requirements with no
-/// automatic check are for you to try (never failed, never "0 passed"), Mason's own page checks count, and keeping and
-/// undoing a file, a part of a file or a run leave files someone changed since alone.</summary>
+/// <summary>docs/design/thread-first.md §4–5: the result card says what happened to the changes, a run that changed
+/// nothing gets no card, and keeping and undoing a file, a part of a file or a run leave files someone changed since alone.</summary>
 static class ThreadFirstChecks
 {
     public static void Run(string root, Action<bool, string> check)
     {
-        var heading = new AcceptanceCheck(1, "About page", "browser_heading", "about.html", "", "About");
-        var feel = new AcceptanceCheck(2, "Each page feels like its part of the Earth", "unverified", "", "", "No automatic assertion");
-        var plan = new CodeAcceptancePlan
-        {
-            Units = ["An about page", "Make it feel like the Earth"], Checks = [heading, feel],
-            Results = [new(heading, true, "about.html · Edge 1 · 390px and 1280px · About"), new(feel, false, "No automatic assertion")]
-        };
-        var review = Words.ResultFor(plan, null, null, "Completed", "Completed · 1 checked · 1 for you to try · 2 files changed", false, keep: false, (2, 40, 3));
-        // asks.md §3: only checks that ran are on the card; a for-you-to-try requirement is not shown and never fails.
-        check(review.Outcome == Words.Outcome.Review && review.Headline == "Ready to review" && review.CountLine == "1 checked" && review.Failed == 0 &&
-              review.Rows.Count == 1 && !review.Rows.Any(r => r.ToTry) && review.Ran.Single().How.Length > 0 && review.Pose == Words.PoseReady && review.ChangeLine == "2 files changed +40 −3",
-            "the card shows only checks that ran; review when done reads Ready to review: " + review.Headline + " / " + review.CountLine + " / " + review.ChangeLine);
-        var kept = Words.ResultFor(plan, null, null, "Completed", "", false, keep: true, (6, 620, 0));
-        check(kept.Headline == "Kept 6 files" && kept.CountLine == "1 checked" && kept.Page == "about.html" && kept.Actions.SequenceEqual(["See changes", "Undo run", "Open preview"]),
+        var review = Words.ResultFor(false, keep: false, (2, 40, 3), "about.html");
+        check(review.Outcome == Words.Outcome.Review && review.Headline == "Ready to review" && review.Pose == Words.PoseReady && review.ChangeLine == "2 files changed +40 −3",
+            "review when done reads Ready to review: " + review.Headline + " / " + review.ChangeLine);
+        var kept = Words.ResultFor(false, keep: true, (6, 620, 0), "about.html");
+        check(kept.Headline == "Kept 6 files" && kept.Page == "about.html" && kept.Actions.SequenceEqual(["See changes", "Undo run", "Open preview"]),
             "keep automatically reads Kept N files with See changes, Undo run and, with a page, Open preview: " + kept.Headline + " / " + string.Join(", ", kept.Actions));
         check(review.Actions.SequenceEqual(["Review changes", "Keep all", "Undo all", "Commit…", "Open preview"]) && review.PrimaryFirst, "review when done offers Review changes first, then Keep all, Undo all, Commit… and Open preview");
-
-        // Only for-you-to-try, nothing checked: no "Couldn't check", no "Try it", no "0 passed"; just the changes.
-        var onlyTry = new CodeAcceptancePlan { Units = ["Feel"], Checks = [feel], Results = [new(feel, false, "No automatic assertion")] };
-        var none = Words.ResultFor(onlyTry, null, null, "Completed", "Completed · 1 for you to try · 1 file changed", false, keep: false, (1, 4, 0));
-        check(none.Outcome == Words.Outcome.Review && none.Headline == "Ready to review" && none.CountLine == "" && none.Rows.Count == 0 && none.Page == null &&
+        var none = Words.ResultFor(false, keep: false, (1, 4, 0));
+        check(none.Outcome == Words.Outcome.Review && none.Headline == "Ready to review" && none.Page == null &&
               none.Actions.SequenceEqual(["Review changes", "Keep all", "Undo all", "Commit…"]) && none.ChangeLine == "1 file changed +4 −0",
-            "a run with no check that ran is just its changes: " + none.Headline + " / " + none.CountLine);
-        var nothing = Words.ResultFor(plan, null, null, "Completed", "", false, keep: false, (0, 0, 0));
+            "a run that opened no page offers no preview: " + none.Headline);
+        var nothing = Words.ResultFor(false, keep: false, (0, 0, 0));
         check(!nothing.Shown, "a run that changed no files gets no card");
-
-        // Mason's own page checks count: one row per page, the newest wins; a failing one is a failed row.
-        var request = new CodeTurn();
-        CodePageResult.Record(request, new("index.html", false, 0, null, "The page opens with no errors", "The page showed a script error"));
-        CodePageResult.Record(request, new("index.html", true, 0, null, null, null));
-        CodePageResult.Record(request, new("water.html", true, 12, "Evaporation", null, null));
-        var pages = Words.ResultFor(null, request.PageChecks, null, "Completed", "", false, keep: false, (2, 10, 0));
-        check(request.PageChecks.Count == 2 && pages.Checked == 2 && pages.Headline == "Ready to review" && pages.CountLine == "2 checked" &&
-              pages.Rows.Any(r => r.What == "index.html opens with no errors" && r.How == "browser") && pages.Rows.Any(r => r.What == "Clicking “Evaporation” works on water.html" && r.How == "12 clicks tried"),
-            "passing check_page results are checked rows, one per page, newest first: " + string.Join(" | ", pages.Rows.Select(r => r.What + " · " + r.How)));
-        var failingPage = new CodeTurn();
-        CodePageResult.Record(failingPage, new("cart.html", false, 1, "Add", "Clicking “Add”", "Nothing on the page matched “Add”"));
-        var failedPages = Words.ResultFor(plan, failingPage.PageChecks, null, "Needs verification", "1 check failed · 1 passed.", false, keep: false, (1, 2, 0));
-        check(failedPages.Outcome == Words.Outcome.Failed && failedPages.Headline == "1 check failed" && failedPages.CountLine == "1 passed" &&
-              failedPages.Rows.Single(r => r.Mark == Words.Mark.Failed).Saw == "Nothing on the page matched “Add”" && failedPages.Actions[0] == "Fix it",
-            "a failing page check is a failed row with what was expected and seen");
-
-        // No raw "0/5" anywhere.
-        foreach (var legacy in new[] { "0/5 feature checks passed. See activity for each result.", "0/5 feature checks passed.", "Completed · 3 feature checks passed · 2 files changed", "2/5 feature checks passed. See activity for each result." })
-        {
-            var line = Words.StatusLine(legacy); var reason = Words.Reason(legacy);
-            check(!line.Contains("0/5") && !line.Contains("2/5") && !line.Contains("feature check") && !reason.Contains("0/5") && !line.StartsWith("0 "),
-                "status lines never show the raw N/M count: " + legacy + " → " + line + " / " + reason);
-        }
-        var text = Words.Text(none) + Words.Text(review) + Words.Text(failedPages);
-        check(!text.Contains("0/") && !text.Contains("unverified") && !text.Contains("browser_"), "the CLI's result text keeps to plain words: " + text);
+        check(Words.Text(review) == "Ready to review  (2 files +40 −3)", "the CLI's result line is the headline and the size of the change: " + Words.Text(review));
+        var opened = new CodeSession();
+        opened.Activities.Add(new() { Tool = "check_page", Arguments = "{\"path\":\"index.html\"}", State = "Completed" });
+        opened.Activities.Add(new() { Tool = "check_page", Arguments = "{\"path\":\"water.html\"}", State = "Failed" });
+        check(Words.Page(opened, 0, 2) == "water.html" && Words.Page(opened, 0, 1) == "index.html" && Words.Page(opened, 2, 2) == null,
+            "Open preview goes to the page the run last opened with check_page");
 
         // Keep, undo a file, undo a part, and the changed-since conflict.
         var home = Path.Combine(root, "thread-first-keep"); var project = Path.Combine(home, "project");
@@ -125,13 +92,6 @@ static class ThreadFirstChecks
         CodeChangesSettings.Write(store.SettingsRoot, new(CodeChangesSettings.Keep, true));
         var fresh = store.New(project);
         check(fresh.ChangesMode == CodeChangesSettings.Keep && fresh.CommitAfterRun == true, "a new session takes the default from Settings");
-
-        check(CodeActivityText.Command(new CodeActivity { Tool = "verify_acceptance", Arguments = "{}" }) == "Checked the request", "verify_acceptance reads as Checked the request");
-
-        // "Looks right" from older sessions still makes an item a checked row, by you.
-        var tried = Words.ResultFor(plan, null, null, "Completed", "", false, keep: false, (2, 40, 3), ["Each page feels like its part of the Earth"]);
-        check(tried.ToTry == 0 && tried.Checked == 2 && tried.CountLine == "2 checked" && tried.Rows.Any(r => r.How == "you tried it"),
-            "an item you marked Looks right counts as checked: " + tried.CountLine);
 
         // The folded activity line.
         var start = DateTimeOffset.UtcNow;

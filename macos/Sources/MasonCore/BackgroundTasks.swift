@@ -53,15 +53,12 @@ public struct TaskStatus: Codable, Equatable {
     public var started: Date
     public var session: String?
     public var approval: TaskApproval?
-    /// Steps taken, what Mason caught, and the checks, as the run goes.
+    /// Steps taken and what Mason caught, as the run goes.
     public var step: Int?
     public var caught: Int?
-    public var checksPassed: Int?
-    public var checksTotal: Int?
-    /// At the end: files still changed, the ending code, and what a visual check said.
+    /// At the end: files still changed and the ending code.
     public var filesChanged: Int?
     public var ending: String?
-    public var visual: String?
     public var active: Bool { ["Starting", "Running", BackgroundTasks.needsOK, "Waiting for approval"].contains(state) || state.hasPrefix("Waiting for ") }
 }
 
@@ -260,24 +257,20 @@ public enum BackgroundTasks {
         }
     }
 
-    /// The line under a run's name: "step 4 · Mason caught 1 · 2 of 3 checks pass", what it wants to do, how it ended.
+    /// The line under a run's name: "step 4 · Mason caught 1", what it wants to do, how it ended.
     public static func stateLine(_ task: BackgroundTask, _ status: TaskStatus, outcome: TaskOutcome = TaskOutcome()) -> String {
         var parts: [String] = []
-        let checks: String? = status.checksTotal.flatMap { total in total > 0 ? "\(status.checksPassed ?? 0) of \(total) checks pass" : nil }
         let caught: String? = (status.caught ?? 0) > 0 ? "Mason caught \(status.caught ?? 0)" : nil
         switch pill(status) {
         case "Running", "Starting":
             parts.append("step \(status.step ?? 0)")
             if let caught { parts.append(caught) }
-            if let checks { parts.append(checks) }
         case needsOK:
             parts.append("wants to: " + (status.approval?.title ?? "continue"))
         case "Done":
             let files = status.filesChanged ?? 0
             parts.append("\(files) file\(files == 1 ? "" : "s") changed")
             if let caught { parts.append(caught) }
-            if let checks { parts.append(checks) }
-            if let visual = status.visual, !visual.isEmpty { parts.append(visual) }
         default:
             if status.state.hasPrefix("Waiting for "), (status.step ?? 0) > 0 { parts.append("step \(status.step ?? 0)") }
             if !status.detail.isEmpty { parts.append(status.detail) }
@@ -302,11 +295,9 @@ public enum BackgroundTasks {
         }
     }
 
-    /// The first line of the Done card: "In worktree mason/fix-1a2b · Mason caught 2 · Looked right".
+    /// The first line of the Done card: "In worktree mason/fix-1a2b · Mason caught 2".
     public static func doneHeader(_ task: BackgroundTask, _ status: TaskStatus) -> String {
-        var parts = [task.branch.map { "In worktree " + $0 } ?? "In the project folder", "Mason caught \(status.caught ?? 0)"]
-        if let visual = status.visual, !visual.isEmpty { parts.append(visual) }
-        return parts.joined(separator: " · ")
+        [task.branch.map { "In worktree " + $0 } ?? "In the project folder", "Mason caught \(status.caught ?? 0)"].joined(separator: " · ")
     }
 
     // MARK: the worker
@@ -366,7 +357,6 @@ public enum BackgroundTasks {
                 try store.save(session)
                 record.change { $0.session = session.id.uuidString }
                 log("task.started", ["session": session.id.uuidString, "workspace": task.folder, "mode": task.mode.rawValue, "branch": task.branch ?? ""])
-                let sessionId = session.id
                 let agent = Agent(store: store, model: chosen, approve: { request in
                     let approval = TaskApproval(id: String(UUID().uuidString.lowercased().prefix(8)), tool: request.tool, title: request.title, detail: String(request.detail.prefix(4000)), subject: request.subject)
                     record.change { $0.state = needsOK; $0.approval = approval }
@@ -385,15 +375,7 @@ public enum BackgroundTasks {
                 }, emit: { change in
                     switch change {
                     case .activityFinished(let activity):
-                        // The checks as they stand, once Mason has run them: "2 of 3 checks pass".
-                        let checks = store.session(sessionId)?.turns.last?.checks
-                        record.change {
-                            $0.step = ($0.step ?? 0) + 1
-                            if let checks, checks.waiting != true, !checks.results.isEmpty {
-                                $0.checksTotal = checks.results.count
-                                $0.checksPassed = checks.results.filter { $0.state == "passed" }.count
-                            }
-                        }
+                        record.change { $0.step = ($0.step ?? 0) + 1 }
                         log("tool.result", ["tool": activity.tool, "subject": activity.subject, "state": "\(activity.state)", "result": String(activity.result.prefix(2000))])
                     case .caught(let entry):
                         record.change { $0.caught = ($0.caught ?? 0) + 1 }
@@ -409,16 +391,9 @@ public enum BackgroundTasks {
                 let ending = stopped ? "stopped" : session.ending?.code
                 let words = ending.flatMap(RunEnding.style).map(\.headline) ?? ""
                 let detail = state == "Done" ? "" : [words, session.detail].filter { !$0.isEmpty }.joined(separator: ": ")
-                let checks = session.turns.last?.checks
-                let visual = session.activities.last(where: { $0.tool == "visual_check" }).map { String($0.result.split(separator: "\n").first ?? "") }
                 record.change {
                     $0.state = state; $0.detail = detail; $0.approval = nil; $0.ending = ending
                     $0.filesChanged = session.ending?.kept ?? 0
-                    if let checks, !checks.results.isEmpty, checks.waiting != true {
-                        $0.checksTotal = checks.results.count
-                        $0.checksPassed = checks.results.filter { $0.state == "passed" }.count
-                    }
-                    $0.visual = visual
                 }
                 log("task.finished", ["state": state, "detail": detail, "answer": session.turns.last?.answer ?? ""])
                 return state == "Done" ? 0 : 2

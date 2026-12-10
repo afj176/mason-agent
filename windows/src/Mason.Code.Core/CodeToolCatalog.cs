@@ -40,7 +40,6 @@ public static class CodeToolCatalog
         new("run_command", "core", "Runs a program", Changes: true),
         new("run_shell", "core", "Runs a command in the chosen shell", Changes: true),
         new("open_preview", "core", "Opens a website preview on this computer"),
-        new("verify_acceptance", "core", "Runs the request's feature checks"),
         new("repository_map", "code", "Finds where names are defined and used across the project"),
         new("inspect_symbol", "code", "Looks up a name at a position with the language's own tools"),
         new("git_status", "code", "Shows the Git status of the project"),

@@ -174,6 +174,10 @@ internal static class SkillsToolsWebChecks
             check(cli.State.Conversations.Single(c => c.Id == fromApp.Id).Turns.Count == 2 && cli.State.Conversations.Contains(fromCli), "Refresh picks up another writer's conversations and keeps the ones held");
             app.State.Conversations.Remove(fromApp); app.Save();
             using (var after = new ChatLibrary(shared)) check(after.State.Conversations.Select(c => c.Id).SequenceEqual([fromCli.Id]), "Deleting one conversation leaves the other writer's alone");
+            // The app refreshes from the file when it opens the next conversation, before it saves.
+            var gone = app.New(); gone.Title = "Delete me"; gone.Turns.Add(new ChatTurn { Text = "question" }); app.Save();
+            app.State.Conversations.Remove(gone); app.Refresh(); app.Save();
+            using (var after = new ChatLibrary(shared)) check(!app.State.Conversations.Contains(gone) && after.State.Conversations.All(c => c.Id != gone.Id), "A deleted conversation stays deleted when the store refreshes before it saves");
         }
         using (var store = new CodeStore(Path.Combine(area, "store-default"), profile)) check(store.New(project).Network == CodeNetworkMode.Ask, "With nothing set, a new session lets commands ask for the internet");
         CodeNetworkSettings.SetComputer(profile, CodeNetworkMode.Off);

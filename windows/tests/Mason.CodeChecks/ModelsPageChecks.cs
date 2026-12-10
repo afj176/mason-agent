@@ -187,10 +187,9 @@ internal static class ModelsPageChecks
         var copy = ModelCodingTest.Prepare(area);
         check(ModelCodingTest.Files.All(f => File.Exists(Path.Combine(copy, f))) && !File.Exists(Path.Combine(copy, "README.md")), "the fixture is copied without its README");
         check(ModelCodingTest.Request.Contains("Clear done") && File.ReadAllText(Path.Combine(copy, "app.js")).Contains("chores.length + \" left\""), "the copy is the fixture with its bugs");
-        var plan = ModelCodingTest.Plan(new CodeWorkspace(copy));
-        check(plan.Checks.Count == 4 && plan.Checks.All(c => c.Kind == "browser_flow" && c.FromContract) && plan.Checks.Select(c => c.Target).SequenceEqual(["count", "clear", "add", "empty"]), "the four scenarios are the score");
-        File.WriteAllText(Path.Combine(copy, "mason.acceptance.json"), "{\"Version\":1,\"Scenarios\":[{\"Id\":\"x\",\"Requirement\":\"x\",\"Page\":\"index.html\",\"Steps\":[{\"Op\":\"text\",\"Target\":\"#left\",\"Value\":\"\"}]}]}");
-        check(ModelCodingTest.Plan(new CodeWorkspace(copy)).Checks.Count == 4, "an edited acceptance file in the copy can't change the score");
+        check(!File.Exists(Path.Combine(copy, "mason.acceptance.json")), "the scenarios the test is scored by are not in the copy the model works in");
+        var scenarios = ModelTestScorer.Parse(ModelCodingTest.Read("mason.acceptance.json"));
+        check(scenarios.Select(s => s.Id).SequenceEqual(["count", "clear", "add", "empty"]), "the four scenarios are the score");
 
         var data = Path.Combine(area, "data"); Directory.CreateDirectory(data);
         var first = ModelRecords.RecordTest(data, "qwen4.gguf", "Qwen4", new TestRecord { Finished = true, Seconds = 190.04, ToolsRight = 21, ToolsFixed = 1, Passing = 4, TokensPerSecond = 131.26, At = new DateTimeOffset(2026, 12, 6, 10, 0, 0, TimeSpan.Zero) });

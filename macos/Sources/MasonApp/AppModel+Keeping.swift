@@ -90,25 +90,6 @@ extension AppModel {
         showChanges = true
     }
 
-    /// The first web page a run made or changed, for Open preview.
-    func previewPage(of turn: Turn, rows: [RunCard.Row] = []) -> String? {
-        if let page = rows.compactMap(\.page).first { return page }
-        return turn.changes.map(\.path).first { ["html", "htm"].contains(($0 as NSString).pathExtension.lowercased()) }
-    }
-
-    /// "Fix it": what failed, with what was expected and what was seen, sent as the next request.
-    func fixFailures(_ card: RunCard) {
-        let failed = card.rows.filter { $0.mark == .failed }
-        guard !failed.isEmpty else { return }
-        let lines = failed.map { row -> String in
-            var line = "- " + row.what
-            if let expected = row.expected { line += " (expected: \(expected)" + (row.saw.map { "; saw: \($0)" } ?? "") + ")" }
-            return line
-        }
-        draft = "These checks failed. Fix them:\n" + lines.joined(separator: "\n")
-        send()
-    }
-
     /// The Git branch the project is on, read from .git/HEAD; nil outside a repository or on a detached head.
     static func branch(of workspace: String) -> String? {
         let root = URL(fileURLWithPath: workspace)

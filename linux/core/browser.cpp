@@ -111,11 +111,6 @@ const char* const kHarness = R"html(<!doctype html><meta charset="utf-8"><title>
           var op = s.op, target = String(s.target || ''), expected = String(s.value == null ? '' : s.value);
           var nodes = function () { return target ? Array.prototype.slice.call(doc().querySelectorAll(target)).filter(function (e) { return e.getClientRects().length > 0; }) : []; };
           r.action = op + (target ? ' ' + target : '');
-          if (op === 'sqlite_count' || op === 'response_count' || op === 'response_same') {
-            var told = await (await fetch('/__mason/assert?op=' + encodeURIComponent(op) + '&target=' + encodeURIComponent(target) + '&value=' + encodeURIComponent(expected) + '&captured=' + encodeURIComponent(captured || ''))).json();
-            if (!told.ok) throw new Error(told.detail);
-            r.ok = true; r.detail = told.detail;
-          } else
           if (op === 'reload') {
             out.errors = out.errors.concat((f.contentWindow.__masonErrors || []).slice(0, 20));
             await new Promise(function (done) { f.onload = done; f.contentWindow.location.reload(); }); track();
@@ -241,7 +236,7 @@ std::string content_type(const std::string& path) {
 /// A server on 127.0.0.1 that answers GET requests for project files until it is destroyed.
 class Server {
 public:
-    explicit Server(const Workspace& workspace, Backend* backend = nullptr) : workspace_(workspace), backend_(backend) {
+    explicit Server(const Workspace& workspace) : workspace_(workspace) {
         listener_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         sockaddr_in address{};
         address.sin_family = AF_INET;
@@ -284,33 +279,9 @@ private:
         }
         const std::vector<std::string> parts = split(request.substr(0, request.find("\r\n")), ' ', false);
         Reply reply{405, "text/plain; charset=utf-8", "Only GET is served."};
-        std::string extra;
-        bool answered = false;
-        const size_t end = request.find("\r\n\r\n");
-        if (backend_ && parts.size() >= 2 && end != std::string::npos) {
-            // An application gets the whole request: its headers and, for a POST, its body.
-            std::map<std::string, std::string> headers;
-            const std::vector<std::string> fields = split(replace_all(request.substr(0, end), "\r\n", "\n"), '\n');
-            for (size_t i = 1; i < fields.size(); i++) {
-                const size_t colon = fields[i].find(':');
-                if (colon != std::string::npos) headers[to_lower(fields[i].substr(0, colon))] = trim(fields[i].substr(colon + 1));
-            }
-            std::string sent = request.substr(end + 4);
-            const size_t length = std::min<size_t>(headers.count("content-length") ? static_cast<size_t>(std::atol(headers["content-length"].c_str())) : 0, 128 * 1024);
-            while (sent.size() < length) {
-                const ssize_t count = recv(client, buffer, sizeof buffer, 0);
-                if (count <= 0) break;
-                sent.append(buffer, static_cast<size_t>(count));
-            }
-            if (const std::optional<BackendReply> given = backend_->answer(parts[0], parts[1], headers, sent)) {
-                reply = {given->status, given->content_type, given->body};
-                for (const auto& [name, value] : given->headers) extra += name + ": " + value + "\r\n";
-                answered = true;
-            }
-        }
-        if (!answered && parts.size() >= 2 && (parts[0] == "GET" || parts[0] == "HEAD")) reply = respond(parts[1], workspace_);
+        if (parts.size() >= 2 && (parts[0] == "GET" || parts[0] == "HEAD")) reply = respond(parts[1], workspace_);
         std::string wire = "HTTP/1.1 " + std::to_string(reply.status) + (reply.status >= 200 && reply.status < 400 ? " OK" : " Error") + "\r\nContent-Type: " + reply.content_type +
-                           "\r\nContent-Length: " + std::to_string(reply.body.size()) + "\r\n" + extra + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+                           "\r\nContent-Length: " + std::to_string(reply.body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
         if (parts.empty() || parts[0] != "HEAD") wire += reply.body;
         size_t sent = 0;
         while (sent < wire.size()) {
@@ -321,7 +292,6 @@ private:
     }
 
     Workspace workspace_;
-    Backend* backend_ = nullptr;  ///< When set, it answers first; nothing from it falls back to the project's files and the harness.
     int listener_ = -1, port_ = 0;
     std::atomic<bool> stopped_{false};
     std::thread thread_;
@@ -378,29 +348,27 @@ Reply respond(const std::string& target, const Workspace& workspace) {
     return {200, kind, *data};
 }
 
-Result run(const Workspace& workspace, const std::string& page, const json& steps, const CancelToken& cancel, Backend* backend, const fs::path& screenshot) {
+Result run(const Workspace& workspace, const std::string& page, const json& steps, const CancelToken& cancel, const fs::path& screenshot) {
     const std::string program = find();
     if (program.empty()) {
         throw Error("No Chrome, Chromium, Edge or Brave was found on this computer, so the page cannot be checked. Install one, or set MASON_BROWSER to its program.");
     }
     std::string kind = fs::path(page).extension().string();
-    // An application serves its own pages, so the page need not be a file.
-    if (!backend && (!workspace.exists(page) || (to_lower(kind) != ".html" && to_lower(kind) != ".htm"))) throw Error(page + " is not an HTML file in the project.");
+    if ((!workspace.exists(page) || (to_lower(kind) != ".html" && to_lower(kind) != ".htm"))) throw Error(page + " is not an HTML file in the project.");
     if (!steps.is_array() || steps.size() > 40) throw Error("steps must be a list of at most 40 steps.");
 
-    Server server(workspace, backend);
+    Server server(workspace);
     struct Cleanup {
         fs::path folder;
         ~Cleanup() { std::error_code ignored; fs::remove_all(folder, ignored); }
     };
     const std::string address = "http://127.0.0.1:" + std::to_string(server.port()) + "/__mason/harness?page=" + replace_all(percent_encode("/" + page), "/", "%2F") + "&steps=" +
                                 replace_all(replace_all(base64(steps.dump()), "+", "%2B"), "=", "%3D");
-    // A headless browser now and then hangs before it loads the page, more often on a busy computer. When the project's
-    // own files are served, which have no state to change, one fresh browser is tried before the page is reported as
-    // not loading. An application under test is not retried: steps that already ran against it could run twice.
+    // A headless browser now and then hangs before it loads the page, more often on a busy computer. The project's
+    // files have no state to change, so one fresh browser is tried before the page is reported as not loading.
     json object;
     bool stopped = false;
-    for (int attempt = 0; attempt < (backend ? 1 : 2); ++attempt) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
     const fs::path profile = fs::temp_directory_path() / ("mason-browser-" + new_id().substr(0, 12));
     const Cleanup cleanup{profile};
     // No profile, no extensions, no first-run screens, and no name resolves except this computer.

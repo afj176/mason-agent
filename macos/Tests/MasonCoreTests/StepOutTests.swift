@@ -84,7 +84,6 @@ final class StepOutTests: XCTestCase {
             tool("run_shell", ["command": "echo stepped-out", "outside_sandbox": true, "reason": "The restore needs nuget.org."]),
             ModelReply(text: "Done."),
         ]), approve: { asked.append($0); return true }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&auto, request: "Restore the packages.")
         let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
         XCTAssertEqual(asked.count, 1)
@@ -101,7 +100,6 @@ final class StepOutTests: XCTestCase {
             tool("run_command", ["program": "echo", "arguments": ["exact-args"], "directory": ".", "outside_sandbox": true, "reason": "The compiler is refused in the sandbox."]),
             ModelReply(text: "Done."),
         ]), approve: { askedAgain.append($0); return true }, emit: { _ in })
-        other.derivesChecks = false
         await other.run(&again, request: "Build it.")
         let exact = try XCTUnwrap(again.activities.first { $0.tool == "run_command" })
         XCTAssertTrue(askedAgain.first?.title.hasPrefix(StepOut.title) ?? false)
@@ -115,7 +113,6 @@ final class StepOutTests: XCTestCase {
             tool("run_shell", ["command": "echo should-not-run", "outside_sandbox": true, "reason": "Needs the internet."]),
             ModelReply(text: "Done."),
         ]), approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&declined, request: "Restore the packages.")
         let refused = try XCTUnwrap(declined.activities.first { $0.tool == "run_shell" })
         XCTAssertEqual(refused.state, .denied)
@@ -130,7 +127,6 @@ final class StepOutTests: XCTestCase {
             tool("run_shell", ["command": "echo allowed-by-rule", "outside_sandbox": true, "reason": "Needs the internet."]),
             ModelReply(text: "Done."),
         ]), approve: { _ in prompted += 1; return false }, emit: { _ in })
-        trusted.derivesChecks = false
         await trusted.run(&ruled, request: "Restore the packages.")
         let allowed = try XCTUnwrap(ruled.activities.first { $0.tool == "run_shell" })
         XCTAssertEqual(prompted, 0, "the saved rule answers")
@@ -141,7 +137,6 @@ final class StepOutTests: XCTestCase {
         var (store, auto) = try session(.auto)
         auto.network = "off"
         let agent = Agent(store: store, model: ScriptedModel([tool("run_shell", ["command": "exit 3"]), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&auto, request: "Run it.")
         let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
         if Shell.sandboxAvailable {
@@ -164,7 +159,6 @@ final class StepOutTests: XCTestCase {
         var reply = ModelReply(text: "The README names the app.")
         reply.reasoning = "  The user asks what the app is called; README.md says Avixar.  "
         let agent = Agent(store: store, model: ScriptedModel([reply]), approve: { _ in false }, emit: { _ in })
-        agent.derivesChecks = false
         await agent.run(&thinking, request: "What is the app called?")
         XCTAssertEqual(thinking.turns.last?.reasoning, "The user asks what the app is called; README.md says Avixar.", "a reply keeps the model's thinking, trimmed")
         XCTAssertEqual(store.reload(thinking.id)?.turns.last?.reasoning, thinking.turns.last?.reasoning, "and it is saved")

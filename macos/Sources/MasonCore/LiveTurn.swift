@@ -47,9 +47,6 @@ public enum LiveWords {
     public static let writing = "Writing"
     /// The activity line's phase while a check runs; the check's own label is on its row.
     public static let checkingPhase = "Checking"
-    public static let planning = "Working out how to check this"
-    public static let checking = "Checking the result"
-    public static let verifying = "Verifying"
     public static let reviewing = "Having the reviewer read the changes"
     public static let compacting = "Compacting the conversation"
 
@@ -65,7 +62,7 @@ public enum LiveWords {
         case "search_files", "search_next": return about.isEmpty ? "Searching" : "Searching for \(about)"
         case "run_shell", "run_command": return about.isEmpty ? "Running a command" : "Running \(about)"
         case "run_workflow": return about.isEmpty ? "Running a workflow" : "Running the \(about) workflow"
-        case "check_page", "verify_acceptance": return "Opening the page in a browser"
+        case "check_page": return "Opening the page in a browser"
         case "web_search": return about.isEmpty ? "Searching the web" : "Searching the web for \(about)"
         case "web_fetch": return about.isEmpty ? "Reading a page" : "Reading \(about)"
         case "delegate_task": return about.isEmpty ? "Starting a helper" : "Helper: \(about)"

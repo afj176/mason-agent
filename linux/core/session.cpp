@@ -56,7 +56,6 @@ std::string RepeatStop::explanation() const {
 std::optional<EndingStyle> ending_style(const std::string& code) {
     static const std::map<std::string, EndingStyle> table = {
         {"done", {"✓", "success", "Done", "model finished"}},
-        {"unverified", {"◐", "warning", "Needs a look", "checks"}},
         {"question", {"?", "accent", "Needs your answer", "model asked"}},
         {"model_loop", {"↻", "warning", "Model looped", "model"}},
         {"model_stuck", {"⊘", "warning", "Model stuck", "model"}},
@@ -82,15 +81,6 @@ std::string ending_hint(const std::string& code, bool terminal) {
     if (code == "model_dropped") return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back.";
     if (code == "model_unavailable") return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model.";
     return "";
-}
-
-std::string Verification::summary() const {
-    if (verdict == "passed") return workflow + " passed";
-    if (verdict == "fixed") return workflow + " passes now; it failed before this request";
-    if (verdict == "regression") return workflow + " fails now; it passed before this request";
-    if (verdict == "failingBefore") return workflow + " fails, as it did before this request";
-    if (verdict == "notRun") return workflow + " was not run";
-    return workflow + " failed";
 }
 
 json message_json(const ChatMessage& message) {
@@ -124,10 +114,12 @@ json caught_json(const std::vector<Caught>& entries) {
     return list;
 }
 std::vector<Caught> caught_from_json(const json& list) {
+    // Kinds only sessions from older versions hold: results of checks Mason no longer runs. They are not read.
+    static const std::set<std::string> retired = {"visual_no", "early_finish", "regression"};
     std::vector<Caught> entries;
     if (!list.is_array()) return entries;
     for (const json& item : list) {
-        if (item.is_object() && item.value("kind", "") != "") entries.push_back({item.value("kind", ""), item.value("activityId", ""), item.value("at", now_iso()), item.value("detail", "")});
+        if (item.is_object() && item.value("kind", "") != "" && !retired.count(item.value("kind", ""))) entries.push_back({item.value("kind", ""), item.value("activityId", ""), item.value("at", now_iso()), item.value("detail", "")});
     }
     return entries;
 }
@@ -145,14 +137,11 @@ const KindWords kWords[] = {
     {"loop", "Stopped a loop", "loop stopped", "loops stopped"},
     {"script_error", "Caught a JavaScript error", "JavaScript error", "JavaScript errors"},
     {"check_failed", "Handed back a failed check", "failed check handed back", "failed checks handed back"},
-    {"visual_no", "Visual check said no", "visual check said no", "visual checks said no"},
-    {"early_finish", "Rejected an early finish", "early finish rejected", "early finishes rejected"},
     {"format", "Fixed a malformed reply", "malformed reply fixed", "malformed replies fixed"},
     {"recovered_call", "Recovered a tool call", "tool call recovered", "tool calls recovered"},
     {"escaped_write", "Refused an escaped write", "escaped write refused", "escaped writes refused"},
     {"path", "Corrected a path", "path corrected", "paths corrected"},
     {"stale_edit", "Made it re-read a changed file", "re-read of a changed file", "re-reads of changed files"},
-    {"regression", "Blocked a change that broke a check", "change that broke a check blocked", "changes that broke a check blocked"},
     {"type_note", "Reported type errors", "type error report", "type error reports"},
     {"compaction", "Compacted the context", "compaction", "compactions"},
 };
@@ -200,50 +189,6 @@ std::string outcome(const std::vector<Caught>& entries) {
 }
 }  // namespace caught
 
-json test_proof_json(const TestProofResult& proof) {
-    json suites = json::array(), tests = json::array();
-    for (const ProofSuite& suite : proof.suites) {
-        suites.push_back({{"key", suite.key}, {"name", suite.name}, {"folder", suite.folder}, {"command", suite.command}, {"reader", suite.reader}, {"comparedBefore", suite.compared_before},
-                          {"stillPassing", suite.still_passing}, {"uncompared", suite.uncompared}, {"problem", suite.problem}, {"beforeProblem", suite.before_problem}});
-    }
-    for (const ProofTest& test : proof.tests) {
-        json item = {{"suite", test.suite}, {"id", test.id}, {"verdict", test.verdict}, {"message", test.message}, {"before", test.before}};
-        item["file"] = test.file ? json(*test.file) : json(nullptr);
-        tests.push_back(std::move(item));
-    }
-    return {{"suites", suites}, {"tests", tests}, {"conflicts", proof.conflicts}, {"onlyTestsChanged", proof.only_tests_changed}};
-}
-
-TestProofResult test_proof_from_json(const json& saved) {
-    TestProofResult proof;
-    const auto text = [](const json& item, const char* key) { return item.contains(key) && item[key].is_string() ? item[key].get<std::string>() : std::string(); };
-    if (saved.contains("suites") && saved["suites"].is_array()) {
-        for (const json& item : saved["suites"]) {
-            if (!item.is_object()) continue;
-            ProofSuite suite{text(item, "key"), text(item, "name"), text(item, "folder"), text(item, "command"), text(item, "reader")};
-            suite.compared_before = item.value("comparedBefore", false);
-            suite.still_passing = item.value("stillPassing", 0);
-            suite.uncompared = item.value("uncompared", 0);
-            suite.problem = text(item, "problem");
-            suite.before_problem = text(item, "beforeProblem");
-            proof.suites.push_back(std::move(suite));
-        }
-    }
-    if (saved.contains("tests") && saved["tests"].is_array()) {
-        for (const json& item : saved["tests"]) {
-            if (!item.is_object()) continue;
-            ProofTest test{text(item, "suite"), text(item, "id"), text(item, "verdict"), text(item, "message"), std::nullopt, text(item, "before")};
-            if (item.contains("file") && item["file"].is_string()) test.file = item["file"].get<std::string>();
-            proof.tests.push_back(std::move(test));
-        }
-    }
-    if (saved.contains("conflicts") && saved["conflicts"].is_array()) {
-        for (const json& item : saved["conflicts"]) if (item.is_string()) proof.conflicts.push_back(item.get<std::string>());
-    }
-    proof.only_tests_changed = saved.value("onlyTestsChanged", false);
-    return proof;
-}
-
 json to_json(const Session& session) {
     json messages = json::array();
     for (const ChatMessage& message : session.messages) messages.push_back(message_json(message));
@@ -251,8 +196,6 @@ json to_json(const Session& session) {
     for (const Activity& activity : session.activities) {
         json item = {{"id", activity.id}, {"tool", activity.tool}, {"subject", activity.subject}, {"state", activity.state}, {"result", activity.result}};
         if (!activity.image.empty()) item["image"] = activity.image;
-        if (!activity.verdict.empty()) item["verdict"] = activity.verdict;
-        if (!activity.judge.empty()) item["judge"] = activity.judge;
         if (!activity.helper.empty()) item["helper"] = json::parse(activity.helper, nullptr, false);
         activities.push_back(std::move(item));
     }
@@ -269,32 +212,13 @@ json to_json(const Session& session) {
             changes.push_back(std::move(item));
         }
         json saved = {{"id", turn.id}, {"request", turn.request}, {"answer", turn.answer}, {"changes", changes}, {"undone", turn.undone}, {"firstActivity", turn.first_activity}};
-        if (turn.verification) {
-            const Verification& receipt = *turn.verification;
-            saved["verification"] = {{"workflow", receipt.workflow}, {"command", receipt.command}, {"verdict", receipt.verdict}, {"output", receipt.output}, {"repairs", receipt.repairs}};
-            if (receipt.exit_code) saved["verification"]["exitCode"] = *receipt.exit_code;
-            if (receipt.baseline_exit_code) saved["verification"]["baselineExitCode"] = *receipt.baseline_exit_code;
-        }
-        if (turn.checks) {
-            json results = json::array();
-            for (const DerivedResult& result : turn.checks->results) {
-                const DerivedCheck& check = result.check;
-                results.push_back({{"unit", check.unit}, {"feature", check.feature}, {"kind", check.kind}, {"path", check.path}, {"target", check.target}, {"expected", check.expected},
-                                   {"steps", check.steps}, {"application", check.application}, {"state", result.state}, {"detail", result.detail}});
-            }
-            saved["checks"] = {{"results", results}, {"unverified", turn.checks->unverified}, {"repairs", turn.checks->repairs}};
-            if (!turn.checks->looked.empty()) saved["checks"]["looked"] = turn.checks->looked;
-        }
-        if (turn.planned_checks > 0) saved["plannedChecks"] = turn.planned_checks;
         if (!turn.steering.empty()) saved["steering"] = turn.steering;
-        if (turn.test_proof) saved["testProof"] = test_proof_json(*turn.test_proof);
         if (!turn.caught.empty()) saved["caught"] = caught_json(turn.caught);
         if (turn.steps_saved > 0) saved["stepsSaved"] = turn.steps_saved;
         if (turn.compactions > 0) saved["compactions"] = turn.compactions;
         if (turn.peak_prompt_tokens > 0) saved["peakPromptTokens"] = turn.peak_prompt_tokens;
         if (!turn.started.empty()) saved["started"] = turn.started;
         if (!turn.finished.empty()) saved["finished"] = turn.finished;
-        if (!turn.looked_right.empty()) saved["lookedRight"] = turn.looked_right;
         if (!turn.notes.empty()) {
             json notes = json::array();
             for (const TurnNote& note : turn.notes) {
@@ -444,8 +368,6 @@ Session session_from_json(const json& value) {
     for (const json& item : value.value("activities", json::array())) {
         Activity activity{item.value("id", new_id()), item.value("tool", ""), item.value("subject", ""), item.value("state", "completed"), item.value("result", "")};
         activity.image = item.value("image", "");
-        activity.verdict = item.value("verdict", "");
-        activity.judge = item.value("judge", "");
         if (item.contains("helper") && item["helper"].is_object()) activity.helper = item["helper"].dump();
         session.activities.push_back(std::move(activity));
     }
@@ -456,7 +378,6 @@ Session session_from_json(const json& value) {
         turn.answer = item.value("answer", "");
         turn.undone = item.value("undone", false);
         turn.first_activity = item.value("firstActivity", size_t{0});
-        turn.planned_checks = item.value("plannedChecks", 0);
         if (item.contains("steering") && item["steering"].is_array()) {
             for (const json& text : item["steering"]) {
                 if (text.is_string()) turn.steering.push_back(text.get<std::string>());
@@ -468,24 +389,11 @@ Session session_from_json(const json& value) {
         turn.peak_prompt_tokens = item.value("peakPromptTokens", 0);
         turn.started = item.value("started", "");
         turn.finished = item.value("finished", "");
-        turn.looked_right = item.value("lookedRight", std::vector<std::string>{});
         if (item.contains("notes") && item["notes"].is_array()) {
             for (const json& one : item["notes"]) {
                 if (!one.is_object()) continue;
                 turn.notes.push_back({one.value("kind", ""), one.value("text", ""), one.value("at", size_t{0}), one.value("seconds", 0), one.value("state", "")});
             }
-        }
-        if (item.contains("verification") && item["verification"].is_object()) {
-            const json& saved = item["verification"];
-            Verification receipt;
-            receipt.workflow = saved.value("workflow", "");
-            receipt.command = saved.value("command", "");
-            receipt.verdict = saved.value("verdict", "");
-            receipt.output = saved.value("output", "");
-            receipt.repairs = saved.value("repairs", 0);
-            if (saved.contains("exitCode") && saved["exitCode"].is_number_integer()) receipt.exit_code = saved["exitCode"].get<int>();
-            if (saved.contains("baselineExitCode") && saved["baselineExitCode"].is_number_integer()) receipt.baseline_exit_code = saved["baselineExitCode"].get<int>();
-            turn.verification = std::move(receipt);
         }
         for (const json& change : item.value("changes", json::array())) {
             FileChange entry{change.value("path", ""), std::nullopt, change.value("after", "")};
@@ -496,20 +404,6 @@ Session session_from_json(const json& value) {
             entry.by_command = change.value("byCommand", false);
             turn.changes.push_back(std::move(entry));
         }
-        if (item.contains("checks") && item["checks"].is_object()) {
-            DerivedReceipt receipt;
-            receipt.unverified = item["checks"].value("unverified", std::vector<std::string>{});
-            receipt.repairs = item["checks"].value("repairs", 0);
-            receipt.looked = item["checks"].value("looked", std::vector<std::string>{});
-            for (const json& row : item["checks"].value("results", json::array())) {
-                if (!row.is_object()) continue;
-                DerivedCheck check{row.value("unit", 0), row.value("feature", ""), row.value("kind", ""), row.value("path", ""), row.value("target", ""), row.value("expected", ""),
-                                   row.value("steps", std::vector<std::vector<std::string>>{}), row.value("application", "")};
-                receipt.results.push_back({check, row.value("state", ""), row.value("detail", "")});
-            }
-            turn.checks = receipt;
-        }
-        if (item.contains("testProof") && item["testProof"].is_object()) turn.test_proof = test_proof_from_json(item["testProof"]);
         session.turns.push_back(std::move(turn));
     }
     return session;

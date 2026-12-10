@@ -149,11 +149,7 @@ Gtk::Label* text_label(const std::string& text, bool selectable) {
     return label;
 }
 
-std::string label_of(const std::string& tool) {
-    // The request's acceptance scenarios read as what they are (docs/design/thread-first.md §4).
-    if (tool == "verify_acceptance") return "Checked the request";
-    return replace_all(tool, "_", " ");
-}
+std::string label_of(const std::string& tool) { return replace_all(tool, "_", " "); }
 
 namespace {
 
@@ -1972,19 +1968,11 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         box->append(*answer);
     }
     if (Gtk::Widget* files = reply_files(turn)) box->append(*files);
-    // One result card, only when Mason has something for you to look at (docs/design/asks.md §3).
-    if (Gtk::Widget* card = result_card(turn, activities)) {
+    // The changes card, only when the run changed files (docs/design/asks.md §3).
+    if (Gtk::Widget* card = changes_card(turn, activities)) {
         box->append(*card);
         const Session* session = controller_.session();
         if (has_card && session && !session->turns.empty() && session->turns.back().id == turn.id) *has_card = true;
-    }
-    if (turn.verification) {
-        // What Mason found when it ran the project's verify workflow itself, in one quiet line.
-        const Verification& receipt = *turn.verification;
-        auto* line = dim_label("Verified by Mason: " + receipt.summary() + (receipt.repairs > 0 ? " · after " + std::to_string(receipt.repairs) + (receipt.repairs == 1 ? " repair" : " repairs") : ""));
-        line->add_css_class("caption");
-        line->set_tooltip_text(receipt.command);
-        box->append(*line);
     }
     return box;
 }
@@ -2236,9 +2224,8 @@ void MainWindow::refresh_transcript() {
         }
         std::string print = live ? "live" : "done|" + shared;
         if (!live) {
-            print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.looked_right.size()) + "|" + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
-                     std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" + steps_print(turn) : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "") +
-                     (turn.verification ? "v" : "") + (turn.checks ? "c" + std::to_string(turn.checks->results.size()) : "");
+            print += std::string(turn.undone ? "u" : "-") + std::to_string(turn.changes.size()) + "|" + std::to_string(turn.answer.size()) + "|" +
+                     std::to_string(turn.notes.size()) + "|" + (worked_open_.count(turn.id) ? "o" + steps_print(turn) : "-") + (last ? "L" + std::string(controller_.running ? "r" : "") + session->state : "");
             for (const Activity& activity : activities) print += activity.id.substr(0, 8) + activity.state[0] + std::to_string(activity.result.size()) + ",";
         }
         if (kept < turn_views_.size() && turn_views_[kept].id == turn.id && turn_views_[kept].print == print) {
@@ -2283,7 +2270,7 @@ void MainWindow::refresh_transcript() {
         if (!controller_.running && !last_card && look && has_end_card(session->ending->code) && !session->turns.empty()) {
             thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }, [this] { Glib::signal_idle().connect_once([this] { controller_.send(Agent::kContinue); }); }));
         } else if (!controller_.running && !last_card && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
-            thread_tail_.append(*dim_label(check_words::status_line(session->detail)));
+            thread_tail_.append(*dim_label(session->detail));
         }
         // A note Mason suggested with this answer, until the user keeps, edits or dismisses it.
         if (!controller_.running && !session->suggested_note.empty() && !session->turns.empty()) thread_tail_.append(*suggestion_widget(session->suggested_note));

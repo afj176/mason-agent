@@ -3,7 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Words = Mason.Code.CodeCheckWords;
+using Words = Mason.Code.CodeRunResult;
 
 namespace Mason;
 
@@ -86,21 +86,10 @@ public sealed partial class MainWindow
         return line;
     }
 
-    /// <summary>The 16 px mark of a check row: ✓ checked, ✗ failed, an open ring for "for you to try" and not checked.</summary>
-    static Border CheckMark(Words.Row row)
-    {
-        return row.Mark switch
-        {
-            Words.Mark.Passed or Words.Mark.Looked => new Border { Style = Token("MasonCheckDotPassed"), Child = new TextBlock { Text = "✓", Style = Token("MasonMarkGlyphPassed") } },
-            Words.Mark.Failed => new Border { Style = Token("MasonCheckDotFailed"), Child = new TextBlock { Text = "✕", Style = Token("MasonMarkGlyphFailed") } },
-            _ => new Border { Style = Token("MasonCheckDotOpen") }
-        };
-    }
-
     /// <summary>
     /// One card per run that changed files (docs/design/asks.md §3): the 28 px pose, the headline and "N files changed +A −D",
-    /// the state's actions at the right; failed checks with what was expected and seen; the first three files and "N more
-    /// files"; and a footer with a chip for each check that ran ("Mason ran ✓ …") and Open preview.
+    /// the state's actions at the right; the first three files and "N more files"; and a footer with Open preview when the
+    /// run opened a page.
     /// </summary>
     const double NarrowCardWidth = 600;
 
@@ -119,8 +108,6 @@ public sealed partial class MainWindow
             sub.Children.Add(new TextBlock { Text = result.Files == 1 ? "1 file changed" : result.Files + " files changed", Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
             sub.Children.Add(ChangeSize(result.Files, result.Added, result.Removed, withFiles: false));
         }
-        if (result.Outcome == Words.Outcome.Failed && result.CountLine.Length > 0)
-            sub.Children.Add(new TextBlock { Text = (result.Files > 0 ? "· " : "") + result.CountLine, Style = Token("MasonCaptionSecondary"), VerticalAlignment = VerticalAlignment.Center });
         if (sub.Children.Count > 0) words.Children.Add(sub);
         Grid.SetColumn(words, 1); head.Children.Add(words);
 
@@ -143,34 +130,6 @@ public sealed partial class MainWindow
         }
         var card = new StackPanel();
         card.Children.Add(head);
-
-        // Failed checks keep their rows: the sentence, then what was expected and what was seen.
-        var failed = result.Rows.Where(r => r.Mark == Words.Mark.Failed).ToList();
-        if (failed.Count > 0)
-        {
-            var rows = new StackPanel { Padding = new Thickness(14, 6, 14, 6) };
-            foreach (var row in failed)
-            {
-                var line = new Grid { ColumnSpacing = 10, MinHeight = 30 };
-                line.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); line.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-                line.Children.Add(CheckMark(row));
-                var what = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, IsTextSelectionEnabled = true };
-                InlineCode(what, row.What);
-                Grid.SetColumn(what, 1); line.Children.Add(what);
-                var holder = new StackPanel();
-                holder.Children.Add(line);
-                if (row.Expected != null || row.Saw != null)
-                {
-                    var detail = new StackPanel { Spacing = 2, Margin = new Thickness(26, 0, 0, 6) };
-                    if (row.Expected != null) detail.Children.Add(new TextBlock { Text = "Expected  " + row.Expected, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-                    if (row.Saw != null) detail.Children.Add(new TextBlock { Text = "Saw  " + row.Saw, Style = Token("MasonCaptionSecondary"), TextWrapping = TextWrapping.Wrap });
-                    holder.Children.Add(detail);
-                }
-                AutomationProperties.SetName(holder, row.What.Replace("`", "") + ", failed");
-                rows.Children.Add(holder);
-            }
-            card.Children.Add(new Border { Child = rows, Style = Token("MasonCardSection") });
-        }
 
         // The first three files the run changed, then "N more files", which opens Changes.
         if (files is { Count: > 0 })
@@ -202,35 +161,12 @@ public sealed partial class MainWindow
             card.Children.Add(new Border { Child = list, Style = Token("MasonCardSection") });
         }
 
-        // The footer: a chip for each check that ran, and Open preview when there is a page and nothing failed.
-        var ran = result.Ran.ToList();
-        bool preview = act != null && result.Actions.Contains("Open preview");
-        if (ran.Count > 0 || preview)
+        // The footer: Open preview, when the run opened a page.
+        if (act != null && result.Actions.Contains("Open preview"))
         {
-            var footer = new Grid { ColumnSpacing = 8 };
-            footer.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) }); footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            // The chips wrap onto more lines rather than run past the card's edge.
-            var lead = new WrapRow { Spacing = 6, LineSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
-            if (ran.Count > 0) lead.Children.Add(new Border { Height = 24, Padding = new Thickness(0, 0, 2, 0), Child = new TextBlock { Text = "Mason ran", Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center } });
-            var current = lead;
-            foreach (var row in ran)
-            {
-                var label = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, Style = Token("MasonRanChipText"), MaxWidth = 260, TextTrimming = TextTrimming.CharacterEllipsis };
-                InlineCode(label, row.What.TrimEnd('.'));
-                var chip = new Border { Style = Token("MasonRanChip"), Child = Row(new TextBlock { Text = "✓", Style = Token("MasonRanChipText"), FontSize = 11, VerticalAlignment = VerticalAlignment.Center }, label) };
-                ((StackPanel)chip.Child).Spacing = 5;
-                ToolTipService.SetToolTip(chip, row.What.Replace("`", "") + (row.How.Length > 0 ? " · " + row.How : ""));
-                AutomationProperties.SetName(chip, row.What.Replace("`", "") + ", checked" + (row.How.Length > 0 ? ", " + row.How : ""));
-                current.Children.Add(chip);
-            }
-            footer.Children.Add(lead);
-            if (preview)
-            {
-                var open = new Button { Content = "Open preview", Style = Token("MasonToolButton"), Height = 30 };
-                open.Click += async (_, _) => await act!("Open preview");
-                Grid.SetColumn(open, 1); footer.Children.Add(open);
-            }
-            card.Children.Add(new Border { Child = footer, Style = Token("MasonCardFooter") });
+            var open = new Button { Content = "Open preview", Style = Token("MasonToolButton"), Height = 30, HorizontalAlignment = HorizontalAlignment.Right };
+            open.Click += async (_, _) => await act("Open preview");
+            card.Children.Add(new Border { Child = open, Style = Token("MasonCardFooter") });
         }
         var surface = new Border { Child = card, Style = Token("MasonResultCard") };
         // Under 600 px (the thread beside the review panel) the actions move under the header and use the card's full width.

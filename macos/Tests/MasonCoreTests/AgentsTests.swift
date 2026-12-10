@@ -276,9 +276,9 @@ final class BackgroundRunTests: XCTestCase {
         var task = BackgroundTask(id: "abcd12340000", workspace: "/p", prompt: "Fix the login form\nand its test", endpoint: endpoint, auto: true, created: Date())
         task.branch = "mason/fix-the-login-form-abcd"
         var status = TaskStatus(state: "Running", detail: "", pid: 1, started: Date())
-        status.step = 4; status.caught = 1; status.checksPassed = 2; status.checksTotal = 3
-        XCTAssertEqual(BackgroundTasks.stateLine(task, status), "step 4 · Mason caught 1 · 2 of 3 checks pass · in worktree mason/fix-the-login-form-abcd")
-        XCTAssertEqual(BackgroundTasks.listRow(2, task, status), "2  Running  ·  Fix the login form\n     step 4 · Mason caught 1 · 2 of 3 checks pass · in worktree mason/fix-the-login-form-abcd")
+        status.step = 4; status.caught = 1
+        XCTAssertEqual(BackgroundTasks.stateLine(task, status), "step 4 · Mason caught 1 · in worktree mason/fix-the-login-form-abcd")
+        XCTAssertEqual(BackgroundTasks.listRow(2, task, status), "2  Running  ·  Fix the login form\n     step 4 · Mason caught 1 · in worktree mason/fix-the-login-form-abcd")
         status.state = GpuLock.waitingWords
         XCTAssertEqual(BackgroundTasks.pill(status), "Waiting for the GPU")
         XCTAssertTrue(status.active)
@@ -287,9 +287,9 @@ final class BackgroundRunTests: XCTestCase {
         status.state = "Stopped"; status.detail = "Paused at the step limit: Stopped after 64 steps."
         XCTAssertEqual(BackgroundTasks.stateLine(task, status), "Paused at the step limit: Stopped after 64 steps. · in worktree mason/fix-the-login-form-abcd")
         XCTAssertFalse(status.active)
-        status.state = "Done"; status.filesChanged = 3; status.visual = "Looked right"
+        status.state = "Done"; status.filesChanged = 3
         XCTAssertEqual(BackgroundTasks.notification(task, status)?.title, "Background: Fix the login form is done")
-        XCTAssertEqual(BackgroundTasks.doneHeader(task, status), "In worktree mason/fix-the-login-form-abcd · Mason caught 1 · Looked right")
+        XCTAssertEqual(BackgroundTasks.doneHeader(task, status), "In worktree mason/fix-the-login-form-abcd · Mason caught 1")
         XCTAssertEqual(BackgroundTasks.slug("Fix the login form, now!", id: "abcd1234"), "fix-the-login-form-now-abcd")
     }
 

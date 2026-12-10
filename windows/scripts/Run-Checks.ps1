@@ -22,8 +22,6 @@ try {
     if($LASTEXITCODE -ne 0){throw 'The extension checks failed'}
     dotnet run --no-build --project $checks -c Release -- --modern-checks (New-CheckFolder 'modern')
     if($LASTEXITCODE -ne 0){throw 'The search, Git, steering, rewind or investigation checks failed'}
-    dotnet run --no-build --project $checks -c Release -- --checkout-controls (New-CheckFolder 'checkout')
-    if($LASTEXITCODE -ne 0){throw 'The checkout control checks failed'}
 } finally {$env:MASON_SANDBOX_PROBE=$previousProbe;$env:MASON_DATA_HOME=$previousData}
 # The command line's detached terminal: start one, leave, come back, send input, end it. It runs a sandboxed program,
 # so like the sandbox checks it runs on a PC and not on GitHub's runner.

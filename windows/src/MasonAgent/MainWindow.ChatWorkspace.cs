@@ -901,16 +901,23 @@ public sealed partial class MainWindow
             }
             catch (Exception error) { state.Text = "Export failed: " + error.Message; }
         });
-        Menu("Delete conversation", async (_, _) =>
+        // One delete for the header menu and for a right-click on the chat's sidebar row.
+        async Task Delete(ChatConversation target)
         {
-            if (busy || dialogOpen) return; dialogOpen = true;
+            if (dialogOpen) return;
+            if (busy && target == conversation) { status.Text = "Stop the current answer before deleting this chat."; return; }
+            dialogOpen = true;
             try
             {
-                if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Delete this conversation?", Content = "Its messages and drafts will be removed from local chat history.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() != ContentDialogResult.Primary) return;
-                saved.Conversations.Remove(conversation); Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
+                if (await new ContentDialog { XamlRoot = Content.XamlRoot, RequestedTheme = Content is FrameworkElement shell ? shell.ActualTheme : ElementTheme.Default, Title = "Delete this chat?", Content = "“" + target.Title + "” and its messages will be removed from this computer.", PrimaryButtonText = "Delete", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close }.ShowAsync() != ContentDialogResult.Primary) return;
+                if (!saved.Conversations.Remove(target)) return;
+                if (target == conversation) Select(saved.Conversations.OrderByDescending(c => c.Updated).FirstOrDefault() ?? library.New());
+                else Save();
             }
             finally { dialogOpen = false; }
-        });
+        }
+        deleteChatConversation = Delete;
+        Menu("Delete chat…", async (_, _) => await Delete(conversation));
         // The compaction summary, when one is in use, is reached from here (it used to sit beside the context meter).
         var summaryItem = new MenuFlyoutItem { Text = "View the summary of older messages" }; summaryItem.Click += (_, _) => { if (ChatCompactionHistory.Active(conversation) is {} summary) ShowArtifact(new("Conversation summary", "markdown", summary.Markdown)); };
         menu.Items.Insert(0, summaryItem);

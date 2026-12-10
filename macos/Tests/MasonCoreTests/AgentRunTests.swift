@@ -88,18 +88,6 @@ final class AgentRunTests: XCTestCase {
         XCTAssertFalse(session.messages.contains { $0.content.contains(RepeatStop.unchangedReadWarning) })
     }
 
-    func testAWebGLRequestGetsACanvasCheckWithNoModel() async throws {
-        let workspace = try Workspace(path: folder.path)
-        let plan = await Derived.prepare("build a website that uses WebGL", workspace: workspace, model: nil)
-        XCTAssertEqual(plan.checks, [DerivedCheck(unit: 1, feature: "build a website that uses WebGL", kind: "browser_canvas", path: "index.html", expected: Derived.canvasExpected)])
-        XCTAssertEqual(plan.brief, "Mason will check these itself when you say you are done:\n- index.html has a visible canvas that draws at least two colours")
-        // A planner's canvas check describes what is drawn; it is kept only when the request is about a canvas.
-        let proposed = DerivedCheck(unit: 1, feature: "The sea", kind: "browser_canvas", path: "index.html", expected: "Waves move across the sea")
-        XCTAssertTrue(Derived.valid(proposed, unit: "draw the sea with a shader", request: "draw the sea with a shader", workspace: workspace))
-        XCTAssertFalse(Derived.valid(proposed, unit: "show the tide times", request: "show the tide times", workspace: workspace))
-        XCTAssertTrue(Derived.plannerPrompt.contains("browser_canvas checks that a visible canvas"))
-    }
-
     // The model's page with its line breaks escaped twice: literal backslash-n everywhere, no real newline.
     static let escapedTwice = #"<!DOCTYPE html>\n<html lang="en">\n<head>\n    <style>\n        body { margin: 0; }\n    </style>\n</head>\n<body><canvas></canvas></body>\n</html>"#
 
@@ -127,12 +115,12 @@ final class AgentRunTests: XCTestCase {
         guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
         try Self.drawingWebgl.write(to: folder.appendingPathComponent("sea.html"), atomically: true, encoding: .utf8)
         try Self.blackWebgl.write(to: folder.appendingPathComponent("black.html"), atomically: true, encoding: .utf8)
-        let drawing = DerivedCheck(unit: 1, feature: "Waves", kind: "browser_canvas", path: "sea.html", expected: Derived.canvasExpected)
-        let black = DerivedCheck(unit: 2, feature: "Moonlight", kind: "browser_canvas", path: "black.html", expected: Derived.canvasExpected)
-        let results = try await Derived.verify(DerivedPlan(units: ["Waves", "Moonlight"], checks: [drawing, black]), workspace: try Workspace(path: folder.path))
-        XCTAssertEqual(results[0].state, "passed", results[0].detail)
-        XCTAssertTrue(results[0].detail.hasPrefix("canvas #sea draws"), results[0].detail)
-        XCTAssertEqual(results[1].state, "failed", results[1].detail)
-        XCTAssertTrue(results[1].detail.contains("Canvas #moonlight shows a single colour at 1280px"), results[1].detail)
+        let workspace = try Workspace(path: folder.path)
+        let drawing = try await BrowserCheck.run(workspace, page: "sea.html", steps: [["action": "expect_canvas"]])
+        XCTAssertEqual(drawing.steps.first?.ok, true, drawing.steps.first?.detail ?? "")
+        XCTAssertTrue(drawing.steps.first?.detail.hasPrefix("canvas #sea draws") ?? false, drawing.steps.first?.detail ?? "")
+        let black = try await BrowserCheck.run(workspace, page: "black.html", steps: [["action": "expect_canvas"]])
+        XCTAssertEqual(black.steps.first?.ok, false, black.steps.first?.detail ?? "")
+        XCTAssertTrue(black.steps.first?.detail.contains("Canvas #moonlight shows a single colour") ?? false, black.steps.first?.detail ?? "")
     }
 }

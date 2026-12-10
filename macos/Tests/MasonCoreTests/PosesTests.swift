@@ -38,7 +38,7 @@ final class PosesTests: XCTestCase {
         XCTAssertEqual(pose("Completed", "done"), .connected)
         XCTAssertEqual(pose("Completed", "done", changes: true), .readyToReview)
         XCTAssertEqual(pose("Needs your answer", "question"), .listening)
-        for failed in ["unverified", "model_unavailable", "failed"] { XCTAssertEqual(pose("Failed", failed), .checkFailed, failed) }
+        for failed in ["model_unavailable", "failed"] { XCTAssertEqual(pose("Failed", failed), .checkFailed, failed) }
         // The model's loop, a limit, a project block or the user's stop is calm, never the failed pose.
         for calm in ["model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped"] { XCTAssertNil(pose("Stopped", calm), calm) }
         // An unknown code falls back to the state.

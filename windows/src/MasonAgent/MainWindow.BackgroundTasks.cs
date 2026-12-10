@@ -46,7 +46,7 @@ public sealed partial class MainWindow
                     int end = run.Turns.Skip(i + 1).FirstOrDefault(t => t.Role == "user")?.FirstActivity ?? run.Activities.Count;
                     if (end > turn.FirstActivity)
                         // Files open from the run's own worktree; the viewer never edits it.
-                        thread.Children.Add(WorkedCard(run, turn.FirstActivity, end, false, preferences.FullStepDetails, null, _ => { }, (kind, target) => { if (kind == "web") open(kind, target); }, turn.PageChecks));
+                        thread.Children.Add(WorkedCard(run, turn.FirstActivity, end, false, preferences.FullStepDetails, null, _ => { }, (kind, target) => { if (kind == "web") open(kind, target); }));
                 }
                 else thread.Children.Add(CodeMarkdown(turn.Text));
             }
@@ -230,7 +230,7 @@ public sealed partial class MainWindow
             var picks = new Dictionary<string, CheckBox>(StringComparer.OrdinalIgnoreCase);
             cards[id] = (body, picks);
             var journal = CodeBackground.Journal(tasks, id, status);
-            body.Children.Add(CodeNote(CodeBackground.DoneLine(spec, status, journal)));
+            body.Children.Add(CodeNote(CodeBackground.DoneLine(spec, status)));
             var files = new StackPanel { Spacing = 2 };
             var apply = Button("Apply files", (_, _) => { }, true); apply.IsEnabled = false;
             var result = CodeNote("");

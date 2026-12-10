@@ -225,15 +225,6 @@ public enum Steps {
         let summary = ActivityScenes.command(call)
         return ActivityScenes.failed(call) || (summary.exitCode ?? 0) != 0 || (summary.failed ?? 0) > 0
     }
-
-    /// "3 of 4 checks passed", or what a request that stopped first says; nil when the request had no checks.
-    public static func endChecks(_ session: Session) -> String? {
-        guard let checks = session.turns.last?.checks, !checks.results.isEmpty else { return nil }
-        if checks.waiting == true { return checks.summary(running: session.state == "Running" || session.state == "Awaiting review") }
-        let ran = checks.results.filter { $0.state != "notRun" }
-        guard !ran.isEmpty else { return checks.summary }
-        return "\(ran.filter { $0.state == "passed" }.count) of \(checks.results.count) checks passed"
-    }
 }
 
 /// Facts the session's header chips show: an open pull request and the project's running background tasks.
