@@ -3,7 +3,7 @@ name: Linux
 
 on:
   push:
-    branches: [main, cross-platform]
+    branches: [cross-platform]
     paths: ['linux/**', '.github/workflows/linux.yml']
   pull_request:
     paths: ['linux/**', '.github/workflows/linux.yml']

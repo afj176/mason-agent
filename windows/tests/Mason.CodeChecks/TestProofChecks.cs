@@ -290,6 +290,8 @@ static class TestProofChecks
             path, content, expected_sha256 = CodeProtocol.Hash(System.Text.Encoding.UTF8.GetBytes(File.ReadAllText(Path.Combine(project, path))))
         });
 
+        // The proof in Auto runs sandboxed programs; see MASON_SKIP_SANDBOX_CHECKS in Program.cs.
+        if (Environment.GetEnvironmentVariable("MASON_SKIP_SANDBOX_CHECKS") == "1") { Console.WriteLine("NOTE the proof in the Auto sandbox was skipped (MASON_SKIP_SANDBOX_CHECKS=1)"); return; }
         var fixing = store.New(project); fixing.Mode = "build"; fixing.Permission = CodePermission.Auto;
         await new CodeEngine(store, new Steps([
             _ => Replace("calc.py", "def total(xs):\n    return sum(xs)\n"),
@@ -298,7 +300,10 @@ static class TestProofChecks
         var request = fixing.Turns.First(t => t.Role == "user");
         var receipt = fixing.Activities.LastOrDefault(a => a.Tool == "test_proof");
         check(request.TestProof is { } p && p.Tests.Any(t => t.Id.EndsWith("test_total") && t.Verdict == TestVerdicts.Proven) && receipt?.State == "Completed",
-            "in Auto the proof runs in the workspace sandbox when the model finishes, and the request records it: " + fixing.State + " · " + fixing.Detail + " · " + receipt?.Result + " · raw: " + request.TestProof?.Suites.FirstOrDefault()?.Problem);
+            "in Auto the proof runs in the workspace sandbox when the model finishes, and the request records it: " + fixing.State + " · " + fixing.Detail + " · " + receipt?.Result + " · raw: " + request.TestProof?.Suites.FirstOrDefault()?.Problem
+            + " · before: " + request.TestProof?.Suites.FirstOrDefault()?.BeforeProblem
+            + " · tests: " + string.Join("; ", request.TestProof?.Tests.Select(t => t.Id + "=" + t.Verdict + "/" + t.Before) ?? [])
+            + " · steps: " + string.Join(" | ", fixing.Activities.Select(a => a.Tool + ":" + a.State + ":" + (a.Result.Length > 160 ? a.Result[..160] : a.Result))));
 
         var breaking = store.New(project); breaking.Mode = "build"; breaking.Permission = CodePermission.Auto;
         string? handback = null;

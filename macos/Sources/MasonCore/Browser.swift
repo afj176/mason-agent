@@ -445,7 +445,7 @@ public enum BrowserCheck {
         let collected = OutputBuffer(limit: 64 * 1024 * 1024)
         let done = AsyncSignal()
         output.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = handle.availableBytes
             if data.isEmpty { done.fire(); return }
             collected.append(data)
             if collected.snapshot().0.contains(":MASON") { done.fire() }

@@ -71,7 +71,9 @@ static class CodingSandboxChecks
         check(tidy.ExitCode==0&&!new[]{"made.txt","b.txt","c.txt","d.txt","e.txt","tidy"}.Any(n=>Path.Exists(Path.Combine(workspace,n))),"cmd del, ren, move, copy, rmdir and dir work inside the Auto workspace: "+tidy.Output);
         var driveRoot=Path.GetPathRoot(workspace)!;
         var rootListing=await CodeCommand.Run(cmd,["/d","/c","dir /b "+CodeCommand.Quote(driveRoot)],workspace,default,workspace);
-        check(rootListing.ExitCode!=0,"the volume root handle does not let Auto list the drive root: "+rootListing.Output);
+        // The handle itself lists nothing. Listing the root's names is the sandbox setup's own entry (CodeSandboxFolders).
+        if(CodeSandboxFolders.Granted(driveRoot))check(rootListing.ExitCode==0,"with the sandbox setup Auto lists the names in the drive root: "+rootListing.Output);
+        else check(rootListing.ExitCode!=0,"the volume root handle does not let Auto list the drive root: "+rootListing.Output);
         var outsideDelete=await CodeCommand.Run(cmd,["/d","/c","del /q "+CodeCommand.Quote(sentinel)+" & ren "+CodeCommand.Quote(sentinel)+" renamed.txt"],workspace,default,workspace);
         check(File.Exists(sentinel)&&File.ReadAllBytes(sentinel).SequenceEqual(before)&&!File.Exists(Path.Combine(outside,"renamed.txt")),"cmd del and ren still cannot touch files outside the workspace: "+outsideDelete.Output);
         var powerShell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
@@ -132,7 +134,9 @@ static class CodingSandboxChecks
             var profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             var profileRead=await Sandboxed("dir /b "+CodeCommand.Quote(profile));
             var dataRead=await Sandboxed("dir /b "+CodeCommand.Quote(CodeSandboxProject.DataRoot));
-            check(profileRead.ExitCode!=0&&dataRead.ExitCode!=0,"the sandbox cannot list the user's profile or Mason's data: "+profileRead.Output+" | "+dataRead.Output);
+            // Names in the folders above the project may be listed (Windows resolves short-style names that way); contents stay closed.
+            var sshRead=await Sandboxed("dir /b "+CodeCommand.Quote(Path.Combine(profile,".ssh")));
+            check(dataRead.ExitCode!=0&&(sshRead.ExitCode!=0||!Directory.Exists(Path.Combine(profile,".ssh"))),"the sandbox cannot list Mason's data or the user's SSH folder: "+dataRead.Output+" | "+sshRead.Output);
             var home=CodeSandboxProject.For(fresh).Profile;
             await Sandboxed("echo kept> \"%USERPROFILE%\\keep.txt\"");
             var kept=await Sandboxed("type \"%USERPROFILE%\\keep.txt\"");

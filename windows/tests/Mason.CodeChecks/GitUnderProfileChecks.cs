@@ -50,6 +50,14 @@ static class GitUnderProfileChecks
             }
             else Console.WriteLine("NOTE Git Bash is not available in Auto here; its Git case did not run");
             var viaCmd = await CodeCommand.Run(cmd, ["/d", "/c", "git -c init.templateDir= init -q repo2 && cd repo2 && echo x> b.txt && git add b.txt && git -c user.name=QA -c user.email=qa@localhost commit -qm cmd-commit && git log -1 --format=%s"], area, default, area);
+            // An elevated administrator's new folders belong to the Administrators group, which Git refuses for a
+            // sandboxed command (the group is deny-only in its token). That is the account, as on a CI runner, not the sandbox.
+            using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+            if (viaCmd.Output.Contains("dubious ownership", StringComparison.Ordinal) && me.Owner != me.User)
+            {
+                Console.WriteLine("NOTE git from cmd under the user folder skipped: this account is an elevated administrator, so new folders are owned by Administrators and Git refuses them");
+                return;
+            }
             check(viaCmd.ExitCode == 0 && viaCmd.Output.Trim().EndsWith("cmd-commit", StringComparison.Ordinal), "git from cmd runs init, add and commit in a project under the user folder: " + viaCmd.Output);
         }
         finally { try { Directory.Delete(area, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }

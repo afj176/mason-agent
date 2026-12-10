@@ -360,7 +360,7 @@ public enum LanguageServers {
         process.standardError = pipe
         let collected = OutputBuffer(limit: 256 * 1024)
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = handle.availableBytes
             if !data.isEmpty { collected.append(data) }
         }
         let finished = AsyncSignal()

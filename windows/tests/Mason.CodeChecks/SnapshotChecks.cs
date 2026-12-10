@@ -25,7 +25,8 @@ public static class SnapshotChecks
                 logical += new FileInfo(file).Length;
                 uint low = GetCompressedFileSize(file, out uint high); stored += low == uint.MaxValue ? new FileInfo(file).Length : (long)high << 32 | low;
             }
-            check(stored < logical * 0.8, $"the Git snapshot is stored compressed: {stored >> 20} MB on disk for {logical >> 20} MB of files");
+            if (CodeSnapshotCompression.Unavailable != 0) Console.WriteLine($"NOTE snapshot compression was not checked: this volume cannot compress files (Windows error {CodeSnapshotCompression.Unavailable})");
+            else check(stored < logical * 0.8, $"the Git snapshot is stored compressed: {stored >> 20} MB on disk for {logical >> 20} MB of files (last compression error {CodeSnapshotCompression.LastError})");
             var run = await CodeCommand.Run(bash, ["--noprofile", "--norc", "-c", "echo from-compressed; git --version"], workspace, default, workspace);
             check(run.ExitCode == 0 && run.Output.Contains("from-compressed") && run.Output.Contains("git version"), "Git Bash and git run from the compressed snapshot: " + run.Output.Trim().Split('\n')[0]);
 

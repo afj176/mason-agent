@@ -375,7 +375,12 @@ internal sealed partial class CodeRuntimeBroker
             }
             else
             {
-                if(!target.Guarded||!target.Bound||target.AllocationFacades.Count==0||a[0]!=(ulong)(operation==6?UserHeapBase:HeapBase))throw new InvalidDataException("Heap receipt has no bound MSYS birth.");
+                if(!target.Guarded||!target.Bound||target.AllocationFacades.Count==0||a[0]!=(ulong)(operation==6?UserHeapBase:HeapBase))
+                {
+                    // Seen once and never again in many runs; say which part was missing so the next one can be traced.
+                    Note("Heap receipt refused pid="+target.Id+" parent="+target.Parent+" operation="+operation+" guarded="+target.Guarded+" bound="+target.Bound+" facades="+target.AllocationFacades.Count+" base="+a[0].ToString("x")+" msys="+(target.MsysImage!=null)+" mappings="+target.RuntimeMappings.Count+" birthHeld="+(target.BirthThread!=null));
+                    throw new InvalidDataException("Heap receipt has no bound MSYS birth ("+(!target.Guarded?"not guarded":!target.Bound?"not bound":target.AllocationFacades.Count==0?"no allocation facade":"unexpected base")+").");
+                }
                 var mappings=target.Modules.Where(m=>target.RuntimeMappings.Contains(new IntPtr(m.Start))&&request.Caller>=(ulong)m.Start&&request.Caller<(ulong)m.End).ToArray();
                 if(mappings.Length!=1)throw new InvalidDataException("Heap receipt does not select one actual admitted executable MSYS mapping.");
                 var runtime=mappings[0];long site=checked((long)request.Caller-runtime.Start);
