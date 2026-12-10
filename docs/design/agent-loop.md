@@ -84,3 +84,15 @@ The note that offers to run a command outside the sandbox is added only when the
 ## 14. Commands
 
 `run_shell` needs only `command`; `directory` and `timeout_seconds` are optional. The approval shows the real time limit.
+
+## 15. Tools that don't change
+
+The tool list is the start of every prompt, so it stays byte-for-byte the same for the whole run. A tool's schema never depends on the project's current state, such as whether a subfolder exists. Changing it would make the model's server reread the whole prompt.
+
+## 16. Reasoning is not sent back
+
+The model's reasoning is shown to the user and kept in the session, but it is not sent back to the model on later steps. Only the text and tool calls go back. A model that thinks for 20,000 tokens would otherwise fill the context in a few steps and force compaction after every turn.
+
+## 17. When compaction fails
+
+A failed compaction never ends the run with a half-finished line as the answer. Mason retries with a smaller summary. If that also fails, it keeps the newest steps that fit and goes on. The run ends only when the model says it is done. When the model's closing summary is incomplete, Mason keeps the work and the last complete answer, and says the summary was cut short. The run does not end as Failed for that.
