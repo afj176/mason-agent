@@ -469,6 +469,15 @@ std::vector<ToolSpec> Agent::extra_tools(const Session& session, const Workspace
     return list;
 }
 
+std::string Agent::loaded_text(const std::string& group, const std::vector<ToolSpec>& specs) {
+    std::vector<std::string> names, definitions;
+    for (const ToolSpec& spec : specs) {
+        names.push_back(spec.name);
+        definitions.push_back(json{{"name", spec.name}, {"description", spec.description}, {"parameters", spec.parameters}}.dump(-1, ' ', false, json::error_handler_t::replace));
+    }
+    return "Loaded the " + group + " tools: " + join(names, ", ") + ". Call them by name from the next step, like the others. Their definitions:\n" + join(definitions, "\n");
+}
+
 std::vector<ToolSpec> Agent::offered_tools(const Session& session, const Workspace& workspace) const {
     std::vector<ToolSpec> offered = tools();
     const std::vector<ToolSpec> extra = extra_tools(session, workspace, semantic_models() != nullptr, static_cast<bool>(present_), store_.home());
@@ -1621,6 +1630,14 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
         const int window = model_.context_window();
         window_ = window;
         report_progress(session);
+        // agent-loop.md §15: the tool list is fixed when the run starts and sent byte for byte on every step. Loading
+        // a group later answers with the group's definitions as text; the model calls them by name from then on.
+        run_allowed_ = offered;
+        const std::vector<ToolSpec> run_offered = tool_groups::offered(offered, enabled_groups_);
+        std::vector<ToolSpec> recoverable = run_offered;
+        for (const ToolSpec& tool : offered) {
+            if (std::none_of(recoverable.begin(), recoverable.end(), [&](const ToolSpec& listed) { return listed.name == tool.name; })) recoverable.push_back(tool);
+        }
         for (int step = 0; step < action_limit; step++) {
             check_cancel(cancel);
             // A message the user sent while the model worked joins the conversation before the next model call.
@@ -1663,7 +1680,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 }
                 else session.prompt_tokens = 0;
             }
-            const std::vector<ToolSpec> sent = tool_groups::offered(offered, enabled_groups_);
+            const std::vector<ToolSpec>& sent = run_offered;
             ModelReply reply = ask_model(session, sent, cancel);
             // Calls the model wrote as text instead of through the tool-call channel are read in its template's format
             // (docs/design/harness-parity.md §3). One that was meant but cannot be read goes back with the reason.
@@ -1671,7 +1688,7 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             if (reply.tool_calls.empty()) {
                 const std::vector<std::pair<std::string, std::string>> markers = model_.template_markers();
                 std::string why;
-                const std::vector<ToolCall> written = recover_tool_calls(reply.text, sent, markers, &why);
+                const std::vector<ToolCall> written = recover_tool_calls(reply.text, recoverable, markers, &why);
                 for (const ToolCall& call : written) {
                     reply.tool_calls.push_back(call);
                     note(session, "recovered_call", "The model wrote a " + call.name + " call as text.");
@@ -2683,7 +2700,11 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             }
             if (loaded.empty()) throw Error("The " + *name + " tools are not available in this session.");
             enabled_groups_.insert(*name);
-            return finish("completed", "Loaded the " + *name + " tools: " + join(loaded, ", ") + ". They can be called from the next step.");
+            std::vector<ToolSpec> specs;
+            for (const ToolSpec& tool : run_allowed_) {
+                if (std::find(loaded.begin(), loaded.end(), tool.name) != loaded.end()) specs.push_back(tool);
+            }
+            return finish("completed", loaded_text(*name, specs));
         }
         // A helper edits only the files it was given.
         if (!scope_.empty() && (call.name == "edit_file" || call.name == "write_file" || call.name == "apply_edits")) {

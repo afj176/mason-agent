@@ -115,6 +115,9 @@ public:
     static bool runs_tests(const std::string& command);
     /// Whether the request, or the session's last three, is about a web page: only then is check_page offered (§5).
     static bool about_a_page(const std::string& request, const Session& session);
+    /// What enable_tools answers: the group's tools with their definitions as JSON, one a line. The tool list itself never
+    /// changes during a run (docs/design/agent-loop.md §15), so the definitions come back as the call's result.
+    static std::string loaded_text(const std::string& group, const std::vector<ToolSpec>& specs);
     static constexpr const char* kNobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
     /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
     static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
@@ -288,6 +291,8 @@ private:
     Jobs jobs_;
     /// The tool groups this request has loaded with enable_tools.
     std::set<std::string> enabled_groups_;
+    /// Every tool this run may call, loaded group or not (the definitions enable_tools hands back).
+    std::vector<ToolSpec> run_allowed_;
     /// The language servers this request has started, and what the user said about starting each.
     /// This project's language servers, shared across requests (LanguageSessions::for_workspace).
     std::shared_ptr<LanguageSessions> languages_;

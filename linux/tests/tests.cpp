@@ -3801,14 +3801,38 @@ static void test_tool_groups() {
     CHECK(model.seen_tools.size() == 4);
     // At first the model is sent the everyday tools and enable_tools, and none of a group's tools.
     CHECK(has(0, "read_file") && has(0, "edit_file") && has(0, "enable_tools") && !has(0, "start_job") && !has(0, "git_status") && !has(0, "repository_map"));
-    // A loaded group's tools are sent from the next step on, and the others still wait.
-    CHECK(has(1, "start_job") && has(1, "terminal_input") && !has(1, "git_status") && has(1, "enable_tools"));
-    // A group's tool called before its group was loaded loads the group rather than being turned away.
-    CHECK(has(2, "git_status") && has(2, "repository_map"));
+    // agent-loop.md §15: tools[] is the same bytes on every step. A loaded group's definitions come back as the
+    // enable_tools result instead, and its tools are called by name from then on.
+    for (const std::string& bytes : model.seen_tool_bytes) CHECK(bytes == model.seen_tool_bytes.front());
+    CHECK(!has(1, "start_job") && !has(2, "git_status") && has(2, "enable_tools"));
     CHECK(session.activities.size() == 3 && session.activities[0].state == "completed" && session.activities[0].result.find("Loaded the jobs tools: start_job") != std::string::npos);
+    if (!session.activities.empty()) {
+        const std::string& loaded = session.activities[0].result;
+        const size_t lines = loaded.find('\n');
+        CHECK(lines != std::string::npos && loaded.find("Call them by name from the next step") != std::string::npos);
+        // One JSON definition a line, each with its name, description and parameters.
+        bool start_job = false;
+        for (const std::string& line : split(lines == std::string::npos ? "" : loaded.substr(lines + 1), '\n')) {
+            const json definition = json::parse(line, nullptr, false);
+            CHECK(definition.is_object() && definition.contains("description") && definition.contains("parameters"));
+            start_job = start_job || (definition.is_object() && definition.value("name", "") == "start_job" && definition["parameters"].is_object());
+        }
+        CHECK(start_job);
+    }
+    // A group's tool called before its group was loaded is accepted by name rather than turned away.
     CHECK(session.activities.size() == 3 && session.activities[1].state == "completed" && session.activities[2].state == "failed" && session.activities[2].result.find("code, docs, workflows, jobs, mcp, web") != std::string::npos);
     CHECK(!session.messages.empty() && session.messages[0].content.find("More tools load on request. Call enable_tools with one of: code for") != std::string::npos);
     CHECK(tool_groups::group_of("start_job") == "jobs" && tool_groups::group_of("read_file").empty());
+
+    // A group's tool the model writes as text is read against every tool the run allows, not only tools[].
+    {
+        Session written = store.create(Workspace(box.project.string()).root(), Permission::Auto);
+        ScriptedModel text_model;
+        text_model.replies = {call("enable_tools", {{"group", "code"}}), say(R"({"name": "git_status", "arguments": {}})"), say("Clean.")};
+        Agent(store, text_model, [](const ApprovalRequest&) { return true; }, [](const AgentEvent&) {}).run(written, "Status?");
+        CHECK(written.activities.size() == 2 && written.activities.size() == 2 && written.activities[1].tool == "git_status" && written.turns.back().answer == "Clean.");
+        for (const std::string& bytes : text_model.seen_tool_bytes) CHECK(bytes == text_model.seen_tool_bytes.front());
+    }
 }
 
 static void test_language_servers() {
