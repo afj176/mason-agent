@@ -38,7 +38,7 @@ internal static class HarnessExtensionChecks
         var job=services.Start(cmd,["/d","/c","echo job-ok"],".");
         CodeToolResult resultJob;
         do{resultJob=await services.Observe(job,false,10000,default);}while(services.NeedsCollection);
-        check(!resultJob.Failed&&resultJob.Content.Contains("job-ok")&&unverified.Count==0,"Background job collects sandboxed command result");
+        check(!resultJob.Failed&&resultJob.Content.Contains("job-ok")&&unverified.Count==0,"Background job collects the command result");
         var failed=services.Start(cmd,["/d","/c","exit /b 7"],".");
         do{resultJob=await services.Observe(failed,false,10000,default);}while(services.NeedsCollection);
         check(resultJob.Failed&&unverified.Count==1,"Failed background job remains an outstanding verification");

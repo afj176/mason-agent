@@ -2,7 +2,7 @@ using System.Text.Json;
 using Mason;
 using Mason.Code;
 
-/// <summary>harness-speed, the app and CLI side: the sandbox question's choices, Continue, the step limit setting, the
+/// <summary>harness-speed, the app and CLI side: questions with choices, Continue, the step limit setting, the
 /// session index at startup (and its fallback), the long-lived language helper and checks that run beside the model.</summary>
 static class HarnessFollowChecks
 {
@@ -23,20 +23,21 @@ static class HarnessFollowChecks
         root = Path.Combine(root, "harness-follow"); Directory.CreateDirectory(root);
         await Review(Path.Combine(root, "review"), check);
 
-        // §6 the sandbox question: the surfaces set Chosen and answer true for any choice but the last.
-        var network = new CodeApproval("sandbox", "This needs the internet", "dotnet restore couldn't reach api.nuget.org") { Title = "This needs the internet", Choices = CodeSandboxFailure.NetworkChoices };
+        // A question with choices: the surfaces set Chosen and answer true for any choice but the last.
+        string[] three = ["Use the cache", "Download again", "Keep it as it is"], two_ = ["Try again", "Keep it as it is"];
+        var network = new CodeApproval("question", "Which copy?", "restore found an older copy") { Title = "Which copy?", Choices = three };
         var shown = CodeApprovalChoices.Of(network);
-        check(shown.Length == 3 && CodeApprovalChoices.Title(network) == "This needs the internet", "the app and CLI show the engine's title and three choices");
+        check(shown.Length == 3 && CodeApprovalChoices.Title(network) == "Which copy?", "the app and CLI show the engine's title and three choices");
         bool outside = CodeApprovalChoices.Choose(network, 0, shown.Length);
-        check(outside && network.Chosen == 0 && shown[0] == "Allow internet for this project", "Allow internet for this project records choice 0 and allows");
+        check(outside && network.Chosen == 0 && shown[0] == three[0], "the first choice records choice 0 and allows");
         bool internet = CodeApprovalChoices.Choose(network, 1, shown.Length);
-        check(internet && network.Chosen == 1 && shown[1] == CodeSandboxFailure.RunOutside, "Run outside the sandbox records choice 1 and allows");
+        check(internet && network.Chosen == 1 && shown[1] == three[1], "the second choice records choice 1 and allows");
         bool kept = CodeApprovalChoices.Choose(network, 2, shown.Length);
-        check(!kept && network.Chosen == 2, "Keep blocked records the last choice and declines");
-        var blocked = new CodeApproval("sandbox", "This was blocked by the sandbox", "") { Title = "This was blocked by the sandbox", Choices = CodeSandboxFailure.BlockedChoices };
+        check(!kept && network.Chosen == 2, "the last choice records itself and declines");
+        var blocked = new CodeApproval("question", "Try again?", "") { Title = "Try again?", Choices = two_ };
         var two = CodeApprovalChoices.Of(blocked);
         check(two.Length == 2 && CodeApprovalChoices.Choose(blocked, 0, two.Length) && blocked.Chosen == 0 && !CodeApprovalChoices.Choose(blocked, 1, two.Length) && blocked.Chosen == 1,
-            "a block that is not about the network offers Run outside and Keep blocked, and the second keeps it blocked");
+            "a two-choice question allows with the first and declines with the second");
         check(CodeApprovalChoices.Of(new CodeApproval("run_command", "npm test", "")).Length == 0 && CodeApprovalChoices.Title(new CodeApproval("run_command", "npm test", "")) == null, "an ordinary approval has no choices and no title");
 
         // §8 Continue: offered exactly when the engine can continue, with the engine's request.
@@ -187,7 +188,7 @@ static class HarnessFollowChecks
     }
 
     /// <summary>The independent review's findings: batches on the last step and before a question, tool names in
-    /// policies and rules, the model's own changes and staleness, edits in CRLF files and deletions, and the sandbox.</summary>
+    /// policies and rules, the model's own changes and staleness, edits in CRLF files and deletions.</summary>
     static async Task Review(string root, Action<bool, string> check)
     {
         Directory.CreateDirectory(root);
@@ -278,21 +279,15 @@ static class HarnessFollowChecks
         }).Run(flat, "Make src/a.txt.", default);
         check(File.Exists(Path.Combine(flat.Workspace, "src", "a.txt")) && flags.Count >= 3 && flags[0] && flags.Skip(1).All(f => !f), "the list_files narrowing ends once, when the request makes a folder, and stays ended");
 
-        // 7. The sandbox: a program it would not start asks; a command that could not run says so; the choices hold.
-        check(CodeSandboxFailure.CouldNotStart(unchecked((int)0xC0000022)) && CodeSandboxFailure.CouldNotStart(unchecked((int)0xC0000142)) && !CodeSandboxFailure.CouldNotStart(1) &&
-            CodeSandboxFailure.Detect("tool.exe", "", root, refusedToStart: CodeSandboxFailure.CouldNotStart(unchecked((int)0xC0000142)))?.Title == "This was blocked by the sandbox",
-            "exit 0xC0000022 or 0xC0000142 from the sandbox asks the sandbox question");
-        var couldNot = new CodeActivity { Tool = "run_command", State = "Failed", Result = JsonSerializer.Serialize(new CodeCommandResult(1, "EPERM", false) { Failure = new("runtime", "The runtime could not load", "Run it outside the sandbox") }) };
-        check(CodeScenes.Command(couldNot).ExitCode == null && CodeSteps.Terminal(couldNot).Ending == "Didn't work", "a command that could not run shows Didn't work, not Exit N");
         var computer = CodeNetworkSettings.Computer(store.SettingsRoot);
         CodeNetworkSettings.SetComputer(store.SettingsRoot, CodeNetworkMode.Off);
         try
         {
             var internetProject = Fresh("internet", new()).Workspace;
             check(store.New(internetProject).Network == CodeNetworkMode.Off, "a project follows the computer's internet setting until it is chosen");
-            store.SetProjectInternet(internetProject, CodeNetworkMode.Ask);
-            check(store.New(internetProject).Network == CodeNetworkMode.Ask && store.ProjectForWorkspace(internetProject)?.Internet == CodeNetworkMode.Ask,
-                "Allow internet for this project is kept: the project's new sessions start with internet set to Ask");
+            store.SetProjectInternet(internetProject, CodeNetworkMode.Default);
+            check(store.New(internetProject).Network == CodeNetworkMode.Default && store.ProjectForWorkspace(internetProject)?.Internet == CodeNetworkMode.Default,
+                "a project's chosen internet setting is kept for its new sessions");
         }
         finally { CodeNetworkSettings.SetComputer(store.SettingsRoot, computer); }
 
@@ -302,7 +297,7 @@ static class HarnessFollowChecks
         {
             var id = tasks.Register(policyWorkspace, "Restore packages", "fake-coder", CodePermission.Auto);
             var worker = new BackgroundWorker(tasks, id);
-            var question = new CodeApproval("sandbox", "This needs the internet", "restore couldn't reach api.nuget.org") { Title = "This needs the internet", Choices = CodeSandboxFailure.NetworkChoices };
+            var question = new CodeApproval("question", "Which copy?", "restore found an older copy") { Title = "Which copy?", Choices = new[] { "Use the cache", "Download again", "Keep it as it is" } };
             var waiting = worker.Approve(question, default);
             TaskDecision? pending = null;
             for (int i = 0; i < 100 && (pending = tasks.Status(id).Decision) == null; i++) await Task.Delay(20);
@@ -310,7 +305,7 @@ static class HarnessFollowChecks
             return (await waiting.WaitAsync(TimeSpan.FromSeconds(10)), question, refusal);
         }
         var picked = await Background((id, p) => { CodeBackground.Answer(tasks, id, p, true, "2", "/bg allow 1"); return null; });
-        check(picked.Allowed && picked.Question.Chosen == 1, "/bg allow N 2 answers a background run's sandbox question with its second choice");
+        check(picked.Allowed && picked.Question.Chosen == 1, "/bg allow N 2 answers a background run's question with its second choice");
         var bare = await Background((id, p) =>
         {
             string? said = null;
@@ -318,7 +313,7 @@ static class HarnessFollowChecks
             tasks.Decide(id, p.Id, true);
             return said;
         });
-        check(bare.Refusal?.Contains("1) Allow internet for this project") == true && bare.Refusal.Contains("2) Run outside the sandbox") && !bare.Allowed && bare.Question.Chosen == 2,
-            "a bare allow of the sandbox question asks for a choice, and never means Run outside the sandbox");
+        check(bare.Refusal?.Contains("1) Use the cache") == true && bare.Refusal.Contains("2) Download again") && !bare.Allowed && bare.Question.Chosen == 2,
+            "a bare allow of a question with choices asks for a choice, and never picks one by itself");
     }
 }

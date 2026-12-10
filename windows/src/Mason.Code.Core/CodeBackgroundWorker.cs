@@ -39,8 +39,8 @@ public sealed class BackgroundWorker(LocalTasks tasks, Guid task)
         Phase("Waiting for approval", approval.Description, decision);
         var said = await tasks.AwaitAnswer(task, decision.Id, token);
         bool answer = said.Allow;
-        // The sandbox question: the choice made in the app or with /bg allow N CHOICE. A bare allow without a choice
-        // never means Run outside the sandbox; it keeps the command blocked.
+        // A question with choices: the choice made in the app or with /bg allow N CHOICE. A bare allow without a choice
+        // picks the last choice, which keeps things as they are.
         if (approval.Choices.Count > 0)
         {
             approval.Chosen = said.Chosen >= 0 && said.Chosen < approval.Choices.Count ? said.Chosen : approval.Choices.Count - 1;

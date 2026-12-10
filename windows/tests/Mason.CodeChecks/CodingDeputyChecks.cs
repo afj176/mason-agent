@@ -20,32 +20,21 @@ static class CodingDeputyChecks
     using var store=new CodeStore(Path.Combine(workspace,"harness-profile"));var session=store.New(workspace);session.Permission=CodePermission.Auto;bool rejected=false;
     try { await new CodeEngine(store,new NeverModel(),(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(session,"Must not edit the host profile",default); }catch(UnauthorizedAccessException){rejected=true;}
     check(rejected&&session.Activities.Count==0&&session.Turns.Count==0,"Auto rejects a workspace containing its session store before any model or file action");
-    var temporaryRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Temp");
-    var coordination=store.New(temporaryRoot);coordination.Permission=CodePermission.Auto;bool coordinationRejected=false;
-    try{await new CodeEngine(store,new NeverModel(),(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(coordination,"Must not edit host coordination state",default);}catch(UnauthorizedAccessException){coordinationRejected=true;}
-    check(coordinationRejected&&coordination.Messages.Count==0&&coordination.Activities.Count==0,"Auto rejects workspaces containing trusted coordination files before model/file actions");
-    bool commandCoordinationRejected=false;
-    try{await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",temporaryRoot),["/d","/c","echo forbidden"],temporaryRoot,default,temporaryRoot);}catch(UnauthorizedAccessException){commandCoordinationRejected=true;}
-    check(commandCoordinationRejected,"the direct command launcher independently protects host coordination files before ACL propagation");
     var hostRoot=Path.Combine(root,"host-containing-project");Directory.CreateDirectory(hostRoot);
-    check(CodeSandbox.ContainsHost(hostRoot,Path.Combine(hostRoot,"app"))&&!CodeSandbox.ContainsHost(hostRoot,hostRoot+"-other/app"),"protected host-root checks distinguish descendants from prefix collisions");
+    check(CodePaths.Contains(hostRoot,Path.Combine(hostRoot,"app"))&&!CodePaths.Contains(hostRoot,hostRoot+"-other/app"),"protected host-root checks distinguish descendants from prefix collisions");
     var deepTop=Path.Combine(hostRoot,"long-path-segment-0123456789");var deepRoot=deepTop;while(deepRoot.Length<300)deepRoot=Path.Combine(deepRoot,"long-path-segment-0123456789");Directory.CreateDirectory(deepRoot);
     try
     {
-        check(CodeSandbox.ContainsHost(hostRoot,deepRoot)&&!CodeSandbox.ContainsHost(deepRoot,hostRoot)&&CodeSandbox.ContainsHost(deepRoot,Path.Combine(deepRoot,"missing","app")),"protected host-root checks resolve existing directories past MAX_PATH");
-        check(CodeSandbox.RuntimeWorkspaceIdentity(deepRoot)==CodeSandbox.RuntimeWorkspaceIdentity(Path.Combine(deepRoot,".")),"runtime workspace identity opens directories past MAX_PATH");
+        check(CodePaths.Contains(hostRoot,deepRoot)&&!CodePaths.Contains(deepRoot,hostRoot)&&CodePaths.Contains(deepRoot,Path.Combine(deepRoot,"missing","app")),"protected host-root checks resolve existing directories past MAX_PATH");
     }
     finally { Directory.Delete(deepTop,true); }
     check(!Directory.Exists(deepTop),"the MAX_PATH fixture leaves no deep folders behind");
     if(OperatingSystem.IsWindows())
     {
-        bool hostRejected=false;
-        try { var cmd=CodeCommand.ResolveExecutable("cmd.exe",AppContext.BaseDirectory);await CodeCommand.Run(cmd,["/d","/c","echo forbidden"],AppContext.BaseDirectory,default,AppContext.BaseDirectory); }catch(UnauthorizedAccessException){hostRejected=true;}
-        check(hostRejected,"direct Auto launcher also rejects a workspace containing its own executable directory");
         var aliasTarget=Path.Combine(workspace,"trusted-host");Directory.CreateDirectory(aliasTarget);var alias=Path.Combine(root,"host-alias");
         var shell=CodeCommand.ResolveExecutable("cmd.exe",workspace);var made=await CodeCommand.Run(shell,["/d","/c","mklink /J "+CodeCommand.Quote(alias)+" "+CodeCommand.Quote(aliasTarget)],workspace,default);
         if(made.ExitCode!=0)throw new Exception("Host alias fixture failed: "+made.Output);
-        try { check(CodeSandbox.ContainsHost(workspace,alias),"protected-host containment resolves physical directory aliases rather than trusting drive/path spelling"); }
+        try { check(CodePaths.Contains(workspace,alias),"protected-host containment resolves physical directory aliases rather than trusting drive/path spelling"); }
         finally { Directory.Delete(alias); }
     }
  }

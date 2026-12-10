@@ -639,6 +639,7 @@ extension Agent {
         case "start_job", "run_workflow", "run_command", "start_terminal":
             if readOnly { throw MasonError(AccessLevel.planCommand) }
             let command: String, title: String, subject: String
+            var place = ApprovalRequest.place(shell: ApprovalRequest.shellName, directory: nil)
             let background = call.name == "start_job" || call.name == "start_terminal"
             // run_command's outside_sandbox and reason come together or not at all (StepOut).
             let outside = call.name == "run_command" && StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
@@ -654,20 +655,23 @@ extension Agent {
                 guard !directory.hasPrefix("/"), !directory.split(separator: "/").contains("..") else { throw MasonError("directory must be a folder inside the project, written relative to it.") }
                 let exact = ([program] + given).map(Shell.quote).joined(separator: " ")
                 command = (directory.isEmpty || directory == "." ? "" : "cd -- " + Shell.quote(directory) + " && ") + "exec " + exact
-                title = "Run \(program) with \(given.count) exact argument\(given.count == 1 ? "" : "s")"; subject = exact
+                // The title is the program and its arguments as the model gave them; no shell runs them.
+                title = exact; subject = exact
+                place = ApprovalRequest.place(shell: ApprovalRequest.noShell, directory: directory)
             } else {
                 guard let given = text("command"), !given.isEmpty else { throw MasonError("\(call.name) needs a command.") }
-                command = given; title = (call.name == "start_terminal" ? "Start a terminal for: " : "Start in the background: ") + given; subject = given
+                command = given; title = given; subject = given
+                place = (call.name == "start_terminal" ? "Terminal" : "Background job") + " · " + place
             }
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
                 let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
-                if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject), session: &session)) {
+                if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject, place: place), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
-                let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
-                if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject), session: &session)) {
+                let detail = "Runs with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
+                if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject, place: place), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             }

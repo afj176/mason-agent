@@ -555,7 +555,8 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
             step.result = utf8_prefix(result, 2000);
             conversation.steps.push_back(step);
             if (conversation.steps.size() > 400) conversation.steps.erase(conversation.steps.begin());
-            conversation.messages.push_back({"tool", result.size() > 60000 ? utf8_prefix(result, 60000) : result, {}, call.id});
+            // small-model-harness.md §2: the model's copy is sized to its window.
+            conversation.messages.push_back({"tool", result_budget::fit(call.name, result, window), {}, call.id});
             store.save(conversation);
             if (tools->step) tools->step(step);
         }

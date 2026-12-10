@@ -1,5 +1,5 @@
 # Builds the Windows app and command line and runs the scripted coding checks on a pull request, before the merge
-# (all but the ones that start sandboxed programs, which need a real PC).
+# (all but the detached terminal check, which needs a real PC).
 # A release (release.yml) only builds and packages, so a failing check stops a pull request, never a release.
 name: Windows
 
@@ -15,53 +15,15 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      # The coding checks start sandboxed programs from deep test folders; Mason shortens those paths with 8.3 names,
-      # which the runner's work drive does not create. Turn them on before the checkout makes any folders.
-      - name: Short names on the work drive
-        shell: pwsh
-        run: |
-          $drive = $env:GITHUB_WORKSPACE.Substring(0, 2)
-          fsutil 8dot3name set $drive 0
-          fsutil 8dot3name query $drive
-
-      # The sandbox checks add permissions to their test folders. The runner's work folder carries an access list in a
-      # non-canonical order, which Windows refuses to modify, so the checkout folder gets the standard one instead.
-      - name: Standard permissions on the work folder
-        shell: pwsh
-        run: |
-          $folder = $env:GITHUB_WORKSPACE
-          New-Item -ItemType Directory -Force $folder | Out-Null
-          icacls $folder /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "${env:USERNAME}:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
-          if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
-          (Get-Acl $folder).AreAccessRulesCanonical
-
-      # On a user's PC the one-time sandbox setup lets sandboxed commands walk and list the system drive's root, the
-      # Users folder and each drive's root (Mason's folder capability, that folder only). Without it git cannot read
-      # its working folder's drive root, so the runner gets the same entries and the checks run as on a set-up machine.
-      - name: Sandbox folder entries, as the setup adds them
-        shell: pwsh
-        run: |
-          $capability = '*S-1-15-3-1024-254100401-1806943210-455130677-2166790259-325939345-1571601371-1225029667-2255706201'
-          $folders = @(($env:GITHUB_WORKSPACE.Substring(0, 2) + '\'), ($env:SystemDrive + '\'), (Split-Path $env:USERPROFILE -Parent)) | Select-Object -Unique
-          foreach ($folder in $folders) {
-            icacls $folder /grant "${capability}:(S,RD,X,RA)"
-            if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${folder}: $LASTEXITCODE" }
-          }
-
       # The runner's account is an elevated administrator, so every folder it makes is owned by the Administrators
-      # group. Git refuses such a repository for a sandboxed command ("dubious ownership"), which no user's PC does.
-      # A sandboxed command reads the user's own Git settings (not the system-wide ones), so the entry goes there.
+      # group. Git can refuse such a repository ("dubious ownership"), which no user's PC does.
       - name: Git accepts the runner's folders
         shell: pwsh
         run: git config --global --add safe.directory '*'
 
       - uses: actions/checkout@v7
 
-      # .NET goes into its own folder, first on PATH. The coding checks snapshot each runtime on PATH for Auto,
-      # within a 40,000-file / 2 GB bound; the runner's shared dotnet folder holds many SDKs and is larger than that.
       - uses: actions/setup-dotnet@v6
-        env:
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}\dotnet
         with:
           dotnet-version: '10.0.x'
 
@@ -71,12 +33,12 @@ jobs:
       - name: Build the command line
         shell: pwsh
         run: dotnet build windows/src/Mason.Cli/Mason.Cli.csproj -c Release -nologo
-      # Without the checks that start sandboxed programs: the runner is a service under an elevated administrator, which
-      # no user's PC is. Those run on a real PC with windows/scripts/Run-Checks.ps1.
+      # Without the detached terminal check, which drives a real console: it runs on a PC with
+      # windows/scripts/Run-Checks.ps1.
       - name: Coding checks
         shell: pwsh
         env:
-          MASON_SKIP_SANDBOX_CHECKS: '1'
+          MASON_SKIP_TERMINAL_CHECK: '1'
         run: ./windows/scripts/Run-Checks.ps1
 
       # The same script a release runs, without the installer, so a release cannot fail on a step no pull request ran.

@@ -254,6 +254,26 @@ struct ChoiceCard: View {
     }
 }
 
+/// A command in a monospace box: it wraps, and past about eight lines it scrolls instead of growing.
+struct CommandBox: View {
+    let text: String
+    /// About eight lines of the monospace text.
+    static let tallest: CGFloat = 8 * 17 + 16
+
+    var body: some View {
+        let shown = Text(text).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+        ViewThatFits(in: .vertical) {
+            shown
+            ScrollView(.vertical) { shown }.frame(height: CommandBox.tallest)
+        }
+        .frame(maxWidth: .infinity, maxHeight: CommandBox.tallest, alignment: .topLeading)
+        .background(Brand.bubble, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 struct ApprovalCard: View {
     @EnvironmentObject var model: AppModel
     let pending: PendingApproval
@@ -275,7 +295,12 @@ struct ApprovalCard: View {
                     Button("Go to it") { model.goToRunning() }
                 }
             }
-            Text(pending.request.title).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(6)
+            // The command as the model wrote it, in a box that wraps and scrolls past about eight lines; the shell and
+            // the folder on one small line under it (small-model-harness.md §4).
+            CommandBox(text: pending.request.title)
+            if !pending.request.place.isEmpty {
+                Text(pending.request.place).font(.system(size: 11)).foregroundStyle(Brand.muted).lineLimit(1).truncationMode(.middle)
+            }
             if !pending.request.detail.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {

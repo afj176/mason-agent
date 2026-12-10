@@ -292,7 +292,16 @@ public final class ModelServer {
 
     /// The first of Mason's ports that can really be bound: a port held by anything, an OpenAI server or not, is skipped.
     static func freePort() async -> Int? {
-        (18310..<18330).first { Ports.canBind($0) }
+        ports.first { Ports.canBind($0) }
+    }
+
+    /// The ports Mason's own model servers listen on.
+    public static let ports = 18310..<18330
+
+    /// True when `endpoint` is one of Mason's own servers on this computer (not a server the user runs).
+    public static func isOwn(_ endpoint: ModelEndpoint) -> Bool {
+        guard let url = URL(string: endpoint.url), let port = url.port, let host = url.host?.lowercased() else { return false }
+        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) && ports.contains(port)
     }
 
     /// Starts the model and waits until it has answered a real reply, up to five minutes (fifteen for Transformers).

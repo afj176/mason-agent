@@ -3,7 +3,8 @@ import Foundation
 /// One item of a turn as it happens (docs/design/live-runs.md, "The live turn: append-only items"): thinking, text,
 /// a tool call or a check. Items are only ever appended or updated by id; text is never cleared.
 public struct LiveItem: Identifiable, Equatable {
-    public enum Kind: String, Equatable { case thinking, text, tool, check }
+    /// `marker` is a muted line of its own in the thread: "Context compacted · 26k → 14k" (small-model-harness.md §6).
+    public enum Kind: String, Equatable { case thinking, text, tool, check, marker }
     public let id: Int
     public var kind: Kind
     /// Text and thinking: what arrived so far. Tool and check: the row's words.
@@ -179,6 +180,13 @@ public struct LiveTurn: Equatable {
             // The step in progress is the run line's phrase (harness-parity §10).
             plan = steps
             if let running = steps.first(where: { $0.status == "in_progress" }) { status = running.step }
+        case .compacted(let mark):
+            // Sent again once the model counted the new prompt: the line changes in place.
+            if let row = items.firstIndex(where: { $0.kind == .marker && $0.activity == mark.id }) { items[row].text = mark.line; return }
+            closeStreams(now)
+            append(.marker, mark.line, now: now)
+            items[items.count - 1].ended = now
+            items[items.count - 1].activity = mark.id
         case .followUp, .caught, .progress, .steered:
             break
         }
@@ -208,13 +216,15 @@ public struct LiveTurn: Equatable {
             add(.thinking, "", at: start)
             items[items.count - 1].ended = start.addingTimeInterval(thought)
         }
-        let notes = turn.notes ?? []
-        var used = 0
+        let notes = turn.notes ?? [], marks = turn.compacted ?? []
+        var used = 0, marked = 0
         for (offset, activity) in activities.enumerated() {
             let position = turn.firstActivity + offset
+            while marked < marks.count, marks[marked].at <= position { add(.marker, marks[marked].line, at: activity.at); marked += 1 }
             while used < notes.count, notes[used].at <= position { add(.text, notes[used].text, at: activity.at); used += 1 }
             add(.tool, LiveWords.tool(activity.tool, subject: activity.subject), at: activity.at, state: activity.state, activity: activity)
         }
+        while marked < marks.count { add(.marker, marks[marked].line, at: turn.finished ?? start); marked += 1 }
         while used < notes.count { add(.text, notes[used].text, at: turn.finished ?? start); used += 1 }
         return items
     }
@@ -244,6 +254,8 @@ public struct LiveTranscript {
         case row(LiveItem)
         /// The unfinished last line of the answer, in the live area.
         case partial(String)
+        /// A muted line of its own: "Context compacted · 26k → 14k".
+        case marker(String)
     }
 
     public private(set) var turn: LiveTurn
@@ -301,6 +313,8 @@ public struct LiveTranscript {
             case .tool, .check:
                 guard !item.open else { return out }
                 out.append(.row(item))
+            case .marker:
+                out.append(.marker(item.text))
             }
             printed += 1
         }
@@ -314,7 +328,7 @@ public struct LiveTranscript {
             switch item.kind {
             case .text: if !straight, item.open, !lines.tail.isEmpty, !lines.holding, !MarkdownBlocks.tableLine(lines.tail), !MarkdownBlocks.fence(lines.tail) { out.append(.partial(lines.tail)) }
             case .tool, .check: if item.open { out.append(.row(item)) }
-            case .thinking: break
+            case .thinking, .marker: break
             }
         }
         return out

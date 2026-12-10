@@ -27,7 +27,7 @@ public sealed partial class MainWindow
         void RenderRules()
         {
             rulesHost.Children.Clear();
-            var rules = CodeApprovalRules.Load(Store.Root, scope.Root).Where(r => !CodeApprovalRules.IsSandboxChoice(r)).ToArray();
+            var rules = CodeApprovalRules.Load(Store.Root, scope.Root).ToArray();
             if (rules.Length == 0) { rulesHost.Children.Add(SettingsCard("\uE8FB", "No saved approvals", "Choose Always allow on an approval to stop being asked for that command, folder or MCP tool in this project.")); return; }
             foreach (var rule in rules)
             {
@@ -156,7 +156,7 @@ public sealed partial class MainWindow
                 var run = SubtleIconButton("\uE768", "Run now", (_, _) => { RunSchedule(schedule); RenderSchedules(); });
                 var remove = SubtleIconButton("\uE74D", "Remove " + schedule.Name, (_, _) => { try { CodeSchedules.Save(Store.Root, CodeSchedules.Load(Store.Root).Where(s => s.Id != schedule.Id).ToList()); RenderSchedules(); } catch (Exception e) { Fail(e); } });
                 var last = schedule.LastRun is { } at ? " · last " + at.ToLocalTime().ToString("g") + (schedule.LastOutcome.Length > 0 ? " (" + schedule.LastOutcome + ")" : "") : "";
-                schedulesHost.Children.Add(SettingsCard("\uE823", schedule.Name, schedule.Describe() + (schedule.Auto ? " · Auto (sandboxed)" : " · Plan") + last, Row(run, remove, toggle)));
+                schedulesHost.Children.Add(SettingsCard("\uE823", schedule.Name, schedule.Describe() + (schedule.Auto ? " · Auto" : " · Plan") + last, Row(run, remove, toggle)));
             }
         }
         void UpdateSchedule(Guid id, Func<CodeSchedule, CodeSchedule> change)
@@ -174,7 +174,7 @@ public sealed partial class MainWindow
             var time = new TimePicker { Header = "At", Time = new TimeSpan(9, 0, 0), MinuteIncrement = 5 };
             var day = new ComboBox { Header = "Day", ItemsSource = Enum.GetNames<DayOfWeek>(), SelectedIndex = 1 };
             var model = new ComboBox { Header = "Model connection", ItemsSource = connections.Select(c => c.DisplayName).ToArray(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
-            var auto = new ToggleSwitch { Header = "Allow edits and commands (Auto, sandboxed to this project)", IsOn = false };
+            var auto = new ToggleSwitch { Header = "Allow edits without asking (Auto; commands need a saved rule)", IsOn = false };
             cadence.Changed += i => day.Visibility = i == 3 ? Visibility.Visible : Visibility.Collapsed; day.Visibility = Visibility.Collapsed;
             var content = Stack(name, prompt, new TextBlock { Text = "Cadence", Style = Token("MasonBody") }, cadence.View, Row(time, day), model, auto);
             if (await new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = "Schedule a run", Content = new ScrollViewer { Content = content, MaxHeight = 520 }, PrimaryButtonText = "Schedule", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary }.ShowAsync() != ContentDialogResult.Primary) return;
@@ -218,7 +218,6 @@ public sealed partial class MainWindow
         var (skillActions, skillsHost) = SkillsSection(scope, message => Say(message), Fail);
         var toolsHost = ToolCatalogSection(scope, message => Say(message), Fail);
         var internetHost = InternetSection(scope, message => Say(message), Fail);
-        var sandboxHost = SandboxSection(scope, message => Say(message), Fail);
         var mcpHeading = new TextBlock { Text = "MCP servers", Style = Token("MasonBodyStrong"), Margin = new Thickness(1, 12, 0, 2) };
 
         var page = SettingsPage(
@@ -230,7 +229,6 @@ public sealed partial class MainWindow
             SettingsGroup("Tools"), Muted("Switch a tool off and Mason will not use it in this project.", 12), toolsHost,
             mcpHeading, Row(IconButton("\uE710", "Add server", async (_, _) => { await ShowAddTools(scope.Root, AddToolsSection.Connectors); RenderMcp(); }, true)), mcpHost,
             SettingsGroup("Internet"), internetHost,
-            SettingsGroup("Sandbox"), sandboxHost,
             SettingsGroup("Background runs"), SettingsCard("\uE8F1", "Background", "Runs working in their own worktree for this project: their state, what they need from you, and their Done cards to apply.", Button("Open the Background list", (_, _) => openBackgroundList?.Invoke())),
             SettingsGroup("Scheduled runs"), Row(IconButton("\uE710", "Schedule a run", async (_, _) => await AddSchedule(), true)), schedulesHost,
             SettingsGroup("Project policy"), policyForm,

@@ -31,8 +31,7 @@ public static class CodeShells
         else if (kind == CodeShellKind.CommandPrompt) candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"));
         return candidates.FirstOrDefault(File.Exists);
     }
-    /// <summary>PowerShell 7, an installed one before a Store one. A Store app is started through an alias, and Windows
-    /// gives it its package's own token, which the Auto sandbox cannot hold to the project.</summary>
+    /// <summary>PowerShell 7, an installed one before a Store one (a Store app is started through an execution alias).</summary>
     public static string? PowerShell7()
     {
         var found = SearchPath().Select(p => Path.Combine(p, "pwsh.exe")).Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe")).Where(File.Exists).ToList();
@@ -45,19 +44,12 @@ public static class CodeShells
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
     static IEnumerable<string> SearchPath() => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator).Select(p => p.Trim('"')).Where(Path.IsPathFullyQualified);
-    public static CodeShellKind Recommended()=>CodeSandboxTools.GitBashAutoAvailable&&Find(CodeShellKind.GitBash)!=null?CodeShellKind.GitBash:CodeShellKind.CommandPrompt;
+    public static CodeShellKind Recommended()=>Find(CodeShellKind.GitBash)!=null?CodeShellKind.GitBash:CodeShellKind.CommandPrompt;
     public static CodeShellKind Effective(CodeSession session)=>session.Shell==CodeShellKind.Recommended?Recommended():session.Shell;
     public static string? Unavailable(CodeSession session)
     {
         var kind=Effective(session);
         if(kind==CodeShellKind.Direct)return null;
-        if(session.Permission==CodePermission.Auto&&kind==CodeShellKind.PowerShell)
-        {
-            var selected=session.Shell==CodeShellKind.Recommended?Find(kind):session.ShellExecutable;
-            if(selected!=null&&Path.GetFullPath(selected).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase)&&!CodeSandboxTools.WindowsPowerShellAutoAvailable)return CodeSandboxTools.WindowsPowerShellRefusal;
-            if(!CodeSandboxTools.PowerShellAutoAvailable)return CodePowerShellLogging.SetupNeeded;
-        }
-        if(session.Permission==CodePermission.Auto&&kind==CodeShellKind.GitBash&&!CodeSandboxTools.GitBashAutoAvailable)return "Git Bash has not passed local Auto compatibility checks.";
         var path=session.Shell==CodeShellKind.Recommended?Find(kind):session.ShellExecutable;
         return path==null||!File.Exists(path)?Name(kind)+" is not installed or its saved executable is unavailable.":null;
     }
@@ -82,11 +74,5 @@ public static class CodeShells
     public static string Describe(CodeSession session) => "Operating system: Windows. Selected shell: " + Name(Effective(session)) +
         (session.Shell == CodeShellKind.Direct ? ". No implicit shell; run_command requires an existing .exe. Use list_files for inventory." :
         ". Executable: " + (session.Shell==CodeShellKind.Recommended?Find(Effective(session)):session.ShellExecutable) + ". Use run_shell with " + (Effective(session) == CodeShellKind.GitBash ? "Bash" : Effective(session) == CodeShellKind.PowerShell ? "PowerShell" : "cmd.exe") + " syntax. Commands are noninteractive and start in the requested workspace directory. Shell startup profiles are disabled.")+
-        (Effective(session)==CodeShellKind.GitBash?DescribeGitAuto():"");
-    static string DescribeGitAuto()
-    {
-        return CodeSandboxTools.GitBashAutoAvailable?
-            " Git Bash Auto is available for this validated local runtime. From Python/Node, resolve bash.exe from the sandbox PATH and pass its full path to subprocess APIs; a bare bash can select Windows' WSL launcher before PATH.":
-            " Git Bash Auto is unavailable: "+CodeSandboxTools.GitBashAutoUnavailableReason+" Use reviewed mode or direct Python/Node/Command Prompt.";
-    }
+        (Effective(session)==CodeShellKind.GitBash?" From Python or Node, pass bash.exe's full path to subprocess APIs; a bare bash can start Windows' WSL launcher before PATH.":"");
 }

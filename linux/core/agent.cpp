@@ -47,7 +47,7 @@ ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace)
         const json saved = json::parse(read_file(file_), nullptr, false);
         if (saved.is_array()) {
             for (const json& item : saved) {
-                if (item.is_object()) rules_.push_back({canonical_tool(item.value("tool", "")), item.value("prefix", "")});
+                if (item.is_object()) rules_.push_back({canonical_tool(item.value("tool", "")), item.value("prefix", ""), !item.contains("allow") || !item["allow"].is_boolean() || item["allow"].get<bool>()});
             }
         }
     } catch (const Error&) {
@@ -55,17 +55,173 @@ ApprovalRules::ApprovalRules(const fs::path& home, const std::string& workspace)
     }
 }
 
-bool ApprovalRules::allows(const std::string& tool, const std::string& subject) const {
-    const std::string name = canonical_tool(tool);
-    return std::any_of(rules_.begin(), rules_.end(), [&](const Rule& rule) { return rule.tool == name && !rule.prefix.empty() && starts_with(subject, rule.prefix); });
+namespace {
+
+/// A command's words, with quotes taken off: `git commit -m "a b"` is git, commit, -m, a b.
+std::vector<std::string> command_words(const std::string& text) {
+    std::vector<std::string> words;
+    std::string current;
+    bool started = false;
+    char quote = 0;
+    for (const char c : text) {
+        if (quote) {
+            if (c == quote) quote = 0;
+            else current += c;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            started = true;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (started) words.push_back(current);
+            current.clear();
+            started = false;
+            continue;
+        }
+        current += c;
+        started = true;
+    }
+    if (started) words.push_back(current);
+    return words;
 }
 
-void ApprovalRules::add(const std::string& given, const std::string& prefix) {
+/// A program by its name: "/usr/bin/git" is "git".
+std::string program_name(const std::string& word) {
+    std::string name = word;
+    while (name.size() > 1 && name.back() == '/') name.pop_back();
+    const size_t slash = name.rfind('/');
+    return slash == std::string::npos ? name : name.substr(slash + 1);
+}
+
+bool changes_directory(const std::vector<std::string>& part) {
+    if (part.empty()) return false;
+    const std::string program = program_name(part[0]);
+    return program == "cd" || program == "pushd" || program == "popd";
+}
+
+}  // namespace
+
+bool ApprovalRules::is_command(const std::string& tool) {
+    const std::string name = canonical_tool(tool);
+    return name == "run_shell" || name == "run_command" || name == "start_job" || name == "start_terminal";
+}
+
+std::optional<std::vector<std::vector<std::string>>> ApprovalRules::command_parts(const std::string& command) {
+    std::vector<std::vector<std::string>> parts;
+    std::string current;
+    char quote = 0;
+    const auto close = [&] {
+        std::vector<std::string> words = command_words(current);
+        current.clear();
+        if (!words.empty() && !changes_directory(words)) parts.push_back(std::move(words));
+    };
+    for (size_t i = 0; i < command.size(); i++) {
+        const char c = command[i];
+        if (quote == '\'') {
+            if (c == '\'') quote = 0;
+            current += c;
+            continue;
+        }
+        if (c == '`' || (c == '$' && i + 1 < command.size() && command[i + 1] == '(')) return std::nullopt;
+        if (quote == '"') {
+            if (c == '\\' && i + 1 < command.size()) {
+                current += c;
+                current += command[++i];
+                continue;
+            }
+            if (c == '"') quote = 0;
+            current += c;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            current += c;
+            continue;
+        }
+        if (c == '\\' && i + 1 < command.size()) {
+            // An escaped character is part of the word, never a separator.
+            if (command[i + 1] != '\n') current += command[i + 1];
+            i++;
+            continue;
+        }
+        if (c == ';' || c == '\n' || c == '\r') {
+            close();
+            continue;
+        }
+        if (c == '|') {
+            close();
+            if (i + 1 < command.size() && (command[i + 1] == '|' || command[i + 1] == '&')) i++;
+            continue;
+        }
+        if (c == '&') {
+            // 2>&1, >&2 and &> are redirections, not separators.
+            const bool redirect = (i > 0 && (command[i - 1] == '>' || command[i - 1] == '<')) || (i + 1 < command.size() && command[i + 1] == '>');
+            if (redirect) {
+                current += c;
+                continue;
+            }
+            close();
+            if (i + 1 < command.size() && command[i + 1] == '&') i++;
+            continue;
+        }
+        current += c;
+    }
+    close();
+    return parts;
+}
+
+bool ApprovalRules::part_matches(const std::string& rule, const std::vector<std::string>& part) {
+    const std::vector<std::string> words = command_words(rule);
+    if (words.empty() || words.size() > part.size()) return false;
+    for (size_t i = 0; i < words.size(); i++) {
+        if (i == 0 ? program_name(words[0]) != program_name(part[0]) : words[i] != part[i]) return false;
+    }
+    return true;
+}
+
+std::optional<bool> ApprovalRules::decide(const std::string& tool, const std::string& subject) const {
+    const std::string name = canonical_tool(tool);
+    if (is_command(name)) {
+        // run_shell and run_command share their rules; a background job or terminal keeps its own.
+        const bool foreground = name == "run_shell" || name == "run_command";
+        std::vector<const Rule*> mine;
+        for (const Rule& rule : rules_) {
+            if (rule.prefix.empty()) continue;
+            if (rule.tool == name || (foreground && (rule.tool == "run_shell" || rule.tool == "run_command"))) mine.push_back(&rule);
+        }
+        const auto parts = command_parts(subject);
+        // $( or a backtick: no allow rule can answer for what it runs.
+        if (!parts) return std::nullopt;
+        for (const auto& part : *parts) {
+            for (const Rule* rule : mine) {
+                if (!rule->allow && part_matches(rule->prefix, part)) return false;
+            }
+        }
+        if (parts->empty()) return std::nullopt;
+        for (const auto& part : *parts) {
+            if (std::none_of(mine.begin(), mine.end(), [&](const Rule* rule) { return rule->allow && part_matches(rule->prefix, part); })) return std::nullopt;
+        }
+        return true;
+    }
+    const auto applies = [&](const Rule& rule) { return rule.tool == name && !rule.prefix.empty() && starts_with(subject, rule.prefix); };
+    if (std::any_of(rules_.begin(), rules_.end(), [&](const Rule& rule) { return !rule.allow && applies(rule); })) return false;
+    if (std::any_of(rules_.begin(), rules_.end(), [&](const Rule& rule) { return rule.allow && applies(rule); })) return true;
+    return std::nullopt;
+}
+
+bool ApprovalRules::allows(const std::string& tool, const std::string& subject) const {
+    const std::optional<bool> decided = decide(tool, subject);
+    return decided && *decided;
+}
+
+void ApprovalRules::add(const std::string& given, const std::string& prefix, bool allow) {
     const std::string tool = canonical_tool(given);
     const std::string trimmed = trim(prefix);
     if (trimmed.empty() || trimmed.size() > 400) throw Error("A rule needs 1–400 characters to match.");
     rules_.erase(std::remove_if(rules_.begin(), rules_.end(), [&](const Rule& rule) { return rule.tool == tool && rule.prefix == trimmed; }), rules_.end());
-    rules_.push_back({tool, trimmed});
+    rules_.push_back({tool, trimmed, allow});
     persist();
 }
 
@@ -77,19 +233,59 @@ void ApprovalRules::remove(size_t index) {
 
 void ApprovalRules::persist() const {
     json saved = json::array();
-    for (const Rule& rule : rules_) saved.push_back({{"tool", rule.tool}, {"prefix", rule.prefix}});
+    for (const Rule& rule : rules_) {
+        json item = {{"tool", rule.tool}, {"prefix", rule.prefix}};
+        if (!rule.allow) item["allow"] = false;
+        saved.push_back(std::move(item));
+    }
     write_file_atomic(file_, saved.dump(1));
 }
 
 std::string ApprovalRules::suggestion(const std::string& tool, const std::string& subject) {
-    if (tool == "run_shell") {
-        std::vector<std::string> words = split(subject, ' ', false);
-        if (words.size() > 2) words.resize(2);
-        return join(words, " ");
+    if (is_command(tool)) {
+        // The first part that is not a cd: its program, and its first argument when that is not an option.
+        const auto parts = command_parts(subject);
+        const std::vector<std::vector<std::string>> found = parts ? *parts : std::vector<std::vector<std::string>>{command_words(subject)};
+        for (const std::vector<std::string>& part : found) {
+            if (part.empty() || changes_directory(part)) continue;
+            const std::string program = program_name(part[0]);
+            if (part.size() < 2 || starts_with(part[1], "-") || part[1].empty()) return program;
+            const bool spaced = part[1].find_first_of(" \t") != std::string::npos;
+            return program + " " + (spaced ? "\"" + part[1] + "\"" : part[1]);
+        }
+        return trim(subject);
     }
     const size_t slash = subject.rfind('/');
     return slash == std::string::npos ? subject : subject.substr(0, slash + 1);
 }
+
+// ---- the ask for a command -------------------------------------------------------------------------------------
+
+namespace command_ask {
+
+std::string where(const std::string& shell, const std::string& root, const std::string& folder) {
+    std::string relative = folder;
+    if (!folder.empty() && folder[0] == '/') {
+        std::error_code ignored;
+        relative = fs::path(folder).lexically_relative(fs::path(root)).generic_string();
+    }
+    while (starts_with(relative, "./")) relative = relative.substr(2);
+    while (relative.size() > 1 && relative.back() == '/') relative.pop_back();
+    if (relative.empty() || relative == ".") relative = "the project";
+    return (shell.empty() ? std::string("in ") : program_name(shell) + " · in ") + relative;
+}
+
+std::string line(const std::string& program, const std::vector<std::string>& arguments) {
+    const auto shown = [](const std::string& word) {
+        if (!word.empty() && word.find_first_of(" \t\n\"'\\$`;&|<>()*?[]{}#~!") == std::string::npos) return word;
+        return shell::quote(word);
+    };
+    std::string text = shown(program);
+    for (const std::string& argument : arguments) text += " " + shown(argument);
+    return text;
+}
+
+}  // namespace command_ask
 
 // ---- agent -----------------------------------------------------------------------------------------------------
 
@@ -700,7 +896,7 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
     }
     if (call.name == "start_job" || call.name == "run_workflow" || call.name == "run_command" || call.name == "start_terminal") {
         if (read_only) throw Error(access_tools::kPlanCommands);
-        std::string command, title, subject;
+        std::string command, title, subject, where;
         const bool background = call.name == "start_job" || call.name == "start_terminal";
         // run_command's outside_sandbox and reason come together or not at all (step_out).
         const bool stepping_out = call.name == "run_command" && step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
@@ -731,8 +927,10 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             std::string exact = shell::quote(program);
             for (const std::string& argument : given) exact += " " + shell::quote(argument);
             command = (directory.empty() || directory == "." ? "" : "cd -- " + shell::quote(directory) + " && ") + "exec " + exact;
-            title = "Run " + program + " with " + std::to_string(given.size()) + (given.size() == 1 ? " exact argument" : " exact arguments");
+            // small-model-harness.md §4: the program and its arguments as the model gave them, not the exec line.
+            title = command_ask::line(program, given);
             subject = exact;
+            where = command_ask::where("", workspace.root(), directory);
         } else {
             command = text("command").value_or("");
             if (command.empty()) throw Error(call.name + " needs a command.");
@@ -740,15 +938,23 @@ std::optional<std::pair<std::string, std::string>> Agent::perform_extra(const To
             subject = command;
         }
         if (stepping_out) {
-            if (!allowed({call.name, std::string(step_out::kTitle) + " " + subject, step_out::detail(text("reason").value_or(""), workspace.root(), background ? 1800 : command_seconds(arguments)), subject}, session)) {
+            // run_command: the program and its arguments as the title, where it runs under it (small-model-harness.md §4).
+            ApprovalRequest request{call.name, title, where + "\n\n" + step_out::detail(text("reason").value_or(""), workspace.root(), background ? 1800 : command_seconds(arguments)), subject};
+            request.heading = step_out::kTitle;
+            if (!allowed(request, session)) {
                 return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
             }
             stepped_out_ = true;
         } else if (!sandboxed) {
-            // The approval shows the real time limit (docs/design/agent-loop.md §11).
-            const std::string detail = (call.name == "run_command" ? command + "\n" : std::string()) + "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed." +
-                                       (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: " + step_out::seconds_words(command_seconds(arguments)) + ".");
-            if (!allowed({call.name, title, detail, subject}, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
+            ApprovalRequest request{call.name, title, where, subject};
+            if (call.name == "run_command") {
+                request.heading = command_ask::kHeading;
+            } else {
+                // The approval shows the real time limit (docs/design/agent-loop.md §11).
+                request.detail = "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed." +
+                                 (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: " + step_out::seconds_words(command_seconds(arguments)) + ".");
+            }
+            if (!allowed(request, session)) return Outcome{"denied", "The user declined. Do not retry it; ask what they want instead."};
         }
         if (background) {
             const std::string id = jobs_.start(command, workspace, sandboxed, call.name == "start_terminal");
@@ -1358,6 +1564,10 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
                 emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
                 const std::string compacting = begin_check("Compacting the conversation");
+                // What the last accepted prompt held, and how much of it was not the messages (the tools, the template),
+                // so the size after is the messages left plus that.
+                const int tokens_before = session.prompt_tokens;
+                const int overhead = std::max(0, tokens_before - compaction::estimate_tokens(session.messages));
                 // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
                 // summary; if that fails too, the newest steps that fit are kept and the run goes on.
                 bool compacted = false;
@@ -1375,14 +1585,15 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                         kept_newest = compaction::keep_newest(session, window, 6);
                     }
                 }
-                end_check(&session, compacting, kept_newest ? "Kept the newest steps" : "Compacted the conversation", "completed");
+                // small-model-harness.md §6: one muted line in the thread where it happened, "Context compacted ·
+                // 26K → 14K", not a "Mason caught" entry.
+                const int tokens_after = kept_newest || compacted ? compaction::estimate_tokens(session.messages) + overhead : 0;
+                end_check(&session, compacting, compaction::line(tokens_before, tokens_after), kNoteState);
                 if (kept_newest) {
-                    note(session, "compaction", "Summarizing failed twice, so the oldest steps were archived and the newest kept.");
                     store_.save(session);
                     unchanged_reads.clear();
                 } else if (compacted) {
                     session.turns.back().compactions++;
-                    note(session, "compaction", "The conversation was summarized to make room.");
                     store_.save(session);
                     // The summary drops file contents, so reading a file again is now needed, not a loop.
                     unchanged_reads.clear();
@@ -1557,7 +1768,8 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                     break;
                 }
                 const auto started = std::chrono::steady_clock::now();
-                std::string result = perform(call, *workspace, session, cancel);
+                // small-model-harness.md §2: the model's copy is sized to its window; the activity keeps what it kept.
+                std::string result = result_budget::fit(call.name, perform(call, *workspace, session, cancel), window_);
                 if (!hook_context_.empty()) result += "\n[From the PreToolUse hook:] " + hook_context_;
                 if (!hooks_.empty() && !hook_denied_) {
                     const json given = json::parse(call.arguments, nullptr, false);
@@ -1890,7 +2102,7 @@ std::string Agent::perform_web(const ToolCall& call, const json& arguments, Sess
     activity.subject = subject;
     try {
         emit_({AgentEvent::Kind::Status, call.name == "web_search" ? "Searching the web" : "Reading " + subject, {}});
-        const web::Access::Result found = call.name == "web_search" ? web_->search(query, cancel) : web_->fetch(url, offset, cancel);
+        const web::Access::Result found = call.name == "web_search" ? web_->search(query, cancel) : web_->fetch(url, offset, cancel, result_budget::characters(window_) - 500);
         activity.subject = (call.name == "web_search" ? subject + " · " + std::to_string(std::max(0, found.results)) + (found.results == 1 ? " result" : " results") : found.host) + " · allowed · " + byte_text(static_cast<int64_t>(found.bytes));
         state = "completed";
         return found.text;
@@ -1920,8 +2132,9 @@ bool Agent::model_reads_images() {
 }
 
 bool Agent::allowed(const ApprovalRequest& request, Session& session) {
+    // A deny rule refuses without asking, before a hook's allow; an allow rule answers yes (small-model-harness.md §3).
+    if (const std::optional<bool> ruled = ApprovalRules(store_.home(), session.workspace).decide(request.tool, request.subject)) return *ruled;
     if (hook_allows_ && request.choices.empty()) return true;
-    if (ApprovalRules(store_.home(), session.workspace).allows(request.tool, request.subject)) return true;
     if (!hooks_.empty()) hooks::run(hooks_, "Notification", "", {{"message", "Mason needs your permission: " + request.title}}, session.workspace, session.id);
     // Within one run an answer for a command or host is remembered (agent-loop.md §12): a refusal always, an approval
     // when nobody is watching, so a retry is not asked about again.
@@ -2400,8 +2613,9 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             size_t shown_to = first - 1;
             for (size_t i = first - 1; i < last; i++) {
                 std::string line = std::to_string(i + 1) + "\t" + (lines[i].size() > 4000 ? utf8_prefix(lines[i], 4000) : lines[i]) + (i + 1 < last ? "\n" : "");
-                // Whole lines only, so the model can go on from the next one with offset.
-                if (numbered.size() + line.size() > 60000 && i + 1 > first) break;
+                // Whole lines only, so the model can go on from the next one with offset; as many as fit the model's
+                // share of its window (small-model-harness.md §2).
+                if (numbered.size() + line.size() > result_budget::characters(window_) - 300 && i + 1 > first) break;
                 numbered += line;
                 shown_to = i + 1;
             }
@@ -2521,7 +2735,10 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 turn.changes.push_back({*path, before, after});
             }
             seen_[key] = after;
-            return finish("completed", edits::result(before ? "Edited" : "Created", *path, before, after, loose));
+            const std::string said = edits::result(before ? "Edited" : "Created", *path, before, after, loose);
+            // small-model-harness.md §2: a write answers with one line, "Created path (+24 −0)."; no file text comes
+            // back. An edit shows the changed lines with three around each change.
+            return finish("completed", call.name == "write_file" ? said.substr(0, said.find('\n')) : said);
         }
         if (call.name == "update_plan") {
             // docs/design/harness-parity.md §10: the model's plan, kept on the session and shown live.
@@ -2617,7 +2834,12 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
                 }
                 if (item.after) seen_[seen_key(workspace, item.path)] = *item.after;
                 else seen_.erase(seen_key(workspace, item.path));
-                report += item.after ? edits::result(item.before ? "Edited" : "Created", item.path, item.before, *item.after, false) + "\n" : "Deleted " + item.path + "\n";
+                if (!item.after) report += "Deleted " + item.path + "\n";
+                else if (!item.before) {
+                    const std::string created = edits::result("Created", item.path, std::nullopt, *item.after, false);
+                    report += created.substr(0, created.find('\n')) + "\n";  // one line, as write_file (§2)
+                }
+                else report += edits::result("Edited", item.path, item.before, *item.after, false) + "\n";
             }
             return finish("completed", trim(report));
         }
@@ -2638,14 +2860,20 @@ std::string Agent::perform(const ToolCall& call, const Workspace& workspace, Ses
             // command outside the sandbox, the way a reviewed command runs.
             const bool outside = step_out::asked(arguments) && step_out::wanted(arguments, session.permission);
             const bool sandboxed = session.permission == Permission::Auto && !outside;
+            // small-model-harness.md §4: the ask's title is the script as the model wrote it, with the shell and the
+            // folder on one small line under it.
+            const std::string where = command_ask::where(shell::path(), workspace.root(), in_folder.empty() ? "." : in_folder);
             if (outside) {
-                if (!allowed({call.name, std::string(step_out::kTitle) + " " + *command, step_out::detail(text("reason").value_or(""), workspace.root(), command_seconds(arguments)), *command}, session)) {
+                ApprovalRequest request{call.name, *command, where + "\n\n" + step_out::detail(text("reason").value_or(""), workspace.root(), command_seconds(arguments)), *command};
+                request.heading = step_out::kTitle;
+                if (!allowed(request, session)) {
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
                 activity.subject = step_out::receipt(activity.subject);
             } else if (!sandboxed) {
-                const std::string detail = "Runs in " + workspace.root() + " with your account and environment. It is not sandboxed. Limit: " + step_out::seconds_words(command_seconds(arguments)) + ".";
-                if (!allowed({call.name, *command, detail, *command}, session)) {
+                ApprovalRequest request{call.name, *command, where, *command};
+                request.heading = command_ask::kHeading;
+                if (!allowed(request, session)) {
                     return finish("denied", "The user declined this command. Do not retry it; ask what they want instead.");
                 }
             }
@@ -2871,7 +3099,8 @@ std::vector<std::string> RunProgress::strip() const {
         std::snprintf(speed, sizeof speed, "%.1f tok/s", tokens_per_second);
         parts.push_back(speed);
     }
-    if (prompt_tokens > 0) parts.push_back(records::thousands(prompt_tokens) + (window > 0 ? " / " + context_label(window) : ""));
+    // small-model-harness.md §6: the reading never goes above the window.
+    if (prompt_tokens > 0) parts.push_back(records::thousands(window > 0 ? std::min(prompt_tokens, window) : prompt_tokens) + (window > 0 ? " / " + context_label(window) : ""));
     return parts;
 }
 

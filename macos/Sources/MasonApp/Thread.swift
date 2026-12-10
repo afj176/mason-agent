@@ -562,7 +562,7 @@ struct ThreadComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if holding { HoldLine() }
+            if holding { HoldLine() } else if case let gate = model.composerGate, gate.blocksSend { GateLine(gate: gate) }
             if asking, let ask = session.ask {
                 AskPanel(session: session, ask: ask).id(model.askKey(session))
             }
@@ -614,7 +614,7 @@ struct ThreadComposer: View {
                 .onKeyPress(keys: [.tab, KeyEquivalent("\u{19}")], phases: .down) { shiftTab($0) }
                 .popover(isPresented: $pickingRewind, arrowEdge: .top) { RewindPicker(session: session, shown: $pickingRewind).environmentObject(model) }
             if let comments = session.comments, !comments.isEmpty { CommentsPill(comments: comments) }
-            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend) }
+            if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
@@ -674,7 +674,7 @@ struct ThreadComposer: View {
                 Text(LiveStrip.contextCount(session) == "none yet" ? "" : LiveStrip.contextCount(session))
                     .font(.system(size: 11)).foregroundStyle(Brand.muted).monospacedDigit()
                     .help("Context used of the model's window")
-                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend) }
+                if model.runningHere { RunningButtons() } else { SquareButton(icon: "arrow.up", help: "Send (⌘↩)", accent: true) { model.send() }.disabled(nothingToSend || model.composerGate.blocksSend) }
             }
             .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
         }
@@ -696,6 +696,30 @@ struct HoldLine: View {
             }
             .buttonStyle(ShellButtonStyle())
             .help("Keep the message in the box and stop loading the model")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.seam, lineWidth: 1))
+    }
+}
+
+/// "No model is running." with Load <model> and Open Models, or "Choose a model to start." with Open Models, in the
+/// hold line's box above the composer while no model can answer (small-model-harness.md §7). Send is disabled meanwhile.
+struct GateLine: View {
+    @EnvironmentObject var model: AppModel
+    let gate: ComposerGate
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(gate.line ?? "").font(.system(size: Size.ui)).foregroundStyle(Brand.muted).lineLimit(1)
+            Spacer(minLength: 6)
+            if case .stopped(let name, _) = gate {
+                Button(ComposerGate.load(name)) { model.loadGatedModel() }
+                    .buttonStyle(ShellButtonStyle(primary: true))
+                    .disabled(model.modelBusy != nil)
+            }
+            Button(ComposerGate.openModels) { model.pane = .models }
+                .buttonStyle(ShellButtonStyle())
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))

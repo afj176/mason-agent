@@ -45,9 +45,6 @@ internal sealed partial class Interactive
           --resume continues the latest one.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]
           Lists the theme families, or chooses one (or light, dark or system) for the CLI and Mason Agent.
-        mason sandbox-setup [status]
-          The one-time administrator setup for Auto: every program reaches the internet through Mason, and
-          Git works in projects under your user folder. status shows what is in place.
         mason --run-due
           Starts every scheduled request that is due as a background task, then exits (for Task Scheduler).
         """;
@@ -72,7 +69,7 @@ internal sealed partial class Interactive
 
         var scope = new CodeWorkspace(values.GetValueOrDefault("workspace") ?? Environment.CurrentDirectory);
         string host = Path.GetFullPath(DataHome());
-        if (CodeSandbox.ContainsHost(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
+        if (CodePaths.Contains(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
         using var store = Open(host, scope.Root);
         // harness-speed §9: the session index lists them; only the session that is opened is read.
         var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -458,6 +455,7 @@ internal sealed partial class Interactive
     }
     static void Show(CodeSession owner, CodeActivity activity)
     {
+        if (activity.Tool == "context_compaction") { if (CodeCompactionLine.For(activity) is { } compacted) Term.Line(Term.Paint(Term.Dim, "  ── " + compacted + " ──")); return; }
         if (activity.Tool == "delegate_task") { ShowHeadline(activity); ShowHelper(owner, activity); return; }
         ShowHeadline(activity);
         bool command = activity.Tool is "run_command" or "run_shell" or "run_workflow";
@@ -574,7 +572,7 @@ internal sealed partial class Interactive
         if (detail.Length > 40) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - 40} more lines"));
         if (request.Jpeg != null) Term.Line(bar + Term.Paint(Term.Dim, "A screenshot is attached to this request; it can be viewed in the desktop app."));
         if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return choices.Length >= 2 ? CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length) : false; }
-        // A question with named choices (the sandbox question): the same choices as the app, numbered; Esc keeps the last.
+        // A question with named choices: the same choices as the app, numbered; Esc keeps the last.
         if (choices.Length >= 2)
         {
             var keys = string.Concat(Enumerable.Range(1, Math.Min(9, choices.Length)).Select(n => (char)('0' + n))) + "\x1b";
@@ -743,7 +741,6 @@ internal sealed partial class Interactive
             case "/access": Access(rest); return true;
             case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
-            case "/sandbox": Lines(CodeSandboxRoots.Command(rest, host, scope.Root)); return true;
             case "/mcp": await Mcp(rest); return true;
             case "/remote": Lines(RemoteModelServers.Command(rest, host)); return true; // docs/design/harness-parity.md §15
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
@@ -979,7 +976,7 @@ internal sealed partial class Interactive
 
     void Rules(string rest)
     {
-        var rules = CodeApprovalRules.Load(host, scope.Root).Where(r => !CodeApprovalRules.IsSandboxChoice(r)).ToList();
+        var rules = CodeApprovalRules.Load(host, scope.Root).ToList();
         if (rest.StartsWith("revoke", StringComparison.OrdinalIgnoreCase))
         {
             if (!int.TryParse(rest[6..].Trim(), out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");
@@ -989,7 +986,7 @@ internal sealed partial class Interactive
         if (rules.Count == 0) { Term.Line(Term.Paint(Term.Dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")); return; }
         Term.Line();
         for (int i = 0; i < rules.Count; i++) Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(rules[i].Allow ? Term.Paint(Term.Green, "allow") : Term.Paint(Term.Red, "deny "))}  {rules[i].Tool.Replace('_', ' ')}  {Term.Paint(Term.Cyan, rules[i].Subject.Length == 0 ? "(any)" : rules[i].Subject)}");
-        Term.Line(Term.Paint(Term.Dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app and never widen the sandbox."));
+        Term.Line(Term.Paint(Term.Dim, "  Remove one with /rules revoke NUMBER. Rules are shared with the desktop app."));
     }
 
     void Agent(string rest)

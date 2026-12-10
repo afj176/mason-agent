@@ -133,8 +133,11 @@ struct TurnNote {
     std::string kind, text;
     size_t at = 0;
     int seconds = 0;
-    std::string state = "";  ///< For a check: "completed" or "failed".
+    std::string state = "";  ///< For a check: "completed", "failed" or kNoteState.
 };
+/// A check whose end is a muted line with no mark or time, such as "Context compacted · 26K → 14K"
+/// (small-model-harness.md §6).
+inline constexpr const char* kNoteState = "note";
 
 struct Turn {
     std::string id = new_id();

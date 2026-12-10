@@ -10,7 +10,7 @@ static class HtmlModelEvaluation
         var session=store.Sessions.Single();var profile=JsonSerializer.Deserialize<AiEndpointProfile[]>(File.ReadAllText(Path.Combine(store.Root,"ai-connections.json")))!.Single();
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(15));
         await new CodeEngine(store,new CodeLocalModel(profile,"","off",Console.WriteLine),(_,_)=>throw new Exception("Unexpected review"),()=>Console.WriteLine("STATE "+session.Detail)).Run(session,File.ReadAllText(requestPath),deadline.Token);
-        var syntax=await CodeCommand.Run(CodeCommand.ResolveExecutable("node.exe",session.Workspace),["--check","js/main.js"],session.Workspace,default,session.Workspace);
+        var syntax=await CodeCommand.Run(CodeCommand.ResolveExecutable("node.exe",session.Workspace),["--check","js/main.js"],session.Workspace,default);
         bool files=new[]{"index.html","css/style.css","js/main.js","README.md"}.All(p=>File.Exists(Path.Combine(session.Workspace,p))&&new FileInfo(Path.Combine(session.Workspace,p)).Length>50);
         bool checkedSyntax=session.Activities.Any(a=>a.Tool=="run_shell"&&a.State=="Completed"&&a.Arguments.Contains("node --check js/main.js",StringComparison.Ordinal));
         bool preserved=File.ReadAllText(Path.Combine(session.Workspace,"unrelated.txt"))=="Preserve this exact user content.\n";
@@ -36,9 +36,9 @@ static class HtmlModelEvaluation
         void Changed(){foreach(var turn in session.Turns.Skip(seen))if(turn.Role=="assistant"&&turn.Text.Length>0)Console.WriteLine("AGENT "+turn.Text);seen=session.Turns.Count;if(detail!=session.Detail){detail=session.Detail;Console.WriteLine("STATE "+detail);}}
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(20));
         using(var client=new LocalAiClient()){var server=await client.ChatServer(profile,"",deadline.Token);File.WriteAllText(Path.Combine(root,"server-identity.json"),JsonSerializer.Serialize(server,new JsonSerializerOptions{WriteIndented=true}));}
-        await new CodeEngine(store,new CodeLocalModel(profile,"",reasoning,b=>Console.WriteLine("BUDGET "+b)),(_,_)=>throw new Exception("Offline Auto unexpectedly requested approval"),Changed).Run(session,request,deadline.Token);
+        await new CodeEngine(store,new CodeLocalModel(profile,"",reasoning,b=>Console.WriteLine("BUDGET "+b)),(_,_)=>Task.FromResult(false),Changed).Run(session,request,deadline.Token);
         var node=CodeCommand.ResolveExecutable("node.exe",workspace);
-        var syntax=await CodeCommand.Run(node,["--check","js/main.js"],workspace,default,workspace);
+        var syntax=await CodeCommand.Run(node,["--check","js/main.js"],workspace,default);
         bool files=new[]{"index.html","css/style.css","js/main.js","README.md"}.All(p=>File.Exists(Path.Combine(workspace,p))&&new FileInfo(Path.Combine(workspace,p)).Length>50);
         bool agentChecked=session.Activities.Any(a=>a.Tool=="run_shell"&&a.State=="Completed"&&a.Arguments.Contains("node --check js/main.js",StringComparison.Ordinal));
         bool preserved=File.ReadAllText(Path.Combine(workspace,"unrelated.txt"))=="Preserve this exact user content.\n";

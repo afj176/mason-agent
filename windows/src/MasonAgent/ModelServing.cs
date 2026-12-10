@@ -32,6 +32,9 @@ public sealed class ModelServing : IDisposable
     /// <summary>Raised (on any thread) when a start begins, changes stage or ends.</summary>
     public event Action? StateChanged;
     /// <summary>Stops the start in progress at once: its server is stopped and Start throws OperationCanceledException.</summary>
+    /// <summary>The saved connection id of a library model: the same file always gets the same id, so a stopped model's
+    /// connection still names its file (small-model-harness.md §7: "Load Qwen4" from the composer).</summary>
+    public static Guid ProfileId(LocalModel model) => new(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(model.Task + "\n" + Path.GetFullPath(model.Path).ToUpperInvariant()+(model.AdapterPath==null?"":"\n"+Path.GetFullPath(model.AdapterPath).ToUpperInvariant())))[..16]);
     public void CancelStarting() { try { startCancel?.Cancel(); } catch (ObjectDisposedException) { } }
     void Stage(LocalModel model, ModelStartupPhase phase, int? percent) { starting = new(model, phase, percent); StateChanged?.Invoke(); }
 
@@ -178,7 +181,7 @@ public sealed class ModelServing : IDisposable
         double? usedBefore = model.Task == "Chat" ? before.Used : null;
         string recordKey = Mason.Code.ModelRecords.Key(model.Path, "", ""); int recordContext = options.ContextTokens;
         IModelHost owner = embed ? EmbeddedLlamaServer.Start(runtime, argv, log, cudaLibraries) : OwnedModelProcess.Start(runtime, argv, log,cudaLibraries);
-        var profileId = new Guid(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(model.Task + "\n" + Path.GetFullPath(model.Path).ToUpperInvariant()+(model.AdapterPath==null?"":"\n"+Path.GetFullPath(model.AdapterPath).ToUpperInvariant())))[..16]);
+        var profileId = ProfileId(model);
         var capability = model.Task switch { "Embeddings" => AiCapability.Embeddings, "Reranking" => AiCapability.Reranking, _ => AiCapability.Chat };
         var profile = new AiEndpointProfile { Id = profileId, Name = model.Name, ManagedCapability = capability, Endpoint = $"http://127.0.0.1:{port}/", Model = alias, PlanningOnlyThinking = capability == AiCapability.Chat && options?.Mode == ThinkingMode.Planning };
         var current = ModelStartupPhase.Loading;

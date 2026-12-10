@@ -125,6 +125,8 @@ public sealed partial class MainWindow
         // The reply block Preview draws now; a block says "Showing in Preview" only while the panel is open on it.
         string? previewDrawn = null;
         Button libraryToggle = null!, previewToggle = null!, newChat = null!, attach = null!, send = null!, stop = null!;
+        // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
+        var (chatModelLine, showChatGate) = ModelGateLine();
         Grid libraryPanel = null!, previewPanel = null!;
         chatPreviewShowing = () => previewPanel?.Visibility == Visibility.Visible ? previewDrawn : null;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
@@ -499,7 +501,9 @@ public sealed partial class MainWindow
         {
             var profile = SelectedChatProfile(profiles);
             var owned = modelServing.Running.FirstOrDefault(s => s.Profile.Id == profile?.Id);
-            modelState.Text = profile == null ? "Choose a model to begin" : owned != null ? owned.Owner.IsRunning ? "● Running locally" : "Model stopped · start it in Models" : "Local connection · checked when you send";
+            var (gate, gateModel) = ModelGateFor(profile);
+            modelState.Text = profile == null ? "Choose a model to begin" : owned?.Owner.IsRunning == true ? "● Running locally" : gate == CodeModelGate.Stopped ? "Model stopped · load it to send" : "Local connection · checked when you send";
+            showChatGate(gate, gateModel); if (send != null) send.IsEnabled = CodeModelGates.CanSend(gate);
             if (profile != null) ToolTipService.SetToolTip(profiles, profile.Model + "\n" + profile.Endpoint);
         }
         refreshNativeChatProfiles = () =>
@@ -667,6 +671,7 @@ public sealed partial class MainWindow
         {
             if (busy || aiOperation != null) { state.Text = "Finish or cancel the active AI request first."; return; }
             if (SelectedChatProfile(profiles) is not AiEndpointProfile profile) { state.Text = "Choose a saved chat model, or start one from Models & endpoints."; return; }
+            if (ModelGateFor(profile) is { Gate: CodeModelGate.Stopped } stopped) { showChatGate(stopped.Gate, stopped.Model); send.IsEnabled = false; return; }
             var input = retryInput ?? message.Text.Trim(); if (string.IsNullOrWhiteSpace(input)) return;
             var attached = conversation.DraftAttachments.ToList(); int before = replaceAt ?? (editing.HasValue ? conversation.Turns.FindIndex(t => t.Id == editing) : conversation.Turns.Count);
             AiMessage[] request; string content, key;
@@ -882,7 +887,9 @@ public sealed partial class MainWindow
         attachmentHint.Style = Token("MasonCaptionTertiary"); attachmentHint.FontSize = 11;
         attachmentHint.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => attachmentHint.Visibility = attachmentHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
         centerBody.Children.Add(welcomeArt); centerBody.Children.Add(transcriptScroll);
-        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(composer); compose.Children.Add(state);
+        var compose = new StackPanel { Spacing = 6, MaxWidth = 720, Margin = new Thickness(24, 0, 24, 16) }; compose.Children.Add(attachmentHint); compose.Children.Add(chatModelLine); compose.Children.Add(composer);
+        modelServing.StateChanged += () => DispatcherQueue.TryEnqueue(ProfileState);
+        ModelLibraryChanged += () => DispatcherQueue.TryEnqueue(ProfileState); compose.Children.Add(state);
         Grid.SetRow(compose, 1); centerBody.Children.Add(compose);
         var more = new Button { Content = new FontIcon { Glyph = "\uE712", FontSize = 14 }, Style = Token("MasonIconSquare") }; var menu = Fluent.Acrylic(new MenuFlyout()); more.Flyout = menu;
         void Menu(string text, RoutedEventHandler action) { var item = new MenuFlyoutItem { Text = text }; item.Click += action; menu.Items.Add(item); }

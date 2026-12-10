@@ -54,7 +54,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         var job=new Job(CancellationTokenSource.CreateLinkedTokenSource(lifetime),key);
         unverified.TryAdd(key,"Outcome pending");
         string id=Guid.NewGuid().ToString("N");
-        job.Task=CodeCommand.Run(resolved,arguments,working,job.Stop.Token,scope.Root,timeout:TimeSpan.FromMinutes(30),observeLog:tail=>Volatile.Write(ref job.Tail,tail));
+        job.Task=CodeCommand.Run(resolved,arguments,working,job.Stop.Token,timeout:TimeSpan.FromMinutes(30),observeLog:tail=>Volatile.Write(ref job.Tail,tail));
         jobs.Add(id,job);
         return id;
     }
@@ -109,7 +109,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     public Task<CodeCommandResult> Workflow(string name,CancellationToken ct)
     {
         if(!Workflows.Workflows.TryGetValue(name,out var flow))throw new ArgumentException("Unknown project workflow.");
-        return CodeCommand.Run(CodeCommand.ResolveExecutable(flow.Executable,scope.Root),flow.Arguments,scope.Resolve(flow.Directory,true),ct,scope.Root);
+        return CodeCommand.Run(CodeCommand.ResolveExecutable(flow.Executable,scope.Root),flow.Arguments,scope.Resolve(flow.Directory,true),ct);
     }
     public async ValueTask DisposeAsync()
     {

@@ -70,7 +70,7 @@ extension AgentEvent {
     /// Events only the live tail shows. The others also change what the window knows: the calls, what Mason caught.
     var streamsOnly: Bool {
         switch self {
-        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan: return true
+        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan, .compacted: return true
         case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress, .steered: return false
         }
     }
@@ -130,6 +130,7 @@ struct LiveItemView: View, Equatable {
         case .thinking: ThinkingRow(item: item)
         case .text: StreamingMarkdown(text: item.text, final: !item.open).font(.system(size: Size.chat)).lineSpacing(5)
         case .tool, .check: LiveToolRow(item: item)
+        case .marker: Text(item.text).font(.system(size: 12)).foregroundStyle(Brand.muted).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

@@ -158,7 +158,7 @@ public static class CodeSchedules
             // Counting from now, as the app does, so a new schedule never fires at once for a time already past.
             var schedule = new CodeSchedule(Guid.NewGuid(), words[1], workspace, prompt, used.Id, auto, cadence, new TimeOnly(hour, minute), day) { LastRun = now };
             Save(root, [.. all, schedule]);
-            return "Scheduled " + schedule.Name + ": " + schedule.Describe().ToLowerInvariant() + ", " + (auto ? "in Auto (edits and sandboxed commands)" : "at Plan (reads and answers, changes nothing)") + ", with " + used.Model +
+            return "Scheduled " + schedule.Name + ": " + schedule.Describe().ToLowerInvariant() + ", " + (auto ? "in Auto (edits files; commands need a saved rule)" : "at Plan (reads and answers, changes nothing)") + ", with " + used.Model +
                 ". It runs while the Mason app is open, or when mason --run-due is run.";
         }
         if (verb is "on" or "off")

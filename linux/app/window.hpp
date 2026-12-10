@@ -145,6 +145,13 @@ private:
     /// The card that asks about a host or an MCP call, with Once, Always and No.
     Gtk::Widget* approval_card(const ApprovalRequest& request);
     Gtk::Label model_label_;
+    /// The held-message line while a model loads, and the no-model line with Load and Open Models
+    /// (docs/design/small-model-harness.md §7), above the message box as in a session.
+    Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8}, gate_row_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label held_text_, gate_text_;
+    Gtk::Button gate_load_, gate_models_{"Open Models"};
+    models_view::SendGate gate_;
+    void refresh_gate();
     /// The answer being written (docs/design/live-runs.md): the message sent and the live items, after the saved
     /// messages. The saved messages' widgets are kept and only new ones are added.
     std::unique_ptr<LiveView> live_view_;
@@ -238,6 +245,12 @@ private:
     /// While a model loads: `Your message will send when the model is ready.` and Cancel, over the request box.
     Gtk::Box held_row_{Gtk::Orientation::HORIZONTAL, 8};
     Gtk::Label held_text_;
+    /// No model to answer (docs/design/small-model-harness.md §7): `No model is running.` with `Load <model>` and
+    /// Open Models, or `Choose a model to start.` with Open Models, in the same box; Send is off meanwhile.
+    Gtk::Box gate_row_{Gtk::Orientation::HORIZONTAL, 8};
+    Gtk::Label gate_text_;
+    Gtk::Button gate_load_, gate_models_{"Open Models"};
+    models_view::SendGate gate_;
     /// The session header (48 px): title, "<project> · <branch>", Changes +N, Preview and ⋯.
     Gtk::Box session_header_{Gtk::Orientation::HORIZONTAL, 10};
     Gtk::Label header_title_, header_where_, header_added_;

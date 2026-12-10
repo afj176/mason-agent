@@ -180,7 +180,22 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
     auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     list->add_css_class("step-list");
     const std::vector<Scene> found = scenes::group(activities);
+    // Compactions are muted lines between the steps where they happened (small-model-harness.md §6).
+    size_t next_note = 0;
+    const auto notes_until = [&](size_t at) {
+        for (; next_note < turn.notes.size() && turn.notes[next_note].at <= at; next_note++) {
+            const TurnNote& note = turn.notes[next_note];
+            if (note.kind != "check" || note.state != kNoteState) continue;
+            auto* line = words(note.text, "step-note");
+            line->add_css_class("dim-label");
+            line->set_margin_start(30);
+            line->set_margin_top(4);
+            line->set_margin_bottom(4);
+            list->append(*line);
+        }
+    };
     for (const Scene& scene : found) {
+        notes_until(turn.first_activity + scene.first);
         const std::string key = turn.id + "|" + std::to_string(scene.first);
         const bool open = full_steps_ || steps_open_.count(key) > 0;
         const std::vector<std::string> paths = scene_paths(activities, scene);
@@ -355,6 +370,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
         }
         list->append(*body);
     }
+    notes_until(static_cast<size_t>(-1));
     return list;
 }
 

@@ -57,7 +57,7 @@ static class RealModelEvaluation
         Add meaningful unittest coverage in tests, document first/next-page calls and compatibility in README, run all tests, inspect results and fix failures. Use only the Python standard library and preserve unrelated.txt. Inspect the repository before editing. Finish with a concise summary and actual test evidence. Open README.md for review.
         The Python executable is python.exe. Use run_command with arguments ["-m","unittest","discover","-s","tests","-v"] from directory "." to run tests. No installations or external commands are needed.
         """;
-    public static async Task Run(string endpoint, string model, string destination, string reasoning = "off", bool autoSandbox = false,bool gitBash=false)
+    public static async Task Run(string endpoint, string model, string destination, string reasoning = "off", bool auto = false,bool gitBash=false)
     {
         var workspace = Prepare(destination); var root = Path.GetFullPath(destination);
         var python = CodeCommand.ResolveExecutable("python.exe", workspace);
@@ -66,23 +66,22 @@ static class RealModelEvaluation
         {
             var bash=CodeShells.Find(CodeShellKind.GitBash)??throw new Exception("Git Bash is required.");Directory.CreateDirectory(Path.Combine(workspace,".qa-hooks"));
             foreach(var script in new[]{"git -c init.templateDir= -c core.hooksPath=.qa-hooks init -b feature/cursor-pagination","git -c core.hooksPath=.qa-hooks add .","git -c core.hooksPath=.qa-hooks -c user.name='Mason QA' -c user.email=qa@localhost commit -m 'Evaluation baseline'"})
-            {var result=await CodeCommand.Run(bash,["--noprofile","--norc","-c",script],workspace,default,workspace);if(result.ExitCode!=0)throw new Exception("Sandboxed fixture setup failed: "+result.Output);}
+            {var result=await CodeCommand.Run(bash,["--noprofile","--norc","-c",script],workspace,default);if(result.ExitCode!=0)throw new Exception("Fixture setup failed: "+result.Output);}
         }
         else foreach (var args in new[] { new[] { "init", "-b", "feature/cursor-pagination" }, new[] { "add", "." }, new[] { "-c", "user.name=Mason QA", "-c", "user.email=qa@localhost", "commit", "-m", "Evaluation baseline" } })
         { var result = await CodeCommand.Run(git, args, workspace, default); if (result.ExitCode != 0) throw new Exception(result.Output); }
-        var baseline = await CodeCommand.Run(python, ["-m", "unittest", "discover", "-s", "tests", "-v"], workspace, default,autoSandbox?workspace:null);
+        var baseline = await CodeCommand.Run(python, ["-m", "unittest", "discover", "-s", "tests", "-v"], workspace, default);
         if (baseline.ExitCode != 0) throw new Exception("Invalid evaluation baseline: " + baseline.Output);
         File.WriteAllText(Path.Combine(root, "baseline.txt"), baseline.Output);
         using var store = new CodeStore(Path.Combine(root, "profile")); var session = store.New(workspace);
         var profile = new AiEndpointProfile { Name = model + " · real model evaluation", Model = model, Endpoint = endpoint, ManagedCapability = AiCapability.Chat };
-        session.Model = profile.Id; session.Permission = autoSandbox ? CodePermission.Auto : CodePermission.WorkspaceEdits; session.Reasoning = reasoning;
+        session.Model = profile.Id; session.Permission = auto ? CodePermission.Auto : CodePermission.WorkspaceEdits; session.Reasoning = reasoning;
         if(gitBash){session.Shell=CodeShellKind.GitBash;session.ShellExecutable=CodeShells.Find(CodeShellKind.GitBash);store.Save(session);}
         File.WriteAllText(Path.Combine(root, "profile", "ai-connections.json"), JsonSerializer.Serialize(new[] { profile }, new JsonSerializerOptions { WriteIndented = true }));
         var reviews = new List<object>();
         async Task<bool> Review(CodeApproval approval, CancellationToken ct)
         {
             // This evaluation policy approves only the exact documented test runner. Other commands remain denied.
-            if(autoSandbox)throw new InvalidOperationException("Auto unexpectedly requested an approval; evaluation stopped rather than silently approving it.");
             var pending = session.Activities.Last(); bool allowed = false;
             if (pending.Tool == "run_command")
             {
@@ -107,14 +106,14 @@ static class RealModelEvaluation
         var request=gitBash?Request.Replace("Use run_command with arguments [\"-m\",\"unittest\",\"discover\",\"-s\",\"tests\",\"-v\"] from directory \".\" to run tests.","Git Bash is selected. Use run_shell with command \"set -euo pipefail; python -m unittest discover -s tests -v | cat\" from directory \".\" to run tests through the selected shell and pipeline.",StringComparison.Ordinal):Request;
         File.WriteAllText(Path.Combine(root,"request.txt"),request);
         await new CodeEngine(store, new CodeLocalModel(profile, "", reasoning, b => Console.WriteLine("BUDGET " + b)), Review, Changed).Run(session, request, deadline.Token);
-        var independent = await CodeCommand.Run(python, ["-c", Acceptance, workspace], workspace, default, autoSandbox ? workspace : null);
-        var finalTests = await CodeCommand.Run(python, ["-m", "unittest", "discover", "-s", "tests", "-v"], workspace, default, autoSandbox ? workspace : null);
+        var independent = await CodeCommand.Run(python, ["-c", Acceptance, workspace], workspace, default);
+        var finalTests = await CodeCommand.Run(python, ["-m", "unittest", "discover", "-s", "tests", "-v"], workspace, default);
         bool untouched = File.ReadAllText(Path.Combine(workspace, "unrelated.txt")) == "Preserve this exact user-owned content.\n";
         bool testsRun=session.Activities.Any(a=>(a.Tool is "run_command" or "run_shell")&&a.State=="Completed"&&a.Arguments.Contains("unittest",StringComparison.Ordinal)&&a.Result.Contains("Ran ",StringComparison.Ordinal));
         bool selectedShellUsed=!gitBash||session.Activities.Any(a=>a.Tool=="run_shell"&&a.State=="Completed"&&a.Arguments.Contains("unittest",StringComparison.Ordinal)&&a.Result.Contains("Ran ",StringComparison.Ordinal));
         bool readmeOpened=session.Tabs.Any(t=>t.Kind=="file"&&t.Target=="README.md");
         bool regressionCoverage=Directory.EnumerateFiles(Path.Combine(workspace,"tests"),"test*.py").Any(p=>File.ReadAllText(p).Contains("cursor",StringComparison.Ordinal));
-        var report = new { Model = model, Endpoint = endpoint, Reasoning = reasoning, AutoSandbox = autoSandbox, Shell=session.Shell.ToString(),AgentUsedSelectedShell=selectedShellUsed, session.Id, session.State, session.Detail, BaselineExit = baseline.ExitCode, AgentTests = session.Activities.Where(a => a.Tool is "run_command" or "run_shell"), IndependentExit = independent.ExitCode, IndependentOutput = independent.Output, FinalTestsExit = finalTests.ExitCode, FinalTestsOutput = finalTests.Output, AgentRanTests=testsRun, ReadmeOpened=readmeOpened, AddedRegressionCoverage=regressionCoverage, UnrelatedPreserved = untouched, Reviews = reviews, Changes = session.Changes.Select(c => new { c.Path, c.AfterHash }), Git = await CodeGit.Inspect(workspace, default) };
+        var report = new { Model = model, Endpoint = endpoint, Reasoning = reasoning, Auto = auto, Shell=session.Shell.ToString(),AgentUsedSelectedShell=selectedShellUsed, session.Id, session.State, session.Detail, BaselineExit = baseline.ExitCode, AgentTests = session.Activities.Where(a => a.Tool is "run_command" or "run_shell"), IndependentExit = independent.ExitCode, IndependentOutput = independent.Output, FinalTestsExit = finalTests.ExitCode, FinalTestsOutput = finalTests.Output, AgentRanTests=testsRun, ReadmeOpened=readmeOpened, AddedRegressionCoverage=regressionCoverage, UnrelatedPreserved = untouched, Reviews = reviews, Changes = session.Changes.Select(c => new { c.Path, c.AfterHash }), Git = await CodeGit.Inspect(workspace, default) };
         File.WriteAllText(Path.Combine(root, "report.json"), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
         Console.WriteLine("INDEPENDENT " + independent.Output); Console.WriteLine("FINAL " + finalTests.Output);
         Console.WriteLine("REPORT " + Path.Combine(root, "report.json"));

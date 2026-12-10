@@ -595,7 +595,7 @@ final class CLI {
         if let ended = session.ending, style != nil, ended.code != "done", ended.kept > 0 { facts.append(RunEnding.keptText(ended.kept)) }
         facts.append(seconds < 90 ? "\(Int(seconds))s" : String(format: "%.1f min", seconds / 60))
         let strip = LiveStrip.parts(session, caught: 0)
-        if !strip.isEmpty { facts += strip } else if let tokens = session.promptTokens { facts.append("\(tokens) tokens of context") }
+        if !strip.isEmpty { facts += strip } else if let tokens = LiveStrip.shownTokens(session) { facts.append("\(tokens) tokens of context") }
         if let waiting = session.pendingInput, !waiting.isEmpty { facts.append("\(waiting.count) queued, /queue runs them") }
         Term.line("  " + state + Term.paint(Term.dim, "  ·  " + facts.joined(separator: "  ·  ")))
         showAsk()
@@ -654,7 +654,17 @@ final class CLI {
         let tool = request.tool.replacingOccurrences(of: "_", with: " "), bar = Term.paint(Term.yellow, "  ▌ ")
         Term.line()
         Term.line(bar + Term.paint(Term.bold, "Review " + tool))
-        for line in request.title.split(separator: "\n").prefix(6) { Term.line(bar + Term.clip(String(line), Term.width - 6)) }
+        // The command as the model wrote it, wrapped, up to eight lines; then the shell and the folder
+        // (small-model-harness.md §4).
+        let width = max(20, Term.width - 6)
+        var shown: [String] = []
+        for line in request.title.split(separator: "\n", omittingEmptySubsequences: false) {
+            var rest = Substring(line)
+            repeat { shown.append(String(rest.prefix(width))); rest = rest.dropFirst(width) } while !rest.isEmpty
+        }
+        for line in shown.prefix(8) { Term.line(bar + line) }
+        if shown.count > 8 { Term.line(bar + Term.paint(Term.dim, "… \(shown.count - 8) more lines")) }
+        if !request.place.isEmpty { Term.line(bar + Term.paint(Term.dim, Term.clip(request.place, width))) }
         let detail = request.detail.split(separator: "\n", omittingEmptySubsequences: false)
         for line in detail.prefix(40) {
             Term.line(bar + Term.paint(line.hasPrefix("+") ? Term.green : line.hasPrefix("-") ? Term.red : Term.dim, Term.clip(String(line), Term.width - 6)))
@@ -892,7 +902,7 @@ final class CLI {
                 Term.line(Term.paint(Term.dim, "  Revoked: \(removed.tool.replacingOccurrences(of: "_", with: " ")) · \(removed.prefix)"))
             } else if rules.rules.isEmpty { Term.line(Term.paint(Term.dim, "  No saved rules. Choose \"a\" on an approval to save one for this project.")) }
             else {
-                for (index, rule) in rules.rules.enumerated() { Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(Term.paint(Term.green, "allow"))  \(rule.tool.replacingOccurrences(of: "_", with: " "))  \(Term.paint(Term.cyan, rule.prefix))") }
+                for (index, rule) in rules.rules.enumerated() { Term.line("  \(Term.paint(Term.dim, String(index + 1).leftPad(2)))  \(rule.deny == true ? Term.paint(Term.red, "deny ") : Term.paint(Term.green, "allow"))  \(rule.tool.replacingOccurrences(of: "_", with: " "))  \(Term.paint(Term.cyan, rule.prefix))") }
                 Term.line(Term.paint(Term.dim, "  Remove one with /rules revoke NUMBER. Rules never widen the sandbox."))
             }
         case "/compact" where rest.lowercased() == "auto" || rest.lowercased().hasPrefix("auto "):
@@ -1378,7 +1388,7 @@ final class CLI {
         row("Shell", Shell.path + (Shell.sandboxAvailable ? Term.paint(Term.dim, "  ·  sandbox available for Auto") : Term.paint(Term.yellow, "  ·  no sandbox: Auto refuses commands")))
         if let agent = session.agent { row("Agent", agent) }
         if let reasoning = session.reasoning { row("Reasoning", reasoning) }
-        if let tokens = session.promptTokens { row("Context", "\(tokens) tokens in the last request") }
+        if let tokens = LiveStrip.shownTokens(session) { row("Context", "\(tokens) tokens in the last request") }
         if let compactions = session.compactions { row("Compacted", "\(compactions) time\(compactions == 1 ? "" : "s"); \(session.archived?.count ?? 0) messages archived") }
         row("Stored in", store.folder.path)
     }

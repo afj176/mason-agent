@@ -99,8 +99,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     static void Catch(CodeSession session, string kind, Guid? activity, string detail) =>
         session.Caught.Add(new(kind, activity, DateTimeOffset.UtcNow, detail.Length > 300 ? detail[..299] + "…" : detail));
     CancellationTokenSource? activeTurn;
-    /// <summary>Commands whose sandbox question the user already answered in this request, so it is asked once.</summary>
-    readonly HashSet<string> sandboxAnswered = new(StringComparer.Ordinal);
     CodeSession? activeSession;
     /// <summary>A structural change: the live turn reads new activities and replies first, then the host refreshes.
     /// Streamed text never calls this; hosts read the live turn on their own frame tick (live-runs.md).</summary>
@@ -221,12 +219,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         if (session.State is "Running" or "Awaiting review") throw new InvalidOperationException("This session already has an active run.");
         if (!Enum.IsDefined(session.Permission) || !Enum.IsDefined(session.Shell)) throw new ArgumentException("Choose a supported permission mode and shell.");
         if(session.ActionLimit is <1 or >CodeSession.MaxActionLimit)throw new ArgumentException($"Choose a step limit from 1 to {CodeSession.MaxActionLimit} responses.");
-        if(session.Mode=="build"&&session.Permission==CodePermission.Auto&&(CodeSandbox.ContainsHost(session.Workspace,AppContext.BaseDirectory)||CodeSandbox.ContainsHost(session.Workspace,store.Root)||CodeSandbox.ContainsHost(session.Workspace,store.SettingsRoot)||CodeSandbox.ContainsHost(session.Workspace,CodeSandboxTools.CacheRoot)||CodeSandbox.ContainsHost(session.Workspace,CodeHostCoordination.Root)))
+        if(session.Mode=="build"&&session.Permission==CodePermission.Auto&&(CodePaths.Contains(session.Workspace,AppContext.BaseDirectory)||CodePaths.Contains(session.Workspace,store.Root)||CodePaths.Contains(session.Workspace,store.SettingsRoot)))
             throw new UnauthorizedAccessException("Auto workspace cannot contain the harness binaries or session store. Select a project outside those protected locations.");
         var scope = new CodeWorkspace(session.Workspace);
         // agent-loop.md §9: what the model read carries across the session's requests; a file changed since is forgotten.
         RestoreSeen(session, scope);
-        sandboxAnswered.Clear(); runAnswers.Clear(); waitedTicks = 0;
+        runAnswers.Clear(); waitedTicks = 0;
         var listing = await Task.Run(() => scope.Files(".", 120), cancellation);
         var instructions = scope.Instructions();
         // Notes are read fresh, so a note added in the app or in mason reaches the next model call.
@@ -450,11 +448,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var messages = await CodeContext.Prepare(session, system, model, Save, text => { session.Detail = text; Changed(); }, cancellation);
                 if (notes.Count > 0) messages = [.. messages, new CodeMessage("user", CodeProtocol.StepNotePrefix + string.Join("\n", notes))];
                 // A compaction drops file contents and tells the model to read again, so a re-read after it is needed, not a loop.
-                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore))
-                {
-                    unchangedReads.Clear();
-                    Caught(CodeCaught.Compaction, null, "Compacted the context to fit the model's window. The original history is kept.");
-                }
+                // It shows as its own line in the thread (CodeCompactionLine), not in the "Mason caught" ledger.
+                if (!ReferenceEquals(session.Checkpoints.LastOrDefault(), checkpointBefore)) unchangedReads.Clear();
                 if (step == 0 && session.Mode == "build")
                     await CodeContext.CheckBuildHeadroom(session, messages, model, cancellation);
                 turn = new CodeTurn { Role = "assistant", FirstActivity = session.Activities.Count };
@@ -694,6 +689,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 // A check of a file this call changed again describes text that is gone; the new edit's own check replaces it.
                 if (carried.Count > 0) DropChecks(carried, [.. result.HelperChanged ?? [], .. result.ChangedFile is { } rewritten ? [rewritten] : Array.Empty<string>()]);
                 if (carried.Count > 0) modelReceipt += await CollectChecks(session, services, carried, cancellation);
+                modelReceipt = CodeResultBudget.Fit(action.Tool, activity.State, modelReceipt, session.ContextTokens);
                 session.Messages.Add(new("user", CodeProtocol.ToolReceipt(action.Tool, activity.Id, activity.State, modelReceipt, CodeHookRun.Join(note, hookNote))));
                 // harness-speed §2: a refused, declined or unparsable call stops the rest of its response's calls.
                 if (pendingCalls.Count > 0 && (activity.State == "Denied" || activity.State == "Skipped" || activity.State == "Failed" && activity.Result.StartsWith("Protocol fields", StringComparison.Ordinal)))
@@ -727,11 +723,6 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     session.State = "Blocked"; endCode = CodeRunEnding.ModelStuck;
                     session.Detail = "The model could not produce a valid path after correction. The selected workspace root is '.'. Use a relative filename or try another model.";
                     Save(); return;
-                }
-                if(result.RuntimeFailure is {} failure)
-                {
-                    session.State="Blocked";endCode=CodeRunEnding.Blocked;session.Detail="Validation blocked · "+failure.Summary+" Completed files are retained; automatic retries stopped.";
-                    Save();return;
                 }
                 if(activity.State=="Skipped")
                 {
@@ -920,13 +911,12 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     /// <summary>Where the tool guide starts and ends in the system message; in native mode the tools are described once, in
     /// tools[], so the model adapter leaves the guide out (agent-loop.md §5).</summary>
     public const string ToolsHeading = "Tools:\n", InstructionsHeading = "Repository instructions:\n";
-    /// <summary>What changes per request, at the start of its user message (agent-loop.md §3): the access level (with the
-    /// sandbox text only at Auto, §5), Plan's reply guide, and the bounded file listing.</summary>
+    /// <summary>What changes per request, at the start of its user message (agent-loop.md §3): the access level, Plan's
+    /// reply guide, and the bounded file listing.</summary>
     static string RequestContext(CodeSession session, CodeFiles listing)
     {
         var parts = new List<string> { CodeAccess.PromptLine(session).TrimStart('\n') };
         if (session.Mode == "ask") parts.Add(RichReplies.Guide);
-        if (session.Mode == "build" && session.Permission == CodePermission.Auto) parts.Add(CodeProtocol.SandboxText);
         parts.Add("Workspace files (bounded): " + JsonSerializer.Serialize(listing) +
             (listing.RootIsOnlyDirectory && listing.Files.Length == 0 ? "\nThe project has no visible files or subdirectories. Begin new projects by creating the requested files directly." : ""));
         return string.Join("\n", parts);
@@ -946,6 +936,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     CodeProtocol.Exact(a,"executable","arguments","directory");
                     if(session.Terminals.Count(id=>tasks.Status(id).Active)>=3)throw new InvalidOperationException("Stop a terminal before starting another.");
                     var launch=new TerminalLaunch(S(a,"executable"),a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected text arguments.")).ToArray(),S(a,"directory"));
+                    // Like run_command, a terminal's program runs with the user's account, so it is asked about unless a rule allows it.
+                    var terminalLine=CodeCommand.CommandLine(launch.Executable,launch.Arguments);
+                    await Review(new(tool,terminalLine,"in "+launch.Directory+"\n\nStarts a terminal with your Windows account until it is stopped."){Subject=terminalLine});
                     var started=tasks.Start(Path.Combine(AppContext.BaseDirectory,"mason.exe"),scope.Root,"Terminal · "+launch.Executable,"","terminal",CodePermission.Auto,terminal:launch);
                     session.Terminals.Add(started);return new(JsonSerializer.Serialize(new{id=started}));
                 }
@@ -996,7 +989,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a,"source","path","query");
                 if(!services.Enabled.Contains(tool) || !CodeBundles.Sources(store.SettingsRoot).TryGetValue(S(a,"source"),out var source))throw new ArgumentException("Choose an enabled documentation source.");
                 return new(JsonSerializer.Serialize(await CodeBundles.ReadDocs(source,S(a,"path"),S(a,"query"),async uri=>{
-                    if(session.Network!=CodeNetworkMode.Ask)throw new UnauthorizedAccessException("This session is offline. Local documentation remains available.");
+                    if(!CodeNetworkSettings.WebOffered(session.Network))throw new UnauthorizedAccessException("This session is offline. Local documentation remains available.");
                     await Review(new(tool,"Retrieve registered documentation?",uri.AbsoluteUri));
                 },ct)));
             case "read_skill":
@@ -1022,7 +1015,8 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var keys=a.ValueKind==JsonValueKind.Object?a.EnumerateObject().Select(p=>p.Name).ToArray():[];
                     if(keys.Contains("offset"))CodeProtocol.Exact(a,"url","offset");else CodeProtocol.Exact(a,"url");
                     int offset=keys.Contains("offset")&&a.GetProperty("offset").ValueKind==JsonValueKind.Number?a.GetProperty("offset").GetInt32():0;
-                    return new(await web.Fetch(S(a,"url"),offset,ct));
+                    // A page comes in pieces that fit the model's window, so the "more: offset" note never skips text.
+                    return new(await web.Fetch(S(a,"url"),offset,ct,CodeResultBudget.Characters(session.ContextTokens)-500));
                 }
                 finally{activity.Authorization=string.Join(" · ",web.Receipts.Select(r=>r.Host+" "+r.Outcome));}
             }
@@ -1035,7 +1029,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     if(!services.Languages.Answers.GetValueOrDefault(asked.Name))
                     {
                         services.Languages.Answers[asked.Name]=false;
-                        await Review(new(tool,"Start "+asked.Name+" to look up "+S(a,"path")+"?","Starts "+string.Join(" ",asked.Command)+" on this project with your Windows account and environment, until this request ends. It is not sandboxed, and some language servers run the project's build."){Subject="language server "+asked.Name});
+                        await Review(new(tool,"Start "+asked.Name+" to look up "+S(a,"path")+"?","Starts "+string.Join(" ",asked.Command)+" on this project with your Windows account and environment, until this request ends. Some language servers run the project's build."){Subject="language server "+asked.Name});
                         services.Languages.Answers[asked.Name]=true;
                     }
                     return new(await CodeLanguageServers.Query(scope,asked,S(a,"path"),a.GetProperty("line").GetInt32(),a.GetProperty("column").GetInt32(),S(a,"mode"),services.Languages,ct));
@@ -1051,6 +1045,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 if(tool=="start_job"){
                     CodeProtocol.Exact(a,"executable","arguments","directory");
                     var argv=a.GetProperty("arguments").EnumerateArray().Select(x=>x.GetString()??throw new ArgumentException("Expected argument string.")).ToArray();
+                    // Like run_command, a job runs with the user's account, so it is asked about unless a rule allows it.
+                    var jobLine=CodeCommand.CommandLine(S(a,"executable"),argv);
+                    await Review(new(tool,jobLine,"in "+S(a,"directory")+"\n\nRuns in the background with your Windows account for up to 30 minutes."){Subject=jobLine});
                     return new(JsonSerializer.Serialize(new{id=services.Start(S(a,"executable"),argv,S(a,"directory")),state="Starting"}));
                 }
                 if(tool is "poll_job" or "stop_job"){
@@ -1058,7 +1055,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     return await services.Observe(S(a,"id"),tool=="stop_job",tool=="poll_job"?a.GetProperty("wait_ms").GetInt32():0,ct);
                 }
                 if(tool=="run_workflow"){
-                    CodeProtocol.Exact(a,"name");var run=await services.Workflow(S(a,"name"),ct);
+                    CodeProtocol.Exact(a,"name");
+                    await Review(new(tool,"Run the project workflow "+S(a,"name")+"?","Runs the workflow from mason.workflows.json with your Windows account."){Subject=S(a,"name")});
+                    var run=await services.Workflow(S(a,"name"),ct);
                     return new(JsonSerializer.Serialize(run),Failed:run.ExitCode!=0);
                 }
                 CodeProtocol.Exact(a,tool=="mcp_call"?["server","tool","arguments_json"]:tool=="mcp_read"?["server","uri"]:["server"]);
@@ -1100,7 +1099,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 CodeProtocol.Exact(a, "path", "steps_json");
                 var page = S(a, "path");
                 var steps = CodePageCheck.ParseSteps(S(a, "steps_json"));
-                // The page's scripts run in isolated offline Edge, outside the command sandbox, so outside Auto it is asked about first.
+                // The page's scripts run in isolated offline Edge, so outside Auto it is asked about first.
                 if (session.Permission != CodePermission.Auto || session.Mode != "build")
                     await Review(new(tool, "Check " + page + " in a browser?", "Opens " + page + " in an offline headless Edge with a fresh profile and carries out " + steps.Length + (steps.Length == 1 ? " step" : " steps") + ". Nothing outside this project is reachable from the page.") { Subject = page });
                 session.Detail = "Checking " + page + " in a browser"; Changed();
@@ -1180,20 +1179,16 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             case "run_shell":
             case "run_command":
             {
-                // outside_sandbox and reason come together or not at all (CodeStepOut): in Auto they ask the user to run this
-                // one command outside the sandbox, the way a reviewed command runs.
-                bool stepOutAsked = a.ValueKind == JsonValueKind.Object && (a.TryGetProperty("outside_sandbox", out _) || a.TryGetProperty("reason", out _));
+                // Windows has no command sandbox (docs/design/small-model-harness.md §1): every command runs with the user's
+                // account and internet, and goes through review at every access level; a saved "Always allow" rule
+                // (CodeApprovalRules, §3) answers it without asking.
                 // agent-loop.md §14: directory is optional and defaults to the workspace root.
                 string[] commandFields = tool == "run_shell" ? ["command"] : ["executable", "arguments"];
                 string[] timeoutFields = a.ValueKind == JsonValueKind.Object ? new[] { "timeout_seconds", "timeout_ms" }.Where(f => a.TryGetProperty(f, out _)).ToArray() : [];
-                CodeProtocol.Exact(a, [.. commandFields, .. a.ValueKind == JsonValueKind.Object && a.TryGetProperty("directory", out _) ? new[] { "directory" } : [], .. timeoutFields, .. stepOutAsked ? new[] { "outside_sandbox", "reason" } : []]);
+                CodeProtocol.Exact(a, [.. commandFields, .. a.ValueKind == JsonValueKind.Object && a.TryGetProperty("directory", out _) ? new[] { "directory" } : [], .. timeoutFields]);
                 var commandTimeout = CodeCommand.Timeout(a);
-                bool outside = stepOutAsked && CodeStepOut.Wanted(a, session.Permission);
-                bool sandboxed = session.Permission == CodePermission.Auto && !outside;
                 if (session.Mode == "ask" || session.Permission == CodePermission.ReadOnly) throw new UnauthorizedAccessException("Plan doesn't run commands. If the request needs them, call request_access with the reason.");
                 var directory = scope.Resolve(a.TryGetProperty("directory", out var givenDirectory) && givenDirectory.ValueKind == JsonValueKind.String ? givenDirectory.GetString()! : ".", true);
-                if (tool == "run_shell" && sandboxed && CodeShells.Unavailable(session) is { } unavailable)
-                    throw new UnauthorizedAccessException(unavailable + " No unrestricted fallback was run. " + CodeStepOut.Hint);
                 var shellCommand = tool == "run_shell" ? CodeShells.Command(session, S(a, "command")) : null;
                 var given = shellCommand == null ? a.GetProperty("arguments").EnumerateArray().Select(p => p.GetString() ?? throw new ArgumentException("Command arguments must be strings.")).ToArray() : [];
                 // npm, yarn and other .cmd scripts run through cmd (CodeCommand.ResolveCommand).
@@ -1201,108 +1196,27 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                 var executable = shellCommand?.Executable ?? resolvedCommand.Executable;
                 var arguments = shellCommand?.Arguments ?? resolvedCommand.Arguments;
                 if (arguments.Length > 40 || arguments.Sum(p => p.Length) > 8000) throw new ArgumentException("Command arguments exceed the resource bound.");
-                activity.Authorization = sandboxed ? "Auto · Windows AppContainer sandbox · "+(session.Network==CodeNetworkMode.Ask?"network asks per destination":"network offline") : "Review required";
-                var commandSubject = tool=="run_shell"?S(a,"command").Trim():CodeCommand.CommandLine(executable, arguments);
-                if (outside) await Review(new(tool, CodeStepOut.Title + " " + CodeCommand.CommandLine(executable, arguments), CodeStepOut.Detail(S(a, "reason"), directory, commandTimeout)){Subject=commandSubject});
-                else if (!sandboxed) await Review(new(tool, CodeCommand.CommandLine(executable, arguments), "Working directory: " + directory + "\n\nRuns with your Windows account and inherited environment. Workspace file restrictions do not isolate this command. Deadline: " + CodeStepOut.Deadline(commandTimeout) + ". Interactive input is unavailable."){Subject=commandSubject});
-                if (outside) activity.Authorization = CodeStepOut.Receipt(activity.Authorization);
+                // §4: the ask shows the command as the model wrote it (the script, or the program as given and its
+                // arguments), never the shell's own path and flags; rules match the same text.
+                var commandSubject = tool == "run_shell" ? S(a, "command").Trim() : CodeCommand.CommandLine(S(a, "executable"), given);
+                var commandFolder = scope.Relative(directory);
+                var where = "in " + (commandFolder is "." or "" ? "the project" : commandFolder.Replace('\\', '/'));
+                var commandDetail = (tool == "run_shell" ? CodeShells.Name(CodeShells.Effective(session)) + " · " : "") + where +
+                    "\n\nRuns with your Windows account. Interactive input is unavailable. Stops after " + Deadline(commandTimeout) + ".";
+                activity.Authorization = "Review required";
+                await Review(new(tool, commandSubject, commandDetail) { Subject = commandSubject });
                 ct.ThrowIfCancellationRequested(); activity.State = "Running"; store.Save(session); Changed();
-                if (sandboxed) { session.Detail = "Preparing isolated Auto command · workspace writes only"; Changed(); }
-                var context=SynchronizationContext.Current;
-                async Task<bool> NetworkApproval(string host,CancellationToken token)
-                {
-                    // One list per project: a host the user always allows reaches commands and the web tools alike.
-                    if(CodeNetworkSettings.AlwaysAllowed(store.SettingsRoot,scope.Root).Contains(host))return true;
-                    async Task<bool> Ask()
-                    {
-                        session.State="Awaiting review";session.Detail="Network access · "+(host.Contains(':')?host:host+":443");store.Save(session);Changed();
-                        try{return await AskOncePerRun(new("network", "Allow "+(host.Contains(':')?host:host+":443")+" for this command?",CodeCommand.CommandLine(executable,arguments)+"\n\nThe command remains inside the workspace sandbox. This allows sending data to this destination for this command only; it does not grant access to other hosts, local services or files."){Subject=host},token);}
-                        finally{session.State="Running";session.Detail="Running sandboxed command";Changed();}
-                    }
-                    if(context==null)return await Ask();
-                    var completion=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    context.Post(async _=>{try{completion.TrySetResult(await Ask());}catch(Exception error){completion.TrySetException(error);}},null);
-                    return await completion.Task.WaitAsync(token);
-                }
-                var networking=sandboxed&&CodeNetworkSettings.CommandsAsk(session.Network)?new CodeNetworkAccess(NetworkApproval):null;
-                string? sandboxHost = null;
-                CodeCommandResult command;
-                try { command = await CodeCommand.Run(executable, arguments, directory, ct, sandboxed ? scope.Root : null,networking,commandTimeout); }
-                catch (UnauthorizedAccessException refused) when (sandboxed)
-                {
-                    // harness-speed §6: the sandbox refused to start the program, so the harness asks the user.
-                    if (CodeSandboxFailure.Detect(commandSubject, refused.Message, scope.Root, refusedToStart: true) is { } blocked && await SandboxQuestion(blocked) is { } answer && answer != CodeSandboxFailure.KeptBlocked)
-                        return await Rerun(answer);
-                    throw new UnauthorizedAccessException(refused.Message + " " + CodeStepOut.Hint + (sandboxAnswered.Contains(commandSubject) ? " " + CodeSandboxFailure.KeptBlocked : ""), refused);
-                }
-                if(networking!=null)activity.Authorization="Auto · workspace sandbox · "+string.Join("; ",networking.Receipts);
-                // sandbox.md §2: a command that succeeded was not blocked, whatever it probed on the way.
-                if (sandboxed && command.ExitCode != 0 && CodeSandboxFailure.Detect(commandSubject, command.Output, scope.Root, refusedToStart: CodeSandboxFailure.CouldNotStart(command.ExitCode), refused: command.Refused, ownAreas: CodeSandboxProject.For(scope.Root).WritableAreas()) is { } finding && await SandboxQuestion(finding) is { } choice)
-                {
-                    if (choice != CodeSandboxFailure.KeptBlocked) return await Rerun(choice);
-                    return Finished(command, true, CodeSandboxFailure.KeptBlocked);
-                }
-                return Finished(command, sandboxed);
+                var command = await CodeCommand.Run(executable, arguments, directory, ct, commandTimeout);
                 // Clipped output is still output: only the exit code says whether the command worked. A nonzero exit is a
                 // normal result (harness-speed §6): the model reads "exit N" first, the activity keeps the exit code for the
                 // UI's "Exit N" label, and the run keeps the command outstanding until it passes.
-                CodeToolResult Finished(CodeCommandResult run, bool inSandbox, string? extra = null)
-                {
-                    var said = JsonSerializer.Serialize(run);
-                    var text = new System.Text.StringBuilder("exit " + run.ExitCode + "\n" + run.Output);
-                    if (run.Truncated) text.Append("\n[Output clipped.]");
-                    if (run.Failure != null) text.Append("\nfailure: " + JsonSerializer.Serialize(run.Failure, CodeProtocol.ModelJson));
-                    // agent-loop.md §13: the way out is mentioned only when the sandbox itself refused something or could not
-                    // start the program; a failing test or build inside the sandbox is the project's own failure.
-                    if (inSandbox && run.ExitCode != 0 && (run.Refused is { Count: > 0 } || CodeSandboxFailure.CouldNotStart(run.ExitCode))) { said = CodeStepOut.WithHint(said); if (extra == null) text.Append("\n" + CodeStepOut.Hint); }
-                    if (extra != null) text.Append("\n" + extra);
-                    // A command that could not run (a runtime the sandbox cannot load) has no exit code to show: it "didn't work".
-                    if (run.Failure != null) return new(said, Failed: true, RuntimeFailure: run.Failure) { ModelContent = text.ToString() };
-                    return new(said, RuntimeFailure: run.Failure) { ModelContent = text.ToString(), ExitCode = run.ExitCode };
-                }
-                // The user's answer to the sandbox question: allow the folder for the project and run again in the sandbox,
-                // run once outside, or allow internet and run again through the relay.
-                async Task<CodeToolResult> Rerun(string answer)
-                {
-                    session.State = "Running"; activity.State = "Running"; Changed();
-                    if (CodeSandboxFailure.AllowedFolder(answer) is { } folder)
-                    {
-                        // Remembered with the project's other choices, listed in Settings and /sandbox, removable there.
-                        CodeSandboxRoots.AllowFolder(store.SettingsRoot, scope.Root, folder);
-                        var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, networking, commandTimeout);
-                        activity.Authorization = "Auto · workspace sandbox · " + folder + " writable for this project";
-                        return Finished(again, true);
-                    }
-                    if (CodeSandboxFailure.AllowsNetwork(answer))
-                    {
-                        // Commands go through the network relay, and the host the command needed is on the project's list.
-                        // The project keeps it: its new sessions start with internet set to Ask, like this one (as on macOS and Linux).
-                        session.Network = CodeNetworkMode.Ask;
-                        try { store.SetProjectInternet(scope.Root, CodeNetworkMode.Ask); }
-                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { }
-                        if (sandboxHost is { Length: > 0 } host) CodeNetworkSettings.Allow(store.SettingsRoot, scope.Root, host);
-                        var relay = new CodeNetworkAccess(NetworkApproval);
-                        var again = await CodeCommand.Run(executable, arguments, directory, ct, scope.Root, relay, commandTimeout);
-                        activity.Authorization = "Auto · workspace sandbox · internet allowed for this project · " + string.Join("; ", relay.Receipts);
-                        return Finished(again, true);
-                    }
-                    var outsideRun = await CodeCommand.Run(executable, arguments, directory, ct, null, null, commandTimeout);
-                    activity.Authorization = CodeStepOut.Receipt("Allowed once");
-                    return Finished(outsideRun, false);
-                }
-                // Asked once per command in a request; null when it was already answered.
-                async Task<string?> SandboxQuestion(CodeSandboxFailure.Finding finding)
-                {
-                    if (!sandboxAnswered.Add(commandSubject)) return null;
-                    sandboxHost = finding.Host;
-                    var choices = CodeSandboxFailure.Choices(finding, CodeNetworkSettings.CommandsAsk(session.Network));
-                    var question = new CodeApproval("sandbox", finding.Title, finding.Detail) { Subject = commandSubject, Title = finding.Title, Choices = choices };
-                    session.State = "Awaiting review"; session.Detail = "Review required · " + finding.Title; store.Save(session); Changed();
-                    bool yes = await AskUser(question, ct); ct.ThrowIfCancellationRequested(); session.State = "Running";
-                    // Only a picked choice runs anything; a bare yes never means Run outside the sandbox.
-                    int picked = yes && question.Chosen >= 0 && question.Chosen < choices.Length ? question.Chosen : choices.Length - 1;
-                    return choices[picked] == CodeSandboxFailure.KeepBlocked ? CodeSandboxFailure.KeptBlocked : choices[picked];
-                }
+                var said = JsonSerializer.Serialize(command);
+                var text = new System.Text.StringBuilder("exit " + command.ExitCode + "\n" + command.Output);
+                if (command.Truncated) text.Append("\n[Output clipped.]");
+                return new(said) { ModelContent = text.ToString(), ExitCode = command.ExitCode };
+                static string Deadline(TimeSpan timeout) => timeout.TotalSeconds % 60 == 0 && timeout.TotalSeconds >= 60
+                    ? (timeout.TotalMinutes == 1 ? "1 minute" : timeout.TotalMinutes.ToString("0") + " minutes")
+                    : timeout.TotalSeconds.ToString("0") + " seconds";
             }
             case var native when native.StartsWith("mcp__", StringComparison.Ordinal):
             {
@@ -1404,7 +1318,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             catch { if (created && change.AfterHash.Length == 0) session.Changes.Remove(change); throw; }
         }
         // What the language's server says about a file this request just wrote: a note to say now, or the check to run
-        // (and the server it asks). A server is not sandboxed here, so starting one is asked about once in a request,
+        // (and the server it asks). A server runs with the user's account, so starting one is asked about once in a request,
         // unless a saved rule answers; that question is asked now, the check itself may run later.
         async Task<(string? Now,string? Server,Func<CancellationToken,Task<string?>>? Later)> LanguagePlan(string path,string text)
         {
@@ -1419,7 +1333,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             }
             if(!languages.Answers.TryGetValue(server.Name,out bool allowed))
             {
-                var request=new CodeApproval("inspect_symbol","Start "+server.Name+" to check this request's edits?","Starts "+string.Join(" ",server.Command)+" on this project with your Windows account and environment, until this request ends, so the errors it finds in each edit go back to the model. It is not sandboxed, and some language servers run the project's build."){Subject="language server "+server.Name};
+                var request=new CodeApproval("inspect_symbol","Start "+server.Name+" to check this request's edits?","Starts "+string.Join(" ",server.Command)+" on this project with your Windows account and environment, until this request ends, so the errors it finds in each edit go back to the model. Some language servers run the project's build."){Subject="language server "+server.Name};
                 if(CodeApprovalRules.Match(CodeApprovalRules.Load(store.SettingsRoot,scope.Root),request.Tool,request.RuleSubject) is {} rule)allowed=rule.Allow;
                 else
                 {
@@ -1433,7 +1347,7 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
         }
         async Task Review(CodeApproval request,bool allowRule=true)
         {
-            // Saved project rules answer the prompt; a deny rule always wins. Rules never change what the sandbox allows.
+            // Saved project rules answer the prompt; a deny rule always wins.
             if(CodeApprovalRules.Match(CodeApprovalRules.Load(store.SettingsRoot,scope.Root),request.Tool,request.RuleSubject) is {} rule && (allowRule || !rule.Allow))
             {
                 activity.Authorization=(rule.Allow?"Allowed by project rule · ":"Denied by project rule · ")+(rule.Subject.Length==0?"any":rule.Subject);

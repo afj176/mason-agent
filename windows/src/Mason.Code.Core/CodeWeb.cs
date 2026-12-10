@@ -157,25 +157,27 @@ public sealed partial class CodeWeb
 
     public static string Size(long bytes) => bytes < 1024 ? bytes + " B" : bytes < 1024 * 1024 ? (bytes / 1024.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + " KB" : (bytes / 1048576.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + " MB";
 
-    /// <summary>web_fetch: the page as text, 20,000 characters from offset.</summary>
-    public async Task<string> Fetch(string url, int offset, CancellationToken ct)
+    /// <summary>web_fetch: the page as text, <paramref name="pageChars"/> characters from offset (20,000 by default; the
+    /// coding engine passes what fits the model's window, small-model-harness.md §2).</summary>
+    public async Task<string> Fetch(string url, int offset, CancellationToken ct, int pageChars = PageChars)
     {
         if (offset < 0) throw new ArgumentException("offset is 0 or more.");
         var (final, media, body, _) = await Get(Destination(url), ct);
         string title = "", text;
         if (media is "text/html" or "application/xhtml+xml") text = HtmlToText(body, final, out title);
         else text = Collapse(body);
-        return Page(final, title, text, offset);
+        return Page(final, title, text, offset, pageChars);
     }
 
     /// <summary>The tool result: source and title first, then one window of the text, then where more begins.</summary>
-    public static string Page(Uri final, string title, string text, int offset)
+    public static string Page(Uri final, string title, string text, int offset, int pageChars = PageChars)
     {
+        pageChars = Math.Clamp(pageChars, 1000, PageChars);
         var output = new StringBuilder("Source: " + final.AbsoluteUri + "\n");
         if (title.Length > 0) output.Append("Title: " + title + "\n");
         output.Append('(' + Untrusted + ")\n\n");
         if (offset >= text.Length && text.Length > 0) return output.Append("(No more text: the page has " + text.Length + " characters.)").ToString();
-        int length = Math.Min(PageChars, text.Length - offset);
+        int length = Math.Min(pageChars, text.Length - offset);
         output.Append(text.AsSpan(offset, length));
         if (offset + length < text.Length) output.Append("\n\n(more: call web_fetch with offset " + (offset + length) + ")");
         return output.ToString();
@@ -187,8 +189,17 @@ public sealed partial class CodeWeb
         query = query.Trim();
         if (query.Length is 0 or > 400) throw new ArgumentException("Give a search of 1 to 400 characters.");
         var (_, _, body, _) = await Get(new Uri("https://" + SearchHost + "/html/?q=" + Uri.EscapeDataString(query)), ct);
-        return "(" + Untrusted + ")\n\n" + FormatResults(ParseSearch(body));
+        var results = ParseSearch(body);
+        // small-model-harness.md §5: DuckDuckGo answers automated searches it distrusts with a check page (HTTP 202 and its
+        // anomaly script). That is a refusal, not an empty search, and Mason does not try to get past it.
+        if (results.Count == 0 && Refused(body)) return Refusal;
+        return "(" + Untrusted + ")\n\n" + FormatResults(results);
     }
+
+    public const string Refusal = "DuckDuckGo refused this automated search. Search is unavailable for now; fetch a documentation address you know with web_fetch.";
+
+    /// <summary>Whether a search page is DuckDuckGo's check for automated traffic rather than results.</summary>
+    public static bool Refused(string html) => html.Contains("anomaly", StringComparison.OrdinalIgnoreCase) && ParseSearch(html).Count == 0;
 
     public sealed record Result(string Title, string Url, string Snippet);
 

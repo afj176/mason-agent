@@ -51,7 +51,7 @@ public static class CodeToolCatalog
         new("start_job", "jobs", "Starts a long-running program in the background", Changes: true),
         new("poll_job", "jobs", "Reads a background program's output"),
         new("stop_job", "jobs", "Stops a background program"),
-        new("start_terminal", "jobs", "Starts a terminal in the sandbox", Changes: true),
+        new("start_terminal", "jobs", "Starts a terminal", Changes: true),
         new("terminal_input", "jobs", "Types a line into a terminal", Changes: true),
         new("terminal_status", "jobs", "Reads a terminal's recent output"),
         new("terminal_stop", "jobs", "Stops a terminal"),

@@ -137,6 +137,17 @@ Gtk::Widget* MainWindow::worked_line(const Turn& turn, const std::vector<Activit
         button->add_css_class("worked-card-header");
         button->set_halign(Gtk::Align::FILL);
         box->append(*steps_view(turn, activities));
+    } else {
+        // Folded, a compaction still shows: one muted line in the thread (small-model-harness.md §6).
+        for (const TurnNote& note : turn.notes) {
+            if (note.kind != "check" || note.state != kNoteState) continue;
+            auto* line = Gtk::make_managed<Gtk::Label>(note.text);
+            line->set_xalign(0);
+            line->add_css_class("dim-label");
+            line->add_css_class("caption");
+            line->set_margin_start(6);
+            box->append(*line);
+        }
     }
     return box;
 }

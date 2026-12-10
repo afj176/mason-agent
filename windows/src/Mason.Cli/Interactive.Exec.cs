@@ -10,8 +10,8 @@ internal sealed partial class Interactive
         mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]
                    [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]
           exec runs at Plan (it only reads) unless you pass --edits (it edits files; commands are declined) or --auto, which
-          runs it at Auto: it edits files and runs commands in the sandbox. Nothing is ever asked: an approval it would need is
-          reported and declined. Without --endpoint and --model it uses the model interactive mason uses: the first saved
+          runs it at Auto: it edits files, and runs the commands this project's saved rules allow. Nothing is ever asked: an
+          approval it would need is reported and declined. Without --endpoint and --model it uses the model interactive mason uses: the first saved
           connection that is answering. The prompt is the first plain argument, --prompt, --prompt-file PATH, or stdin.
           --output-schema FILE asks for a final answer that is JSON following the schema; -o FILE writes the final message to
           a file; -i attaches an image. Each exec keeps its own journal, or the one in --profile.

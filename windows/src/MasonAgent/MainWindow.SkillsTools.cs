@@ -126,7 +126,7 @@ public sealed partial class MainWindow
                 try { CodeNetworkSettings.SetComputer(Store.Root, mode); say(CodeNetworkSettings.Describe(mode)); }
                 catch (Exception e) { fail(e); Render(); }
             };
-            host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "Sandboxed commands in Auto and web_fetch/web_search. Each session can change its own with /network.", modes));
+            host.Children.Add(SettingsCard("\uE774", "Internet for new sessions and Chat", "web_fetch/web_search. Commands always use your own internet. Each session can change its own with /network.", modes));
             foreach (var allowed in CodeNetworkSettings.AlwaysAllowed(Store.Root, scope.Root))
                 host.Children.Add(SettingsCard("\uE73E", allowed, "Always allowed in " + Path.GetFileName(scope.Root),
                     SubtleButton("Remove", (_, _) => { try { CodeNetworkSettings.Forget(Store.Root, scope.Root, allowed); Render(); say(allowed + " will ask again."); } catch (Exception e) { fail(e); } }, "\uE74D")));

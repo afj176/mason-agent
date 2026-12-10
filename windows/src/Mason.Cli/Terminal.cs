@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 
-// This is the Windows CLI: it uses the Windows engine, sandbox and data protection throughout.
+// This is the Windows CLI: it uses the Windows engine and data protection throughout.
 [assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
 
 /// <summary>Styled, thread-safe terminal output with one transient status line. Falls back to plain text when output is redirected or NO_COLOR is set.</summary>

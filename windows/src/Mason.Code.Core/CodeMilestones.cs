@@ -161,7 +161,7 @@ public static class CodeMilestones
         string detail = manualObservation.Trim();
         if (item.Workflow.Length > 0)
         {
-            if (!allowWorkflow) throw new UnauthorizedAccessException("Select Auto to run the project workflow in the workspace sandbox.");
+            if (!allowWorkflow) throw new UnauthorizedAccessException("Select Auto to run the project workflow.");
             await using var services = new CodeRunServices(workspace, token, []);
             var result = await services.Workflow(item.Workflow, token);
             if (result.ExitCode != 0 || result.Truncated) throw new InvalidOperationException($"Workflow {item.Workflow} exited {result.ExitCode}. {result.Output[..Math.Min(result.Output.Length, 1800)]}");

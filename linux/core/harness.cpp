@@ -509,6 +509,54 @@ std::string prepare(const fs::path& home, const Session& session, const std::str
 
 }  // namespace customization
 
+// ---- tool results sized to the window --------------------------------------------------------------------------
+
+namespace result_budget {
+
+size_t characters(int window) {
+    const long long tokens = window > 0 ? window : kDefaultWindow;
+    return static_cast<size_t>(std::clamp<long long>(tokens * 4 / 10, static_cast<long long>(kMinCharacters), static_cast<long long>(kMaxCharacters)));
+}
+
+std::string how_to_get_more(const std::string& tool) {
+    if (tool == "run_command" || tool == "run_shell" || tool == "run_workflow") return "Run a narrower command (filter the output, or write it to a file and read part of it) to see more.";
+    if (tool == "read_file" || tool == "open_file" || tool == "read_lines") return "Read a smaller range with offset and limit to see the rest.";
+    if (tool == "web_fetch") return "Call web_fetch again with an offset to read further.";
+    if (tool == "search_text" || tool == "search_files" || tool == "list_files") return "Narrow the search or the folder to see the rest.";
+    return "Ask for a smaller part to see the rest.";
+}
+
+namespace {
+/// 12345 → "12,345".
+std::string with_commas(size_t number) {
+    std::string digits = std::to_string(number), shown;
+    for (size_t i = 0; i < digits.size(); i++) {
+        if (i > 0 && (digits.size() - i) % 3 == 0) shown += ',';
+        shown += digits[i];
+    }
+    return shown;
+}
+}  // namespace
+
+std::string fit(const std::string& tool, const std::string& text, int window) {
+    const size_t cap = characters(window);
+    if (utf8_length(text) <= cap) return text;
+    const size_t head = cap * 2 / 3, tail = cap - head;
+    // Byte positions of the head's end and the tail's start, on character boundaries.
+    const size_t head_bytes = utf8_prefix(text, head).size();
+    const size_t tail_from = text.size() - utf8_suffix(text, tail).size();
+    // Cut at line breaks when one is near, so a line is not split in the middle.
+    size_t head_end = text.rfind('\n', head_bytes);
+    if (head_end == std::string::npos || head_end < head_bytes / 2) head_end = head_bytes;
+    size_t tail_start = text.find('\n', tail_from);
+    if (tail_start == std::string::npos || tail_start > tail_from + (text.size() - tail_from) / 2) tail_start = tail_from;
+    if (tail_start < head_end) tail_start = head_end;
+    const size_t omitted = utf8_length(text.substr(head_end, tail_start - head_end));
+    return text.substr(0, head_end) + "\n\n[" + with_commas(omitted) + " characters left out of the middle to fit the model's context. " + how_to_get_more(tool) + "]\n\n" + text.substr(tail_start);
+}
+
+}  // namespace result_budget
+
 // ---- compaction ------------------------------------------------------------------------------------------------
 
 namespace compaction {
@@ -576,6 +624,34 @@ std::vector<std::string> files_touched(const Session& session, size_t to) {
 }
 
 }  // namespace
+
+namespace {
+/// 26000 → "26k", 850 → "850", as on Windows and macOS.
+std::string tokens_text(long long tokens) {
+    if (tokens >= 1000000) {
+        char text[32];
+        std::snprintf(text, sizeof text, "%.1fm", static_cast<double>(tokens) / 1048576.0);
+        std::string shown = text;
+        if (shown.size() > 3 && shown.compare(shown.size() - 3, 3, ".0m") == 0) shown.erase(shown.size() - 3, 2);
+        return shown;
+    }
+    return tokens >= 1000 ? std::to_string(tokens / 1000) + "k" : std::to_string(tokens);
+}
+}  // namespace
+
+std::string line(int before, int after) {
+    if (before <= 0 || after <= 0) return kLineLabel;
+    return std::string(kLineLabel) + " · " + tokens_text(before) + " → " + tokens_text(after);
+}
+
+int estimate_tokens(const std::vector<ChatMessage>& messages) {
+    size_t characters = 0;
+    for (const ChatMessage& message : messages) {
+        characters += utf8_length(message.content) + 4;
+        for (const ToolCall& call : message.tool_calls) characters += call.name.size() + call.arguments.size() + 8;
+    }
+    return static_cast<int>(std::min<size_t>(characters / 4 + 1, 1u << 30));
+}
 
 bool needed(int prompt_tokens, int window) { return window > 0 && prompt_tokens > 0 && prompt_tokens >= window * kThreshold; }
 bool needed(const Session& session, int window) { return needed(session.prompt_tokens, window); }

@@ -376,6 +376,42 @@ Controller::ModelChip Controller::model_chip() const {
 
 bool Controller::model_ready() const { return endpoint.has_value() && starting_path.empty(); }
 
+// ---- no model, no send ----------------------------------------------------------------------------------------------
+
+models_view::SendGate Controller::send_gate() const {
+    const Preferences preferences = Preferences::load();
+    std::error_code failure;
+    const bool here = !preferences.last_model_path.empty() && fs::exists(preferences.last_model_path, failure);
+    return models_view::send_gate(endpoint.has_value(), !starting_path.empty(), preferences.last_endpoint, preferences.last_model_path, local_models, here);
+}
+
+void Controller::load_chosen() {
+    const models_view::SendGate gate = send_gate();
+    if (gate.kind != models_view::SendGate::Kind::StoppedKnown) return;
+    const Preferences preferences = Preferences::load();
+    const auto found = std::find_if(local_models.begin(), local_models.end(), [&](const LocalModel& m) { return m.path == gate.path; });
+    LocalModel model;
+    if (found != local_models.end()) {
+        model = *found;
+    } else {
+        // Not scanned yet: the file itself, as at launch.
+        std::error_code failure;
+        const fs::path file(gate.path);
+        if (fs::is_directory(file, failure)) {
+            try {
+                model = transformers::describe(file, "Remembered");
+            } catch (const std::exception& error) {
+                notice.emit(error.what());
+                return;
+            }
+        } else {
+            model = LocalModel{gate.name, gate.path, static_cast<int64_t>(fs::file_size(file, failure)), "Remembered"};
+        }
+    }
+    start_model(model, preferences.last_context, preferences.last_cpu);
+    changed.emit();
+}
+
 void Controller::cancel_load() {
     held_message.clear();
     if (!starting_path.empty()) cancel_model_work();

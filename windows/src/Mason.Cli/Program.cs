@@ -9,7 +9,6 @@ Console.CancelKeyPress+=(_,e)=>{e.Cancel=true;stop.Cancel();};
 try{
     // No arguments in a terminal, "chat", or options alone open the interactive session. Scripts keep the JSON Lines operations below.
     bool help=args.Length>0&&args[0] is "--help" or "-h";
-    if(args.Length>0&&args[0]=="sandbox-setup")return await SandboxSetup(args.Length>1&&args[1]=="status");
     if(args.Length>0&&args[0]=="theme"){Term.Start();Interactive.Theme(string.Join(' ',args[1..]));return 0;}
     if(!help&&(args.Length==0?!Console.IsInputRedirected:args[0]=="chat"||args[0].StartsWith("--",StringComparison.Ordinal))){
         try{return args.Length>0&&args[0]=="chat"?await Interactive.StartChat(args[1..]):await Interactive.Start(args);}
@@ -83,7 +82,7 @@ try{
         }
     }
     string profile=values.GetValueOrDefault("profile")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"MasonAgent","cli-runs",Guid.NewGuid().ToString("N"));
-    if(CodeSandbox.ContainsHost(scope.Root,Path.GetFullPath(profile)))throw new ArgumentException("Keep the journal outside the project.");
+    if(CodePaths.Contains(scope.Root,Path.GetFullPath(profile)))throw new ArgumentException("Keep the journal outside the project.");
     var model=new CodeLocalModel(new AiEndpointProfile{Endpoint=Get("endpoint"),Model=Get("model"),ManagedCapability=AiCapability.Chat},execKey,"default",_=>{});
     if(args[0] is "browse" or "serve"){
         await using var live=args[0]=="serve"?await CodePreviewServer.Start(scope,Get("workflow"),int.Parse(Get("port")),ct):null;
@@ -113,7 +112,7 @@ try{
     }
     CodeLocalModel Role(string role)=>values.TryGetValue(role+"-model",out var id)?new CodeLocalModel(new AiEndpointProfile{Endpoint=values.GetValueOrDefault(role+"-endpoint")??Get("endpoint"),Model=id,ManagedCapability=AiCapability.Chat},"","default",_=>{}):model;
     var trace=values.GetValueOrDefault("trace-dir");
-    if(trace!=null && CodeSandbox.ContainsHost(scope.Root,Path.GetFullPath(trace)))throw new ArgumentException("Keep decision traces outside the project.");
+    if(trace!=null && CodePaths.Contains(scope.Root,Path.GetFullPath(trace)))throw new ArgumentException("Keep decision traces outside the project.");
     var roles=new RoleModels(model,Role("review"),Role("visual"),host,traceDirectory:trace,inspectBrowserFrames:values.ContainsKey("visual-model"));
     // agent-loop.md §12: nobody can answer during exec; questions get the standard reply and the run continues.
     var engine=new CodeEngine(store,roles,(approval,_)=>{Event("approval.required",approval);return Task.FromResult(false);},Progress){Unattended=true};
@@ -139,27 +138,3 @@ try{
     return session.State=="Completed"&&follows?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
 
-// The one-time administrator setup (network rules, the folders above the user profile and the drive roots), the same helper the app runs.
-static async Task<int> SandboxSetup(bool statusOnly)
-{
-    var helper=Path.Combine(AppContext.BaseDirectory,"sandbox-setup","Mason.SandboxSetup.exe");
-    var folders=Mason.Code.CodeSandboxFolders.Missing();var network=Mason.Code.CodeSandboxNetwork.State();
-    Console.WriteLine("Network: "+network+(network==Mason.Code.CodeSandboxNetwork.SetupState.Current?"":" (only Node, Python and .NET reach the internet)"));
-    Console.WriteLine("Folders: "+(folders.Count==0?"Current":"Missing on "+string.Join(", ",folders)+" (Auto cannot read these: Git fails in projects under them, their programs cannot run, and Windows PowerShell cannot delete files on that drive)"));
-    bool powerShell=Mason.Code.CodePowerShellLogging.Provisioned;
-    Console.WriteLine("Windows PowerShell: "+(powerShell?"Current":"Not set up (Windows PowerShell 5.1 cannot start in Auto)"));
-    if(statusOnly)return 0;
-    if(network==Mason.Code.CodeSandboxNetwork.SetupState.Current&&folders.Count==0&&powerShell){Console.WriteLine("Nothing to do.");return 0;}
-    if(!File.Exists(helper)){Console.Error.WriteLine("The setup helper is missing: "+helper+". Install the complete Mason Agent release.");return 1;}
-    Console.WriteLine("Windows will ask for administrator approval once.");
-    try
-    {
-        using var process=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper,"install"){UseShellExecute=true,Verb="runas",WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden})??throw new IOException("The setup did not start.");
-        await process.WaitForExitAsync();
-    }
-    catch(System.ComponentModel.Win32Exception){Console.Error.WriteLine("The administrator prompt was declined; nothing changed.");return 1;}
-    Mason.Code.CodeSandboxFolders.Forget();
-    bool done=Mason.Code.CodeSandboxNetwork.Ready&&Mason.Code.CodeSandboxFolders.Current&&Mason.Code.CodePowerShellLogging.Provisioned;
-    Console.WriteLine(done?"Sandbox setup is ready.":"Setup did not complete. Run: mason sandbox-setup status");
-    return done?0:1;
-}

@@ -476,7 +476,7 @@ public sealed partial class MainWindow
                 var result=await Task.Run(()=>ModelDiscovery.Scan(roots,ct.Token));
                 var downloadsNow=CompletedDownloads();result=result with{Models=result.Models.Select(m=>DownloadIdentity(m,downloadsNow)).ToArray()};
                 var profiles=await Task.Run(()=>result.Models.Where(x=>x.Launchable).ToDictionary(x=>x.Path,x=>ModelMemory.Read(x,ct.Token),StringComparer.OrdinalIgnoreCase),ct.Token);
-                refreshDeclarations?.Invoke();memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();
+                refreshDeclarations?.Invoke();memoryProfiles=profiles;discovered=result.Models.Concat(registeredDownloads.Values.SelectMany(m=>m)).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();lastScan=result.At;Render();Selection();ModelLibraryChanged?.Invoke();
                 // Cards for models from the Hugging Face cache (and older downloads) are fetched once and kept, so their
                 // card tags and specialty show like a Mason download's.
                 var cardRepos=ModelAbilities.ReposWithoutCards(discovered.Where(m=>m.Task=="Chat"));
@@ -933,7 +933,7 @@ public sealed partial class MainWindow
                 registeredDownloads[job.Id]=models;
                 foreach(var m in models.Where(m=>m.Launchable))memoryProfiles[m.Path]=await Task.Run(()=>ModelMemory.Read(m,CancellationToken.None));
             }
-            discovered=models.Concat(discovered).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();if(discovered.Length>0&&activity.Severity==InfoBarSeverity.Informational)activity.IsOpen=false;Render();Selection();
+            discovered=models.Concat(discovered).DistinctBy(m=>m.Path+"|"+m.AdapterPath,StringComparer.OrdinalIgnoreCase).ToArray();if(discovered.Length>0&&activity.Severity==InfoBarSeverity.Informational)activity.IsOpen=false;Render();Selection();ModelLibraryChanged?.Invoke();
             if(reveal){Navigate("Models");search.Text="";task.SelectedIndex=0;resourceKind.SelectedIndex=0;list.SelectedItem=(list.ItemsSource as IEnumerable<LibraryEntry>)?.FirstOrDefault(e=>e.File!=null&&models.Any(m=>m.Path==e.File.Model.Path));if(list.SelectedItem!=null)list.ScrollIntoView(list.SelectedItem);}
         };
         var acquisition=BuildModelAcquisition();

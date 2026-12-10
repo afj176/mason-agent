@@ -114,8 +114,10 @@ final class ModelAbilitiesTests: XCTestCase {
         let model = ScriptedModel([call("read_file", ["path": "long.txt"]), ModelReply(text: "Done.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Read")
         let result = model.seen[1].last!.content
-        let shown = result.split(separator: "\n").count - 1
-        XCTAssertTrue(result.hasSuffix("[Lines 1–\(shown) of 4000 shown. Read the rest with read_file offset=\(shown + 1) limit=200.]"), String(result.suffix(120)))
+        // The model's copy keeps the start and the end, where the note says how to read on (small-model-harness.md §2).
+        XCTAssertNotNil(result.range(of: #"\[Lines 1–\d+ of 4000 shown\. Read the rest with read_file offset=\d+ limit=200\.\]$"#, options: .regularExpression), String(result.suffix(120)))
+        XCTAssertTrue(result.hasPrefix("1\tline 1 "))
+        XCTAssertTrue(result.contains("characters left out of the middle to fit the model's context."))
         XCTAssertFalse(result.contains("[File clipped.]"))
         try Data(repeating: UInt8(ascii: "a"), count: Workspace.maxFileBytes + 10).write(to: folder.appendingPathComponent("huge.txt"))
         var (store2, session2) = try self.session(.reviewEdits)
@@ -320,7 +322,7 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertEqual(LiveStrip.parts(session).first, "Mason caught \(kinds.count)")
     }
 
-    func testCompactionGoesOnTheLedger() async throws {
+    func testCompactionIsAThreadLineNotOnTheLedger() async throws {
         var (store, session) = try session(.workspaceEdits)
         let model = ScriptedModel([
             ModelReply(toolCalls: [ToolCall(id: "a", name: "read_file", arguments: #"{"path":"index.html"}"#)]),
@@ -332,7 +334,8 @@ final class ModelAbilitiesTests: XCTestCase {
         ])
         model.window = 1000
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Look")
-        XCTAssertEqual(session.caught?.map(\.kind), ["compaction"])
+        XCTAssertTrue((session.caught ?? []).isEmpty)
+        XCTAssertEqual(session.turns.last?.compacted?.count, 1)
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.contexts["1000"]?.compactions, 1)
     }
 

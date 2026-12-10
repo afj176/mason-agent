@@ -130,6 +130,12 @@ Type: files; Name: "{app}\workloads.json"
 Type: files; Name: "{app}\workloads.lnl.json"
 Type: files; Name: "{app}\workloads.qnn.json"
 Type: files; Name: "{app}\workloads.stx.json"
+; The Windows command sandbox, removed on 2026-12-10: its setup helper, network hook, native runtime handoff and
+; compatibility library.
+Type: filesandordirs; Name: "{app}\sandbox-setup"
+Type: filesandordirs; Name: "{app}\native-handoff"
+Type: files; Name: "{app}\Mason.NetworkHook.dll"
+Type: files; Name: "{app}\dbcw.dll"
 ; Files that earlier releases installed under their former names, and a profile import script that is no longer shipped.
 Type: files; Name: "{app}\DbCowboy.Code.Core.*"
 Type: files; Name: "{app}\DbCowboy.NetworkHook.*"

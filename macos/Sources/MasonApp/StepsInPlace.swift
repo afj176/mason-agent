@@ -58,6 +58,9 @@ struct WorkFold: View {
                                 .padding(.horizontal, 12).padding(.vertical, 5)
                         case .step(let row):
                             StepRowView(row: row, activities: activities, changes: turn.changes)
+                        case .marker(let text):
+                            Text(text).font(.system(size: 12)).foregroundStyle(Brand.muted)
+                                .padding(.horizontal, 12).frame(height: 26)
                         }
                     }
                 }

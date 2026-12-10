@@ -143,7 +143,8 @@ const KindWords kWords[] = {
     {"path", "Corrected a path", "path corrected", "paths corrected"},
     {"stale_edit", "Made it re-read a changed file", "re-read of a changed file", "re-reads of changed files"},
     {"type_note", "Reported type errors", "type error report", "type error reports"},
-    {"compaction", "Compacted the context", "compaction", "compactions"},
+    // A compaction is not on the ledger (small-model-harness.md §6): it is a muted line in the thread. Entries older
+    // sessions recorded for it are left out of the counts.
 };
 const KindWords* words(const std::string& kind) {
     for (const KindWords& item : kWords) {
@@ -182,10 +183,14 @@ std::vector<std::pair<std::string, int>> breakdown(const std::vector<Caught>& en
 }
 
 std::string outcome(const std::vector<Caught>& entries) {
-    if (entries.empty()) return "";
     std::vector<std::string> parts;
-    for (const auto& [kind, count] : breakdown(entries)) parts.push_back(counted(kind, count));
-    return "Mason caught " + std::to_string(entries.size()) + ": " + join(parts, ", ");
+    int total = 0;
+    for (const auto& [kind, count] : breakdown(entries)) {
+        parts.push_back(counted(kind, count));
+        total += count;
+    }
+    if (total == 0) return "";
+    return "Mason caught " + std::to_string(total) + ": " + join(parts, ", ");
 }
 }  // namespace caught
 

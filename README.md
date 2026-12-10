@@ -36,7 +36,7 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 - **One window.** Your projects, sessions and chats are in the sidebar, and the conversation is in the centre.
 - **You set the access.** A chip under the message box sets what Mason may do in the session: Plan (read and answer only), Ask before changes, Edit files or Auto. Shift+Tab switches it.
 - **Review what changed.** A run that changes files ends with a card listing them. Open the diff, then keep or undo each file or each part of one. Comment on a line to ask Mason to fix it.
-- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. Commands run in your system's sandbox: they can change only the project, and have no network unless you allow a destination.
+- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. On macOS and Linux, commands run in the system's sandbox: they can change only the project, and have no network unless you allow a destination. On Windows, commands run as you, so Mason asks the first time it wants to run one. Choose **Always allow** and commands that start the same way run without asking in that project.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you have edited since are left alone.
 - **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
 - **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
@@ -73,7 +73,7 @@ All downloads are on the [latest release](https://github.com/afj176/mason-agent/
 
 Both are x64 and need nothing else installed. Releases are not code-signed yet, so Windows SmartScreen may warn the first time: choose **More info → Run anyway**.
 
-Git for Windows is optional and lets commands run in Git Bash. Running PowerShell in Auto needs a one-time setup that asks for administrator approval.
+Git for Windows is optional and lets commands run in Git Bash.
 
 ### macOS
 

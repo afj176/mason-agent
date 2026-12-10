@@ -252,6 +252,7 @@ final class AppModel: ObservableObject {
             notificationRouter.open = { [weak self] id in Task { @MainActor in self?.openBackground(id) } }
             UNUserNotificationCenter.current().delegate = notificationRouter
         }
+        modelWatchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in await self?.watchModelServers() } }
         refreshBackground()
         backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
     }
@@ -364,6 +365,9 @@ final class AppModel: ObservableObject {
     // MARK: schedules and notifications
 
     private var scheduleTimer: Timer?
+    /// Looks every few seconds for a model started or stopped outside the app, so the composer's line follows it.
+    private var modelWatchTimer: Timer?
+    var modelWatchBusy = false
     private var schedulesRunning = false
     @Published var scheduleStatus = ""
 
@@ -482,6 +486,8 @@ final class AppModel: ObservableObject {
     func sendChat() {
         let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chatRunning, let chatStore, let current = chat, !text.isEmpty || !chatAttachments.isEmpty else { return }
+        // No model to answer: the line above the box says so and the draft stays (small-model-harness.md §7).
+        if composerGate.blocksSend { return }
         if modelChip.isLoading { hold(text, chat: true); return }
         guard let endpoint, let client = try? OpenAIClient(endpoint) else {
             noModelShown = true
@@ -682,6 +688,7 @@ final class AppModel: ObservableObject {
             return
         }
         // While a model loads, the message waits and is sent when the model is ready.
+        if composerGate.blocksSend { return }
         if modelChip.isLoading { hold(text, chat: false); return }
         guard let endpoint, let model = try? OpenAIClient(endpoint) else {
             noModelShown = true

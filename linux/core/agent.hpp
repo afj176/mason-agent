@@ -29,7 +29,21 @@ struct ApprovalRequest {
     /// stores the chosen index in `chosen` and answers true, or answers false for the last choice. No always-allow rule.
     std::vector<std::string> choices = {};
     std::shared_ptr<int> chosen = nullptr;
+    /// For a command (small-model-harness.md §4): the card's heading ("Run this command?", or "Run outside the
+    /// sandbox?"), with `title` the command as the model wrote it and the first line of `detail` the shell and the
+    /// folder ("bash · in src"). Empty for everything else, which is headed "Review <tool>".
+    std::string heading = "";
 };
+
+/// The ask's words for a command (small-model-harness.md §4), the same as Windows.
+namespace command_ask {
+inline constexpr const char* kHeading = "Run this command?";
+/// "bash · in src": the shell's name (nothing for run_command, which runs the program itself) and the folder relative to the project, or the
+/// project folder's name when it runs there.
+std::string where(const std::string& shell, const std::string& root, const std::string& folder);
+/// A program and its arguments as one line a person reads: quoted only where needed.
+std::string line(const std::string& program, const std::vector<std::string>& arguments);
+}  // namespace command_ask
 
 /// Where a running request stands, for the live strip beside the context counter.
 struct RunProgress {
@@ -63,16 +77,32 @@ struct AgentEvent {
 };
 
 /// Always-allow rules a user saved for one project. They only skip the prompt; they never widen the sandbox.
+/// A rule with `allow` false is a deny rule (saved as "allow": false): it refuses without asking and wins over any
+/// allow rule. Commands are matched part by part (docs/design/small-model-harness.md §3); everything else by prefix.
 class ApprovalRules {
 public:
-    struct Rule { std::string tool, prefix; };
+    struct Rule {
+        std::string tool, prefix;
+        bool allow = true;
+    };
     ApprovalRules(const fs::path& home, const std::string& workspace);
     const std::vector<Rule>& rules() const { return rules_; }
+    /// True when the rules let this run without asking.
     bool allows(const std::string& tool, const std::string& subject) const;
-    void add(const std::string& tool, const std::string& prefix);
+    /// What the rules decide: true (allowed), false (a deny rule matched) or nothing (ask the user).
+    std::optional<bool> decide(const std::string& tool, const std::string& subject) const;
+    void add(const std::string& tool, const std::string& prefix, bool allow = true);
     void remove(size_t index);
-    /// The program and its first argument for a command ("git status"), the folder for a file.
+    /// The program and its first argument for a command ("git status", never a cd), the folder for a file.
     static std::string suggestion(const std::string& tool, const std::string& subject);
+    /// Whether a tool's subject is a command line, matched part by part.
+    static bool is_command(const std::string& tool);
+    /// A command split into parts at &&, ||, ;, |, & and line breaks outside quotes, each part as its words, with
+    /// leading `cd DIR` parts dropped. Nothing when the command has $( or a backtick: that always asks.
+    static std::optional<std::vector<std::vector<std::string>>> command_parts(const std::string& command);
+    /// Whether a rule's words start a part's words: "dotnet build" matches "dotnet build -c Release", not
+    /// "dotnet buildx". The program is compared by name, so "/usr/bin/git status" is "git status".
+    static bool part_matches(const std::string& rule, const std::vector<std::string>& part);
 private:
     void persist() const;
     fs::path file_;

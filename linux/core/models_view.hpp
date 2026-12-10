@@ -248,4 +248,31 @@ std::string thinking_choice_for(const ModelEndpoint& endpoint, const std::option
 /// where every request is planning, so "on". Empty sends nothing.
 std::string thinking_for(const std::string& choice, Permission permission, bool ask_only);
 
+// ---- no model, no send (docs/design/small-model-harness.md §7) ----------------------------------------------------
+
+/// Whether the composer may send, and what the line above it says when it may not.
+struct SendGate {
+    enum class Kind {
+        Ready,           ///< a model is in use, or the one chosen is a server the user runs (never gated)
+        Loading,         ///< Mason is starting a model: a message is held until it is ready
+        StoppedKnown,    ///< the model chosen is one Mason runs, it is stopped, and its file is known: `Load <name>`
+        StoppedUnknown,  ///< the model chosen is one Mason ran, stopped, and its file is not known
+        None,            ///< no model was ever chosen
+    };
+    Kind kind = Kind::None;
+    /// For StoppedKnown: the model Load starts.
+    std::string name, path;
+    /// Send is disabled and the line shows.
+    bool blocks() const { return kind == Kind::StoppedKnown || kind == Kind::StoppedUnknown || kind == Kind::None; }
+    /// `No model is running.` or `Choose a model to start.`; empty when not blocked.
+    std::string text() const;
+};
+/// Mason's own servers are started with the alias "mason-<id>".
+bool mason_alias(const std::string& model);
+/// `in_use`: a model is connected (Mason's or the user's own). `loading`: Mason is starting one. `last` and
+/// `last_path`: the endpoint and the file chosen last (preferences). `library`: the models on this PC, for the name.
+/// `file_here`: the last file still exists (the library may not have been scanned yet).
+SendGate send_gate(bool in_use, bool loading, const std::optional<ModelEndpoint>& last, const std::string& last_path,
+                   const std::vector<LocalModel>& library, bool file_here);
+
 }  // namespace mason::models_view

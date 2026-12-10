@@ -55,6 +55,48 @@ extension AppModel {
     /// says no model is running.
     var modelReady: Bool { if case .ready = modelChip { return true }; return false }
 
+    // MARK: no model, no send (small-model-harness.md §7)
+
+    /// Whether the composers in Coding and Chat may send, and the line above them when they may not.
+    var composerGate: ComposerGate {
+        let chip = modelChip
+        // Preferences are read only when no model is in use, so a run that streams never reads the disk for this.
+        if chip.isLoading { return .loading }
+        if endpoint != nil { return .ready }
+        let preferences = Preferences.load()
+        let names = Dictionary(localModels.filter(\.startable).map { ($0.path, $0.name) }, uniquingKeysWith: { first, _ in first })
+        return ComposerGate.decide(chip: chip, endpointInUse: false, scanned: modelsPage.lastScan != nil,
+                                   lastEndpoint: preferences.lastEndpoint, lastModelPath: preferences.lastModelPath,
+                                   failedPath: modelFailure?.model?.path, names: names)
+    }
+
+    /// Load <model> on the composer's line: starts it as Models does, with its remembered context and device.
+    func loadGatedModel() {
+        guard case .stopped(_, let path) = composerGate, let item = localModels.first(where: { $0.path == path }) else { return }
+        let preferences = Preferences.load()
+        if preferences.lastModelPath == path {
+            start(item, context: preferences.lastContext, cpuOnly: preferences.lastCpuOnly ?? false)
+        } else {
+            start(item)
+        }
+    }
+
+    /// Every few seconds: with no model in use and the composer stopped, looks for a server started elsewhere (the
+    /// command line); with one of Mason's servers in use, checks it still listens. Either change scans again.
+    func watchModelServers() async {
+        guard !modelWatchBusy, startingPath == nil, adopting == nil, modelBusy == nil else { return }
+        modelWatchBusy = true
+        defer { modelWatchBusy = false }
+        if let current = endpoint {
+            guard ModelServer.isOwn(current), let port = URL(string: current.url)?.port else { return }
+            let up = await Task.detached { PortCheck.listening(port) }.value
+            if !up { await refreshModels() }
+        } else if composerGate.blocksSend {
+            let found = await LocalServers.detect()
+            if !found.isEmpty { await refreshModels() }
+        }
+    }
+
     /// Clears a failed load from the chip.
     func dismissModelFailure() { modelFailure = nil }
 
