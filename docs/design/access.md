@@ -72,3 +72,53 @@ Tool refusals use the level's name and say how to change it:
 
 User-facing words follow the same rule: background runs, schedules and the welcome page say Plan / Auto, not
 read-only, and new sessions start at Ask before changes.
+
+# Full access and "Allow all commands this session" (boards A–C, approved 2026-12-10)
+
+Board: [Mason full access and session allow](https://claude.ai/artifact/8cgMT1wcgzcVPKnGLXeCnx). Codex has Full Access
+and Claude Code has bypass mode; both stop asking for a whole session. Mason does the same, in two steps.
+
+## Full access, the fifth level (board A)
+
+- After Auto in the menu, in the Shift+Tab cycle (Plan → Ask before changes → Edit files → Auto → Full access → Plan)
+  and in `/access` (`/access full`). Muted line: **Edits, runs any command and opens any site without asking.**
+- Stored as a fifth permission (`FullAccess` / `full`) after Auto. Everything Auto may do, Full access may do too.
+- It never asks before an edit, a command, a site, a language server or a browser preview. Saved "Always deny" rules
+  still refuse what they name, and a project's hooks still ask before they first run (they come from the project's
+  files, not from the model). On macOS and Linux commands also run outside the sandbox and with the internet.
+- The first time Full access is picked on a computer (app or CLI), Mason warns once:
+  **Give Mason full access?** — "For the rest of this session Mason will run any command and open any site without
+  asking. Commands run as you, with your files and internet." Bullets: "Your "Always deny" rules still block what
+  they name." / "Every change can still be undone from the result card." / "Pick another level any time to start
+  asking again." Buttons **Cancel** and **Turn on full access** (amber). Confirming saves `full-access-confirmed` in
+  the settings folder; Cancel keeps the level as it was.
+- The chip turns amber (amber border, light amber fill, shield icon) while Full access is on.
+- It belongs to the session. New sessions start at Ask before changes; a forked session drops it to Ask before
+  changes as Auto does; request_access never offers it; background runs and schedules never start in it.
+- The internet line in the menu reads "Allowed by Full access" while it is on.
+- The model is told: `Access level: Full access. Edits, runs any command and opens any site without asking. ...`
+- Finished steps say **Allowed by Full access** where they say "Allowed once".
+
+## Allow all commands this session (board B)
+
+- The command ask (Run this command?) gains a second button, **Allow all commands this session**, between
+  **Allow once** and **Always allow…**. The CLI's choices are 1. Yes, 2. Yes, all commands this session,
+  3. Always allow "…" in this project, 4. No.
+- Picking it allows this command and every later command in that session without asking, at any level that runs
+  commands. Sites, edits under Ask before changes and other asks still ask. Deny rules still refuse.
+- It lives in memory only: closing the app or the CLI clears it, nothing is written, and background runs started
+  from the session don't inherit it.
+- While it is on, a pill **Commands allowed ✕** sits after the access chip; ✕ (or `/access ask-commands` in the CLI)
+  turns asking back on. Picking Plan also clears it.
+- Finished steps say **Allowed for this session**.
+
+## Words (all platforms)
+
+| Where | Words |
+|---|---|
+| Menu row | Full access — Edits, runs any command and opens any site without asking. |
+| Auto row (Windows, no sandbox) | Auto — Edits land; commands you allowed run, others ask. |
+| Ask button | Allow all commands this session |
+| Pill | Commands allowed (✕: "Ask before commands again") |
+| Step note | Allowed by Full access · Allowed for this session |
+| CLI flag | `mason --full-access` starts a session at Full access (no warning; the flag is the consent). |
