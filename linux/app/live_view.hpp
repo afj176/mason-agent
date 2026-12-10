@@ -56,6 +56,9 @@ public:
     void tick(live::Turn& turn);
     /// How many rows were made: never more than the items, and never remade.
     size_t rows_made() const { return made_; }
+    /// What "Search settings" under a failed web_search does (search-providers.md §4). Set before the first update;
+    /// without it the failed search shows its words only in its result.
+    void on_search_settings(std::function<void()> open) { search_settings_ = std::move(open); }
 
 private:
     struct Row {
@@ -70,6 +73,8 @@ private:
         Gtk::Label* body = nullptr;
         std::shared_ptr<StreamingText> text;
         std::string shown_state;
+        /// A web_search row: why it failed and the Search settings link, filled once it fails.
+        Gtk::Box* search_note = nullptr;
     };
     Row make(const live::Item& item);
     void refresh(Row& row, const live::Item& item);
@@ -83,6 +88,7 @@ private:
     TableRenderer table_;
     std::map<std::string, Row> rows_;
     size_t made_ = 0;
+    std::function<void()> search_settings_;
 };
 
 }  // namespace mason::app

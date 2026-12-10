@@ -234,6 +234,7 @@ std::vector<DiffLine> visible_rows(const std::vector<DiffLine>& rows) {
 
 MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : controller_(controller), models_(controller), chat_(controller), settings_(controller) {
     install_style();
+    chat_.open_settings = [this] { open_settings(); };
     rich_host().open = [this](const PreviewItem& item) { show_in_preview(item); };
     rich_host().open_file = [this](const std::string& path, int line) { show_file(path, line); };
     rich_host().workspace = [this]() -> std::string {
@@ -2313,7 +2314,10 @@ void MainWindow::refresh_transcript() {
         TurnView view;
         view.id = turn.id;
         view.print = print;
-        if (live) view.live = std::make_unique<LiveView>(true);
+        if (live) {
+            view.live = std::make_unique<LiveView>(true);
+            view.live->on_search_settings([this] { open_settings(); });
+        }
         view.widget = turn_widget(turn, activities, view.live.get(), &view.has_card);
         if (view.live) view.live->update(controller_.live);
         if (kept < turn_views_.size() && turn_views_[kept].id == turn.id) {

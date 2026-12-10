@@ -123,6 +123,8 @@ class ChatPage : public Gtk::Box {
 public:
     explicit ChatPage(Controller& controller);
     void refresh();
+    /// Opens Settings: the Search settings link under a failed web search.
+    std::function<void()> open_settings;
 
 private:
     void refresh_buttons();
