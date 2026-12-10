@@ -331,7 +331,22 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     sidebar_box_.append(*sidebar_scroll);
     sidebar_box_.append(update_card());
     sidebar_box_.append(foot_);
-    GtkWidget* sidebar_view = GTK_WIDGET(sidebar_box_.gobj());
+    {
+        const Preferences saved = Preferences::load();
+        sidebar_width_ = saved.sidebar_width;
+        thread_beside_ = saved.thread_beside_panel;
+        changes_list_width_ = saved.changes_list_width;
+    }
+    // The sidebar's right edge drags (200–400 px) while it is open; the rail keeps its 52 px.
+    auto* sidebar_overlay = Gtk::make_managed<Gtk::Overlay>();
+    sidebar_overlay->set_child(sidebar_box_);
+    sidebar_seam_ = panel_seam(
+        "Resize sidebar", [this](double change) { set_sidebar_width(sidebar_width() + static_cast<int>(std::lround(change))); },
+        [this] { save_seams(); }, [this] { set_sidebar_width(0); save_seams(); });
+    sidebar_seam_->add_css_class("panel-seam-bare");
+    sidebar_seam_->set_halign(Gtk::Align::END);
+    sidebar_overlay->add_overlay(*sidebar_seam_);
+    GtkWidget* sidebar_view = GTK_WIDGET(sidebar_overlay->gobj());
 
     // ---- session page ----
     transcript_.set_margin(24);
@@ -763,7 +778,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     side_stack_.add(review_, "review");
     side_stack_.set_vexpand(true);
     side_.append(side_stack_);
-    side_.set_size_request(420, -1);
+    side_.set_size_request(360, -1);
     side_.set_visible(false);
     conversation_overlay_.set_child(*conversation);
     build_notes();
@@ -780,6 +795,69 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     paned->set_resize_end_child(true);
     paned->set_shrink_start_child(false);
     paned->set_shrink_end_child(false);
+    // The seam's position is the thread column's width (the thread and its 48 px of margins) while the panel is open.
+    // Only the user's moves are kept: a drag (a button is down) or F8 then Left/Right (the paned has focus). Mason
+    // placing it, and a narrowing window pushing it, are not.
+    session_paned_ = paned;
+    paned->property_position().signal_changed().connect([this] {
+        if (!changes_toggle_.get_active()) return;
+        fit_thread(true);
+        if (placing_seam_ || !(seam_pressed_ || session_paned_->has_focus())) return;
+        thread_beside_ = std::max(420, session_paned_->get_position() - 48);
+        if (seam_pressed_) seam_moved_ = true;
+        else save_seams();
+    });
+    // A wider window gives the thread back the width that was chosen.
+    paned->property_max_position().signal_changed().connect([this] {
+        if (changes_toggle_.get_active() && !seam_pressed_) Glib::signal_idle().connect_once([this] { place_seam(); });
+    });
+    {
+        // A double-click on the seam puts the thread back to 520 px. It is read from the presses themselves: the paned
+        // claims a press on its handle for dragging, which stops a click gesture from counting to two.
+        GtkEventController* presses = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(presses, GTK_PHASE_CAPTURE);
+        g_signal_connect(presses, "event", G_CALLBACK((+[](GtkEventControllerLegacy*, GdkEvent* event, gpointer self) -> gboolean {
+            auto* window = static_cast<MainWindow*>(self);
+            if (gdk_event_get_event_type(event) == GDK_BUTTON_PRESS) {
+                window->seam_pressed_ = true;
+                GtkWidget* paned = GTK_WIDGET(window->session_paned_->gobj());
+                GtkNative* native = gtk_widget_get_native(paned);
+                double x = 0, y = 0, shift_x = 0, shift_y = 0;
+                gdk_event_get_position(event, &x, &y);
+                gtk_native_get_surface_transform(native, &shift_x, &shift_y);
+                graphene_point_t at = GRAPHENE_POINT_INIT(static_cast<float>(x - shift_x), static_cast<float>(y - shift_y)), in;
+                const bool on_seam = gtk_widget_compute_point(GTK_WIDGET(native), paned, &at, &in) &&
+                                     std::abs(in.x - window->session_paned_->get_position()) <= 10;
+                int twice_within = 400;
+                g_object_get(gtk_widget_get_settings(paned), "gtk-double-click-time", &twice_within, nullptr);
+                const guint32 time = gdk_event_get_time(event);
+                const bool twice = on_seam && window->seam_last_press_ && time - window->seam_last_press_ <= static_cast<guint32>(twice_within);
+                window->seam_last_press_ = on_seam && !twice ? std::max<guint32>(time, 1) : 0;
+                if (twice && window->changes_toggle_.get_active()) {
+                    window->thread_beside_ = 0;
+                    // What the rest of this press does to the seam (the panel's own minimum pushing it) is not a choice.
+                    window->seam_pressed_ = false;
+                    window->seam_moved_ = false;
+                    window->place_seam();
+                    window->save_seams();
+                }
+            }
+            if (gdk_event_get_event_type(event) == GDK_BUTTON_RELEASE) {
+                if (window->seam_pressed_ && window->seam_moved_) window->save_seams();
+                window->seam_pressed_ = false;
+                window->seam_moved_ = false;
+            }
+            return FALSE;
+        })), this);
+        gtk_widget_add_controller(GTK_WIDGET(paned->gobj()), presses);
+        // The handle is the paned's child that is neither side; it gets the seam's name.
+        for (Gtk::Widget* child = paned->get_first_child(); child; child = child->get_next_sibling()) {
+            if (child != thread_column && child != &side_) {
+                gtk_accessible_update_property(GTK_ACCESSIBLE(child->gobj()), GTK_ACCESSIBLE_PROPERTY_LABEL, "Resize side panel", -1);
+                child->set_tooltip_text("Resize side panel");
+            }
+        }
+    }
 
     // The session header (48 px): title, "<project> · <branch>", then Changes +N, Preview and ⋯.
     session_header_.add_css_class("session-header");
@@ -953,11 +1031,11 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     changes_toggle_.signal_toggled().connect([this] {
         const bool open = changes_toggle_.get_active();
         side_.set_visible(open);
-        // The thread shrinks to 520 px and the sidebar folds to the rail while the panel is open.
-        adw_clamp_set_maximum_size(ADW_CLAMP(thread_clamp_), (open ? 520 : 720) + 48);
-        adw_clamp_set_tightening_threshold(ADW_CLAMP(thread_clamp_), (open ? 520 : 720) + 48);
-        adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp_), open ? 520 : 720);
-        adw_clamp_set_tightening_threshold(ADW_CLAMP(composer_clamp_), open ? 520 : 720);
+        // The thread shrinks to 520 px (or the width the seam was dragged to) and the sidebar folds to the rail while
+        // the panel is open.
+        session_paned_->get_start_child()->set_size_request(open ? 420 + 48 : -1, -1);
+        if (open) place_seam();
+        fit_thread(open);
         if (!rail_chosen_) set_rail(open);
         if (!open) side_stack_.set_visible_child("panel");
         set_compact_composer(open);
@@ -1069,12 +1147,12 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     GtkWidget* content_view = adw_toolbar_view_new();
     adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(content_view), GTK_WIDGET(stack_));
 
-    // The sidebar is on every page: 252 px, or the 52 px rail.
+    // The sidebar is on every page: 252 px (or as dragged), or the 52 px rail.
     split_ = adw_overlay_split_view_new();
     adw_overlay_split_view_set_sidebar(ADW_OVERLAY_SPLIT_VIEW(split_), sidebar_view);
     adw_overlay_split_view_set_content(ADW_OVERLAY_SPLIT_VIEW(split_), content_view);
-    adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), 252);
-    adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), 252);
+    adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), sidebar_width());
+    adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), sidebar_width());
     adw_overlay_split_view_set_sidebar_width_fraction(ADW_OVERLAY_SPLIT_VIEW(split_), 0.25);
     GtkWidget* window_view = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(window_view), header);
@@ -1424,6 +1502,47 @@ void MainWindow::set_compact_composer(bool compact) {
     else composer_card_->remove_css_class("composer-compact");
 }
 
+int MainWindow::sidebar_width() const { return sidebar_width_ > 0 ? std::clamp(sidebar_width_, 200, 400) : 252; }
+
+void MainWindow::set_sidebar_width(int width) {
+    sidebar_width_ = width > 0 ? std::clamp(width, 200, 400) : 0;
+    if (rail_) return;
+    adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), sidebar_width());
+    adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), sidebar_width());
+}
+
+int MainWindow::thread_beside_width() const {
+    const int wanted = thread_beside_ > 0 ? thread_beside_ : 520;
+    // The paned's width less the thread's margins, the handle and 360 px for the panel.
+    const int width = session_paned_ ? session_paned_->get_width() : 0;
+    const int most = width > 0 ? std::max(420, width - 48 - 1 - 360) : wanted;
+    return std::clamp(wanted, 420, std::max(420, most));
+}
+
+void MainWindow::place_seam() {
+    if (!session_paned_ || !changes_toggle_.get_active()) return;
+    placing_seam_ = true;
+    session_paned_->set_position(thread_beside_width() + 48);
+    placing_seam_ = false;
+}
+
+void MainWindow::fit_thread(bool open) {
+    // While the panel is open the thread fills the column the seam leaves it; the request box is as wide as the thread.
+    const int thread = open && session_paned_ ? std::max(420, session_paned_->get_position() - 48) : 720;
+    adw_clamp_set_maximum_size(ADW_CLAMP(thread_clamp_), thread + 48);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(thread_clamp_), thread + 48);
+    adw_clamp_set_maximum_size(ADW_CLAMP(composer_clamp_), thread);
+    adw_clamp_set_tightening_threshold(ADW_CLAMP(composer_clamp_), thread);
+}
+
+void MainWindow::save_seams() {
+    Preferences preferences = Preferences::load();
+    preferences.thread_beside_panel = thread_beside_;
+    preferences.sidebar_width = sidebar_width_;
+    preferences.changes_list_width = changes_list_width_;
+    preferences.save();
+}
+
 void MainWindow::set_rail(bool rail) {
     rail_ = rail;
     // The rail keeps the icons of New session, Search, Models, Add project and Settings.
@@ -1438,9 +1557,10 @@ void MainWindow::set_rail(bool rail) {
     else sidebar_box_.remove_css_class("rail");
     update_card_shown_.clear();
     refresh_update_card();
-    const int width = rail ? 52 : 252;
+    const int width = rail ? 52 : sidebar_width();
     adw_overlay_split_view_set_min_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), width);
     adw_overlay_split_view_set_max_sidebar_width(ADW_OVERLAY_SPLIT_VIEW(split_), width);
+    if (sidebar_seam_) sidebar_seam_->set_visible(!rail);
     rail_toggle_.set_tooltip_text(rail ? "Show the sidebar" : "Fold the sidebar");
 }
 
@@ -2044,7 +2164,7 @@ Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
     card->add_css_class("approval-card");
     // small-model-harness.md §4: the card is no wider than the message box under it (the same clamp and margins).
     GtkWidget* clamp = adw_clamp_new();
-    const int widest = changes_toggle_.get_active() ? 520 : 720;
+    const int widest = adw_clamp_get_maximum_size(ADW_CLAMP(composer_clamp_));
     adw_clamp_set_maximum_size(ADW_CLAMP(clamp), widest);
     adw_clamp_set_tightening_threshold(ADW_CLAMP(clamp), widest);
     adw_clamp_set_child(ADW_CLAMP(clamp), GTK_WIDGET(card->gobj()));

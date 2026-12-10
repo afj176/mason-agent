@@ -128,6 +128,9 @@ public sealed partial class MainWindow
         // small-model-harness.md §7: "No model is running." above the message box, with Load and Open Models.
         var (chatModelLine, showChatGate) = ModelGateLine();
         Grid libraryPanel = null!, previewPanel = null!;
+        // Preview's width: 0 follows the window (27%, 300–420 px); dragging its left edge keeps the width chosen.
+        double previewWidth = preferences.ChatPreviewWidth;
+        PanelDivider previewSeam = null!;
         chatPreviewShowing = () => previewPanel?.Visibility == Visibility.Visible ? previewDrawn : null;
         var saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(550) };
         void Save()
@@ -552,6 +555,19 @@ public sealed partial class MainWindow
         var previewHead = Toolbar(Text("Preview", 18), previewClose);
         previewPanel = Vertical(Stack(previewHead, artifacts, previewMode, previewNote), previewHost); SurfaceBehind(previewPanel, new Thickness(14, 12, 14, 12));
         Grid.SetColumn(previewPanel, 2); // added after the conversation so Tab reaches it last
+        double PreviewWidth(double width) => previewWidth > 0 ? Math.Clamp(previewWidth, 300, Math.Max(300, width - 300 - 32)) : Math.Clamp(width * .27, 300, 420);
+        previewSeam = new PanelDivider { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(-11, 0, 0, 0), Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(previewSeam, "Resize Preview");
+        Grid.SetColumn(previewSeam, 2); layout.Children.Add(previewSeam);
+        previewSeam.Moved += change => { previewWidth = PreviewWidth(layout.ActualWidth) - change; Arrange(); };
+        previewSeam.Reset += () => { previewWidth = 0; Arrange(); SavePreviewWidth(); };
+        previewSeam.Finished += SavePreviewWidth;
+        void SavePreviewWidth()
+        {
+            if (previewWidth > 0) previewWidth = PreviewWidth(layout.ActualWidth);
+            preferences = preferences with { ChatPreviewWidth = previewWidth };
+            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+        }
         void Arrange()
         {
             double width = layout.ActualWidth > 0 ? layout.ActualWidth : 1300;
@@ -563,7 +579,8 @@ public sealed partial class MainWindow
             if (width < 1100 && showLibrary && showPreview) { if (forcedPanel == "preview") showLibrary = false; else showPreview = false; }
             libraryPanel.Visibility = showLibrary ? Visibility.Visible : Visibility.Collapsed; previewPanel.Visibility = showPreview ? Visibility.Visible : Visibility.Collapsed;
             layout.ColumnDefinitions[0].Width = new GridLength(showLibrary ? width < 1300 ? 236 : 264 : 0);
-            layout.ColumnDefinitions[2].Width = new GridLength(showPreview ? Math.Clamp(width * .27, 300, 420) : 0);
+            layout.ColumnDefinitions[2].Width = new GridLength(showPreview ? PreviewWidth(width) : 0);
+            previewSeam.Visibility = previewPanel.Visibility;
             ToolTipService.SetToolTip(libraryToggle, showLibrary ? "Collapse conversation library" : "Show conversation library");
             ToolTipService.SetToolTip(previewToggle, showPreview ? "Close Preview" : "Show Preview");
             SyncPreviewMark();

@@ -986,6 +986,11 @@ Preferences Preferences::load() {
         preferences.full_step_details = saved.value("fullStepDetails", false);
         preferences.step_limit = saved.value("stepLimit", 0);
         preferences.time_limit_minutes = std::max(0, saved.value("timeLimitMinutes", 0));
+        preferences.thread_beside_panel = std::max(0, saved.value("threadBesidePanel", 0));
+        preferences.sidebar_width = std::max(0, saved.value("sidebarWidth", 0));
+        preferences.changes_list_width = std::max(0, saved.value("changesListWidth", 0));
+        preferences.chat_preview_width = std::max(0, saved.value("chatPreviewWidth", 0));
+        preferences.chat_preview_height = std::max(0, saved.value("chatPreviewHeight", 0));
         if (saved.contains("thinking") && saved["thinking"].is_string()) preferences.thinking = saved["thinking"].get<std::string>();
         if (saved.contains("modelFolders") && saved["modelFolders"].is_array()) {
             for (const json& folder : saved["modelFolders"]) {
@@ -1006,6 +1011,13 @@ void Preferences::save() const {
     if (full_step_details) saved["fullStepDetails"] = true;
     if (step_limit > 0) saved["stepLimit"] = step_limit;
     if (time_limit_minutes > 0) saved["timeLimitMinutes"] = time_limit_minutes;
+    if (thread_beside_panel > 0) saved["threadBesidePanel"] = thread_beside_panel;
+    if (sidebar_width > 0) saved["sidebarWidth"] = sidebar_width;
+    if (changes_list_width > 0) saved["changesListWidth"] = changes_list_width;
+    if (chat_preview_width > 0 && chat_preview_height > 0) {
+        saved["chatPreviewWidth"] = chat_preview_width;
+        saved["chatPreviewHeight"] = chat_preview_height;
+    }
     if (!model_folders.empty()) saved["modelFolders"] = model_folders;
     if (last_endpoint) saved["lastEndpoint"] = {{"url", last_endpoint->url}, {"model", last_endpoint->model}};
     try { write_file_atomic(data_home() / "preferences.json", saved.dump(1)); } catch (const Error&) {}

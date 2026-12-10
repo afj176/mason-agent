@@ -3,6 +3,9 @@
 // Undo file and "Undo this part" on each part, and comments on lines that Mason can be asked to fix.
 #include "window.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace mason::app {
 
 namespace {
@@ -156,10 +159,11 @@ void MainWindow::refresh_review() {
     auto* body = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 0);
     body->set_vexpand(true);
 
-    // ---- the file list: 220 px, a mark for each file's state, the lines added, and the tally at its foot ----
+    // ---- the file list: 220 px (160 up to half the panel as dragged), a mark for each file's state, the lines added,
+    // and the tally at its foot ----
     auto* list_column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 0);
     list_column->add_css_class("review-files");
-    list_column->set_size_request(220, -1);
+    list_column->set_size_request(changes_list_width_ > 0 ? std::max(160, changes_list_width_) : 220, -1);
     list_column->set_hexpand(false);
     auto* list = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 1);
     list->set_margin(6);
@@ -211,6 +215,22 @@ void MainWindow::refresh_review() {
     tally->set_wrap(true);
     list_column->append(*tally);
     body->append(*list_column);
+    // Its edge drags; the list's own border is the line.
+    auto* list_seam = panel_seam(
+        "Resize the list of changed files",
+        [this, list_column, body](double change) {
+            const int now = changes_list_width_ > 0 ? changes_list_width_ : list_column->get_width() > 0 ? list_column->get_width() : 220;
+            changes_list_width_ = std::clamp(now + static_cast<int>(std::lround(change)), 160, std::max(160, body->get_width() / 2));
+            list_column->set_size_request(changes_list_width_, -1);
+        },
+        [this] { save_seams(); },
+        [this, list_column] {
+            changes_list_width_ = 0;
+            list_column->set_size_request(220, -1);
+            save_seams();
+        });
+    list_seam->add_css_class("panel-seam-bare");
+    body->append(*list_seam);
 
     // ---- the file: its name, what happened to it, Undo file, Keep file and Open ↗, then its parts ----
     const keep::File& file = *std::find_if(files.begin(), files.end(), [&](const keep::File& item) { return item.path == review_path_; });

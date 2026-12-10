@@ -34,7 +34,8 @@ public sealed partial class MainWindow
     ChangesPanel BuildChangesPanel(CodeStore store, Func<CodeSession?> current, Action changed, Action<string> openFile, Func<Task> sendNow, Action<string> say)
     {
         var view = new Grid();
-        view.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
+        // The file list is 220 px unless its edge was dragged (160 px up to half the panel).
+        view.ColumnDefinitions.Add(new() { Width = new GridLength(preferences.ChangesListWidth > 0 ? preferences.ChangesListWidth : 220) });
         view.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         view.RowDefinitions.Add(new() { Height = GridLength.Auto });
         view.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
@@ -56,6 +57,18 @@ public sealed partial class MainWindow
         Grid.SetRow(tally, 1); list.Children.Add(tally);
         var listEdge = new Border { Child = list, BorderBrush = null, Style = Token("MasonSidebar"), Background = null };
         Grid.SetRow(listEdge, 1); view.Children.Add(listEdge);
+        var listSeam = new PanelDivider { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, -3, 0) };
+        AutomationProperties.SetName(listSeam, "Resize the list of changed files");
+        Grid.SetRow(listSeam, 1); view.Children.Add(listSeam);
+        double ListWidth(double width) => Math.Clamp(width, 160, Math.Max(160, view.ActualWidth / 2));
+        listSeam.Moved += change => view.ColumnDefinitions[0].Width = new GridLength(ListWidth(view.ColumnDefinitions[0].ActualWidth + change));
+        void SaveListWidth(double width)
+        {
+            preferences = preferences with { ChangesListWidth = width };
+            try { Store.Write("appearance.json", preferences); } catch (IOException) { }
+        }
+        listSeam.Finished += () => SaveListWidth(view.ColumnDefinitions[0].Width.Value);
+        listSeam.Reset += () => { view.ColumnDefinitions[0].Width = new GridLength(220); SaveListWidth(0); };
 
         var fileName = new TextBlock { FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
         var fileState = new TextBlock { Style = Token("MasonCaptionTertiary"), VerticalAlignment = VerticalAlignment.Center };

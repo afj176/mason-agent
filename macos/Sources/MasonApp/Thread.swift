@@ -10,6 +10,19 @@ import MasonCore
 struct SessionView: View {
     @EnvironmentObject var model: AppModel
     @Binding var showChanges: Bool
+    /// The thread's width beside the side panel, saved; 0 is the spec's 520 points (thread-first.md §3).
+    @AppStorage("threadBesidePanel") private var savedBeside: Double = 0
+    /// The width while the seam is being moved; nil follows the saved one.
+    @State private var beside: CGFloat?
+    @State private var available: CGFloat = 0
+
+    /// At least 420 points of thread and 360 of panel, whatever was dragged or saved.
+    var besideWidth: CGFloat {
+        let wanted = beside ?? CGFloat(savedBeside)
+        let width = wanted > 0 ? wanted : Size.threadBeside
+        let most = available > 0 ? max(420, available - PanelSeam.width - 360) : .infinity
+        return min(max(width, 420), most)
+    }
 
     var body: some View {
         if let session = model.session {
@@ -27,18 +40,80 @@ struct SessionView: View {
                         }
                         ThreadComposer(session: session)
                     }
-                    .frame(width: showChanges ? Size.threadBeside : nil)
-                    .frame(maxWidth: showChanges ? Size.threadBeside : .infinity)
+                    .frame(width: showChanges ? besideWidth : nil)
+                    .frame(maxWidth: showChanges ? besideWidth : .infinity)
                     if showChanges {
-                        Rectangle().fill(Brand.seam).frame(width: 1)
+                        PanelSeam(label: "Resize side panel",
+                                  moved: { change in beside = besideWidth + change },
+                                  finished: { savedBeside = Double(besideWidth); beside = nil },
+                                  reset: { beside = nil; savedBeside = 0 })
                         SidePanel(session: session).frame(maxWidth: .infinity)
                     }
                 }
+                .background(GeometryReader { space in
+                    Color.clear
+                        .onAppear { available = space.size.width }
+                        .onChange(of: space.size.width) { _, width in available = width }
+                })
                 .sheet(item: $model.rewinding) { turn in RewindDialog(session: session, turn: turn).environmentObject(model) }
             }
         } else {
             WelcomeView()
         }
+    }
+}
+
+/// A seam that resizes what is beside it: the sidebar, the side panel beside the thread, the list of changed files.
+/// Dragging it, or Left/Right while it has focus, moves it;
+/// a double-click puts it back where it starts. `moved` reports each change in points (positive = right),
+/// `finished` the end of a move, `reset` a double-click.
+struct PanelSeam: View {
+    static let width: CGFloat = 7
+    let label: String
+    var moved: (CGFloat) -> Void
+    var finished: () -> Void
+    var reset: () -> Void
+    @State private var hovering = false
+    /// Where the pointer was at the last change of a drag, in window points; nil when not dragging.
+    @State private var last: CGFloat?
+    @State private var cursorPushed = false
+
+    var body: some View {
+        Rectangle().fill(Brand.seam)
+            .frame(width: hovering || last != nil ? 3 : 1)
+            .frame(width: PanelSeam.width)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onHover { inside in hovering = inside; syncCursor() }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { drag in
+                    let from = last ?? drag.startLocation.x
+                    if drag.location.x != from { moved(drag.location.x - from) }
+                    last = drag.location.x
+                }
+                .onEnded { _ in last = nil; syncCursor(); finished() })
+            .onTapGesture(count: 2) { reset() }
+            .focusable()
+            .onKeyPress(.leftArrow) { moved(-16); finished(); return .handled }
+            .onKeyPress(.rightArrow) { moved(16); finished(); return .handled }
+            .accessibilityElement()
+            .accessibilityLabel(label)
+            .accessibilityHint("Drag, or press Left and Right, to change the width. Double-click to reset.")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: moved(16); finished()
+                case .decrement: moved(-16); finished()
+                @unknown default: break
+                }
+            }
+            .onDisappear { if cursorPushed { NSCursor.pop(); cursorPushed = false } }
+    }
+
+    /// The resize cursor shows while the pointer is over the seam or dragging it, even when a drag leaves the seam.
+    private func syncCursor() {
+        let wanted = hovering || last != nil
+        if wanted, !cursorPushed { NSCursor.resizeLeftRight.push(); cursorPushed = true }
+        else if !wanted, cursorPushed { NSCursor.pop(); cursorPushed = false }
     }
 }
 
