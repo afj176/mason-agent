@@ -16,8 +16,9 @@ static class GapFeatureChecks
         File.WriteAllText(Path.Combine(workspace, "src", "a.txt"), "one");
         File.WriteAllText(Path.Combine(workspace, "keep.txt"), "keep");
         Directory.CreateDirectory(Path.Combine(workspace, "node_modules")); File.WriteAllText(Path.Combine(workspace, "node_modules", "x.js"), "ignored");
+        File.WriteAllText(Path.Combine(workspace, ".gitignore"), "node_modules/\n");
         var before = CodeSnapshots.Capture(settings, workspace);
-        Check(before.Files.Length == 2 && before.Files.All(f => !f.Path.StartsWith("node_modules")), "snapshots skip excluded folders such as node_modules");
+        Check(before.Files.Length == 3 && before.Files.All(f => !f.Path.StartsWith("node_modules")), "snapshots skip what the project's .gitignore hides, such as node_modules");
         File.WriteAllText(Path.Combine(workspace, "src", "a.txt"), "two");            // edited "by a command"
         File.WriteAllText(Path.Combine(workspace, "src", "new.txt"), "created");      // created
         File.Delete(Path.Combine(workspace, "keep.txt"));                             // deleted
@@ -86,6 +87,7 @@ static class GapFeatureChecks
         Check(ToolCallRecovery.TryParse("```json\n{\"tool\":\"run_command\",\"parameters\":{\"executable\":\"git\"}}\n```", tools)?.Name == "run_command", "a fenced call with alternate keys is recovered");
         Check(ToolCallRecovery.TryParse("{\"name\":\"delete_everything\",\"arguments\":{}}", tools) == null, "a tool that was not offered is not recovered");
         Check(ToolCallRecovery.TryParse("<tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call><tool_call>{\"name\":\"read_file\",\"arguments\":{}}</tool_call>", tools) == null, "parallel calls are not recovered");
+        Check(ToolCallRecovery.TryParseAll("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}</tool_call><tool_call>{\"name\":\"run_command\",\"arguments\":{}}</tool_call>", tools, true) is { Count: 2 } both && both[0].Name == "read_file" && both[1].Name == "run_command", "the coding agent recovers several tagged calls in order");
         Check(ToolCallRecovery.TryParse("Use the read_file tool on a.txt.", tools) == null, "prose stays prose");
 
         // G2: quick setup picks the backend for the GPU and the best quantization that fits.

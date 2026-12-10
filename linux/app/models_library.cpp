@@ -207,8 +207,11 @@ void ModelsPage::build_library(Gtk::Box& body) {
             while (!shown_name.empty() && std::string("-._ ").find(shown_name.back()) != std::string::npos) shown_name.pop_back();
         }
         top->append(*clipped(shown_name, {"mp-strong", not_for_mason ? "mp-muted" : "mp-plain"}));
-        if (!quant.empty()) top->append(*label(quant, {"mp-mono-small", "mp-muted"}));
+        // "IQ1_S · 1.6 bits/weight" from the header, with the low-precision line under it below 3.0.
+        const std::string precision = profile ? precision_label(*profile, fs::path(model.path).filename().string()) : quant;
+        if (!precision.empty()) top->append(*label(precision, {"mp-mono-small", "mp-muted"}));
         name->append(*top);
+        if (profile && !precision_warning(*profile).empty()) name->append(*clipped(precision_warning(*profile), {"mp-note", "mp-tight"}));
         const Controller::PickState pick = c.pick_state(model.path);
         if (pick.kind != Controller::PickState::Kind::Selectable) {
             name->append(*clipped(pick.text, {"mp-note", "mp-tight"}));
@@ -319,8 +322,10 @@ Gtk::Widget* ModelsPage::detail_panel(const LocalModel& model) {
     auto* name = wrapped(model.name, {"mp-panel-name"});
     name->set_selectable(true);
     title->append(*name);
-    if (!quant.empty() && !contains_ci(model.name, quant)) title->append(*label(quant, {"mp-mono-small", "mp-muted"}));
+    const std::string precision = precision_label(profile, fs::path(model.path).filename().string());
+    if (!precision.empty() && (precision != quant || !contains_ci(model.name, quant))) title->append(*label(precision, {"mp-mono-small", "mp-muted"}));
     panel->append(*title);
+    if (const std::string warning = precision_warning(profile); !warning.empty()) panel->append(*wrapped(warning, {"mp-note"}));
 
     // A plain sentence from what it declares and its record.
     {

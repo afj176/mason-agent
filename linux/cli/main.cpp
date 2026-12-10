@@ -42,6 +42,7 @@
 #include "chat.hpp"
 #include "abilities.hpp"
 #include "step_out.hpp"
+#include "sandbox.hpp"
 #include "scenes.hpp"
 #include "terminal.hpp"
 #include "live.hpp"
@@ -91,6 +92,8 @@ public:
         turn_.apply(event);
         settle();
         if (event.kind == AgentEvent::Kind::Text) write_text(event.text);
+        // update_plan's list is printed whole each time it changes.
+        if (event.kind == AgentEvent::Kind::Plan) write_text("\nPlan:\n" + event.text + "\n");
     }
     /// The run ended: open text and thinking close, rows still running end.
     void finish() {
@@ -222,6 +225,27 @@ private:
 };
 
 /// When the model's server last answered a request, so the next one need not ask it first whether it is up.
+/// The model server found at launch: the one used last if it still lists its model, else the first one running.
+/// Worked out on its own thread while the session store loads (docs/design/harness-speed.md §9).
+struct Discovered {
+    std::optional<ModelEndpoint> endpoint;
+    std::string name;
+    bool recent = false;
+};
+Discovered discover_running_model() {
+    Discovered found;
+    try {
+        if (const auto last = Preferences::load().last_endpoint) {
+            const auto listed = OpenAIClient::models(last->url);
+            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) return {*last, last->model, true};
+        }
+        const std::vector<RunningServer> servers = detect_servers();
+        if (!servers.empty()) found = {servers[0].endpoint, servers[0].endpoint.model + " (" + servers[0].name + ")", false};
+    } catch (const std::exception&) {
+    }
+    return found;
+}
+
 struct LastAnswer {
     std::string url;
     std::chrono::steady_clock::time_point at{};
@@ -430,6 +454,8 @@ public:
         // The daily checks may still be talking to GitHub: stop them and wait, before exit tears libcurl down.
         checks_.stop();
         server_.reset();
+        // Every save is on disk before the program ends; one that could not be written is said.
+        if (const std::string failed = SessionStore::write_errors(); !failed.empty()) std::cerr << "Mason could not save: " << failed << "\n";
     }
 
 private:
@@ -765,6 +791,10 @@ private:
         // With tracing on, every call to the model is written down.
         const std::unique_ptr<RoleModel> traced = roles::implementer(model, &workspace_, store_.home());
         Agent agent(store_, traced ? static_cast<ChatModel&>(*traced) : model, [&](const ApprovalRequest& request) { return feed.ask(request); }, [&](const AgentEvent& event) { feed.push(event); });
+        const Preferences chosen = Preferences::load();
+        agent.action_limit = Agent::step_limit(chosen.step_limit);                  // /steps
+        agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);        // /timelimit
+        agent.prove_changes = chosen.prove_changes;                                 // /prove
         std::thread worker([&] {
             agent.run(session_, input, cancel);
             std::lock_guard<std::mutex> guard(feed.lock);
@@ -873,10 +903,13 @@ private:
 
     void show(const Activity& activity) {
         if (activity.tool == "delegate_task" && !activity.helper.empty()) return;
-        const std::string mark = activity.state == "completed" ? paint(term::green, "✓") : activity.state == "failed" ? paint(term::red, "✗")
+        // A command that ran and exited nonzero reads "exit N", a result; ✗ is for calls that could not run.
+        const std::optional<int> exit = activity.state == "failed" ? scenes::command(activity).exit_code : std::nullopt;
+        const bool exited = exit && *exit != 0;
+        const std::string mark = activity.state == "completed" ? paint(term::green, "✓") : exited ? paint(term::yellow, "•") : activity.state == "failed" ? paint(term::red, "✗")
                                : activity.state == "denied" ? paint(term::yellow, "⊘") : activity.state == "skipped" ? paint(term::yellow, "↻") : paint(term::dim, "·");
         const std::string label = label_of(activity.tool);
-        const std::string note = activity.state == "denied" ? "  declined" : activity.state == "skipped" ? "  skipped · repeated" : "";
+        const std::string note = exited ? "  Exit " + std::to_string(*exit) : activity.state == "denied" ? "  declined" : activity.state == "skipped" ? "  skipped · repeated" : "";
         term::line("  " + mark + " " + paint(term::bold, label) + " " + term::clip(replace_all(activity.subject, "\n", " "), std::max(10, term::width() - static_cast<int>(label.size() + note.size()) - 8)) + paint(term::dim, note));
         if (activity.state == "skipped" || (activity.tool != "run_shell" && activity.state != "failed")) return;
         std::vector<std::string> lines;
@@ -1061,6 +1094,7 @@ private:
 
     /// Called in raw mode. y allows once, a saves a rule for this project, n or Esc declines.
     bool approve(const ApprovalRequest& request, const CancelToken& cancel) {
+        if (!request.choices.empty()) return choose(request, cancel);
         const std::string tool = label_of(request.tool), bar = paint(term::yellow, "  ▌ ");
         term::line();
         term::line(bar + paint(term::bold, "Review " + tool));
@@ -1110,6 +1144,36 @@ private:
         }
     }
 
+    /// A question with its own answers (the sandbox question): the same three choices as the app, by number.
+    bool choose(const ApprovalRequest& request, const CancelToken& cancel) {
+        const std::string bar = paint(term::yellow, "  ▌ ");
+        const size_t last = request.choices.size() - 1;
+        const auto pick = [&](size_t index) {
+            if (request.chosen) *request.chosen = static_cast<int>(index);
+            term::line(paint(index == last ? term::yellow : term::green, request.choices[index]));
+            return index != last;
+        };
+        term::line();
+        term::line(bar + paint(term::bold, request.title));
+        for (const std::string& line : split(request.detail, '\n')) term::line(bar + term::clip(line, term::width() - 6));
+        if (!term::interactive) {
+            term::line(bar + "Kept blocked: there is no terminal to ask.");
+            if (request.chosen) *request.chosen = static_cast<int>(last);
+            return false;
+        }
+        std::string offered;
+        for (size_t i = 0; i < request.choices.size(); i++) offered += paint(term::accent, std::to_string(i + 1)) + " " + request.choices[i] + "   ";
+        term::write("  " + offered + "› ");
+        term::drain_keys();
+        while (true) {
+            if (cancel->load()) { term::line("cancelled"); return pick(last) && false; }
+            const int pressed = term::key();
+            if (pressed < 0) continue;
+            if (pressed == 3 || pressed == 27) return pick(last);
+            if (pressed >= '1' && pressed < '1' + static_cast<int>(request.choices.size())) return pick(static_cast<size_t>(pressed - '1'));
+        }
+    }
+
     // ---- commands ----------------------------------------------------------------------------------------------
 
     /// Returns false to leave.
@@ -1134,9 +1198,11 @@ private:
             return true;
         }
         if (name == "/resume" || name == "/sessions") {
+            // Listed from the session index; only the one resumed is read whole.
             std::vector<Session> mine;
-            for (const Session& item : store_.sessions_in(workspace_.root())) {
-                if ((!item.turns.empty() || item.id == session_.id) && mine.size() < 20) mine.push_back(item);
+            for (const Session& item : store_.listing()) {
+                if (item.workspace != workspace_.root() && item.project != workspace_.root()) continue;
+                if ((item.turn_count() > 0 || item.id == session_.id) && mine.size() < 20) mine.push_back(item);
             }
             const std::vector<std::string> words = split(rest, ' ', false);
             if (!words.empty() && to_lower(words[0]) == "delete") {
@@ -1162,7 +1228,9 @@ private:
             }
             const int number = rest.empty() ? 0 : std::atoi(rest.c_str());
             if (number >= 1 && static_cast<size_t>(number) <= mine.size()) {
-                session_ = mine[static_cast<size_t>(number) - 1];
+                const std::optional<Session> whole = store_.load(mine[static_cast<size_t>(number) - 1].id);
+                if (!whole) throw Error("That session could not be read.");
+                session_ = *whole;
                 term::line("  Resumed " + paint(term::bold, session_.title) + paint(term::dim, "  ·  " + mode_name()));
                 return true;
             }
@@ -1206,6 +1274,54 @@ private:
             return true;
         }
         if (name == "/status") { status(); return true; }
+        if (name == Agent::kContinue) {
+            // Resumes the request paused at its step or time limit, with a fresh step budget (the app's Continue).
+            if (!session_.ending || !resumable_ending(session_.ending->code)) {
+                term::line(paint(term::dim, "  There is no paused request to continue."));
+                return true;
+            }
+            send(Agent::kContinue);
+            return true;
+        }
+        if (name == "/steps") {
+            Preferences preferences = Preferences::load();
+            if (!rest.empty()) {
+                const std::string digits = trim(rest);
+                if (digits.empty() || digits.size() > 3 || digits.find_first_not_of("0123456789") != std::string::npos || std::stoi(digits) < Agent::kMinActionLimit || std::stoi(digits) > Agent::kMaxActionLimit) {
+                    throw Error("Use /steps with a number from 1 to 500.");
+                }
+                const int chosen = std::stoi(digits);
+                preferences.step_limit = chosen == Agent::kActionLimit ? 0 : chosen;
+                preferences.save();
+            }
+            term::line("  Step limit: " + std::to_string(Agent::step_limit(preferences.step_limit)) + " model steps per request" + paint(term::dim, "  ·  /steps 1–500 · /continue resumes a paused request"));
+            return true;
+        }
+        if (name == "/timelimit") {
+            Preferences preferences = Preferences::load();
+            const std::string word = to_lower(trim(rest));
+            if (!word.empty()) {
+                if (word == "off" || word == "none" || word == "0") preferences.time_limit_minutes = 0;
+                else if (word.size() <= 4 && word.find_first_not_of("0123456789") == std::string::npos && std::stoi(word) >= 1 && std::stoi(word) <= 1440) preferences.time_limit_minutes = std::stoi(word);
+                else throw Error("Use /timelimit with minutes from 1 to 1440, or off.");
+                preferences.save();
+            }
+            term::line("  Time limit: " + (preferences.time_limit_minutes > 0 ? std::to_string(preferences.time_limit_minutes) + " minutes per request" : std::string("none")) +
+                       paint(term::dim, "  ·  time waiting for you never counts · /timelimit MINUTES|off"));
+            return true;
+        }
+        if (name == "/prove") {
+            Preferences preferences = Preferences::load();
+            const std::string word = to_lower(trim(rest));
+            if (word == "on" || word == "off") {
+                preferences.prove_changes = word == "on";
+                preferences.save();
+            } else if (!word.empty()) {
+                throw Error("Use /prove on or /prove off.");
+            }
+            term::line(std::string("  ") + Agent::kProveLabel + ": " + (preferences.prove_changes ? "on" : "off") + paint(term::dim, "  ·  tests run before and after a change, the before in a temporary Git worktree"));
+            return true;
+        }
         if (name == "/theme") { theme_command(rest); return true; }
         if (name == "/diff") { diff(rest); return true; }
         if (name == "/files" || name == "/file") { files_command(rest); return true; }
@@ -1323,6 +1439,14 @@ private:
         if (name == "/network") {
             for (const std::string& line : split(network_settings::session_command(rest, session_, store_.home()), '\n')) term::line("  " + line);
             store_.save(session_);
+            return true;
+        }
+        if (name == "/sandbox") {
+            for (const std::string& line : split(sandbox::command(rest, store_.home(), workspace_.root()), '\n')) term::line("  " + line);
+            return true;
+        }
+        if (name == "/remote") {
+            for (const std::string& line : split(remote_command(rest, store_.home()), '\n')) term::line("  " + line);
             return true;
         }
         if (name == "/roles" || name == "/role") {
@@ -1505,6 +1629,10 @@ private:
             {"/compact", "Replace the conversation so far with a summary to free context"},
             {"/compact auto on|off", "Compact automatically when the context fills up, or never"},
             {"/queue", "Run the messages you queued, after a stop or a failure"},
+            {"/continue", "Resume a request paused at its step or time limit, with a fresh step budget"},
+            {"/steps [1-500]", "Show or set the step limit for one request (200 unless you choose)"},
+            {"/timelimit [MINUTES|off]", "Show or set a time limit for one request (none unless you choose)"},
+            {"/prove on|off", "Prove changes with tests: run the tests before and after a change (off unless you choose)"},
             {"/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"},
             {"/thinking off|on|planning", "Thinking for the model in use: off, on, or on for planning only"},
             {"/agent [name|none]", "List your custom agents, or use one for this session"},
@@ -1520,6 +1648,7 @@ private:
             {"/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"},
             {"/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"},
             {"/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"},
+            {"/sandbox", "This project's sandbox: writable folders, hidden paths, variables, Local servers (see /sandbox help)"},
             {"/skills", "Every skill: on, off or hidden, where it comes from and what it is for"},
             {"/skills show NAME", "Print a skill's path and its SKILL.md"},
             {"/skills new NAME [description]", "Make a skill in .mason/skills"},
@@ -1534,6 +1663,7 @@ private:
             {"/update [on|off]", "Check for a newer Mason release now, or switch the daily check"},
             {"/update install", "Download, verify and install the newer release"},
             {"/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"},
+            {"/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"},
             {"/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree)"},
             {"/bg", "Background runs, numbered; /bg allow|deny|open|apply|discard|stop N (see /bg help)"},
             {"/task", "Background runs by id, for scripts and older habits (see /task help)"},
@@ -1551,6 +1681,7 @@ private:
             {"/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"},
             {"/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"},
             {"/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"},
+            {"/mcp import", "Register the servers in this project's .mcp.json"},
             {"/rules [revoke NUMBER]", "Saved always-allow rules for this project"},
             {"/model [number]", "List running model servers, or switch to one"},
             {"/models", "The model in use: its state, memory, what it can do, and the jobs"},
@@ -1581,7 +1712,7 @@ private:
         for (const auto& [name, text] : rows) term::line("  " + paint(term::accent, term::pad(name, 36)) + " " + paint(term::dim, text));
         term::line();
         term::line(paint(term::dim, "  While Mason works: Esc or Ctrl+C stops the run. Type a message and press Enter to queue it for afterwards,"));
-        term::line(paint(term::dim, "  or start it with ! to interrupt and steer. End a line with \\ to continue on the next line."));
+        term::line(paint(term::dim, "  or start it with ! to steer it before its next step. End a line with \\ to continue on the next line."));
     }
 
     void compact() {
@@ -1691,7 +1822,14 @@ private:
             }
         };
         const std::string verb = words.empty() ? "list" : to_lower(words[0]);
+        if (verb == "import") {
+            term::line("  " + mcp::import_project(workspace_.root(), store_.home()));
+            return;
+        }
         if (verb == "list") {
+            if (const std::vector<std::string> offered = mcp::importable(workspace_.root(), store_.home()); !offered.empty()) {
+                term::line(paint(term::dim, "  This project's .mcp.json lists " + join(offered, ", ") + ". /mcp import registers them."));
+            }
             if (servers.empty()) {
                 term::line(paint(term::dim, "  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments]."));
                 return;
@@ -1950,7 +2088,8 @@ private:
 
     void use(const ModelEndpoint& chosen, const std::string& name) {
         endpoint = chosen;
-        endpoint_name = name;
+        // A server on another computer is marked remote wherever its name shows (§15).
+        endpoint_name = is_remote_url(chosen.url) && name.find("(remote)") == std::string::npos ? name + " (remote)" : name;
         Preferences preferences = Preferences::load();
         preferences.last_endpoint = chosen;
         preferences.save();
@@ -1989,22 +2128,25 @@ private:
     /// A model that is already answering: the one used last, else the first local server found. Which one, and why, is
     /// said under the banner, the same words as the app.
     void find_running_model() {
-        if (const auto last = Preferences::load().last_endpoint) {
-            const auto listed = OpenAIClient::models(last->url);
-            if (listed && std::find(listed->begin(), listed->end(), last->model) != listed->end()) {
-                endpoint = *last;
-                endpoint_name = last->model;
-                picked_ = model_words::picked(endpoint_name, model_words::kPickRecent);
-                return;
-            }
+        // Usually already found: the search began when the program started.
+        const Discovered found = discovery_.valid() ? discovery_.get() : discover_running_model();
+        if (!found.endpoint) return;
+        if (found.recent) {
+            endpoint = *found.endpoint;
+            endpoint_name = found.name;
+            picked_ = model_words::picked(endpoint_name, model_words::kPickRecent);
+            return;
         }
-        const std::vector<RunningServer> servers = detect_servers();
-        if (!servers.empty()) {
-            use(servers[0].endpoint, servers[0].endpoint.model + " (" + servers[0].name + ")");
-            picked_ = model_words::picked(endpoint_name, model_words::kPickRunning);
-        }
+        use(*found.endpoint, found.name);
+        picked_ = model_words::picked(endpoint_name, model_words::kPickRunning);
     }
     std::string picked_;
+    std::future<Discovered> discovery_;
+
+public:
+    void take_discovery(std::future<Discovered> started) { discovery_ = std::move(started); }
+
+private:
 
     void choose_model(const std::string& rest) {
         const auto servers = busy<std::vector<RunningServer>>("Looking for running model servers", [](const auto&, const CancelToken&) { return detect_servers(); });
@@ -2141,10 +2283,11 @@ private:
             term::line("  " + (answering ? paint(term::green, "● WRITES CODE · READY") : paint(term::dim, "○ WRITES CODE · NOT RUNNING")));
             std::vector<std::string> facts;
             if (model) {
-                if (const std::string quant = quant_in_name(fs::path(model->path).filename().string()); !quant.empty()) facts.push_back(quant);
+                if (const std::string precision = precision_label(profile_of(*model), fs::path(model->path).filename().string()); !precision.empty()) facts.push_back(precision);
                 if (const std::string repository = model->repository(); !repository.empty()) facts.push_back(repository.substr(0, repository.find('/')));
             } else facts.push_back(endpoint_name);
             term::line("  " + paint(term::bold, model ? model->name : endpoint->model) + "  " + paint(term::dim, join(facts, " · ")));
+            if (model && !precision_warning(profile_of(*model)).empty()) term::line("  " + paint(term::yellow, precision_warning(profile_of(*model))));
             if (model) {
                 const DeclaredAbilities declared = declared_of(*model);
                 const MemoryProfile& profile = profile_of(*model);
@@ -2491,7 +2634,16 @@ private:
         const std::string name = term::pad(term::clip(model.name, static_cast<int>(name_width)), name_width);
         const std::string shown_name = highlighted && term::styled ? paint(term::inverse, name) : model.startable() ? paint(term::bold, name) : name;
         return std::string(highlighted ? " ›" : "  ") + paint(term::dim, term::left_pad(std::to_string(i + 1), 2)) + "  " + shown_name + term::right_align(gib(static_cast<double>(model.bytes)), 9) + "  " +
-               term::pad(use_of(model), 18) + marks + std::string(mark_room, ' ') + paint(term::dim, fit.note) + (running ? paint(term::green, "  ● running here") : "");
+               term::pad(use_of(model), 18) + marks + std::string(mark_room, ' ') + paint(term::dim, fit.note) + (running ? paint(term::green, "  ● running here") : "") +
+               precision_column(model);
+    }
+
+    /// "  IQ1_S · 1.6 bits/weight", in yellow below 3.0 bits per weight (the very-low-precision line is in /models info).
+    std::string precision_column(const LocalModel& model) {
+        const MemoryProfile& profile = profile_of(model);
+        const std::string precision = precision_label(profile, fs::path(model.path).filename().string());
+        if (precision.empty()) return "";
+        return "  " + paint(precision_warning(profile).empty() ? term::dim : term::yellow, precision);
     }
 
     /// What one model declares, the jobs it can take, its record here, and what each context size did.
@@ -2508,7 +2660,8 @@ private:
         const DeclaredAbilities declared = abilities::known(model, store_.home());
         const std::optional<ModelRecord> record = records::find(abilities::key_of_file(model.path), store_.home());
         term::line();
-        term::line("  " + paint(term::bold, model.name));
+        term::line("  " + paint(term::bold, model.name) + precision_column(model));
+        if (const std::string warning = precision_warning(profile_of(model)); !warning.empty()) term::line("  " + paint(term::yellow, warning));
         for (const AbilityGroup& group : abilities::chips(declared)) {
             term::line("  " + paint(term::dim, group.source == "Not declared" ? "Abilities" : group.source) + "  " + join(group.chips, " \u00b7 "));
         }
@@ -2636,12 +2789,13 @@ private:
     std::vector<std::string> picker_lines(const LocalModel& model, const MemoryProfile& profile, const std::vector<int>& steps, size_t chosen, bool cpu, bool explain) {
         std::vector<std::string> lines = {"", "  " + paint(term::bold, model.name)};
         std::vector<std::string> facts;
-        if (const std::string quant = quant_in_name(fs::path(model.path).filename().string()); !quant.empty()) facts.push_back(quant);
+        if (const std::string precision = precision_label(profile, fs::path(model.path).filename().string()); !precision.empty()) facts.push_back(precision);
         facts.push_back(model.transformers ? "Transformers" : "GGUF");
         if (!profile.architecture.empty()) facts.push_back(profile.architecture);
         facts.push_back("max " + context_label(profile.context_cap()));
         facts.push_back(gib(static_cast<double>(model.bytes)) + " on disk");
         lines.push_back("  " + paint(term::dim, join(facts, " · ")));
+        if (const std::string warning = precision_warning(profile); !warning.empty()) lines.push_back("  " + paint(term::yellow, warning));
         lines.push_back("");
         std::string labels = "  " + paint(term::dim, term::pad("Context", 9)), memory = "  " + paint(term::dim, term::pad("GiB", 9)), fits = "  " + paint(term::dim, term::pad("Fit", 9));
         for (size_t i = 0; i < steps.size(); i++) {
@@ -3680,10 +3834,15 @@ int main(int argc, char** argv) {
         }
         if (endpoint_url.empty() != model_id.empty()) throw Error("Use --endpoint and --model together.");
         Workspace workspace(workspace_path.empty() ? fs::current_path().string() : workspace_path);
+        // Looking for a running model starts now, beside reading the sessions; the prompt does not wait for a scan.
+        std::future<Discovered> discovery;
+        if (endpoint_url.empty()) discovery = std::async(std::launch::async, discover_running_model);
         SessionStore store;
         std::optional<Session> session;
-        for (const Session& item : store.sessions_in(workspace.root())) {
-            if (item.turns.empty() != resume) { session = item; break; }
+        // The session index lists them; only the one used is read whole.
+        for (const Session& item : store.listing()) {
+            if (item.workspace != workspace.root() && item.project != workspace.root()) continue;
+            if ((item.turn_count() == 0) != resume) { session = store.load(item.id); break; }
         }
         if (resume && !session) throw Error("No saved session to resume in this folder.");
         if (!session) {
@@ -3705,9 +3864,19 @@ int main(int argc, char** argv) {
         // Requests from this terminal take their turn on the GPU ahead of background runs.
         gpu_lock::configure(store.home(), false);
         Cli cli(store, workspace, *session);
+        if (discovery.valid()) cli.take_discovery(std::move(discovery));
         if (permission) cli.set_permission(*permission);
         if (!endpoint_url.empty()) {
             // Remembered, so the next plain "mason" and the app use the same server while it is running.
+            // A server on another computer named on the command line is added explicitly by doing so (§15).
+            if (is_remote_url(endpoint_url)) {
+                bool known = false;
+                std::string root = trim(endpoint_url);
+                while (!root.empty() && root.back() == '/') root.pop_back();
+                if (root.size() >= 3 && root.compare(root.size() - 3, 3, "/v1") == 0) root.resize(root.size() - 3);
+                for (const RemoteServer& item : remote_servers(store.home())) known = known || to_lower(item.url) == to_lower(root + "/");
+                if (!known) add_remote_server(store.home(), endpoint_url);
+            }
             cli.remember(ModelEndpoint{validated_endpoint(endpoint_url), model_id, ""}, model_id);
         }
         cli.loop(resume);

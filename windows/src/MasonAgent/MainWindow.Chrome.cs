@@ -103,11 +103,12 @@ public sealed partial class MainWindow
         {
             foreach (var project in store.Projects)
                 hits.Add(new("", ProjectLabel(project, store.Projects), "Project", () => openCodeProject?.Invoke(project)));
-            foreach (var session in store.Sessions.OrderByDescending(s => s.Updated))
+            // Session rows come from the index; a session is read only when it is picked (harness-speed §9).
+            foreach (var row in store.Summaries)
             {
-                if (store.ProjectFor(session) is not {} project) continue;
+                if (store.ProjectForWorkspace(row.ListedUnder) is not {} project) continue;
                 var owner = ProjectLabel(project, store.Projects);
-                hits.Add(new("", session.Title + " · " + owner, "Session", () => openCodeSession?.Invoke(session)));
+                hits.Add(new("", row.Title + " · " + owner, "Session", () => { if (store.Find(row.Id) is { } session) openCodeSession?.Invoke(session); }));
             }
         }
         if (nativeChatLibrary is { } chats)

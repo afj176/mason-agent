@@ -75,11 +75,15 @@ public enum ModelThinking: String, CaseIterable, Codable, Sendable {
 
     /// Adds the per-request switch to a request body. Only On for planning only changes anything, and a thinking
     /// switch the caller already set (a session's /reasoning) is left as it is.
-    public static func apply(_ mode: ModelThinking?, messages: [ChatMessage], to body: inout [String: Any]) {
+    ///
+    /// The switch is decided once per request, never flipped per step (docs/design/harness-speed.md §1): a call that
+    /// offers tools is the agent's working loop, and every step of it runs with thinking off, so the prompt the server
+    /// cached stays the same. Mason's own planning calls offer no tools and think.
+    public static func apply(_ mode: ModelThinking?, messages: [ChatMessage], tools: Bool = false, to body: inout [String: Any]) {
         guard mode == .planning else { return }
         var kwargs = body["chat_template_kwargs"] as? [String: Any] ?? [:]
         guard kwargs["enable_thinking"] == nil else { return }
-        kwargs["enable_thinking"] = isPlanningCall(messages)
+        kwargs["enable_thinking"] = !tools && isPlanningCall(messages)
         body["chat_template_kwargs"] = kwargs
     }
 }

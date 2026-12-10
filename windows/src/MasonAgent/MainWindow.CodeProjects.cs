@@ -9,7 +9,7 @@ namespace Mason;
 
 public sealed partial class MainWindow
 {
-    sealed record CodeProjectItem(CodeProject Project,CodeSession? Session=null,string? Label=null)
+    sealed record CodeProjectItem(CodeProject Project,CodeSessionSummary? Session=null,string? Label=null)
     {
         public string Name=>Session?.Title??Project.Name;
         public Visibility QualifierVisibility => string.IsNullOrEmpty(Label) ? Visibility.Collapsed : Visibility.Visible;
@@ -64,10 +64,10 @@ public sealed partial class MainWindow
         {
             var group=new TreeViewNode{Content=new CodeProjectItem(project,Label:ProjectQualifier(project,store.Projects)),IsExpanded=project.Expanded};
             if(selected==null&&store.SelectedProject?.Id==project.Id)selection=group;
-            foreach(var session in store.SessionsFor(project.Id))
+            foreach(var session in store.SummariesFor(project.Id))
             {
                 var node=new TreeViewNode{Content=new CodeProjectItem(project,session)};
-                group.Children.Add(node);if(session==selected)selection=node;
+                group.Children.Add(node);if(session.Id==selected?.Id)selection=node;
             }
             tree.RootNodes.Add(group);
         }

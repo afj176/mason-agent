@@ -146,6 +146,8 @@ public:
     void run_queued();
     /// Answers the pending approval. A non-empty prefix also saves an always-allow rule for the project.
     void answer(bool allow, const std::string& always_prefix = "");
+    /// Answers a pending question with its own choices (the sandbox question) by the chosen one's index.
+    void answer_choice(size_t index);
     void undo(bool redo = false);
     /// When files were last put back (undo, redo, or a fork that restored them); the session shows the restored pose for a while.
     std::chrono::steady_clock::time_point restored_at{};
@@ -186,7 +188,7 @@ public:
     void run_in_background(const std::string& text, const std::string& git = "");
     /// The project has no Git repository and the user has not chosen yet: the window asks, then runs it again with the answer.
     sigc::signal<void(const std::string& text)> git_question;
-    void background_answer(const std::string& id, bool allow);
+    void background_answer(const std::string& id, bool allow, int choice = -1);
     void background_apply(const std::string& id, const std::vector<std::string>& paths);
     void background_discard(const std::string& id);
     void background_stop(const std::string& id);
@@ -215,6 +217,13 @@ public:
     std::vector<mason::keep::File> changed_files() const;
     std::vector<mason::keep::File> changed_files(const std::string& turn_id) const;
     bool has_review(const Session& session) const;
+    /// Whether `item` has changes to review, worked out on a worker thread (a session listed from the index is read
+    /// there too). Empty until the first answer; `changed` follows each answer. The answer is kept per session until
+    /// its requests, decisions, state or save time change.
+    std::optional<bool> review_known(const Session& item);
+    /// The session read whole (a listed summary is loaded first), or null when it cannot be read. Every path that
+    /// copies a session to change, save or export it goes through this.
+    Session* whole(const std::string& id) const;
     void keep_file(const std::string& path);
     void keep_all();
     void undo_file(const std::string& path);
@@ -294,6 +303,10 @@ public:
     void configure_chat(const std::string& reasoning, int max_tokens, const std::string& reference);
     void remove_chat(const std::string& id);
     void attach_to_chat(const std::string& path);
+    /// Pictures that go with the next coding request (the request box's Attach image), as name and data: address — the
+    /// same as @image.png (docs/design/harness-parity.md §13). At most five.
+    std::vector<std::pair<std::string, std::string>> request_images;
+    void attach_image(const std::string& path);
     void detach_from_chat(const std::string& name);
     void send_chat(const std::string& text);
     void stop_chat();
@@ -328,6 +341,8 @@ public:
 
     void use(const ModelEndpoint& chosen, const std::string& name);
     void refresh_models(bool start_last_if_needed = false);
+    /// True while the model folders are scanned (on their own thread, beside a model that is starting).
+    bool scanning_models() const { return scanning_; }
     /// Starts a model. A context of 0 uses the suggestion for the memory free now; `cpu_only` keeps it off the GPU.
     void start_model(const LocalModel& model, int context = 0, bool cpu_only = false);
     /// Moves a model's files to the Trash, then scans again. Not while it runs.
@@ -456,6 +471,8 @@ private:
     void post(std::function<void()> work, bool state = true);
     void drain();
     void replace(const Session& session);
+    /// Lists the store's sessions again, keeping the ones already read whole here.
+    void relist();
     /// Saves a changed session and shows it.
     void keep(Session& session);
     /// Runs or resumes a download as model-page work; the strip shows it until it finishes or pauses.
@@ -475,7 +492,26 @@ private:
     std::mutex agent_lock_;
     Agent* active_agent_ = nullptr;
     CancelToken chat_cancel_;
-    std::vector<Session> sessions_;
+    /// Sessions listed from the index are partial until opened: session() reads the selected one whole.
+    mutable std::vector<Session> sessions_;
+    /// How many times each session was replaced here, and how many times the whole list was: the cache key for what
+    /// depends on a session's changes (no file bodies hashed).
+    std::string background_print_, chats_print_;
+    std::map<std::string, uint64_t> session_versions_;
+    uint64_t sessions_epoch_ = 0;
+    uint64_t session_version(const std::string& id) const {
+        const auto found = session_versions_.find(id);
+        return (found == session_versions_.end() ? 0 : found->second) + (sessions_epoch_ << 32);
+    }
+    struct ReviewWork {
+        std::mutex lock;
+        std::deque<std::tuple<std::string, std::string, std::optional<Session>>> jobs;  ///< key, id, the session when whole
+        bool running = false;
+    };
+    std::shared_ptr<ReviewWork> review_work_ = std::make_shared<ReviewWork>();
+    std::thread review_thread_;  ///< joined before the controller (and the session writer) goes away
+    std::map<std::string, std::pair<std::string, bool>> review_cache_;
+    std::map<std::string, std::string> review_asked_;  ///< id → the key being worked out
     std::shared_ptr<ModelServer> server_;  // shared only so a finished start can be handed from its thread to the main thread
 
     Glib::Dispatcher dispatcher_;
@@ -499,13 +535,19 @@ private:
     std::string project_files_root_;
     std::chrono::steady_clock::time_point project_files_read_{};
 
-    std::thread run_thread_, model_thread_;
+    std::thread run_thread_, model_thread_, scan_thread_;
+    CancelToken scan_cancel_;
+    bool scanning_ = false, scan_again_ = false;
+    /// At launch: the model used last starts at once (or the server it ran on is adopted after /health), while the
+    /// model folders are scanned beside it (docs/design/harness-speed.md §9).
+    void start_remembered();
     CancelToken run_cancel_, model_cancel_;
     std::mutex approval_lock_;
     std::condition_variable approval_answered_;
     std::optional<bool> approval_answer_;
     std::optional<ChatAnswer> chat_answer_;
-    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    /// False once the controller is going away; read from worker threads, so atomic.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     background::Watcher background_watcher_;
 };
 

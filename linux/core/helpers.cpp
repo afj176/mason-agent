@@ -141,6 +141,7 @@ std::string stopped_because(const std::string& code) {
     if (code == "time_limit") return "time limit";
     if (code == "model_stuck") return "stuck";
     if (code == "model_unavailable") return "model unavailable";
+    if (code == "model_dropped") return "model server dropped";
     if (code == "blocked") return "blocked";
     if (code == "question") return "question";
     if (code == "stopped") return "stopped";

@@ -3,6 +3,7 @@
 #include "agent.hpp"
 #include "experiments.hpp"
 #include "gpu_lock.hpp"
+#include "models.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -50,7 +51,7 @@ json to_json(const TaskStatus& status, const std::vector<ChangedFile>& files) {
     json value = {{"state", status.state}, {"detail", status.detail}, {"pid", status.pid}, {"started", static_cast<long long>(status.started)}, {"session", status.session},
                   {"step", status.step}, {"caught", status.caught}, {"checksPassed", status.checks_passed}, {"checksTotal", status.checks_total},
                   {"ending", status.ending}, {"verdict", status.verdict}, {"files", files_json(files)}};
-    if (status.approval) value["approval"] = {{"id", status.approval->id}, {"tool", status.approval->tool}, {"title", status.approval->title}, {"detail", status.approval->detail}, {"subject", status.approval->subject}};
+    if (status.approval) value["approval"] = {{"id", status.approval->id}, {"tool", status.approval->tool}, {"title", status.approval->title}, {"detail", status.approval->detail}, {"subject", status.approval->subject}, {"choices", status.approval->choices}};
     return value;
 }
 
@@ -127,7 +128,10 @@ std::string clip(const std::string& text, size_t limit) {
 std::string summary(const BackgroundTask& task, const TaskStatus& status) {
     std::string prompt = clip(task.prompt, 70);
     std::string text = task.id + "  " + state_line(task, status) + "  ·  " + prompt;
-    if (status.approval) text += "\n    waiting on: " + status.approval->title + "  ·  /task allow " + task.id + " or /task deny " + task.id;
+    if (status.approval && !status.approval->choices.empty()) {
+        text += "\n    waiting on: " + status.approval->title;
+        for (size_t i = 0; i < status.approval->choices.size(); i++) text += "\n      " + std::to_string(i + 1) + ". " + status.approval->choices[i] + "  ·  /task allow " + task.id + " " + std::to_string(i + 1);
+    } else if (status.approval) text += "\n    waiting on: " + status.approval->title + "  ·  /task allow " + task.id + " or /task deny " + task.id;
     return text;
 }
 
@@ -320,6 +324,11 @@ TaskStatus status(const std::string& id, const fs::path& home) {
     if (value->contains("approval") && (*value)["approval"].is_object()) {
         const json& approval = (*value)["approval"];
         found.approval = TaskApproval{approval.value("id", ""), approval.value("tool", ""), approval.value("title", ""), approval.value("detail", ""), approval.value("subject", "")};
+        if (approval.contains("choices") && approval["choices"].is_array()) {
+            for (const json& choice : approval["choices"]) {
+                if (choice.is_string()) found.approval->choices.push_back(choice.get<std::string>());
+            }
+        }
     }
     if (found.active() && found.pid > 0 && ::kill(found.pid, 0) != 0 && errno == ESRCH) {
         found.state = kStopped;
@@ -358,10 +367,22 @@ std::vector<std::string> tail(const std::string& id, size_t lines, const fs::pat
     return all_lines;
 }
 
-void decide(const std::string& id, const std::string& request, bool allow, const fs::path& home) {
+void decide(const std::string& id, const std::string& request, bool allow, const fs::path& home, int choice) {
     const TaskStatus found = status(id, home);
     if (found.state != kNeedsOk || !found.approval) throw Error("Task " + id + " is not waiting for your OK.");
     if (found.approval->id != request) throw Error("Task " + id + " is now waiting on a different approval (" + found.approval->id + "). Look at it again.");
+    const std::vector<std::string>& choices = found.approval->choices;
+    if (!choices.empty()) {
+        const int last = static_cast<int>(choices.size()) - 1;
+        if (!allow) choice = last;
+        if (choice < 0 || choice > last) {
+            std::string offered;
+            for (size_t i = 0; i < choices.size(); i++) offered += (i ? ", " : "") + std::to_string(i + 1) + " " + choices[i];
+            throw Error("This asks for one of its answers: " + offered + ". Give the number after allow.");
+        }
+        write_json(folder(id, home) / "decision.json", {{"request", request}, {"decision", choice == last ? "deny" : "allow"}, {"choice", choice}});
+        return;
+    }
     write_json(folder(id, home) / "decision.json", {{"request", request}, {"decision", allow ? "allow" : "deny"}});
 }
 
@@ -519,7 +540,7 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
         log("task.started", {{"session", session.id}, {"workspace", spec->run_in}, {"branch", spec->branch}, {"mode", permission_key(spec->permission)}});
         Agent agent(store, turns,
                     [&](const ApprovalRequest& request) {
-                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, utf8_length(request.detail) > 4000 ? utf8_prefix(request.detail, 4000) : request.detail, request.subject};
+                        TaskApproval approval{new_id().substr(0, 8), request.tool, request.title, utf8_length(request.detail) > 4000 ? utf8_prefix(request.detail, 4000) : request.detail, request.subject, request.choices};
                         change([&](TaskStatus& status) { status.state = kNeedsOk; status.approval = approval; });
                         log("approval.required", {{"id", approval.id}, {"tool", approval.tool}, {"title", approval.title}, {"subject", approval.subject}});
                         bool allowed = false;
@@ -527,7 +548,18 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                             if (const auto answer = read_json(decision_file); answer && answer->is_object()) {
                                 std::error_code ignored;
                                 fs::remove(decision_file, ignored);
-                                if (answer->value("request", "") == approval.id) { allowed = answer->value("decision", "") == "allow"; break; }
+                                if (answer->value("request", "") == approval.id) {
+                                    allowed = answer->value("decision", "") == "allow";
+                                    // A question with choices takes the chosen one; anything else is its last (no).
+                                    if (!request.choices.empty() && request.chosen) {
+                                        const int last = static_cast<int>(request.choices.size()) - 1;
+                                        int picked = answer->value("choice", -1);
+                                        if (picked < 0 || picked > last || !allowed) picked = last;
+                                        *request.chosen = picked;
+                                        allowed = picked != last;
+                                    }
+                                    break;
+                                }
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(200));
                         }
@@ -548,6 +580,13 @@ int work(const std::string& given, const fs::path& home, ChatModel* model) {
                         log("tool.result", {{"tool", event.activity.tool}, {"subject", event.activity.subject}, {"state", event.activity.state},
                                             {"result", utf8_length(event.activity.result) > 2000 ? utf8_prefix(event.activity.result, 2000) : event.activity.result}});
                     });
+        {
+            const Preferences chosen = Preferences::load();
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
+            agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
+            agent.prove_changes = chosen.prove_changes;
+            agent.unattended = true;
+        }
         agent.run(session, spec->prompt, cancelling);
         const bool stopped = cancelling->load();
         const std::string state = stopped ? kStopped : session.state == "Completed" ? kDone : session.state == "Failed" ? kFailed : kStopped;
@@ -693,7 +732,8 @@ std::string bg_command(const std::string& rest, const Workspace& workspace, cons
         const std::string n = words[1];
         if (verb == "allow" || verb == "deny") {
             if (state.state != kNeedsOk || !state.approval) throw Error("Run " + n + " is not waiting for your OK.");
-            decide(run.id, state.approval->id, verb == "allow", home);
+            const int choice = words.size() >= 3 && words[2].find_first_not_of("0123456789") == std::string::npos && words[2].size() < 4 ? std::stoi(words[2]) - 1 : -1;
+            decide(run.id, state.approval->id, verb == "allow", home, choice);
             return (verb == "allow" ? "Allowed: " : "Denied: ") + state.approval->title;
         }
         if (verb == "open") return open_text(run, state, home);
@@ -807,9 +847,12 @@ std::string command(const std::string& rest, const Workspace& workspace, const s
         return text;
     }
     if (verb == "allow" || verb == "deny") {
-        const TaskStatus state = status(argument, home);
-        if (!state.approval) throw Error("Task " + argument + " is not waiting for your OK.");
-        decide(argument, state.approval->id, verb == "allow", home);
+        const std::vector<std::string> parts = split(argument, ' ', false);
+        const std::string task = parts.empty() ? argument : parts[0];
+        const TaskStatus state = status(task, home);
+        if (!state.approval) throw Error("Task " + task + " is not waiting for your OK.");
+        const int choice = parts.size() >= 2 && parts[1].find_first_not_of("0123456789") == std::string::npos && parts[1].size() < 4 ? std::stoi(parts[1]) - 1 : -1;
+        decide(task, state.approval->id, verb == "allow", home, choice);
         return (verb == "allow" ? "Allowed: " : "Denied: ") + state.approval->title;
     }
     if (verb == "cancel") {

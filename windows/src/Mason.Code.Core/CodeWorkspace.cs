@@ -21,13 +21,16 @@ internal sealed class CodeSnippetMismatchException(string message) : ArgumentExc
 /// <summary>Bounded, UTF-8-only repository access. These checks are not an operating-system sandbox.</summary>
 public sealed class CodeWorkspace
 {
-    public const int FileLimit = 128 * 1024;
+    /// <summary>Reading and editing work on text files up to 2 MiB (docs/design/harness-parity.md §5); read_file pages larger ones.</summary>
+    public const int FileLimit = 2 * 1024 * 1024;
     static readonly UTF8Encoding Utf8 = new(false, true);
     /// <summary>Per-command scratch folder created inside the project by the Auto sandbox.</summary>
     internal const string SandboxFolder = ".mason-sandbox";
     // Earlier builds named the scratch folder ".dbcowboy-sandbox". Nothing is created there any more, but a leftover one stays excluded so it is never treated as project content.
     internal const string LegacySandboxFolder = ".dbcowboy-sandbox";
-    static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase) { SandboxFolder, LegacySandboxFolder, ".git", ".svn", ".hg", ".aws", ".ssh", ".azure", "node_modules", "bin", "obj", "vendor", ".venv", "venv", "dist", "artifacts", ".cache", "__pycache__" };
+    // docs/design/harness-parity.md §1: the only names refused are secrets (Git's internals, private keys, .env files) and
+    // Mason's own scratch folders. What listing and search skip comes from the project's ignore files (CodeIgnore).
+    static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase) { SandboxFolder, LegacySandboxFolder, ".git" };
     readonly StringComparison comparison = StringComparison.OrdinalIgnoreCase;
     public string Root { get; }
     public CodeWorkspace(string root)
@@ -38,7 +41,7 @@ public sealed class CodeWorkspace
     }
     internal static bool Forbidden(string name) => DeviceName(name) || Excluded.Contains(name) || name.Equals(".env", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith("id_rsa", StringComparison.OrdinalIgnoreCase) || name.StartsWith("id_ed25519", StringComparison.OrdinalIgnoreCase) ||
-        new[] { ".pem", ".key", ".pfx", ".p12", ".kdbx" }.Any(x => name.EndsWith(x, StringComparison.OrdinalIgnoreCase));
+        new[] { ".pem", ".key", ".pfx", ".p12", ".kdbx", ".keyring" }.Any(x => name.EndsWith(x, StringComparison.OrdinalIgnoreCase));
     static bool DeviceName(string name)
     {
         var stem = name.Split('.')[0].ToUpperInvariant();
@@ -131,7 +134,7 @@ public sealed class CodeWorkspace
             { throw new FileNotFoundException($"Workspace file {JsonSerializer.Serialize(Relative(full))} was not found. Consult the workspace inventory for its relative path.", relative, error); }
         }
         using var input = Open();
-        if (input.Length > FileLimit) throw new InvalidDataException($"{Relative(full)} is larger than 128 KiB, so read_file cannot return it whole. Read it in parts with read_lines start=1 count=200.");
+        if (input.Length > FileLimit) throw new InvalidDataException($"{Relative(full)} is larger than 2 MiB, so read_file cannot return it whole. Read it in parts with read_file offset=1 limit=200.");
         using var buffer = new MemoryStream(); input.CopyTo(buffer); var bytes = buffer.ToArray();
         if (bytes.Length > FileLimit || bytes.Contains((byte)0)) throw new InvalidDataException("File is too large or is binary.");
         var bom = bytes.AsSpan().StartsWith(new byte[] { 239, 187, 191 });
@@ -140,10 +143,11 @@ public sealed class CodeWorkspace
     public CodeFiles Files(string relative = ".", int limit = 200) => ListFiles(relative,limit,null);
     internal CodeFiles VerificationFiles() => ListFiles(".",1000, new HashSet<string>(StringComparer.OrdinalIgnoreCase){
         ".py",".html",".htm",".js",".css",".mjs",".json",".sql",".svg",".png",".jpg",".jpeg",".webp",".gif",".ico",".woff",".woff2",".txt",".csv",".md"});
-    CodeFiles ListFiles(string relative,int limit,HashSet<string>? extensions)
+    CodeFiles ListFiles(string relative,int limit,HashSet<string>? extensions,string? glob=null)
     {
         if (limit is < 1 or > 1000) throw new ArgumentException("List between 1 and 1,000 files.");
         var files = new List<string>(); var queue = new Queue<(string Path, int Depth)>(); queue.Enqueue((Resolve(relative, true), 0));
+        var ignore = new CodeIgnore(Root);
         int inspected = 0;
         bool hasDirectory = false, clippedDepth = false;
         while (queue.Count > 0)
@@ -154,6 +158,7 @@ public sealed class CodeWorkspace
                 if (++inspected > (extensions==null?8000:60000)) return new(files.ToArray(), true);
                 var info = File.GetAttributes(path);
                 if (Forbidden(System.IO.Path.GetFileName(path)) || (info & FileAttributes.ReparsePoint) != 0) continue;
+                if (ignore.IgnoredHere(Relative(path), (info & FileAttributes.Directory) != 0)) continue;
                 if ((info & FileAttributes.Directory) != 0)
                 {
                     hasDirectory = true;
@@ -162,15 +167,16 @@ public sealed class CodeWorkspace
                     continue;
                 }
                 if(extensions!=null && !extensions.Contains(Path.GetExtension(path))) continue;
+                if(glob!=null && !CodeGlob.Match(glob,Relative(path))) continue;
                 if (files.Count == limit) return new(files.ToArray(), true);
                 files.Add(Relative(path));
             }
         }
         return new(files.ToArray(), clippedDepth) { RootIsOnlyDirectory = relative == "." && !hasDirectory };
     }
-    internal object ListForAgent(string relative, int limit)
+    internal object ListForAgent(string relative, int limit, string? glob = null)
     {
-        try { return Files(relative, limit); }
+        try { return ListFiles(relative, limit, null, string.IsNullOrWhiteSpace(glob) ? null : glob); }
         catch (CodeWorkspaceDirectoryException) when (IsMalformedRoot(relative) && !File.Exists(Resolve(relative)))
         {
             var root = Files(".", limit);
@@ -180,39 +186,24 @@ public sealed class CodeWorkspace
     public object Search(string query, string relative = ".")
     {
         using var search=new CodeRepositorySearch(this);
-        var page=search.Start(query,relative,default);
-        var matches=new List<object>();int skipped=0;
-        while(true){
-            skipped+=page.Skipped;
-            foreach(var hit in page.Matches){
-                matches.Add(new{path=hit.Path,line=hit.Line,text=hit.Text});
-                if(matches.Count==60)return new{matches,truncated=true,skipped};
-            }
-            if(page.Cursor==null)return new{matches,truncated=false,skipped};
-            page=search.Next(page.Cursor,default);
-        }
+        var lines=search.Grep(new CodeGrep(query,relative),0,60,out int matched,default);
+        var matches=lines.Select(hit=>new{path=hit.Path,line=hit.Line,text=hit.Text}).ToList();
+        return new{matches,truncated=matched>=60,skipped=0};
     }
-    /// <summary>AGENTS.md files in folders below the project root that apply to a path. The root file is already in the system prompt.</summary>
+    /// <summary>Instructions in folders below the project root that apply to a path. The user's and root files are already in the system prompt.</summary>
     public string NestedInstructions(string relative) => Instructions(relative, includeRoot: false);
     public string Instructions(string relative = "AGENTS.md") => Instructions(relative, includeRoot: true);
+    // docs/design/harness-parity.md §4: layered AGENTS.md / CLAUDE.md (CodeInstructions); too long is clipped, never an error.
     string Instructions(string relative, bool includeRoot)
     {
-        var full = Resolve(relative); var current = Directory.Exists(full) ? full : System.IO.Path.GetDirectoryName(full)!;
-        var folders = new List<string>();
-        while (current.StartsWith(Root, comparison)) { folders.Add(current); if (current == Root) break; current = Directory.GetParent(current)!.FullName; }
-        var text = new StringBuilder();
-        foreach (var folder in folders.AsEnumerable().Reverse())
-        {
-            if (!includeRoot && folder.Equals(Root, comparison)) continue;
-            var path = System.IO.Path.Combine(folder, "AGENTS.md"); if (!File.Exists(path)) continue;
-            var file = Read(Relative(path)); if (text.Length + file.Content.Length > 16_000) throw new InvalidDataException("Applicable AGENTS.md instructions exceed 16,000 characters; choose a smaller scope.");
-            text.AppendLine("--- " + file.Path + " ---").AppendLine(file.Content);
-        }
-        return text.ToString();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var head = includeRoot ? CodeInstructions.Context(Root, seen) : "";
+        var tail = CodeInstructions.ForPath(Root, Relative(Resolve(relative)), seen);
+        return head.Length == 0 ? tail : tail.Length == 0 ? head : head + "\n\n" + tail;
     }
     internal static byte[] Bytes(string content, bool bom)
     {
-        var bytes = Utf8.GetBytes(content); if (bytes.Length > FileLimit || content.Any(c => char.IsControl(c) && c is not ('\t' or '\r' or '\n' or '\f'))) throw new InvalidDataException("Edits require UTF-8 text up to 128 KiB without unexpected control characters.");
+        var bytes = Utf8.GetBytes(content); if (bytes.Length > FileLimit || content.Any(c => char.IsControl(c) && c is not ('\t' or '\r' or '\n' or '\f'))) throw new InvalidDataException("Edits require UTF-8 text up to 2 MiB without unexpected control characters.");
         return bom ? new byte[] { 239, 187, 191 }.Concat(bytes).ToArray() : bytes;
     }
     public CodeFile Edit(string relative, string expected, string oldText, string newText, Action<CodeFile, string> beforeWrite)

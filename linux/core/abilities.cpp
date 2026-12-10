@@ -1001,10 +1001,10 @@ std::vector<ImageCandidate> image_models(const std::vector<LocalModel>& models, 
 }
 
 int suggest_context(const std::vector<int>& sizes, const std::function<bool(int)>& fits) {
-    if (std::find(sizes.begin(), sizes.end(), 32768) != sizes.end() && fits(32768)) return 32768;
+    // The largest that fits, up to the 128K cap: the same suggestion as recommend() in the Library, picker and CLI.
     int best = 0;
     for (int size : sizes) {
-        if (size >= kAgentMinimum && size > best && fits(size)) best = size;
+        if (size >= kAgentMinimum && size <= kSuggestedContextCap && size > best && fits(size)) best = size;
     }
     return best;
 }

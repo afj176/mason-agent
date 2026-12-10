@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     /// and the Worked cards with their steps. It follows the run live.</summary>
     void BackgroundRunViewer(CodeTab model, CodeViewerEntry entry, ContentControl host, Action save, Action<string, string> open)
     {
-        var run = Guid.TryParse(model.Target, out var id) ? codeStore?.Sessions.FirstOrDefault(s => s.Id == id) : null;
+        var run = Guid.TryParse(model.Target, out var id) ? codeStore?.Find(id) : null;
         if (run == null) { host.Content = CodeScroll(Stack(Heading("Background run", 19), CodeNote("This run's session is not in the list any more. It may have been discarded."))); return; }
         string shownKey = "";
         void Render()
@@ -101,18 +101,52 @@ public sealed partial class MainWindow
             if (!argument.StartsWith("background=", StringComparison.Ordinal) || !Guid.TryParseExact(argument["background=".Length..], "N", out var id)) return;
             DispatcherQueue.TryEnqueue(() => { Activate(); openBackgroundRun?.Invoke(id); });
         };
-        backgroundTimer.Tick += (_, _) =>
+        // The folder is looked at off the UI thread each second; while a run is active or after a task's status file
+        // changed, the journals are read off the UI thread too, and only copying them into the sessions happens here.
+        bool checking = false; string? seen = null;
+        backgroundTimer.Tick += async (_, _) =>
         {
+            if (checking) return;
+            checking = true;
             try
             {
-                var changed = CodeBackground.Sync(store, tasks);
+                var (stamp, active) = await Task.Run(() => BackgroundStamp(Store.Root));
+                if (!active && stamp == seen) return;
+                seen = stamp;
+                var updates = await Task.Run(() => CodeBackground.ReadUpdates(store, tasks));
+                var changed = updates.Count > 0 ? CodeBackground.Apply(store, updates) : [];
                 if (changed.Count > 0) synced(changed);
                 backgroundWatcher.Poll();
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+            finally { checking = false; }
         };
         backgroundTimer.Start();
         Closed += (_, _) => backgroundTimer.Stop();
+    }
+
+    /// <summary>Every background task's status file write time (and whether it is hidden), and whether any status says
+    /// the run is still going. Read off the UI thread; an unreadable status counts as active so it is synced.</summary>
+    static (string Stamp, bool Active) BackgroundStamp(string profile)
+    {
+        var root = Path.Combine(Path.GetFullPath(profile), "background-tasks");
+        if (!Directory.Exists(root)) return ("", false);
+        var stamp = new System.Text.StringBuilder(); bool active = false;
+        foreach (var folder in Directory.EnumerateDirectories(root))
+        {
+            var status = Path.Combine(folder, "status.json");
+            if (!File.Exists(status)) continue;
+            stamp.Append(Path.GetFileName(folder)).Append(File.GetLastWriteTimeUtc(status).Ticks).Append(File.Exists(Path.Combine(folder, "hidden.json")) ? 'h' : '-').Append(';');
+            if (active) continue;
+            try
+            {
+                using var stream = new FileStream(status, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var text = new StreamReader(stream).ReadToEnd();
+                active = text.Contains("\"Running\"", StringComparison.Ordinal) || text.Contains("\"Starting\"", StringComparison.Ordinal) || text.Contains("\"Waiting for approval\"", StringComparison.Ordinal);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { active = true; }
+        }
+        return (stamp.ToString(), active);
     }
 
     /// <summary>B4: the Background panel. Runs of this project with their state pill, newest first, updating every second.
@@ -162,7 +196,7 @@ public sealed partial class MainWindow
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             void OpenRun()
             {
-                var mine = codeStore?.Sessions.FirstOrDefault(s => s.Id == status.Session);
+                var mine = status.Session is { } mirror ? codeStore?.Find(mirror) : null;
                 if (mine == null) { message.Text = "The run's session is still being added to the list. Try again in a moment."; return; }
                 // A foreground run cannot be left mid-way, so the background run opens read-only in a tab beside it.
                 if (ForegroundBusy)
@@ -256,7 +290,7 @@ public sealed partial class MainWindow
                     };
                     if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
                     await CodeBackground.Discard(tasks, id, entry.Cancellation.Token);
-                    if (codeStore?.Sessions.FirstOrDefault(s => s.Id == status.Session) is { } mirrored && mirrored.State is not ("Running" or "Awaiting review") && spec.Branch != null)
+                    if (status.Session is { } mirror && codeStore?.Find(mirror) is { } mirrored && mirrored.State is not ("Running" or "Awaiting review") && spec.Branch != null)
                         try { codeStore.Delete(mirrored.Id); } catch (Exception e) when (e is IOException or InvalidOperationException) { }
                     message.Text = "Discarded " + spec.Name + ".";
                     open = null; signature = ""; Refresh();
@@ -333,10 +367,25 @@ public sealed partial class MainWindow
                 using var bytes = new MemoryStream(Convert.FromBase64String(jpeg)); using var stream = bytes.AsRandomAccessStream();
                 var image = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(); await image.SetSourceAsync(stream); body.Children.Add(new Image { Source = image, MaxHeight = 220 });
             }
+            // The sandbox question offers its own choices (Run outside the sandbox, Allow internet for this project, Keep
+            // blocked), one button each, the same as a run in the foreground.
+            var choices = CodeApprovalChoices.Of(request.Approval);
             var dialog = new ContentDialog { XamlRoot = root.XamlRoot, RequestedTheme = root.ActualTheme, Title = tasks.Spec(id).Name + " needs your OK", Content = CodeScroll(body),
                 PrimaryButtonText = "Allow once", SecondaryButtonText = "Decline", CloseButtonText = "Later" };
+            if (choices.Length is 2 or 3)
+            {
+                dialog.Title = tasks.Spec(id).Name + ": " + (CodeApprovalChoices.Title(request.Approval) ?? "needs your OK");
+                dialog.PrimaryButtonText = choices[0];
+                if (choices.Length == 3) { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = choices[2]; }
+                else { dialog.SecondaryButtonText = choices[1]; dialog.CloseButtonText = "Later"; }
+            }
             var result = await dialog.ShowAsync();
-            if (result != ContentDialogResult.None) tasks.Decide(id, request.Id, result == ContentDialogResult.Primary);
+            if (choices.Length is 2 or 3)
+            {
+                int chosen = result switch { ContentDialogResult.Primary => 0, ContentDialogResult.Secondary => 1, _ => choices.Length == 3 ? 2 : -1 };
+                if (chosen >= 0) tasks.Decide(id, request.Id, chosen < choices.Length - 1, chosen);
+            }
+            else if (result != ContentDialogResult.None) tasks.Decide(id, request.Id, result == ContentDialogResult.Primary);
             refresh();
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException) { message.Text = e.Message; }

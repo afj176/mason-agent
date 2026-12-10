@@ -107,11 +107,31 @@ public interface ICodeAcceptancePlanner
 }
 public static class CodeAcceptance
 {
-    public static bool IsContinuation(string input) => Regex.IsMatch(input.Trim(), @"^(?:(?:please|yes)[ ,]+)?(?:continue|resume|retry|try again|keep going|go on)(?:[ .!]| please)*$", RegexOptions.IgnoreCase);
+    public static bool IsContinuation(string input) => Regex.IsMatch(input.Trim(), @"^(?:(?:please|yes)[ ,]+)?(?:continue|resume|retry|try again|keep going|go on)(?: from where (?:you|we|i) (?:paused|stopped|left off))?(?:[ .!]| please)*$", RegexOptions.IgnoreCase);
+
+    /// <summary>docs/design/agent-loop.md §1: the user asks for acceptance checks in so many words, or sends a contract.</summary>
+    public static bool UserAsks(string request) => Regex.IsMatch(request,
+        @"\bacceptance (?:checks?|tests?|criteria)\b|\b(?:check|verify|test) (?:it|this|that|the (?:page|result|change)s?) (?:yourself|for me)\b|```mason\.acceptance\.json|\bmason\.acceptance\.json\b",
+        RegexOptions.IgnoreCase);
+    /// <summary>The request without the words that ask for checks ("Check it yourself."), which are not a requirement.</summary>
+    public static string WithoutAsk(string request) => Regex.Replace(request,
+        @"\s*\b(?:please\s+)?(?:check|verify|test) (?:it|this|that|the (?:page|result|change)s?) (?:yourself|for me)\b[.!]?", "", RegexOptions.IgnoreCase).Trim();
+    /// <summary>Acceptance checks run only when the project defines them (mason.acceptance.json) or the user asks for them.</summary>
+    public static bool Wanted(string request, CodeWorkspace scope)
+    {
+        if (UserAsks(request)) return true;
+        try { return File.Exists(scope.Resolve(BrowserContract.Filename)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
+    /// <summary>The model without its planning roles: a project's own contract is read without a model call (agent-loop.md §1).</summary>
+    public sealed class NoPlanning(ICodeModel inner) : ICodeModel
+    {
+        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages, Action<string> onMessage, CancellationToken cancellation) => inner.Next(messages, onMessage, cancellation);
+    }
 
     public static string SubstantiveRequest(IEnumerable<CodeMessage> history)
     {
-        foreach (var m in history.Reverse().Where(m => m.Role == "user" && m.Content.StartsWith("{\"request\":", StringComparison.Ordinal)))
+        foreach (var m in history.Reverse().Where(m => m.Role == "user" && CodeProtocol.IsRequest(m.Content)))
         {
             using var doc = JsonDocument.Parse(m.Content);
             var request = doc.RootElement.GetProperty("request").GetString();

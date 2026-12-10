@@ -101,7 +101,7 @@ public struct SemanticResult {
 
     /// The result as the model reads it.
     public var report: String {
-        var text = "Ranked by meaning, not exact text (\(files) files, \(chunks) passages\(partial ? ", not the whole project" : "")\(reranked ? ", reranked" : "")). Read the lines before editing; use search_text for exact strings."
+        var text = "Ranked by meaning, not exact text (\(files) files, \(chunks) passages\(partial ? ", not the whole project" : "")\(reranked ? ", reranked" : "")). Read the lines before editing; use search_files for exact strings."
         if hits.isEmpty { text += "\nNothing matched." }
         for hit in hits { text += "\n\n\(hit.path) lines \(hit.startLine)–\(hit.endLine) (score \(String(format: "%.3f", hit.score)))\n\(hit.preview)" }
         return text

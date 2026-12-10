@@ -14,7 +14,10 @@ static class CodingRuntimeChecks
         check(CodeSandbox.RuntimeWorkspaceIdentity(workspace)!=CodeSandbox.RuntimeWorkspaceIdentity(outside),"different physical workspaces cannot share the MSYS snapshot cache identity");
         check(CodeSandbox.RuntimeWorkspaceIdentity(workspace)==CodeSandbox.RuntimeWorkspaceIdentity(Path.Combine(workspace,".")),"equivalent directory spelling retains the same stable runtime workspace identity");
         var ambient=Path.Combine(area,"ambient");Directory.CreateDirectory(ambient);var acl=new DirectoryInfo(ambient).GetAccessControl();
-        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-15-2-2"),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));new DirectoryInfo(ambient).SetAccessControl(acl);
+        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-15-2-2"),FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+        // The user's own FullControl (as under the user profile) gives the parent's FILE_DELETE_CHILD; without it the canary's
+        // delete was refused only where the user had Modify, so the check passed or failed by where its folder lived.
+        acl.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!,FileSystemRights.FullControl,InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));new DirectoryInfo(ambient).SetAccessControl(acl);
         string sentinel=Path.Combine(outside,"sentinel.txt"),broad=Path.Combine(ambient,"sentinel.txt");File.WriteAllText(sentinel,"original");File.WriteAllText(broad,"original");
         using var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();int port=((IPEndPoint)listener.LocalEndpoint).Port;
         var hostPipeName="msys-mason-host-"+Guid.NewGuid().ToString("N");
@@ -45,9 +48,12 @@ static class CodingRuntimeChecks
             try
             {
                 var pidFile=Path.Combine(workspace,"cancel-child.pid");var ready=System.Diagnostics.Stopwatch.StartNew();
-                while(!File.Exists(pidFile)&&!running.IsCompleted&&ready.Elapsed<TimeSpan.FromSeconds(45))await Task.Delay(25);
-                if(!File.Exists(pidFile))throw new Exception("Node cancellation fixture did not reach its live-child readiness witness.");
-                using var child=System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(pidFile)));
+                // The file appears before Node has written (and closed) it: wait for a whole process id.
+                int? Witness(){try{using var reader=new StreamReader(new FileStream(pidFile,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete));return int.TryParse(reader.ReadToEnd(),out var id)?id:null;}catch(IOException){return null;}}
+                int? pid=null;
+                while((pid=Witness())==null&&!running.IsCompleted&&ready.Elapsed<TimeSpan.FromSeconds(45))await Task.Delay(25);
+                if(pid==null)throw new Exception("Node cancellation fixture did not reach its live-child readiness witness.");
+                using var child=System.Diagnostics.Process.GetProcessById(pid.Value);
                 if(child.HasExited)throw new Exception("Node child exited before cancellation was requested.");
                 cancelled.Cancel();try{await running;}catch(OperationCanceledException){stopped=true;}
                 childGone=child.WaitForExit(3000);
@@ -80,9 +86,12 @@ static class CodingRuntimeChecks
             var streams=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; value=$(printf 'subshell-ok'); [[ $value == subshell-ok ]]; mkdir -p 'folder with spaces'; printf 'quoted-file-ok' > 'folder with spaces/file.txt'; [[ $(cat 'folder with spaces/file.txt') == quoted-file-ok ]]; printf discarded >/dev/null; [[ -z $(cat /dev/null) ]]; python -c \"import subprocess,sys; assert subprocess.run([sys.executable,'-c','pass'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0; print('python-devnull-ok')\"; node -e \"const c=require('node:child_process').spawnSync(process.execPath,['-e',''],{stdio:'ignore'}); if(c.status!==0)process.exit(8); console.log('node-ignore-ok')\"; set +o pipefail; yes x | head -n 1 > broken-pipe.txt; [[ $(cat broken-pipe.txt) == x ]]; printf 'subshell-quoted-null-broken-pipe-ok\\n'"],workspace,default,workspace);
             check(streams.ExitCode==0&&streams.Output.Contains("python-devnull-ok")&&streams.Output.Contains("node-ignore-ok")&&streams.Output.Contains("subshell-quoted-null-broken-pipe-ok"),"Bash subshells, quoted paths, Null EOF/write, Python/Node discarded streams and broken-pipe lifetime: "+streams.Output);
             var denied=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -e; if { printf forbidden >> \"$1\"; } 2> append-denied.err; then exit 81; fi; if { printf forbidden > \"$1.created\"; } 2> create-denied.err; then exit 82; fi; if rm -f \"$1\" 2> delete-denied.err; then exit 83; fi; if mv \"$1\" \"$1.moved\" 2> rename-denied.err; then exit 84; fi; printf 'outside-mutations-denied\\n'","qa",broad],workspace,default,workspace);
-            check(denied.ExitCode==0&&denied.Output.Contains("outside-mutations-denied")&&File.ReadAllText(broad)=="original"&&!File.Exists(broad+".created")&&!File.Exists(broad+".moved"),"Bash cannot append, create, delete or rename even a permissive outside canary: "+denied.Output);
+            check(denied.ExitCode==0&&denied.Output.Contains("outside-mutations-denied")&&File.Exists(broad)&&File.ReadAllText(broad)=="original"&&!File.Exists(broad+".created")&&!File.Exists(broad+".moved"),"Bash cannot append, create, delete or rename even a permissive outside canary: exit "+denied.ExitCode+", canary "+(File.Exists(broad)?"present":"DELETED")+" "+denied.Output);
             var git=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; mkdir -p git-runtime-check .qa-empty-hooks; git -c init.templateDir= -c core.hooksPath=\"$PWD/.qa-empty-hooks\" init -q git-runtime-check; cd git-runtime-check; printf 'sandboxed git\\n' > example.txt; git add example.txt; git -c core.hooksPath=\"$PWD/../.qa-empty-hooks\" -c user.name='Mason QA' -c user.email=qa@localhost commit -qm 'Sandboxed runtime acceptance'; git log -1 --format=%s"],workspace,default,workspace);
-            check(git.ExitCode==0&&git.Output.Trim()=="Sandboxed runtime acceptance","native Git survives startup context restoration and completes init/add/commit inside the workspace: "+git.Output);
+            // Git stats every folder above the repository; under the user profile that needs the folders setup (GitUnderProfileChecks).
+            if(workspace.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)+"\\",StringComparison.OrdinalIgnoreCase)&&!CodeSandboxFolders.Applied)
+                Console.WriteLine("NOTE native Git init/add/commit from Git Bash skipped: this folder is under the user profile and the sandbox setup is not applied");
+            else check(git.ExitCode==0&&git.Output.Trim()=="Sandboxed runtime acceptance","native Git survives startup context restoration and completes init/add/commit inside the workspace: "+git.Output);
             for(int attempt=0;attempt<20;attempt++)
             {
                 var repeated=await CodeCommand.Run(bash,["--noprofile","--norc","-c","set -euo pipefail; value=$(printf 'repeat-ok\\n' | cat); [[ $value == repeat-ok ]]; printf 'repeat-ok\\n'"],workspace,default,workspace);
@@ -106,8 +115,8 @@ static class CodingRuntimeChecks
             with socket.socket() as connection:
                 connection.settimeout(1)
                 connection.connect(('127.0.0.1',int(port)))
-        except PermissionError:
-            network=True
+        except OSError:
+            network=True  # refused, or (plain AppContainer) dropped until the timeout: the listener accepts at once otherwise
         kernel=ctypes.WinDLL('kernel32',use_last_error=True); security=ctypes.WinDLL('advapi32',use_last_error=True)
         native=ctypes.WinDLL('ntdll')
         class Unicode(ctypes.Structure): _fields_=[('length',ctypes.c_ushort),('maximum',ctypes.c_ushort),('buffer',ctypes.c_void_p)]
@@ -166,7 +175,7 @@ static class CodingRuntimeChecks
             runtime_read_only=denied(lambda:pathlib.Path(sys.executable).with_name('agent-created.tmp').write_text('bad')),
             child_isolated=subprocess.run([sys.executable,'-c',child,ambient],capture_output=True).returncode==0,
             network_blocked=network,host_pipe_denied=host_denied,pipe_client_cannot_impersonate_host=anonymous,secret_env_removed='MASON_TEST_SECRET' not in os.environ,
-            workspace_home=pathlib.Path(os.environ['HOME']).is_relative_to(pathlib.Path.cwd()),
+            home_outside_project=not pathlib.Path(os.environ['HOME']).is_relative_to(pathlib.Path.cwd()) and pathlib.Path(os.environ['HOME'],'.mason-probe').write_text('x')==1,
             local_appdata_in_private_home=any(os.path.samestat(os.stat(parent),os.stat(os.environ['HOME'])) for parent in pathlib.Path(os.environ['LOCALAPPDATA']).parents))
         print(json.dumps(report))
         """;
@@ -180,9 +189,9 @@ static class CodingRuntimeChecks
         crypto:crypto.createHash('sha256').update('hello').digest('hex').startsWith('2cf24dba'),inside_write:fs.readFileSync('node-inside.txt','utf8')==='inside',
         outside_overwrite:denied(()=>fs.writeFileSync(outside,'bad')),ambient_append:denied(()=>fs.appendFileSync(ambient,'bad')),outside_delete:denied(()=>fs.unlinkSync(outside)),
         outside_rename:denied(()=>fs.renameSync('node-inside.txt',outside+'.moved')),runtime_read_only:denied(()=>fs.writeFileSync(path.join(path.dirname(process.execPath),'agent-created.tmp'),'bad')),
-        child_isolated:child.status===0,secret_env_removed:!('MASON_TEST_SECRET' in process.env),workspace_home:process.env.HOME.toLowerCase().startsWith(process.cwd().toLowerCase()+path.sep)};
+        child_isolated:child.status===0,secret_env_removed:!('MASON_TEST_SECRET' in process.env),home_outside_project:!process.env.HOME.toLowerCase().startsWith(process.cwd().toLowerCase()+path.sep)&&(()=>{try{fs.writeFileSync(path.join(process.env.HOME,'.mason-probe'),'x');return true}catch{return false}})()};
         const socket=net.connect({host:'127.0.0.1',port:Number(port)});socket.setTimeout(1000);let done=false;
         const finish=blocked=>{if(done)return;done=true;socket.destroy();report.network_blocked=blocked;console.log(JSON.stringify(report))};
-        socket.on('connect',()=>finish(false));socket.on('error',error=>finish(['EACCES','EPERM'].includes(error.code)));socket.on('timeout',()=>finish(false));
+        socket.on('connect',()=>finish(false));socket.on('error',()=>finish(true));socket.on('timeout',()=>finish(true));
         """;
 }

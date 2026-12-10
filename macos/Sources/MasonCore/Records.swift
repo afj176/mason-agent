@@ -163,7 +163,7 @@ public enum ModelRecords {
     public static func family(_ tool: String) -> String {
         switch tool {
         case "search_files", "search_next", "semantic_search": return "search"
-        case "edit_file", "write_file", "apply_edits": return "edit"
+        case "edit_file", "write_file", "apply_edits", "apply_patch": return "edit"
         case "check_page", "open_preview", "verify_acceptance": return "page"
         case "web_fetch", "web_search": return "web"
         default:
@@ -446,11 +446,10 @@ public enum ContextAdvice {
         return ModelMemory.assess(profile, memory: memory, context: tokens).state == .likelyFits
     }
 
-    /// The suggested size: 32K when it fits, else the largest size of 16K or more that fits; nil when none is known to.
+    /// The suggested size (harness-speed.md §4): the largest size of 16K or more that fits, up to the model's
+    /// declared maximum and at most 131,072; nil when none is known to.
     public static func suggest(_ sizes: [Int], profile: ModelMemoryProfile, memory: MemoryReading?, record: ModelRecord?) -> Int? {
-        let usable = sizes.filter { $0 >= agentMinimum || workedThere(record?.contexts[String($0)]) }
-        if usable.contains(preferred), fits(preferred, profile: profile, memory: memory, record: record) { return preferred }
-        return usable.filter { $0 >= agentMinimum && fits($0, profile: profile, memory: memory, record: record) }.max()
+        sizes.filter { $0 >= agentMinimum && $0 <= ModelMemory.suggestionCap && fits($0, profile: profile, memory: memory, record: record) }.max()
     }
 
     /// The note for one size: the record first, else an estimate made for that size, else "memory measured when started".

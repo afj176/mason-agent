@@ -12,7 +12,14 @@
 #include "roles.hpp"
 #include "shell.hpp"
 
+#include "documents.hpp"
+#include "json_schema.hpp"
+#include "models.hpp"
+
+#include <unistd.h>
+
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 namespace mason::script {
@@ -23,8 +30,9 @@ const std::set<std::string>& names() {
 }
 
 const char* const kUsage =
-    "mason exec --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--profile PATH] [--resume SESSION_ID]\n"
-    "                   [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER]\n"
+    "mason exec [PROMPT | --prompt TEXT | stdin] [--workspace PATH] [--endpoint URL --model ID] [--plan | --edits | --auto]\n"
+    "           [--output-schema FILE] [-o FILE] [-i IMAGE]... [--profile PATH] [--resume SESSION_ID]\n"
+    "           [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER]\n"
     "mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE\n"
     "mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]\n"
     "mason serve --workspace PATH --workflow NAME --port PORT [--page PATH]\n"
@@ -39,8 +47,11 @@ const char* const kUsage =
     "mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID\n"
     "mason task-cancel --id TASK_ID\n"
     "  For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.\n"
-    "  exec runs at Plan (it only reads) unless you pass --auto, which runs it at Auto: it edits files and runs commands in\n"
-    "  the sandbox. Nothing is ever asked: an approval it would need is reported and declined. --prompt-file PATH reads the request from a file.\n"
+    "  exec runs at Plan (it only reads) unless you pass --edits (it edits files; commands are declined) or --auto, which\n"
+    "  runs it at Auto: it edits files and runs commands in the sandbox. Nothing is ever asked: an approval it would need is\n"
+    "  reported and declined. Without --endpoint and --model it uses the model interactive mason last used, else the first\n"
+    "  one running. The prompt is the first plain argument, --prompt, --prompt-file PATH, or stdin. --output-schema FILE\n"
+    "  asks for a final answer that is JSON following the schema; -o FILE writes the final message to a file; -i attaches an image.\n"
     "  Each exec keeps its own journal, or the one in --profile.\n"
     "  review has the model read one file against what it was meant to do; it exits 2 when it finds something.\n"
     "  browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.\n"
@@ -58,10 +69,17 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (arguments.empty() || !names().count(arguments[0])) throw Error("Unknown operation.");
         const std::string& operation = arguments[0];
         std::map<std::string, std::string> values;
-        bool automatic = false, here = false;
+        bool automatic = false, here = false, edits_only = false;
+        std::vector<std::string> images;
+        std::string positional;
         for (size_t i = 1; i < arguments.size(); i++) {
             if (arguments[i] == "--auto") { automatic = true; continue; }
+            if (arguments[i] == "--edits") { edits_only = true; continue; }
+            if (arguments[i] == "--plan") continue;
             if (arguments[i] == "--here") { here = true; continue; }
+            if ((arguments[i] == "-i" || arguments[i] == "--image") && i + 1 < arguments.size()) { images.push_back(arguments[++i]); continue; }
+            if (arguments[i] == "-o" && i + 1 < arguments.size() && !values.count("output-last-message")) { values["output-last-message"] = arguments[++i]; continue; }
+            if (operation == "exec" && arguments[i].rfind("-", 0) != 0 && positional.empty()) { positional = arguments[i]; continue; }
             if (arguments[i].rfind("--", 0) != 0 || i + 1 >= arguments.size() || values.count(arguments[i].substr(2))) throw Error("Expected unique --option value pairs.");
             values[arguments[i].substr(2)] = arguments[i + 1];
             i++;
@@ -141,6 +159,8 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             }
             return 0;
         }
+        // exec works in the current folder when --workspace is left out (§14).
+        if (operation == "exec" && !values.count("workspace")) values["workspace"] = fs::current_path().string();
         const Workspace workspace(get("workspace"));
 
         if (operation == "map") {
@@ -271,8 +291,25 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
             std::ostringstream content;
             content << file.rdbuf();
             prompt = content.str();
-        } else {
-            prompt = get("prompt");
+        } else if (values.count("prompt")) {
+            prompt = values["prompt"];
+        } else if (!positional.empty() && positional != "-") {
+            prompt = positional;
+        } else if (positional == "-" || !isatty(0)) {
+            std::ostringstream content;
+            content << std::cin.rdbuf();
+            prompt = content.str();
+        }
+        if (trim(prompt).empty()) throw Error("Give a prompt: mason exec \"what to do\", --prompt, --prompt-file or stdin.");
+        std::optional<json> schema;
+        if (values.count("output-schema")) {
+            std::ifstream file(values["output-schema"], std::ios::binary);
+            if (!file) throw Error("The output schema file could not be read.");
+            std::ostringstream content;
+            content << file.rdbuf();
+            schema = json::parse(content.str(), nullptr, false);
+            if (schema->is_discarded() || !schema->is_object()) throw Error("The output schema is not a JSON object.");
+            prompt += "\n\nEnd with a final answer that is only a JSON value following this JSON Schema, with no other text:\n" + schema->dump(2);
         }
         const fs::path profile = values.count("profile") ? fs::absolute(values["profile"]).lexically_normal() : data_home() / "cli-runs" / new_id();
         // Compared as real paths, so a link cannot hide a journal inside the project. The journal may not exist yet.
@@ -281,9 +318,24 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (((real.empty() ? profile.string() : real) + "/").rfind((root.empty() ? workspace.root() : root) + "/", 0) == 0) throw Error("Keep the journal outside the project.");
         std::unique_ptr<OpenAIClient> owned;
         if (!model) {
-            owned = std::make_unique<OpenAIClient>(ModelEndpoint{validated_endpoint(get("endpoint")), get("model"), ""});
+            if (values.count("endpoint") != values.count("model")) throw Error("Use --endpoint and --model together.");
+            std::optional<ModelEndpoint> chosen;
+            if (values.count("endpoint")) {
+                chosen = ModelEndpoint{validated_endpoint(values["endpoint"]), values["model"], ""};
+            } else {
+                // The same model interactive mason uses: the last one chosen, else the first server running.
+                chosen = Preferences::load().last_endpoint;
+                if (!chosen) {
+                    const std::vector<RunningServer> servers = detect_servers();
+                    if (!servers.empty()) chosen = servers[0].endpoint;
+                }
+                if (!chosen) throw Error("No model is running. Start one with mason, or give --endpoint URL --model ID.");
+                values["model"] = chosen->model;
+            }
+            owned = std::make_unique<OpenAIClient>(*chosen);
             model = owned.get();
         }
+        const Permission level = automatic ? Permission::Auto : edits_only ? Permission::WorkspaceEdits : Permission::ReadOnly;
         SessionStore store(profile);
         std::optional<Session> session;
         if (values.count("resume")) {
@@ -291,12 +343,20 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
                 if (item.id == values["resume"]) session = item;
             }
             if (!session) throw Error("No session " + values["resume"] + " for this project in that journal.");
-            session->permission = automatic ? Permission::Auto : Permission::ReadOnly;
+            session->permission = level;
         } else {
-            session = store.create(workspace.root(), automatic ? Permission::Auto : Permission::ReadOnly);
+            session = store.create(workspace.root(), level);
         }
-        session->ask_only = !automatic;
-        event("run.started", {{"id", session->id}, {"workspace", workspace.root()}, {"profile", profile.string()}, {"model", values.count("model") ? values["model"] : ""}, {"mode", automatic ? "build" : "ask"}});
+        session->ask_only = level == Permission::ReadOnly;
+        // Images given with -i travel with the request.
+        for (const std::string& image : images) {
+            std::ifstream file(image, std::ios::binary);
+            if (!file || documents::kind_of(image) != "image") throw Error(image + " is not an image Mason can read (png, jpg, gif or webp).");
+            std::ostringstream content;
+            content << file.rdbuf();
+            session->pending_images.push_back(documents::data_url(image, content.str()));
+        }
+        event("run.started", {{"id", session->id}, {"workspace", workspace.root()}, {"profile", profile.string()}, {"model", values.count("model") ? values["model"] : ""}, {"mode", automatic ? "build" : edits_only ? "edits" : "ask"}});
         std::unique_ptr<RoleModel> traced = roles::implementer(*model, &workspace, data_home());
         if (values.count("trace-dir")) {
             const fs::path place = fs::absolute(values["trace-dir"]).lexically_normal();
@@ -317,9 +377,45 @@ int run(const std::vector<std::string>& arguments, const std::function<void(cons
         if (values.count("visual-model")) {
             agent.set_vision(std::make_shared<ModelVision>(ModelEndpoint{validated_endpoint(values.count("visual-endpoint") ? values["visual-endpoint"] : get("endpoint")), values["visual-model"], ""}));
         }
+        {
+            const Preferences chosen = Preferences::load();
+            agent.action_limit = Agent::step_limit(chosen.step_limit);
+            agent.time_limit = Agent::time_limit_for(chosen.time_limit_minutes);
+            agent.prove_changes = chosen.prove_changes;
+            agent.unattended = true;
+        }
         agent.run(*session, prompt, cancel);
-        event("run.finished", {{"id", session->id}, {"state", session->state}, {"detail", session->detail}, {"answer", session->turns.empty() ? "" : session->turns.back().answer}});
-        return session->state == "Completed" ? 0 : 2;
+        std::string answer = session->turns.empty() ? "" : session->turns.back().answer;
+        bool follows = true;
+        json output;
+        std::vector<std::string> wrong;
+        if (schema) {
+            // The final answer is checked against the schema; a wrong one gets one request to fix it.
+            auto judge = [&] {
+                output = json_schema::parse_answer(answer);
+                wrong = output.is_discarded() ? std::vector<std::string>{"the final answer is not JSON"} : json_schema::problems(output, *schema);
+                return wrong.empty();
+            };
+            follows = judge();
+            if (!follows && session->state == "Completed") {
+                event("output.retry", {{"problems", wrong}});
+                agent.run(*session, "Your final answer does not follow the JSON Schema: " + join(wrong, "; ") + ". Reply with only the corrected JSON value.", cancel);
+                answer = session->turns.empty() ? "" : session->turns.back().answer;
+                follows = judge();
+            }
+        }
+        json finished = {{"id", session->id}, {"state", session->state}, {"detail", session->detail}, {"answer", answer}};
+        if (schema) {
+            if (follows) finished["output"] = output;
+            else finished["output_error"] = "The final answer does not follow the schema: " + join(wrong, "; ");
+        }
+        if (values.count("output-last-message")) {
+            std::ofstream file(values["output-last-message"], std::ios::binary | std::ios::trunc);
+            if (!file) throw Error("The -o file could not be written.");
+            file << (schema && follows ? finished["output"].dump(2) : answer);
+        }
+        event("run.finished", finished);
+        return session->state == "Completed" && follows ? 0 : 2;
     } catch (const std::exception& error) {
         event("error", {{"message", error.what()}});
         return 1;

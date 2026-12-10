@@ -54,6 +54,9 @@ private:
 std::string read_file(const fs::path& path);
 /// Writes through a temporary file and a rename, so a reader never sees half a file.
 void write_file_atomic(const fs::path& path, const std::string& content);
+/// The names, sizes and modification times of `paths` and of what is in them, `depth` folders down: equal prints mean
+/// nothing there changed, so a timer can skip reading and parsing the files (docs/design/harness-speed.md §9).
+std::string disk_print(const std::vector<fs::path>& paths, int depth = 2);
 std::string new_id();
 std::string now_iso();
 std::string home_dir();

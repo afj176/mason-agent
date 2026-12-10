@@ -8,17 +8,19 @@ static class HandoffAdmissionChecks
     {
         if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
         int count=0;void Check(bool value,string label){if(!value)throw new Exception("FAIL "+label);Console.WriteLine("PASS "+label);count++;}
-        var hashes=new[]{"ntdll.dll","kernel32.dll","KernelBase.dll"}.ToDictionary(n=>n,n=>Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),n)))),StringComparer.OrdinalIgnoreCase);
-        bool Matches(IReadOnlyDictionary<string,string>? input=null,int schema=CodeHandoffAdmission.Schema,int build=CodeHandoffAdmission.WindowsBuild,Architecture host=Architecture.X64,Architecture os=Architecture.X64)=>CodeHandoffAdmission.Matches(schema,build,host,os,input??hashes);
-        Check(Matches(build:Environment.OSVersion.Version.Build,host:RuntimeInformation.ProcessArchitecture,os:RuntimeInformation.OSArchitecture),"actual host/native module identities match the explicit QA admission");
-        Check(!Matches(schema:2)&&!Matches(build:CodeHandoffAdmission.WindowsBuild+1),"schema and Windows version changes require new admission");
+        bool Matches(int schema=CodeHandoffAdmission.Schema,int build=CodeHandoffAdmission.MinimumWindowsBuild,Architecture host=Architecture.X64,Architecture os=Architecture.X64)=>CodeHandoffAdmission.Matches(schema,build,host,os);
+        Check(Matches(build:Environment.OSVersion.Version.Build,host:RuntimeInformation.ProcessArchitecture,os:RuntimeInformation.OSArchitecture),"this host is admitted: x64 Windows build "+Environment.OSVersion.Version.Build);
+        Check(Matches(build:CodeHandoffAdmission.MinimumWindowsBuild+500)&&!Matches(build:CodeHandoffAdmission.MinimumWindowsBuild-1)&&!Matches(schema:1),"later Windows builds stay admitted; older builds and old schemas do not");
         Check(!Matches(host:Architecture.Arm64)&&!Matches(os:Architecture.Arm64)&&!Matches(host:Architecture.X86),"emulated and unsupported architecture combinations fail admission");
-        foreach(string name in hashes.Keys)
+        string system=Environment.GetFolderPath(Environment.SpecialFolder.System);
+        foreach(string name in CodeHandoffAdmission.Modules)Check(CodeHandoffAdmission.Untrusted(Path.Combine(system,name))==null,name+" is the operating system's protected copy");
+        var copy=Path.Combine(Path.GetTempPath(),"mason-admission-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(copy);
+        try
         {
-            var changed=new Dictionary<string,string>(hashes,StringComparer.OrdinalIgnoreCase);changed[name]=new string('0',64);Check(!Matches(changed),"changed "+name+" hash invalidates admission");
+            var copied=Path.Combine(copy,"ntdll.dll");File.Copy(Path.Combine(system,"ntdll.dll"),copied);
+            Check(CodeHandoffAdmission.Untrusted(copied) is {} why&&why.Contains("System32"),"a copy of ntdll outside System32 is not admitted");
         }
-        var missing=new Dictionary<string,string>(hashes,StringComparer.OrdinalIgnoreCase);missing.Remove("ntdll.dll");Check(!Matches(missing),"missing native identity fails admission");
-        var extra=new Dictionary<string,string>(hashes,StringComparer.OrdinalIgnoreCase){{"other.dll",new string('0',64)}};Check(!Matches(extra),"unexpected capability module set fails admission");
+        finally{Directory.Delete(copy,true);}
         var bash=CodeShells.Find(CodeShellKind.GitBash)??throw new Exception("Git Bash fixture missing.");
         var msys=File.ReadAllBytes(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(bash))!,"usr","bin","msys-2.0.dll"));
         Check(Convert.ToHexStringLower(SHA256.HashData(msys))==CodeHandoffAdmission.MsysSha256,"actual installed MSYS hash matches inspected call sites");

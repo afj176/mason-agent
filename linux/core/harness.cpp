@@ -1,6 +1,9 @@
 #include "harness.hpp"
+#include "git_state.hpp"
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 
@@ -10,7 +13,123 @@ namespace mason {
 
 namespace snapshot {
 
-Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
+namespace {
+/// The latest capture of each project this process read, so the next run's first capture reads only the files whose
+/// size or modification time changed since (docs/design/harness-speed.md §9). A few projects at most.
+std::mutex kept_lock;
+std::vector<std::pair<std::string, Map>> kept_maps;
+constexpr size_t kKeptProjects = 4;
+
+Map kept_for(const std::string& root) {
+    std::lock_guard<std::mutex> guard(kept_lock);
+    for (const auto& [kept_root, map] : kept_maps) {
+        if (kept_root == root) return map;
+    }
+    return {};
+}
+
+void keep_for(const std::string& root, const Map& map) {
+    std::lock_guard<std::mutex> guard(kept_lock);
+    kept_maps.erase(std::remove_if(kept_maps.begin(), kept_maps.end(), [&](const auto& item) { return item.first == root; }), kept_maps.end());
+    kept_maps.insert(kept_maps.begin(), {root, map});
+    if (kept_maps.size() > kKeptProjects) kept_maps.resize(kKeptProjects);
+}
+}  // namespace
+
+namespace {
+/// The Git capture: git status names the files that differ from HEAD; only those are read.
+std::optional<Map> capture_git(const Workspace& workspace, const Map& previous, bool* complete) {
+    const std::optional<git_state::Status> status = git_state::status(workspace);
+    if (!status) return std::nullopt;
+    const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
+    Map entries;
+    bool all = true;
+    uintmax_t total = 0;
+    std::vector<std::string> need_base;
+    for (const git_state::Dirty& dirty : status->files) {
+        // Mason's own scratch space is never part of the project.
+        if (starts_with(dirty.path, ".mason-sandbox/") || starts_with(dirty.path, ".git/")) continue;
+        if (entries.size() >= kMaxFiles) { all = false; break; }
+        const fs::path file = fs::path(workspace.root()) / dirty.path;
+        Entry entry;
+        entry.git = true;
+        entry.head = status->head;
+        const auto known = previous.find(dirty.path);
+        const bool same_head = known != previous.end() && known->second.git && known->second.head == status->head;
+        if (same_head) entry.base = known->second.base;
+        else if (dirty.in_head) need_base.push_back(dirty.path);
+        std::error_code failure;
+        const fs::file_status kind = fs::symlink_status(file, failure);
+        if (failure || !fs::exists(kind)) {
+            entry.missing = true;
+            entries[dirty.path] = entry;
+            continue;
+        }
+        if (!fs::is_regular_file(kind)) continue;
+        const uintmax_t size = fs::file_size(file, failure);
+        if (failure) continue;
+        const fs::file_time_type modified = fs::last_write_time(file, failure);
+        if (failure) continue;
+        if (size > kMaxFileBytes || total + size > kMaxTotalBytes) {
+            all = false;
+            continue;
+        }
+        if (known != previous.end() && known->second.git && !known->second.missing && known->second.settled && known->second.size == size && known->second.modified == modified) {
+            entry.data = known->second.data;
+            entry.size = size;
+            entry.modified = modified;
+            entries[dirty.path] = entry;
+            total += size;
+            continue;
+        }
+        try {
+            auto data = std::make_shared<const std::string>(read_file(file));
+            total += data->size();
+            entry.size = data->size();
+            entry.modified = modified;
+            entry.settled = modified < settled_before;
+            entry.data = std::move(data);
+            entries[dirty.path] = entry;
+        } catch (const std::exception&) {
+        }
+    }
+    // What HEAD has of the files that changed since the last capture, in one git call.
+    std::vector<std::string> asked;
+    for (const std::string& path : need_base) {
+        if (entries.count(path)) asked.push_back(path);
+    }
+    const std::vector<std::optional<std::string>> bases = git_state::head_contents(workspace, asked);
+    for (size_t i = 0; i < asked.size(); i++) {
+        if (bases[i]) entries[asked[i]].base = std::make_shared<const std::string>(*bases[i]);
+    }
+    if (complete) *complete = all;
+    return entries;
+}
+}  // namespace
+
+bool from_git(const Map& map) {
+    return std::any_of(map.begin(), map.end(), [](const auto& item) { return item.second.git; });
+}
+
+std::shared_ptr<const std::string> content_of(const Map& map, const std::string& path, const Map& other) {
+    const auto found = map.find(path);
+    if (found != map.end()) return found->second.missing ? nullptr : found->second.data;
+    if (!from_git(map) && !map.empty()) return nullptr;
+    const auto there = other.find(path);
+    if (there != other.end() && there->second.git) return there->second.base;
+    return nullptr;
+}
+
+Map capture(const Workspace& workspace, const Map& given, bool* complete) {
+    // With nothing to go on, this project's last capture in this process; each entry is still checked by size and time.
+    const Map remembered = given.empty() ? kept_for(workspace.root()) : Map{};
+    const Map& previous = given.empty() ? remembered : given;
+    if (git_state::is_repository(workspace.root())) {
+        if (std::optional<Map> from = capture_git(workspace, previous, complete)) {
+            keep_for(workspace.root(), *from);
+            return *from;
+        }
+    }
     // A file written within this window of the capture is read again next time instead of trusted by size and time.
     const fs::file_time_type settled_before = fs::file_time_type::clock::now() - std::chrono::seconds(2);
     Map entries;
@@ -51,20 +170,44 @@ Map capture(const Workspace& workspace, const Map& previous, bool* complete) {
         }
     }
     if (complete) *complete = all;
+    keep_for(workspace.root(), entries);
     return entries;
 }
 
 std::vector<Change> changes(const Map& before, const Map& after) {
+    // A Git capture leaves out files as HEAD has them; a full one lists every file. An empty capture is either, so it
+    // takes the other side's kind. When the kinds differ (git init or a removed .git during a run), a file only one side
+    // can speak for is taken as unchanged.
+    const int before_kind = before.empty() ? -1 : from_git(before) ? 1 : 0;
+    const int after_kind = after.empty() ? -1 : from_git(after) ? 1 : 0;
+    const bool before_git = before_kind == 1 || (before_kind == -1 && after_kind == 1);
+    const bool after_git = after_kind == 1 || (after_kind == -1 && before_kind == 1);
+    std::set<std::string> paths;
+    for (const auto& item : before) paths.insert(item.first);
+    for (const auto& item : after) paths.insert(item.first);
     std::vector<Change> found;
-    for (const auto& [path, old] : before) {
-        const auto now = after.find(path);
-        if (now == after.end()) found.push_back({path, old.data, nullptr});
-        else if (*now->second.data != *old.data) found.push_back({path, old.data, now->second.data});
+    for (const std::string& path : paths) {
+        const auto b = before.find(path), a = after.find(path);
+        const Entry* old_entry = b == before.end() ? nullptr : &b->second;
+        const Entry* new_entry = a == after.end() ? nullptr : &a->second;
+        std::shared_ptr<const std::string> old_data, new_data;
+        if (old_entry) old_data = old_entry->missing ? nullptr : old_entry->data;
+        if (new_entry) new_data = new_entry->missing ? nullptr : new_entry->data;
+        if (!old_entry) {
+            if (!before_git) old_data = nullptr;
+            else if (new_entry->git) old_data = new_entry->base;
+            else continue;
+        }
+        if (!new_entry) {
+            if (!after_git) new_data = nullptr;
+            else if (old_entry->git) new_data = old_entry->base;
+            else continue;
+        }
+        if (!old_data && !new_data) continue;
+        // The same shared data (taken over from the previous capture) is the same text: no comparison needed.
+        if (old_data && new_data && (old_data == new_data || *old_data == *new_data)) continue;
+        found.push_back({path, old_data, new_data});
     }
-    for (const auto& [path, now] : after) {
-        if (!before.count(path)) found.push_back({path, nullptr, now.data});
-    }
-    std::sort(found.begin(), found.end(), [](const Change& a, const Change& b) { return a.path < b.path; });
     return found;
 }
 
@@ -213,7 +356,7 @@ std::optional<std::string> BlobStore::get(const std::string& name) const {
 namespace customization {
 namespace {
 
-const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help"};
+const std::vector<std::string> kReserved = {"new", "queue", "compact", "undo", "redo", "help", "continue", "steps"};
 const std::vector<std::string> kAgentFolders = {".mason/agents", ".agents/agents", ".claude/agents"};
 const std::vector<std::string> kCommandFolders = {".mason/commands", ".claude/commands", ".opencode/command", ".opencode/commands"};
 constexpr size_t kMaxBody = 8000, kMaxFiles = 64;
@@ -376,23 +519,65 @@ std::string prepare(const fs::path& home, const Session& session, const std::str
 namespace compaction {
 namespace {
 
-constexpr size_t kTranscriptLimit = 48000;
+constexpr const char* kSummaryHeading = "Summary of the earlier conversation (the original messages are archived):";
 
 std::string upper(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     return text;
 }
 
-std::string transcript(const std::vector<ChatMessage>& messages, size_t from, size_t to) {
-    std::string joined;
+/// A file body a read returned, as the digest keeps it: "[read app.js, 120 lines]".
+std::optional<std::string> read_marker(const ToolCall& call, const std::string& result) {
+    if ((call.name != "read_file" && call.name != "read_lines") || starts_with(result, "Error:")) return std::nullopt;
+    const json arguments = json::parse(call.arguments, nullptr, false);
+    const std::string path = arguments.is_object() && arguments.contains("path") && arguments["path"].is_string() ? arguments["path"].get<std::string>() : "";
+    if (path.empty()) return std::nullopt;
+    size_t lines = 0;
+    for (const std::string& line : split(result, '\n')) {
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos && tab > 0 && line.find_first_not_of("0123456789") == tab) lines++;
+    }
+    return "[read " + path + ", " + std::to_string(lines) + (lines == 1 ? " line]" : " lines]");
+}
+
+/// The conversation from `from` to `to` as text pieces, one per message (file bodies replaced by markers).
+std::vector<std::string> transcript_pieces(const std::vector<ChatMessage>& messages, size_t from, size_t to) {
+    std::map<std::string, const ToolCall*> calls;
+    for (size_t index = 0; index < to && index < messages.size(); index++) {
+        for (const ToolCall& call : messages[index].tool_calls) calls[call.id] = &call;
+    }
+    std::vector<std::string> pieces;
     for (size_t index = from; index < to; index++) {
         const ChatMessage& message = messages[index];
-        std::string text = utf8_length(message.content) > 2000 ? utf8_prefix(message.content, 1400) + "\n[…]\n" + utf8_suffix(message.content, 500) : message.content;
+        // The previous digest goes in whole, so each compaction builds on it with only the newer messages.
+        const bool digest = starts_with(message.content, kSummaryHeading);
+        std::string text = !digest && utf8_length(message.content) > 4000 ? utf8_prefix(message.content, 2800) + "\n[…]\n" + utf8_suffix(message.content, 1000) : message.content;
+        // File bodies are not summarised: the agent reads the file again if it needs it.
+        if (message.role == "tool" && calls.count(message.tool_call_id)) {
+            if (const std::optional<std::string> marker = read_marker(*calls[message.tool_call_id], message.content)) text = *marker;
+        }
         for (const ToolCall& call : message.tool_calls) text += (text.empty() ? "" : "\n") + std::string("calls ") + call.name + " " + utf8_prefix(call.arguments, 600);
-        joined += (joined.empty() ? "" : "\n\n") + upper(message.role) + ": " + text;
+        pieces.push_back(upper(message.role) + ": " + text);
     }
-    if (utf8_length(joined) <= kTranscriptLimit) return joined;
-    return utf8_prefix(joined, kTranscriptLimit / 3) + "\n\n[… the middle of the conversation is omitted …]\n\n" + utf8_suffix(joined, kTranscriptLimit * 2 / 3);
+    return pieces;
+}
+
+/// The files the archived part of the conversation touched: what the requests changed and what tools named.
+std::vector<std::string> files_touched(const Session& session, size_t to) {
+    std::vector<std::string> files;
+    auto add = [&](const std::string& path) {
+        if (!path.empty() && std::find(files.begin(), files.end(), path) == files.end() && files.size() < 60) files.push_back(path);
+    };
+    for (const Turn& turn : session.turns) {
+        for (const FileChange& change : turn.changes) add(change.path);
+    }
+    for (size_t index = 0; index < to && index < session.messages.size(); index++) {
+        for (const ToolCall& call : session.messages[index].tool_calls) {
+            const json arguments = json::parse(call.arguments, nullptr, false);
+            if (arguments.is_object() && arguments.contains("path") && arguments["path"].is_string() && call.name != "list_files" && call.name != "search_files") add(arguments["path"].get<std::string>());
+        }
+    }
+    return files;
 }
 
 }  // namespace
@@ -416,22 +601,49 @@ size_t cut(const std::vector<ChatMessage>& messages, size_t keep) {
     return start;
 }
 
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel) {
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller) {
     if (session.messages.size() <= 1 || session.messages.front().role != "system") return false;
     const size_t start = cut(session.messages, keep);
     if (start < 3) return false;  // fewer than two older messages
-    const std::vector<ChatMessage> ask = {
-        {"system", "You condense a coding session so the same agent can continue it with less text. Reply with the summary only.", {}, ""},
-        {"user",
-         "Summarise the session below for the agent that will continue it. Keep: what the user asked for and any constraints they set; "
-         "decisions made; each file read or changed and its current state; commands run and what they showed; what is still to do. "
-         "Use exact paths, names and values. Do not invent anything. At most 400 words.\n\n" + transcript(session.messages, 1, start),
-         {}, ""},
-    };
-    const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
-    const std::string summary = trim(reply.text);
-    if (summary.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
-    const std::string block = "Summary of the earlier conversation (the original messages are archived):\n" + summary;
+    // docs/design/harness-parity.md §9: the whole history, in chunks sized to the context, each folded into the summary
+    // so far; a fixed outline; up to about 3K tokens.
+    const int window = model.context_window();
+    size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
+    if (smaller) chunk_limit = std::max<size_t>(3000, chunk_limit / 3);
+    std::vector<std::string> chunks(1);
+    for (const std::string& piece : transcript_pieces(session.messages, 1, start)) {
+        const std::string clipped = utf8_length(piece) > chunk_limit ? utf8_prefix(piece, chunk_limit - 100) : piece;
+        if (!chunks.back().empty() && utf8_length(chunks.back()) + utf8_length(clipped) > chunk_limit) chunks.emplace_back();
+        chunks.back() += (chunks.back().empty() ? "" : "\n\n") + clipped;
+    }
+    const RequestPurpose purpose("digest");
+    std::string summary;
+    for (size_t index = 0; index < chunks.size(); index++) {
+        check_cancel(cancel);
+        const std::string part = chunks.size() == 1 ? "the session" : "part " + std::to_string(index + 1) + " of " + std::to_string(chunks.size()) + " of the session";
+        const std::vector<ChatMessage> ask = {
+            {"system", "You condense a coding session so the same agent can continue it with less text. Reply with the summary only.", {}, ""},
+            {"user",
+             std::string(summary.empty() ? "" : "The summary of the session so far:\n" + summary + "\n\nFold the next part into it and reply with the whole updated summary.\n\n") +
+                 "Summarise " + part + " for the agent that will continue it, under exactly these headings:\n"
+                 "## Request\n## Decisions\n## Files touched\n## Commands and results\n## Errors\n## What's left\n"
+                 "Use exact paths, names and values. Do not invent anything. At most " + std::string(smaller ? "600" : "2,000") + " words.\n\n" + chunks[index],
+             {}, ""},
+        };
+        const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
+        const std::string folded = trim(reply.text);
+        if (folded.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
+        const size_t most = smaller ? 4500 : 14000;
+        summary = utf8_length(folded) > most ? utf8_prefix(folded, most) + "\n[…]" : folded;
+    }
+    // The files touched and the current plan come back after the summary, as they are.
+    const std::vector<std::string> touched = files_touched(session, start);
+    if (!touched.empty()) summary += "\n\nFiles touched so far: " + join(touched, ", ") + ".";
+    if (!session.plan_steps.empty()) {
+        summary += "\n\nThe current plan:";
+        for (const Session::PlanStep& step : session.plan_steps) summary += std::string("\n") + (step.status == "completed" ? "[x] " : step.status == "in_progress" ? "[~] " : "[ ] ") + step.step;
+    }
+    const std::string block = std::string(kSummaryHeading) + "\n" + summary;
     session.archived.insert(session.archived.end(), session.messages.begin() + 1, session.messages.begin() + static_cast<std::ptrdiff_t>(start));
     std::vector<ChatMessage> kept = {session.messages.front()};
     std::vector<ChatMessage> tail(session.messages.begin() + static_cast<std::ptrdiff_t>(start), session.messages.end());
@@ -447,6 +659,42 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
     session.messages = std::move(kept);
     session.prompt_tokens = 0;
     session.compactions++;
+    return true;
+}
+
+bool keep_newest(Session& session, int window, size_t keep) {
+    if (session.messages.size() <= 2 || session.messages.front().role != "system") return false;
+    // About four characters a token; the kept steps may fill half the context.
+    const size_t budget = window > 0 ? static_cast<size_t>(window) * 2 : 64000;
+    auto size_of = [](const ChatMessage& message) {
+        size_t size = message.content.size() + 16;
+        for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
+        return size;
+    };
+    size_t start = session.messages.size();
+    size_t used = 0;
+    while (start > 1) {
+        const size_t size = size_of(session.messages[start - 1]);
+        if (session.messages.size() - start >= keep && used + size > budget) break;
+        used += size;
+        start--;
+    }
+    // A tool result never starts the kept part without the call that asked for it.
+    while (start < session.messages.size() && session.messages[start].role == "tool") start++;
+    if (start <= 1) return false;
+    session.archived.insert(session.archived.end(), session.messages.begin() + 1, session.messages.begin() + static_cast<std::ptrdiff_t>(start));
+    std::vector<ChatMessage> kept = {session.messages.front()};
+    std::vector<ChatMessage> tail(session.messages.begin() + static_cast<std::ptrdiff_t>(start), session.messages.end());
+    if (tail.empty()) {
+        session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + kKeptNewest;
+    } else if (tail.front().role == "user") {
+        tail.front().content = std::string(kKeptNewest) + "\n\n" + tail.front().content;
+    } else {
+        tail.insert(tail.begin(), ChatMessage{"user", kKeptNewest, {}, ""});
+    }
+    kept.insert(kept.end(), tail.begin(), tail.end());
+    session.messages = std::move(kept);
+    session.prompt_tokens = 0;
     return true;
 }
 

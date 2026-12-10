@@ -74,7 +74,8 @@ public sealed partial class MainWindow
         if (step.Detail.Length > 0)
         {
             var detail = new TextBlock { Text = step.Detail, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 340 };
-            detail.Foreground = Resource(step.Kind == CodeStepKind.Command && !step.Running ? step.Failed ? "SystemFillColorCriticalBrush" : "SystemFillColorSuccessBrush" : "TextFillColorTertiaryBrush");
+            // "Exit N" is a result (amber); red is for a command that could not run (harness-speed §6).
+            detail.Foreground = Resource(step.Kind == CodeStepKind.Command && !step.Running ? step.Failed ? "SystemFillColorCriticalBrush" : step.Detail.StartsWith("Exit ", StringComparison.Ordinal) || step.Detail.Contains("failed", StringComparison.Ordinal) ? "SystemFillColorCautionBrush" : "SystemFillColorSuccessBrush" : "TextFillColorTertiaryBrush");
             right.Children.Add(detail);
         }
         if (step.Added > 0) right.Children.Add(new TextBlock { Text = "+" + step.Added, Style = Token("MasonAddedText") });
@@ -139,7 +140,7 @@ public sealed partial class MainWindow
                 var lines = new List<string>();
                 foreach (var call in calls)
                 {
-                    if ((CodeScenes.Argument(call, "query") ?? CodeScenes.Argument(call, "pattern")) is { } query && call.Tool is "search_text" or "search_next" or "semantic_search")
+                    if ((CodeScenes.Argument(call, "query") ?? CodeScenes.Argument(call, "pattern")) is { } query && call.Tool is "search_files" or "search_text" or "search_next" or "semantic_search")
                         lines.Add("search “" + query + "”");
                     else if (CodeScenes.PathOf(call) is { } path && !lines.Contains(path)) lines.Add(path);
                     else if (call.Tool == "list_files") lines.Add("list " + (CodeScenes.Argument(call, "path") ?? "."));
@@ -180,7 +181,7 @@ public sealed partial class MainWindow
     {
         var change = ChangeFor(session, path);
         string? before = change?.Before, after = change?.After;
-        if (change == null && calls.LastOrDefault(c => c.Tool == "create_file" && string.Equals(CodeScenes.PathOf(c), path, StringComparison.OrdinalIgnoreCase)) is { } create)
+        if (change == null && calls.LastOrDefault(c => (c.Tool == "create_file" || c.Tool == "write_file" && c.Result.StartsWith("Created ", StringComparison.Ordinal)) && string.Equals(CodeScenes.PathOf(c), path, StringComparison.OrdinalIgnoreCase)) is { } create)
             after = CodeScenes.Argument(create, "content");
         var changed = after == null ? [] : CodeProtocol.Diff(before, after).Where(r => r.Kind is '+' or '-').ToList();
         int show = changed.Count <= 8 ? changed.Count : 4;

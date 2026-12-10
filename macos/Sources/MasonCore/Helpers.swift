@@ -121,6 +121,7 @@ public enum HelperWords {
         case "stopped": return "stopped"
         case "blocked": return "blocked by checks"
         case "model_unavailable": return "model unavailable"
+        case "model_dropped": return "model server dropped"
         default: return "failed"
         }
     }
@@ -145,7 +146,7 @@ extension Agent {
     static func helperSystemPrompt() -> String {
         """
         You are a helper of Mason Agent, working in a project folder on macOS for the main run. Workspace root is '.': name every file by its path relative to it.
-        You have a fresh context: the task, the files you may change with their current content, and the project's notes. Call one tool at a time.
+        You have a fresh context: the task, the files you may change with their current content, and the project's notes. \(Agent.batchLine)
         You may read any file, but change only the files the task lists; any other write is refused. Make the smallest change that does the task.
         When the task gives a check, run it before you finish. Then reply in plain text with a short report (at most 600 characters): what you changed, what you checked and what is left. Do not claim a check passed unless you ran it.
         """
@@ -157,8 +158,8 @@ extension Agent {
         var text = "Task: " + task + "\n"
         if let check, !check.isEmpty { text += "Check: " + check + "\n" }
         text += "You may change only: " + files.joined(separator: ", ") + "\n"
-        if let agents = try? workspace.read("AGENTS.md"), !agents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text += "\nProject instructions (AGENTS.md):\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
+        if let agents = ProjectInstructions.base(workspace) {
+            text += "\n" + (agents.count > 1500 ? String(agents.prefix(1500)) + "\n[… clipped]" : agents) + "\n"
         }
         text += "\nCurrent content of those files:\n"
         let share = max(400, (15_500 - text.count) / max(1, files.count) - 80)
@@ -216,7 +217,7 @@ extension Agent {
         })
         child.helperScope = files
         child.stepLimit = HelperWords.stepLimit
-        child.timeLimit = min(timeLimit, 20 * 60)
+        child.timeLimit = min(timeLimit ?? 20 * 60, 20 * 60)
         child.derivesChecks = false
         child.desktop = desktop; child.vision = vision; child.semantic = semantic
         child.webTransport = webTransport; child.webResolve = webResolve
@@ -239,6 +240,8 @@ extension Agent {
                 session.turns[turn].changes[index].afterBlob = change.afterBlob
                 session.turns[turn].changes[index].afterMissing = change.afterMissing
             } else { session.turns[turn].changes.append(change) }
+            // The helper wrote this file: what this request's model saw of it is no longer its text (as after a command).
+            seen[Agent.scopePath(change.path, workspace: workspace)] = nil
             let counts = ActivityScenes.lineCounts(change)
             changed.append(["path": change.path, "added": counts.added, "removed": counts.removed])
         }

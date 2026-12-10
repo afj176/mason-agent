@@ -1,20 +1,46 @@
 import XCTest
 @testable import MasonCore
 
+/// The conversations a scripted model was sent. Reading a call that never happened fails the test instead of
+/// crashing the whole run: it reports the miss and returns blank messages, so the assertions after it fail too.
+struct SeenCalls: RandomAccessCollection, ExpressibleByArrayLiteral {
+    var calls: [[ChatMessage]]
+    init(arrayLiteral elements: [ChatMessage]...) { calls = elements }
+    var startIndex: Int { 0 }
+    var endIndex: Int { calls.count }
+    subscript(index: Int) -> [ChatMessage] {
+        guard calls.indices.contains(index) else {
+            XCTFail("The model was called \(calls.count) time(s); the test read call \(index + 1).")
+            return Array(repeating: ChatMessage(role: "", content: ""), count: 8)
+        }
+        return calls[index]
+    }
+    mutating func append(_ messages: [ChatMessage]) { calls.append(messages) }
+    mutating func removeAll() { calls.removeAll() }
+}
+
 /// Replays fixed replies, like a model that always makes the same decisions.
 final class ScriptedModel: ChatModel {
     let name = "scripted"
     var replies: [ModelReply]
-    var seen: [[ChatMessage]] = []
+    var seen: SeenCalls = []
     /// The names of the tools offered with each request.
     var seenTools: [[String]] = []
     var window: Int?
-    init(_ replies: [ModelReply]) { self.replies = replies }
+    /// Scripts written before write_file needed a file's text seen first overwrite files they never read; a test of
+    /// the rule turns it on again after making its model.
+    init(_ replies: [ModelReply]) { self.replies = replies; Agent.overwriteNeedsSeen = false; Agent.checksAlongside = false }
     func contextWindow() async -> Int? { window }
     /// Called at the start of each request, with its number, so a test can act while the "model" is busy.
     var onRequest: ((Int) -> Void)?
     var delay: UInt64 = 0
+    /// A script written before Mason's build-before-finishing note answers it with its last answer again, unseen.
+    var answersBuildNote = true
     func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
+        if answersBuildNote, messages.last?.role == "user", messages.last?.content == Agent.buildFirstNote,
+           let previous = messages.dropLast().last(where: { $0.role == "assistant" }) {
+            return ModelReply(text: previous.content)
+        }
         seen.append(messages)
         seenTools.append(tools.map(\.name))
         onRequest?(seen.count)
@@ -47,6 +73,12 @@ func bounded<T>(_ seconds: UInt64, _ what: String, _ work: @escaping () async th
         }
         return value
     }
+}
+
+/// A user message as the user wrote it, without the per-request context Mason puts first (agent-loop.md §3).
+func withoutContext(_ content: String) -> String {
+    guard content.hasPrefix("[Context for this request]"), let end = content.range(of: "[End of context]\n\n") else { return content }
+    return String(content[end.upperBound...])
 }
 
 func call(_ name: String, _ arguments: [String: String], id: String = UUID().uuidString) -> ModelReply {
@@ -96,9 +128,14 @@ final class MasonCoreTests: XCTestCase {
     func testListingAndSearchSkipExcludedFolders() throws {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("node_modules/x"), withIntermediateDirectories: true)
         try "return a - b".write(to: folder.appendingPathComponent("node_modules/x/index.js"), atomically: true, encoding: .utf8)
+        // No hard-coded build folders (harness-parity §1): without an ignore rule node_modules is listed.
+        XCTAssertEqual(try Workspace(path: folder.path).files().paths, ["calc.py", "node_modules/x/index.js"])
+        try "node_modules/\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         let workspace = try Workspace(path: folder.path)
-        XCTAssertEqual(try workspace.files().paths, ["calc.py"])
+        XCTAssertEqual(try workspace.files().paths, [".gitignore", "calc.py"])
         XCTAssertEqual(try workspace.search("RETURN A").map(\.path), ["calc.py"])
+        // Ignored is only left out of listings: a path the model names is still read.
+        XCTAssertEqual(try workspace.read("node_modules/x/index.js"), "return a - b")
     }
 
     func testAProjectOpenedThroughALinkListsTheSameRelativePaths() throws {
@@ -319,14 +356,14 @@ final class MasonCoreTests: XCTestCase {
     // MARK: run endings
 
     func testEveryEndingCodeHasAStyleAndAnUnknownOneHasNone() {
-        XCTAssertEqual(RunEnding.codes.count, 11)
+        XCTAssertEqual(RunEnding.codes.count, 12)
         for code in RunEnding.codes { XCTAssertNotNil(RunEnding.style(code), code) }
         XCTAssertNil(RunEnding.style("something_else"))
         XCTAssertNil(RunEnding.style(""))
         XCTAssertEqual(RunEnding.style("model_loop"), RunEnding.Style(glyph: "↻", tone: .warning, headline: "Model looped", cause: "model"))
         XCTAssertEqual(RunEnding.style("stopped")?.tone, .neutral)
         XCTAssertEqual(RunEnding.style("model_unavailable")?.tone, .danger)
-        XCTAssertEqual(RunEnding.hint("step_limit"), "Send another message to continue from here.")
+        XCTAssertEqual(RunEnding.hint("step_limit"), "/continue goes on from here with a fresh budget, or send another message.")
         XCTAssertNil(RunEnding.hint("done"))
         XCTAssertEqual(RunEnding.keptText(1), "1 file kept")
         XCTAssertEqual(RunEnding.keptText(2), "2 files kept")
@@ -363,7 +400,7 @@ final class MasonCoreTests: XCTestCase {
         await agent.run(&session, request: "Add two files")
         XCTAssertEqual(session.state, "Stopped")
         XCTAssertEqual(session.ending, RunEnding(code: "step_limit", kept: 2))
-        XCTAssertEqual(session.detail, "Stopped after 2 steps. Send another message to continue.")
+        XCTAssertEqual(session.detail, "Paused after 2 steps. Continue goes on with a fresh step budget.")
     }
 
     func testTheSameFailureThreeTimesIsModelStuck() async throws {
@@ -425,7 +462,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(stopped.state, "Stopped")
         XCTAssertEqual(stopped.ending, RunEnding(code: "stopped", kept: 0))
         XCTAssertEqual(stopped.detail, "Stopped. Completed edits are kept.")
-        XCTAssertEqual(Agent(store: store2, model: slower, approve: { _ in true }, emit: { _ in }).timeLimit, 30 * 60)
+        XCTAssertEqual(Agent(store: store2, model: slower, approve: { _ in true }, emit: { _ in }).timeLimit, Agent.savedTimeLimit(), "no limit unless the user set one")
     }
 
     func testStoppingAnUnreachableModelAndOtherErrorsEachHaveTheirEnding() async throws {
@@ -464,6 +501,7 @@ final class MasonCoreTests: XCTestCase {
         var (store, session) = try session(.workspaceEdits)
         try "keep me\n".write(to: folder.appendingPathComponent("keep.txt"), atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("node_modules"), withIntermediateDirectories: true)
+        try "node_modules/\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
         let original = try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8)
         let command = "printf 'made' > made.txt && printf 'changed' > calc.py && rm keep.txt && printf '\\377\\376\\000x' > image.bin && printf dep > node_modules/dep.js"
         let script = [call("run_shell", ["command": command]), ModelReply(text: "Done.")]
@@ -567,7 +605,7 @@ final class MasonCoreTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Work on it")
         XCTAssertEqual(session.state, "Completed")
         let results = session.activities.map(\.result)
-        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500. Read the rest with read_lines start=253 count=200.]"))
+        XCTAssertTrue(results[0].hasPrefix("250\tline 250\n251\tline 251\n252\tline 252") && results[0].hasSuffix("[lines 250–252 of 500. Read the rest with read_file offset=253 limit=200.]"))
         XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed, .completed, .completed])
         XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("calc.py"), encoding: .utf8), "def plus(a, b):\n    return a + b\n", "the second batch changed nothing because one of its edits did not apply")
         XCTAssertTrue(results[2].contains("Edit 2") && results[2].contains("Nothing was changed"))
@@ -873,7 +911,10 @@ final class MasonCoreTests: XCTestCase {
 
     func testTheNetworkRelayTunnelsOnlyWhatTheUserAllowed() async throws {
         XCTAssertEqual(try NetworkPolicy.host("Registry.NPMJS.org", port: 443), "registry.npmjs.org")
-        for (host, port) in [("registry.npmjs.org", 80), ("localhost", 443), ("printer.local", 443), ("10.0.0.5", 443), ("intranet", 443), ("a..b.com", 443), ("-bad.example.com", 443), ("db.internal", 443)] {
+        XCTAssertEqual(try NetworkPolicy.host("registry.npmjs.org", port: 80), "registry.npmjs.org", "any port of a public name may be asked about")
+        XCTAssertEqual(NetworkPolicy.subject("registry.npmjs.org", port: 443), "registry.npmjs.org")
+        XCTAssertEqual(NetworkPolicy.subject("registry.npmjs.org", port: 80), "registry.npmjs.org:80")
+        for (host, port) in [("registry.npmjs.org", 0), ("registry.npmjs.org", 70000), ("localhost", 443), ("printer.local", 443), ("10.0.0.5", 443), ("intranet", 443), ("a..b.com", 443), ("-bad.example.com", 443), ("db.internal", 443)] {
             XCTAssertThrowsError(try NetworkPolicy.host(host, port: port), "\(host):\(port) is not relayed")
         }
         for address: [UInt8] in [[8, 8, 8, 8], [93, 184, 216, 34], [0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]] { XCTAssertTrue(NetworkPolicy.isPublic(address), "\(address)") }
@@ -887,8 +928,10 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertFalse(NetworkSettings.asks(home: home))
         XCTAssertTrue(try NetworkSettings.command("ask", home: home).contains("ask before each new host"))
         XCTAssertTrue(NetworkSettings.asks(home: home))
-        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s", relay: 4321).hasSuffix("(deny network*)\n(allow network-outbound (remote tcp \"localhost:4321\"))"))
-        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s").hasSuffix("(deny network*)"), "without the relay the sandbox has no network at all")
+        XCTAssertTrue(SandboxProfile.profile(workspace: "/w", scratch: "/s", relay: 4321).hasSuffix("(allow network-outbound (remote tcp \"localhost:4321\"))"))
+        let offline = SandboxProfile.profile(workspace: "/w", scratch: "/s")
+        XCTAssertTrue(offline.contains("(deny network* (with message"), "without the relay the sandbox has no network at all")
+        XCTAssertFalse(offline.contains("remote tcp") || offline.contains("remote ip"), "without the relay the sandbox has no network at all")
 
         // A stand-in for a site: the project's page server on this computer. The test's resolver points names at it.
         try "<h1>upstream</h1>".write(to: folder.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
@@ -896,7 +939,7 @@ final class MasonCoreTests: XCTestCase {
         defer { site.stop() }
         var asked: [String] = []
         let lock = NSLock()
-        let relay = try NetworkRelay(approve: { host in lock.lock(); asked.append(host); lock.unlock(); return host != "denied.example.com" },
+        let relay = try NetworkRelay(approve: { host in lock.lock(); asked.append(host); lock.unlock(); return host != "denied.example.com" && host != "files.example.com:22" },
                                      resolve: { _ in [([127, 0, 0, 1], site.port)] }, publicOnly: false)
         defer { relay.stop() }
         func exchange(_ request: String, then follow: String? = nil) -> String {
@@ -921,9 +964,11 @@ final class MasonCoreTests: XCTestCase {
         _ = exchange("CONNECT files.example.com:443 HTTP/1.1\r\n\r\n", then: "GET /index.html HTTP/1.1\r\nConnection: close\r\n\r\n")
         XCTAssertTrue(exchange("CONNECT denied.example.com:443 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "a host the user refused is not reached")
         XCTAssertTrue(exchange("CONNECT localhost:443 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "this computer is never a destination")
-        XCTAssertTrue(exchange("CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "only port 443")
-        XCTAssertTrue(exchange("GET http://files.example.com/ HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 405"), "plain HTTP is not relayed")
-        XCTAssertEqual(asked, ["files.example.com", "denied.example.com"], "each host is asked about once, and a refused destination never")
+        XCTAssertTrue(exchange("CONNECT files.example.com:22 HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 403"), "another port is its own question, and this one was refused")
+        let plain = exchange("GET http://files.example.com/index.html HTTP/1.1\r\nHost: files.example.com\r\nConnection: close\r\n\r\n")
+        XCTAssertTrue(plain.hasPrefix("HTTP/1.1 200") && plain.contains("<h1>upstream</h1>"), "plain HTTP is forwarded once its host and port are allowed: " + plain.prefix(200))
+        XCTAssertTrue(exchange("GET /index.html HTTP/1.1\r\n\r\n").hasPrefix("HTTP/1.1 405"), "a request that is not for a proxy is refused")
+        XCTAssertEqual(asked, ["files.example.com", "denied.example.com", "files.example.com:22", "files.example.com:80"], "each host and port is asked about once, and a refused destination never")
         XCTAssertTrue(relay.receipts.contains { $0.hasPrefix("allowed: files.example.com") } && relay.receipts.contains("denied by you: denied.example.com"), "\(relay.receipts)")
 
         // The same relay with its real rule refuses a name that resolves to this computer.
@@ -972,14 +1017,15 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(session.turns.last?.answer, "Fixed.")
 
-        // A gate that keeps failing blocks completion.
+        // A gate that keeps failing hands back once; the model's next answer is final (agent-loop.md §2).
         var (store2, stuck) = try self.session(.auto)
-        let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "Done."), ModelReply(text: "Done."), ModelReply(text: "Done.")]), approve: { _ in true }, emit: { _ in })
+        let giving = Agent(store: store2, model: ScriptedModel([call("write_file", ["path": "calc.py", "content": "def add(a, b):\n    return a - b\n"]), ModelReply(text: "Done."), ModelReply(text: "The gate needs a fix I can't make.")]), approve: { _ in true }, emit: { _ in })
         giving.hooksNeedSandbox = false
         giving.derivesChecks = false
         await giving.run(&stuck, request: "Fix add")
-        XCTAssertEqual(stuck.state, "Stopped")
-        XCTAssertTrue(stuck.detail.contains("hook still fails"), stuck.detail)
+        XCTAssertEqual(stuck.state, "Completed")
+        XCTAssertEqual(stuck.messages.filter { $0.role == "user" && $0.content.contains("beforeVerify") }.count, 1)
+        XCTAssertEqual(stuck.turns.last?.answer, "The gate needs a fix I can't make.")
 
         _ = try Policies.command("clear", workspace: workspace, home: home)
         XCTAssertNil(Policies.load(home: home, workspace: folder.path))
@@ -1075,6 +1121,8 @@ final class MasonCoreTests: XCTestCase {
             XCTAssertEqual(outcome.answer, "The cart shows 1 tea for Ada.")
             XCTAssertEqual(outcome.steps.count, 2, "the step that did not work was taken back")
             let prompts = model.seen.map { $0.last?.content ?? "" }
+            XCTAssertEqual(prompts.count, 4, "one model call per step")
+            guard prompts.count >= 4 else { return }
             XCTAssertTrue(prompts[0].contains("Nothing in the cart.") && prompts[0].contains("#add"), "the model is shown the page and its controls")
             XCTAssertTrue(prompts[1].contains("did not work"), "a failed step is reported back")
             XCTAssertTrue(prompts[3].contains("1 tea in the cart for Ada."), "the model sees what its steps really led to")
@@ -1333,7 +1381,7 @@ final class MasonCoreTests: XCTestCase {
         reading.askOnly = true
         // check_page is offered wherever a browser is installed, which depends on the computer.
         let offered = Agent.extraTools(session: reading, workspace: workspace).map(\.name).filter { $0 != "check_page" && $0 != "inspect_symbol" }
-        XCTAssertEqual(offered, ["read_lines", "git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
+        XCTAssertEqual(offered, ["git_status", "delegate_readonly", "repository_map", "ask_user", "request_access", "suggest_note", "navigate_code", "read_skill"], "a read-only session gets no editing, job or workflow tools")
         try "{\"version\": 2}".write(to: folder.appendingPathComponent("mason.workflows.json"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try ProjectWorkflows.load(workspace))
     }
@@ -1349,7 +1397,7 @@ final class MasonCoreTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "EUR")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(session.turns[1].answer, "Using EUR.")
-        XCTAssertEqual(model.seen[1].last?.content, "EUR")
+        XCTAssertEqual(withoutContext(model.seen[1].last?.content ?? ""), "EUR")
         XCTAssertTrue(model.seen[1].contains { $0.role == "tool" && $0.content.hasPrefix("Asked the user") }, "the conversation stays valid for the model")
     }
 
@@ -1395,7 +1443,7 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(receipt.repairs, 1)
         XCTAssertEqual(receipt.baselineExitCode, 0)
         XCTAssertEqual(session.turns[0].answer, "Kept the name and fixed the sum.")
-        XCTAssertTrue(model.seen[2].last!.content.contains("It passed before your changes and fails now"), "the model is told what Mason found")
+        XCTAssertTrue(model.seen[2].last!.content.contains("passed before your changes and fails now"), "the model is told what Mason found")
         XCTAssertEqual(statuses.filter { $0 == "Verifying" }.count, 3, "a Verifying row once before the first change, and once after each answer")
         XCTAssertEqual(receipt.summary, "verify passed")
     }
@@ -1416,12 +1464,12 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.turns.last?.verification?.verdict, .fixed)
         XCTAssertEqual(session.turns.last?.verification?.summary, "verify passes now; it failed before this request")
 
-        // A regression the model cannot repair is recorded as one, after two attempts.
+        // A regression the model cannot repair is recorded as one, after the single hand-back.
         (store, session) = try verifying("a + b")
         let stubborn = ScriptedModel((1...3).flatMap { number in [call("write_file", ["path": "calc.py", "content": "broken \(number)\n"]), ModelReply(text: "Attempt \(number).")] })
         await Agent(store: store, model: stubborn, approve: { _ in true }, emit: { _ in }).run(&session, request: "Break it")
         XCTAssertEqual(session.turns.last?.verification?.verdict, .regression)
-        XCTAssertEqual(session.turns.last?.verification?.repairs, 2)
+        XCTAssertEqual(session.turns.last?.verification?.repairs, 1)
         XCTAssertEqual(session.state, "Completed")
     }
 
@@ -1473,20 +1521,20 @@ final class MasonCoreTests: XCTestCase {
         XCTAssertEqual(session.detail, "No messages are queued.")
     }
 
-    func testSteeringInterruptsTheRequestAndIsHandledNext() async throws {
+    func testSteeringGoesInAtTheNextModelCallWithoutCancelling() async throws {
         var (store, session) = try session(.readOnly)
-        // The first request is interrupted while the model is still working, so it never takes a reply from the script.
-        let model = ScriptedModel([ModelReply(text: "Steered answer.")])
+        // agent-loop.md §7: the message joins the same request before the next model call; nothing is cancelled.
+        let model = ScriptedModel([call("list_files", [:]), ModelReply(text: "Steered answer.")])
         model.delay = 300_000_000
         let agent = Agent(store: store, model: model, approve: { _ in true }, emit: { _ in })
         model.onRequest = { number in if number == 1 { try? agent.sendWhileRunning("actually, do this instead", steer: true) } }
         let started = Date()
         await agent.run(&session, request: "long task")
-        XCTAssertEqual(session.turns.map(\.request), ["long task", "actually, do this instead"])
-        XCTAssertEqual(session.turns[0].answer, "", "the interrupted request has no answer")
-        XCTAssertEqual(session.turns[1].answer, "Steered answer.")
+        XCTAssertEqual(session.turns.map(\.request), ["long task"], "the same request goes on")
+        XCTAssertEqual(session.turns[0].answer, "Steered answer.")
         XCTAssertEqual(session.state, "Completed")
-        XCTAssertEqual(model.seen[1].filter { $0.role == "user" }.count, 2, "the model sees both requests in order")
+        XCTAssertEqual(session.activities.first?.state, .completed, "the running step finished")
+        XCTAssertTrue(model.seen[1].contains { $0.role == "user" && $0.content.contains("actually, do this instead") }, "the model sees the steer at its next call")
         XCTAssertLessThan(Date().timeIntervalSince(started), 5)
     }
 
@@ -1501,7 +1549,7 @@ final class MasonCoreTests: XCTestCase {
             .write(to: home.appendingPathComponent("mcp-servers.json"), atomically: true, encoding: .utf8)
         XCTAssertEqual(try Mcp.all(home: home).map(\.name), ["docs", "off"])
         XCTAssertEqual(Mcp.enabled(home: home), [McpServer(name: "docs", endpoint: "http://127.0.0.1:8088/mcp", tools: ["search_docs"])])
-        for bad in ["http://example.com/mcp", "https://127.0.0.1/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"] {
+        for bad in ["http://example.com/mcp", "http://127.0.0.1.evil.example/mcp", "http://user@127.0.0.1/mcp", "http://localhost:1/mcp"] {
             XCTAssertThrowsError(try Mcp.validate(McpServer(name: "x", endpoint: bad)), bad)
         }
         XCTAssertThrowsError(try Mcp.validate(McpServer(name: "x", executable: "relative/program")))
@@ -1637,8 +1685,8 @@ final class MasonCoreTests: XCTestCase {
     func testSandboxProfileLimitsWritesToTheProjectAndDeniesNetwork() {
         let profile = SandboxProfile.profile(workspace: "/Users/me/My \"Project\"", scratch: "/private/tmp/mason-1")
         XCTAssertTrue(profile.contains(#"(allow file-write* (subpath "/Users/me/My \"Project\"") (subpath "/private/tmp/mason-1"))"#))
-        XCTAssertTrue(profile.contains("(deny network*)"))
-        XCTAssertTrue(profile.hasPrefix("(version 1)\n(deny default)"))
+        XCTAssertTrue(profile.contains("(deny network* (with message"))
+        XCTAssertTrue(profile.hasPrefix("(version 1)\n(deny default (with message"))
     }
 }
 
@@ -1724,7 +1772,7 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(call.name, "edit_file")
         XCTAssertEqual(try JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: String], ["path": "calc.py", "old_text": "a - b", "new_text": "a + b"])
         XCTAssertEqual(ToolCallRecovery.recover(from: "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n</tool_call>", tools: Agent.tools)?.name, "read_file")
-        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\": \"ls\"}")
+        XCTAssertEqual(ToolCallRecovery.recover(from: "{\"function\": {\"name\": \"run_shell\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\"}}", tools: Agent.tools)?.arguments, "{\"command\":\"ls\"}")
         XCTAssertNil(ToolCallRecovery.recover(from: "```json\n{\"name\": \"launch_rocket\", \"arguments\": {}}\n```", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "```python\nprint(1)\n```\nDone.", tools: Agent.tools))
         XCTAssertNil(ToolCallRecovery.recover(from: "The config is {\"name\": \"edit_file\"} in prose.", tools: Agent.tools))
@@ -1793,7 +1841,7 @@ final class BrowserTests: XCTestCase {
         let missing = try await BrowserCheck.run(workspace, page: "index.html", steps: [["action": "click", "text": "Checkout"], ["action": "expect_text", "text": "never reached"]])
         XCTAssertFalse(missing.passed)
         XCTAssertEqual(missing.steps.count, 1)
-        XCTAssertTrue(missing.steps[0].detail.contains("nothing on the page matches"))
+        XCTAssertTrue(missing.steps.first?.detail.contains("nothing on the page matches") == true)
 
         // A script error on the page fails the check even with no steps.
         let broken = try await BrowserCheck.run(workspace, page: "broken.html")
@@ -2007,7 +2055,7 @@ final class PlanningTests: XCTestCase {
 
         let model = ScriptedModel([ModelReply(text: "Fixed."), ModelReply(text: "Again.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Fix it")
-        let sent = model.seen[0].last!.content
+        let sent = withoutContext(model.seen[0].last!.content)
         XCTAssertTrue(sent.hasPrefix("Fix it\ncalc.py · updated line 2 (return a - b) — This subtracts.\ncalc.py · original line 7 (old()) — Why was this removed?"), sent)
         XCTAssertNil(session.comments, "sent comments are not sent twice")
         XCTAssertEqual(session.turns[0].request, sent)
@@ -2022,7 +2070,7 @@ final class PlanningTests: XCTestCase {
         session.comments = [try Review.comment(workspace, path: "calc.py", line: 1, note: "Rename it.")]
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: " ")
         XCTAssertEqual(session.state, "Completed")
-        XCTAssertTrue(model.seen[1].last!.content.hasPrefix("Address these review comments.\ncalc.py · updated line 1"))
+        XCTAssertTrue(withoutContext(model.seen[1].last!.content).hasPrefix("Address these review comments.\ncalc.py · updated line 1"))
     }
 
     func testMilestonesFollowTheFilesTheyCover() async throws {
@@ -2065,7 +2113,7 @@ final class PlanningTests: XCTestCase {
         session.milestones = plan
         let model = ScriptedModel([ModelReply(text: "Ok.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "What is next?")
-        XCTAssertTrue(model.seen[0][0].content.contains("The user's saved milestones") && model.seen[0][0].content.contains("- Docs [Ready]"))
+        XCTAssertTrue(model.seen[0].last!.content.contains("The user's saved milestones") && model.seen[0].last!.content.contains("- Docs [Ready]"), "with the request")
         XCTAssertEqual(try SessionStore(home: home).sessions.first?.milestones?.first?.title, "Docs", "the plan is saved with the session")
     }
 
@@ -2219,7 +2267,7 @@ final class DesktopTests: XCTestCase {
         let agent = Agent(store: store, model: model, approve: { asked.append($0.title); return answers.removeFirst() }, emit: { _ in })
         agent.desktop = desktop
         await agent.run(&session, request: "Add milk to the list")
-        XCTAssertTrue(model.seen[0][0].content.contains("The user attached a window of another app: Notes — Shopping."))
+        XCTAssertTrue(model.seen[0].last!.content.contains("The user attached a window of another app: Notes — Shopping."), "with the request, not in the system message")
         XCTAssertEqual(session.activities.map(\.state), [.failed, .completed, .completed, .completed, .failed, .denied], "an action needs an observation first, a control that accepts it, and the user's yes")
         XCTAssertTrue(session.activities[1].result.contains("c1 · textfield · Item  [set]") && session.activities[1].result.contains("c2 · button · Save  [invoke]"), session.activities[1].result)
         XCTAssertEqual(asked, ["Set textfield “Item” to “Milk” in Notes — Shopping", "Press button “Save” in Notes — Shopping", "Press button “Save” in Notes — Shopping"], "it asks every time, even in Auto")
@@ -2612,9 +2660,14 @@ final class DerivedTests: XCTestCase {
         let wrong = "<!doctype html><h1>Order</h1><button onclick=\"document.getElementById('o').textContent='Added'\">Add</button><p id=o></p>"
         let right = wrong.replacingOccurrences(of: "<h1>Order</h1>", with: "<h1>Orders</h1>")
         let model = ScriptedModel([call("write_file", ["path": "index.html", "content": wrong]), ModelReply(text: "Done."), call("write_file", ["path": "index.html", "content": right]), ModelReply(text: "Fixed the heading.")])
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: #"In index.html show a heading "Orders"; clicking "Add" must show "Added""#)
-        XCTAssertTrue(model.seen[0].last!.content.contains("Mason will check these itself"), "the model is told what will be checked")
-        XCTAssertTrue(model.seen[2].last!.content.contains("this does not hold yet:\n- index.html shows a heading that reads “Orders”"), model.seen[2].last!.content)
+        // Checks run only when the request asks for them (agent-loop.md §1), and no model call plans them first.
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: #"In index.html show a heading "Orders"; clicking "Add" must show "Added". Check it in the browser."#)
+        XCTAssertEqual(model.seen.count, 4, "write, answer, the one hand-back, the fixed answer")
+        guard model.seen.count == 4, session.turns.count == 1 else { return }
+        XCTAssertTrue(model.seen[0].last?.content.contains("Mason will check these itself") == true, "the model is told what will be checked")
+        let handed = model.seen[2].last?.content ?? ""
+        XCTAssertTrue(handed.contains("this does not hold yet:\n- index.html shows a heading that reads “Orders”"), handed)
+        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
         let receipt = try XCTUnwrap(session.turns[0].checks)
         XCTAssertEqual(receipt.results.map(\.state), ["passed", "passed"])
         XCTAssertEqual(receipt.repairs, 1)
@@ -2623,8 +2676,9 @@ final class DerivedTests: XCTestCase {
 
         // Outside Auto nothing is derived or run.
         var reviewed = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
-        await Agent(store: store, model: ScriptedModel([ModelReply(text: "Ok.")]), approve: { _ in true }, emit: { _ in }).run(&reviewed, request: #"In index.html show a heading "Nope""#)
-        XCTAssertNil(reviewed.turns[0].checks)
+        await Agent(store: store, model: ScriptedModel([ModelReply(text: "Ok.")]), approve: { _ in true }, emit: { _ in }).run(&reviewed, request: #"In index.html show a heading "Nope". Check it in the browser."#)
+        XCTAssertEqual(reviewed.turns.count, 1)
+        XCTAssertNil(reviewed.turns.first?.checks)
     }
 }
 
@@ -2683,7 +2737,9 @@ final class CatalogTests: XCTestCase {
         let store = try SessionStore(home: base.appendingPathComponent("home"))
         var session = try store.create(workspace: workspace.root.path, permission: .auto)
         let model = ScriptedModel([ModelReply(text: extraction), ModelReply(text: design)])
-        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: request)
+        // The catalog path checks its page with acceptance checks, so it runs only when the user asks for them (agent-loop.md §1).
+        XCTAssertFalse(Agent.wantsAcceptance(request, workspace: workspace))
+        await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: request + " Run acceptance checks.")
         XCTAssertEqual(session.state, "Completed")
         XCTAssertEqual(model.seen.count, 2, "the model read the offers and wrote the copy; Mason wrote the page")
         XCTAssertTrue(try workspace.read("index.html").contains("The Bear Market"))
@@ -2780,7 +2836,7 @@ final class ProjectNotesTests: XCTestCase {
         var session = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
         let model = ScriptedModel([ModelReply(text: "Noted.")])
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Hello")
-        XCTAssertTrue(model.seen[0][0].content.contains("- The API lives under /v2."))
+        XCTAssertTrue(model.seen[0].last!.content.contains("- The API lives under /v2."), "with the request, not in the system message")
 
         // Once its file changes, a note about that file is out of date and is no longer sent.
         try "PORT = 9090\n".write(to: folder.appendingPathComponent("config.py"), atomically: true, encoding: .utf8)
@@ -3025,13 +3081,14 @@ final class ToolGroupTests: XCTestCase {
         // At first the model is sent the everyday tools and enable_tools, and none of a group's tools.
         XCTAssertTrue(model.seenTools[0].contains("read_file") && model.seenTools[0].contains("edit_file") && model.seenTools[0].contains("enable_tools"))
         XCTAssertFalse(model.seenTools[0].contains("start_job") || model.seenTools[0].contains("git_status") || model.seenTools[0].contains("repository_map"))
-        // A loaded group's tools are sent from the next step on, and the others still wait.
-        XCTAssertTrue(model.seenTools[1].contains("start_job") && model.seenTools[1].contains("terminal_input") && model.seenTools[1].contains("enable_tools"))
-        XCTAssertFalse(model.seenTools[1].contains("git_status"))
-        // A group's tool called before its group was loaded loads the group rather than being turned away.
-        XCTAssertTrue(model.seenTools[2].contains("git_status") && model.seenTools[2].contains("repository_map"))
-        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed])
+        // The tool list is the same on every step of the run (agent-loop.md §15): a loaded group's definitions come
+        // back as the result of enable_tools instead.
+        guard model.seenTools.count == 4, session.activities.count == 3 else { return }
+        XCTAssertEqual(Set(model.seenTools.map { $0.joined(separator: ",") }).count, 1, "the tools never change during the run")
         XCTAssertTrue(session.activities[0].result.hasPrefix("Loaded the jobs tools: start_job"), session.activities[0].result)
+        XCTAssertTrue(session.activities[0].result.contains(#""name":"terminal_input""#) && session.activities[0].result.contains(#""parameters""#), "with their definitions")
+        // A group's tool called before its group was loaded still runs rather than being turned away.
+        XCTAssertEqual(session.activities.map(\.state), [.completed, .completed, .failed])
         XCTAssertTrue(session.activities[2].result.contains("code, docs, workflows, jobs, mcp"), session.activities[2].result)
         XCTAssertTrue(session.messages[0].content.contains("More tools load on request. Call enable_tools with one of: code for"))
         XCTAssertEqual(Agent.group(of: "start_job"), "jobs")
@@ -3070,7 +3127,7 @@ final class LanguageCheckTests: XCTestCase {
         XCTAssertTrue(first.contains("sum.c:3:12  error  use of undeclared identifier 'count'"), first)
         XCTAssertFalse(first.contains("unused function"))
         // The same server is told of the second edit, and a clean file adds nothing to the result.
-        XCTAssertEqual(second, "Edited sum.c (+1 −1).")
+        XCTAssertTrue(second.hasPrefix("Edited sum.c (+1 −1).\n") && !second.contains("reports"), second)
     }
 
     func testADeclinedServerIsNotStartedAndNotAskedAboutAgain() async throws {
@@ -3082,7 +3139,7 @@ final class LanguageCheckTests: XCTestCase {
         var asked = 0
         await Agent(store: store, model: ScriptedModel([broken, again, ModelReply(text: "Done.")]), approve: { _ in asked += 1; return false }, emit: { _ in }).run(&session, request: "Break it.")
         XCTAssertEqual(asked, 1)
-        XCTAssertEqual(session.activities.map(\.result), ["Edited sum.c (+1 −1).", "Edited sum.c (+1 −1)."])
+        XCTAssertEqual(session.activities.map { $0.result.components(separatedBy: "\n")[0] }, ["Edited sum.c (+1 −1).", "Edited sum.c (+1 −1)."])
     }
 
     func testAServerThatOnlyAnswersWhenAskedIsAskedForTheFilesDiagnostics() async throws {
@@ -3200,8 +3257,8 @@ final class LanguageCheckTests: XCTestCase {
 
         guard LanguageServers.server(for: "hs") == nil else { return }
         var session = try store.create(workspace: workspace.root.path, permission: .workspaceEdits)
-        let one = call("write_file", ["path": "Main.hs", "content": "module Main where\nmain = pure ()\n"])
-        let two = call("write_file", ["path": "Other.hs", "content": "module Other where\n"])
+        let one = call("write_file", ["path": "Fresh.hs", "content": "module Main where\nmain = pure ()\n"])
+        let two = call("write_file", ["path": "Fresh2.hs", "content": "module Other where\n"])
         await Agent(store: store, model: ScriptedModel([one, two, ModelReply(text: "Done.")]), approve: { _ in XCTFail("nothing to ask"); return false }, emit: { _ in }).run(&session, request: "Write them.")
         XCTAssertTrue(session.activities[0].result.contains("No language server for Haskell is installed"), session.activities[0].result)
         XCTAssertFalse(session.activities[1].result.contains("No language server"))

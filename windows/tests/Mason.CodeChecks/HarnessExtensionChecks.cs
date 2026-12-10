@@ -57,7 +57,7 @@ internal static class HarnessExtensionChecks
         var session=store.New(shop);
         session.Permission=CodePermission.Auto;
         await new CodeEngine(store,new ShelfReviewer(),(_,_)=>throw new Exception("Unexpected approval"),()=>{})
-            .Run(session,"Show a heading \"Pantry\".",default);
+            .Run(session,"Show a heading \"Pantry\". Check it yourself.",default); // agent-loop.md §1: checks run when the user asks
         check(session.State=="Completed" && session.Turns[0].Acceptance?.Results.Any(r=>r.Check.Target=="label-price" && r.Passed)==true,
             "Auto completion accepts an independently observed shelf price");
         var file=new CodeFile("index.html","<style>strong{color:red}</style><button>Count</button><script>old();</script>","observed-hash",false);
@@ -150,7 +150,8 @@ internal static class HarnessExtensionChecks
 
     sealed class ShelfReviewer : ICodeModel, ICodeBrowserOperator
     {
-        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages,Action<string> notify,CancellationToken ct)=>throw new Exception("Existing page should be verified directly");
+        // agent-loop.md §1 and §2: the model answers first; the checks the user asked for run when it finishes.
+        public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages,Action<string> notify,CancellationToken ct)=>Task.FromResult(new CodeAction("The page already shows the Pantry heading.",null,default));
         public Task<ComputerAction> ChooseAction(string task,ComputerObservation page,IReadOnlyList<string> history,CancellationToken ct)=>throw new NotSupportedException();
         public Task<BrowserScenario[]> DesignReview(string task,string path,ComputerObservation page,CancellationToken ct)=>
             Task.FromResult<BrowserScenario[]>([new("label-price","Check the displayed price",path,[new("shelf_price","#item","4.00")])]);

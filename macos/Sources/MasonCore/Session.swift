@@ -117,7 +117,7 @@ public struct RunEnding: Codable, Equatable {
     }
 
     /// Every code, in the order of the table.
-    public static let codes = ["done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "blocked", "stopped", "model_unavailable", "failed"]
+    public static let codes = ["done", "unverified", "question", "model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "blocked", "stopped", "model_unavailable", "failed"]
 
     /// The one table of endings: glyph, tone, headline and cause for a code, or nil for an unknown one (an older
     /// session), which then shows as its state did before.
@@ -130,6 +130,7 @@ public struct RunEnding: Codable, Equatable {
         case "model_stuck": return Style(glyph: "⊘", tone: .warning, headline: "Model stuck", cause: "model")
         case "step_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the step limit", cause: "Mason limit")
         case "time_limit": return Style(glyph: "⏸", tone: .warning, headline: "Paused at the time limit", cause: "Mason limit")
+        case "model_dropped": return Style(glyph: "⏸", tone: .warning, headline: "Paused: the model server dropped", cause: "model server")
         case "blocked": return Style(glyph: "⊘", tone: .warning, headline: "Blocked by checks", cause: "project")
         case "stopped": return Style(glyph: "■", tone: .neutral, headline: "Stopped by you", cause: "you")
         case "model_unavailable": return Style(glyph: "✗", tone: .danger, headline: "Model unavailable", cause: "model server")
@@ -146,15 +147,45 @@ public struct RunEnding: Codable, Equatable {
         switch code {
         case "model_loop": return RepeatStop.origin + " Send another message to continue, or " + larger
         case "model_stuck": return RepeatStop.origin + " Try rephrasing, or " + larger
-        case "step_limit", "time_limit": return "Send another message to continue from here."
+        case "step_limit", "time_limit": return terminal ? "/continue goes on from here with a fresh budget, or send another message." : "Continue goes on from here with a fresh budget, or send another message."
+        case "model_dropped": return terminal ? "Type /continue when the model server is back to ask for the same step again." : "Continue asks for the same step again once the model server is back."
         case "model_unavailable": return terminal ? "Start it again with /models, or choose another with /model." : "Start it again in Models, or choose another model."
         default: return nil
         }
     }
     /// The endings that get a card at the end of their request in the app.
-    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_unavailable", "blocked"]
+    public static let carded: Set<String> = ["model_loop", "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable", "blocked"]
     /// "1 file kept", "3 files kept".
     public static func keptText(_ count: Int) -> String { "\(count) file\(count == 1 ? "" : "s") kept" }
+}
+
+/// One step of the model's working plan from update_plan: pending, in_progress or completed (harness-parity §10).
+public struct PlanStep: Codable, Equatable, Sendable {
+    public var step: String
+    public var status: String
+    public init(step: String, status: String) { self.step = step; self.status = status }
+    public static let statuses = ["pending", "in_progress", "completed"]
+    /// [ ] pending, [~] in progress, [x] completed, as Linux and Windows show it.
+    public var mark: String { status == "completed" ? "[x]" : status == "in_progress" ? "[~]" : "[ ]" }
+    public static func text(_ steps: [PlanStep]) -> String { steps.map { $0.mark + " " + $0.step }.joined(separator: "\n") }
+
+    /// The steps from update_plan's arguments. "done" and "in progress" are read as completed and in_progress.
+    public static func parse(_ arguments: [String: Any]) throws -> [PlanStep] {
+        guard let items = arguments["plan"] as? [Any], (1...30).contains(items.count) else { throw MasonError("update_plan needs plan: 1 to 30 steps, each {step, status}.") }
+        var steps: [PlanStep] = []
+        for item in items {
+            guard let object = item as? [String: Any], let step = (object["step"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !step.isEmpty else {
+                throw MasonError("Each plan step needs step (text) and status.")
+            }
+            var status = ((object["status"] as? String) ?? "pending").lowercased()
+            if status == "in progress" || status == "in-progress" { status = "in_progress" }
+            if status == "done" { status = "completed" }
+            guard statuses.contains(status) else { throw MasonError("A step's status is pending, in_progress or completed.") }
+            steps.append(PlanStep(step: String(step.prefix(200)), status: status))
+        }
+        guard steps.filter({ $0.status == "in_progress" }).count <= 1 else { throw MasonError("At most one step is in_progress at a time.") }
+        return steps
+    }
 }
 
 /// One file as it was before a request first touched it, so the request can be undone.
@@ -236,13 +267,35 @@ public struct Turn: Codable, Equatable, Identifiable {
     public var confirmed: [String]?
     /// What the model said before its tool calls, each at the call it came before (docs/design/live-runs.md).
     public var notes: [TurnNote]?
+    /// Messages the user sent to steer this request while it ran, shown under the request (agent-loop.md §7).
+    public var steering: [String]?
     /// How long the model thought during this request, in seconds.
     public var thought: Double?
     /// The model's thinking during this request, trimmed (Reasoning.keep), shown open above the reply (Codex and Claude
     /// keep it in the conversation).
     public var reasoning: String?
+    /// The verify result taken before the request's first change, kept so a request resumed with Continue compares
+    /// against the project as it was when the request started, not halfway (nil in older sessions and before a change).
+    public var verifyBaseline: VerifyBaseline?
+    /// The stored snapshot that is the test proof's "before" for this request, kept for the same reason.
+    public var proofStart: UUID?
 
     public init(request: String, firstActivity: Int = 0) { self.request = request; self.firstActivity = firstActivity }
+}
+
+/// The verify run before a request's first change. `exitCode` nil: the baseline was taken but could not run.
+public struct VerifyBaseline: Codable, Equatable {
+    public var exitCode: Int32?
+    public var timedOut: Bool
+    public var output: String
+
+    public init(_ result: CommandResult?) {
+        exitCode = result?.exitCode; timedOut = result?.timedOut ?? false; output = String((result?.output ?? "").suffix(4000))
+    }
+    /// The result to compare against, or nil when the baseline could not run.
+    public var result: CommandResult? {
+        exitCode.map { CommandResult(exitCode: $0, output: output, truncated: false, timedOut: timedOut) }
+    }
 }
 
 public struct Session: Codable, Identifiable {
@@ -278,6 +331,13 @@ public struct Session: Codable, Identifiable {
     public var references: [String]?
     /// The saved plan, if the user made one.
     public var milestones: [Milestone]?
+    /// The model's working plan from update_plan (docs/design/harness-parity.md §10). Kept through compaction and Continue.
+    public var planSteps: [PlanStep]?
+    /// The files the model has seen in this session, by project path, with a hash of the text it saw. It carries across
+    /// requests and is dropped for a file that changed outside the model's own tools (agent-loop.md §9).
+    public var seenFiles: [String: String]?
+    /// Pictures to send with the next request, as file paths (`mason exec -i FILE`, the app's attach button).
+    public var pendingImages: [String]?
     /// The window of another app the user attached, which Mason may read and, with approval, operate.
     public var desktop: DesktopWindow?
     /// A note the model suggested with suggest_note, until the user remembers or dismisses it.
@@ -331,31 +391,129 @@ public enum DataHome {
     }
 }
 
-/// Sessions as one JSON file each, written atomically. A session interrupted mid-run is marked so on load; nothing is replayed.
-public final class SessionStore {
+/// What the session list needs of a session, kept in a small index beside the session files (harness-speed.md §9):
+/// the app and the command line read it first and open a session's full file only when it is opened.
+public struct SessionSummary: Codable, Equatable, Identifiable {
+    public var id: UUID
+    public var title: String
+    public var state: String
+    public var updated: Date
+    public var workspace: String
+    public var project: String?
+    public var background: String?
+    /// How many requests the session has; 0 for a new, empty one.
+    public var turns: Int
+    /// The session file's modified time when this entry was made, so an entry another process outdated is read again.
+    public var saved: Double?
+
+    public var listedProject: String { project ?? workspace }
+
+    public init(_ session: Session, saved: Double? = nil) {
+        id = session.id; title = session.title; state = session.state; updated = session.updated; workspace = session.workspace
+        project = session.project; background = session.background; turns = session.turns.count; self.saved = saved
+    }
+}
+
+/// Sessions as one JSON file each, written atomically, and an index of them (sessions.index). A session interrupted
+/// mid-run is marked so on load; nothing is replayed.
+public final class SessionStore: @unchecked Sendable {
     public let folder: URL
-    public private(set) var sessions: [Session] = []
-    let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601; return e }()
+    /// The index file: every session's summary.
+    public var indexFile: URL { folder.appendingPathComponent("sessions.index") }
+    /// The sessions, newest first. Reads and writes go through a lock: a run saves from its own task while the window
+    /// or the command line reads. A store opened `lazily` reads every session file the first time this is asked for;
+    /// `summaries` and `session(_:)` do not.
+    public var sessions: [Session] {
+        loadAll()
+        lock.lock(); defer { lock.unlock() }
+        return order.compactMap { loaded[$0.id] }
+    }
+    /// Every session's summary, in the order of `sessions`.
+    public var summaries: [SessionSummary] { lock.lock(); defer { lock.unlock() }; return order }
+    private var order: [SessionSummary] = []
+    private var loaded: [UUID: Session] = [:]
+    private var allLoaded = false
+    private let lock = NSLock()
+    /// Each session's latest save; a queued write that is no longer the latest is skipped (newest wins).
+    private var generations: [UUID: Int] = [:]
+    private var indexPending = false
+    /// One writer, in order: saves during a run are encoded and written here, off the run's own path.
+    private let writer = DispatchQueue(label: "mason.sessions.writer", qos: .utility)
+    // Compact JSON: a session is written after every tool call, and spaces only cost time (harness-speed.md §9).
+    let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return e }()
     let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601; return d }()
 
-    public init(home: URL = DataHome.url) throws {
+    /// Opens the store. `lazily` reads the index (and only the session files changed since it was written) instead
+    /// of every session file.
+    public init(home: URL = DataHome.url, lazily: Bool = false) throws {
         folder = home.appendingPathComponent("sessions")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for file in (try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file), var session = try? decoder.decode(Session.self, from: data) else { continue }
-            if session.state == "Running" || session.state == "Awaiting review" {
-                session.state = "Interrupted"
-                session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed."
-                for index in session.activities.indices where session.activities[index].state == .running { session.activities[index].state = .failed }
+        let files = (try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])).filter { $0.pathExtension == "json" }
+        let indexed: [UUID: SessionSummary] = lazily ? Dictionary(((try? decoder.decode([SessionSummary].self, from: Data(contentsOf: indexFile))) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) : [:]
+        var rebuilt = !lazily
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+            if lazily, let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), var entry = indexed[id],
+               let saved = entry.saved, let modified, abs(saved - modified) < 0.001 {
+                if Self.interrupts(entry.state) { entry.state = "Interrupted" }
+                order.append(entry)
+                continue
             }
-            sessions.append(session)
+            guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { continue }
+            let adjusted = Self.adjusted(session)
+            loaded[adjusted.id] = adjusted
+            var entry = SessionSummary(session, saved: modified)
+            entry.state = adjusted.state
+            order.append(entry)
+            rebuilt = true
         }
-        sessions.sort { $0.updated > $1.updated }
+        order.sort { $0.updated > $1.updated }
+        allLoaded = !lazily
+        if lazily, indexed.count != order.count { rebuilt = true }
+        if rebuilt { scheduleIndex() }
         // A test proof stopped while the original code was back is put back as Mason starts (docs/design/test-proof.md).
-        TestProof.recoverAll(home: home, workspaces: sessions.map { $0.workspace })
+        TestProof.recoverAll(home: home, workspaces: order.map(\.workspace))
+    }
+
+    static func interrupts(_ state: String) -> Bool { state == "Running" || state == "Awaiting review" }
+
+    /// A session that was running when it was last saved is shown as interrupted; nothing is replayed.
+    static func adjusted(_ session: Session) -> Session {
+        var session = session
+        if interrupts(session.state) {
+            session.state = "Interrupted"
+            session.detail = "The previous run was interrupted. Check the changes before continuing; nothing has been replayed."
+            for index in session.activities.indices where session.activities[index].state == .running { session.activities[index].state = .failed }
+        }
+        return session
+    }
+
+    /// Reads every session not read yet (a lazily opened store, asked for all of them).
+    private func loadAll() {
+        lock.lock()
+        if allLoaded { lock.unlock(); return }
+        let missing = order.map(\.id).filter { loaded[$0] == nil }
+        lock.unlock()
+        for id in missing { _ = session(id) }
+        lock.lock(); allLoaded = true; lock.unlock()
+    }
+
+    /// One session, read from its file the first time it is asked for.
+    public func session(_ id: UUID) -> Session? {
+        lock.lock()
+        if let known = loaded[id] { lock.unlock(); return known }
+        lock.unlock()
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        let adjusted = Self.adjusted(session)
+        lock.lock(); defer { lock.unlock() }
+        if let known = loaded[id] { return known }
+        loaded[id] = adjusted
+        return adjusted
     }
 
     public func sessions(in workspace: String) -> [Session] { sessions.filter { $0.workspace == workspace } }
+    /// The summaries of a folder's sessions, newest first, without reading their files.
+    public func summaries(in workspace: String) -> [SessionSummary] { summaries.filter { $0.workspace == workspace } }
 
     public func create(workspace: String, permission: Permission = .reviewEdits) throws -> Session {
         var session = Session(workspace: workspace)
@@ -364,25 +522,95 @@ public final class SessionStore {
         return session
     }
 
+    /// Records the session in memory and returns its save number.
+    private func remember(_ copy: Session) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        loaded[copy.id] = copy
+        var entry = SessionSummary(copy)
+        if let index = order.firstIndex(where: { $0.id == copy.id }) { entry.saved = order[index].saved; order[index] = entry } else { order.insert(entry, at: 0) }
+        let generation = (generations[copy.id] ?? 0) + 1
+        generations[copy.id] = generation
+        return generation
+    }
+    private func isLatest(_ id: UUID, _ generation: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return generations[id] == generation }
+
+    /// Writes a session file and notes its modified time in the index entry. Runs on the writer.
+    private func write(_ data: Data, for id: UUID) throws {
+        let file = folder.appendingPathComponent(id.uuidString + ".json")
+        try data.write(to: file, options: .atomic)
+        let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        lock.lock()
+        if let index = order.firstIndex(where: { $0.id == id }) { order[index].saved = modified }
+        lock.unlock()
+        scheduleIndex()
+    }
+
+    /// Writes the index after the writes queued so far; several saves in a row write it once.
+    private func scheduleIndex() {
+        lock.lock()
+        if indexPending { lock.unlock(); return }
+        indexPending = true
+        lock.unlock()
+        writer.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); let entries = self.order; self.indexPending = false; self.lock.unlock()
+            if let data = try? self.encoder.encode(entries) { try? data.write(to: self.indexFile, options: .atomic) }
+        }
+    }
+
+    /// Saves now: the file is written before this returns, after any queued save of the same session.
     public func save(_ session: Session) throws {
         var copy = session
         copy.updated = Date()
         let data = try encoder.encode(copy)
-        try data.write(to: folder.appendingPathComponent(copy.id.uuidString + ".json"), options: .atomic)
-        if let index = sessions.firstIndex(where: { $0.id == copy.id }) { sessions[index] = copy } else { sessions.insert(copy, at: 0) }
+        let generation = remember(copy)
+        try writer.sync {
+            guard isLatest(copy.id, generation) else { return }
+            try write(data, for: copy.id)
+        }
     }
+
+    /// Saves soon: the session is current in memory at once and written by the store's writer, in order; when several
+    /// saves of a session wait, only the newest is written. `flush()` waits for the writes.
+    public func saveSoon(_ session: Session) {
+        var copy = session
+        copy.updated = Date()
+        let generation = remember(copy)
+        let encoder = encoder
+        writer.async { [weak self] in
+            guard let self, self.isLatest(copy.id, generation), let data = try? encoder.encode(copy) else { return }
+            try? self.write(data, for: copy.id)
+        }
+    }
+
+    /// Waits until every save so far, and the index, is on disk.
+    public func flush() { writer.sync {} }
 
     /// Reads one session again from its file, as another process (a background run) may have saved it since.
     /// Unlike opening the store, a session that is running is left as it is.
     @discardableResult
     public func reload(_ id: UUID) -> Session? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(id.uuidString + ".json")), let session = try? decoder.decode(Session.self, from: data) else { return nil }
-        if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index] = session } else { sessions.insert(session, at: 0) }
+        flush()
+        let file = folder.appendingPathComponent(id.uuidString + ".json")
+        guard let data = try? Data(contentsOf: file), let session = try? decoder.decode(Session.self, from: data) else { return nil }
+        let modified = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+        lock.lock()
+        loaded[id] = session
+        let entry = SessionSummary(session, saved: modified)
+        if let index = order.firstIndex(where: { $0.id == id }) { order[index] = entry } else { order.insert(entry, at: 0) }
+        lock.unlock()
+        scheduleIndex()
         return session
     }
 
     public func delete(_ id: UUID) throws {
+        lock.lock()
+        loaded[id] = nil
+        order.removeAll { $0.id == id }
+        generations[id] = (generations[id] ?? 0) + 1
+        lock.unlock()
+        flush()
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id.uuidString + ".json"))
-        sessions.removeAll { $0.id == id }
+        scheduleIndex()
     }
 }

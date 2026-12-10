@@ -449,6 +449,7 @@ std::string VerificationApp::check(const std::string& op, const std::string& tar
 namespace review {
 
 ReviewFindings findings(const Session& session, const Workspace& workspace, ChatModel& model, const CancelToken& cancel) {
+    const RequestPurpose purpose("review");
     std::vector<std::string> paths;
     std::string request;
     for (const Turn& turn : session.turns) {

@@ -19,7 +19,7 @@ static class EmbeddedLlamaChecks
         Console.WriteLine("devices: " + string.Join(", ", devices));
         bool gpu = devices.Contains("CUDA0");
         string[] Arguments(int port) => ["-m", model, "--host", "127.0.0.1", "--port", port.ToString(), "--alias", "embedded-check", "-c", "8192", "--parallel", "1",
-            "--device", gpu ? "CUDA0" : "none", "--split-mode", "none", "-ngl", gpu ? "99" : "0", "-b", "256", "-ub", "128", "--reasoning", "auto", "--spec-type", "none"];
+            "--device", gpu ? "CUDA0" : "none", "--split-mode", "none", "-ngl", gpu ? "99" : "0", "-b", "2048", "-ub", gpu ? "1024" : "512", "--cache-reuse", "256", "--reasoning", "auto", "--spec-type", "none"];
         var other = Path.Combine(root, "other", "llama-server.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(other)!); File.WriteAllBytes(other, [0x4D, 0x5A]);
         File.Copy(EmbeddedLlamaServer.ImplPath(server), EmbeddedLlamaServer.ImplPath(other));

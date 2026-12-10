@@ -1,6 +1,7 @@
 // In Auto, commands have no network. With "ask when needed" on, the sandbox may reach one thing: a relay Mason runs
-// on this computer. The relay only tunnels HTTPS (CONNECT to port 443) to a public, named host, and only after the
-// user has allowed that host for the request. A command cannot use it to reach this computer or the local network.
+// on this computer (docs/design/sandbox.md §7). Every command has proxy variables pointing at it. It tunnels HTTPS
+// (CONNECT) and carries plain HTTP requests to a public, named host and port, only after the user has allowed that
+// host and port ("host" for 443, "host:port" otherwise). A command cannot use it to reach this computer or the local network.
 #pragma once
 #include "session.hpp"
 #include "workspace.hpp"
@@ -18,6 +19,9 @@ namespace mason {
 namespace network_policy {
 /// The destination as it will be asked about: a DNS name, lowercased. Anything but HTTPS to a public name is refused.
 std::string host(const std::string& value, int port);
+/// A destination the relay may carry: the host checked the same way, on any port 1–65535. Returns the key it is
+/// asked about and remembered by: the host alone for 443, else "host:port".
+std::string destination(const std::string& value, int port);
 /// True for an address on the public internet: not this computer, a private network, a link-local, shared,
 /// documentation, benchmark or multicast range, nor an IPv6 form that carries one of those inside it.
 bool is_public(std::vector<uint8_t> address);
@@ -41,6 +45,10 @@ const std::array<const char*, 3>& labels();
 std::string describe(const std::string& mode);
 /// Saves the computer's setting: ask or default removes it, web and off are saved.
 void set_computer(const fs::path& home, const std::string& mode);
+/// A project's own setting ("ask", "web" or "off"), saved by "Allow internet for this project"; empty when it has none.
+/// A session without its own choice follows its project's, then the computer's.
+std::string project_mode(const fs::path& home, const std::string& project);
+void set_project(const fs::path& home, const std::string& project, const std::string& mode);
 /// Whether sandboxed commands may ask for a host.
 bool asks(const fs::path& home);
 /// Whether this session's commands ask: its own choice when it has made one, otherwise the computer's.
@@ -87,8 +95,8 @@ public:
     fs::path socket_path() const { return folder_ / "relay.sock"; }
     /// What the relay let through and what it refused, in order.
     std::vector<std::string> receipts();
-    /// `command` as it runs in the sandbox with the relay within reach.
-    std::string wrap(const std::string& command) const;
+    /// Allows a destination key from now on, without asking (the user chose "Allow <host> for this project").
+    void allow(const std::string& key);
 
 private:
     void serve();
@@ -98,6 +106,7 @@ private:
 
     Approve approve_;
     Resolve resolve_;
+    bool custom_resolve_ = false;
     bool public_only_;
     fs::path folder_;
     int listener_ = -1;

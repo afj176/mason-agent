@@ -386,14 +386,13 @@ final class Jobs: @unchecked Sendable {
 
 extension Agent {
     /// Tools beyond the basic file and shell ones. Which of them a request is offered depends on the session and the project.
-    static func extraTools(session: Session, workspace: Workspace, semantic: Bool = false, presents: Bool = false, home: URL = DataHome.url) -> [ToolSpec] {
+    static func extraTools(session: Session, workspace: Workspace, semantic: Bool = false, presents: Bool = false, home: URL = DataHome.url, aboutPage: Bool = true) -> [ToolSpec] {
         func schema(_ properties: [String: Any], required: [String]) -> [String: Any] {
             ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
         }
         let text: [String: Any] = ["type": "string"]
         var tools = [
-            ToolSpec(name: "read_lines", description: "Read up to 200 numbered lines of a text file from a starting line. Use it for large files instead of read_file.",
-                     parameters: schema(["path": text, "start": ["type": "integer", "minimum": 1], "count": ["type": "integer", "minimum": 1, "maximum": 200]], required: ["path", "start", "count"])),
+            // read_lines is still accepted, but read_file with offset and limit is what is offered (harness-speed.md §3).
             ToolSpec(name: "git_status", description: "Show the Git branch and which files are changed, staged or untracked.", parameters: schema([:], required: [])),
             ToolSpec(name: "delegate_readonly", description: "Ask one question about 1 to 8 named files in a separate context that can only read them. Returns findings, each citing a line and quoting it; Mason checks every quote against the file. Up to 4 times per request. Use it to keep long files out of this conversation.",
                      parameters: schema(["question": text, "paths": ["type": "array", "items": text, "minItems": 1, "maxItems": 8]], required: ["question", "paths"])),
@@ -409,7 +408,7 @@ extension Agent {
         // At Plan the model asks for more access instead of telling the user to change it (docs/design/asks.md §2).
         if session.askOnly || session.permission == .readOnly {
             tools.append(ToolSpec(name: "request_access", description: Asks.accessDescription,
-                                  parameters: schema(["reason": ["type": "string", "minLength": 1, "maxLength": Asks.reasonLimit, "description": "What the request needs to change and why."] as [String: Any]], required: ["reason"])))
+                                  parameters: schema(["reason": ["type": "string", "minLength": 1, "description": "What the request needs to change and why."] as [String: Any]], required: ["reason"])))
         }
         tools.append(ToolSpec(name: "suggest_note", description: "Suggest one short, lasting fact about this project for the user to remember (a convention they corrected, the command that runs the tests, where something lives). The user decides whether to keep it; nothing is saved by this call. At most once per request; never secrets or one-off details.",
                               parameters: schema(["text": ["type": "string", "minLength": 1, "maxLength": ProjectNotes.textLimit] as [String: Any]], required: ["text"])))
@@ -431,15 +430,15 @@ extension Agent {
                                   parameters: schema(["task": ["type": "string", "minLength": 1, "maxLength": 2000, "description": "What to do and what done looks like."] as [String: Any],
                                                       "files": ["type": "array", "items": text, "minItems": 1, "maxItems": HelperWords.fileLimit, "description": "Project paths the helper may change."] as [String: Any],
                                                       "check": ["type": "string", "maxLength": 500, "description": "Optional: how to verify, such as a page or a command."] as [String: Any]], required: ["task", "files"])))
-            tools.append(ToolSpec(name: "apply_edits", description: "Make several exact replacements in one existing file at once. Each old_text must match exactly once. Nothing is written unless every edit applies.",
-                                  parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
+            tools.append(ToolSpec(name: "apply_edits", description: "Make several replacements in one existing file at once, in order. Each old_text should match once (tried exactly, then ignoring line endings and whitespace); set replace_all on an edit to change every match. Nothing is written unless every edit applies. The result shows the changed lines numbered.",
+                                  parameters: schema(["path": text, "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": schema(["old_text": text, "new_text": text, "replace_all": ["type": "boolean"]], required: ["old_text", "new_text"])]], required: ["path", "edits"])))
             tools.append(ToolSpec(name: "start_job", description: "Start a long-running shell command (a server, a watcher, a long test run) and return at once with a job id. Read it with poll_job. Jobs stop when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
             tools.append(ToolSpec(name: "poll_job", description: "Read a job's state and recent output, waiting up to wait_ms for it to finish.",
                                   parameters: schema(["id": text, "wait_ms": ["type": "integer", "minimum": 0, "maximum": 10000]], required: ["id", "wait_ms"])))
             tools.append(ToolSpec(name: "stop_job", description: "Stop a job and return its output.", parameters: schema(["id": text], required: ["id"])))
-            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit." + StepOut.fields,
-                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
+            tools.append(ToolSpec(name: "run_command", description: "Run one program with exact arguments and no shell: nothing in an argument is expanded, split or interpreted, and shell builtins are not available. Use it when an argument holds quotes, spaces, $ or other special characters. directory is relative to the project; use . for the project folder. 120 second limit unless timeout_seconds asks for up to 600." + StepOut.fields,
+                                  parameters: schema((["program": text, "arguments": ["type": "array", "items": text, "maxItems": 64], "directory": text, "timeout_seconds": Shell.timeoutProperty, "timeout_ms": Shell.timeoutMsProperty] as [String: Any]).merging(StepOut.properties.mapValues { $0 as Any }) { first, _ in first },
                                                      required: ["program", "arguments", "directory"])))
             tools.append(ToolSpec(name: "start_terminal", description: "Start a program you need to answer line by line (a prompt, a REPL, an installer's questions) and return at once with an id. Send lines with terminal_input and read output with terminal_status. It is line-oriented, not a screen: full-screen programs do not work, and some programs hold their output back until they exit. It stops when the request ends.",
                                   parameters: schema(["command": text], required: ["command"])))
@@ -457,7 +456,8 @@ extension Agent {
             tools.append(ToolSpec(name: "semantic_search", description: "Find code by meaning when you don't know the exact names, for example \"where are invoice totals calculated\". Returns ranked line ranges to read next.",
                                   parameters: schema(["query": text, "path": ["type": "string", "description": "Folder to search, relative to the project. Use . for the whole project."]], required: ["query", "path"])))
         }
-        if BrowserCheck.findBrowser() != nil {
+        // The browser check is offered only when the request is about a page (agent-loop.md §5).
+        if aboutPage, BrowserCheck.findBrowser() != nil {
             tools.append(ToolSpec(name: "check_page", description: "Load one of the project's HTML pages in a real browser and report what it shows and any script errors. steps_json is a JSON array of steps carried out in order, each one of: {\"action\":\"click\",\"text\":\"Add\"}, {\"action\":\"fill\",\"selector\":\"#name\",\"value\":\"Ada\"}, {\"action\":\"expect_text\",\"text\":\"Saved\"}, {\"action\":\"expect_no_text\",\"text\":\"Error\"}, {\"action\":\"expect_heading\",\"text\":\"Orders\"} (a visible heading that reads exactly that), {\"action\":\"expect_canvas\"} (a visible canvas draws at least two colours), {\"action\":\"wait\",\"ms\":500}. Use text or selector to name an element. Use [] to only load the page. The result lists the page's controls with a selector for each, so you can operate a page step by step: load it, read the controls, then call again with the steps so far plus the next one. The page has no network beyond this computer.",
                                   parameters: schema(["path": text, "steps_json": text], required: ["path", "steps_json"])))
         }
@@ -482,14 +482,11 @@ extension Agent {
         let sandboxed = session.permission == .auto
         switch call.name {
         case "read_lines":
+            // Kept for saved sessions and models that learned it: read_file with offset and limit does the same.
             guard let path = text("path"), let start = number("start"), let count = number("count"), start >= 1, (1...200).contains(count) else { throw MasonError("read_lines needs a path, a start line of 1 or more, and a count of 1 to 200.") }
-            guard let data = try workspace.data(path) else { throw MasonError("\(path) does not exist.") }
-            guard data.count <= 64 * 1024 * 1024 else { throw MasonError("\(path) is larger than 64 MiB.") }
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
-            guard start <= lines.count else { throw MasonError("\(path) has \(lines.count) lines.") }
-            let end = min(lines.count, start + count - 1)
-            let shown = (start...end).map { "\($0)\t\(lines[$0 - 1].prefix(2000))" }.joined(separator: "\n")
-            return (.completed, shown + "\n[lines \(start)–\(end) of \(lines.count)" + (end < lines.count ? ". " + Agent.readRest(from: end + 1) : "") + "]")
+            let shown = try Agent.readPart(path, offset: start, limit: count, workspace: workspace)
+            if let whole = shown.text { seen[Agent.scopePath(path, workspace: workspace)] = whole }
+            return (.completed, shown.result)
 
         case "repository_map":
             if let query = text("query")?.trimmingCharacters(in: .whitespaces), !query.isEmpty {
@@ -510,13 +507,17 @@ extension Agent {
             return (.completed, "Showing \(path) at line \(line) to the user.")
 
         case "ask_user":
-            guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty, question.count <= 2000 else { throw MasonError("ask_user needs a question of up to 2,000 characters.") }
+            // Never refused for its length (agent-loop.md §6); the app shortens a long one for display.
+            guard let question = text("question")?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty else { throw MasonError("ask_user needs a question.") }
             let answers = try Asks.options(arguments["options"], recommended: arguments["recommended"])
+            // Nobody watches this run: the model decides and says what it assumed (agent-loop.md §12).
+            if unattended { return (.completed, Asks.nobodyToAsk) }
             pendingAsk = OpenAsk(kind: .question, question: question, options: answers.options, recommended: answers.recommended)
             return (.completed, Asks.askedResult)
 
         case "request_access":
             guard readOnly else { throw MasonError("request_access is only for Plan; this session can already change files.") }
+            if unattended { _ = try Asks.reason(arguments["reason"]); return (.completed, Asks.nobodyToAsk) }
             pendingAsk = OpenAsk(kind: .access, question: try Asks.reason(arguments["reason"]))
             return (.completed, Asks.accessResult)
 
@@ -617,15 +618,27 @@ extension Agent {
             guard let path = text("path"), let edits = arguments["edits"] as? [[String: Any]], (1...32).contains(edits.count) else { throw MasonError("apply_edits needs a path and 1 to 32 edits.") }
             guard workspace.exists(path) else { throw MasonError("\(path) does not exist. Use write_file to create it.") }
             let before = try workspace.read(path)
+            let key = Agent.scopePath(path, workspace: workspace)
+            if let saw = seen[key], saw != before {
+                seen[key] = before
+                throw MasonError(FileTools.staleMessage(path: path, current: before, near: (edits.first?["old_text"] as? String)))
+            }
             var after = before
+            var loose = false
+            // Every edit is checked against the text as the edits before it left it; nothing is written unless all apply.
             for (index, edit) in edits.enumerated() {
                 guard let old = edit["old_text"] as? String, let new = edit["new_text"] as? String, !old.isEmpty else { throw MasonError("Edit \(index + 1) needs old_text and new_text.") }
                 if Agent.escapedTwice(path, new) { throw MasonError(Agent.escapedTwiceMessage) }
-                let occurrences = after.components(separatedBy: old).count - 1
-                guard occurrences == 1 else {
-                    throw MasonError("Edit \(index + 1): " + Agent.snippetProblem(old, occurrences: occurrences, path: path) + " Nothing was changed.")
+                let all = (edit["replace_all"] as? Bool) ?? false
+                guard let located = FileTools.locate(old, in: after) else {
+                    seen[key] = before
+                    throw MasonError("Edit \(index + 1): " + FileTools.missMessage(old, path: path, text: after) + "\nNothing was changed.")
                 }
-                after = after.replacingOccurrences(of: old, with: new)
+                guard located.ranges.count == 1 || all else {
+                    throw MasonError("Edit \(index + 1): " + FileTools.manyMessage(located, path: path, text: after) + " Nothing was changed.")
+                }
+                after = FileTools.replacing(located, in: after, with: new, old: old)
+                loose = loose || located.loose
             }
             if session.permission == .reviewEdits {
                 let rows = Diff.lines(before: before, after: after).filter { $0.kind != .same }.prefix(60).map { "\($0.kind.rawValue) \($0.text)" }.joined(separator: "\n")
@@ -634,10 +647,10 @@ extension Agent {
                 }
             }
             try workspace.write(path, after)
+            seen[key] = after
             record(path: path, before: before, after: after, session: &session)
-            let counts = Diff.counts(before: before, after: after)
             let said = await languageNote(path: path, text: after, workspace: workspace, session: &session)
-            return (.completed, "Edited \(path) with \(edits.count) change\(edits.count == 1 ? "" : "s") (+\(counts.added) −\(counts.removed))." + said)
+            return (.completed, Agent.changeResult("Edited", path: path, before: before, after: after, loose: loose, changes: edits.count) + said)
 
         case "start_job", "run_workflow", "run_command", "start_terminal":
             if readOnly { throw MasonError(AccessLevel.planCommand) }
@@ -646,6 +659,7 @@ extension Agent {
             // run_command's outside_sandbox and reason come together or not at all (StepOut).
             let outside = call.name == "run_command" && StepOut.asked(arguments) ? try StepOut.wanted(arguments, permission: session.permission) : false
             let confined = sandboxed && !outside
+            let limit = call.name == "run_workflow" ? Shell.defaultTimeout : Shell.timeout(arguments)
             if call.name == "run_workflow" {
                 guard let name = text("name"), let workflow = try ProjectWorkflows.load(workspace).workflows[name] else { throw MasonError("No workflow named \(text("name") ?? "") in mason.workflows.json.") }
                 command = ProjectWorkflows.commandLine(workflow); title = "Run the workflow \(name): \(command)"; subject = "workflow " + name
@@ -663,12 +677,12 @@ extension Agent {
             }
             if outside {
                 // In Auto the user is asked first; allowed, this one command runs outside the sandbox like a reviewed one.
-                let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path)
+                let detail = StepOut.detail(text("reason") ?? "", directory: workspace.root.path, limit: background ? 1800 : limit)
                 if !(await allowed(ApprovalRequest(tool: call.name, title: StepOut.title + " " + subject, detail: detail, subject: subject), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
             } else if !confined {
-                let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: 120 seconds.")
+                let detail = (call.name == "run_command" ? command + "\n" : "") + "Runs in \(workspace.root.path) with your account and environment. It is not sandboxed." + (background ? " It keeps running until this request ends, for at most 30 minutes." : " Limit: \(Int(limit)) seconds.")
                 if !(await allowed(ApprovalRequest(tool: call.name, title: title, detail: detail, subject: subject), session: &session)) {
                     return (.denied, "The user declined. Do not retry it; ask what they want instead.")
                 }
@@ -680,21 +694,43 @@ extension Agent {
             }
             emit(.status(call.name == "run_command" ? "Running the command" : "Running the workflow"))
             let before = Snapshot.capture(workspace, previous: snapshot)
-            let result: CommandResult
+            var result: CommandResult
             let through = confined ? relay(session) : nil, heard = through?.receipts.count ?? 0
-            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, network: through) }
+            var sandboxNote: String?, ranOutside = false
+            do { result = try await Shell.run(command, in: workspace, sandboxed: confined, timeout: limit, network: through, project: session.listedProject, home: home) }
             catch {
-                _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
-                // A program the sandbox refuses tells the model the way out.
-                if confined, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
-                throw error
+                // A program the sandbox refuses to start: Mason asks the user what to do (§6).
+                guard confined, Shell.sandboxAvailable, let refused = error as? MasonError, !Task.isCancelled else {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    // Without a sandbox on this computer Auto refuses the command; the model hears the way out.
+                    if confined, !Shell.sandboxAvailable, call.name == "run_command", let refused = error as? MasonError { throw MasonError(refused.description + " " + StepOut.hint) }
+                    throw error
+                }
+                let answer = try await resolveSandboxBlock(command, output: refused.description, workspace: workspace, timeout: limit, session: &session)
+                // Only a refusal the sandbox caused asks the user; any other start error goes back to the model as it
+                // is, with no note about the sandbox (agent-loop.md §13).
+                if answer == nil {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    throw refused
+                }
+                guard let answer, let rerun = answer.result else {
+                    _ = recordCommandChanges(since: before.entries, in: workspace, session: &session)
+                    throw MasonError(refused.description + (answer.map { " " + $0.note } ?? ""))
+                }
+                result = rerun; ranOutside = answer.outside; sandboxNote = answer.note
+            }
+            // A failure the sandbox caused is put to the user at once, instead of to the model.
+            if confined, sandboxNote == nil, result.exitCode != 0 || result.timedOut,
+               let answer = try await resolveSandboxBlock(command, output: result.output, result: result, workspace: workspace, timeout: limit, session: &session) {
+                if let rerun = answer.result { result = rerun; ranOutside = answer.outside }
+                sandboxNote = answer.note
             }
             let changed = recordCommandChanges(since: before.entries, in: workspace, session: &session)
             var output = "exit \(result.exitCode)\n" + result.output + networkNote(since: heard) + (changed.isEmpty ? "" : "\n[Files changed by this \(call.name == "run_command" ? "command" : "workflow"): " + changed.prefix(12).joined(separator: ", ") + "]")
-            // A sandboxed failure tells the model it may ask to run the command outside the sandbox, when the sandbox was the cause.
-            if confined, call.name == "run_command", result.exitCode != 0 { output = StepOut.withHint(output) }
+            if let sandboxNote { output += ranOutside ? "\n[" + sandboxNote + "]" : "\n" + sandboxNote }
             if outside { output += "\n[" + StepOut.receipt() + "]" }
-            return (result.exitCode == 0 && !result.timedOut ? .completed : .failed, output)
+            // A nonzero exit is a normal result the model reads (exit N first); only a timeout is a broken step.
+            return (result.timedOut ? .failed : .completed, output)
 
         case "poll_job", "stop_job", "terminal_status", "terminal_stop":
             guard let id = text("id") else { throw MasonError("\(call.name) needs the id.") }

@@ -370,7 +370,7 @@ void ModelsPage::build(const std::string& tab) {
 void ModelsPage::read_machine() {
     if (reading_) return;
     reading_ = true;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     const std::string before = cpu_before_;
     std::thread([this, alive, before] {
         Machine machine = models_view::read_machine();
@@ -567,7 +567,9 @@ Gtk::Widget* ModelsPage::loaded_card() {
         title->append(*big);
         std::vector<std::string> facts;
         if (model) {
-            if (const std::string quant = quant_in_name(fs::path(model->path).filename().string()); !quant.empty()) facts.push_back(quant);
+            const MemoryProfile* read = profile_of(model->path);
+            const std::string precision = read ? precision_label(*read, fs::path(model->path).filename().string()) : quant_in_name(fs::path(model->path).filename().string());
+            if (!precision.empty()) facts.push_back(precision);
             const std::string repository = model->repository();
             if (!repository.empty()) facts.push_back(repository.substr(0, repository.find('/')));
         } else if (!c.endpoint_name.empty()) {
@@ -579,6 +581,7 @@ Gtk::Widget* ModelsPage::loaded_card() {
             title->append(*line);
         }
         left->append(*title);
+        if (const MemoryProfile* read = model ? profile_of(model->path) : nullptr; read && !precision_warning(*read).empty()) left->append(*wrapped(precision_warning(*read), {"mp-note"}));
     }
     // Tags: architecture, parameters, size, max context.
     if (model) {

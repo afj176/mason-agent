@@ -115,20 +115,22 @@ final class ModelAbilitiesTests: XCTestCase {
         await Agent(store: store, model: model, approve: { _ in true }, emit: { _ in }).run(&session, request: "Read")
         let result = model.seen[1].last!.content
         let shown = result.split(separator: "\n").count - 1
-        XCTAssertTrue(result.hasSuffix("[Lines 1–\(shown) of 4000 shown. Read the rest with read_lines start=\(shown + 1) count=200.]"), String(result.suffix(120)))
+        XCTAssertTrue(result.hasSuffix("[Lines 1–\(shown) of 4000 shown. Read the rest with read_file offset=\(shown + 1) limit=200.]"), String(result.suffix(120)))
         XCTAssertFalse(result.contains("[File clipped.]"))
         try Data(repeating: UInt8(ascii: "a"), count: Workspace.maxFileBytes + 10).write(to: folder.appendingPathComponent("huge.txt"))
         var (store2, session2) = try self.session(.reviewEdits)
         let again = ScriptedModel([call("read_file", ["path": "huge.txt"]), ModelReply(text: "Done.")])
         await Agent(store: store2, model: again, approve: { _ in true }, emit: { _ in }).run(&session2, request: "Read")
-        XCTAssertEqual(again.seen[1].last!.content, "Error: huge.txt is larger than 2 MiB. Read the rest with read_lines start=1 count=200.")
+        // Larger than 2 MiB is paged, not refused (harness-parity §5).
+        XCTAssertTrue(again.seen[1].last!.content.hasPrefix("[huge.txt is larger than 2 MiB, so it is shown a page at a time.]"), String(again.seen[1].last!.content.prefix(200)))
+        XCTAssertLessThan(again.seen[1].last!.content.count, 200_000)
     }
 
     func testCheckPageDescriptionListsHeadingAndCanvasSteps() throws {
         let description = Agent.extraTools(session: Session(workspace: folder.path), workspace: try Workspace(path: folder.path)).first { $0.name == "check_page" }?.description
         try XCTSkipIf(description == nil, "check_page is offered only where a browser is installed")
-        XCTAssertTrue(description!.contains("expect_heading"))
-        XCTAssertTrue(description!.contains("expect_canvas"))
+        XCTAssertTrue(description?.contains("expect_heading") == true)
+        XCTAssertTrue(description?.contains("expect_canvas") == true)
     }
 
     // MARK: B1 declared abilities
@@ -211,7 +213,7 @@ final class ModelAbilitiesTests: XCTestCase {
         XCTAssertEqual(record.tools["read"]?.ok, 1)
         XCTAssertEqual(record.tools["edit"]?.ok, 1)
         XCTAssertEqual(record.tools["edit"]?.failed, 1)
-        XCTAssertEqual(record.tools["command"]?.failed, 1)
+        XCTAssertEqual(record.tools["command"]?.ok, 1, "a nonzero exit is a normal result")
         XCTAssertEqual(record.caught["stale_edit"], 1)
         XCTAssertEqual(record.contexts["32768"]?.runs, 1)
         XCTAssertEqual(record.contexts["32768"]?.peakPromptTokens, 2100)
@@ -253,7 +255,9 @@ final class ModelAbilitiesTests: XCTestCase {
         let profile = ModelMemoryProfile(weightBytes: 4 * ModelMemory.gib, kvBytesPerToken: 57344, workspaceBytes: 0.75 * ModelMemory.gib, maxContext: 131072)
         let roomy = MemoryReading(freeBytes: 40 * ModelMemory.gib, totalBytes: 64 * ModelMemory.gib, label: "Unified memory")
         let sizes = [4096, 8192, 16384, 32768, 65536, 131072]
-        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 32768, "32K when it fits")
+        XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: roomy, record: nil), 131072, "the largest that fits, up to 128K (harness-speed.md 4)")
+        var longer = profile; longer.maxContext = 262144
+        XCTAssertEqual(ContextAdvice.suggest(sizes + [262144], profile: longer, memory: MemoryReading(freeBytes: 400 * ModelMemory.gib, totalBytes: 512 * ModelMemory.gib, label: "Unified memory"), record: nil), 131072, "never more than 131,072 by itself")
         let tight = MemoryReading(freeBytes: 8.2 * ModelMemory.gib, totalBytes: 16 * ModelMemory.gib, label: "Unified memory")
         XCTAssertEqual(ContextAdvice.suggest(sizes, profile: profile, memory: tight, record: nil), 16384, "else the largest of 16K or more that fits")
         let tiny = MemoryReading(freeBytes: 5.6 * ModelMemory.gib, totalBytes: 8 * ModelMemory.gib, label: "Unified memory")
@@ -349,9 +353,8 @@ final class ModelAbilitiesTests: XCTestCase {
     func testAJudgeThatSaysNoHandsThePageBackOnce() async throws {
         guard BrowserCheck.findBrowser() != nil else { throw XCTSkip("No Chromium-family browser on this computer.") }
         var (store, session) = try session(.auto)
+        // No model call plans checks first (agent-loop.md §1); the request asks for them.
         let coder = ScriptedModel([
-            // Mason first asks the model to propose checks for the requirement it cannot check exactly.
-            ModelReply(text: #"{"checks": []}"#),
             call("write_file", ["path": "index.html", "content": "<!doctype html><html><body><h1>Orders</h1></body></html>\n"]),
             ModelReply(text: "Done."),
             ModelReply(text: "Done, with a table now."),
@@ -361,17 +364,20 @@ final class ModelAbilitiesTests: XCTestCase {
         ])
         let agent = Agent(store: store, model: coder, approve: { _ in true }, emit: { _ in })
         agent.visualJudge = judge
-        await agent.run(&session, request: #"Show a heading "Orders" and list the orders in a table"#)
+        await agent.run(&session, request: #"Show a heading "Orders" and list the orders in a table. Check it in the browser."#)
         let looked = session.activities.filter { $0.tool == "visual_check" }
         guard looked.count == 1 else {
-            return XCTFail("the page is looked at once a request: \(session.state) \(session.detail) \(session.activities.map { "\($0.tool) \($0.state) \($0.result.prefix(300))" }) \(String(describing: session.turns.last?.checks))")
+            return XCTFail("the page is looked at once a request: \(session.state) \(session.detail) after \(coder.seen.count) call(s), answer “\(session.turns.last?.answer ?? "")” \(session.activities.map { "\($0.tool) \($0.state) \($0.result.prefix(300))" }) \(String(describing: session.turns.last?.checks))")
         }
         XCTAssertTrue(looked[0].result.hasPrefix("Verdict: no"))
         let picture = try XCTUnwrap(looked[0].screenshot)
         XCTAssertTrue(FileManager.default.fileExists(atPath: picture))
         XCTAssertEqual(judge.seen.first?.first?.content, VisualJudge.system)
         XCTAssertTrue(judge.seen.first?.last?.images?.first?.hasPrefix("data:image/png;base64,") == true)
-        XCTAssertTrue(coder.seen[3].last!.content.hasPrefix("A model that looked at the page says it does not match yet: Only a heading is shown. Missing: The list of orders"))
+        XCTAssertEqual(coder.seen.count, 3, "write, answer, the one hand-back")
+        let handed = coder.seen.count == 3 ? coder.seen[2].last?.content ?? "" : ""
+        XCTAssertTrue(handed.contains("A model that looked at the page says it does not match yet: Only a heading is shown. Missing: The list of orders"), handed)
+        XCTAssertTrue(handed.hasSuffix("Fix what is real, then answer again."), handed)
         XCTAssertTrue((session.caught ?? []).contains { $0.kind == "visual_no" })
         XCTAssertEqual(ModelRecords.record("scripted", home: home)?.jobs.visual.no, 1)
     }

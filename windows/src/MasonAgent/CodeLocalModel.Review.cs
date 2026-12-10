@@ -6,8 +6,10 @@ using Mason.Code;
 
 namespace Mason;
 
-public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, IReviewPrediction, IProjectProbeReviewer, ICodeVisualJudge
+public sealed partial class CodeLocalModel : ICodeInvestigator, IDesktopVision, IReviewPrediction, IProjectProbeReviewer, ICodeVisualJudge, ICodeImageReader
 {
+    /// <summary>harness-parity §13: read_file returns a picture when this model's server declares image input.</summary>
+    public Task<bool> ReadsImages(CancellationToken ct) => CanSeeImages(ct);
     bool? declaresVision;
     /// <summary>Whether this model's server declares image input (llama.cpp GET /props → modalities.vision). Read once.</summary>
     public async Task<bool> CanSeeImages(CancellationToken ct)

@@ -18,21 +18,25 @@ public static class CodeToolCatalog
         new("finish", "core", "Ends the request with a summary"),
         new("enable_tools", "core", "Loads a group of extra tools when the work needs them"),
         new("list_files", "core", "Lists the project's files"),
-        new("search_text", "core", "Searches the project for text"),
+        new("search_files", "core", "Searches the project for text"),
+        new("search_text", "core", "Searches the project for text (older name)"),
         new("search_next", "core", "Shows more results from the last search"),
         new("read_file", "core", "Reads a file"),
-        new("read_lines", "core", "Reads a range of lines from a large file"),
+        new("read_lines", "core", "Reads a range of lines (older name)"),
         new("open_file", "core", "Opens a file in your viewer"),
         new("navigate_code", "core", "Finds definitions, references and tests for a name"),
         new("semantic_search", "core", "Finds code by meaning, when a search model is connected"),
         new("ask_user", "core", "Stops to ask you a question"),
         new("request_access", "core", "At Plan, asks you for the access a change needs"),
         new("suggest_note", "core", "Suggests a note about the project for you to keep"),
-        new("create_directory", "core", "Creates a folder", Changes: true),
-        new("create_file", "core", "Creates a new file", Changes: true),
+        new("update_plan", "core", "Keeps a short plan of the steps and shows it as it goes"),
+        new("write_file", "core", "Creates a file or replaces its content", Changes: true),
+        new("create_directory", "core", "Creates a folder (older name)", Changes: true),
+        new("create_file", "core", "Creates a new file (older name)", Changes: true),
         new("edit_file", "core", "Changes part of a file", Changes: true),
         new("apply_edits", "core", "Makes several changes to one file at once", Changes: true),
-        new("replace_file", "core", "Rewrites a whole file", Changes: true),
+        new("apply_patch", "core", "Adds, changes, moves or deletes files with one patch", Changes: true),
+        new("replace_file", "core", "Rewrites a whole file (older name)", Changes: true),
         new("run_command", "core", "Runs a program", Changes: true),
         new("run_shell", "core", "Runs a command in the chosen shell", Changes: true),
         new("open_preview", "core", "Opens a website preview on this computer"),
@@ -74,7 +78,7 @@ public static class CodeToolCatalog
     /// <summary>/tools: the tools by group with on or off, then MCP servers as "mcp: SERVER (N tools allowed)".</summary>
     public static string Describe(string settingsRoot, string workspace)
     {
-        var off = new HashSet<string>(CodeProjectPolicy.Load(settingsRoot, workspace)?.DisabledTools ?? [], StringComparer.Ordinal);
+        var off = CodeProjectPolicy.Off(CodeProjectPolicy.Load(settingsRoot, workspace)?.DisabledTools ?? []);
         var lines = new List<string>();
         foreach (var group in Groups)
         {

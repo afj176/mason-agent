@@ -35,6 +35,12 @@ struct EndingCard: View {
                 if let hint = RunEnding.hint(ending.code, terminal: false) {
                     Text(hint).font(.system(size: 12)).foregroundStyle(Brand.muted).fixedSize(horizontal: false, vertical: true)
                 }
+                if Agent.continuable(session) {
+                    Button("Continue") { model.continueRequest() }
+                        .buttonStyle(ShellButtonStyle(primary: true, size: 13))
+                        .disabled(model.running)
+                        .help("Go on with this request with a fresh budget")
+                }
                 if ending.kept > 0 {
                     HStack(spacing: 6) {
                         Text(RunEnding.keptText(ending.kept)).foregroundStyle(Brand.muted)
@@ -210,6 +216,41 @@ struct ProseView: View {
         }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The sandbox question (harness-speed.md §6): "This needs the internet" or "This was blocked by the sandbox", with
+/// the command and its choices. The last choice keeps it blocked.
+struct ChoiceCard: View {
+    @EnvironmentObject var model: AppModel
+    let pending: PendingChoice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                PoseImage(pose: .awaitingApproval, height: 28)
+                Label(pending.request.title, systemImage: "lock.shield").font(.system(size: Size.ui, weight: .semibold))
+            }
+            if !pending.request.detail.isEmpty {
+                Text(pending.request.detail).font(.system(size: Size.ui, design: .monospaced)).textSelection(.enabled).lineLimit(8)
+            }
+            HStack {
+                ForEach(Array(pending.request.choices.enumerated()), id: \.offset) { index, choice in
+                    if index == pending.request.choices.count - 1 {
+                        Spacer()
+                        Button(choice, role: .cancel) { model.choose(pending, index) }.keyboardShortcut(.cancelAction)
+                            .buttonStyle(ShellButtonStyle(size: 13))
+                    } else {
+                        Button(choice) { model.choose(pending, index) }
+                            .buttonStyle(ShellButtonStyle(primary: index == 0, size: 13))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Brand.caution.opacity(0.6), lineWidth: 1))
+        .padding(.horizontal, 24).padding(.top, 8)
     }
 }
 

@@ -10,6 +10,9 @@ public sealed record CodeCommandResult(int ExitCode, string Output, bool Truncat
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CodeCommandFailure? Failure {get;init;}
+    /// <summary>Paths outside the writable areas a sandboxed command tried to write (docs/design/sandbox.md §2).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Refused {get;init;}
 }
 
 /// <summary>Noninteractive Windows commands, assigned to a kill-on-close job before the first instruction runs.</summary>
@@ -35,6 +38,48 @@ public static class CodeCommand
             throw new ArgumentException("Select an existing .exe. Shell scripts require an explicit interpreter and reviewed arguments.");
         return executable;
     }
+    /// <summary>
+    /// run_command and start_job: an .exe as <see cref="ResolveExecutable"/> finds it, or else a command script on PATH by
+    /// PATHEXT (npm.cmd, yarn.cmd, a project's .bat), which Windows can only start through cmd. It then runs as
+    /// cmd /d /s /c with the script and each argument quoted for cmd. An argument cmd would still read (", %, !, line breaks)
+    /// is refused rather than passed on.
+    /// </summary>
+    public static (string Executable, string[] Arguments) ResolveCommand(string value, IReadOnlyList<string> arguments, string workspace)
+    {
+        try { return (ResolveExecutable(value, workspace), arguments.ToArray()); }
+        catch (ArgumentException) when (Script(value, workspace) is { } script)
+        {
+            foreach (var argument in arguments)
+                if (argument.IndexOfAny(['"', '%', '!', '\r', '\n']) >= 0)
+                    throw new ArgumentException($"{Path.GetFileName(script)} is a command script, which runs through cmd; cmd would read the argument {argument}. Use run_shell for it.");
+            // Backslashes before the closing quote are doubled, so the program the script starts reads the quote as the end
+            // of the argument and not as part of it ("C:\my folder\" would otherwise swallow what follows).
+            static string ForCmd(string text) => text.Length > 0 && text.IndexOfAny([' ', '\t', '&', '|', '<', '>', '^', '(', ')', ',', ';', '=']) < 0 ? text
+                : "\"" + text + new string('\\', text.Length - text.TrimEnd('\\').Length) + "\"";
+            var cmd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+            return (cmd, ["/d", "/s", "/c", string.Join(" ", new[] { ForCmd(script) }.Concat(arguments.Select(ForCmd)))]);
+        }
+    }
+    /// <summary>A .cmd or .bat command script on PATH (outside the project), by PATHEXT order, or null.</summary>
+    static string? Script(string value, string workspace)
+    {
+        if (value.IndexOfAny(['/', '\\', ':', '"']) >= 0 || value.Length > 255) return null;
+        var extensions = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").Split(';', StringSplitOptions.RemoveEmptyEntries)
+            .Where(e => e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var given = Path.GetExtension(value);
+        string[] names = given.Length > 0 ? extensions.Any(e => e.Equals(given, StringComparison.OrdinalIgnoreCase)) ? [value] : [] : extensions.Select(e => value + e).ToArray();
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            if (!Path.IsPathFullyQualified(directory.Trim('"'))) continue;
+            foreach (var name in names)
+            {
+                var candidate = Path.GetFullPath(Path.Combine(directory.Trim('"'), name));
+                if (candidate.StartsWith(workspace + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
     public static Task<CodeCommandResult> Run(string executable, IReadOnlyList<string> arguments, string directory, CancellationToken cancellation, string? sandboxWorkspace = null, CodeNetworkAccess? network=null,
         TimeSpan? timeout=null,Action<Func<string>>? observeLog=null,Action<Func<int,bool>>? observeOwner=null,CodeTerminalInput? terminal=null)
     {
@@ -54,7 +99,12 @@ public static class CodeCommand
         cancellation.ThrowIfCancellationRequested();
         using var sandbox = sandboxWorkspace == null ? null : new CodeSandbox(sandboxWorkspace,executable,cancellation);
         cancellation.ThrowIfCancellationRequested();
+        bool windowsPowerShell = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
         if (sandbox != null) executable = sandbox.Executable;
+        // Windows PowerShell 5.1 defaults to a single-threaded COM apartment, whose waits go through COM and fail under the
+        // fully restricted token (E_FAIL in the pipeline thread); the multithreaded apartment waits on the kernel directly.
+        if (sandbox is { FullyRestricted: true } && windowsPowerShell && !arguments.Any(a => a.Equals("-MTA", StringComparison.OrdinalIgnoreCase) || a.Equals("-STA", StringComparison.OrdinalIgnoreCase)))
+            arguments = ["-MTA", .. arguments];
         if(sandbox?.Handoff is {} launch&&executable.Equals(launch.LogicalShell,StringComparison.OrdinalIgnoreCase))
         {
             arguments=[launch.LogicalShell,CommandLine(executable,arguments)];executable=launch.Bootstrap;
@@ -63,10 +113,20 @@ public static class CodeCommand
         try
         {
             using var job = CreateJobObject(IntPtr.Zero, null); if (job.IsInvalid) throw new Win32Exception();
-            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = 0x2000 } };
+            // Kill the whole tree when the job closes; a sandboxed command may run at most ProcessLimit processes at once (§8).
+            var limits = new ExtendedLimit { Basic = new BasicLimit { LimitFlags = sandbox==null ? 0x2000u : SandboxLimitFlags, Active = ProcessLimit } };
             if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimit>())) throw new Win32Exception();
-            using var relay=sandbox!=null&&network!=null?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
+            // §7: with the administrator network setup in place every program uses Mason's proxy; without it the relay
+            // and the per-runtime adapters keep working as before.
+            bool viaProxy=sandbox!=null&&network!=null&&CodeSandboxNetwork.Ready;
+            using var proxy=viaProxy?new CodeNetworkProxy(network!,cancellation):null;
+            using var relay=sandbox!=null&&network!=null&&!viaProxy?new CodeNetworkRelay(sandbox,job.DangerousGetHandle(),network,cancellation):null;
+            bool localServers=sandbox!=null&&CodeSandboxNetwork.Ready&&CodeLocalServers.Enabled(CodeSandboxProject.SettingsRoot,sandboxWorkspace!);
+            if(proxy!=null)sandbox!.ConfigureProxy(proxy.Url,localServers);
             if(relay!=null)sandbox!.ConfigureNetwork(relay.Path);
+            if(localServers)sandbox!.AllowLocalServers();
+            // The folders above the user profile (C:\Users, C:\) are readable only once the administrator setup granted them.
+            if(sandbox!=null&&CodeSandboxFolders.Applied)sandbox.AddCapability(CodeSandboxFolders.CapabilitySid);
             var security = new Security { Length = Marshal.SizeOf<Security>(), Inherit = true };
             var nativeLog=log.StartsWith(@"\\",StringComparison.Ordinal) ? @"\\?\UNC\"+log[2..] : @"\\?\"+log;
             using var output = CreateFile(nativeLog, 0x40000000, 3, ref security, 2, 0x80, IntPtr.Zero);
@@ -100,9 +160,9 @@ public static class CodeCommand
                 {
                     capabilities = Marshal.AllocHGlobal(Marshal.SizeOf<Capabilities>());
                     Marshal.StructureToPtr(new Capabilities { Sid = sandbox.Sid, CapabilitySids = sandbox.Capabilities, Count = sandbox.CapabilityCount }, capabilities, false);
-                    policy = Marshal.AllocHGlobal(4); Marshal.WriteInt32(policy, 1);
                     if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x20009, capabilities, (IntPtr)Marshal.SizeOf<Capabilities>(), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
-                    if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)0x2000f, policy, (IntPtr)4, IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+                    // A plain AppContainer, not LPAC (no PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY): LPAC cannot open the
+                    // Winsock driver, so no socket at all. The fully restricted token (CodeSandbox) bounds reads, writes and deletes.
                     environment = sandbox.EnvironmentBlock();
                 }
                 var startup = new StartupEx { Startup = new Startup { Size = Marshal.SizeOf<StartupEx>(), Desktop = sandbox?.DesktopName, Flags = 0x100, Input = stdin, Output = standardOutput.DangerousGetHandle(), Error = standardOutput.DangerousGetHandle() }, Attributes = attributes };
@@ -131,12 +191,14 @@ public static class CodeCommand
             var duration=timeout??TimeSpan.FromSeconds(120);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation); deadline.CancelAfter(duration);
             bool truncated = false; uint nativeExit = 0;string nativeDiagnostics="";
+            IReadOnlyCollection<string> refusedOutside=[],writesInside=[];
             try
             {
                 if(sandbox!=null)
                 {
                     using var broker=new CodeRuntimeBroker(sandbox,job.DangerousGetHandle(),input);
                     (nativeExit,truncated)=broker.Pump(info.Id,log,deadline.Token);
+                    refusedOutside=broker.RefusedOutside.ToArray();writesInside=broker.WritesInside.ToArray();
                     if(Environment.GetEnvironmentVariable("MASON_SANDBOX_DIAGNOSTICS") is "1" or "2")nativeDiagnostics=broker.Diagnostics;
                 }
                 else
@@ -151,17 +213,39 @@ public static class CodeCommand
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { throw new TimeoutException($"Command exceeded {duration.TotalSeconds:0} seconds and its owned process tree was stopped."); }
             // Close the job before reading so still-running descendants cannot continue writing to the log.
-            var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();job.Dispose();
+            var exit = truncated ? -1 : unchecked((int)nativeExit);relay?.Dispose();proxy?.Dispose();job.Dispose();
             await drain;
             using var read = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var (text, clipped) = await ReadHeadAndTail(read, cancellation);
             if(nativeDiagnostics.Length>0)text+="\n[Owned runtime diagnostics]\n"+nativeDiagnostics;
             if (sandbox != null && exit is unchecked((int)0xC0000022) or unchecked((int)0xC0000142)) text += "\nThe selected runtime could not initialize under Auto isolation. No unrestricted fallback was run.";
+            // §3: protected paths the command created are undone; §6: project files it was refused get the grant back.
+            if (sandbox?.AfterCommand(exit != 0 ? writesInside : []) is { } note) text += "\n" + note;
+            var touchedProtected = sandbox == null ? [] : sandbox.ProtectedTouched(exit != 0 ? writesInside : []);
+            string[] refused = [.. (exit != 0 ? refusedOutside : []), .. touchedProtected];
             return new(exit, text + (truncated ? "\n[Command stopped: its output passed 256 KiB.]" : ""), clipped || truncated)
-                {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null)};
+                {Failure=CodeCommandFailure.Classify(exit,text,sandbox!=null),Refused=refused.Length>0?refused:null};
         }
         finally { try { File.Delete(log); } catch (IOException) { } }
     }
+    /// <summary>How many processes a sandboxed command may run at once (docs/design/sandbox.md §8).</summary>
+    public const uint ProcessLimit = 512;
+    public const int DefaultTimeoutSeconds = 120, MaxTimeoutSeconds = 600;
+    /// <summary>The model's timeout_seconds (or timeout_ms) for run_shell/run_command: 1 to 600 seconds, 120 when absent.</summary>
+    public static TimeSpan Timeout(System.Text.Json.JsonElement arguments)
+    {
+        double seconds = DefaultTimeoutSeconds;
+        if (arguments.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (arguments.TryGetProperty("timeout_seconds", out var s) && s.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = s.GetDouble();
+            else if (arguments.TryGetProperty("timeout_ms", out var ms) && ms.ValueKind != System.Text.Json.JsonValueKind.Null) seconds = ms.GetDouble() / 1000;
+        }
+        if (double.IsNaN(seconds) || seconds < 1 || seconds > MaxTimeoutSeconds) throw new ArgumentException($"timeout_seconds must be from 1 to {MaxTimeoutSeconds}.");
+        return TimeSpan.FromSeconds(seconds);
+    }
+    /// <summary>Kill on close and the process limit. No breakaway flag: no process leaves the job, whatever group or
+    /// session it starts, so the whole tree ends with the command (§8).</summary>
+    public const uint SandboxLimitFlags = 0x2008;
     /// <summary>How much of a command's output the model sees from each end: the first and the last 32 KiB.</summary>
     internal const int OutputEnd = 32 * 1024;
     /// <summary>All of a short output; for a longer one the first and last 32 KiB with "[… N KiB omitted …]" between, so a

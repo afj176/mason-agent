@@ -154,6 +154,12 @@ public enum Derived {
         return String(request[..<fence.lowerBound])
     }
 
+    /// Whether the request asks for checks: the words Linux reads (derived::asks_for_checks), plus asking Mason to
+    /// check it itself.
+    static func asksForChecks(_ request: String) -> Bool {
+        prose(request).range(of: #"\bacceptance (checks?|tests?|scenarios?|criteria)\b|\b(check|verify|test|confirm) (it|this|that|the (page|result|site|app))( works)? (in|with) (a|the) (real )?browser\b|\bverify (it|this|that|the (page|result|site))\b|\bmason,? check\b|\b(check|verify|test) (it|this|that|the (page|result|change)s?) (yourself|for me)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// The separate requirements of a request: its clauses, with quoted text kept whole.
     public static func units(_ request: String) -> [String] {
         let input = prose(request)
@@ -246,7 +252,8 @@ public enum Derived {
             }
             return plan
         }
-        plan.units = Array(units(request).prefix(64))
+        // "Check it in the browser" asks for the checks; it is not a requirement of its own.
+        plan.units = Array(units(request).filter { !asksForChecks($0) }.prefix(64))
         // A requirement the project names a test for is checked by that test. A request that is one such requirement
         // as a whole stays whole.
         let named = (try? ProjectTests.load(workspace)) ?? []
@@ -263,7 +270,7 @@ public enum Derived {
         let aboutPages = !pages.isEmpty || workspace.exists("index.html") || Rx.found(#"\.(?:txt|md|csv)\b"#, in: request)
         guard !open.isEmpty, aboutPages, let model else { return plan }
         let listed = plan.units.enumerated().map { "\($0 + 1). \($1)" }.joined(separator: "\n")
-        guard let reply = try? await model.complete(messages: [ChatMessage(role: "system", content: plannerPrompt), ChatMessage(role: "user", content: "Request:\n\(prose(request))\n\nRequirements:\n\(listed)")], tools: [], onText: { _ in }),
+        guard let reply = try? await ModelPurpose.$current.withValue("plan", operation: { try await model.complete(messages: [ChatMessage(role: "system", content: plannerPrompt), ChatMessage(role: "user", content: "Request:\n\(prose(request))\n\nRequirements:\n\(listed)")], tools: [], onText: { _ in }) }),
               let start = reply.text.firstIndex(of: "{"), let end = reply.text.lastIndex(of: "}"), start < end,
               let object = try? JSONSerialization.jsonObject(with: Data(reply.text[start...end].utf8)) as? [String: Any], let proposed = object["checks"] as? [[String: Any]], proposed.count <= 64 else { return plan }
         for item in proposed.prefix(8) {

@@ -35,8 +35,8 @@ public static class CodeNetworkPolicy
 {
     public static string Host(string value,int port)
     {
-        if(port!=443||value.Length is <3 or >253||value!=value.Trim()||value.EndsWith('.')||IPAddress.TryParse(value,out _)||Uri.CheckHostName(value)!=UriHostNameType.Dns)
-            throw new UnauthorizedAccessException("Network relay requires a DNS hostname and HTTPS port 443.");
+        if(port is not (443 or 80)||value.Length is <3 or >253||value!=value.Trim()||value.EndsWith('.')||IPAddress.TryParse(value,out _)||Uri.CheckHostName(value)!=UriHostNameType.Dns)
+            throw new UnauthorizedAccessException("Network relay requires a DNS hostname and port 443 (HTTPS) or 80 (HTTP).");
         value=value.ToLowerInvariant();
         if(!value.Contains('.')||value=="localhost"||value.EndsWith(".localhost")||value.EndsWith(".local")||value.Split('.').Any(p=>p.Length is <1 or >63||p[0]=='-'||p[^1]=='-'||p.Any(c=>!char.IsAsciiLetterOrDigit(c)&&c!='-')))
             throw new UnauthorizedAccessException("Local or malformed network destination denied.");
@@ -59,15 +59,19 @@ public sealed class CodeNetworkAccess(Func<string,CancellationToken,Task<bool>> 
     readonly List<string> receipts=[];
     public string[] Receipts { get {lock(receipts)return receipts.ToArray();} }
     internal void Record(string value){lock(receipts){if(receipts.Count<128)receipts.Add(value);}}
-    internal async Task<bool> Allow(string host,CancellationToken ct)
+    /// <summary>Approvals are per host and port; port 443 is shown as the bare host.</summary>
+    public static string Destination(string host,int port)=>port==443?host:host+":"+port;
+    internal async Task<bool> Allow(string host,CancellationToken ct)=>await Allow(host,443,ct);
+    internal async Task<bool> Allow(string host,int port,CancellationToken ct)
     {
+        string destination=Destination(host,port);
         await gate.WaitAsync(ct);
         try
         {
-            if(accepted.Contains(host))return true;
+            if(accepted.Contains(destination))return true;
             if(accepted.Count>=16)throw new IOException("Network destination count exceeded this command's bound.");
-            bool allowed=await approve(host,ct);Record((allowed?"Allowed ":"Denied ")+host+":443");
-            if(allowed)accepted.Add(host);return allowed;
+            bool allowed=await approve(destination,ct);Record((allowed?"Allowed ":"Denied ")+host+":"+port);
+            if(allowed)accepted.Add(destination);return allowed;
         }
         finally{gate.Release();}
     }
@@ -137,35 +141,39 @@ internal sealed class CodeNetworkRelay : IDisposable
             while(input.Count<1024){if(await pipe.ReadAsync(one,ct)!=1)throw new IOException("Incomplete network request.");if(one[0]==10)break;input.Add(one[0]);}
             if(input.Count>=1024)throw new IOException("Network request too large.");
             using var request=JsonDocument.Parse(input.ToArray());var root=request.RootElement;
-            bool http=root.TryGetProperty("kind",out var kind)&&kind.GetString()=="https";
+            string? kindName=root.TryGetProperty("kind",out var kind)?kind.GetString():null;
+            if(kindName is not (null or "https" or "http"))throw new IOException("Unknown relay request kind.");
+            bool http=kindName!=null;
             if(http)CodeProtocol.Exact(root,"kind","host","port","method","path");else CodeProtocol.Exact(root,"host","port");
-            string host=CodeNetworkPolicy.Host(root.GetProperty("host").GetString()??"",root.GetProperty("port").GetInt32());
-            if(!await access.Allow(host,ct))throw new UnauthorizedAccessException("Network access declined for "+host+".");
+            int port=root.GetProperty("port").GetInt32();
+            string host=CodeNetworkPolicy.Host(root.GetProperty("host").GetString()??"",port);
+            if(http&&port!=(kindName=="https"?443:80))throw new IOException("HTTP requests use port 80 and HTTPS requests port 443.");
+            if(!await access.Allow(host,port,ct))throw new UnauthorizedAccessException("Network access declined for "+host+".");
             var addresses=await Dns.GetHostAddressesAsync(host,ct);
             if(addresses.Length==0||addresses.Any(a=>!CodeNetworkPolicy.Public(a)))throw new UnauthorizedAccessException("Destination resolves to a private, local or reserved address.");
             ct.ThrowIfCancellationRequested();
             if(http)
             {
                 string method=root.GetProperty("method").GetString()??"",path=root.GetProperty("path").GetString()??"";
-                if(method is not ("GET" or "HEAD")||!path.StartsWith('/')||path.Any(char.IsControl))throw new IOException("Package relay supports bounded HTTPS GET/HEAD only.");
-                var uri=new Uri("https://"+host+path);
-                if(uri.Host!=host||uri.Port!=443||uri.Scheme!="https"||uri.UserInfo.Length!=0)throw new IOException("Invalid package URL.");
+                if(method is not ("GET" or "HEAD")||!path.StartsWith('/')||path.Any(char.IsControl))throw new IOException("Package relay supports bounded HTTP(S) GET/HEAD only.");
+                var uri=new Uri(kindName+"://"+host+path);
+                if(uri.Host!=host||uri.Port!=port||uri.Scheme!=kindName||uri.UserInfo.Length!=0)throw new IOException("Invalid package URL.");
                 using var handler=new SocketsHttpHandler{UseProxy=false,UseCookies=false,AllowAutoRedirect=false,Credentials=null,
-                    ConnectCallback=async (_,token)=>{var connected=new Socket(addresses[0].AddressFamily,SocketType.Stream,ProtocolType.Tcp);try{await connected.ConnectAsync(new IPEndPoint(addresses[0],443),token);return new NetworkStream(connected,true);}catch{connected.Dispose();throw;}}};
+                    ConnectCallback=async (_,token)=>{var connected=new Socket(addresses[0].AddressFamily,SocketType.Stream,ProtocolType.Tcp);try{await connected.ConnectAsync(new IPEndPoint(addresses[0],port),token);return new NetworkStream(connected,true);}catch{connected.Dispose();throw;}}};
                 using var client=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
                 using var message=new HttpRequestMessage(new HttpMethod(method),uri);
                 using var response=await client.SendAsync(message,HttpCompletionOption.ResponseHeadersRead,ct);
                 var headers=response.Headers.Concat(response.Content.Headers).Where(h=>h.Key is "Content-Type" or "Content-Length" or "Content-Encoding" or "Location" or "ETag" or "Last-Modified" or "Cache-Control").ToDictionary(h=>h.Key,h=>h.Value.ToArray());
                 var metadata=Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new{ok=true,status=(int)response.StatusCode,headers})+"\n");
                 if(metadata.Length>16384)throw new IOException("Package response headers exceeded bound.");
-                await pipe.WriteAsync(metadata,ct);tunnel=true;access.Record("HTTPS "+method+" "+host+":443 status="+(int)response.StatusCode);
+                await pipe.WriteAsync(metadata,ct);tunnel=true;access.Record(kindName!.ToUpperInvariant()+" "+method+" "+host+":"+port+" status="+(int)response.StatusCode);
                 await using var body=await response.Content.ReadAsStreamAsync(ct);await Copy(body,pipe,ct);return;
             }
             using var socket=new Socket(addresses[0].AddressFamily,SocketType.Stream,ProtocolType.Tcp);
-            await socket.ConnectAsync(new IPEndPoint(addresses[0],443),ct);
+            await socket.ConnectAsync(new IPEndPoint(addresses[0],port),ct);
             using var remote=new NetworkStream(socket,false);
             await pipe.WriteAsync(Encoding.UTF8.GetBytes("{\"ok\":true}\n"),ct);tunnel=true;
-            access.Record("Connected "+host+":443");
+            access.Record("Connected "+host+":"+port);
             var up=Copy(pipe,remote,ct);var down=Copy(remote,pipe,ct);
             await Task.WhenAny(up,down);deadline.Cancel();
             try{await Task.WhenAll(up,down);}catch(OperationCanceledException){}

@@ -45,6 +45,9 @@ internal sealed partial class Interactive
           --resume continues the latest one.
         mason theme [blueprint|evergreen|graphite|kiln|retro-neon|light|dark|system]
           Lists the theme families, or chooses one (or light, dark or system) for the CLI and Mason Agent.
+        mason sandbox-setup [status]
+          The one-time administrator setup for Auto: every program reaches the internet through Mason, and
+          Git works in projects under your user folder. status shows what is in place.
         mason --run-due
           Starts every scheduled request that is due as a background task, then exits (for Task Scheduler).
         """;
@@ -71,22 +74,23 @@ internal sealed partial class Interactive
         string host = Path.GetFullPath(DataHome());
         if (CodeSandbox.ContainsHost(scope.Root, host)) throw new ArgumentException("Open a project folder that does not contain Mason's own data folder.");
         using var store = Open(host, scope.Root);
-        var mine = store.Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).OrderByDescending(s => s.Updated).ToList();
+        // harness-speed §9: the session index lists them; only the session that is opened is read.
+        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase)).ToList();
         CodeSession session; bool resumed = false;
         if (values.TryGetValue("resume", out var wanted))
         {
-            session = (wanted.Length == 0 ? mine.FirstOrDefault(s => s.Turns.Count > 0) : mine.FirstOrDefault(s => s.Id.ToString("N").StartsWith(wanted.Replace("-", ""), StringComparison.OrdinalIgnoreCase)))
-                ?? throw new ArgumentException("No saved session to resume in this folder.");
+            var row = wanted.Length == 0 ? mine.FirstOrDefault(s => s.Talked) : mine.FirstOrDefault(s => s.Id.ToString("N").StartsWith(wanted.Replace("-", ""), StringComparison.OrdinalIgnoreCase));
+            session = (row == null ? null : store.Find(row.Id)) ?? throw new ArgumentException("No saved session to resume in this folder.");
             resumed = true;
         }
-        else session = Fresh(store, scope.Root, mine);
+        else session = Fresh(store, scope.Root);
 
         var app = new Interactive(host, scope, store, session);
         if (flags.Count == 1) app.SetPermission(flags.Single() switch { "auto" => CodePermission.Auto, "edits" => CodePermission.WorkspaceEdits, "read-only" => CodePermission.ReadOnly, _ => CodePermission.ReviewEdits });
         if (values.TryGetValue("endpoint", out var endpoint))
             app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };
         try { return await app.Loop(resumed); }
-        finally { await app.CloseDownloads(); app.StopAllModels(); }
+        finally { await app.CloseDownloads(); app.StopAllModels(); CodeLanguageHelper.StopAll(); }
     }
 
     /// <summary>One store per project. A second terminal in the same project gets its own store because a store has a single writer.</summary>
@@ -95,14 +99,16 @@ internal sealed partial class Interactive
         string name = CodeProtocol.Hash(Encoding.UTF8.GetBytes(workspace.ToLowerInvariant()))[..16];
         for (int slot = 1; ; slot++)
         {
-            try { return new CodeStore(Path.Combine(host, "cli", slot == 1 ? name : name + "." + slot), host); }
+            try { return new CodeStore(Path.Combine(host, "cli", slot == 1 ? name : name + "." + slot), host, lazy: true); }
             catch (IOException) when (slot < 8) { }
         }
     }
     /// <summary>Reuses an untouched session instead of leaving an empty one behind on every launch.</summary>
-    static CodeSession Fresh(CodeStore store, string workspace, IEnumerable<CodeSession> mine)
+    /// <summary>The project's newest empty session, else a new one. Only sessions with no messages are read to check.</summary>
+    static CodeSession Fresh(CodeStore store, string workspace)
     {
-        if (mine.FirstOrDefault(s => s.Turns.Count == 0 && s.Activities.Count == 0) is { } empty) return empty;
+        foreach (var row in store.Summaries.Where(s => !s.Talked && s.Workspace.Equals(workspace, StringComparison.OrdinalIgnoreCase)))
+            if (store.Find(row.Id) is { Turns.Count: 0, Activities.Count: 0 } empty) return empty;
         var session = store.New(workspace); session.Permission = CodePermission.ReviewEdits; session.Mode = "build"; store.Save(session);
         return session;
     }
@@ -239,12 +245,16 @@ internal sealed partial class Interactive
         var bytes = System.Security.Cryptography.ProtectedData.Unprotect(Convert.FromBase64String(saved.Secret), null, System.Security.Cryptography.DataProtectionScope.CurrentUser);
         try { return Encoding.UTF8.GetString(bytes); } finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
     }
-    /// <summary>True when the endpoint answers and lists the model. Only loopback endpoints are ever contacted.</summary>
+    /// <summary>True when the endpoint answers and lists the model. Only loopback endpoints and servers the user added (/remote) are contacted.</summary>
     static async Task<bool> Serves(AiEndpointProfile candidate, string secret)
     {
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(LocalAiClient.ValidateEndpoint(candidate.Endpoint), "v1/models"));
+            var endpoint = LocalAiClient.ValidateEndpoint(candidate.Endpoint);
+            // A server that is down is known at once from the listener table; dialling a closed port waits about 2 s.
+            if (!LocalAiClient.Listening(endpoint)) return false;
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, "v1/models"));
+            secret = RemoteModelServers.KeyFor(request.RequestUri!, secret); // §15
             if (secret.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", secret);
             using var response = await Probe.SendAsync(request);
             if (!response.IsSuccessStatusCode) return false;
@@ -289,7 +299,7 @@ internal sealed partial class Interactive
         {
             var c = all[i]; bool current = profile?.Id == c.Profile.Id;
             Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(c.Alive ? Term.Paint(Term.Green, "●") : Term.Paint(Term.Dim, "○"))} {(current ? Term.Paint(Term.Bold, c.Profile.DisplayName) : c.Profile.DisplayName)}" +
-                Term.Paint(Term.Dim, "  " + c.Profile.Endpoint + (c.Alive ? "" : "  not running") + (current ? "  ← current" : "")));
+                Term.Paint(Term.Dim, "  " + c.Profile.Endpoint + (c.Profile.Remote ? "  remote" : "") + (c.Alive ? "" : "  not running") + (current ? "  ← current" : "")));
             // What it declares and how it did here, in one line: "Calls tools · Up to 32K context · completed 3 of 4 runs".
             var (groups, _) = ModelAbilities.Describe(c.Profile);
             var record = ModelRecords.Find(host, ModelAbilities.KeyFor(c.Profile, host));
@@ -319,7 +329,7 @@ internal sealed partial class Interactive
 
     // ---- running a request -------------------------------------------------------------------------------------
 
-    async Task Send(string input)
+    async Task Send(string input, bool resume = false)
     {
         if (BackgroundLive(session)) { Term.Line(Term.Paint(Term.Yellow, "  This run is working in the background. /bg open watches it; continue it once it is done.")); return; }
         // asks.md §5: a bare number answers the open question or access request with that answer.
@@ -336,6 +346,7 @@ internal sealed partial class Interactive
         if (profile == null && !await SelectModel(null)) return;
         if (!await Serves(profile!, key)) { Term.Line(Term.Paint(Term.Yellow, "  " + profile!.DisplayName + " is not answering at " + profile.Endpoint + ". Start it, or choose another with /model.")); return; }
         AttachMentions(input);
+        session.ActionLimit = CodeStepLimit.Saved(DataHome());
         using var cancellation = new CancellationTokenSource(); run = cancellation; progress = "";
         int shown = session.Activities.Count, first = shown, turns = session.Turns.Count;
         Exception? failure = null;
@@ -351,7 +362,8 @@ internal sealed partial class Interactive
         var printer = new LivePrinter(id => { try { return session.Activities.LastOrDefault(a => a.Id == id); } catch (InvalidOperationException) { return null; } }, activity => ShowDetails(session, activity));
         Term.Cursor(false);
         // Notes pinned with /comment (or by /review changes) travel with this request, as they do in the app.
-        var work = Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: session.ReviewComments.Count > 0 && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
+        // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
+        var work = resume && CodeEngine.CanContinue(session) ? Task.Run(() => engine.Continue(session, cancellation.Token)) : Task.Run(() => engine.Run(session, input, cancellation.Token, includeReview: session.ReviewComments.Count > 0 && !input.Trim().Equals("/queue", StringComparison.OrdinalIgnoreCase)));
         try
         {
             while (!work.IsCompleted)
@@ -457,9 +469,11 @@ internal sealed partial class Interactive
     }
     static void ShowHeadline(CodeActivity activity)
     {
-        string mark = activity.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
+        // A command that ran and exited nonzero reads "Exit N", a result; ✗ is for calls that could not run (harness-speed §6).
+        var exit = LivePrinter.NonzeroExit(activity);
+        string mark = exit != null ? Term.Paint(Term.Yellow, "•") : activity.State switch { "Completed" => Term.Paint(Term.Green, "✓"), "Failed" => Term.Paint(Term.Red, "✗"), "Denied" => Term.Paint(Term.Yellow, "⊘"), "Skipped" => Term.Paint(Term.Yellow, "↻"), _ => Term.Paint(Term.Dim, "·") };
         string label = Label(activity), subject = Subject(activity);
-        string note = activity.State switch { "Completed" or "Failed" => "", "Skipped" => "  skipped · repeated", var other => "  " + other.ToLowerInvariant() };
+        string note = exit is { } code ? "  Exit " + code : activity.State switch { "Completed" or "Failed" => "", "Skipped" => "  skipped · repeated", var other => "  " + other.ToLowerInvariant() };
         if (activity.Authorization.Contains("rule", StringComparison.OrdinalIgnoreCase)) note += "  " + activity.Authorization.ToLowerInvariant();
         if (activity.Tool == "delegate_task") { label = "helper"; subject = CodeScenes.Argument(activity, "task")?.ReplaceLineEndings(" ") ?? ""; }
         Term.Line($"  {mark} {Term.Paint(Term.Bold, label)} {Term.Clip(subject, Math.Max(10, Term.Width - label.Length - note.Length - 8))}{Term.Paint(Term.Dim, note)}");
@@ -531,6 +545,7 @@ internal sealed partial class Interactive
         if (ending?.Code == CodeRunEnding.ModelLoop && session.RepeatStop is { } repeat) Explain(repeat.Explanation(ending.Kept > 0));
         else if (detail.Length > 0 && !checksMessage(detail)) Explain(detail);
         if (ending != null && CodeRunEnding.Hint(ending.Code) is { Length: > 0 } hint) Explain(hint);
+        if (CodeContinue.Offered(session)) Explain(CodeContinue.Hint);
         if (session.PendingInput.Count > 0) Term.Line(Term.Paint(Term.Dim, $"  {session.PendingInput.Count} queued message(s) · /queue resumes them"));
         ShowAsk(session.Ask);
     }
@@ -593,8 +608,9 @@ internal sealed partial class Interactive
     bool Approve(CodeApproval request, CancellationToken cancellation)
     {
         string tool = request.Tool.Replace('_', ' '), bar = Term.Paint(Term.Yellow, "  ▌ ");
+        var choices = CodeApprovalChoices.Of(request);
         Term.Line();
-        Term.Line(bar + Term.Paint(Term.Bold, "Review " + tool));
+        Term.Line(bar + Term.Paint(Term.Bold, choices.Length >= 2 && CodeApprovalChoices.Title(request) is { } title ? title : "Review " + tool));
         foreach (var line in request.Description.ReplaceLineEndings("\n").Split('\n').Take(6)) Term.Line(bar + Term.Clip(line, Term.Width - 6));
         var detail = request.Detail.ReplaceLineEndings("\n").Split('\n');
         foreach (var line in detail.Take(40))
@@ -604,7 +620,17 @@ internal sealed partial class Interactive
         }
         if (detail.Length > 40) Term.Line(bar + Term.Paint(Term.Dim, $"… {detail.Length - 40} more lines"));
         if (request.Jpeg != null) Term.Line(bar + Term.Paint(Term.Dim, "A screenshot is attached to this request; it can be viewed in the desktop app."));
-        if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return false; }
+        if (!Term.Interactive) { Term.Line(bar + "Declined: there is no terminal to ask."); return choices.Length >= 2 ? CodeApprovalChoices.Choose(request, choices.Length - 1, choices.Length) : false; }
+        // A question with named choices (the sandbox question): the same choices as the app, numbered; Esc keeps the last.
+        if (choices.Length >= 2)
+        {
+            var keys = string.Concat(Enumerable.Range(1, Math.Min(9, choices.Length)).Select(n => (char)('0' + n))) + "\x1b";
+            Term.Write("  " + string.Join("   ", choices.Take(9).Select((c, i) => Term.Paint(Term.Accent, (i + 1).ToString()) + " " + c)) + "  › ");
+            char picked = Choose(keys, cancellation);
+            int index = picked is >= '1' and <= '9' ? picked - '1' : choices.Length - 1;
+            Term.Line(picked == '\0' ? "cancelled" : choices[index]);
+            return CodeApprovalChoices.Choose(request, index, choices.Length);
+        }
         while (true)
         {
             Term.Write($"  {Term.Paint(Term.Bold, "Allow?")}  {Term.Paint(Term.Accent, "y")} once   {Term.Paint(Term.Accent, "a")} always for this project…   {Term.Paint(Term.Accent, "n")} decline  › ");
@@ -653,7 +679,7 @@ internal sealed partial class Interactive
                 if (session.Turns.Count > 0 || session.Activities.Count > 0)
                 {
                     var previous = session;
-                    Switch(Fresh(store, projectScope.Root, store.Sessions.Where(s => s.Workspace.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase)).ToList()));
+                    Switch(Fresh(store, projectScope.Root));
                     session.Permission = previous.Permission; session.Mode = previous.Mode; session.Agent = previous.Agent; session.Model = profile?.Id ?? previous.Model;
                     store.Save(session);
                 }
@@ -693,6 +719,15 @@ internal sealed partial class Interactive
             case "/changes" when rest.Trim().Length == 0 || rest.Trim().Split(' ')[0].ToLowerInvariant() is "ask" or "review" or "keep" or "commit":
                 Lines(CodeChangesSettings.Command(rest, session, host)); store.Save(session); return true;
             case "/diff" or "/changes": Diff(rest); return true;
+            // agent-loop.md §8 and §2, the same commands as Linux: a time limit per request, and Prove changes with tests.
+            case "/timelimit":
+                try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.TimeCommand(rest, store.SettingsRoot))); }
+                catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
+                return true;
+            case "/prove":
+                try { Term.Line(Term.Paint(Term.Dim, "  " + CodeLoopSettings.ProveCommand(rest, store.SettingsRoot))); }
+                catch (ArgumentException e) { Term.Line(Term.Paint(Term.Dim, "  " + e.Message)); }
+                return true;
             case "/files" or "/file": Files(rest); return true;
             case "/keep": Keep(rest.Trim()); return true;
             case "/undo" when rest.Trim().Length > 0: UndoFile(rest.Trim()); return true;
@@ -734,6 +769,23 @@ internal sealed partial class Interactive
                 Term.Line(Term.Paint(Term.Dim, "  " + (session.Detail.Length > 0 ? session.Detail : "Compacted.")));
                 return true;
             case "/queue": return null;
+            // The same request, resumed with a fresh step budget (harness-speed §8), through the normal send path.
+            case CodeContinue.Command:
+                if (!CodeContinue.Offered(session)) { Term.Line(Term.Paint(Term.Dim, "  Nothing is paused at the step limit.")); return true; }
+                await Send(CodeContinue.Request, resume: true);
+                return true;
+            // How many steps a request takes before it pauses (harness-speed §8), shared with Settings › General in the app.
+            case "/steps":
+                if (rest.Length > 0)
+                {
+                    if (CodeStepLimit.Parse(rest) is not { } steps) { Term.Line(Term.Paint(Term.Yellow, $"  Give a number from {CodeStepLimit.Min} to {CodeStepLimit.Max}.")); return true; }
+                    try { CodeStepLimit.Save(DataHome(), steps); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Term.Line(Term.Paint(Term.Red, "  The step limit could not be saved: " + error.Message)); return true; }
+                    Term.Line(Term.Paint(Term.Dim, $"  Requests now pause after {steps} steps."));
+                    return true;
+                }
+                Term.Line(Term.Paint(Term.Dim, $"  A request pauses after {CodeStepLimit.Saved(DataHome())} steps; /continue goes on. /steps N sets it ({CodeStepLimit.Min} to {CodeStepLimit.Max})."));
+                return true;
             case "/skills": Skills(rest); return true;
             case "/skill":
                 if (SkillRequest(rest) is { } skillRequest) await Send(skillRequest);
@@ -742,7 +794,9 @@ internal sealed partial class Interactive
             case "/access": Access(rest); return true;
             case "/update": return await UpdateCommand(rest);
             case "/network": Network(rest); return true;
+            case "/sandbox": Lines(CodeSandboxRoots.Command(rest, host, scope.Root)); return true;
             case "/mcp": await Mcp(rest); return true;
+            case "/remote": Lines(RemoteModelServers.Command(rest, host)); return true; // docs/design/harness-parity.md §15
             case "/policy": Lines(CodeProjectPolicy.Command(rest, host, scope.Root)); return true;
             case "/bundle" or "/bundles": Lines(CodeBundles.Command(rest, host)); return true;
             case "/reasoning": Reasoning(rest); return true;
@@ -804,6 +858,7 @@ internal sealed partial class Interactive
             ("/new [request]", "Start a separate session, optionally with its first request"),
             ("/resume [number]", "List this folder's sessions, or continue one"),
             ("/model [number|name]", "List running and saved connections, or switch model"),
+            ("/remote [add URL [KEY] | remove URL]", "Model servers on other computers of your network"),
             ("/models", "The model in use and its jobs · list, picks, library, test, connections"),
             ("/models start NUMBER|NAME [16k] [cpu]", "Choose a context and start a coding model here; a size skips the picker"),
             ("/models stop", "Stop the model this session started"),
@@ -818,6 +873,8 @@ internal sealed partial class Interactive
             ("/diff [path]", "Show what this session changed"),
             ("/changes review|keep", "Review changes when done, or keep them automatically"),
             ("/changes commit on|off", "Also commit after each run"),
+            ("/timelimit [MINUTES|off]", "Pause a request after this long (no limit by default; waiting for you never counts)"),
+            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/keep [file]", "Keep one changed file, or all of them (nothing is final until you commit)"),
             ("/undo FILE [part N]", "Put one file back as it was before this session, or undo one part of it"),
             ("/undo · /redo", "Put back, or reapply, everything the latest request changed"),
@@ -828,6 +885,8 @@ internal sealed partial class Interactive
             ("/agent [name|none]", "Use a custom agent from .mason/agents"),
             ("/commands", "Custom commands from .mason/commands (run as /name arguments)"),
             ("/queue", "Resume input queued before a stop"),
+            ("/continue", "Resume a request paused at the step limit with a fresh step budget"),
+            ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
             ("/status", "Session, model, permission and storage"),
             ("/notes · /note TEXT", "Notes Mason reads with every request; add, remove N or clear them"),
             ("/theme [name]", "List the theme families, or choose one (shared with Mason Agent)"),
@@ -844,18 +903,22 @@ internal sealed partial class Interactive
     {
         // Background runs of this project are listed too, and can be continued once they have ended.
         SyncBackground();
-        var mine = store.Sessions.Where(s => CodeStore.Home(s).Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase) && (s.Turns.Count > 0 || s == session)).OrderByDescending(s => s.Updated).Take(20).ToList();
+        // Listed from the session index; only the one picked is read in full (harness-speed §9).
+        var mine = store.Summaries.Where(s => s.ListedUnder.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
         if (rest.Length == 0)
         {
             Term.Line();
             for (int i = 0; i < mine.Count; i++)
-                Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(mine[i] == session ? Term.Paint(Term.Bold, Term.Clip(mine[i].Title, 60)) : Term.Clip(mine[i].Title, 60))}" +
-                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (mine[i] == session ? "  ← current" : "")));
+            {
+                bool current = mine[i].Id == session.Id;
+                Term.Line($"  {Term.Paint(Term.Dim, (i + 1).ToString().PadLeft(2))}  {(current ? Term.Paint(Term.Bold, Term.Clip(mine[i].Title, 60)) : Term.Clip(mine[i].Title, 60))}" +
+                    Term.Paint(Term.Dim, $"  ·  {mine[i].State}  ·  {mine[i].Updated.LocalDateTime:g}" + (mine[i].BackgroundTask != null ? (mine[i].BackgroundSettled ? "  ·  background run, in its worktree" : "  ·  running in the background") : "") + (current ? "  ← current" : "")));
+            }
             Term.Line(Term.Paint(Term.Dim, "  Continue one with /resume NUMBER."));
             return;
         }
         if (!int.TryParse(rest, out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use a number from the /resume list.");
-        Switch(mine[number - 1]);
+        Switch(store.Find(mine[number - 1].Id) ?? throw new InvalidOperationException("That session is gone."));
         Term.Line("  Resumed " + Term.Paint(Term.Bold, session.Title) + Term.Paint(Term.Dim, "  ·  " + ModeName() + (session.Workspace != projectScope.Root ? "  ·  works in " + session.Workspace : "")));
         if (BackgroundLive(session)) Term.Line(Term.Paint(Term.Dim, "  It is still running in the background; send messages once it is done. /bg open watches it."));
         if (session.Turns.LastOrDefault(t => t.Role == "assistant") is { Text.Length: > 0 } last)
@@ -969,7 +1032,7 @@ internal sealed partial class Interactive
 
     void Rules(string rest)
     {
-        var rules = CodeApprovalRules.Load(host, scope.Root);
+        var rules = CodeApprovalRules.Load(host, scope.Root).Where(r => !CodeApprovalRules.IsSandboxChoice(r)).ToList();
         if (rest.StartsWith("revoke", StringComparison.OrdinalIgnoreCase))
         {
             if (!int.TryParse(rest[6..].Trim(), out var number) || number < 1 || number > rules.Count) throw new ArgumentException("Use /rules revoke NUMBER from the /rules list.");

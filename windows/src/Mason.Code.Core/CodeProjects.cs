@@ -14,6 +14,9 @@ public sealed class CodeProject
     /// <summary>Notes saved by earlier versions. CodeNotes moves them to the data folder the first time they are read.</summary>
     public ProjectNote[] Notes { get; set; } = [];
     public CodeShellKind? PreferredShell { get; set; }
+    /// <summary>The project's internet for new sessions, once the user chose "Allow internet for this project"; null
+    /// follows the computer's setting.</summary>
+    public CodeNetworkMode? Internet { get; set; }
     [JsonIgnore] public string Name=>Path.GetFileName(Workspace) is {Length:>0} name?name:Workspace;
 }
 
@@ -50,15 +53,21 @@ public sealed partial class CodeStore
         var project=RequireProject(id);var previous=project.PreferredShell;project.PreferredShell=shell;
         try{SaveProjects();}catch{project.PreferredShell=previous;throw;}
     }
-    public CodeSession[] SessionsFor(Guid projectId)
+    /// <summary>Saves the project's internet setting, which new sessions in it start with.</summary>
+    public void SetProjectInternet(string workspace,CodeNetworkMode mode)
     {
-        var project=RequireProject(projectId);
-        return Sessions.Where(s=>SameProject(Home(s),project.Workspace)).OrderByDescending(s=>s.Updated).ToArray();
+        if(!Enum.IsDefined(mode))throw new ArgumentException("Unknown internet setting.");
+        var project=ProjectForWorkspace(workspace)??AddProject(workspace);var previous=project.Internet;project.Internet=mode;
+        try{SaveProjects();}catch{project.Internet=previous;throw;}
     }
-    public CodeSession? LastSession(Guid projectId)
+    /// <summary>One project's sessions in full, newest first; loads only that project's sessions.</summary>
+    public CodeSession[] SessionsFor(Guid projectId)=>SummariesFor(projectId).Select(r=>Find(r.Id)).OfType<CodeSession>().OrderByDescending(s=>s.Updated).ToArray();
+    /// <summary>The project's selected session, else its newest; loads only that one.</summary>
+    public CodeSession? LastSession(Guid projectId)=>LastSummary(projectId) is {} row?Find(row.Id):null;
+    CodeSessionSummary? LastSummary(Guid projectId)
     {
-        var project=RequireProject(projectId);var sessions=SessionsFor(projectId);
-        return sessions.FirstOrDefault(s=>s.Id==project.LastSessionId)??sessions.FirstOrDefault();
+        var project=RequireProject(projectId);var rows=SummariesFor(projectId);
+        return rows.FirstOrDefault(s=>s.Id==project.LastSessionId)??rows.FirstOrDefault();
     }
     public CodeProject AddProject(string folder)
     {
@@ -106,7 +115,7 @@ public sealed partial class CodeStore
     public void ActivateProject(Guid projectId,Guid? sessionId=null)
     {
         var project=RequireProject(projectId);
-        var selected=sessionId.HasValue?Sessions.SingleOrDefault(s=>s.Id==sessionId.Value)??throw new ArgumentException("The selected session does not exist."):LastSession(projectId);
+        var selected=sessionId.HasValue?Find(sessionId.Value)??throw new ArgumentException("The selected session does not exist."):LastSession(projectId);
         if(selected!=null&&!SameProject(Home(selected),project.Workspace))throw new ArgumentException("A session can only be selected inside its own project.");
         var previous=projectState.SelectedProjectId;var last=project.LastSessionId;bool expanded=project.Expanded;
         projectState.SelectedProjectId=projectId;project.LastSessionId=selected?.Id;project.Expanded=true;
@@ -137,27 +146,29 @@ public sealed partial class CodeStore
             {
                 if(project==null||project.Id==Guid.Empty||!ids.Add(project.Id)||!folders.Add(ProjectFolder(project.Workspace)))throw new InvalidDataException("Duplicate or invalid project identity.");
                 if(project.PreferredShell.HasValue&&!Enum.IsDefined(project.PreferredShell.Value))throw new InvalidDataException("Unknown project shell.");
-                if(project.LastSessionId is Guid id&&Sessions.FirstOrDefault(s=>s.Id==id) is {} session&&!SameProject(Home(session),project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
+                if(project.Internet.HasValue&&!Enum.IsDefined(project.Internet.Value))throw new InvalidDataException("Unknown project internet setting.");
+                if(project.LastSessionId is Guid id&&SummaryOf(id) is {} session&&!SameProject(session.ListedUnder,project.Workspace))throw new InvalidDataException("A saved project refers to another project's session.");
             }
             if(projectState.SelectedProjectId.HasValue && SelectedProject == null)throw new InvalidDataException("The saved selected project is not registered.");
         }
         // Migration is derived from journals, without rewriting or relocating
         // them. Missing/offline folders remain visible and recoverable.
         var removedFolders = projectState.RemovedProjects.Select(p => ProjectFolder(p.Workspace)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach(var session in Sessions.OrderByDescending(s=>s.Updated))
+        var rows=Summaries;
+        foreach(var session in rows)
         {
-            if(removedFolders.Contains(ProjectFolder(Home(session))) || ProjectFor(session)!=null)continue;
+            if(removedFolders.Contains(ProjectFolder(session.ListedUnder)) || ProjectForWorkspace(session.ListedUnder)!=null)continue;
             if(projectState.Projects.Count>=512)throw new InvalidDataException("The saved project list exceeds 512 folders.");
-            projectState.Projects.Add(new(){Workspace=ProjectFolder(Home(session)),LastSessionId=session.Id});changed=true;
+            projectState.Projects.Add(new(){Workspace=ProjectFolder(session.ListedUnder),LastSessionId=session.Id});changed=true;
         }
         foreach(var project in projectState.Projects)
         {
-            var last=LastSession(project.Id)?.Id;
+            var last=LastSummary(project.Id)?.Id;
             if(project.LastSessionId!=last){project.LastSessionId=last;changed=true;}
         }
         if(projectState.SelectedProjectId==null&&projectState.Projects.Count>0)
         {
-            var project=Sessions.OrderByDescending(s=>s.Updated).Select(ProjectFor).FirstOrDefault(p=>p!=null)??projectState.Projects[0];
+            var project=rows.Select(s=>ProjectForWorkspace(s.ListedUnder)).FirstOrDefault(p=>p!=null)??projectState.Projects[0];
             projectState.SelectedProjectId=project.Id;project.Expanded=true;changed=true;
         }
         if(changed)SaveProjects();

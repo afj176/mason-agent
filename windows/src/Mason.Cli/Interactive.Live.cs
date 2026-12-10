@@ -8,6 +8,9 @@ using Mason.Code;
 /// </summary>
 internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Action<CodeActivity>? details = null)
 {
+    /// <summary>A command's nonzero exit code, or null: for a call that could not run, or anything but a command.</summary>
+    internal static int? NonzeroExit(CodeActivity a) =>
+        a.Tool is "run_command" or "run_shell" or "run_workflow" && a.State is "Completed" or "Failed" && (a.ExitCode ?? CodeScenes.Command(a).ExitCode) is { } code && code != 0 ? code : null;
     readonly Dictionary<int, int> printed = [];
     readonly HashSet<int> closed = [];
     readonly List<string> texts = [];
@@ -55,12 +58,28 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
                     texts.Add(text); closed.Add(item.Id); break;
                 default:
                     if (!done) return;
-                    var mark = item.Failed ? Term.Paint(Term.Red, "✗") : Term.Paint(Term.Green, "✓");
-                    Term.Line("  " + mark + " " + Term.Clip(item.Label, Math.Max(20, Term.Width - 6)));
-                    if (item.Activity is { } id && activity?.Invoke(id) is { } found) details?.Invoke(found);
+                    var found = item.Activity is { } id ? activity?.Invoke(id) : null;
+                    // A command that ran and exited nonzero is a result, "Exit N"; ✗ is for calls that could not run (harness-speed §6).
+                    var exit = found == null ? null : NonzeroExit(found);
+                    var mark = exit != null ? Term.Paint(Term.Yellow, "•") : item.Failed ? Term.Paint(Term.Red, "✗") : Term.Paint(Term.Green, "✓");
+                    string exitNote = exit is { } code ? "  Exit " + code : "";
+                    Term.Line("  " + mark + " " + Term.Clip(item.Label, Math.Max(20, Term.Width - 6 - exitNote.Length)) + Term.Paint(Term.Dim, exitNote));
+                    if (found != null) details?.Invoke(found);
+                    // harness-parity §10: update_plan's list is printed whole each time it changes.
+                    if (found is { Tool: CodePlanStep.Tool, State: "Completed" }) PrintPlan(found.Result);
                     closed.Add(item.Id); break;
             }
         }
+    }
+    /// <summary>The plan's step in progress, for the status line.</summary>
+    string? planStep;
+    void PrintPlan(string result)
+    {
+        var lines = result.Replace("\r\n", "\n").Split('\n').Where(l => l.Length > 4 && l[0] == '[' && l[2] == ']').ToArray();
+        if (lines.Length == 0) return;
+        planStep = lines.FirstOrDefault(l => l.StartsWith("[~] ", StringComparison.Ordinal))?[4..];
+        Term.Line("  " + Term.Paint(Term.Bold, "Plan"));
+        foreach (var line in lines) Term.Line(line.StartsWith("[~] ", StringComparison.Ordinal) ? "  " + line : Term.Paint(Term.Dim, "  " + line));
     }
     /// <summary>The one status line: the phase (Getting ready, Thinking, Writing, Working, Checking) with a spinner and its time at a fixed width; the rows carry their own words.</summary>
     public string Status(IReadOnlyList<CodeLiveView> items, string idle)
@@ -76,6 +95,7 @@ internal sealed class LivePrinter(Func<Guid, CodeActivity?>? activity = null, Ac
             CodeLiveKind.Check => "Checking",
             _ => "Working"
         };
+        if (planStep != null) words += " · " + planStep;
         return $"  {Term.Spinner} {Term.Clock(open.Seconds)}  {words}";
     }
 }

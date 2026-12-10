@@ -406,14 +406,46 @@ public enum Keeping {
         guard FileManager.default.fileExists(atPath: workspace.root.appendingPathComponent(".git").path) else {
             throw MasonError("Not committed: this project is not a Git repository.")
         }
-        var subject = message.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        if subject.count > 72 { subject = String(subject.prefix(71)) + "…" }
+        var subject = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if subject.isEmpty { subject = "Mason run" }
-        _ = try await Experiments.git(workspace, ["add", "--all", "--"] + paths, identity: false)
-        let staged = try await Experiments.git(workspace, ["diff", "--cached", "--name-only", "--"] + paths, identity: false)
+        // Only these paths, with the user's own git settings: hooks, identity and signing (agent-loop.md §10).
+        _ = try await Experiments.git(workspace, ["add", "--all", "--"] + paths, userSettings: true)
+        let staged = try await Experiments.git(workspace, ["diff", "--cached", "--name-only", "--"] + paths, userSettings: true)
         guard !staged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        _ = try await Experiments.git(workspace, ["commit", "-m", subject, "--"] + paths, identity: false)
-        let head = try await Experiments.git(workspace, ["rev-parse", "--short", "HEAD"], identity: false).trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try await Experiments.git(workspace, ["commit", "-m", subject, "--"] + paths, userSettings: true)
+        let head = try await Experiments.git(workspace, ["rev-parse", "--short", "HEAD"], userSettings: true).trimmingCharacters(in: .whitespacesAndNewlines)
         return "Committed \(paths.count) \(paths.count == 1 ? "file" : "files") as \(head)."
+    }
+
+    /// A short commit message from the run's own answer and file list (agent-loop.md §10): the answer's first sentence
+    /// as the subject (the request when there is no answer), then the files.
+    public static func commitMessage(answer: String?, request: String, paths: [String]) -> String {
+        let source = (answer?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? request
+        var subject = source.components(separatedBy: "\n").first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
+        subject = subject.replacingOccurrences(of: #"^[#>*\-\s]+"#, with: "", options: .regularExpression).replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        if let end = subject.range(of: #"[.!?](\s|$)"#, options: .regularExpression) { subject = String(subject[..<end.lowerBound]) }
+        subject = subject.trimmingCharacters(in: .whitespaces)
+        if subject.count > 72 { subject = String(subject.prefix(71)).trimmingCharacters(in: .whitespaces) + "…" }
+        if subject.isEmpty { subject = "Mason run" }
+        let listed = paths.sorted().prefix(20).map { "- " + $0 }.joined(separator: "\n") + (paths.count > 20 ? "\n- and \(paths.count - 20) more" : "")
+        return subject + "\n\n" + listed
+    }
+
+    /// The paths a run changed whose content is still what the run left: a file the user edited meanwhile is not
+    /// committed (agent-loop.md §10). Files a command changed are included.
+    public static func stillAsRunLeft(_ turn: Turn, workspace: Workspace) -> (paths: [String], skipped: [String]) {
+        var last: [String: FileChange] = [:]
+        for change in turn.changes { last[change.path] = change }
+        var paths: [String] = [], skipped: [String] = []
+        for (path, change) in last.sorted(by: { $0.key < $1.key }) {
+            let file = workspace.root.appendingPathComponent(path)
+            let data = FileManager.default.contents(atPath: file.path)
+            let same: Bool
+            if change.afterMissing == true { same = data == nil }
+            else if let blob = change.afterBlob { same = data.map { StoredSnapshots.hash($0) == blob } ?? false }
+            else { same = data.map { String(decoding: $0, as: UTF8.self) == change.after } ?? false }
+            if same { paths.append(path) } else { skipped.append(path) }
+        }
+        return (paths, skipped)
     }
 }

@@ -158,6 +158,8 @@ Tone placement_tone(Placement placement) {
 }
 
 int room_for(double weight_bytes, double usable, int cap, const MemoryProfile* profile) {
+    // Without the model's context-memory profile the room is a guess: it stays within 32K; 128K only when known.
+    if (!profile || !profile->estimated()) cap = std::min(cap, 32768);
     int room = 0;
     for (int tokens : {16384, 32768, 65536, 131072}) {
         if (tokens > cap && tokens != 16384) break;
@@ -179,7 +181,8 @@ std::string fit_sentence(double weight_bytes, const Machine& machine) {
 
 std::vector<FitRow> fit_rows(const MemoryProfile& profile, double weight_bytes, const Machine& machine) {
     std::vector<int> sizes = {8192, 32768, 131072};
-    const int cap = profile.context_declared ? profile.max_context : 131072;
+    // Context memory unknown: the 32K cap. 128K only when the profile says what context costs.
+    const int cap = !profile.estimated() ? std::min(profile.context_declared ? profile.max_context : 32768, 32768) : profile.context_declared ? profile.max_context : 131072;
     if (cap < 131072) {
         sizes.pop_back();
         if (cap > 32768) sizes.push_back(cap);

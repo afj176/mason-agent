@@ -9,6 +9,8 @@ public sealed record AiToolCall(string Id, string Name, string Arguments);
 public sealed record AiMessage(string Role, string Content)
 {
     [System.Text.Json.Serialization.JsonIgnore] public string? Jpeg {get;init;}
+    /// <summary>Pictures as data URLs (data:image/png;base64,…), sent as image_url parts after the text.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<string>? Images {get;init;}
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<AiToolCall>? ToolCalls { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -20,6 +22,9 @@ public sealed record AiChatResult(string FinishReason, int Characters, string? O
 {
     /// <summary>The tool call was recovered from text the model wrote instead of its native tool format.</summary>
     public bool RecoveredToolCall { get; init; }
+    /// <summary>The model wrote what looked like a tool call as text and it could not be read: the reason, which goes back
+    /// to the model (harness-parity §3).</summary>
+    public string? UnreadableToolCall { get; init; }
     public IReadOnlyList<AiToolCall> ToolCalls { get; init; } = [];
     public string PerformanceSummary => (GenerationTokensPerSecond is double speed ? $"{speed:0.0} tok/s generation" : CompletionTokens is int tokens && RequestSeconds is > 0 ? $"{tokens / RequestSeconds.Value:0.0} tok/s request average" : "Speed unavailable") +
         (TimeToFirstTokenSeconds is double first ? $" · first token {first:0.00}s" : "") +
@@ -40,6 +45,9 @@ public sealed class ChatNoFinalAnswerException() : IOException(ChatCompletionFee
 /// <summary>One request contract shared by native Chat and the other chat callers. Null sampling values use server defaults.</summary>
 public sealed class ChatGenerationOptions
 {
+    /// <summary>What the request is for ("mason:step", "mason:digest", "mason:plan"), sent as the X-Mason-Purpose header
+    /// so server logs and the prompt cache can be read per purpose (harness-speed §9). Not part of the prompt.</summary>
+    public string? Purpose { get; set; }
     public string Reasoning { get; set; } = "default";
     public double? Temperature { get; set; }
     public double? TopP { get; set; }
@@ -57,6 +65,9 @@ public sealed class ChatGenerationOptions
     /// <summary>"none" makes a model answer without calling a tool; null leaves the choice to the model.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ToolChoice { get; set; }
+    /// <summary>Lets the model return several tool calls in one response (the coding agent runs them in order).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool ParallelToolCalls { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public JsonElement? ResponseSchema { get; set; }
     public bool ParseReasoning { get; set; } = true;
@@ -84,7 +95,7 @@ public sealed class ChatGenerationOptions
     {
         Validate();
         if (ResponseSchema.HasValue && !llama) throw new ArgumentException("Schema-constrained output requires a verified llama.cpp connection.");
-        if(ToolDefinitions.HasValue&&(!llama||restrictedTextAdapter))throw new ArgumentException("Native coding tools require a verified llama.cpp connection.");
+        if(ToolDefinitions.HasValue&&restrictedTextAdapter)throw new ArgumentException("Native coding tools are not available through the Transformers text adapter.");
         if(!ToolDefinitions.HasValue&&messages.Any(m=>m.Role=="tool"||m.ToolCalls is { Count:>0 }))throw new ArgumentException("Native tool history requires explicit tool definitions; ordinary Chat cannot enable tool calling through its history.");
         if (maxTokens < 1) throw new ArgumentException("Maximum output tokens must be a positive whole number.");
         if(restrictedTextAdapter&&(TopP.HasValue||TopK.HasValue||MinP.HasValue||TypicalP.HasValue||RepeatPenalty.HasValue||PresencePenalty.HasValue||FrequencyPenalty.HasValue||Seed.HasValue||Stop.Length>0||JsonOutput))
@@ -98,12 +109,14 @@ public sealed class ChatGenerationOptions
         {
             var message=new Dictionary<string,object?> { ["role"]=m.Role,["content"]=m.Content };
             if(m.Jpeg!=null)message["content"]=new object[]{new{type="text",text=m.Content},new{type="image_url",image_url=new{url="data:image/jpeg;base64,"+m.Jpeg}}};
+            // Pictures the coding run attached (read_file of an image, harness-parity §13), as data URLs.
+            else if(m.Images is {Count:>0} images)message["content"]=new object[]{new{type="text",text=m.Content}}.Concat(images.Select(url=>(object)new{type="image_url",image_url=new{url}})).ToArray();
             if(m.ReasoningContent!=null)message["reasoning_content"]=m.ReasoningContent;
             if(m.ToolCallId!=null)message["tool_call_id"]=m.ToolCallId;
             if(m.ToolCalls is { Count:>0 })message["tool_calls"]=m.ToolCalls.Select(t=>new { id=t.Id,type="function",function=new { name=t.Name,arguments=t.Arguments } }).ToArray();
             return message;
         }).ToArray();
-        if(ToolDefinitions.HasValue){body["tools"]=ToolDefinitions.Value;body["tool_choice"]=ToolChoice??"auto";body["parallel_tool_calls"]=false;}
+        if(ToolDefinitions.HasValue){body["tools"]=ToolDefinitions.Value;body["tool_choice"]=ToolChoice??"auto";body["parallel_tool_calls"]=ParallelToolCalls;}
         void Put(string key, object? value) { if (value != null) body[key] = value; }
         Put("temperature", Temperature); Put("top_p", TopP); Put("top_k", TopK); Put("min_p", MinP); Put("typical_p", TypicalP);
         Put("repeat_penalty", RepeatPenalty); Put("presence_penalty", PresencePenalty); Put("frequency_penalty", FrequencyPenalty); Put("seed", Seed);
@@ -174,8 +187,12 @@ public sealed record ChatCompletionFeedback(string State, string Detail)
 
 public sealed record ChatServerInfo(bool Llama, bool IdentityVerified, int? Context, int? ModelCapacity, bool Reasoning, string Detail, bool RestrictedTextAdapter = false, bool ManagedTokenCount = false, int? DecoderContext = null)
 {
-    public bool FlintTools { get; init; }
+    /// <summary>The server declares native tool calls (/props chat_template_caps.supports_tool_calls), so the coding agent
+    /// sends OpenAI tools and reads tool_calls. Decided from the declaration only, never from a model or template name.</summary>
+    public bool NativeTools { get; init; }
     public bool Vision {get;init;}
+    /// <summary>The markers the model's chat template writes around a tool call, read from the template itself (harness-parity §3).</summary>
+    public IReadOnlyList<CallMarkers> CallMarkers { get; init; } = [];
     public bool ExactContext => Llama || ManagedTokenCount;
 }
 public sealed record ChatTokenBudget(int Prompt, int Context, int Output, int? DecoderContext = null)
@@ -198,7 +215,7 @@ public sealed partial class LocalAiClient
     {
         if (messages.Count is < 1 or > 400 || messages.Any(x => x.Role is not ("system" or "user" or "assistant" or "tool") ||
             string.IsNullOrWhiteSpace(x.Content)&&!(x.Role=="assistant"&&x.ToolCalls is { Count:>0 }) ||
-            x.ToolCalls is { Count:>1 } || x.ToolCalls!=null&&x.Role!="assistant" ||
+            x.ToolCalls is { Count:>32 } || x.ToolCalls!=null&&x.Role!="assistant" ||
             x.ToolCalls?.Any(t=>string.IsNullOrWhiteSpace(t.Id)||t.Id.Length>128||string.IsNullOrWhiteSpace(t.Name)||t.Name.Length>64||t.Arguments.Length>100_000)==true ||
             x.Role=="tool"&&string.IsNullOrWhiteSpace(x.ToolCallId) || x.Role!="tool"&&x.ToolCallId!=null ||
             x.ReasoningContent!=null&&x.Role!="assistant") ||
@@ -231,8 +248,10 @@ public sealed partial class LocalAiClient
         HttpRequestMessage Request()
         {
             var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, new Uri(ValidateEndpoint(profile.Endpoint), path));
-            if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            var sent = Mason.Code.RemoteModelServers.KeyFor(request.RequestUri!, key); // §15: a key goes only to the host it was entered for
+            if (sent.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", sent);
             if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            if (path is "tokenize" or "apply-template") request.Headers.TryAddWithoutValidation("X-Mason-Purpose", "mason:measure");
             return request;
         }
         using var response = await SendWhileLoading(Request, ct).ConfigureAwait(false);
@@ -255,13 +274,14 @@ public sealed partial class LocalAiClient
         using var props = await ChatJson(profile, key, "props", null, deadline.Token).ConfigureAwait(false);
         if (props == null)
         {
+            var markers = await OllamaCallMarkers(profile, key, deadline.Token).ConfigureAwait(false);
             bool counter = textAdapter && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("chat_token_count", out var protocol) && protocol.ValueKind == JsonValueKind.String && protocol.GetString() == "v1";
             var decoder = Positive(meta, "n_ctx_output");
             if (counter && (Positive(meta, "n_ctx") == null || !meta.TryGetProperty("n_ctx_output", out var window) || window.ValueKind != JsonValueKind.Null && decoder == null))
                 throw new InvalidDataException("The Transformers server reported invalid context windows. Restart the model before sending.");
             return new(false, verified, Positive(meta, "n_ctx"), Positive(meta, "n_ctx_train"), false,
                 textAdapter ? "Transformers text adapter · temperature and output tokens; " + (counter ? "exact context counting and automatic compaction available." : "restart this managed model to enable exact context counting and automatic compaction.")
-                : "Server context/control discovery unavailable; standard chat options remain available.", textAdapter, counter, counter ? decoder : null);
+                : "Server context/control discovery unavailable; standard chat options remain available.", textAdapter, counter, counter ? decoder : null) { CallMarkers = markers, NativeTools = !textAdapter };
         }
         var root = props.RootElement;
         bool llama = root.TryGetProperty("build_info", out _) && root.TryGetProperty("chat_template", out var template);
@@ -270,7 +290,27 @@ public sealed partial class LocalAiClient
         var context = root.TryGetProperty("default_generation_settings", out var settings) ? Positive(settings, "n_ctx") : null;
         return new(llama, verified, context ?? Positive(meta, "n_ctx"), Positive(meta, "n_ctx_train"), reasoning, llama ? "llama.cpp · model identity checked; reasoning support detected from the chat template." : "Standard chat connection; llama.cpp controls unavailable.")
         { Vision=root.TryGetProperty("modalities",out var modalities) && modalities.ValueKind==JsonValueKind.Object && modalities.TryGetProperty("vision",out var vision) && vision.ValueKind==JsonValueKind.True,
-          FlintTools=llama&&text.Contains("macro flint_text",StringComparison.Ordinal)&&text.Contains("<arg_key>",StringComparison.Ordinal)&&text.Contains("tool_calls",StringComparison.Ordinal) };
+          // agent-loop.md §4: tools[] for every OpenAI-compatible server, unless it declares it has no tool calls.
+          NativeTools=!(root.TryGetProperty("chat_template_caps",out var caps)&&caps.ValueKind==JsonValueKind.Object&&caps.TryGetProperty("supports_tool_calls",out var toolCalls)&&toolCalls.ValueKind==JsonValueKind.False),
+          CallMarkers=ToolCallRecovery.Markers(TemplateOf(root)) };
+    }
+    /// <summary>The chat template from llama.cpp's /props, else the GGUF's tokenizer.chat_template at its model_path.</summary>
+    static string TemplateOf(JsonElement props)
+    {
+        if (props.TryGetProperty("chat_template", out var written) && written.ValueKind == JsonValueKind.String && written.GetString() is { Length: > 0 } template) return template;
+        return props.TryGetProperty("model_path", out var path) && path.ValueKind == JsonValueKind.String && path.GetString() is { Length: > 0 } file && File.Exists(file)
+            ? GgufHeader.TryRead(file, template: true)?.ChatTemplate ?? "" : "";
+    }
+    /// <summary>Ollama's chat template (/api/show) gives the call markers when the server has no /props (harness-parity §3).</summary>
+    async Task<IReadOnlyList<CallMarkers>> OllamaCallMarkers(AiEndpointProfile profile, string key, CancellationToken ct)
+    {
+        try
+        {
+            using var shown = await ChatJson(profile, key, "api/show", new { model = profile.Model, name = profile.Model }, ct).ConfigureAwait(false);
+            return shown?.RootElement is { ValueKind: JsonValueKind.Object } root && root.TryGetProperty("template", out var template) && template.ValueKind == JsonValueKind.String
+                ? ToolCallRecovery.Markers(template.GetString() ?? "") : [];
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or InvalidDataException) { return []; }
     }
     public async Task<ChatTokenBudget?> TokenBudget(AiEndpointProfile profile, string key, IReadOnlyList<AiMessage> messages, int output, ChatGenerationOptions options, ChatServerInfo server, CancellationToken ct)
     {
@@ -343,8 +383,10 @@ public sealed partial class LocalAiClient
         HttpRequestMessage Request()
         {
             var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "v1/chat/completions"));
-            if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            var sent = Mason.Code.RemoteModelServers.KeyFor(endpoint, key); // §15: a key goes only to the host it was entered for
+            if (sent.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", sent);
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            if (options.Purpose is { Length: > 0 } purpose) request.Headers.TryAddWithoutValidation("X-Mason-Purpose", purpose);
             return request;
         }
         var trace = TraceSink.Value;
@@ -358,7 +400,14 @@ public sealed partial class LocalAiClient
         try
         {
             using var response = await SendWhileLoading(Request, timeout.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."));
+            // agent-loop.md §4: a server that rejects tools[] says so in its error; the coding agent then uses its JSON format.
+            if (!response.IsSuccessStatusCode && options?.ToolDefinitions.HasValue == true && (int)response.StatusCode is 400 or 422 or 500 or 501)
+            {
+                string said; try { said = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false); } catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException) { said = ""; }
+                if (said.Contains("tool", StringComparison.OrdinalIgnoreCase)) throw new Mason.Code.CodeToolsRejectedException($"The server rejected native tools (HTTP {(int)response.StatusCode}).");
+            }
+            if (!response.IsSuccessStatusCode) throw new Mason.Code.CodeModelHttpException($"Local chat returned HTTP {(int)response.StatusCode}; " + ((int)response.StatusCode is 400 or 422 ? "the server rejected this request. Reduce the output-token limit or shorten the conversation/attachments to fit the model context, and check the server log." : "check the saved model, key and server configuration."),
+                response.StatusCode, response.Headers.RetryAfter is { } after ? after.Delta ?? (after.Date is { } when ? when - DateTimeOffset.UtcNow : null) : null);
             if (response.Content.Headers.ContentType?.MediaType != "text/event-stream")
                 throw new InvalidDataException("The endpoint did not return an event stream.");
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
@@ -370,13 +419,19 @@ public sealed partial class LocalAiClient
                 onText(part);
             }, timeout.Token, onReasoning,options.ToolDefinitions.HasValue,onToolArguments,onToolName,onToolArgumentsDelta).ConfigureAwait(false);
             // A model that wrote its call as text (wrong tags, a fenced block) still gets its action executed.
-            if(answer!=null && result.ToolCalls.Count==0 && ToolCallRecovery.TryParse(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value)) is {} recovered)
-                result=result with{FinishReason="tool_calls",ToolCalls=new[] { recovered },RecoveredToolCall=true};
+            if(answer!=null && result.ToolCalls.Count==0)
+            {
+                var (recovered,problem)=ToolCallRecovery.RecoverAll(answer.ToString(),ToolCallRecovery.Names(options.ToolDefinitions!.Value),server?.CallMarkers ?? []);
+                if(recovered.Count>0)result=result with{FinishReason="tool_calls",ToolCalls=options.ParallelToolCalls?recovered:recovered.Take(1).ToArray(),RecoveredToolCall=true};
+                else if(problem!=null)result=result with{UnreadableToolCall=problem};
+            }
             if(trace!=null)Record(JsonSerializer.Serialize(new{result.ObservedModel,result.FinishReason,result.ToolCalls,result.PromptTokens,result.CompletionTokens,elapsedMs=requestClock.ElapsedMilliseconds}));
             return result with { TimeToFirstTokenSeconds = result.TimeToFirstTokenSeconds + headersSeconds, RequestSeconds = requestClock.Elapsed.TotalSeconds };
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         { Record("Request timed out."); throw new TimeoutException($"Local chat exceeded its {options.TimeoutMinutes}-minute deadline. Partial output is incomplete."); }
+        catch (IOException e) when (e is not ChatNoFinalAnswerException and not Mason.Code.CodeModelStreamCutException && !cancellation.IsCancellationRequested)
+        { Record(e.Message); throw new Mason.Code.CodeModelStreamCutException("The model server's reply stopped before it ended: " + e.Message, e); }
         catch(Exception e) { Record(e.Message); throw; }
     }
 
@@ -388,7 +443,8 @@ public sealed partial class LocalAiClient
         var pending = new StringBuilder(); var data = new StringBuilder();
         int retained = 0, output = 0, thinking = 0; int? promptTokens = null, completionTokens = null; string? finish = null, observedModel = null;
         bool ended = false;
-        string toolId="",toolName="";var toolArguments=new StringBuilder();bool hasTool=false;
+        // Tool calls by stream index: several calls in one response run in order (harness-speed §2).
+        var calls=new List<(string Id,string Name,StringBuilder Arguments)>();bool hasTool=false;
         var streamClock = System.Diagnostics.Stopwatch.StartNew(); double? firstSeconds = null, generationRate = null;
         void Event()
         {
@@ -397,7 +453,7 @@ public sealed partial class LocalAiClient
             if (payload == "[DONE]")
             {
                 if (finish == null) throw new InvalidDataException("The stream ended without a completion result. Partial output is incomplete.");
-                if(hasTool&&(string.IsNullOrWhiteSpace(toolId)||toolId.Length>128||string.IsNullOrWhiteSpace(toolName)||toolName.Length>64||toolArguments.Length==0))throw new InvalidDataException("The streamed tool call was incomplete; no action is executable.");
+                if(hasTool&&calls.Any(c=>string.IsNullOrWhiteSpace(c.Id)||c.Id.Length>128||string.IsNullOrWhiteSpace(c.Name)||c.Name.Length>64||c.Arguments.Length==0))throw new InvalidDataException("The streamed tool call was incomplete; no action is executable.");
                 if(finish=="tool_calls"&&!hasTool)throw new InvalidDataException("The server finished a tool response without a tool call.");
                 if (finish == "stop" && output == 0 && thinking == 0&&!hasTool) throw new InvalidDataException("The model returned an empty response.");
                 // Other consumers also require an actual answer before accepting a natural stop as success.
@@ -435,17 +491,24 @@ public sealed partial class LocalAiClient
                 if (delta.TryGetProperty("tool_calls", out var tools) && tools.ValueKind != JsonValueKind.Null && tools.GetArrayLength() > 0)
                 {
                     if(!allowToolCalls)throw new InvalidDataException("This chat does not execute model tool calls.");
-                    if(tools.GetArrayLength()!=1||tools[0].GetProperty("index").GetInt32()!=0)throw new InvalidDataException("Parallel or indexed tool calls are not accepted by the sequential coding harness.");
-                    var tool=tools[0];hasTool=true;firstSeconds??=streamClock.Elapsed.TotalSeconds;
-                    if(tool.TryGetProperty("id",out var id)){var value=id.GetString()??"";if(toolId.Length>0&&value!=toolId)throw new InvalidDataException("The streamed tool identity changed.");toolId=value;}
-                    if(tool.TryGetProperty("type",out var type)&&type.GetString()!="function")throw new InvalidDataException("Unsupported native tool type.");
-                    if(tool.TryGetProperty("function",out var function))
+                    foreach(var tool in tools.EnumerateArray())
                     {
-                        if(function.TryGetProperty("name",out var name)){var value=name.GetString()??"";if(toolName.Length>0&&value!=toolName)throw new InvalidDataException("The streamed tool name changed.");bool first=toolName.Length==0&&value.Length>0;toolName=value;if(first)onToolName?.Invoke(value);}
-                        if(function.TryGetProperty("arguments",out var arguments)){var part=arguments.GetString()??"";toolArguments.Append(part);retained+=part.Length;if(part.Length>0)onToolArgumentsDelta?.Invoke(part);}
+                        int index=tool.TryGetProperty("index",out var at)&&at.ValueKind==JsonValueKind.Number?at.GetInt32():0;
+                        if(index<0||index>calls.Count||index>=32)throw new InvalidDataException("The server sent tool calls out of order.");
+                        if(index==calls.Count)calls.Add(("","",new StringBuilder()));
+                        var (toolId,toolName,toolArguments)=calls[index];hasTool=true;firstSeconds??=streamClock.Elapsed.TotalSeconds;
+                        if(tool.TryGetProperty("id",out var id)&&id.ValueKind==JsonValueKind.String){var value=id.GetString()??"";if(toolId.Length>0&&value.Length>0&&value!=toolId)throw new InvalidDataException("The streamed tool identity changed.");if(value.Length>0)toolId=value;}
+                        if(tool.TryGetProperty("type",out var type)&&type.ValueKind==JsonValueKind.String&&type.GetString()!="function")throw new InvalidDataException("Unsupported native tool type.");
+                        if(tool.TryGetProperty("function",out var function))
+                        {
+                            if(function.TryGetProperty("name",out var name)&&name.ValueKind==JsonValueKind.String){var value=name.GetString()??"";if(toolName.Length>0&&value.Length>0&&value!=toolName)throw new InvalidDataException("The streamed tool name changed.");bool first=toolName.Length==0&&value.Length>0;if(value.Length>0)toolName=value;if(first)onToolName?.Invoke(value);}
+                            if(function.TryGetProperty("arguments",out var arguments)&&arguments.ValueKind==JsonValueKind.String){var part=arguments.GetString()??"";toolArguments.Append(part);retained+=part.Length;if(part.Length>0)onToolArgumentsDelta?.Invoke(part);}
+                        }
+                        calls[index]=(toolId,toolName,toolArguments);
                     }
-                    if(toolArguments.Length>100_000||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
-                    onToolArguments?.Invoke(toolArguments.Length);
+                    var toolArgumentsLength=calls.Sum(c=>c.Arguments.Length);
+                    if(calls.Any(c=>c.Arguments.Length>100_000)||retained>ChatTextLimit)throw new InvalidDataException("Native tool arguments exceeded the resource bound.");
+                    onToolArguments?.Invoke(toolArgumentsLength);
                 }
                 if (delta.TryGetProperty("content", out var content) && content.ValueKind != JsonValueKind.Null)
                 {
@@ -465,7 +528,7 @@ public sealed partial class LocalAiClient
         while (!ended)
         {
             var read = await stream.ReadAsync(bytes, cancellation).ConfigureAwait(false);
-            if (read == 0) throw new InvalidDataException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
+            if (read == 0) throw new Mason.Code.CodeModelStreamCutException("The chat stream disconnected before its completion marker. Partial output is incomplete.");
             var decoded = decoder.GetChars(bytes.AsSpan(0, read), chars.AsSpan(), false);
             for (int i = 0; i < decoded; i++)
             {
@@ -482,6 +545,6 @@ public sealed partial class LocalAiClient
             }
         }
         return new(finish!, output, observedModel, thinking, promptTokens, completionTokens, generationRate, firstSeconds, streamClock.Elapsed.TotalSeconds)
-        { ToolCalls=hasTool?new AiToolCall[] { new(toolId,toolName,toolArguments.ToString()) }:Array.Empty<AiToolCall>() };
+        { ToolCalls=calls.Select(c=>new AiToolCall(c.Id,c.Name,c.Arguments.ToString())).ToArray() };
     }
 }

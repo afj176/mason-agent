@@ -123,7 +123,7 @@ public sealed partial class MainWindow
         var intro = Muted("Connectors use MCP. Mason runs them on this computer and asks you which of their tools it may call.", 14);
         intro.TextWrapping = TextWrapping.Wrap;
         var name = new TextBox { Header = "Name", PlaceholderText = "docs", MaxLength = 64 };
-        var kind = new Segmented("How it runs", new (string Label, string? Glyph)[] { ("Local program", "\uE756"), ("HTTP on this computer", "\uE774") }, 0);
+        var kind = new Segmented("How it runs", new (string Label, string? Glyph)[] { ("Local program", "\uE756"), ("HTTP or HTTPS", "\uE774") }, 0);
         var program = new TextBox { Header = "Program and arguments", PlaceholderText = "\"C:\\Tools\\docs-mcp.exe\" --stdio", MinWidth = 320 };
         var browse = Button("Browse…", async (_, _) =>
         {
@@ -136,13 +136,15 @@ public sealed partial class MainWindow
             catch (Exception e) { fail(e); }
         });
         browse.VerticalAlignment = VerticalAlignment.Bottom;
-        var address = new TextBox { Header = "Address", PlaceholderText = "http://127.0.0.1:8088/mcp" };
+        var address = new TextBox { Header = "Address", PlaceholderText = "http://127.0.0.1:8088/mcp or https://example.com/mcp" };
+        // docs/design/harness-parity.md §11: headers for an HTTPS server (an API key, say); each new host still asks first.
+        var headers = new TextBox { Header = "Headers (one per line, Name: value)", AcceptsReturn = true, MinHeight = 48 };
         var tools = new StackPanel { Spacing = 2 };
         var toolNote = Muted("Find its tools lists what the server offers. Choose the ones Mason may call.", 12);
         toolNote.TextWrapping = TextWrapping.Wrap;
         var chosen = new HashSet<string>(StringComparer.Ordinal);
         var programRow = Row(program, browse);
-        void Arrange() { programRow.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
+        void Arrange() { programRow.Visibility = kind.Selected == 0 ? Visibility.Visible : Visibility.Collapsed; address.Visibility = headers.Visibility = kind.Selected == 1 ? Visibility.Visible : Visibility.Collapsed; }
         kind.Changed += _ => Arrange(); Arrange();
         McpRegistration Draft()
         {
@@ -152,7 +154,7 @@ public sealed partial class MainWindow
                 if (words.Length == 0) throw new ArgumentException("Give the program's full path, then its arguments.");
                 return new(name.Text.Trim(), "", chosen.ToArray(), words[0], words[1..]);
             }
-            return new(name.Text.Trim(), address.Text.Trim(), chosen.ToArray());
+            return new(name.Text.Trim(), address.Text.Trim(), chosen.ToArray(), Headers: CodeMcpRegistry.ParseHeaders(headers.Text));
         }
         var find = IconButton("\uE721", "Find its tools", (_, _) => { });
         find.Click += async (_, _) =>
@@ -190,12 +192,12 @@ public sealed partial class MainWindow
                 if (all.Any(s => s.Name.Equals(server.Name, StringComparison.OrdinalIgnoreCase))) throw new ArgumentException("A connector named " + server.Name + " is already added.");
                 all.Add(server); CodeMcpRegistry.Save(Store.Root, all);
                 say("Added " + server.Name + (server.Tools.Length == 0 ? ". It has no tools Mason may call yet." : " with " + server.Tools.Length + " tool" + (server.Tools.Length == 1 ? "" : "s") + "."), InfoBarSeverity.Success);
-                name.Text = program.Text = address.Text = ""; tools.Children.Clear(); chosen.Clear();
+                name.Text = program.Text = address.Text = headers.Text = ""; tools.Children.Clear(); chosen.Clear();
                 toolNote.Text = "Find its tools lists what the server offers. Choose the ones Mason may call.";
             }
             catch (Exception e) { fail(e); }
         }, true);
-        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, address, find, toolNote, tools, add);
+        return Stack(intro, name, new TextBlock { Text = "How it runs", Style = Token("MasonBody") }, kind.View, programRow, address, headers, find, toolNote, tools, add);
     }
 
     static string Quote(string word) => word.Contains(' ') || word.Length == 0 ? "\"" + word + "\"" : word;

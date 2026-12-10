@@ -179,12 +179,24 @@ static class TestProofChecks
         const string newTests = oldTests + "\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n";
         File.WriteAllText(Path.Combine(project, "calc.py"), Calc("return sum(xs) - 1"));
         File.WriteAllText(Path.Combine(project, "test_calc.py"), oldTests);
+        // agent-loop.md §2: the "before" run happens in a temporary Git worktree, so the project is a Git repository.
+        foreach (var args in new[] { "init -q", "config user.name Check", "config user.email check@localhost", "config commit.gpgsign false", "add -A", "commit -qm start" })
+            await CodeCommand.Run(cmd, ["/d", "/s", "/c", "git " + args], project, default, null, null, TimeSpan.FromSeconds(60));
 
         // 1. The fix and a new test: the new test failed on the old code and passes now.
         var start = CodeSnapshots.Capture(settings, project);
         File.WriteAllText(Path.Combine(project, "calc.py"), Calc("return sum(xs)"));
         File.WriteAllText(Path.Combine(project, "test_calc.py"), newTests);
-        var proof = await CodeTestProof.Prove(new() { Root = project, SettingsRoot = settings, StartSnapshot = start.Id, Run = run }, CancellationToken.None);
+        var folders = new List<string>();
+        Func<string, string, TimeSpan, CancellationToken, Task<TestCommandResult>> watched = (line, folder, limit, ct) =>
+        {
+            folders.Add(folder);
+            check(File.ReadAllText(Path.Combine(project, "calc.py")) == Calc("return sum(xs)"), "the user's files keep the change while the tests run");
+            return run(line, folder, limit, ct);
+        };
+        var proof = await CodeTestProof.Prove(new() { Root = project, SettingsRoot = settings, StartSnapshot = start.Id, Run = watched }, CancellationToken.None);
+        check(folders.Count >= 2 && Path.GetFullPath(folders[0]) == Path.GetFullPath(project) && folders.Skip(1).Any(f => f.Contains(Path.Combine(".mason-sandbox", "test-proof-"), StringComparison.OrdinalIgnoreCase)),
+            "the before run happens in a temporary Git worktree, never in the user's files: " + string.Join(" | ", folders));
         check(proof != null && proof.Tests.Count == 1 && proof.Tests.Any(t => t.Id.EndsWith("test_total") && t.Verdict == TestVerdicts.Proven && t.Before == "failed") &&
               proof.Suites.Single().StillPassing == 1 && !proof.Blocking.Any(),
             "a fix with a new test is proven: the test failed on the original code and passes now: " +
@@ -266,6 +278,10 @@ static class TestProofChecks
         File.WriteAllText(Path.Combine(project, "calc.py"), "def total(xs):\n    return sum(xs) - 1\n");
         const string tests = "import unittest\nfrom calc import total\n\nclass CalcTest(unittest.TestCase):\n    def test_type(self):\n        self.assertIsInstance(total([1]), int)\n";
         File.WriteAllText(Path.Combine(project, "test_calc.py"), tests);
+        // agent-loop.md §2: the before run is in a temporary Git worktree, and Prove changes with tests is turned on below.
+        var git = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        foreach (var args in new[] { "init -q", "config user.name Check", "config user.email check@localhost", "config commit.gpgsign false", "add -A", "commit -qm start" })
+            await CodeCommand.Run(git, ["/d", "/s", "/c", "git " + args], project, default, null, null, TimeSpan.FromSeconds(60));
         using var store = new CodeStore(Path.Combine(area, "state"));
         static CodeAction Tool(string name, object arguments) => new("Fixture action.", name, JsonSerializer.SerializeToElement(arguments));
         static CodeAction Done() => new("Finished.", null, default);
@@ -278,7 +294,7 @@ static class TestProofChecks
         await new CodeEngine(store, new Steps([
             _ => Replace("calc.py", "def total(xs):\n    return sum(xs)\n"),
             _ => Replace("test_calc.py", tests + "\n    def test_total(self):\n        self.assertEqual(total([1, 2]), 3)\n"),
-            _ => Done()]), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(fixing, "Fix total so it adds the numbers, with a test.", default);
+            _ => Done()]), (_, _) => throw new Exception("Unexpected approval"), () => { }) { ProveChanges = true }.Run(fixing, "Fix total so it adds the numbers, with a test.", default);
         var request = fixing.Turns.First(t => t.Role == "user");
         var receipt = fixing.Activities.LastOrDefault(a => a.Tool == "test_proof");
         check(request.TestProof is { } p && p.Tests.Any(t => t.Id.EndsWith("test_total") && t.Verdict == TestVerdicts.Proven) && receipt?.State == "Completed",
@@ -289,8 +305,8 @@ static class TestProofChecks
         await new CodeEngine(store, new Steps([
             _ => Replace("calc.py", "def total(xs):\n    return sum(xs) * 2\n"),
             _ => Done(),
-            messages => { handback = messages[^1].Content; return Replace("calc.py", "def total(xs):\n    return sum(xs) + 0\n"); },
-            _ => Done()]), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(breaking, "Make total faster.", default);
+            messages => { handback = CodeProtocol.LastSaved(messages)!.Content; return Replace("calc.py", "def total(xs):\n    return sum(xs) + 0\n"); },
+            _ => Done()]), (_, _) => throw new Exception("Unexpected approval"), () => { }) { ProveChanges = true }.Run(breaking, "Make total faster.", default);
         var second = breaking.Turns.First(t => t.Role == "user");
         check(handback != null && handback.Contains("test_total") && handback.Contains("passed before your change and fails now") &&
               breaking.Caught.Any(c => c.Kind == CodeCaught.Regression) && second.TestProof is { } q && !q.Blocking.Any(),

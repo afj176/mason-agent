@@ -74,6 +74,9 @@ static class LanguageChecks
             using (var store = new CodeStore(Path.Combine(root, "state"), home))
             {
                 // Through the engine: the server is not sandboxed, so starting it is asked about once for the request.
+                // The checks run before each edit's result goes back here, so each result can be read on its own; the
+                // checks that run beside the model are in HarnessFollowChecks.
+                CodeEngine.ChecksAlongside = false;
                 var session = store.New(workspace); session.Permission = CodePermission.WorkspaceEdits;
                 var asked = new List<string>();
                 await new CodeEngine(store, new Actions(Action("create_file", new { path = "bad.c", content = bad }), Action("create_file", new { path = "good.c", content = good })), (approval, _) => { asked.Add(approval.Description); return Task.FromResult(true); }, () => { }).Run(session, "Write two C files in this disposable workspace.", default);
@@ -113,7 +116,7 @@ static class LanguageChecks
                 check(found.Contains("sum.c:3:12  error  use of undeclared identifier 'count'") && await CodeLanguageServers.Errors(scope, pulling, "sum.c", "int total() { return 1; }\n", sessions, default) == null, "a server that publishes nothing is asked for the file's diagnostics: " + found);
             }
         }
-        finally { Environment.SetEnvironmentVariable("MASON_LANGUAGE_SERVERS", null); }
+        finally { Environment.SetEnvironmentVariable("MASON_LANGUAGE_SERVERS", null); CodeEngine.ChecksAlongside = true; }
 
         // A real server, where one is installed: clangd.
         if (CodeLanguageServers.Server("c", home, workspace) is { Name: "clangd" } clangd)

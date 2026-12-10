@@ -786,16 +786,56 @@ void LanguageSession::stop() {
     thread_.join();
 }
 
+void LanguageSessions::forget_failures() {
+    std::lock_guard<std::mutex> guard(lock_);
+    failed_.clear();
+}
+
+std::shared_ptr<LanguageSessions> LanguageSessions::for_workspace(const std::string& root) {
+    static std::mutex lock;
+    static std::vector<std::pair<std::string, std::shared_ptr<LanguageSessions>>> kept;
+    std::lock_guard<std::mutex> guard(lock);
+    for (auto it = kept.begin(); it != kept.end(); ++it) {
+        if (it->first != root) continue;
+        auto found = it->second;
+        kept.erase(it);
+        kept.insert(kept.begin(), {root, found});
+        return found;
+    }
+    auto made = std::make_shared<LanguageSessions>();
+    kept.insert(kept.begin(), {root, made});
+    if (kept.size() > 4) kept.resize(4);  // an older project's servers stop when no request uses them
+    return made;
+}
+
 std::pair<std::shared_ptr<LanguageSession>, bool> LanguageSessions::session(const LanguageServer& server, const Workspace& workspace, bool sandboxed, const CancelToken& cancel) {
-    const std::string key = join(server.command, " ");
+    // A sandboxed server and one started with the user's account are different servers.
+    const std::string key = join(server.command, " ") + (sandboxed ? " |sandboxed" : " |own");
     {
-        std::lock_guard<std::mutex> guard(lock_);
+        std::unique_lock<std::mutex> guard(lock_);
+        // One start per server: a second asker waits for the first start, then uses (or hears why not) what it made.
+        while (starting_.count(key)) {
+            started_.wait_for(guard, std::chrono::milliseconds(100));
+            if (cancel && cancel->load()) throw Cancelled();
+        }
         if (const auto problem = failed_.find(key); problem != failed_.end()) throw Error(problem->second);
         if (const auto running = sessions_.find(key); running != sessions_.end()) {
             if (!running->second->ended()) return {running->second, false};
             sessions_.erase(running);
         }
+        starting_.insert(key);
     }
+    struct Started {
+        LanguageSessions& sessions;
+        const std::string& key;
+        ~Started() {
+            {
+                std::lock_guard<std::mutex> guard(sessions.lock_);
+                sessions.starting_.erase(key);
+            }
+            sessions.started_.notify_all();
+        }
+    } started{*this, key};
     auto made = std::make_shared<LanguageSession>(server);
     try {
         made->start(workspace, sandboxed, cancel);

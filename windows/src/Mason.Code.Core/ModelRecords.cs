@@ -90,7 +90,7 @@ public sealed record ModelRunDelta
 public static class ModelRecords
 {
     public const string FileName = "model-records.json";
-    public const int AgentMinimumContext = 16384, SuggestedContext = 32768;
+    public const int AgentMinimumContext = 16384, SuggestedContext = 131072;
     static readonly JsonSerializerOptions Options = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, DictionaryKeyPolicy = null, WriteIndented = true };
     static readonly object Gate = new();
 
@@ -178,13 +178,13 @@ public static class ModelRecords
     public static string? Family(string tool) => tool switch
     {
         "list_files" or "read_file" or "read_lines" or "open_file" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "poll_job" or "terminal_status" => "read",
-        "search_text" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" => "search",
-        "create_file" or "create_directory" or "edit_file" or "apply_edits" or "replace_file" => "edit",
+        "search_text" or "search_files" or "search_next" or "navigate_code" or "semantic_search" or "repository_map" or "inspect_symbol" => "search",
+        "create_file" or "write_file" or "create_directory" or "edit_file" or "apply_edits" or "apply_patch" or "replace_file" => "edit",
         "run_command" or "run_shell" or "run_workflow" or "start_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_stop" => "command",
         "open_preview" or "verify_acceptance" or "check_page" => "page",
         "computer_use" or "desktop_observe" or "desktop_visual" or "desktop_act" => "desktop",
         "web_fetch" or "web_search" or "read_documentation" => "web",
-        "ask_user" or "request_access" or "suggest_note" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
+        "ask_user" or "request_access" or "suggest_note" or "update_plan" or "delegate_readonly" or "delegate_task" or "mcp_tools" or "mcp_call" or "enable_tools" or "finish" => "other",
         _ => null
     };
 
@@ -194,7 +194,7 @@ public static class ModelRecords
         CodeRunEnding.Done => "completed",
         CodeRunEnding.Unverified => "needsVerification",
         // A loop or stuck model was stopped by Mason with its work kept: stopped, not a failure of the run.
-        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
+        CodeRunEnding.Stopped or CodeRunEnding.StepLimit or CodeRunEnding.TimeLimit or CodeRunEnding.ModelDropped or CodeRunEnding.Question or CodeRunEnding.ModelLoop or CodeRunEnding.ModelStuck => "stopped",
         _ => "failed"
     };
 
@@ -391,7 +391,7 @@ public static class ModelRecords
     public static string RecordTitle(ModelRecord? record) => record is { Jobs.Coding.Runs: > 0 and var n } ? $"Track record here · from your last {n} {(n == 1 ? "run" : "runs")}" : "Track record here";
 }
 
-/// <summary>B5: which context size to suggest and what to say under each size. Agent minimum 16K; 32K suggested when
+/// <summary>B5: which context size to suggest and what to say under each size. Agent minimum 16K; 128K (harness-speed §4) suggested when
 /// it fits, else the largest size of at least 16K that fits. A size the model already ran at shows what happened there.</summary>
 public static class ContextAdvice
 {

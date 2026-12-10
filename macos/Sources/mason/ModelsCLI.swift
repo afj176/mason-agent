@@ -19,7 +19,8 @@ extension CLI {
         let key = file.map { ModelRecords.key(file: $0.path) } ?? ModelRecords.key(endpoint: endpoint)
         let record = ModelRecords.record(key, home: home)
         Term.line(Term.paint(Term.green, "  ● ") + Term.paint(Term.dim, ModelsWords.stateLine(answered: nil)))
-        Term.line("  " + Term.paint(Term.bold, name) + Term.paint(Term.dim, file.map { "  " + [$0.quantization, $0.repository.map { String($0.split(separator: "/").first ?? "") } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "  " + hostAndPort(endpoint.url)))
+        Term.line("  " + Term.paint(Term.bold, name) + Term.paint(Term.dim, file.map { "  " + [ModelPrecision.label($0), $0.repository.map { String($0.split(separator: "/").first ?? "") } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "  " + hostAndPort(endpoint.url)))
+        if let warning = file.flatMap({ ModelPrecision.of($0)?.warning }) { Term.line("  " + Term.paint(Term.yellow, warning)) }
         if let file, let running = server {
             let profile = ModelMemory.read(file)
             let total = MemoryFit.budgetBytes

@@ -411,7 +411,7 @@ std::string ModelsPage::queue_state(const std::string& key) const {
 void ModelsPage::check_python() {
     if (python_checking_) return;
     python_checking_ = true;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive] {
         std::string state;
         const std::string python = transformers::python();
@@ -443,7 +443,7 @@ void ModelsPage::probe_servers() {
     for (const RunningServer& server : controller_.servers) {
         if (std::find(addresses.begin(), addresses.end(), server.endpoint.url) == addresses.end()) addresses.push_back(server.endpoint.url);
     }
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive, addresses] {
         std::map<std::string, double> answered;
         for (const std::string& address : addresses) {

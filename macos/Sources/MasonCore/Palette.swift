@@ -31,6 +31,7 @@ public enum Palette {
         ("/roles", "A reviewer model, a visual model, and a trace of model calls"),
         ("/policy", "This project's limits on tools, workflows and hooks"),
         ("/network", "Whether sandboxed commands may ask for a host"),
+        ("/sandbox", "Folders this project's commands may write, hidden paths, local servers"),
         ("/bundle", "Skills and documentation installed for every project"),
         ("/schedule", "Requests that run on a schedule"),
         ("/agent", "Use one of your agents for this session"),

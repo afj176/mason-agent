@@ -8,7 +8,8 @@ namespace Mason.Code;
 
 /// <summary>
 /// Compatibility for owned x64 LPAC children. The permanent Windows token is the security boundary.
-/// No filesystem operation is brokered. Only fixed KsecDD and Null devices are delegated, with bounded rights;
+/// No filesystem operation is brokered. Only fixed KsecDD and Null devices, and the workspace drive's root
+/// for volume metadata (SYNCHRONIZE | FILE_READ_ATTRIBUTES, see CodeVolumeRoot), are delegated, with bounded rights;
 /// MSYS object directories are redirected into this command's private AppContainer namespace.
 /// Hardware breakpoints do not replace DLL files, patch executable code or disable mitigations.
 /// </summary>
@@ -20,9 +21,14 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
     readonly IntPtr job;
     readonly SafeFileHandle crypto;
     readonly SafeFileHandle nullDevice; // Owned by the command launch, never supplied by the agent.
+    readonly SafeFileHandle? volumeRoot; // The workspace drive's root, metadata rights only.
+    readonly string? volumeRootName;
     readonly Dictionary<uint,Target> targets=[];
     readonly Dictionary<string,string> privatePipes=new(StringComparer.OrdinalIgnoreCase);
     readonly CodePrivatePipeBudget pipeBudget=new();
+    static int refusedDeletes;
+    /// <summary>Delete opens refused outside the writable areas by every broker in this process (checks read it).</summary>
+    internal static int RefusedDeletes=>Volatile.Read(ref refusedDeletes);
     int sectionRequests;
     long sectionBytes;
     readonly List<string> diagnostics=[];
@@ -66,6 +72,13 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
         this.nullDevice=nullDevice;
         crypto=CreateFile(@"\\?\GLOBALROOT\Device\KsecDD",0x100003,7,IntPtr.Zero,3,0,IntPtr.Zero);
         if(crypto.IsInvalid)throw new Win32Exception(Marshal.GetLastWin32Error(),"Cannot acquire the fixed cryptography device for isolated runtimes.");
+        volumeRootName=CodeVolumeRoot.NativeName(sandbox.Root);
+        if(volumeRootName!=null)
+        {
+            // FILE_FLAG_BACKUP_SEMANTICS opens the directory; without the backup privilege requested it grants nothing extra.
+            volumeRoot=CreateFile(@"\\?\"+volumeRootName[4..],CodeVolumeRoot.Rights,7,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
+            if(volumeRoot.IsInvalid){volumeRoot.Dispose();volumeRoot=null;volumeRootName=null;}
+        }
         eventData=Marshal.AllocHGlobal(176);
     }
     public (uint Exit,bool Truncated) Pump(uint root,string log,CancellationToken cancellation)
@@ -325,6 +338,9 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
             int length=BitConverter.ToUInt16(unicode,0);if(length>8192||(length&1)!=0)return;
             var nameBytes=TryRead(target.Handle,(IntPtr)BitConverter.ToInt64(unicode,8),length);if(nameBytes==null)return;
             var name=Encoding.Unicode.GetString(nameBytes);uint access=(uint)Marshal.ReadInt64(context,136); // RDX
+            if(fileOpen&&RefuseOutsideDelete(target,context,function,attributes,name,access)){Return(target,context,function,unchecked((int)0xc0000022));Interlocked.Increment(ref refusedDeletes);Note("Refused a delete open outside the writable areas: "+name);return;}
+            // sandbox.md §2: a create inside the writable areas inherits the folder's grants (CodeRuntimeInheritance).
+            if(fileOpen)InheritInsideWritable(target,context,function,attributes,name);
             if(NativeAnonymousPipes&&TryAnonymous(target,context,attributes,name,access,function,fileOpen))return;
             if(function==0&&target.SectionHook)
             {
@@ -342,6 +358,14 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
                 SafeWrite(target,Marshal.ReadIntPtr(context,128),BitConverter.GetBytes((long)delegated));
                 var io=new byte[16];BitConverter.GetBytes(1L).CopyTo(io,8);SafeWrite(target,Marshal.ReadIntPtr(context,192),io);
                 Return(target,context,function);Note("Delegated fixed Null device rights="+nullAccess.ToString("x"));
+            }
+            else if(fileOpen&&volumeRoot!=null&&BitConverter.ToInt64(attributes,8)==0&&CodeVolumeRoot.Access(name,access,volumeRootName) is uint rootAccess)
+            {
+                bool inherit=(BitConverter.ToUInt32(attributes,24)&2)!=0;
+                var delegated=Duplicate(volumeRoot.DangerousGetHandle(),target.Handle,rootAccess,inherit);
+                SafeWrite(target,Marshal.ReadIntPtr(context,128),BitConverter.GetBytes((long)delegated));
+                var io=new byte[16];BitConverter.GetBytes(1L).CopyTo(io,8);SafeWrite(target,Marshal.ReadIntPtr(context,192),io);
+                Return(target,context,function);Note("Delegated workspace volume root rights="+rootAccess.ToString("x"));
             }
             else if(fileOpen&&BitConverter.ToInt64(attributes,8)==0&&name.Equals(@"\Device\KsecDD",StringComparison.OrdinalIgnoreCase)&&(access&~0x100003u)==0)
             {
@@ -392,7 +416,10 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
         int length=BitConverter.ToUInt16(unicode);if(length>8192||(length&1)!=0)return false;
         var bytes=TryRead(target.Handle,new IntPtr(BitConverter.ToInt64(unicode,8)),length);if(bytes==null)return false;
         string name=Encoding.Unicode.GetString(bytes);uint access=unchecked((uint)Marshal.ReadInt64(context,136));
-        return name.Length==0||name.Contains("pipe",StringComparison.OrdinalIgnoreCase)||name.StartsWith("msys-",StringComparison.OrdinalIgnoreCase)||name.StartsWith(@"uv\",StringComparison.OrdinalIgnoreCase)||name.Equals(@"\Device\KsecDD",StringComparison.OrdinalIgnoreCase)||CodeNullDevice.Access(name,access)!=null;
+        ObserveWrite(target,context,function,attributes,name,access);
+        if(DeleteIntent(target,context,function,access))return true;
+        if(BringsDescriptor(function,attributes))return true;
+        return name.Length==0||name.Contains("pipe",StringComparison.OrdinalIgnoreCase)||name.StartsWith("msys-",StringComparison.OrdinalIgnoreCase)||name.StartsWith(@"uv\",StringComparison.OrdinalIgnoreCase)||name.Equals(@"\Device\KsecDD",StringComparison.OrdinalIgnoreCase)||CodeNullDevice.Access(name,access)!=null||CodeVolumeRoot.Access(name,access,volumeRootName)!=null;
     }
     void PrivateSection(Target target,uint id,IntPtr context,byte[] attributes,string name,byte[] stack)
     {
@@ -455,7 +482,10 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
         var attributesPointer=Marshal.ReadIntPtr(context,184);bool inherit=false;
         if(attributesPointer!=IntPtr.Zero)
         {
-            var attributes=Read(target.Handle,attributesPointer,24);if(BitConverter.ToInt32(attributes)!=24)throw new InvalidDataException("Invalid anonymous pipe security attributes.");inherit=BitConverter.ToInt32(attributes,16)!=0;
+            // Like CreatePipe itself, read only bInheritHandle (offset 16 of the x64 SECURITY_ATTRIBUTES) and never trust
+            // nLength: programs pass 0, 12 (a 32-bit size) or larger values, and Windows accepts them all. The caller's
+            // own descriptor is never applied: the buffer always gets the private one below.
+            var attributes=TryRead(target.Handle,attributesPointer,24)??throw new InvalidDataException("Unreadable anonymous pipe security attributes.");inherit=BitConverter.ToInt32(attributes,16)!=0;
         }
         var logical="anonymous-"+Guid.NewGuid().ToString("N");var pipeName="Mason.Code."+Guid.NewGuid().ToString("N");var path=@"\\.\pipe\"+pipeName;
         // Only NEW local buffers. SECURITY_ANONYMOUS prevents the sandboxed server from impersonating the host.
@@ -687,7 +717,7 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
         }
         return IntPtr.Zero;
     }
-    public void Dispose(){CloseDeferredStops();CloseReturnedBirths();foreach(var target in targets.Values)target.BirthThread?.Dispose();CloseAnonymous(null);pipeRoot?.Dispose();crypto.Dispose();Marshal.FreeHGlobal(eventData);}
+    public void Dispose(){CloseDeferredStops();CloseReturnedBirths();foreach(var target in targets.Values)target.BirthThread?.Dispose();CloseAnonymous(null);pipeRoot?.Dispose();crypto.Dispose();volumeRoot?.Dispose();Marshal.FreeHGlobal(eventData);}
     [DllImport("ntdll.dll")]static extern int NtQueryObject(IntPtr handle,int information,IntPtr buffer,int size,out int needed);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool WaitForDebugEvent(IntPtr data,uint timeout);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool ContinueDebugEvent(uint process,uint thread,uint status);

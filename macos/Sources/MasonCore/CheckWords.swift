@@ -388,11 +388,6 @@ public enum CheckWords {
         return "\(count) \(count == 1 ? "check" : "checks") passed" + (why.isEmpty ? "" : " · " + why)
     }
 
-    /// An assistant message that only repeats what the checks card says ("6 feature checks passed. …").
-    public static func repeatsCard(_ answer: String) -> Bool {
-        Rx.first(#"^(Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*)$"#, in: answer, options: [.dotMatchesLineSeparators]) != nil
-    }
-
     static func unitNumber(_ text: String, _ units: [String]) -> Int { (units.firstIndex(of: text) ?? -1) + 1 }
     static func trimPath(_ path: String) -> String { String(path.drop { $0 == "." || $0 == "/" }) }
     static func same(_ a: String, _ b: String) -> Bool {

@@ -23,11 +23,11 @@ public static partial class CodeScenes
 
     public static CodeSceneKind KindOf(string tool) => tool switch
     {
-        "read_file" or "open_file" or "read_lines" or "list_files" or "search_text" or "search_next" or "semantic_search" or "repository_map"
+        "read_file" or "open_file" or "read_lines" or "list_files" or "search_text" or "search_files" or "search_next" or "semantic_search" or "repository_map"
             or "inspect_symbol" or "navigate_code" or "read_documentation" or "read_skill" or "git_status" or "mcp_read" or "mcp_resources" or "web_fetch" or "web_search"
             or "delegate_readonly" => CodeSceneKind.Read,
         "delegate_task" => CodeSceneKind.Helper,
-        "edit_file" or "apply_edits" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,
+        "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory" => CodeSceneKind.Edit,
         "run_command" or "run_shell" or "start_job" or "poll_job" or "stop_job" or "start_terminal" or "terminal_input" or "terminal_status"
             or "terminal_stop" or "run_workflow" or "verify_acceptance" or "test_proof" => CodeSceneKind.Command,
         "open_preview" or "browser_load" or "browser_text" or "browser_layout" or "browser_heading" or "browser_flow" or "browser_click" or "browser_canvas"
@@ -76,8 +76,8 @@ public static partial class CodeScenes
         {
             case CodeSceneKind.Read:
             {
-                int searches = items.Count(a => a.Tool is "search_text" or "search_next" or "semantic_search" or "list_files");
-                int reads = Distinct(items.Where(a => a.Tool is not ("search_text" or "search_next" or "semantic_search" or "list_files")));
+                int searches = items.Count(a => a.Tool is "search_text" or "search_files" or "search_next" or "semantic_search" or "list_files");
+                int reads = Distinct(items.Where(a => a.Tool is not ("search_text" or "search_files" or "search_next" or "semantic_search" or "list_files")));
                 var parts = new List<string>();
                 if (reads > 0) parts.Add("Read " + Plural(reads, "file", "files"));
                 if (searches > 0) parts.Add((parts.Count == 0 ? "Searched " : "searched ") + Plural(searches, "time", "times"));
@@ -109,14 +109,16 @@ public static partial class CodeScenes
     /// <summary>Reads a command call's result for its exit code, test counts and the lines that name failures.</summary>
     public static CodeCommandSummary Command(CodeActivity activity)
     {
-        int? exit = null; string output = activity.Result; bool truncated = false;
+        int? exit = activity.ExitCode; string output = activity.Result; bool truncated = false;
         try
         {
             using var json = JsonDocument.Parse(activity.Result);
             var root = json.RootElement;
             if (root.ValueKind == JsonValueKind.Object)
             {
-                if (root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
+                // A command that could not run keeps its runtime failure and shows no exit code.
+                if (root.TryGetProperty("Failure", out var failure) && failure.ValueKind == JsonValueKind.Object) exit = null;
+                else if (exit == null && root.TryGetProperty("ExitCode", out var code) && code.ValueKind == JsonValueKind.Number) exit = code.GetInt32();
                 if (root.TryGetProperty("Truncated", out var clipped) && clipped.ValueKind is JsonValueKind.True) truncated = true;
                 output = CodeActivityText.Result(activity);
             }

@@ -20,6 +20,21 @@ public sealed partial class CodeSandbox
         }
         if(!first||!second)throw new UnauthorizedAccessException(error);
     }
+    /// <summary>The token holds exactly these SIDs, each once: the registry-read and logging capabilities and any the
+    /// command added (§7 network, Local servers, ancestor folders).</summary>
+    static void VerifyExactSids(IntPtr data,IReadOnlyList<IntPtr> expected,string error)
+    {
+        int count=Marshal.ReadInt32(data);
+        if(count!=expected.Count)throw new UnauthorizedAccessException(error);
+        var seen=new bool[expected.Count];
+        for(int i=0;i<count;i++)
+        {
+            var sid=Marshal.ReadIntPtr(data,8+i*Marshal.SizeOf<SidAttributes>());
+            int match=-1;for(int j=0;j<expected.Count;j++)if(!seen[j]&&EqualSid(sid,expected[j])){match=j;break;}
+            if(match<0)throw new UnauthorizedAccessException(error);
+            seen[match]=true;
+        }
+    }
     void VerifyPermanentPolicy(IntPtr token)
     {
         void Query(int kind,Action<IntPtr,int> inspect)
@@ -33,7 +48,7 @@ public sealed partial class CodeSandbox
         bool Range(IntPtr memory,int bytes,IntPtr pointer,long length)=>length>=0&&(long)pointer>=(long)memory&&(long)pointer<=(long)memory+bytes&&length<=(long)memory+bytes-(long)pointer;
         Query(30,(memory,bytes)=>
         {
-            VerifySidSet(memory,registryReadSid,loggingSid,"Sandbox capabilities changed from the exact approved capability set.");
+            VerifyExactSids(memory,capabilitySids,"Sandbox capabilities changed from the exact approved capability set.");
         });
         Query(25,(memory,bytes)=>
         {
@@ -44,17 +59,13 @@ public sealed partial class CodeSandbox
             if(Marshal.ReadInt16(memory)!=1)throw new UnauthorizedAccessException("Unsupported sandbox security-attribute format.");
             uint count=unchecked((uint)Marshal.ReadInt32(memory,4));IntPtr table=Marshal.ReadIntPtr(memory,8);
             if(count>32||!Range(memory,bytes,table,count*40))throw new UnauthorizedAccessException("Invalid sandbox security-attribute bounds.");
-            bool lpac=false;
+            // A plain AppContainer: the LPAC attribute must not be there (it would take sockets away again).
             for(int i=0;i<count;i++)
             {
                 IntPtr entry=table+i*40;int length=unchecked((ushort)Marshal.ReadInt16(entry));var text=Marshal.ReadIntPtr(entry,8);
                 if((length&1)!=0||!Range(memory,bytes,text,length))throw new UnauthorizedAccessException("Invalid sandbox security-attribute name.");
-                if(Marshal.PtrToStringUni(text,length/2)!="WIN://NOALLAPPPKG")continue;
-                var values=Marshal.ReadIntPtr(entry,32);
-                if(lpac||Marshal.ReadInt16(entry,16)!=2||Marshal.ReadInt32(entry,24)!=1||!Range(memory,bytes,values,8)||Marshal.ReadInt64(values)==0||(Marshal.ReadInt32(entry,20)&0x10)!=0)throw new UnauthorizedAccessException("Sandbox LPAC policy is missing, disabled or malformed.");
-                lpac=true;
+                if(Marshal.PtrToStringUni(text,length/2)=="WIN://NOALLAPPPKG")throw new UnauthorizedAccessException("The command carries an unexpected LPAC policy.");
             }
-            if(!lpac)throw new UnauthorizedAccessException("The command did not preserve permanent LPAC policy.");
         });
     }
 }

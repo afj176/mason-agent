@@ -9,8 +9,10 @@ public sealed class RoleModels(CodeLocalModel implementer, CodeLocalModel review
     string profileRoot, Action<string>? progress = null, string? traceDirectory = null, bool inspectBrowserFrames = false,Func<CodeLocalModel,CancellationToken,Task>? prepare = null,int roleLimit=64,
     bool background = false, Action<bool>? waitingForGpu = null) :
     ICodeContextModel, ICodeAcceptancePlanner, ICodeCatalogPlanner, ICodeBrowserOperator, ICodeChangeReviewer, IReviewPrediction,
-    ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer, ICodeVisualJudge
+    ICodeInvestigator, ICodeVisualVerifier, IProjectProbeReviewer, ICodeVisualJudge, ICodeImageReader
 {
+    /// <summary>harness-parity §13: read_file returns a picture when the coding model's server declares image input.</summary>
+    public Task<bool> ReadsImages(CancellationToken ct) => implementer.CanSeeImages(ct);
     /// <summary>The judge for A8: the visual role model when one is set and its server reads images, otherwise the coding model when its server does.</summary>
     async Task<CodeLocalModel?> Judge(CancellationToken ct)
     {

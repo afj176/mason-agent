@@ -58,7 +58,9 @@ static BOOL current_context(HANDLE token,TOKEN_BUFFER *user,TOKEN_BUFFER *app,TO
     if(!GetTokenInformation(token,TokenAppContainerSid,app->bytes,sizeof(app->bytes),&bytes))return FALSE;
     if(!GetTokenInformation(token,TokenRestrictedSids,restricted->bytes,sizeof(restricted->bytes),&bytes))return FALSE;
     TOKEN_GROUPS *groups=(TOKEN_GROUPS*)restricted->bytes;
-    return groups->GroupCount==1&&IsValidSid(((TOKEN_USER*)user->bytes)->User.Sid)&&
+    /* Groups[0] is the project write SID: the broker verifies it is first. A fully restricted token adds broad readers
+       after it (Everyone, Users, ...), which never appear in the descriptors made here. */
+    return groups->GroupCount>=1&&groups->GroupCount<=16&&IsValidSid(((TOKEN_USER*)user->bytes)->User.Sid)&&
         IsValidSid(((TOKEN_APPCONTAINER_INFORMATION*)app->bytes)->TokenAppContainer)&&IsValidSid(groups->Groups[0].Sid);
 }
 

@@ -259,7 +259,9 @@ internal sealed partial class CodeRuntimeBroker
             if(returnedBirths.Count+targets.Values.Sum(t=>t.Creations.Count+(t.BirthThread!=null?1:0))>=64)throw new InvalidDataException("Outstanding native creation records exceeded the command bound.");
             IntPtr stack=Marshal.ReadIntPtr(context,152);var arguments=Read(target.Handle,stack+40,56);
             uint flags=BitConverter.ToUInt32(arguments,16),threadFlags=BitConverter.ToUInt32(arguments,24);
-            if((flags&~0x204u)!=0||(threadFlags&~1u)!=0)throw new InvalidDataException("Unsupported native creation flags; no process was launched.");
+            // 0x1 (break away from job) is left to the kernel: the command's job never allows breakaway
+            // (CodeCommand.SandboxLimitFlags), so the creation fails with access denied, as it does without the handoff.
+            if((flags&~0x205u)!=0||(threadFlags&~1u)!=0)throw new InvalidDataException($"Unsupported native creation flags (process 0x{flags:x}, thread 0x{threadFlags:x}); no process was launched.");
             IntPtr list=(IntPtr)BitConverter.ToInt64(arguments,48);if(list==IntPtr.Zero)throw new InvalidDataException("Missing bounded native creation attributes.");
             long bytes=BitConverter.ToInt64(Read(target.Handle,list,8));if(bytes<40||bytes>8+32*32||(bytes-8)%32!=0)throw new InvalidDataException("Invalid native creation attribute list.");
             var original=Read(target.Handle,list,(int)bytes);var attributes=original.ToArray();string? image=null;int imageOffset=-1;
@@ -271,8 +273,11 @@ internal sealed partial class CodeRuntimeBroker
                 ulong attribute=BitConverter.ToUInt64(original,offset),size=BitConverter.ToUInt64(original,offset+8);if(!seen.Add(attribute))throw new InvalidDataException("Duplicate native creation attribute.");
                 // Closed set. Parent/token/debug-port/job/child-policy and
                 // explicit memory reservations are intentionally unsupported.
-                if(attribute is not (0x20005 or 0x10003 or 0x10004 or 6 or 0x20008 or 0x2000a or 0x2000b or 0x20010 or 0x2001b or 0x6001a))throw new InvalidDataException("Unadmitted native creation attribute "+attribute.ToString("x"));
+                if(attribute is not (0x20005 or 0x10003 or 0x10004 or 6 or 0x20008 or 0x20009 or 0x2000a or 0x2000b or 0x20010 or 0x2001b or 0x6001a))throw new InvalidDataException("Unadmitted native creation attribute "+attribute.ToString("x"));
                 if(size is 0 or >8192)throw new InvalidDataException("Native attribute size exceeded its bound.");
+                // PsAttributeErrorMode: the child's hard-error mode (SetErrorMode), one ULONG. .NET Framework passes it when it
+                // starts a child whose output it captures (Windows PowerShell 5.1). Passed through unchanged.
+                if(attribute==0x20009&&size!=4)throw new InvalidDataException("Invalid native error mode.");
                 // Windows supplies TRUE here even for an ordinary x64 image.
                 // Preserve its original scalar boolean. Actual OS, host and
                 // child image architecture are independently required x64.

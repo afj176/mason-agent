@@ -167,7 +167,7 @@ Gtk::Widget* terminal_box(const Activity& call, bool full) {
     if (call.state == "running") ending = "Running…";
     else if (call.state == "denied") ending = "Declined";
     else if (call.state == "skipped") ending = "Skipped: the model asked for this exact call three times in a row";
-    else if (summary.exit_code) ending = *summary.exit_code == 0 ? "Finished · exit 0" : "Failed · exit " + std::to_string(*summary.exit_code);
+    else if (summary.exit_code) ending = *summary.exit_code == 0 ? "Finished · exit 0" : "Exit " + std::to_string(*summary.exit_code);  // a nonzero exit is a result, not a failure to run
     else ending = call.state == "failed" ? "Failed" : "Finished";
     if (summary.passed || summary.failed) ending += " · " + std::to_string(summary.passed.value_or(0)) + " passed" + (summary.failed && *summary.failed > 0 ? ", " + std::to_string(*summary.failed) + " failed" : "");
     box->append(*words(ending, "step-terminal-command"));
@@ -232,7 +232,7 @@ Gtk::Widget* MainWindow::steps_view(const Turn& turn, const std::vector<Activity
                     const scenes::CommandSummary summary = scenes::command(call);
                     const bool bad = scenes::command_failed(call);
                     failed = bad;
-                    detail = call.state == "running" ? "Running" : bad ? (summary.exit_code ? "Failed · exit " + std::to_string(*summary.exit_code) : "Failed") : "Finished";
+                    detail = call.state == "running" ? "Running" : bad ? (summary.exit_code ? "Exit " + std::to_string(*summary.exit_code) : "Failed") : "Finished";
                 } else {
                     size_t bad = 0;
                     for (size_t i = scene.first; i <= scene.last(); i++) bad += scenes::command_failed(activities[i]) ? 1 : 0;

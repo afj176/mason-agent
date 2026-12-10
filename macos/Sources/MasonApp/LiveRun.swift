@@ -70,8 +70,8 @@ extension AgentEvent {
     /// Events only the live tail shows. The others also change what the window knows: the calls, what Mason caught.
     var streamsOnly: Bool {
         switch self {
-        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished: return true
-        case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress: return false
+        case .text, .reasoning, .toolCallStarted, .toolArgs, .modelCallStarted, .activityOutput, .status, .check, .checkFinished, .plan: return true
+        case .activityStarted, .activityFinished, .followUp, .caught, .helper, .progress, .steered: return false
         }
     }
 }
@@ -90,8 +90,34 @@ struct LiveTurnView: View {
             ForEach(turn.items) { item in
                 LiveItemView(item: item).equatable()
             }
+            // update_plan's steps, live above the run line (harness-parity §10).
+            if live.active, !turn.plan.isEmpty { PlanStepsView(steps: turn.plan) }
             if showsLine, live.active { ActivityLine(started: turn.started, phrase: turn.status) }
         }
+    }
+}
+
+/// The model's plan: each step with its state, the one in progress in the ink colour.
+struct PlanStepsView: View {
+    let steps: [PlanStep]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: step.status == "completed" ? "checkmark.circle.fill" : step.status == "in_progress" ? "circle.dotted" : "circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(step.status == "pending" ? Brand.muted : Brand.ink)
+                    Text(step.step)
+                        .font(.system(size: 12))
+                        .foregroundStyle(step.status == "in_progress" ? Brand.ink : Brand.muted)
+                        .strikethrough(step.status == "completed", color: Brand.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Plan: " + steps.map { $0.step + ", " + $0.status.replacingOccurrences(of: "_", with: " ") }.joined(separator: "; "))
     }
 }
 

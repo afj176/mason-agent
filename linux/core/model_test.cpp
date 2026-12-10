@@ -81,6 +81,7 @@ models_view::TestRecord run(ChatModel& model, const std::string& key, const std:
     });
     const auto started = std::chrono::steady_clock::now();
     try {
+        const RequestPurpose purpose("test");  // X-Mason-Purpose: test
         agent.run(session, request, stop);
     } catch (const Cancelled&) {
         if (is_cancelled(cancel)) throw;

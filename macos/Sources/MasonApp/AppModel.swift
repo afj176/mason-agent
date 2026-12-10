@@ -4,6 +4,13 @@ import SwiftUI
 import MasonCore
 
 /// An approval the engine is waiting on, shown as a card above the composer.
+/// A question with named answers from the running request (the sandbox question, harness-speed.md §6).
+struct PendingChoice: Identifiable {
+    let id = UUID()
+    let request: ApprovalRequest
+    let answer: CheckedContinuation<Int?, Never>
+}
+
 struct PendingApproval: Identifiable {
     let id = UUID()
     let request: ApprovalRequest
@@ -75,6 +82,7 @@ final class AppModel: ObservableObject {
     /// What Mason caught during the running request, as it happens.
     @Published var liveCaught: [Caught] = []
     @Published var approval: PendingApproval?
+    @Published var choice: PendingChoice?
     @Published var notice: String?
     /// The latest error turned into words, so a notice that reports it shows the check-failed pose.
     private(set) var lastError: String?
@@ -94,6 +102,7 @@ final class AppModel: ObservableObject {
     }
     /// The observer that reloads chats when Mason becomes the active app.
     private var activeObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
     /// Whether the side panel (Changes, Preview, Files) is open beside the thread. Closed by default.
     @Published var showChanges = false
     /// The sidebar folded to its 52 point rail by the user. It also folds while the side panel is open.
@@ -200,10 +209,22 @@ final class AppModel: ObservableObject {
 
     init() {
         do {
-            let opened = try SessionStore()
+            // The index opens the window at once with the newest session; the rest are read off the main actor
+            // (harness-speed.md §9). Sessions changed meanwhile win over what the background read returns.
+            let opened = try SessionStore(lazily: true)
             store = opened
-            sessions = opened.sessions
-            selection = sessions.first?.id
+            if let newest = opened.summaries.first, let shown = opened.session(newest.id) {
+                sessions = [shown]
+                selection = shown.id
+            }
+            Task { @MainActor [weak self] in
+                let all: [Session] = await Task.detached(priority: .userInitiated) { () -> [Session] in opened.sessions }.value
+                guard let self else { return }
+                let current = Dictionary(self.sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let read = Set(all.map(\.id))
+                self.sessions = self.sessions.filter { !read.contains($0.id) } + all.map { current[$0.id] ?? $0 }
+                if self.selection == nil { self.selection = self.sessions.first?.id }
+            }
         } catch {
             notice = "Mason could not open its data folder: \(describe(error))"
         }
@@ -214,6 +235,12 @@ final class AppModel: ObservableObject {
         }
         activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.reloadChats() }
+        }
+        // Sandboxed language servers kept between requests stop with the app, as the command line stops them.
+        terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            let stopped = DispatchSemaphore(value: 0)
+            Task.detached { await KeptLanguageServers.stop(); stopped.signal() }
+            _ = stopped.wait(timeout: .now() + 2)
         }
         Task { await refreshModels(startLastIfNeeded: true) }
         startUpdateCheck()
@@ -631,7 +658,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
+        if ["/experiment", "/experiments", "/deliver", "/task", "/tasks", "/bg", "/roles", "/role", "/policy", "/network", "/sandbox", "/bundle", "/bundles", "/languages", "/language", "/generation", "/notes", "/note", "/skills", "/tools", "/access", "/update"].contains(word) {
             draft = ""
             hostCommand(word, String(text.dropFirst(word.count)).trimmingCharacters(in: .whitespaces), in: current)
             return
@@ -669,7 +696,8 @@ final class AppModel: ObservableObject {
         var shown = current
         var asked = Turn(request: Review.request(text, comments: current.comments ?? []), firstActivity: current.activities.count)
         asked.started = started
-        shown.turns.append(asked)
+        // Continue goes on with the paused request rather than showing a new one.
+        if !(Agent.isContinue(text) && Agent.continuable(current)) { shown.turns.append(asked) }
         shown.state = "Running"; shown.ending = nil; shown.repeatStop = nil; shown.ask = nil
         replace(shown)
         runTask = Task {
@@ -688,6 +716,16 @@ final class AppModel: ObservableObject {
                 live.push(event)
                 if !event.streamsOnly { Task { @MainActor in self?.receive(event) } }
             })
+            agent.choose = { [weak self] request in
+                await withCheckedContinuation { continuation in
+                    Task { @MainActor in
+                        guard let self else { continuation.resume(returning: nil); return }
+                        self.choice = PendingChoice(request: request, answer: continuation)
+                        NSApp.requestUserAttention(.informationalRequest)
+                        self.notify("Mason needs your answer", request.title)
+                    }
+                }
+            }
             // The model may show the user a file at a line, or one of the project's pages.
             agent.present = { [weak self] kind, path, line in
                 Task { @MainActor in
@@ -707,6 +745,8 @@ final class AppModel: ObservableObject {
     func followUp(steer: Bool) {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard running, runningSession == selection, !text.isEmpty, approval == nil else { return }
+        // While a choice card (the sandbox question) is up, the request waits for it: answer it first.
+        guard choice == nil else { notice = "Answer the question above first, then send your message."; return }
         guard let activeAgent else { notice = "This request cannot take a follow-up. Wait for it to finish, or stop it."; return }
         do {
             try activeAgent.sendWhileRunning(text, steer: steer)
@@ -740,6 +780,9 @@ final class AppModel: ObservableObject {
             live.end(); live.begin(started: next.started ?? Date())
             liveActivities = []; liveCaught = []
             waitingFollowUps = max(0, waitingFollowUps - 1)
+        case .steered:
+            // A steering message went in before the model's next call; it no longer waits.
+            waitingFollowUps = max(0, waitingFollowUps - 1)
         case .caught(let entry): liveCaught.append(entry)
         case .helper(let activity):
             // The helper's card follows it step by step.
@@ -756,6 +799,7 @@ final class AppModel: ObservableObject {
 
     private func finish(_ result: Session) {
         if let pending = approval { pending.answer.resume(returning: false); approval = nil }
+        if let pending = choice { pending.answer.resume(returning: nil); choice = nil }
         // A run that ends on a question shows its answers panel at once, even when an earlier panel with the same
         // words was closed.
         if result.ask != nil { closedAsk = nil }
@@ -769,7 +813,20 @@ final class AppModel: ObservableObject {
         reloadNotes()
     }
 
-    func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) } }
+    func stop() { runTask?.cancel(); if let pending = approval { answer(pending, allow: false) }; if let pending = choice { choose(pending, nil) } }
+
+    /// Answers a question with named answers; nil keeps things as they are.
+    func choose(_ pending: PendingChoice, _ index: Int?) {
+        choice = nil
+        pending.answer.resume(returning: index)
+    }
+
+    /// Goes on with a request paused at its step or time limit, with a fresh budget (harness-speed.md §8).
+    func continueRequest() {
+        guard !running, let current = session, Agent.continuable(current) else { return }
+        draft = "/continue"
+        send()
+    }
 
     func answer(_ pending: PendingApproval, allow: Bool, alwaysPrefix: String? = nil) {
         if allow, let prefix = alwaysPrefix, let current = session {
@@ -896,7 +953,7 @@ final class AppModel: ObservableObject {
         if let candidate = found.first(where: { $0.endpoint == last }) ?? found.first {
             // A server found running counts as ready only once /health is ok and it has answered a first reply.
             adopting = candidate.endpoint
-            let ready = (try? await ModelReadiness.wait(candidate.endpoint, deadline: Date().addingTimeInterval(120), listed: true)) != nil
+            let ready = (try? await ModelReadiness.wait(candidate.endpoint, deadline: Date().addingTimeInterval(120), listed: true, warm: false, interval: ModelReadiness.pollInterval)) != nil
             adopting = nil
             if ready {
                 if endpoint == nil { use(candidate.endpoint, name: candidate.endpoint == last ? candidate.endpoint.model : "\(candidate.endpoint.model) (\(candidate.name))") }

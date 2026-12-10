@@ -9,6 +9,8 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
+#include <set>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -104,11 +106,18 @@ public:
     /// by this call, so the caller gives it longer.
     std::pair<std::shared_ptr<LanguageSession>, bool> session(const LanguageServer& server, const Workspace& workspace, bool sandboxed, const CancelToken& cancel = nullptr);
     void stop_all();
+    /// Forgets the servers that failed to start, so the next request tries them again.
+    void forget_failures();
+    /// The servers of one project, shared by every request in this process: a server started for one request is
+    /// still running for the next (docs/design/harness-speed.md §9). The last few projects are kept.
+    static std::shared_ptr<LanguageSessions> for_workspace(const std::string& root);
 
 private:
     std::mutex lock_;
     std::map<std::string, std::shared_ptr<LanguageSession>> sessions_;
     std::map<std::string, std::string> failed_;
+    std::set<std::string> starting_;      ///< servers being started: another asker waits for that start
+    std::condition_variable started_;
 };
 
 namespace language_servers {

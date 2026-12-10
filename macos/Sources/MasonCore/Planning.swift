@@ -74,7 +74,7 @@ public enum Review {
         Reply with only a JSON array. Each finding is {"path": file, "line": line number, "evidence": text copied exactly from that line, "problem": one or two sentences}.
         Reply [] when you find nothing.
         """
-        let reply = try await model.complete(messages: [ChatMessage(role: "system", content: system), ChatMessage(role: "user", content: "The request was: \(request.prefix(2000))\n\nThe changed files as they are now, with line numbers:\n\n\(listing)")], tools: [], onText: { _ in })
+        let reply = try await ModelPurpose.$current.withValue("plan") { try await model.complete(messages: [ChatMessage(role: "system", content: system), ChatMessage(role: "user", content: "The request was: \(request.prefix(2000))\n\nThe changed files as they are now, with line numbers:\n\n\(listing)")], tools: [], onText: { _ in }) }
         guard let start = reply.text.firstIndex(of: "["), let end = reply.text.lastIndex(of: "]"), start < end,
               let items = try? JSONSerialization.jsonObject(with: Data(reply.text[start...end].utf8)) as? [[String: Any]] else { throw MasonError("The model did not answer with a list of findings.") }
         var found = Findings(files: sources.map(\.path))

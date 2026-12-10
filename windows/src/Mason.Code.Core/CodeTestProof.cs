@@ -98,10 +98,10 @@ public static class CodeTestProof
         var start = CodeSnapshots.Read(c.SettingsRoot, c.Root, c.StartSnapshot);
         if (start == null) return null;
         var after = CodeSnapshots.Capture(c.SettingsRoot, c.Root, ct);
-        var startFiles = start.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var afterFiles = after.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var changed = startFiles.Keys.Union(afterFiles.Keys, StringComparer.OrdinalIgnoreCase)
-            .Where(p => startFiles.GetValueOrDefault(p) != afterFiles.GetValueOrDefault(p)).Order(StringComparer.OrdinalIgnoreCase).ToList();
+        // A Git snapshot lists only files that differ from HEAD (agent-loop.md §9); Diff accounts for that.
+        var diff = CodeSnapshots.Diff(start, after).ToDictionary(d => d.Path, StringComparer.OrdinalIgnoreCase);
+        var afterFiles = after.Files.ToDictionary(f => f.Path, f => f.Missing ? null : f.Hash, StringComparer.OrdinalIgnoreCase);
+        var changed = diff.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
         if (changed.Count == 0) return null;
         var suites = CodeTestFrameworks.Detect(c.Root, changed, c.HasWorkflow);
         if (suites.Count == 0) return null;
@@ -122,22 +122,63 @@ public static class CodeTestProof
                 afterRuns[suite] = await RunSuite(c, suite, Path.Combine(scratch, "after-" + suite.Framework.Key), ct);
             }
 
+            // agent-loop.md §2: the "before" run happens in a temporary Git worktree, never in the user's files. Without Git
+            // there is no before run; the after run still reports what fails.
             var beforeRuns = new Dictionary<TestSuite, TestRun>();
-            WorkspaceSnapshot? swapped = null;
+            bool comparedBefore = false;
             if (sourceFiles.Count > 0 && afterRuns.Values.Any(r => r.Usable))
             {
+                var scope = new CodeWorkspace(c.Root);
+                var tree = Path.Combine(scratch, "before");
+                bool made = false;
                 try
                 {
-                    swapped = PutBack(c, start, sourceFiles, after, ct);
-                    foreach (var suite in suites.Where(s => afterRuns[s].Usable))
+                    c.Progress?.Invoke("Making a temporary copy of the code before your change");
+                    try { await CodeExperiment.Git(scope, ["worktree", "add", "--detach", "-q", tree, "HEAD"], ct, snapshotIdentity: false); made = true; }
+                    catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { made = false; }
+                    if (made)
                     {
-                        c.Progress?.Invoke($"Running {suite.Framework.Name} on the code before your change");
-                        beforeRuns[suite] = await RunSuite(c, suite, Path.Combine(scratch, "before-" + suite.Framework.Key), ct);
+                        void Put(string path, byte[]? data)
+                        {
+                            var full = Path.GetFullPath(Path.Combine(tree, path));
+                            if (data == null) { if (File.Exists(full)) File.Delete(full); return; }
+                            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                            File.WriteAllBytes(full, data);
+                        }
+                        // The request's starting state: HEAD plus what already differed from it (the user's own edits, as
+                        // they are now and were at the start), then the start version of each source file the request changed.
+                        var dirty = (await CodeGit.FullStatus(c.Root, ct)).Files.Select(f => f.Path).Where(p => !changed.Contains(p, StringComparer.OrdinalIgnoreCase));
+                        foreach (var path in dirty)
+                            if (afterFiles.TryGetValue(path, out var now)) Put(path, now == null ? null : CodeSnapshots.Content(c.SettingsRoot, c.Root, now));
+                        foreach (var path in sourceFiles) Put(path, diff[path].From is { } hash ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
+                        // The current tests, so a new test runs against the old code.
+                        foreach (var path in testFiles) Put(path, diff[path].To is { } hash ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
+                        comparedBefore = true;
+                        foreach (var suite in suites.Where(s => afterRuns[s].Usable))
+                        {
+                            if (suite.Program.StartsWith("workflow:", StringComparison.Ordinal)) { beforeRuns[suite] = new(false, "the project's workflow runs only in the project folder", [], -1); continue; }
+                            var there = suite with
+                            {
+                                Folder = Path.GetFullPath(Path.Combine(tree, suite.Relative)),
+                                // A build folder inside the project moves with it; a program inside the project (node_modules)
+                                // is not in a fresh worktree, so the project's own is used.
+                                BuildDir = suite.BuildDir is { } build && Under(build, c.Root) ? Path.Combine(tree, Path.GetRelativePath(c.Root, build)) : suite.BuildDir
+                            };
+                            c.Progress?.Invoke($"Running {suite.Framework.Name} on the code before your change");
+                            beforeRuns[suite] = await RunSuite(c, there, Path.Combine(scratch, "before-" + suite.Framework.Key), ct);
+                        }
                     }
                 }
                 finally
                 {
-                    result.Conflicts = Recover(c.SettingsRoot, c.Root).ToList();
+                    if (made)
+                    {
+                        try { await CodeExperiment.Git(scope, ["worktree", "remove", "--force", tree], CancellationToken.None, snapshotIdentity: false); }
+                        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { }
+                        try { if (Directory.Exists(tree)) Directory.Delete(tree, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                        try { await CodeExperiment.Git(scope, ["worktree", "prune"], CancellationToken.None, snapshotIdentity: false); }
+                        catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { }
+                    }
                 }
             }
 
@@ -157,7 +198,7 @@ public static class CodeTestProof
             {
                 string fpAfter = Fingerprint(after, suite, c.Root);
                 records.Add(suite.Framework.Key, afterRuns[suite], fpAfter);
-                if (beforeRuns.TryGetValue(suite, out var b) && swapped != null) records.Add(suite.Framework.Key, b, Fingerprint(swapped, suite, c.Root));
+                if (beforeRuns.TryGetValue(suite, out var b) && comparedBefore) records.Add(suite.Framework.Key, b, Fingerprint(start, suite, c.Root));
                 if (confirmRuns.TryGetValue(suite, out var again)) records.Add(suite.Framework.Key, again, fpAfter);
             }
             records.Save();
@@ -165,7 +206,7 @@ public static class CodeTestProof
             foreach (var suite in suites)
             {
                 var (tests, still, uncompared) = Judge(suite, afterRuns[suite], beforeRuns.GetValueOrDefault(suite), confirmRuns.GetValueOrDefault(suite),
-                    testFiles, sourceFiles, c.Root, id => records.IsFlaky(suite.Framework.Key, id), t => IsNew(c, suite, start, testFiles, t));
+                    testFiles, sourceFiles, c.Root, id => records.IsFlaky(suite.Framework.Key, id), t => IsNew(c, suite, diff, testFiles, t));
                 result.Tests.AddRange(tests);
                 var before = beforeRuns.GetValueOrDefault(suite);
                 result.Suites.Add(new(suite.Framework.Key, suite.Framework.Name, suite.Relative, Command(suite, "{report}", "{reportDir}"), suite.Framework.Reader)
@@ -185,32 +226,8 @@ public static class CodeTestProof
         }
     }
 
-    /// <summary>Writes the original version of each changed source file (removing ones the change added), keeps the
-    /// current tests, and journals the swap so an interrupted run can be put back.</summary>
-    static WorkspaceSnapshot PutBack(TestProofContext c, WorkspaceSnapshot start, HashSet<string> sourceFiles, WorkspaceSnapshot after, CancellationToken ct)
-    {
-        var original = start.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var scope = new CodeWorkspace(c.Root);
-        var journal = Journal(c.SettingsRoot, c.Root);
-        Directory.CreateDirectory(Path.GetDirectoryName(journal)!);
-        // The journal is written before anything moves. Restoring from the start snapshot to the after one puts back every
-        // file still in its original state, so it is right whether Mason stops halfway through the swap or after it.
-        File.WriteAllText(journal, JsonSerializer.Serialize(new Swap(after.Id, start.Id)));
-        foreach (var path in sourceFiles)
-        {
-            ct.ThrowIfCancellationRequested();
-            var full = scope.Resolve(path);
-            if (original.TryGetValue(path, out var hash))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-                var temp = full + ".mason-proof-" + Guid.NewGuid().ToString("N")[..8];
-                File.WriteAllBytes(temp, CodeSnapshots.Content(c.SettingsRoot, c.Root, hash));
-                File.Move(temp, full, true);
-            }
-            else if (File.Exists(full)) File.Delete(full);
-        }
-        return CodeSnapshots.Capture(c.SettingsRoot, c.Root, ct);
-    }
+    static bool Under(string path, string root) =>
+        Path.GetFullPath(path).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>A hash of the suite folder's files as a snapshot recorded them: the same code gives the same fingerprint.</summary>
     public static string Fingerprint(WorkspaceSnapshot snapshot, TestSuite suite, string root)
@@ -288,14 +305,13 @@ public static class CodeTestProof
     }
 
     /// <summary>A test is new with the change when its file is new, or its name is not in the file's original version.</summary>
-    static bool IsNew(TestProofContext c, TestSuite suite, WorkspaceSnapshot start, ISet<string> testFiles, TestOutcome test)
+    static bool IsNew(TestProofContext c, TestSuite suite, IReadOnlyDictionary<string, SnapshotChange> diff, ISet<string> testFiles, TestOutcome test)
     {
         var file = RootRelative(c.Root, suite, test.File);
         if (file == null || testFiles.FirstOrDefault(p => p.Equals(file, StringComparison.OrdinalIgnoreCase)) is not { } changed) return false;
-        var original = start.Files.FirstOrDefault(f => f.Path.Equals(changed, StringComparison.OrdinalIgnoreCase));
-        if (original == null) return true;
+        if (!diff.TryGetValue(changed, out var change) || change.From is not { } originalHash) return true;
         string text;
-        try { text = Encoding.UTF8.GetString(CodeSnapshots.Content(c.SettingsRoot, c.Root, original.Hash)); }
+        try { text = Encoding.UTF8.GetString(CodeSnapshots.Content(c.SettingsRoot, c.Root, originalHash)); }
         catch (Exception e) when (e is IOException or InvalidDataException) { return false; }
         return !Mentions(text, test.Id);
     }

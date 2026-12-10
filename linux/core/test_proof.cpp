@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "check_words.hpp"
+#include "git_state.hpp"
 #include "shell.hpp"
 #include "test_catalog.hpp"
 
@@ -612,9 +613,11 @@ std::optional<TestProofResult> prove(const Context& c, const CancelToken& cancel
     // Past the snapshot limits a file missing on one side may only have been left out, so only files on both sides count.
     const bool whole = complete && c.start_complete;
     std::vector<std::string> changed;
+    std::map<std::string, snapshot::Change> change_of;
     for (const snapshot::Change& change : snapshot::changes(c.start, after)) {
         if (!whole && (!change.before || !change.after)) continue;
         changed.push_back(change.path);
+        change_of[change.path] = change;
     }
     if (changed.empty()) return std::nullopt;
     const std::vector<TestSuite> suites = test_frameworks::detect(root, changed, c.has_workflow);
@@ -630,18 +633,18 @@ std::optional<TestProofResult> prove(const Context& c, const CancelToken& cancel
 
     const snapshot::Stored start_stored = snapshot::store(c.home, workspace, c.start);
     const snapshot::Stored after_stored = snapshot::store(c.home, workspace, after);
-    std::optional<snapshot::Stored> swapped;
     const fs::path scratch = fs::path(root) / ".mason-sandbox" / ("test-proof-" + new_id().substr(0, 12));
+    // The "before" side runs in a temporary Git worktree (docs/design/agent-loop.md §2): the user's files are never
+    // swapped. It is HEAD with the request's starting state laid over it, plus the current tests.
+    const fs::path tree = scratch / "before";
+    bool tree_made = false;
     fs::create_directories(scratch);
     const auto cleanup = [&] {
         std::error_code ignored;
+        if (tree_made) git_state::remove_worktree(workspace, tree);
         fs::remove_all(scratch, ignored);
-        // The stored lists are only needed while a swap can be interrupted.
-        if (!fs::exists(journal_path(c.home, root), ignored)) {
-            snapshot::discard(c.home, workspace, start_stored.id);
-            snapshot::discard(c.home, workspace, after_stored.id);
-            if (swapped) snapshot::discard(c.home, workspace, swapped->id);
-        }
+        snapshot::discard(c.home, workspace, start_stored.id);
+        snapshot::discard(c.home, workspace, after_stored.id);
     };
     try {
         std::map<std::string, TestRun> after_runs, before_runs, confirm_runs;
@@ -651,35 +654,42 @@ std::optional<TestProofResult> prove(const Context& c, const CancelToken& cancel
             after_runs[id_of(suite)] = run_suite(c, suite, scratch / ("after-" + suite.framework.key), cancel);
         }
         const bool any_usable = std::any_of(after_runs.begin(), after_runs.end(), [](const auto& run) { return run.second.usable; });
-        if (!source_files.empty() && any_usable) {
-            try {
-                // The journal is written before anything moves. Restoring from the start capture to the after one puts
-                // back every file still in its original state, so it is right whether Mason stops halfway through the swap or after it.
-                const fs::path journal = journal_path(c.home, root);
-                fs::create_directories(journal.parent_path());
-                write_file_atomic(journal, json{{"after", after_stored.id}, {"from", start_stored.id}}.dump());
-                for (const std::string& path : source_files) {
-                    check_cancel(cancel);
-                    const fs::path full = fs::path(root) / path;
-                    const auto original = c.start.find(path);
-                    if (original != c.start.end() && original->second.data) {
-                        write_preserving(full, *original->second.data);
-                    } else {
-                        std::error_code ignored;
+        if (!source_files.empty() && any_usable && git_state::is_repository(root)) {
+            if (c.progress) c.progress("Making a temporary copy of the code before your change");
+            tree_made = git_state::add_worktree(workspace, tree);
+            if (tree_made) {
+                const auto put = [&](const std::string& path, const std::shared_ptr<const std::string>& data) {
+                    const fs::path full = tree / path;
+                    std::error_code ignored;
+                    if (!data) {
                         fs::remove(full, ignored);
+                        return;
                     }
-                }
-                swapped = snapshot::store(c.home, workspace, snapshot::capture(workspace, after));
+                    fs::create_directories(full.parent_path(), ignored);
+                    write_preserving(full, *data);
+                };
+                // The request's starting state: HEAD plus what already differed from it when the request began.
+                for (const auto& [path, entry] : c.start) put(path, entry.missing ? nullptr : entry.data);
+                // A file the request changed that the start capture left out is as HEAD has it, which the worktree already is.
+                // The current tests, so a new test runs against the old code.
+                for (const std::string& path : test_files) put(path, change_of[path].after);
                 for (const TestSuite& suite : suites) {
+                    check_cancel(cancel);
                     if (!after_runs[id_of(suite)].usable) continue;
+                    if (starts_with(suite.program, "workflow:")) {
+                        before_runs[id_of(suite)] = TestRun{false, "the project's workflow runs only in the project folder", {}, -1};
+                        continue;
+                    }
+                    TestSuite there = suite;
+                    there.folder = (tree / suite.relative).lexically_normal().string();
+                    // A program inside the project (node_modules/.bin/jest) is not in a fresh worktree: the project's own is used.
+                    if (!there.program.empty() && there.program.find('/') != std::string::npos && there.program[0] != '/' && !fs::exists(fs::path(there.folder) / there.program))
+                        there.program = (fs::path(suite.folder) / suite.program).string();
+                    if (there.build_dir && starts_with(*there.build_dir, root + "/")) there.build_dir = (tree / there.build_dir->substr(root.size() + 1)).string();
                     if (c.progress) c.progress("Running " + suite.framework.name + " on the code before your change");
-                    before_runs[id_of(suite)] = run_suite(c, suite, scratch / ("before-" + suite.framework.key), cancel);
+                    before_runs[id_of(suite)] = run_suite(c, there, scratch / ("before-" + suite.framework.key), cancel);
                 }
-            } catch (...) {
-                recover(c.home, root);
-                throw;
             }
-            result.conflicts = recover(c.home, root);
         }
 
         // A test that passed before and fails now is run once more, so a flaky one is not taken for a break.
@@ -701,7 +711,7 @@ std::optional<TestProofResult> prove(const Context& c, const CancelToken& cancel
             const std::string print = fingerprint(after_stored, suite);
             records.add(suite.framework.key, after_runs[id_of(suite)], print);
             const auto b = before_runs.find(id_of(suite));
-            if (b != before_runs.end() && swapped) records.add(suite.framework.key, b->second, fingerprint(*swapped, suite));
+            if (b != before_runs.end()) records.add(suite.framework.key, b->second, fingerprint(start_stored, suite));
             const auto again = confirm_runs.find(id_of(suite));
             if (again != confirm_runs.end()) records.add(suite.framework.key, again->second, print);
         }
@@ -719,9 +729,9 @@ std::optional<TestProofResult> prove(const Context& c, const CancelToken& cancel
             const auto is_new = [&](const TestOutcome& test) {
                 const std::optional<std::string> file = root_relative(root, suite, test.file);
                 if (!file || !test_files.count(*file)) return false;
-                const auto original = c.start.find(*file);
-                if (original == c.start.end() || !original->second.data) return true;
-                return !mentions(*original->second.data, test.id);
+                const std::shared_ptr<const std::string> original = change_of[*file].before;
+                if (!original) return true;
+                return !mentions(*original, test.id);
             };
             Judged judged = judge(suite, a, before, again == confirm_runs.end() ? nullptr : &again->second, test_files, source_files, root,
                                   [&](const std::string& id) { return records.is_flaky(suite.framework.key, id); }, is_new);

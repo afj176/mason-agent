@@ -46,7 +46,7 @@ final class StepOutTests: XCTestCase {
         XCTAssertTrue(rejects(#"{"outside_sandbox":true}"#), "no reason")
         XCTAssertTrue(rejects(#"{"reason":"why"}"#), "a reason alone")
         XCTAssertTrue(rejects(#"{"outside_sandbox":"yes","reason":"why"}"#), "not a boolean")
-        XCTAssertTrue(rejects(#"{"outside_sandbox":true,"reason":"\#(String(repeating: "x", count: 301))"}"#), "a reason over 300 characters")
+        XCTAssertFalse(rejects(#"{"outside_sandbox":true,"reason":"\#(String(repeating: "x", count: 301))"}"#), "a long reason is never refused (agent-loop.md §6)")
 
         let hinted = StepOut.withHint("exit 1\nerror NU1301: Unable to load the service index")
         XCTAssertTrue(hinted.hasPrefix("exit 1\n"), "the result keeps its exit line")
@@ -69,7 +69,7 @@ final class StepOutTests: XCTestCase {
             XCTAssertFalse(required.contains("outside_sandbox") || required.contains("reason"), spec.name + " does not require them")
             XCTAssertTrue(spec.description.contains("outside_sandbox"), spec.name + " says when to use them")
         }
-        let prompt = Agent.systemPrompt(made)
+        let prompt = Agent.systemPrompt(made) + Agent.levelContext(made)
         XCTAssertTrue(prompt.contains("outside_sandbox"))
         XCTAssertTrue(prompt.contains("Microsoft.WindowsAppSDK"), "a framework is a package, not a workload")
         XCTAssertTrue(prompt.contains("never offer that as the way forward"))
@@ -144,9 +144,15 @@ final class StepOutTests: XCTestCase {
         agent.derivesChecks = false
         await agent.run(&auto, request: "Run it.")
         let ran = try XCTUnwrap(auto.activities.first { $0.tool == "run_shell" })
-        XCTAssertEqual(ran.state, .failed)
-        // Without a sandbox (Linux) Auto refuses the command; with one the command fails inside it. Both say the way out.
-        XCTAssertTrue(ran.result.contains(StepOut.hint), ran.result)
+        if Shell.sandboxAvailable {
+            // Inside the sandbox a nonzero exit is a normal result: exit N first, and nothing the sandbox caused to ask about.
+            XCTAssertEqual(ran.state, .completed)
+            XCTAssertTrue(ran.result.hasPrefix("exit 3"), ran.result)
+        } else {
+            // Without a sandbox Auto refuses the command and says the way out.
+            XCTAssertEqual(ran.state, .failed)
+            XCTAssertTrue(ran.result.contains(StepOut.hint), ran.result)
+        }
     }
 
     func testTheInternetAsksByDefaultTheThinkingStaysAndTheWordsMatch() async throws {

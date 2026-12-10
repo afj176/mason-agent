@@ -526,7 +526,7 @@ void send(ChatConversation& conversation, const std::string& text, const std::ve
         check_cancel(cancel);
         keep_thinking(reply);
         if (reply.tool_calls.empty() && !sent.empty()) {
-            if (auto written = recover_tool_call(reply.text, sent)) reply.tool_calls.push_back(*written);
+            reply.tool_calls = recover_tool_calls(reply.text, sent, model.template_markers());
         }
         if (reply.prompt_tokens > 0) conversation.prompt_tokens = reply.prompt_tokens;
         if (reply.tool_calls.empty() || sent.empty()) {

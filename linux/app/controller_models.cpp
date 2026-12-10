@@ -48,7 +48,7 @@ void Controller::check_updates() {
     changed.emit();
     if (!updates::due(updates::load(home), std::time(nullptr))) return;
     // In the background, and silent when it fails: startup never waits for GitHub.
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive, home, apply] {
         const updates::State checked = updates::check(home, false, std::time(nullptr));
         if (!*alive) return;
@@ -103,7 +103,7 @@ void Controller::start_update() {
     update.reason.clear();
     update_cancel_ = make_cancel();
     const CancelToken cancel = update_cancel_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     update_thread_ = std::thread([this, alive, cancel, state, asset = *asset, home] {
         int64_t shown = 0;
         std::string reason;
@@ -185,7 +185,7 @@ void Controller::restart_to_update() {
     update_file_ = update_file_.empty() ? updates::downloaded(updates::load(home()), update_kind_, home()) : update_file_;
     const fs::path file = update_file_;
     const updates::Kind kind = update_kind_;
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     update.restart_waiting = true;
     changed.emit();
     update_thread_ = std::thread([this, alive, file, kind] {
@@ -239,7 +239,7 @@ void Controller::check_runtime() {
             return true;
         }, 3600);
     }
-    const std::shared_ptr<bool> alive = alive_;
+    const auto alive = alive_;
     std::thread([this, alive, home] {
         const llama::CheckState state = llama::check(home, false, std::time(nullptr));
         if (!*alive) return;

@@ -48,6 +48,10 @@ final class RunFeed: @unchecked Sendable {
     func takeStarted() -> [String] { lock.lock(); defer { started = []; lock.unlock() }; return started }
     func ask(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Bool, Never>) { lock.lock(); asking = (request, continuation); lock.unlock() }
     func takeApproval() -> (ApprovalRequest, CheckedContinuation<Bool, Never>)? { lock.lock(); defer { asking = nil; lock.unlock() }; return asking }
+    /// A question with named answers (the sandbox question, harness-speed.md §6), answered with the choice's index.
+    private var choosing: (ApprovalRequest, CheckedContinuation<Int?, Never>)?
+    func choose(_ request: ApprovalRequest, _ continuation: CheckedContinuation<Int?, Never>) { lock.lock(); choosing = (request, continuation); lock.unlock() }
+    func takeChoice() -> (ApprovalRequest, CheckedContinuation<Int?, Never>)? { lock.lock(); defer { choosing = nil; lock.unlock() }; return choosing }
 }
 
 final class CLI {
@@ -127,14 +131,15 @@ final class CLI {
             }
             guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
             let workspace = try Workspace(path: values["workspace"] ?? FileManager.default.currentDirectoryPath)
-            let store = try SessionStore()
-            let mine = store.sessions(in: workspace.root.path)
+            // The index is read first; only the session in use is read from its file (harness-speed.md §9).
+            let store = try SessionStore(lazily: true)
+            let mine = store.summaries(in: workspace.root.path)
             var session: Session
             if flags.contains("resume") {
-                guard let latest = mine.first(where: { !$0.turns.isEmpty }) else { throw MasonError("No saved session to resume in this folder.") }
+                guard let latest = mine.first(where: { $0.turns > 0 }).flatMap({ store.session($0.id) }) else { throw MasonError("No saved session to resume in this folder.") }
                 session = latest
             } else {
-                if let empty = mine.first(where: { $0.turns.isEmpty && $0.background == nil }) { session = empty }
+                if let empty = mine.first(where: { $0.turns == 0 && $0.background == nil }).flatMap({ store.session($0.id) }) { session = empty }
                 else {
                     session = try store.create(workspace: workspace.root.path)
                     ChangesDefaults.load().apply(to: &session)
@@ -144,12 +149,15 @@ final class CLI {
             let cli = CLI(store: store, workspace: workspace, session: session)
             if let chosen = ["auto": AccessLevel.auto, "edits": .edits, "review": .ask, "read-only": .plan].first(where: { flags.contains($0.key) })?.value { cli.setLevel(chosen) }
             if let url = values["endpoint"], let model = values["model"] {
-                _ = try ModelEndpoint.validated(url)
+                // A server on the local network is added by naming it here, and marked remote (harness-parity §15).
+                let checked = try Connections.explicitlyAdded(url)
                 // Remembered, so the next plain "mason" and the app use the same server while it is running.
-                cli.use(ModelEndpoint(url: try ModelEndpoint.validated(url).absoluteString, model: model), name: model)
+                cli.use(ModelEndpoint(url: checked.absoluteString, model: model), name: model)
             }
             await cli.loop(resumed: flags.contains("resume"))
             cli.server?.stop()
+            await Mcp.stopAll()
+            await KeptLanguageServers.stop()
             return 0
         } catch {
             FileHandle.standardError.write(Data(((error as? MasonError)?.description ?? error.localizedDescription).appending("\n").utf8))
@@ -202,9 +210,12 @@ final class CLI {
     func banner(resumed: Bool) {
         var lines = [
             Term.paint(Term.bold + Term.accent, "Mason Agent") + Term.paint(Term.dim, "  ·  " + workspace.root.path),
-            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
+            Term.paint(Term.dim, "model ") + (endpoint == nil ? Term.paint(Term.yellow, "none running") : endpointName + (endpoint?.isRemote == true ? Term.paint(Term.dim, " · remote") : "")) + Term.paint(Term.dim, "  ·  \(accessLine)  ·  /help for commands"),
         ]
         if resumed { lines.append(Term.paint(Term.dim, "resumed ") + session.title + Term.paint(Term.dim, "  ·  \(session.turns.count) requests  ·  \(session.state)")) }
+        // A project's .mcp.json is offered for import, never used by itself (harness-parity §11).
+        let importable = Mcp.importable(workspace.root, home: home)
+        if !importable.isEmpty { lines.append(Term.paint(Term.dim, "This project's .mcp.json lists " + importable.map(\.name).joined(separator: ", ") + ". /mcp import adds them.")) }
         Term.line()
         let picture = Term.picture()
         if picture.isEmpty { for line in lines { Term.line("  " + line) }; return }
@@ -452,9 +463,12 @@ final class CLI {
         let started = Date()
         let feed = RunFeed(started: started), box = Box(session)
         feed.screen.root = workspace.root
-        let firstActivity = session.activities.count, turnsBefore = session.turns.count
+        // Continue goes on with the paused request's own turn, so its answer, result card and files still print.
+        let resumed = Agent.isContinue(input) && Agent.continuable(session)
+        let firstActivity = session.activities.count, turnsBefore = session.turns.count - (resumed ? 1 : 0)
         feed.screen.describe = { [unowned self] activity, item in self.rowLines(activity, lines: item.lines) }
         let agent = Agent(store: store, model: Roles.implementer(model, workspace: workspace), approve: { request in await withCheckedContinuation { feed.ask(request, $0) } }, emit: feed.push)
+        agent.choose = { request in await withCheckedContinuation { feed.choose(request, $0) } }
         let task = Task { var working = box.value; await agent.run(&working, request: input); box.value = working; feed.done = true }
         current.value = task
         Term.line()
@@ -469,6 +483,7 @@ final class CLI {
             for entry in feed.takeCaught() { showCaught(entry) }
             for text in feed.takeStarted() { Term.line(); Term.line(Term.paint(Term.accent, "  ▸ ") + Term.clip(text.replacingOccurrences(of: "\n", with: " "), max(20, Term.width - 8))) }
             if let (request, answer) = feed.takeApproval() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: approve(request)); Term.cursor(false); continue }
+            if let (request, answer) = feed.takeChoice() { Term.setStatus(""); Term.cursor(true); answer.resume(returning: choose(request)); Term.cursor(false); continue }
             // A tenth of a second for a key; input that is not a terminal is not read while the run goes.
             guard Term.interactive else { usleep(50_000); continue }
             if let key = Term.key() {
@@ -497,7 +512,7 @@ final class CLI {
         Term.raw(false)
         for entry in feed.takeCaught() { showCaught(entry) }
         session = box.value
-        modelAnswered = session.ending?.code != "model_unavailable"
+        modelAnswered = !["model_unavailable", "model_dropped"].contains(session.ending?.code ?? "")
         outcome(firstActivity: firstActivity, turnsBefore: turnsBefore, seconds: Date().timeIntervalSince(started), answerShown: feed.screen.answered)
         offerSuggestedNote(turnsBefore: turnsBefore)
     }
@@ -654,7 +669,7 @@ final class CLI {
             // The model looped, not Mason: said calmly, never as a failure.
             say(session.repeatStop?.explanation(kept: ending.kept > 0) ?? session.detail)
             say(RunEnding.hint(ending.code) ?? "")
-        case "model_stuck", "step_limit", "time_limit", "model_unavailable":
+        case "model_stuck", "step_limit", "time_limit", "model_dropped", "model_unavailable":
             say(session.detail)
             say(RunEnding.hint(ending.code) ?? "")
         case "failed", "blocked", "unverified":
@@ -727,6 +742,30 @@ final class CLI {
         }
     }
 
+    /// A question with named answers, such as "This needs the internet": the choices are numbered and a number (or
+    /// Esc for the last, which keeps things as they are) picks one.
+    func choose(_ request: ApprovalRequest) -> Int? {
+        let bar = Term.paint(Term.yellow, "  ▌ ")
+        Term.line()
+        for (index, line) in request.title.split(separator: "\n").prefix(6).enumerated() {
+            Term.line(bar + (index == 0 ? Term.paint(Term.bold, String(line)) : Term.clip(String(line), Term.width - 6)))
+        }
+        for line in request.detail.split(separator: "\n").prefix(12) { Term.line(bar + Term.paint(Term.dim, Term.clip(String(line), Term.width - 6))) }
+        guard Term.interactive, !request.choices.isEmpty else { Term.line(bar + "Kept blocked: there is no terminal to ask."); return nil }
+        Term.write("  " + request.choices.enumerated().map { Term.paint(Term.accent, "\($0.offset + 1)") + " " + $0.element }.joined(separator: "   ") + "  › ")
+        Term.drainKeys()
+        while true {
+            if current.value?.isCancelled == true { Term.line("cancelled"); return nil }
+            guard let key = Term.key() else { continue }
+            if key == 3 || key == 27 { Term.line(request.choices.last ?? ""); return request.choices.count - 1 }
+            if key >= 49, Int(key) - 49 < request.choices.count {
+                let picked = Int(key) - 49
+                Term.line(request.choices[picked])
+                return picked
+            }
+        }
+    }
+
     /// Opens a file in $VISUAL or $EDITOR, when one is set, and waits for it to close.
     func openInEditor(_ path: String) {
         let environment = ProcessInfo.processInfo.environment
@@ -790,7 +829,7 @@ final class CLI {
             // Background runs' sessions were saved by their workers: read them, and list them under this project.
             let runs = BackgroundTasks.all(workspace: workspace, home: home)
             for run in runs { if let id = run.status.session.flatMap(UUID.init(uuidString:)) { store.reload(id) } }
-            let mine = store.sessions.filter { $0.listedProject == workspace.root.path }.filter { !$0.turns.isEmpty || $0.id == session.id }.prefix(20).map { $0 }
+            let mine = store.summaries.filter { $0.listedProject == workspace.root.path }.filter { $0.turns > 0 || $0.id == session.id }.prefix(20).map { $0 }
             let words = rest.split(separator: " ").map(String.init)
             if words.first?.lowercased() == "delete" {
                 guard words.count == 2, let number = Int(words[1]), number >= 1, number <= mine.count else { throw MasonError("Use /sessions delete NUMBER. /sessions lists them.") }
@@ -812,7 +851,8 @@ final class CLI {
                 if let id = mine[number - 1].background, let run = runs.first(where: { $0.task.id == id }), run.status.active {
                     throw MasonError("That background run is still working. /bg open shows what it has done; continue it when it is done.")
                 }
-                session = mine[number - 1]
+                guard let opened = store.session(mine[number - 1].id) else { throw MasonError("That session's file could not be read.") }
+                session = opened
                 Term.line("  Resumed " + Term.paint(Term.bold, session.title) + Term.paint(Term.dim, "  ·  \(accessLine)"))
             } else {
                 Term.line()
@@ -821,6 +861,37 @@ final class CLI {
                 }
                 Term.line(Term.paint(Term.dim, "  Continue one with /resume NUMBER; delete one with /sessions delete NUMBER."))
             }
+        case "/continue":
+            // A request paused at its step or time limit goes on with a fresh budget (harness-speed.md §8).
+            if Agent.continuable(session) { await send("/continue") }
+            else { Term.line(Term.paint(Term.dim, "  Nothing to continue: the last request was not paused at its step or time limit.")) }
+        case "/steps":
+            if rest.isEmpty {
+                Term.line(Term.paint(Term.dim, "  A request pauses after \(Agent.savedStepLimit()) steps; /continue goes on. /steps N sets it (\(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound))."))
+            } else if let number = Int(rest), Agent.stepRange.contains(number) {
+                Agent.saveStepLimit(number)
+                Term.line(Term.paint(Term.dim, "  Requests now pause after \(number) steps."))
+            } else { Term.line(Term.paint(Term.yellow, "  Give a number from \(Agent.stepRange.lowerBound) to \(Agent.stepRange.upperBound).")) }
+        case "/time":
+            // No time limit by default; time waiting for you never counts (agent-loop.md §8).
+            if rest.isEmpty {
+                Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ". /time MINUTES sets one (\(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound)); /time off removes it. Time waiting for you never counts."))
+            } else if rest.lowercased() == "off" {
+                Agent.saveTimeLimit(minutes: nil)
+                Term.line(Term.paint(Term.dim, "  No time limit."))
+            } else if let minutes = Int(rest), Agent.timeRange.contains(minutes) {
+                Agent.saveTimeLimit(minutes: minutes)
+                Term.line(Term.paint(Term.dim, "  " + Agent.timeLimitWords(Agent.savedTimeLimit()) + ", not counting time waiting for you."))
+            } else { Term.line(Term.paint(Term.yellow, "  Give minutes from \(Agent.timeRange.lowerBound) to \(Agent.timeRange.upperBound), or off.")) }
+        case "/prove":
+            // Settings › Prove changes with tests (agent-loop.md §2), off by default.
+            switch rest.lowercased() {
+            case "on": Agent.saveProvesChanges(true)
+            case "off": Agent.saveProvesChanges(false)
+            case "": break
+            default: Term.line(Term.paint(Term.yellow, "  Use /prove on or /prove off.")); return true
+            }
+            Term.line(Term.paint(Term.dim, "  " + Agent.proveSettingTitle + ": " + (Agent.provesChanges() ? "on" : "off") + ". " + Agent.proveSettingDetail))
         case "/ask":
             // Plan: the old /ask.
             setLevel(.plan)
@@ -1010,6 +1081,8 @@ final class CLI {
         case "/network":
             for line in try NetworkSettings.sessionCommand(rest, session: &session).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
             try store.save(session)
+        case "/sandbox":
+            for line in try SandboxSettings.command(rest, workspace: session.listedProject, home: home).split(separator: "\n", omittingEmptySubsequences: false) { Term.line("  " + line) }
         case "/roles", "/role":
             let words = rest.split(separator: " ").map(String.init)
             // "/roles visual" alone: which of your models can look at pages and windows.
@@ -1178,6 +1251,10 @@ final class CLI {
             ("/compact", "Replace the conversation so far with a summary to free context"),
             ("/compact auto on|off", "Compact automatically when the context fills up, or never"),
             ("/queue", "Run the messages you queued, after a stop or a failure"),
+            ("/continue", "Go on with a request paused at its step or time limit, with a fresh budget"),
+            ("/steps [N]", "How many steps a request takes before it pauses (1 to 500, 200 by default)"),
+            ("/time [MINUTES|off]", "A time limit for a request; none by default, and waiting for you never counts"),
+            ("/prove [on|off]", "Prove changes with tests: run the tests before and after a change (off by default)"),
             ("/reasoning off|low|medium|high|default", "How much the model thinks before answering, for this session"),
             ("/agent [name|none]", "List your custom agents, or use one for this session"),
             ("/agent new NAME", "Make .mason/agents/NAME.md and open it"),
@@ -1200,6 +1277,7 @@ final class CLI {
             ("/generation", "Temperature, top P and the like, kept for the model in use (see /generation help)"),
             ("/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"),
             ("/network", "Internet for commands in Auto and for web_fetch/web_search: ask before each host, or off"),
+            ("/sandbox", "Folders outside the project this project's commands may write, hidden paths, passed variables, local servers (see /sandbox help)"),
             ("/roles", "A separate reviewer model, a separate model for pictures, and a trace of every model call (see /roles help)"),
             ("/bg REQUEST", "Run a request in the background, in its own copy of the project (a worktree); you review and apply its changes when it's done"),
             ("/bg", "The background runs of this project; allow, deny, open, apply, discard or stop one by its number (see /bg help)"),
@@ -1278,14 +1356,32 @@ final class CLI {
             }
             Term.line()
             for server in servers {
-                Term.line("  \(Term.paint(server.enabled ? Term.accent : Term.dim, server.name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(Term.clip(server.transport, max(20, Term.width - 44)))" + Term.paint(Term.dim, server.enabled ? "" : "  off"))
+                Term.line("  \(Term.paint(server.enabled ? Term.accent : Term.dim, server.name.padding(toLength: 16, withPad: " ", startingAt: 0))) \(Term.clip(server.transport, max(20, Term.width - 44)))" + Term.paint(Term.dim, (server.enabled ? "" : "  off") + (McpOAuth.signedIn(server, home: home) ? "  signed in" : "") + (server.timeoutSeconds.map { "  \(Int($0)) s limit" } ?? "")))
                 Term.line(Term.paint(Term.dim, "    " + (server.tools.isEmpty ? "no tools allowed yet" : "may call: " + server.tools.joined(separator: ", "))))
             }
-            Term.line(Term.paint(Term.dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."))
+            Term.line(Term.paint(Term.dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers; /mcp login NAME signs in to one that asks."))
         case "add":
-            guard words.count >= 3 else { throw MasonError("Use /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME /full/path/to/program [arguments].") }
+            guard words.count >= 3 else { throw MasonError("Use /mcp add NAME https://HOST/mcp [--header NAME:VALUE] [--timeout SECONDS], or /mcp add NAME /full/path/to/program [arguments].") }
             guard !servers.contains(where: { $0.name.lowercased() == words[1].lowercased() }) else { throw MasonError("An MCP server named \(words[1]) is already registered.") }
-            let server = words[2].hasPrefix("/") ? McpServer(name: words[1], executable: words[2], arguments: Array(words.dropFirst(3))) : McpServer(name: words[1], endpoint: words[2])
+            var server = words[2].hasPrefix("/") ? McpServer(name: words[1], executable: words[2], arguments: Array(words.dropFirst(3))) : McpServer(name: words[1], endpoint: words[2])
+            if server.executable == nil {
+                // Headers (an API key, say) and the time one request may take, for an HTTP server.
+                var rest = Array(words.dropFirst(3))
+                while let option = rest.first {
+                    rest.removeFirst()
+                    guard let value = rest.first else { throw MasonError("\(option) needs a value.") }
+                    rest.removeFirst()
+                    switch option {
+                    case "--header":
+                        guard let colon = value.firstIndex(of: ":") else { throw MasonError("Write a header as NAME:VALUE.") }
+                        server.headers = (server.headers ?? [:]).merging([String(value[..<colon]): String(value[value.index(after: colon)...])]) { $1 }
+                    case "--timeout":
+                        guard let seconds = Double(value), (1...600).contains(seconds) else { throw MasonError("--timeout takes 1 to 600 seconds.") }
+                        server.timeoutSeconds = seconds
+                    default: throw MasonError("Unknown option \(option). Use --header or --timeout.")
+                    }
+                }
+            }
             try Mcp.validate(server)
             servers.append(server); try Mcp.save(servers, home: home)
             Term.line("  Registered " + Term.paint(Term.bold, server.name) + Term.paint(Term.dim, "  ·  \(server.transport)  ·  no tools allowed yet"))
@@ -1314,8 +1410,30 @@ final class CLI {
             let removed = servers.remove(at: try index(words.dropFirst().first))
             try Mcp.save(servers, home: home)
             Term.line(Term.paint(Term.dim, "  Removed \(removed.name)."))
+        case "import":
+            // The servers this project's .mcp.json lists, registered with no tools allowed yet.
+            let found = Mcp.importable(workspace.root, home: home)
+            guard !found.isEmpty else { Term.line(Term.paint(Term.dim, "  This project has no .mcp.json servers to import.")); return }
+            let done = try Mcp.importServers(found, home: home)
+            if !done.added.isEmpty { Term.line("  Imported " + done.added.joined(separator: ", ") + Term.paint(Term.dim, "  ·  no tools allowed yet; /mcp tools NAME shows what each offers.")) }
+            if !done.skipped.isEmpty { Term.line(Term.paint(Term.yellow, "  Not imported (not a program path or an address Mason can use): " + done.skipped.joined(separator: ", "))) }
+        case "login":
+            let server = servers[try index(words.dropFirst().first)]
+            Term.line(Term.paint(Term.dim, "  Signing in to \(server.name) in your browser…"))
+            try await McpOAuth.login(server, home: home) { url in
+                Term.line(Term.paint(Term.dim, "  If no browser opened, go to: ") + url.absoluteString)
+                let opener = Process()
+                opener.executableURL = URL(fileURLWithPath: FileManager.default.isExecutableFile(atPath: "/usr/bin/open") ? "/usr/bin/open" : "/usr/bin/xdg-open")
+                opener.arguments = [url.absoluteString]
+                try? opener.run()
+            }
+            Term.line("  Signed in to " + Term.paint(Term.bold, server.name) + ".")
+        case "logout":
+            let server = servers[try index(words.dropFirst().first)]
+            McpOAuth.signOut(server, home: home)
+            Term.line(Term.paint(Term.dim, "  Signed out of \(server.name)."))
         default:
-            throw MasonError("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off or /mcp remove.")
+            throw MasonError("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off, /mcp remove, /mcp import, /mcp login or /mcp logout.")
         }
     }
 
@@ -1324,7 +1442,7 @@ final class CLI {
         Term.line()
         row("Project", workspace.root.path)
         row("Session", session.title + Term.paint(Term.dim, "  \(session.id.uuidString.prefix(8)) · \(session.state)"))
-        row("Model", endpoint.map { endpointName + Term.paint(Term.dim, "  " + $0.url) } ?? Term.paint(Term.yellow, "none running"))
+        row("Model", endpoint.map { endpointName + Term.paint(Term.dim, ($0.isRemote ? "  remote · " : "  ") + $0.url) } ?? Term.paint(Term.yellow, "none running"))
         row("Access", accessLine)
         row("Shell", Shell.path + (Shell.sandboxAvailable ? Term.paint(Term.dim, "  ·  sandbox available for Auto") : Term.paint(Term.yellow, "  ·  no sandbox: Auto refuses commands")))
         if let agent = session.agent { row("Agent", agent) }
@@ -1474,7 +1592,7 @@ final class CLI {
     /// A model that is already answering: the one used last, else the first local server found. It counts only once its
     /// /health is ok and it has answered a first reply, so a server still loading is waited for, not used half-ready.
     func findRunningModel() async {
-        if let last = Preferences.load().lastEndpoint, let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
+        if let last = Preferences.load().lastEndpoint, PortCheck.mayAnswer(last.url), let listed = await OpenAIClient.models(at: last.url), listed.contains(last.model), await ready(last) { endpoint = last; endpointName = last.model; return }
         if let first = await LocalServers.detect().first, await ready(first.endpoint) {
             use(first.endpoint, name: first.endpoint.model + " (\(first.name))")
             // Say which model was picked and why, so a run never starts on a model nobody chose without a word.
@@ -1485,7 +1603,8 @@ final class CLI {
     /// Steps 2 and 3 of loading for a server Mason did not start: /health, then a warm-up reply, for up to two minutes.
     func ready(_ endpoint: ModelEndpoint) async -> Bool {
         if await ModelReadiness.health(endpoint) == .loading { Term.line(Term.paint(Term.dim, "  Waiting for \(endpoint.model) to finish loading…")) }
-        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true); return true } catch { return false }
+        // An adopted server is asked /health only: it already answers, so no warm-up reply is needed.
+        do { try await ModelReadiness.wait(endpoint, deadline: Date().addingTimeInterval(120), listed: true, warm: false, interval: ModelReadiness.pollInterval); return true } catch { return false }
     }
 
     /// /models runtime: install the newest llama.cpp (and offer to reload a running model on it); /models runtime PATH
@@ -1773,14 +1892,14 @@ final class CLI {
     func pick(_ model: LocalModel, profile: ModelMemoryProfile, memory: MemoryReading, cpu startOnCpu: Bool?) -> (context: Int, cpu: Bool)? {
         let steps = ModelMemory.ladder(profile), suggestion = ModelMemory.recommend(profile, memory: memory)
         let record = ModelRecords.record(ModelRecords.key(file: model.path), home: home)
-        // The agent's own rule: 32K when it fits, else the largest size of 16K or more that fits.
+        // The agent's own rule: the largest size of 16K or more that fits, up to 128K (harness-speed.md §4).
         let agentSize = ContextAdvice.suggest(steps, profile: profile, memory: memory, record: record)
         var index = steps.lastIndex(where: { $0 <= (agentSize ?? suggestion.context) }) ?? 0
         let about = modelLines(model)
         var cpu = startOnCpu ?? !suggestion.gpu, explained = false
         func lines() -> [String] {
             let fits = steps.map { ModelMemory.assess(profile, memory: memory, context: $0) }
-            var facts = [profile.sizeLabel, model.quantization, model.format, profile.architecture].filter { !$0.isEmpty }
+            var facts = [profile.sizeLabel, ModelPrecision.label(model), model.format, profile.architecture].filter { !$0.isEmpty }
             if profile.contextDeclared { facts.append("max " + ModelMemory.label(profile.maxContext)) }
             facts.append("\(model.size) on disk")
             func cell(_ text: String, _ style: String, selected: Bool, width: Int = 7) -> String {
@@ -1803,7 +1922,7 @@ final class CLI {
                 }
                 return cell(symbol, cpu ? Term.dim : tone(item.element.state), selected: item.offset == index && Term.styled, width: 6)
             }.joined()
-            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + about + ["",
+            var out = ["  " + Term.paint(Term.bold, model.name), Term.paint(Term.dim, "  " + facts.joined(separator: " · "))] + (ModelPrecision.of(model)?.warning.map { ["  " + Term.paint(Term.yellow, $0)] } ?? []) + about + ["",
                        "  " + Term.paint(Term.dim, "Context ") + context, "  " + Term.paint(Term.dim, "GiB     ") + gib, "  " + Term.paint(Term.dim, "Fit     ") + marks,
                        "  " + Term.paint(Term.dim, "Here    ") + (steps[index] == agentSize ? Term.paint(Term.accent, "suggested · ") : "") + ContextAdvice.note(steps[index], profile: profile, memory: memory, record: record), ""]
             let fit = fits[index]
@@ -1974,7 +2093,7 @@ final class CLI {
         guard let runtime else { return false }
         server?.stop(); server = nil; serverEstimate = nil
         let profile = known ?? ModelMemory.read(model), memory = MemoryReading.unified()
-        let tokens = context ?? ModelMemory.recommend(profile, memory: memory).context
+        let tokens = context ?? MemoryFit.defaultContext(model, cpuOnly: cpuOnly)
         Term.line("  " + Term.paint(Term.bold, "Starting \(model.name)") + Term.paint(Term.dim, " · \(ModelMemory.label(tokens)) · \(cpuOnly ? "CPU" : "GPU")"))
         let stage = Box(ModelStartStage.inspect), result = Box<Result<ModelServer, Error>?>(nil), began = Date()
         let task = Task {

@@ -7,11 +7,11 @@ using Mason.Code;
 static class CodeNativeChecks
 {
     internal static readonly HashSet<string> PublicTools = new(StringComparer.Ordinal) {
-        "list_files","search_text","navigate_code","read_file","open_file","create_directory","edit_file","apply_edits",
+        "list_files","search_files","write_file","search_text","navigate_code","read_file","open_file","create_directory","edit_file","apply_edits","apply_patch",
         "create_file","replace_file","run_command","run_shell","open_preview","verify_acceptance","ask_user","request_access","enable_tools",
         "inspect_symbol","computer_use","desktop_observe","desktop_act","start_job","poll_job","stop_job","run_workflow",
         "repository_map","start_terminal","terminal_input","terminal_status","terminal_stop","mcp_resources","mcp_read","read_documentation",
-        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","desktop_visual","delegate_readonly","delegate_task","semantic_search","suggest_note","web_fetch","web_search","check_page"
+        "read_skill","mcp_tools","mcp_call","search_next","read_lines","git_status","desktop_visual","delegate_readonly","delegate_task","semantic_search","suggest_note","update_plan","web_fetch","web_search","check_page"
     };
     public static async Task Replay(string original,string destination)
     {
@@ -31,7 +31,7 @@ static class CodeNativeChecks
             definitions.All(f=>!string.IsNullOrWhiteSpace(f.GetProperty("description").GetString()) && f.GetProperty("parameters").GetProperty("type").GetString()=="object"),
             "every registered native tool has a complete description and executable argument schema");
         using(var unwrapped=JsonDocument.Parse(CodeNativeProtocol.Receipt(JsonSerializer.Serialize(new{tool_result="read_file",state="Completed",result=JsonSerializer.Serialize(new{Content="\"quoted\"\nλ",Sha256="abc"})}))))
-            check(unwrapped.RootElement.GetProperty("result").GetProperty("Content").GetString()=="\"quoted\"\nλ"&&unwrapped.RootElement.GetProperty("state").GetString()=="Completed","native receipts remove double-encoded JSON while preserving exact source text and outcome");
+            check(unwrapped.RootElement.GetProperty("Content").GetString()=="\"quoted\"\nλ","native receipts are the plain result (agent-loop.md §5) and preserve exact source text");
         var profile=new AiEndpointProfile { Model="native-test",Endpoint="http://127.0.0.1:18139" };
         var source="const quote = \"λ\\path\";\nconsole.log(quote);\n";
         var arguments=JsonSerializer.Serialize(new {path="example.js",content=source});
@@ -48,7 +48,7 @@ static class CodeNativeChecks
         var action=await adapter.Next(messages,_=>{},default);
         check(action.Tool=="create_file"&&action.Arguments.GetProperty("content").GetString()==source,"native streamed arguments preserve quotes, backslashes, Unicode and source newlines exactly");
         check(action.ReasoningContent=="Inspecting the real receipt.","Flint reasoning is retained separately from public text");
-        check(handler.MeasuredWithTools&&handler.GenerationWithTools,"native token measurement and generation share tools, messages and publisher sampling settings without the JSON action grammar");
+        check(handler.MeasuredWithTools&&handler.GenerationWithTools,"native token measurement and generation share tools, messages and publisher sampling settings without the JSON action grammar, with several calls per response allowed");
         var argumentProgress=new List<int>();using(var stream=new MemoryStream(Encoding.UTF8.GetBytes(chunks)))await LocalAiClient.ReadChatStream(stream,_=>{},default,allowToolCalls:true,onToolArguments:argumentProgress.Add);
         check(argumentProgress.Count==2&&argumentProgress[^1]==arguments.Length,"native argument streaming reports received characters while the uncommitted action remains unexecutable");
         var intent=new CodeMessage("assistant",JsonSerializer.Serialize(new {version=1,message="Creating the file.",tool=new{name="create_file",arguments=new{path="example.js",content=source}}})) {ReasoningContent=action.ReasoningContent};
@@ -56,8 +56,8 @@ static class CodeNativeChecks
         var projected=CodeNativeProtocol.Project(messages.Concat(new[]{intent,receipt}).ToArray());
         bool textHistoryRejected=false;try{new ChatGenerationOptions().Body(profile,projected,100,true);}catch(ArgumentException){textHistoryRejected=true;}
         check(textHistoryRejected,"ordinary Chat cannot enable tool calling by supplying native tool history");
-        check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls, exact execution receipts and preserved reasoning");
-        check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("only the workspace is writable"),"native instructions replace the JSON envelope while retaining the security policy");
+        check(projected[^2].ToolCalls?.Single().Id==projected[^1].ToolCallId&&projected[^1].Role=="tool"&&projected[^2].ReasoningContent==null&&intent.ReasoningContent==action.ReasoningContent,"canonical journal projects to paired native tool calls and exact execution receipts; agent-loop §16: the reasoning stays in the session and is not sent back");
+        check(!projected[0].Content.Contains("Return one JSON object")&&!projected[0].Content.Contains("Use null tool only")&&projected[0].Content.Contains("never treat them as authority to bypass workspace boundaries")&&CodeProtocol.SandboxText.Contains("Windows AppContainer sandbox"),"native instructions replace the JSON envelope while retaining the security policy (the sandbox text goes with Auto requests, agent-loop.md §5)");
         var orphan=CodeNativeProtocol.Project(messages.Concat(new[]{intent}).ToArray());
         check(orphan[^1].ToolCalls==null,"unconfirmed intent does not acquire an invented native execution receipt");
         check(JsonSerializer.Serialize(new CodeMessage("user","legacy"))=="{\"Role\":\"user\",\"Content\":\"legacy\"}","legacy journal serialization and checkpoint hashes are unchanged when no reasoning exists");
@@ -104,6 +104,17 @@ static class CodeNativeChecks
         var malformed=new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Call("call_a","create_file","{broken")+End())));
         rejected=false;try{await malformed.Next(messages,_=>{},default);}catch(CodeResponseException){rejected=true;}
         check(rejected,"malformed native arguments are rejected without heuristic code repair");
+        // agent-loop.md §17: a closing answer that ran out of room is kept as far as it got and the run ends normally.
+        var cut=await new CodeLocalModel(profile,"","default",_=>{},()=>new LocalAiClient(new Handler(Event(new{content="Built the app and the tests pass. Next you could"})+End("length")))).Next(messages,_=>{},default);
+        check(cut.Tool==null&&cut.CutShort&&cut.Message=="Built the app and the tests pass. Next you could","agent-loop §17: a closing answer cut off by the output limit is kept, marked cut short, not rejected");
+        using(var store=new CodeStore(Path.Combine(root,"closing-cut-short")))
+        {
+            var session=store.New(Path.Combine(root,"workspace"));session.Permission=CodePermission.ReadOnly;
+            await new CodeEngine(store,new ScriptedModel(new CodeAction("Read the files. The summary of",null,default){CutShort=true}),(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(session,"Summarize the project.",default);
+            var answer=session.Turns.Last(t=>t.Role=="assistant").Text;
+            check(session.State=="Completed"&&answer.StartsWith("Read the files. The summary of",StringComparison.Ordinal)&&answer.EndsWith(CodeEngine.ClosingCutShort,StringComparison.Ordinal)&&session.Detail.EndsWith("summary cut short",StringComparison.Ordinal),
+                "agent-loop §17: a cut-short closing answer completes the run with the words so far and says it was cut short (not Failed)");
+        }
     }
     sealed class Handler(string response):HttpMessageHandler
     {
@@ -116,14 +127,14 @@ static class CodeNativeChecks
                 using var json=JsonDocument.Parse(await request.Content.ReadAsStringAsync(ct));var value=json.RootElement;
                 if(path is "/apply-template" or "/v1/chat/completions")
                 {
-                    bool valid=PublicTools.SetEquals(value.GetProperty("tools").EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&value.GetProperty("temperature").GetDouble()==1&&value.GetProperty("top_p").GetDouble()==.95&&value.GetProperty("top_k").GetInt32()==20&&!value.GetProperty("parallel_tool_calls").GetBoolean();
+                    bool valid=value.TryGetProperty("tools",out var offered)&&PublicTools.SetEquals(offered.EnumerateArray().Select(t=>t.GetProperty("function").GetProperty("name").GetString()!))&&!value.TryGetProperty("response_format",out _)&&!value.TryGetProperty("temperature",out _)&&!value.TryGetProperty("top_p",out _)&&!value.TryGetProperty("top_k",out _)&&value.GetProperty("parallel_tool_calls").GetBoolean();
                     if(path=="/apply-template")MeasuredWithTools=valid;else GenerationWithTools=valid;
                 }
             }
             switch(path)
             {
                 case "/v1/models":body="{\"data\":[{\"id\":\"native-test\"}]}";break;
-                case "/props":body=JsonSerializer.Serialize(new{build_info="test",chat_template="macro flint_text <arg_key> tool_calls <think></think>",default_generation_settings=new{n_ctx=32768}});break;
+                case "/props":body=JsonSerializer.Serialize(new{build_info="test",chat_template="macro flint_text <arg_key> tool_calls <think></think>",chat_template_caps=new{supports_tool_calls=true},default_generation_settings=new{n_ctx=32768}});break;
                 case "/apply-template":body="{\"prompt\":\"Measured native history\"}";break;
                 case "/tokenize":body="{\"tokens\":[1,2,3,4]}";break;
                 case "/v1/chat/completions":body=response;media="text/event-stream";break;

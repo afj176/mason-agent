@@ -37,7 +37,8 @@ public sealed partial class MainWindow
     }
     FrameworkElement BuildCodeWorkspace()
     {
-        try { codeStore = new CodeStore(Store.Root); }
+        // harness-speed §9: open from the session index; a session is read in full when it is opened.
+        try { codeStore = new CodeStore(Store.Root, lazy: true); }
         catch (Exception error) { return TroubleNotice("Code sessions are unavailable", error.Message, "Close another Mason Agent instance using this profile, or inspect the saved session files. Existing sessions have not been replaced."); }
         var store = codeStore!;
         var references = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
@@ -168,11 +169,50 @@ public sealed partial class MainWindow
         }
         var internetModes = new Segmented("Internet", CodeAccess.Internet.Select(c => (c.Name, (string?)null)).ToArray(), 1, stretch: true);
         var internetDetail = CodeNote("", 12); internetDetail.TextWrapping = TextWrapping.Wrap;
+        // §7: Local servers (a project setting) and, when the one-time administrator network setup is missing or from an
+        // older Mason, the offer to run it (one administrator prompt).
+        var localServers = new ToggleSwitch { Header = "Local servers", OnContent = "Commands may run and reach servers on this computer", OffContent = "Commands cannot use localhost", HorizontalAlignment = HorizontalAlignment.Stretch };
+        AutomationProperties.SetName(localServers, "Local servers");
+        localServers.Toggled += (_, _) => { if (!updating && session != null) { try { CodeLocalServers.Set(store.SettingsRoot, session.Workspace, localServers.IsOn); } catch (IOException) { } } };
+        var networkSetupNote = CodeNote("", 11); networkSetupNote.TextWrapping = TextWrapping.Wrap;
+        var networkSetup = Button("Set up sandbox…", (_, _) => { });
+        networkSetup.Click += async (_, _) =>
+        {
+            networkSetup.IsEnabled = false;
+            try
+            {
+                var helper = Path.Combine(AppContext.BaseDirectory, "sandbox-setup", "Mason.SandboxSetup.exe");
+                if (!File.Exists(helper)) throw new IOException("The optional setup helper is missing. Install the complete Mason Agent release.");
+                using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(helper, "install") { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden }) ?? throw new IOException("The setup did not start.");
+                await process.WaitForExitAsync();
+                CodeSandboxFolders.Forget();
+                networkSetupNote.Text = CodeSandboxNetwork.Ready && CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned ? "Sandbox setup is ready: every program reaches the internet through Mason, Local servers can be turned on, Git works in projects under your user folder, and Windows PowerShell runs in Auto." : "Setup did not complete. Commands keep using Mason's relay for Node, Python and .NET, and Git cannot run in projects under your user folder.";
+            }
+            catch (Exception error) { networkSetupNote.Text = "Sandbox setup · " + error.Message; }
+            finally { networkSetup.IsEnabled = true; ShowNetworkSetup(); }
+        };
+        void ShowNetworkSetup()
+        {
+            var state = CodeSandboxNetwork.State(); bool folders = CodeSandboxFolders.Current && CodePowerShellLogging.Provisioned;
+            bool current = state == CodeSandboxNetwork.SetupState.Current && folders;
+            networkSetup.Visibility = current ? Visibility.Collapsed : Visibility.Visible;
+            networkSetup.Content = state == CodeSandboxNetwork.SetupState.Outdated || state == CodeSandboxNetwork.SetupState.Current && !folders ? "Update sandbox setup…" : "Set up sandbox…";
+            if (!current && !networkSetupNote.Text.StartsWith("Setup", StringComparison.Ordinal) && !networkSetupNote.Text.StartsWith("Sandbox setup ·", StringComparison.Ordinal))
+                networkSetupNote.Text = state == CodeSandboxNetwork.SetupState.Outdated
+                    ? "The sandbox setup is from an older Mason. Run it again (one administrator prompt)."
+                    : state == CodeSandboxNetwork.SetupState.Current
+                    ? "Git cannot run in projects under your user folder, or Windows PowerShell cannot start, until the setup runs again (one administrator prompt)."
+                    : "Sandboxed commands reach the internet only from Node, Python and .NET, and Git cannot run in projects under your user folder. A one-time administrator setup fixes both and enables Local servers.";
+            networkSetupNote.Visibility = networkSetupNote.Text.Length == 0 || current && !networkSetupNote.Text.StartsWith("Sandbox setup is ready", StringComparison.Ordinal) ? Visibility.Collapsed : Visibility.Visible;
+            localServers.IsEnabled = state == CodeSandboxNetwork.SetupState.Current && session != null;
+            bool was = updating; updating = true;
+            try { localServers.IsOn = session != null && CodeLocalServers.Enabled(store.SettingsRoot, session.Workspace); } finally { updating = was; }
+        }
         var advanced = new Expander { Header = advancedHeader, Content = Stack(shells, shellPath, setupPowerShell, setupHint, setupResult), IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(advanced, "Advanced");
         Flyout accessFlyout = null!;
         var accessSettings = CodeLink("Project settings", (_, _) => { });
-        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, advanced, accessSettings);
+        var accessContent = Stack(Stack2(accessTitle, accessSubtitle), Text("Changes", 12), changeList, Text("Internet", 12), internetModes.View, internetDetail, localServers, networkSetup, networkSetupNote, advanced, accessSettings);
         accessContent.Width = 360;
         accessFlyout = Fluent.Acrylic(new Flyout { Content = new ScrollViewer { Content = accessContent, MaxHeight = 640, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Placement = FlyoutPlacementMode.TopEdgeAlignedLeft });
         accessChip.Flyout = accessFlyout;
@@ -521,7 +561,7 @@ public sealed partial class MainWindow
         ModelReadyChanged += () => DispatcherQueue.TryEnqueue(async () =>
         {
             if (!heldSend || !ModelReady) return;
-            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send();
+            heldSend = false; holdLine.Visibility = Visibility.Collapsed; await Send(resume: draft.Text.Trim() == CodeContinue.Request && CodeContinue.Offered(session));
         });
         composerBody = new StackPanel { Spacing = 0 };
         // A closed InfoBar keeps its margin, so each one leaves the layout while it is closed.
@@ -1203,7 +1243,7 @@ public sealed partial class MainWindow
         sessions.ItemInvoked+=(_,e)=>
         {
             if(updating||codeOperation!=null||(e.InvokedItem as TreeViewNode)?.Content is not CodeProjectItem item)return;
-            if(item.Session!=null)Select(item.Session);
+            if(item.Session!=null){if(store.Find(item.Session.Id) is {} picked)Select(picked);}
             else SelectProject(item.Project);
         };
         sessions.Expanding+=(_,e)=>{if(!updating&&e.Node.Content is CodeProjectItem{Session:null} item)PersistExpansion(item.Project,true);};
@@ -1404,7 +1444,7 @@ public sealed partial class MainWindow
         };
         removeCodeProject = RemoveProject;
         Select(session);
-        Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); };
+        Closed += (_, _) => { draftSave.Stop(); pendingApproval?.TrySetResult(false); foreach (var entry in viewerEntries.Values) entry.Dispose(); reviewDesk?.Dispose(); Save(); store.Dispose(); CodeLanguageHelper.StopAll(); };
         // MASON_LIVE_DEMO: the sample project in Ask mode, the message typed and sent as the Send button would.
         liveDemoCode = text => { Navigate("Code"); CaptureProject(); if (session == null) return Task.CompletedTask; session.Mode = "ask"; if (profiles.SelectedItem == null && profiles.Items.Count > 0) profiles.SelectedIndex = 0; if (text.Length == 0) return Task.CompletedTask; draft.Text = text; return Send().ContinueWith(_ => LiveTrace.Log("state", state.Text), TaskScheduler.FromCurrentSynchronizationContext()); };
         return page;
@@ -1563,6 +1603,7 @@ public sealed partial class MainWindow
                 foreach (var radio in changeChoices) radio.IsChecked = (CodePermission)radio.Tag == permission;
                 internetModes.Select(Math.Max(0, Array.FindIndex(CodeAccess.Internet, c => c.Mode == internet)), false);
                 internetDetail.Text = CodeAccess.InternetChoice(internet).Detail;
+                ShowNetworkSetup();
                 accessLabel.Text = session == null ? "Access" : CodeAccess.Label(session);
                 changesLabel.Text = session == null ? "Ask before changes" : CodeAccess.Level(session).Name;
                 ToolTipService.SetToolTip(levelChip, session == null ? "What Mason may do" : CodeAccess.Level(session).Detail + " Shift+Tab to switch.");
@@ -1648,7 +1689,7 @@ public sealed partial class MainWindow
             if (session == null || !input.StartsWith('/')) return false;
             int space = input.IndexOf(' ');
             string name = (space < 0 ? input : input[..space]).ToLowerInvariant(), rest = space < 0 ? "" : input[(space + 1)..].Trim();
-            if (name is not ("/access" or "/tools" or "/network" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
+            if (name is not ("/access" or "/tools" or "/network" or "/sandbox" or "/policy" or "/skills" or "/mcp" or "/bundle" or "/bundles" or "/languages" or "/language" or "/update")) return false;
             void Show(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)
             {
                 commandText.Text = text; commandNotice.Severity = severity; commandNotice.Title = input.Length > 60 ? input[..60] + "…" : input; commandNotice.IsOpen = true;
@@ -1687,6 +1728,7 @@ public sealed partial class MainWindow
                         if (codeOperation != null && rest.Length > 0) throw new InvalidOperationException("Change the network after the current run.");
                         Show(CodeNetworkSettings.SessionCommand(rest, owner, Store.Root)); ShowAccess(); Enable(); Save();
                         break;
+                    case "/sandbox": Show(CodeSandboxRoots.Command(rest, Store.Root, owner.Workspace)); break;
                     case "/policy": Show(CodeProjectPolicy.Command(rest, Store.Root, owner.Workspace)); CountTools(); break;
                     case "/bundle" or "/bundles": Show(CodeBundles.Command(rest, Store.Root)); CountTools(); break;
                     case "/languages" or "/language":
@@ -1718,9 +1760,16 @@ public sealed partial class MainWindow
                         int Index() { int at = words.Length < 2 ? -1 : servers.FindIndex(s => s.Name.Equals(words[1], StringComparison.OrdinalIgnoreCase)); return at >= 0 ? at : throw new ArgumentException("No MCP server named " + words.ElementAtOrDefault(1) + ". /mcp lists them."); }
                         switch (verb)
                         {
+                            case "import":
+                                Show(CodeMcpNative.ImportProject(owner.Workspace, Store.Root)); CountTools(); break;
                             case "" or "list":
-                                Show(servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + (s.Executable ?? s.Endpoint) + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools)))));
+                            {
+                                // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
+                                var importable = CodeMcpNative.Importable(owner.Workspace, Store.Root);
+                                var hint = importable.Count == 0 ? "" : "This project's .mcp.json lists " + string.Join(", ", importable) + ". Type /mcp import to register them.";
+                                Show((servers.Count == 0 ? "No MCP servers. /mcp add opens Add tools on Connectors." : string.Join("\n", servers.Select(s => s.Name + "  " + s.Transport + (s.Enabled ? "" : "  off") + "\n  " + (s.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", s.Tools))))) + (hint.Length == 0 ? "" : "\n" + hint));
                                 break;
+                            }
                             case "on" or "off":
                             {
                                 int at = Index(); servers[at] = servers[at] with { Enabled = verb == "on" }; CodeMcpRegistry.Save(Store.Root, servers);
@@ -1750,7 +1799,7 @@ public sealed partial class MainWindow
         }
         async Task RefreshWorkspaceFiles(CodeSession owner, bool force = false)
         {
-            int revision = owner.Activities.Count(a => a.State == "Completed" && a.Tool is "create_file" or "create_directory" or "edit_file" or "replace_file" or "apply_edits" or "run_command" or "run_shell");
+            int revision = owner.Activities.Count(a => a.State == "Completed" && a.Tool is "write_file" or "create_file" or "create_directory" or "edit_file" or "replace_file" or "apply_edits" or "run_command" or "run_shell");
             if (!force && fileRefreshOwner == owner && fileRefreshRevision == revision) return;
             fileRefreshOwner = owner; fileRefreshRevision = revision;
             int sequence = ++fileRefreshSequence, generation = fileGeneration;
@@ -1845,7 +1894,7 @@ public sealed partial class MainWindow
                 if (profiles.SelectedIndex < 0 && choices.Length > 0)
                 {
                     var running = modelServing.Running.Where(s => s.Owner.IsRunning).Select(s => s.Profile.Id).ToHashSet();
-                    var recent = store.Sessions.Where(s => s.Model != null).OrderByDescending(s => s.Updated).Select(s => s.Model!.Value);
+                    var recent = store.Summaries.Where(s => s.Model != null).Select(s => s.Model!.Value);
                     var pick = choices.FirstOrDefault(c => running.Contains(c.Id))
                         ?? recent.Select(id => choices.FirstOrDefault(c => c.Id == id)).FirstOrDefault(c => c != null)
                         ?? choices[0];
@@ -2099,7 +2148,7 @@ public sealed partial class MainWindow
                 if (turn.Text.Length == 0 || (turn.Role == "assistant" &&
                     System.Text.RegularExpressions.Regex.IsMatch(turn.Text, @"^(Checking the requested features\.|Completed · \d+ feature checks? passed · \d+ files? changed|\d+ feature checks? passed\. .*|\d+ tests? fails?\.|(Ready to review|Kept \d+ files?|Couldn't check this one|\d+ checks? failed|Nothing changed)(\s*·.*)?)$", System.Text.RegularExpressions.RegexOptions.Singleline))) continue;
                 // Keep the opening intent; repeated file-read narration remains in activity/history.
-                if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "list_files" or "search_text") continue;
+                if (turn.Role == "assistant" && activityShown && turn.ActivityCount == 1 && turn.FirstActivity < session.Activities.Count && session.Activities[turn.FirstActivity].Tool is "read_file" or "read_lines" or "list_files" or "search_files" or "search_text") continue;
                 string viewKey = turn.Role + "|" + turn.Text;
                 if (!turnViews.TryGetValue(index, out var view) || view.Key != viewKey)
                 {
@@ -2158,7 +2207,7 @@ public sealed partial class MainWindow
             AddResultCard();
             if (session.State is not ("Running" or "Awaiting review"))
             {
-                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending));
+                if (session.Ending is { } ending && CodeRunEnding.Explains(ending.Code)) desired.Add(EndingCard(session, ending, CodeContinue.Offered(session) ? () => _ = ContinueRun() : null));
                 if (session.SuggestedNote is { Length: > 0 } suggested)
                 {
                     var owner = session;
@@ -2526,7 +2575,22 @@ public sealed partial class MainWindow
                 await bitmap.SetSourceAsync(stream);
                 approvalBody.Children.Add(new Image { Source = bitmap, MaxHeight = 200, Stretch = Stretch.Uniform });
             }
-            approvalBody.Children.Add(Row(allow, always, decline));
+            // A question with named choices (the sandbox question): one button per choice, in order, the first accented.
+            var choices = CodeApprovalChoices.Of(request);
+            if (choices.Length >= 2)
+            {
+                if (CodeApprovalChoices.Title(request) is { } choiceTitle && !elsewhere) ((TextBlock)heading.Children[0]).Text = choiceTitle;
+                var choiceRow = Row();
+                for (int i = 0; i < choices.Length; i++)
+                {
+                    int index = i;
+                    var choice = Button(choices[i], (_, _) => completion.TrySetResult(CodeApprovalChoices.Choose(request, index, choices.Length)), i == 0);
+                    AutomationProperties.SetName(choice, choices[i]);
+                    choiceRow.Children.Add(choice);
+                }
+                approvalBody.Children.Add(choiceRow);
+            }
+            else approvalBody.Children.Add(Row(allow, always, decline));
             if (elsewhere) approvalBody.Children.Add(Button("Go to it", (_, _) => { if (owner != null) { SelectView(CodeWorkspaceView.Workbench); CodePanels.Hide(owner == session ? owner : session!); Arrange(); } }));
             var approvalCard = ChatSurface(approvalBody, new Thickness(16, 14, 16, 14));
             approvalHost.Content = approvalCard; FadeIn(approvalCard);
@@ -2610,7 +2674,15 @@ public sealed partial class MainWindow
             }
             finally { dialogOpen = false; }
         }
-        async Task Send()
+        // Continue on the step-limit card (harness-speed §8): the same request resumes with a fresh step budget. It goes
+        // through the one send path, so held models, follow-ups and records behave exactly as for a typed message.
+        async Task ContinueRun()
+        {
+            if (!CodeContinue.Offered(session) || codeOperation != null || aiOperation != null) return;
+            updating = true; draft.Text = CodeContinue.Request; updating = false;
+            await Send(resume: true);
+        }
+        async Task Send(bool resume = false)
         {
             if (BackgroundLive(session)) { state.Text = "This run is working in the background. Watch it here; continue it once it is done."; return; }
             if(liveEngine!=null && session==liveOwner){SubmitFollowUp(false);return;}
@@ -2647,8 +2719,10 @@ public sealed partial class MainWindow
                 var model = SessionModels(active, profile, value => OnUi(() => context.Text = value), value => OnUi(() => active.Detail = value));
                 var engine = new CodeEngine(store, model, Approve, RefreshRun) { ModelName = profile.DisplayName };
                 liveEngine=engine;liveOwner=active;Enable();
+                active.ActionLimit = CodeStepLimit.Saved(Store.Root); // Settings › General › Step limit, shared with /steps
                 submittedDraft = draft.Text;
-                var task = engine.Run(active, input, cancellation.Token, includeReview: true);
+                // Continue (harness-speed §8) resumes through the engine; anything else is a new request.
+                var task = resume && CodeEngine.CanContinue(active) ? engine.Continue(active, cancellation.Token) : engine.Run(active, input, cancellation.Token, includeReview: true);
                 await task; updating = true; draft.Text = active.Draft; updating = false; RenderTranscript(); RenderTabs(); Arrange(); state.Text = CodeCheckWords.StatusLine(active.Detail); title.Text = active.Title;
                 try
                 {

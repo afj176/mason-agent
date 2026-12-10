@@ -33,7 +33,7 @@ static class HarnessRecoveryChecks
             },
             messages =>
             {
-                check(messages[0].Content.Contains("\"index.html\""), "the system inventory includes the file just written");
+                check(messages.Skip(1).Any(m => m.Content.Contains("Created index.html")), "the write result names the file just written (the system prompt stays frozen for the request)");
                 return Done();
             });
         await new CodeEngine(store, recovery, (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Create a small bear food store in HTML.", default);
@@ -45,7 +45,7 @@ static class HarnessRecoveryChecks
             _ => Tool("create_directory", new { path = outside }),
             messages =>
             {
-                check(messages[^1].Content.Contains("Use a relative workspace path") && !messages[^1].Content.Contains("already declined"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("Use a relative workspace path") && !CodeProtocol.LastSaved(messages)!.Content.Contains("already declined"),
                     "absolute path denial supplies recovery guidance instead of inventing a user decline");
                 // The project's own absolute path is now read as '.', so the second wrong attempt is another folder outside it.
                 return Tool("create_directory", new { path = Path.Combine(area, "another-project") });
@@ -68,15 +68,16 @@ static class HarnessRecoveryChecks
 
         await new CodeEngine(store, new Actions(_ => Tool("create_directory", new { path = "." }), _ => Done(), _ => Done(), _ => Done()),
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Add an about page.", default);
-        check(session.State == "Failed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
-            !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory and an earlier run's files cannot satisfy Build completion");
-        check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with create_file"),
+        // agent-loop.md §1: no completion gate; the model's answer ends the run and the failed step stays visible.
+        check(session.State == "Completed" && session.Activities.Any(a => a.Result.Contains("Directory already exists")) &&
+            !File.Exists(Path.Combine(project, "about.html")), "an already-existing directory is reported to the model and its answer ends the run: " + session.State);
+        check(session.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create. Create the requested files now with write_file"),
             "creating the open project folder tells the model there is nothing to create and to write the files next");
         await new CodeEngine(store, new Actions(
             _ => Tool("create_directory", new { path = Path.GetFileName(project) }),
             messages =>
             {
-                check(messages[^1].Content.Contains("nothing to create"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("nothing to create"),
                     "naming the project folder as a directory is not redirected into a no-op create of '.'");
                 return Tool("create_directory", new { path = "." });
             },
@@ -84,8 +85,9 @@ static class HarnessRecoveryChecks
             (_, _) => throw new Exception("Creating the open project folder must not ask for review"), () => { }).Run(reviewed, "Add a contact page.", default);
         check(reviewed.Activities.Last(a => a.Tool == "create_directory").Result.Contains("nothing to create"),
             "review mode answers a root directory call without an approval prompt");
-        check(session.Turns.Last().Text.Contains("completion was rejected") && session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("Finished.")),
-            "a rejected completion is labeled in the visible transcript and its raw response retained in the journal");
+        // agent-loop.md §11: no completion is rejected; the answer shown is the model's own and it is kept in the journal.
+        check(session.Turns.Last().Text.Contains("Finished.") && !session.Turns.Last().Text.Contains("completion was rejected") && session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("Finished.")),
+            "the model's answer is shown as written and its raw response retained in the journal");
 
         await new CodeEngine(store, new Actions(_ => Tool("create_file", new { path = "about.html", content = "<h1>About</h1>" }), _ => Done()),
             (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "/new Create about.html.", default);
@@ -96,7 +98,7 @@ static class HarnessRecoveryChecks
             _ => Tool("create_file", new { path = "about.html", content = "replacement" }),
             messages =>
             {
-                check(messages[^1].Content.Contains("already exists") && messages[^1].Content.Contains("read_file"),
+                check(CodeProtocol.LastSaved(messages)!.Content.Contains("already exists") && CodeProtocol.LastSaved(messages)!.Content.Contains("read_file"),
                     "duplicate create receipts explain how to continue without overwriting");
                 return Tool("create_file", new { path = "contact.html", content = "<h1>Contact</h1>" });
             },
@@ -123,8 +125,8 @@ static class HarnessRecoveryChecks
             _ => throw new CodeResponseException("Fixture reached its generation limit.", fragment),
             messages =>
             {
-                check(messages[^1].Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal) &&
-                    !messages[^1].Content.Contains("discarded-fragment") && messages[^1].Content.Contains("smaller complete file"),
+                check(CodeProtocol.LastSaved(messages)!.Content.StartsWith(CodeProtocol.ResponseRepairPrefix, StringComparison.Ordinal) &&
+                    !CodeProtocol.LastSaved(messages)!.Content.Contains("discarded-fragment") && CodeProtocol.LastSaved(messages)!.Content.Contains("smaller complete file"),
                     "response repair retains rejected bytes for inspection and sends concise correction guidance to the model");
                 return Tool("create_file", new { path = "recovered.html", content = "<h1>Recovered</h1>" });
             },
@@ -138,7 +140,7 @@ static class HarnessRecoveryChecks
         check(truncated.Activities.TakeLast(3).All(a => a.Tool == "model_response" && a.Result.Contains("partial")) &&
             truncated.Detail.Contains("Three consecutive") && truncated.Activities.Count(a => a.Tool == "model_response") == 6,
             "repair budget resets after a valid action and retains the final rejected response");
-        var repairSchema = CodeSchema.Action(true, available: new HashSet<string> { "create_file" }, rootIsOnlyDirectory: true, compactNewFile: true);
+        var repairSchema = CodeSchema.Action(true, available: new HashSet<string> { "create_file" }, compactNewFile: true);
         var fields = repairSchema.GetProperty("properties").GetProperty("tool").GetProperty("anyOf")[0].GetProperty("properties")
             .GetProperty("arguments").GetProperty("properties");
         // create_file now creates missing parent folders, so a nested path is reachable and the path is not pattern-limited.
@@ -163,7 +165,7 @@ static class HarnessRecoveryChecks
         const string page = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><h1>Honey Shop</h1><button onclick=\"document.querySelector('output').textContent='Cart updated'\">Add honey</button><output></output>";
         var specs = new AcceptanceCheck[] { new(1,"Store heading","browser_heading","./index.html","","Honey Shop"), new(2,"Add honey to cart","browser_click","index.html","Add honey","Cart updated") };
         var model = new AcceptanceFixture(specs,Tool("create_file",new { path="index.html",content=page }),Done());
-        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart.",default);
+        await new CodeEngine(store,model,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"Show the store heading \"Honey Shop\" and add honey to the cart. Check it yourself.",default);
         var plan = task.Turns[0].Acceptance!;
         check(task.State=="Completed" && plan.Results.Count==2 && plan.Results.All(r=>r.Passed && r.Detail.Contains("390px and 1280px")),"Auto observes the heading and a real click on two viewport sizes before completing");
         var broken = page.Replace("document.querySelector('output').textContent='Cart updated'","void 0");
@@ -176,7 +178,8 @@ static class HarnessRecoveryChecks
         File.WriteAllText(Path.Combine(root,"index.html"),broken.Replace("<output></output>","<output>Cart updated</output>"));
         var resume = new AcceptanceFixture([],Tool("create_file",new { path="notes.txt",content="delivery" }),Done(),Done(),Done());
         await new CodeEngine(store,resume,(_,_)=>throw new Exception("Unexpected review"),()=>{}).Run(task,"continue",default);
-        check(task.State=="Needs verification" && resume.Plans==0 && task.Activities.Last().Result.Contains("already visible") && !task.Turns.Last().Text.Contains("Finished."),"resume rechecks the pinned interaction and rejects a pre-rendered result despite an unrelated file write");
+        // agent-loop.md §11: the model's answer stays its answer; the status says the check still fails.
+        check(task.State=="Needs verification" && resume.Plans==0 && task.Activities.Last(a=>a.Tool=="acceptance_checks").Result.Contains("already visible"),"resume rechecks the pinned interaction and rejects a pre-rendered result despite an unrelated file write");
         var missing = await CodeAcceptance.Prepare("Show the store heading and calculate sales tax.",new AcceptanceFixture([specs[0]]),scope,scope.Files(),default);
         check(missing.Checks.Count==2 && missing.Checks[1].Kind=="unverified","an omitted request clause fails closed");
         File.WriteAllText(Path.Combine(root,"index.html"),page.Replace("</button>", "</button><script src='broken.js'></script>"));
@@ -220,22 +223,26 @@ static class HarnessRecoveryChecks
         var steps = new Actions(
             messages =>
             {
-                var nativeListing = CodeSchema.NativeTools(rootIsOnlyDirectory: messages[0].RootIsOnlyDirectory)[0];
-                check(nativeListing.GetProperty("function").GetProperty("parameters").GetProperty("properties").GetProperty("path")
-                    .GetProperty("const").GetString() == ".", "a flat workspace exposes only the actual root for directory listings");
+                var nativeListing = CodeSchema.NativeTools()[0];
+                check(!nativeListing.GetProperty("function").GetProperty("parameters").GetProperty("properties").GetProperty("path").TryGetProperty("const", out _),
+                    "agent-loop §15: a flat workspace does not narrow the listing tool to the root (the tool list never depends on the project's state)");
                 return Tool("create_directory", new { path = "inventory}}," });
             },
             _ => Tool("create_file", new { path = "inventory/page.html", content = "nested accidentally" }),
             _ => Done());
         await new CodeEngine(store, steps, (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a page here.", default);
         check(session.State == "Blocked" && !Directory.EnumerateDirectories(project).Any(), "ambiguous root writes leave no accidental directory or file");
+        var toolLists = new List<string>();
+        string Tools(IReadOnlyList<CodeMessage> messages) => CodeSchema.NativeTools(CodeSchema.Available(messages)).GetRawText();
         await new CodeEngine(store, new Actions(
-            _ => Tool("create_directory", new { path = "./inventory" }),
+            messages => { toolLists.Add(Tools(messages)); return Tool("create_directory", new { path = "./inventory" }); },
             messages =>
             {
+                toolLists.Add(Tools(messages));
                 check(!messages[0].RootIsOnlyDirectory, "empty subdirectories are available immediately after creation");
                 return Tool("create_file", new { path = "inventory/page.html", content = "intentional" });
-            }, _ => Done()), (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a nested inventory directory.", default);
+            }, messages => { toolLists.Add(Tools(messages)); return Done(); }), (_, _) => throw new Exception("Unexpected review"), () => { }).Run(session, "Create a nested inventory directory.", default);
+        check(toolLists.Count == 3 && toolLists.Distinct().Count() == 1, "agent-loop §15: the tool list stays byte-for-byte the same while a subfolder appears during the run");
         check(File.ReadAllText(Path.Combine(project, "inventory", "page.html")) == "intentional", "explicit same-name child directories work normally");
         Directory.CreateDirectory(Path.Combine(project, "inventory}}"));
         File.WriteAllText(Path.Combine(project, "inventory}}", "literal"), "two");
@@ -261,14 +268,15 @@ static class HarnessRecoveryChecks
         var finish = CodeProtocol.Parse("""{"version":1,"message":"","tool":{"name":"finish","arguments":{"summary":"The file contains one."}}}""");
         await new CodeEngine(store, new Actions(_ => readExisting, _ => Tool("open_file", new { path = "./first.txt" }), messages =>
         {
-            check(messages[0].AvailableTools is { } tools && !tools.Contains("read_file") && !tools.Contains("open_file") && messages[^1].Content.Contains("unchanged_since_activity"),
+            check(messages[0].StepTools is { } tools && !tools.Contains("read_file") && !tools.Contains("open_file") && messages[0].AvailableTools!.Contains("read_file") && CodeProtocol.LastSaved(messages)!.Content.Contains("unchanged_since_activity"),
                 "equivalent read and open calls on the same bytes share a recovery path and return a concise receipt");
             return finish;
         }), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Inspect first.txt.", default);
         check(session.State == "Completed" && session.Turns.Last().Text == "The file contains one.", "explicit finish returns a normal final answer");
         session.Mode = "build";
         await new CodeEngine(store, new Actions(_ => finish, _ => finish, _ => finish), (_, _) => throw new Exception("Unexpected approval"), () => { }).Run(session, "Implement something new.", default);
-        check(session.State == "Failed" && session.Detail.Contains("No work is claimed complete"), "explicit finish cannot bypass Build delivery evidence");
+        // agent-loop.md §1: a Build answer with no change ends the run with that answer; nothing claims work was done.
+        check(session.State == "Completed" && session.Turns.Last().Text == "The file contains one.", "an explicit finish in Build ends with the model's answer and no change: " + session.Detail);
         if (OperatingSystem.IsWindows())
         {
             session.Mode = "build";
@@ -276,15 +284,16 @@ static class HarnessRecoveryChecks
             CodeAction Run(string script) => Tool("run_command", new { executable = cmd, arguments = new[] { "/d", "/c", script }, directory = "." });
             var verify = Run("if not exist verified.txt exit /b 7");
             await new CodeEngine(store, new Actions(_ => verify, _ => Run("exit /b 0"), _ => Done()), (_, _) => Task.FromResult(true), () => { }).Run(session, "/new Verify the verified.txt file.", default);
-            check(session.State == "Needs verification" && session.Turns.Last().Text.Contains("failed"), "an unrelated successful command cannot clear a failed check");
+            // agent-loop.md §1: a failed command no longer gates the end of the run; the model decides what it means.
+            check(session.State == "Completed" && session.Activities.Any(a => a.Tool == "run_command" && a.ExitCode == 7), "a failed command is reported to the model and does not gate the end of the run");
             await new CodeEngine(store, new Actions(_ => verify, _ => Tool("create_file", new { path = "verified.txt", content = "ready" }), _ => verify, _ => Done()), (_, _) => Task.FromResult(true), () => { }).Run(session, "Correct the file and rerun its check.", default);
-            check(session.State == "Completed", "a successful rerun of the failed command clears the outstanding check");
+            check(session.State == "Completed", "a corrected file and a passing rerun end the run");
         }
     }
 
     static void CheckRootReceipt(IReadOnlyList<CodeMessage> messages, string requested, Action<bool, string> check)
     {
-        using var envelope = JsonDocument.Parse(messages[^1].Content);
+        using var envelope = JsonDocument.Parse(CodeProtocol.LastSaved(messages)!.Content);
         var receipt = envelope.RootElement;
         check(receipt.GetProperty("state").GetString() == "Completed", $"list_files {requested} completed in the selected workspace");
         // The receipt carries the tool's JSON result as an object, so it is escaped once.

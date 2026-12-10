@@ -48,7 +48,7 @@ public static class CodeToolRows
     public static IReadOnlyList<CodeToolGroup> Groups(string root, string workspace, CodePermission access, CodeNetworkMode internet)
     {
         HashSet<string> off;
-        try { off = new(CodeProjectPolicy.Load(root, workspace)?.DisabledTools ?? [], StringComparer.Ordinal); }
+        try { off = CodeProjectPolicy.Off(CodeProjectPolicy.Load(root, workspace)?.DisabledTools ?? []); }
         catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException) { off = new(StringComparer.Ordinal); }
         var builtIn = new List<CodeToolRow>();
         foreach (var row in Rows)
@@ -119,7 +119,7 @@ public static class CodeToolRows
                 var names = (row.Tools ?? []).Where(t => CodeToolCatalog.Find(t)?.AlwaysOn != true).ToArray();
                 CodeProjectPolicy.Edit(root, workspace, p => p with
                 {
-                    DisabledTools = on ? p.DisabledTools.Where(t => !names.Contains(t)).ToArray() : p.DisabledTools.Concat(names).Distinct().Order(StringComparer.Ordinal).ToArray()
+                    DisabledTools = on ? p.DisabledTools.Where(t => !names.Any(n => CodeSchema.Canonical(n) == CodeSchema.Canonical(t))).ToArray() : CodeProjectPolicy.Canonical(p.DisabledTools.Concat(names))
                 });
                 break;
             case CodeToolRowKind.Skill:

@@ -25,8 +25,8 @@ static class AsksChecks
         check(plain.Options.Length == 0 && !CodeAsks.HasPanel(plain), "a question without answers is asked in words only");
         check(Rejects(new { question = "Pick", options = new[] { "Only one" } }) && Rejects(new { question = "Pick", options = new[] { "a", "b", "c", "d", "e" } }) &&
               Rejects(new { question = "Pick", options = new[] { "Same", "same" } }) && Rejects(new { question = "Pick", options = new[] { "a", "b" }, recommended = 3 }) &&
-              Rejects(new { question = "Pick", options = new[] { "a", new string('x', 81) } }) && Rejects(new { question = "Pick", options = new[] { "a", "b" }, extra = 1 }),
-            "ask_user options are 2–4 different short answers and recommended names one of them");
+              !Rejects(new { question = "Pick", options = new[] { "a", new string('x', 81) } }) && Rejects(new { question = "Pick", options = new[] { "a", "b" }, extra = 1 }),
+            "ask_user options are 2–4 different answers (never refused for length, agent-loop.md §6) and recommended names one of them");
 
         // ask_user with answers stops the run, keeps the question in the reply and the ask on the session.
         var asked = store.New(project); asked.Mode = "ask";

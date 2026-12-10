@@ -20,6 +20,35 @@ std::string read_file(const fs::path& path) {
     return out.str();
 }
 
+namespace {
+void print_into(std::string& print, const fs::path& path, int depth) {
+    std::error_code failure;
+    const fs::file_status status = fs::status(path, failure);
+    if (failure || !fs::exists(status)) {
+        print += path.string() + "|-;";
+        return;
+    }
+    const auto modified = fs::last_write_time(path, failure);
+    print += path.string() + "|" + std::to_string(failure ? 0 : static_cast<long long>(modified.time_since_epoch().count()));
+    if (!fs::is_directory(status)) {
+        print += "|" + std::to_string(fs::file_size(path, failure)) + ";";
+        return;
+    }
+    print += ";";
+    if (depth <= 0) return;
+    std::vector<fs::path> inside;
+    for (fs::directory_iterator it(path, failure), end; !failure && it != end; it.increment(failure)) inside.push_back(it->path());
+    std::sort(inside.begin(), inside.end());
+    for (const fs::path& item : inside) print_into(print, item, depth - 1);
+}
+}  // namespace
+
+std::string disk_print(const std::vector<fs::path>& paths, int depth) {
+    std::string print;
+    for (const fs::path& path : paths) print_into(print, path, depth);
+    return print;
+}
+
 void write_file_atomic(const fs::path& path, const std::string& content) {
     if (path.has_parent_path()) fs::create_directories(path.parent_path());
     fs::path temporary = path;

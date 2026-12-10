@@ -80,7 +80,8 @@ final class ModelMemoryTests: XCTestCase {
         // 32 layers × 8 KV heads × (128 + 128) × 2 bytes: head size is the embedding over the heads.
         XCTAssertEqual(profile.kvBytesPerToken, 32 * 8 * 256 * 2)
         XCTAssertEqual(profile.weightBytes, size(file))
-        XCTAssertEqual(profile.workspaceBytes, 0.75 * gib)
+        XCTAssertEqual(profile.workspaceBytes, 0.75 * gib + ModelMemory.batchBytes(), "the compute buffer for 1,024-token micro-batches is counted")
+        XCTAssertEqual(ModelMemory.batchBytes(), 0.5 * gib)
         XCTAssertEqual(profile.workspacePerToken, 0)
         XCTAssertEqual(profile.maxContext, 32768)
         XCTAssertTrue(profile.contextDeclared)
@@ -157,7 +158,7 @@ final class ModelMemoryTests: XCTestCase {
         let convolution: Double = kernelTail * (inner + 2 * groups * stateSize)
         let perLayer: Double = stateSize * inner + convolution
         let state: Double = 30 * perLayer * 8
-        XCTAssertEqual(profile.workspaceBytes, 0.75 * gib + state)
+        XCTAssertEqual(profile.workspaceBytes, 0.75 * gib + ModelMemory.batchBytes() + state)
         XCTAssertEqual(profile.maxContext, 262144)
         XCTAssertTrue(profile.basis.hasPrefix("Qwen hybrid: 10 full-attention + 30 recurrent layers"))
 
@@ -299,10 +300,12 @@ final class ModelMemoryTests: XCTestCase {
 
     func testRecommend() {
         XCTAssertEqual(ModelMemory.recommend(profile, memory: memory), ContextRecommendation(gpu: true, context: 8192, text: "Suggested: 8K on GPU · largest likely fit"))
-        // Room for everything: the suggestion stops at 32K even when the model goes further.
+        // Room for everything: the suggestion goes up to the model's maximum, and stops at 128K (harness-speed.md 4).
         let roomy = MemoryReading(freeBytes: 64 * gib, totalBytes: 128 * gib, label: "Unified memory")
         var long = profile; long.maxContext = 131072
-        XCTAssertEqual(ModelMemory.recommend(long, memory: roomy).context, 32768)
+        XCTAssertEqual(ModelMemory.recommend(long, memory: roomy).context, 131072)
+        long.maxContext = 262144
+        XCTAssertEqual(ModelMemory.recommend(long, memory: MemoryReading(freeBytes: 400 * gib, totalBytes: 512 * gib, label: "Unified memory")).context, 131072)
         // Weights fit but even a small context is tight: the CPU, because the GPU has little headroom.
         let heavy = ModelMemoryProfile(weightBytes: 6 * gib, kvBytesPerToken: 131072, workspaceBytes: 0.75 * gib, maxContext: 32768)
         XCTAssertEqual(ModelMemory.assess(heavy, memory: memory, context: 512).state, .tight)

@@ -177,6 +177,8 @@ public enum FileMentions {
         guard let references = session.references, !references.isEmpty else { return nil }
         var parts = ["Files the user referenced, as they are now:"]
         for path in references {
+            // A picture goes beside the request as an image, or as a note (harness-parity §13), not as text.
+            if Documents.isImage(path) { parts.append("--- \(path)\n[an image: sent with the request]"); continue }
             do {
                 var text = try workspace.read(path)
                 if text.count > referenceCharacters { text = String(text.prefix(referenceCharacters)) + "\n[… cut at \(referenceCharacters) characters]" }

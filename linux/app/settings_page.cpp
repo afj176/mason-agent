@@ -10,6 +10,7 @@
 #include "delivery.hpp"
 #include "experiments.hpp"
 #include "network.hpp"
+#include "sandbox.hpp"
 #include "policy.hpp"
 #include "roles.hpp"
 #include "updates.hpp"
@@ -215,6 +216,40 @@ void SettingsPage::build_changes() {
         page->controller_.set_keep_defaults(now);
     }), this);
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), commit);
+    // How many model steps one request takes before it pauses; Continue on the pause card gives it a fresh budget.
+    GtkWidget* steps = adw_spin_row_new_with_range(Agent::kMinActionLimit, Agent::kMaxActionLimit, 1);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(steps), "Step limit");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(steps), "Model steps one request may take before Mason pauses it (1–500). Continue on the pause card resumes it with a fresh budget.");
+    adw_spin_row_set_value(ADW_SPIN_ROW(steps), Agent::step_limit(Preferences::load().step_limit));
+    g_signal_connect(steps, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        const int chosen = Agent::step_limit(static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
+        preferences.step_limit = chosen == Agent::kActionLimit ? 0 : chosen;
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), steps);
+    // No time limit by default; time spent waiting for you never counts (docs/design/agent-loop.md §8).
+    GtkWidget* minutes = adw_spin_row_new_with_range(0, 1440, 5);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(minutes), "Time limit");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(minutes), "Minutes one request may work before Mason pauses it. 0 is no limit. Time spent waiting for you never counts.");
+    adw_spin_row_set_value(ADW_SPIN_ROW(minutes), Preferences::load().time_limit_minutes);
+    g_signal_connect(minutes, "notify::value", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        preferences.time_limit_minutes = std::max(0, static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(row))));
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), minutes);
+    // The before-and-after test proof, off by default (docs/design/agent-loop.md §2).
+    GtkWidget* prove = adw_switch_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(prove), Agent::kProveLabel);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(prove), "When a run changes code, Mason runs the project's tests on the change and on the code before it, in a temporary Git worktree.");
+    adw_switch_row_set_active(ADW_SWITCH_ROW(prove), Preferences::load().prove_changes);
+    g_signal_connect(prove, "notify::active", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+        Preferences preferences = Preferences::load();
+        preferences.prove_changes = adw_switch_row_get_active(ADW_SWITCH_ROW(row));
+        preferences.save();
+    }), nullptr);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(group), prove);
     gtk_box_append(page_.gobj(), group);
 }
 
@@ -379,6 +414,8 @@ void SettingsPage::refresh() {
     if (!workspace.empty() && rules.rules().empty()) row(approvals, "No saved rules", "Choose Always Allow… on an approval to save one for this project.");
     for (size_t index = 0; index < rules.rules().size(); index++) {
         const auto& rule = rules.rules()[index];
+        // The sandbox's own choices are listed under Sandbox.
+        if (starts_with(rule.tool, "sandbox_")) continue;
         AdwActionRow* line = row(approvals, "Allow " + replace_all(rule.tool, "_", " "), "when it starts with  " + rule.prefix);
         button(line, "Revoke", [report, home, workspace, index] {
             report([&] {
@@ -593,6 +630,35 @@ void SettingsPage::refresh() {
         button(line, "Remove", [report, home, host] { report([&] { network_settings::forget_in_chat(home, host); }); });
     }
 
+    // ---- sandbox (docs/design/sandbox.md) ----
+    if (!workspace.empty()) {
+        const sandbox::ProjectSettings box = sandbox::load(home, workspace);
+        AdwPreferencesGroup* sandbox_group = group(content_, "Sandbox", "Commands in Auto write " + project + ", your cache folder and a private /tmp. Credential folders and Mason's data are hidden. When something is blocked, Mason asks and keeps your answer here.");
+        for (const std::string& folder : box.writable) {
+            AdwActionRow* line = row(sandbox_group, folder, "Commands may write here in " + project);
+            button(line, "Remove", [report, home, workspace, folder] { report([&] { sandbox::forget_write(home, workspace, folder); }); });
+        }
+        for (const std::string& path : box.deny_read) {
+            AdwActionRow* line = row(sandbox_group, path, "Hidden from commands in " + project);
+            button(line, "Remove", [report, home, workspace, path] { report([&] { sandbox::forget_deny_read(home, workspace, path); }); });
+        }
+        for (const std::string& name : box.env_pass) {
+            AdwActionRow* line = row(sandbox_group, name, "Passed through to commands although its name looks secret");
+            button(line, "Remove", [report, home, workspace, name] { report([&] { sandbox::forget_env(home, workspace, name); }); });
+        }
+        AdwActionRow* reads = row(sandbox_group, "Block reading outside the project", "Hides your whole home folder from commands, except the folders they may write.");
+        toggle(reads, box.hide_home, "Block reading outside the project", [report, home, workspace](bool on) { report([&] { sandbox::set_hide_home(home, workspace, on); }); });
+        std::string servers_detail = "A server one command starts can be reached by later commands and by your browser at the same localhost port.";
+        if (box.local_servers) {
+            for (int port : sandbox::forwarded_ports(workspace)) servers_detail += "\nhttp://127.0.0.1:" + std::to_string(port);
+        }
+        AdwActionRow* servers = row(sandbox_group, "Local servers", servers_detail);
+        toggle(servers, box.local_servers, "Local servers", [report, home, workspace](bool on) { report([&] { sandbox::set_local_servers(home, workspace, on); }); });
+        entry_row(sandbox_group, "Allow writing to a folder", "~/.npm  or  /full/path", "Allow", [report, home, workspace](const std::string& text) { report([&] { sandbox::allow_write(home, workspace, text); }); });
+        entry_row(sandbox_group, "Hide a path from commands", "~/secrets  or  config/local.env", "Hide", [report, home, workspace](const std::string& text) { report([&] { sandbox::deny_read(home, workspace, text); }); });
+        entry_row(sandbox_group, "Pass a variable through", "NPM_TOKEN", "Pass", [report, home, workspace](const std::string& text) { report([&] { sandbox::pass_env(home, workspace, text); }); });
+    }
+
     // ---- code search by meaning ----
     AdwPreferencesGroup* search_group = group(content_, "Code search by meaning", "With an embeddings server chosen, Mason can find code from a description such as “where are invoice totals calculated”. Any server on this computer that answers /v1/embeddings works, for example llama-server --embedding with an embeddings model.");
     auto typed = [&c, home](const std::string& arguments) {
@@ -645,6 +711,17 @@ void SettingsPage::refresh() {
             AdwActionRow* clear_row = row(policy_group, "Policy " + policy->name, policy->expires != 0 ? "It lapses by itself; see /policy for the date." : "It stays until you remove it.");
             button(clear_row, "Remove Policy", [run] { run("/policy", "clear"); });
         }
+    }
+
+    // ---- model servers on other computers (docs/design/harness-parity.md §15) ----
+    {
+        AdwPreferencesGroup* remote_group = group(content_, "Model servers on other computers", "A model server elsewhere on your network, used only once you add it here. Its API key is sent to that host only.");
+        for (const RemoteServer& server : remote_servers(home)) {
+            const std::string url = server.url;
+            AdwActionRow* line = row(remote_group, url, std::string("Remote") + (server.key.empty() ? "" : " · with an API key"));
+            button(line, "Remove", [run, url] { run("/remote", "remove " + url); });
+        }
+        entry_row(remote_group, "Add a server", "http://192.168.1.20:8080  [API_KEY]", "Add", [run](const std::string& text) { run("/remote", "add " + text); });
     }
 
     // ---- model roles ----

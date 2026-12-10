@@ -59,7 +59,7 @@ public enum LiveWords {
         let size = lines > 1 ? " · \(lines) lines" : ""
         switch name {
         case "write_file": return "Writing \(file)\(size)"
-        case "edit_file", "apply_edits": return "Editing \(about.isEmpty ? "a file" : about)\(size)"
+        case "edit_file", "apply_edits", "apply_patch": return "Editing \(about.isEmpty ? "a file" : about)\(size)"
         case "read_file", "read_lines": return about.isEmpty ? "Reading a file" : "Reading \(about)"
         case "list_files": return about.isEmpty || about == "." ? "Listing the project" : "Listing \(about)"
         case "search_files", "search_next": return about.isEmpty ? "Searching" : "Searching for \(about)"
@@ -84,6 +84,8 @@ public struct LiveTurn: Equatable {
     /// Never a row's label or counts: the row carries those (live-runs.md, "One activity line").
     public private(set) var status: String
     public let started: Date
+    /// The model's plan from update_plan, as it last sent it.
+    public private(set) var plan: [PlanStep] = []
     private var nextId = 0
     /// Which model call of the turn is streaming, so a tool row is matched to the call that announced it.
     private var call = 0
@@ -176,7 +178,11 @@ public struct LiveTurn: Equatable {
             // The line names only the phase; what the engine says (inside a call or around one) is Working.
             _ = text
             if status != LiveWords.preparing || !items.isEmpty { status = LiveWords.working }
-        case .followUp, .caught, .progress:
+        case .plan(let steps):
+            // The step in progress is the run line's phrase (harness-parity §10).
+            plan = steps
+            if let running = steps.first(where: { $0.status == "in_progress" }) { status = running.step }
+        case .followUp, .caught, .progress, .steered:
             break
         }
     }

@@ -196,6 +196,23 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         }
     }
     /// <summary>Design review captures only: moves every row's clock back, as if the turn had been working that long.</summary>
+    /// <summary>The id the next row will get, to <see cref="Discard"/> back to.</summary>
+    public int Mark { get { lock (gate) return nextId; } }
+    /// <summary>harness-parity §2: a dropped reply is thrown away, so the text, thinking and unrun tool rows it streamed
+    /// since <paramref name="mark"/> go. Rows linked to an activity stay.</summary>
+    public void Discard(int mark)
+    {
+        lock (gate)
+        {
+            FlushThink();
+            items.RemoveAll(i => i.Id >= mark && i.Activity == null && i.Kind is CodeLiveKind.Text or CodeLiveKind.Thinking or CodeLiveKind.Tool);
+            version++;
+        }
+    }
+    List<CodePlanStep> plan = [];
+    /// <summary>update_plan's steps as the model last sent them (harness-parity §10).</summary>
+    public IReadOnlyList<CodePlanStep> Plan { get { lock (gate) return plan.ToList(); } }
+    public void SetPlan(IReadOnlyList<CodePlanStep> steps) { lock (gate) { plan = steps.ToList(); version++; } }
     public void Backdate(double seconds)
     {
         long ticks = (long)(seconds * Stopwatch.Frequency);
@@ -236,7 +253,7 @@ public sealed class CodeLiveTurn : ICodeLiveSink
         lock (gate)
         {
             var open = items.LastOrDefault(i => i.Ended == null && !(i.Activity is { } a && a.State is not ("Pending" or "Running")));
-            return open?.Kind switch
+            string phase = open?.Kind switch
             {
                 CodeLiveKind.Ready => "Getting ready",
                 CodeLiveKind.Thinking => "Thinking",
@@ -245,6 +262,8 @@ public sealed class CodeLiveTurn : ICodeLiveSink
                 CodeLiveKind.Check => "Checking",
                 _ => "Working"
             };
+            // harness-parity §10: the plan's step in progress is on the run line.
+            return CodePlanStep.Current(plan) is { } step ? phase + " · " + step : phase;
         }
     }
 }
@@ -284,10 +303,10 @@ public static class CodeLiveLabels
         return tool switch
         {
             "create_file" or "replace_file" or "write_file" => "Writing" + (target.Length > 0 ? target : " a file") + Lines(lines),
-            "edit_file" or "apply_edits" or "undo_part" => "Editing" + (target.Length > 0 ? target : " a file") + Lines(lines),
+            "edit_file" or "apply_edits" or "apply_patch" or "undo_part" => "Editing" + (target.Length > 0 ? target : " a file") + Lines(lines),
             "read_file" or "open_file" => "Reading" + (target.Length > 0 ? target : " a file"),
             "list_files" => "Listing" + (target.Length > 0 && path != "." ? target : " files"),
-            "search_text" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
+            "search_text" or "search_files" => "Searching" + (command is { Length: > 0 } ? " for “" + command + "”" : " the project"),
             "run_command" or "run_shell" => "Running" + (command is { Length: > 0 } ? " " + command : " a command"),
             "create_directory" => "Creating" + (target.Length > 0 ? target : " a folder"),
             "web_fetch" => "Reading a web page", "web_search" => "Searching the web",
@@ -300,6 +319,7 @@ public static class CodeLiveLabels
             "delegate_task" => "Handing part of the work to a helper",
             "ask_user" => "Asking you",
             "request_access" => "Asking for access",
+            "update_plan" => "Updating the plan",
             _ when tool == CodeVisualCheck.Tool => "Looking at the page",
             _ when tool.StartsWith("workflow_", StringComparison.Ordinal) => "Running the project's " + tool[9..].Replace('_', ' ') + " step",
             _ => char.ToUpperInvariant(tool.Replace('_', ' ')[0]) + tool.Replace('_', ' ')[1..] + target

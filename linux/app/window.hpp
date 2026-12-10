@@ -298,6 +298,9 @@ private:
     Gtk::MenuButton plus_;
     Gtk::Popover plus_popover_;
     Gtk::MenuButton comments_pill_;
+    /// Pictures attached to the next request; clicking the pill removes them.
+    Gtk::Button images_pill_;
+    void choose_images();
     Gtk::Popover comments_popover_;
     Gtk::Box comments_list_{Gtk::Orientation::VERTICAL, 4};
     // ---- the review panel (review_panel.cpp, docs/design/thread-first.md §3) ----
@@ -581,8 +584,10 @@ private:
     bool updating_ = false;
     std::string sidebar_shown_, changes_shown_;
     /// Whether each session waits for review, by session id: the fingerprint it was read for, and the answer.
-    std::map<std::string, std::pair<std::string, bool>> review_cache_;
     bool has_review_cached(const Session& item);
+    /// Each project's .git/HEAD modification time and the branch it named.
+    std::map<std::string, std::pair<long long, std::string>> head_cache_;
+    std::string tools_disk_print_, chips_disk_print_;
 };
 
 }  // namespace mason::app

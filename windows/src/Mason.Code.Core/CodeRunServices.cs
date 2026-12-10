@@ -35,6 +35,10 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         public string Key {get;}=key;
     }
     readonly Dictionary<string,Job> jobs=[];
+    /// <summary>This request's hooks (docs/design/harness-parity.md §12).</summary>
+    public CodeHookRun? Hooks {get;set;}
+    /// <summary>Hosts of HTTPS MCP servers the user let this request talk to (§11).</summary>
+    public HashSet<string> McpHosts {get;}=new(StringComparer.OrdinalIgnoreCase);
     /// <summary>The language servers this request has started.</summary>
     public CodeLanguageSessions Languages {get;}=new();
     readonly Lazy<ProjectWorkflows> manifest=new(()=>ProjectWorkflows.Load(scope));
@@ -42,7 +46,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
     public string Start(string executable,string[] arguments,string directory)
     {
         if(jobs.Count>=24||jobs.Values.Count(j=>!j.Task.IsCompleted)>=3)throw new InvalidOperationException("Background job limit reached.");
-        var resolved=CodeCommand.ResolveExecutable(executable,scope.Root);
+        (var resolved,arguments)=CodeCommand.ResolveCommand(executable,arguments,scope.Root);
         var working=scope.Resolve(directory,true);
         if(arguments.Length>40||arguments.Any(a=>a.Length>4000))throw new ArgumentException("Invalid job arguments.");
         var key=JsonSerializer.Serialize(new{executable=resolved,arguments,directory=working});
@@ -71,7 +75,7 @@ internal sealed class CodeRunServices(CodeWorkspace scope,CancellationToken life
         }catch(OperationCanceledException)when(stop&&!ct.IsCancellationRequested){if(unverified.GetValueOrDefault(job.Key)=="Outcome pending")unverified.Remove(job.Key);return new(JsonSerializer.Serialize(new{id,state="Stopped"}));}
     }
     public bool NeedsCollection=>jobs.Values.Any(j=>!j.Collected);
-    public CodeRepositoryMap Map { get; } = new(scope);
+    public CodeRepositoryMap Map { get; } = CodeRepositoryMap.For(scope);
     public CodeRepositorySearch Search {get;}=new(scope);
     public int WorkerCalls {get;set;}
     public HashSet<string> Enabled {get;}=new(StringComparer.Ordinal);

@@ -22,6 +22,7 @@ Type a request and each step prints as it finishes. Approvals take one key: `y` 
 | `/changes review\|keep` | Review changes when a run is done, or keep them |
 | `/changes commit on\|off` | Also commit after each run |
 | `/new` · `/resume` · `/compact` · `/status` | Start, continue, shrink or inspect a session |
+| `/continue` · `/steps [N]` | Resume a request paused at its step limit with a fresh budget; show or set the limit (default 200, up to 500) |
 | `/sessions delete N` · `/fork N` · `/export` · `/import FILE` | Delete a session (asks first), start over from before request N, or move a session between computers |
 | `/reasoning off\|low\|medium\|high` | How long the model thinks before answering |
 | `/model` | Switch between running models |

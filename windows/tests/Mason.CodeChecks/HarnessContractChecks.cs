@@ -40,7 +40,7 @@ internal static class HarnessContractChecks
         using(var store=new CodeStore(data)){
             var session=store.New(project);session.Permission=CodePermission.Auto;
             File.WriteAllText(Path.Combine(project,"first.txt"),"ready");
-            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"Create first.txt containing \"ready\".",default);
+            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"Create first.txt containing \"ready\". Check it yourself.",default);
             var plan=session.Turns.Single(t=>t.Acceptance!=null).Acceptance!;
             id=plan.RequirementIds.Single();revision=plan.VerifiedRevision!;
             check(session.State=="Completed" && revision.Length==64,"an existing artifact must pass its current observable requirement");
@@ -48,24 +48,27 @@ internal static class HarnessContractChecks
         }
         using(var store=new CodeStore(data)){
             var session=store.Sessions.Single();File.WriteAllText(Path.Combine(project,"second.txt"),"shipped");
-            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"Create second.txt containing \"shipped\".",default);
+            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"Create second.txt containing \"shipped\". Check it yourself.",default);
             var plan=session.Turns.Last(t=>t.Acceptance!=null).Acceptance!;
-            check(session.State=="Needs verification" && session.Activities.Count(a=>a.Tool=="run_command")==1 && session.Activities.Any(a=>a.State=="Outcome unknown"),"unknown command outcome survives restart and blocks completion without replay");
+            // agent-loop.md §1: a command's outcome no longer gates the end of a run; it is kept, never replayed.
+            check(session.State=="Completed" && session.Activities.Count(a=>a.Tool=="run_command")==1 && session.Activities.Any(a=>a.State=="Outcome unknown"),"unknown command outcome survives restart without replay and does not gate completion");
             check(plan.RequirementIds.Length==2 && plan.RequirementIds[0]==id,"ordinary follow-up retains the first stable requirement ID");
             File.WriteAllText(Path.Combine(project,"first.txt"),"regressed");
             await CodeAcceptance.Verify(plan,scope,CodePermission.Auto,default);
             check(plan.Results.Count==2 && !plan.Results[0].Passed && plan.Results[1].Passed && plan.VerifiedRevision!=revision,"current revision independently rechecks the old and new features");
-            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"/new Create second.txt containing \"shipped\".",default);
+            await new CodeEngine(store,model,(_,_)=>Task.FromResult(false),()=>{}).Run(session,"/new Create second.txt containing \"shipped\". Check it yourself.",default);
             check(session.State=="Completed" && session.Turns.Last(t=>t.Acceptance!=null).Acceptance!.RequirementIds.Length==1,"explicit new task has a fresh requirement set and command boundary");
         }
         var web=Directory.CreateDirectory(Path.Combine(area,"browser")).FullName;
         using(var store=new CodeStore(data)){
             var session=store.New(web);session.Permission=CodePermission.Auto;
             var flow=new BrowserRecovery();
-            await new CodeEngine(store,flow,(_,_)=>throw new Exception("Unexpected approval"),()=>{}).Run(session,"Build a map viewer",default);
-            check(flow.Repaired && session.State=="Completed" && session.Activities.Any(a=>a.Tool=="browser_load" && a.Result.Contains("index.html:")) &&
+            await new CodeEngine(store,flow,(_,_)=>throw new Exception("Unexpected approval"),()=>{}).Run(session,"Build a map viewer. Check it yourself.",default);
+            // agent-loop.md §9: writing an HTML file no longer starts a browser check by itself; the checks the user asked for
+            // run when the model finishes, and a requirement with no automatic check stays for the user to try.
+            check(flow.Repaired && !session.Activities.Any(a=>a.Tool=="browser_load") && session.State=="Completed" &&
                 session.Turns.Single(t=>t.Acceptance!=null).Acceptance!.Results.Any(r=>r.Passed && r.Check.Kind=="browser_text"),
-                "an inline syntax error on a page over 4 KB is repaired autonomously while a subjective requirement stays for you to try");
+                "a written page gets no automatic browser check, the asked-for checks run at the end, and a subjective requirement stays for you to try: "+session.State+" · "+session.Detail);
             File.WriteAllText(Path.Combine(web,"handler.js"),"document.querySelector('button').onclick=()=>{throw Error('broken click')};");
             File.WriteAllText(Path.Combine(web,"index.html"),"<button>Open</button><script src='handler.js'></script>");
             var checkedPage=new AcceptanceCheck(1,"Open map","browser_click","index.html","Open","Map opened");
@@ -79,9 +82,10 @@ internal static class HarnessContractChecks
             var build=store.New(Directory.CreateDirectory(Path.Combine(area,"generated")).FullName);
             build.Permission=CodePermission.Auto;
             await new CodeEngine(store,new BrokenBinding(),(_,_)=>throw new Exception("Unexpected approval"),()=>{}).Run(build,
-                "Clicking the button \"Start\" must show \"Ready\".",default);
-            check(build.State=="Completed" && build.Activities.Any(a=>a.Tool=="replace_file" && a.State=="Completed") &&
-                build.Activities.Any(a=>a.Result.Contains("Assignment to constant variable")), "Edge identifies a reassigned binding and Auto repairs its own file before accepting the interaction");
+                "Clicking the button \"Start\" must show \"Ready\". Check it yourself.",default);
+            check(build.State=="Completed" && build.Activities.Any(a=>a.Tool=="edit_file" && a.State=="Completed") && build.Turns.Last().Text=="The Start button now shows Ready." &&
+                build.Messages.Count(m=>m.Content.StartsWith("Mason checked your work and found this:",StringComparison.Ordinal))==1 &&
+                build.Activities.Any(a=>a.Result.Contains("Assignment to constant variable")), "Edge identifies a reassigned binding, the finding goes back to the model once, and its repair passes: "+build.State+" · "+build.Detail);
             var desktop=store.New(Directory.CreateDirectory(Path.Combine(area,"desktop")).FullName);desktop.Permission=CodePermission.Auto;
             var specification=new BrowserContract(1,null,[new("start","Start shows Ready","index.html",[new("click","button"),new("text","output","Ready")])]);
             var form="Build this page.\r\r```mason.acceptance.json\r"+JsonSerializer.Serialize(specification)+"\r```";
@@ -107,7 +111,13 @@ internal static class HarnessContractChecks
         int calls;
         public Task<CodeAction> Next(IReadOnlyList<CodeMessage> messages,Action<string> stream,CancellationToken ct)
         {
-            if(calls++>0)throw new Exception("Expected a host repair of the observed binding");
+            // agent-loop.md §2: the checks the user asked for go back to the model once, and the model repairs its own page.
+            if(calls++>0)
+            {
+                if(messages.LastOrDefault(m=>m.Role=="user") is {} last && last.Content.StartsWith("Mason checked your work and found this:",StringComparison.Ordinal) && last.Content.Contains("Assignment to constant variable"))
+                    return Task.FromResult(new CodeAction("Fix the binding","edit_file",JsonSerializer.SerializeToElement(new{path="index.html",old_text="const value = '';",new_text="let value = '';"})));
+                return Task.FromResult(new CodeAction("The Start button now shows Ready.",null,default));
+            }
             string content="<!doctype html><html><body><button>Start</button><output></output><script>\nconst value = '';\ndocument.querySelector('button').onclick=()=>{\nvalue = 'Ready';\ndocument.querySelector('output').textContent=value;\n};\n</script></body></html>";
             return Task.FromResult(new CodeAction("Create page","create_file",JsonSerializer.SerializeToElement(new{path="index.html",content})));
         }
@@ -125,6 +135,12 @@ internal static class HarnessContractChecks
             if(messages[0].PageRepair is {} repair){
                 Repaired=repair.Evidence.Contains("JavaScript error") && repair.File.Content.Length>4000;
                 return Task.FromResult(new CodeAction("Repair map","replace_file",JsonSerializer.SerializeToElement(new{path=repair.File.Path,expected_sha256=repair.File.Sha256,content=repair.File.Content.Replace("let = ;","let ready = true;")})));
+            }
+            // agent-loop.md §2: what the checks found comes back once, and the model repairs its own page.
+            if(!Repaired && messages.LastOrDefault(m=>m.Role=="user") is {} last && last.Content.StartsWith("Mason checked your work and found this:",StringComparison.Ordinal))
+            {
+                Repaired=true;
+                return Task.FromResult(new CodeAction("Repair map","edit_file",JsonSerializer.SerializeToElement(new{path="index.html",old_text="let = ;",new_text="let ready = true;"})));
             }
             return Task.FromResult(new CodeAction("Finished.",null,default));
         }

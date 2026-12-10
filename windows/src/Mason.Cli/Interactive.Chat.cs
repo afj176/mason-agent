@@ -55,7 +55,7 @@ internal sealed partial class Interactive
         using (library)
         {
             using var store = Open(host, place);
-            var session = store.Sessions.FirstOrDefault(s => s.Workspace.Equals(place, StringComparison.OrdinalIgnoreCase)) ?? store.New(place);
+            var session = (store.Summaries.FirstOrDefault(s => s.Workspace.Equals(place, StringComparison.OrdinalIgnoreCase)) is { } row ? store.Find(row.Id) : null) ?? store.New(place);
             var app = new Interactive(host, new CodeWorkspace(place), store, session) { chats = library };
             if (values.TryGetValue("endpoint", out var endpoint))
                 app.profile = new AiEndpointProfile { Name = values["model"], Endpoint = LocalAiClient.ValidateEndpoint(endpoint).AbsoluteUri, Model = values["model"], ManagedCapability = AiCapability.Chat };

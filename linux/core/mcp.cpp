@@ -1,7 +1,11 @@
 #include "mcp.hpp"
+#include "mcp_oauth.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
+#include <map>
+#include <mutex>
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
@@ -26,8 +30,7 @@ bool McpServer::allows_resource(const std::string& uri) const { return std::find
 namespace mcp {
 namespace {
 
-constexpr size_t kReplyLimit = 128 * 1024;
-constexpr double kDeadlineSeconds = 20;
+constexpr size_t kReplyLimit = 1024 * 1024;
 
 fs::path file(const fs::path& home) { return home / "mcp-servers.json"; }
 
@@ -66,8 +69,8 @@ struct Link {
 
 /// Streamable HTTP: each message is a POST, answered with JSON or a short event stream.
 struct HttpLink : Link {
-    const McpServer& server;
-    const CancelToken& cancel;
+    const McpServer server;
+    const CancelToken cancel;
     std::string session;
     HttpLink(const McpServer& s, const CancelToken& c) : server(s), cancel(c) {}
 
@@ -83,10 +86,27 @@ struct HttpLink : Link {
         json message = {{"jsonrpc", "2.0"}, {"method", method}, {"params", parameters}};
         if (id) message["id"] = id;
         std::vector<std::string> headers = {"Content-Type: application/json", "Accept: application/json, text/event-stream"};
+        bool authorized = false;
+        for (const auto& [header, value] : server.headers) {
+            headers.push_back(header + ": " + value);
+            authorized = authorized || to_lower(header) == "authorization";
+        }
         if (!session.empty()) headers.push_back("Mcp-Session-Id: " + session);
         if (method != "initialize") headers.push_back(std::string("MCP-Protocol-Version: ") + kProtocolVersion);
+        // OAuth (§11): a token from an earlier sign-in goes with every request; a 401 starts the sign-in once.
+        const bool signs_in = !authorized && !server.token_home.empty();
+        std::optional<std::string> token = signs_in ? oauth::access_token(server.token_home, server.endpoint) : std::nullopt;
         std::map<std::string, std::string> reply_headers;
-        const HttpResponse response = http_send("POST", server.endpoint, headers, message.dump(), kDeadlineSeconds, kReplyLimit, &reply_headers, cancel);
+        std::vector<std::string> sent = headers;
+        if (token) sent.push_back("Authorization: Bearer " + *token);
+        HttpResponse response = http_send("POST", server.endpoint, sent, message.dump(), server.timeout_seconds, kReplyLimit, &reply_headers, cancel);
+        if (response.status == 401 && signs_in) {
+            const oauth::Token signed_in = oauth::sign_in(server.token_home, server.endpoint, reply_headers["www-authenticate"], 300, cancel);
+            sent = headers;
+            sent.push_back("Authorization: Bearer " + signed_in.access_token);
+            reply_headers.clear();
+            response = http_send("POST", server.endpoint, sent, message.dump(), server.timeout_seconds, kReplyLimit, &reply_headers, cancel);
+        }
         if (response.status < 200 || response.status >= 300) throw Error(server.name + " answered " + method + " with HTTP " + std::to_string(response.status) + ".");
         if (method == "initialize" && reply_headers.count("mcp-session-id")) session = reply_headers["mcp-session-id"];
         if (!id) return nullptr;
@@ -115,13 +135,12 @@ struct HttpLink : Link {
 
 /// A server started as a program: one JSON message per line on its standard input and output.
 struct ProgramLink : Link {
-    const McpServer& server;
-    const CancelToken& cancel;
+    const McpServer server;
+    CancelToken cancel;
     pid_t child = -1;
     int to_child = -1, from_child = -1;
     std::string pending;
     size_t received = 0;
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(kDeadlineSeconds * 1000));
 
     ProgramLink(const McpServer& s, const CancelToken& c) : server(s), cancel(c) {
         int in[2], out[2];
@@ -192,6 +211,7 @@ struct ProgramLink : Link {
         sigaction(SIGPIPE, &previous, nullptr);
         if (written < line.size()) throw Error(server.name + " stopped before answering " + method + ".");
         if (!id) return nullptr;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(server.timeout_seconds * 1000));
         while (true) {
             size_t end;
             while ((end = pending.find('\n')) != std::string::npos) {
@@ -202,27 +222,201 @@ struct ProgramLink : Link {
             }
             check_cancel(cancel);
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            if (left <= 0) throw Error(server.name + " did not answer " + method + " within 20 seconds.");
+            if (left <= 0) throw Error(server.name + " did not answer " + method + " within " + std::to_string(static_cast<int>(server.timeout_seconds)) + " seconds.");
             pollfd wait{from_child, POLLIN, 0};
             if (poll(&wait, 1, static_cast<int>(std::min<long long>(left, 200))) <= 0) continue;
             char buffer[4096];
             const ssize_t count = read(from_child, buffer, sizeof buffer);
             if (count <= 0) throw Error(server.name + " stopped before answering " + method + ".");
             received += static_cast<size_t>(count);
-            if (received > kReplyLimit) throw Error("The reply from " + server.name + " is larger than 128 KiB.");
+            if (received > kReplyLimit) throw Error("The reply from " + server.name + " is larger than 1 MiB.");
             pending.append(buffer, static_cast<size_t>(count));
         }
     }
 };
 
+struct Pooled {
+    std::shared_ptr<ProgramLink> link;
+    std::shared_ptr<std::mutex> lock;
+};
+std::mutex& pool_lock() {
+    static std::mutex lock;
+    return lock;
+}
+std::map<std::string, Pooled>& pool() {
+    static std::map<std::string, Pooled> links;
+    return links;
+}
+
 }  // namespace
 
-std::vector<McpServer> all(const fs::path& home) { return read_list(file(home)); }
+void stop_all() {
+    std::lock_guard<std::mutex> guard(pool_lock());
+    pool().clear();
+}
+
+std::string native_name(const std::string& server, const std::string& tool) {
+    std::string name = "mcp__" + server + "__" + tool;
+    for (char& c : name) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') c = '_';
+    }
+    return name.size() > 64 ? name.substr(0, 64) : name;
+}
+
+std::string remote_host(const McpServer& server) {
+    if (server.is_program() || !starts_with(server.endpoint, "https://")) return "";
+    const std::string rest = server.endpoint.substr(8);
+    return to_lower(rest.substr(0, rest.find_first_of(":/")));
+}
+
+std::vector<std::pair<McpServer, McpTool>> native_tools(const std::vector<McpServer>& servers, const CancelToken& cancel) {
+    static std::mutex lock;
+    static std::map<std::string, std::vector<McpTool>> known;
+    std::vector<std::pair<McpServer, McpTool>> found;
+    for (const McpServer& server : servers) {
+        const std::string key = server.name + "\x1f" + server.endpoint + server.executable;
+        std::vector<McpTool> offered;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (const auto cached = known.find(key); cached != known.end()) offered = cached->second;
+        }
+        if (!known.count(key)) {
+            try {
+                offered = discover(server, cancel);
+            } catch (const std::exception&) {
+            }
+            std::lock_guard<std::mutex> guard(lock);
+            known[key] = offered;
+        }
+        for (const McpTool& tool : offered) {
+            if (server.allows_tool(tool.name)) found.emplace_back(server, tool);
+        }
+    }
+    return found;
+}
+
+std::vector<McpServer> project_servers(const std::string& project) {
+    std::vector<McpServer> servers;
+    const fs::path file = fs::path(project) / ".mcp.json";
+    std::error_code failure;
+    if (!fs::is_regular_file(file, failure) || fs::file_size(file, failure) > 262144) return servers;
+    const json parsed = json::parse(read_file(file), nullptr, false);
+    if (!parsed.is_object() || !parsed.contains("mcpServers") || !parsed["mcpServers"].is_object()) return servers;
+    for (auto item = parsed["mcpServers"].begin(); item != parsed["mcpServers"].end(); ++item) {
+        const json& entry = item.value();
+        if (!entry.is_object()) continue;
+        McpServer server;
+        server.name = item.key();
+        if (entry.contains("url") && entry["url"].is_string()) {
+            server.endpoint = entry["url"].get<std::string>();
+        } else if (entry.contains("command") && entry["command"].is_string()) {
+            std::string command = entry["command"].get<std::string>();
+            // A bare program name is found on PATH, so the registration holds its full path.
+            if (command.find('/') == std::string::npos) {
+                const char* path = std::getenv("PATH");
+                for (const std::string& folder : split(path ? path : "", ':', false)) {
+                    if (access((fs::path(folder) / command).c_str(), X_OK) == 0) { command = (fs::path(folder) / command).string(); break; }
+                }
+            }
+            server.executable = command;
+            if (entry.contains("args") && entry["args"].is_array()) {
+                for (const json& argument : entry["args"]) {
+                    if (argument.is_string()) server.arguments.push_back(argument.get<std::string>());
+                }
+            }
+        } else {
+            continue;
+        }
+        if (entry.contains("headers") && entry["headers"].is_object()) {
+            for (auto header = entry["headers"].begin(); header != entry["headers"].end(); ++header) {
+                if (header.value().is_string()) server.headers[header.key()] = header.value().get<std::string>();
+            }
+        }
+        servers.push_back(std::move(server));
+    }
+    return servers;
+}
+
+std::vector<std::string> importable(const std::string& project, const fs::path& home) {
+    std::vector<std::string> names;
+    std::vector<McpServer> registered;
+    try {
+        registered = all(home);
+    } catch (const std::exception&) {
+    }
+    for (const McpServer& server : project_servers(project)) {
+        const bool known = std::any_of(registered.begin(), registered.end(), [&](const McpServer& item) { return to_lower(item.name) == to_lower(server.name); });
+        if (!known) names.push_back(server.name);
+    }
+    return names;
+}
+
+std::string import_project(const std::string& project, const fs::path& home) {
+    std::vector<McpServer> registered = all(home);
+    std::vector<std::string> added, skipped;
+    for (McpServer server : project_servers(project)) {
+        const bool known = std::any_of(registered.begin(), registered.end(), [&](const McpServer& item) { return to_lower(item.name) == to_lower(server.name); });
+        if (known) continue;
+        try {
+            validate(server);
+        } catch (const Error& error) {
+            skipped.push_back(server.name + " (" + error.what() + ")");
+            continue;
+        }
+        registered.push_back(server);
+        added.push_back(server.name);
+    }
+    if (added.empty() && skipped.empty()) return "Every server in .mcp.json is registered already.";
+    if (!added.empty()) save(registered, home);
+    std::string said = added.empty() ? "" : "Registered " + join(added, ", ") + " from .mcp.json. No tools are allowed yet: choose them with /mcp allow NAME TOOL… in mason.";
+    if (!skipped.empty()) said += std::string(said.empty() ? "" : "\n") + "Not registered: " + join(skipped, "; ");
+    return said;
+}
+
+std::vector<McpServer> all(const fs::path& home) {
+    std::vector<McpServer> servers = read_list(file(home));
+    for (McpServer& server : servers) server.token_home = home.string();
+    return servers;
+}
+
+namespace {
+std::string start_key(const McpServer& server) {
+    std::string text = server.executable;
+    for (const std::string& argument : server.arguments) text += "\x1f" + argument;
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    char out[17];
+    std::snprintf(out, sizeof out, "%016llx", static_cast<unsigned long long>(hash));
+    return out;
+}
+fs::path started_file(const fs::path& home) { return home / "mcp-started.json"; }
+}  // namespace
+
+bool start_approved(const McpServer& server, const fs::path& home) {
+    if (!server.is_program()) return true;
+    std::error_code failure;
+    if (!fs::is_regular_file(started_file(home), failure)) return false;
+    const json saved = json::parse(read_file(started_file(home)), nullptr, false);
+    return saved.is_object() && saved.contains(server.name) && saved[server.name] == start_key(server);
+}
+
+void remember_start(const McpServer& server, const fs::path& home) {
+    if (!server.is_program()) return;
+    std::error_code failure;
+    json saved = fs::is_regular_file(started_file(home), failure) ? json::parse(read_file(started_file(home)), nullptr, false) : json::object();
+    if (!saved.is_object()) saved = json::object();
+    saved[server.name] = start_key(server);
+    fs::create_directories(home);
+    write_file_atomic(started_file(home), saved.dump(1));
+}
 
 std::vector<McpServer> read_list(const fs::path& path) {
     std::error_code failure;
     if (!fs::exists(path, failure)) return {};
-    if (fs::file_size(path, failure) > 32768) throw Error("The MCP configuration is larger than 32 KiB.");
+    if (fs::file_size(path, failure) > 262144) throw Error("The MCP configuration is larger than 256 KiB.");
     const json parsed = json::parse(read_file(path), nullptr, false);
     if (!parsed.is_array()) throw Error("The MCP configuration in " + path.string() + " is not a list of servers.");
     std::vector<McpServer> servers;
@@ -238,6 +432,12 @@ std::vector<McpServer> read_list(const fs::path& path) {
         server.tools = strings(field(item, "tools"));
         server.arguments = strings(field(item, "arguments"));
         server.resources = strings(field(item, "resources"));
+        if (const json* value = field(item, "headers"); value && value->is_object()) {
+            for (auto header = value->begin(); header != value->end(); ++header) {
+                if (header.value().is_string()) server.headers[header.key()] = header.value().get<std::string>();
+            }
+        }
+        if (const json* value = field(item, "timeoutseconds"); value && value->is_number()) server.timeout_seconds = std::clamp(value->get<double>(), 1.0, 600.0);
         servers.push_back(std::move(server));
     }
     return servers;
@@ -278,10 +478,12 @@ void save(const std::vector<McpServer>& servers, const fs::path& home) {
             item["Arguments"] = server.arguments;
         }
         if (!server.resources.empty()) item["Resources"] = server.resources;
+        if (!server.headers.empty()) item["Headers"] = server.headers;
+        if (server.timeout_seconds != 20) item["TimeoutSeconds"] = server.timeout_seconds;
         list.push_back(std::move(item));
     }
     const std::string text = list.dump(2);
-    if (text.size() > 32768) throw Error("The MCP configuration is larger than 32 KiB.");
+    if (text.size() > 262144) throw Error("The MCP configuration is larger than 256 KiB.");
     fs::create_directories(home);
     write_file_atomic(file(home), text);
 }
@@ -303,10 +505,15 @@ void validate(const McpServer& server) {
         }
         return;
     }
-    // A literal loopback address only: a name could be pointed somewhere else.
+    // Plain http only to a literal loopback address (a name could be pointed somewhere else); anything else is https,
+    // and each new host asks before Mason talks to it (§11).
     static const std::regex pattern(R"(^http://(127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?(/[^#\s]*)?$)");
-    if (!std::regex_match(server.endpoint, pattern)) {
-        throw Error("Register an MCP server by its http address on this computer, such as http://127.0.0.1:8088/mcp.");
+    static const std::regex secure(R"(^https://[A-Za-z0-9.\-]+(:\d{1,5})?(/[^#\s]*)?$)");
+    if (!std::regex_match(server.endpoint, pattern) && !std::regex_match(server.endpoint, secure)) {
+        throw Error("Register an MCP server by its https address, or its http address on this computer such as http://127.0.0.1:8088/mcp.");
+    }
+    for (const auto& [header, value] : server.headers) {
+        if (header.empty() || header.find_first_of(":\r\n ") != std::string::npos || value.find_first_of("\r\n") != std::string::npos) throw Error("A header of " + server.name + " is not valid.");
     }
 }
 
@@ -314,15 +521,51 @@ std::string request(const McpServer& server, Operation operation, const std::str
     validate(server);
     if (operation == Operation::Call && !server.allows_tool(name)) throw Error(name + " is not in the tools allowed for " + server.name + ".");
     if (operation == Operation::Read && !server.allows_resource(name)) throw Error(name + " is not in the resources allowed for " + server.name + ".");
-    std::unique_ptr<Link> link;
-    if (server.is_program()) link = std::make_unique<ProgramLink>(server, cancel);
-    else link = std::make_unique<HttpLink>(server, cancel);
-    const json hello = link->send("initialize", {{"protocolVersion", kProtocolVersion}, {"capabilities", json::object()}, {"clientInfo", {{"name", "Mason Agent"}, {"version", "2.0"}}}}, 1);
-    if (!hello.is_object() || hello.value("protocolVersion", "") != kProtocolVersion) throw Error(server.name + " does not speak MCP " + kProtocolVersion + ".");
-    link->send("notifications/initialized", json::object(), 0);
-    if (operation == Operation::Read) return link->send("resources/read", {{"uri", name}}, 2).dump();
+    // A stdio server stays running for the session (§11): started once, then every request goes to it in turn.
+    std::shared_ptr<Link> link;
+    std::unique_lock<std::mutex> turn;
+    static int next_id = 100;
+    if (server.is_program()) {
+        std::lock_guard<std::mutex> guard(pool_lock());
+        const std::string key = server.name + "\x1f" + server.executable + "\x1f" + join(server.arguments, "\x1f");
+        auto& slot = pool()[key];
+        if (!slot.link) {
+            auto started = std::make_shared<ProgramLink>(server, cancel);
+            const json hello = started->send("initialize", {{"protocolVersion", kProtocolVersion}, {"capabilities", json::object()}, {"clientInfo", {{"name", "Mason Agent"}, {"version", "2.0"}}}}, 1);
+            if (!hello.is_object() || hello.value("protocolVersion", "") != kProtocolVersion) throw Error(server.name + " does not speak MCP " + kProtocolVersion + ".");
+            started->send("notifications/initialized", json::object(), 0);
+            slot.link = started;
+            slot.lock = std::make_shared<std::mutex>();
+        }
+        link = slot.link;
+        turn = std::unique_lock<std::mutex>(*slot.lock);
+        static_cast<ProgramLink&>(*link).cancel = cancel;
+    } else {
+        link = std::make_shared<HttpLink>(server, cancel);
+        const json hello = link->send("initialize", {{"protocolVersion", kProtocolVersion}, {"capabilities", json::object()}, {"clientInfo", {{"name", "Mason Agent"}, {"version", "2.0"}}}}, 1);
+        if (!hello.is_object() || hello.value("protocolVersion", "") != kProtocolVersion) throw Error(server.name + " does not speak MCP " + kProtocolVersion + ".");
+        link->send("notifications/initialized", json::object(), 0);
+    }
+    // A stdio server that failed mid-request is started again next time.
+    struct Drop {
+        const McpServer& server;
+        bool done = false;
+        ~Drop() {
+            if (done || !server.is_program()) return;
+            std::lock_guard<std::mutex> guard(pool_lock());
+            pool().erase(server.name + "\x1f" + server.executable + "\x1f" + join(server.arguments, "\x1f"));
+        }
+    };
+    struct Done {
+        Drop& drop;
+        ~Done() { if (!std::uncaught_exceptions()) drop.done = true; }
+    };
+    Drop drop{server};
+    Done done{drop};
+    const int base = (next_id += 32);
+    if (operation == Operation::Read) return link->send("resources/read", {{"uri", name}}, base).dump();
     if (operation == Operation::Call) {
-        const json result = link->send("tools/call", {{"name", name}, {"arguments", arguments}}, 2);
+        const json result = link->send("tools/call", {{"name", name}, {"arguments", arguments}}, base);
         if (result.is_object() && result.value("isError", false)) throw Error("The MCP tool reported a failure: " + result.dump());
         return result.dump();
     }
@@ -331,7 +574,7 @@ std::string request(const McpServer& server, Operation operation, const std::str
     json found = json::array();
     std::string cursor;
     for (int page = 0; page < 16; page++) {
-        const json listed = link->send(resources ? "resources/list" : "tools/list", cursor.empty() ? json::object() : json{{"cursor", cursor}}, 2 + page);
+        const json listed = link->send(resources ? "resources/list" : "tools/list", cursor.empty() ? json::object() : json{{"cursor", cursor}}, base + 1 + page);
         const char* key = resources ? "resources" : "tools";
         if (listed.is_object() && listed.contains(key) && listed[key].is_array()) {
             for (const json& item : listed[key]) {
@@ -352,6 +595,7 @@ std::vector<McpTool> discover(const McpServer& server, const CancelToken& cancel
         for (const json& item : listed) {
             if (!item.is_object()) continue;
             McpTool tool{item.value("name", ""), item.contains("description") && item["description"].is_string() ? item["description"].get<std::string>() : ""};
+            if (item.contains("inputSchema") && item["inputSchema"].is_object()) tool.schema = item["inputSchema"];
             if (item.contains("annotations") && item["annotations"].is_object() && item["annotations"].contains("readOnlyHint") && item["annotations"]["readOnlyHint"].is_boolean())
                 tool.read_only = item["annotations"]["readOnlyHint"].get<bool>() ? 1 : 0;
             tools.push_back(tool);

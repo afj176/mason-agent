@@ -11,7 +11,7 @@ public sealed partial class MainWindow
     {
         var list = new ListView { SelectionMode=ListViewSelectionMode.Single, HorizontalContentAlignment=HorizontalAlignment.Stretch, MaxHeight=300 };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(list,"Saved local AI connections");
-        list.ItemTemplate=(DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Spacing='4' Padding='8'><TextBlock Text='{Binding Name}' FontWeight='SemiBold'/><TextBlock Text='{Binding Endpoint}' FontSize='12' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding Model}' FontSize='12' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding Health}' FontSize='11' Opacity='0.8' TextTrimming='CharacterEllipsis'/></StackPanel></DataTemplate>");
+        list.ItemTemplate=(DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load("<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><StackPanel Spacing='4' Padding='8'><TextBlock Text='{Binding Name}' FontWeight='SemiBold'/><TextBlock Text='{Binding EndpointLabel}' FontSize='12' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding Model}' FontSize='12' TextTrimming='CharacterEllipsis'/><TextBlock Text='{Binding Health}' FontSize='11' Opacity='0.8' TextTrimming='CharacterEllipsis'/></StackPanel></DataTemplate>");
         var name = new TextBox { Header="Name" };
         var endpoint = new TextBox { Header="Local server URL" };
         var model = new TextBox { Header="Exact model ID" };
@@ -116,8 +116,20 @@ public sealed partial class MainWindow
             catch(Exception e) { report.Text="The check couldn't complete: "+e.Message; return null; }
             finally { running=aiOperation=null; Enable(true);Edited(); }
         }
+        // §15: a server on another computer of the local network is used only once the user adds it here, with its own key.
+        async Task<bool> ConfirmRemote()
+        {
+            var text=endpoint.Text.Trim();
+            if(!Mason.Code.RemoteModelServers.IsRemote(text)||Mason.Code.RemoteModelServers.Added(text))return true;
+            var ask=new ContentDialog{XamlRoot=root.XamlRoot,RequestedTheme=root.RequestedTheme,Title="Use a model server on another computer?",
+                Content=new TextBlock{Text=Mason.Code.RemoteModelServers.Root(text)+" is not on this computer. Mason will send your requests to it"+(key.Password.Length>0?", and the API key above to that host only.":".")+" It is marked as remote wherever it is listed.",TextWrapping=TextWrapping.Wrap},
+                PrimaryButtonText="Add server",CloseButtonText="Cancel",DefaultButton=ContentDialogButton.Primary};
+            if(await ask.ShowAsync()!=ContentDialogResult.Primary)return false;
+            try{Mason.Code.RemoteModelServers.Add(text,key.Password);return true;}catch(ArgumentException e){await Notice("AI connection",e.Message);return false;}
+        }
         // One pass: save, list the server's models, pick one if needed, then check the chosen use.
         var testAndSave=Button("Test & save",async(_,_)=> {
+            if(!await ConfirmRemote())return;
             try{SaveFields();}catch(Exception e){await Notice("AI connection",e.Message);return;}
             var listing=await RunCheck(AiCapability.Models);
             if(listing?.State=="Passed"){picker.ItemsSource=listing.Models??[];if(model.Text.Trim().Length==0&&listing.Models is {Length:>0} ids){model.Text=ids[0];picker.SelectedItem=ids[0];try{SaveFields();}catch(Exception e){await Notice("AI connection",e.Message);return;}}}
@@ -126,7 +138,7 @@ public sealed partial class MainWindow
             if(result?.State=="Passed")report.Text=ConnectionUses[Math.Max(0,use.SelectedIndex)].Capability switch{AiCapability.Embeddings=>"Ready. The agent can now search code by meaning with this model.",AiCapability.Reranking=>"Ready. The agent's code search results will be reranked by this model.",_=>"Ready. Choose this connection in Code or Chat."}+"\n\n"+report.Text;
         },true);
         mutations.Children.Add(testAndSave);
-        mutations.Children.Add(Button("Save only",async(_,_)=> { try{SaveFields();}catch(Exception e){await Notice("AI connection",e.Message);} }));
+        mutations.Children.Add(Button("Save only",async(_,_)=> { if(!await ConfirmRemote())return; try{SaveFields();}catch(Exception e){await Notice("AI connection",e.Message);} }));
         mutations.Children.Add(Button("Remove",async(_,_)=> {
             if(selected==null) return;
             if(aiOperation!=null) { await Notice("AI request active","Finish or cancel the active request first."); return; }
@@ -175,7 +187,8 @@ public sealed partial class MainWindow
         {
             if(selected==null){usedBy.Text="Save the connection to assign it to agent roles.";return;}
             var id=selected.Id;var uses=new List<string>();
-            var sessions=codeStore?.Sessions.ToArray()??[];
+            // From the session index, so building this page at startup reads no session (harness-speed §9).
+            var sessions=codeStore?.Summaries??[];
             int main=sessions.Count(s=>s.Model==id),review=sessions.Count(s=>s.ReviewerModel==id),visual=sessions.Count(s=>s.VisualModel==id);
             if(main>0)uses.Add($"Implementer in {main} coding {(main==1?"session":"sessions")}");
             if(review>0)uses.Add($"Reviewer in {review} {(review==1?"session":"sessions")}");

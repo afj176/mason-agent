@@ -41,16 +41,29 @@ public static class CodeApprovalRules
         File.Move(temp, path, true);
     }
 
-    public static void Add(string host, string workspace, CodeApprovalRule rule) =>
-        Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject)).Append(rule));
+    public static void Add(string host, string workspace, CodeApprovalRule rule)
+    {
+        // A rule is kept under the tool's current name, and replaces one saved under an older name for the same tool.
+        rule = rule with { Tool = CodeSchema.Canonical(rule.Tool) };
+        Save(host, workspace, Load(host, workspace).Where(r => !(CodeSchema.Canonical(r.Tool) == rule.Tool && r.Subject == rule.Subject)).Append(rule));
+    }
 
-    public static void Remove(string host, string workspace, CodeApprovalRule rule) =>
+    public static void Remove(string host, string workspace, CodeApprovalRule rule)
+    {
+        // A folder commands may write also loses the sandbox's grant (docs/design/sandbox.md §1).
+        if (rule.Tool == CodeSandboxRoots.WriteTool) { CodeSandboxRoots.RemoveFolder(host, workspace, rule.Subject); return; }
+        // A path the project hid gets its inherited access back (§4).
+        if (rule.Tool == CodeSandboxRoots.HideTool && OperatingSystem.IsWindows()) CodeSandboxProject.Unhide(Path.GetFullPath(Path.Combine(workspace, rule.Subject)), workspace);
         Save(host, workspace, Load(host, workspace).Where(r => !(r.Tool == rule.Tool && r.Subject == rule.Subject && r.Allow == rule.Allow)));
+    }
+
+    /// <summary>Whether a rule is one of the project's sandbox choices, listed with /sandbox and in Settings' Sandbox group.</summary>
+    public static bool IsSandboxChoice(CodeApprovalRule rule) => rule.Tool is CodeSandboxRoots.WriteTool or CodeSandboxRoots.HideTool or CodeSandboxRoots.EnvTool;
 
     /// <summary>The rule that decides this request, deny first, or null when the user must be asked.</summary>
     public static CodeApprovalRule? Match(IReadOnlyList<CodeApprovalRule> rules, string tool, string subject)
     {
-        bool Applies(CodeApprovalRule r) => (r.Tool == tool || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
+        bool Applies(CodeApprovalRule r) => (CodeSchema.Canonical(r.Tool) == CodeSchema.Canonical(tool) || r.Tool == "*") && subject.StartsWith(r.Subject, StringComparison.OrdinalIgnoreCase);
         return rules.FirstOrDefault(r => !r.Allow && Applies(r)) ?? rules.FirstOrDefault(r => r.Allow && Applies(r));
     }
 
@@ -63,7 +76,7 @@ public static class CodeApprovalRules
             var words = Tokens(subject).Take(2).ToArray();
             return words.Length == 0 ? subject : string.Join(" ", words);
         }
-        if (tool is "edit_file" or "apply_edits" or "replace_file" or "create_file" or "create_directory")
+        if (tool is "edit_file" or "apply_edits" or "apply_patch" or "write_file" or "replace_file" or "create_file" or "create_directory")
         {
             var slash = subject.Replace('\\', '/').LastIndexOf('/');
             return slash > 0 ? subject[..(slash + 1)] : "";

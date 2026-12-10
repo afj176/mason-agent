@@ -12,6 +12,18 @@ struct ModelUnavailable : Error {
     ModelUnavailable(const std::string& message, int http_status) : Error(message), status(http_status) {}
     /// The HTTP status the model server answered with, when it answered with an error; 0 otherwise.
     int status = 0;
+    /// Seconds the server asked to wait (Retry-After), or 0.
+    double retry_after = 0;
+    /// Set when the server was reached and the connection then dropped, or the stream stopped part way.
+    bool dropped = false;
+    /// docs/design/harness-parity.md §2: a dropped connection, an incomplete stream, a 5xx or a 429 is worth the same
+    /// step again; a server that is not there at all, or a 4xx (a wrong model name, a refused request), is not.
+    bool retryable() const { return dropped || status == 429 || status >= 500; }
+};
+
+/// The model server kept dropping the step after every retry: the run pauses with Continue instead of failing.
+struct ModelDropped : ModelUnavailable {
+    using ModelUnavailable::ModelUnavailable;
 };
 
 // ---- HTTP ------------------------------------------------------------------------------------------------------
@@ -28,7 +40,8 @@ HttpResponse http_send(const std::string& method, const std::string& url, const 
                        double timeout_seconds, size_t max_bytes, std::map<std::string, std::string>* reply_headers = nullptr, const CancelToken& cancel = nullptr);
 /// POSTs a body and hands each line of the reply to `on_line` as it arrives. Returns the status; a non-200 body goes to `error_body`.
 long http_post_lines(const std::string& url, const std::vector<std::string>& headers, const std::string& body,
-                     const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body);
+                     const std::function<void(const std::string&)>& on_line, const CancelToken& cancel, std::string* error_body,
+                     std::map<std::string, std::string>* reply_headers = nullptr);
 /// Streams an https file to disk and returns its SHA-256. Redirects are followed only to the hosts given.
 std::string http_download(const std::string& url, const fs::path& file, int64_t expected_bytes, const std::vector<std::string>& allowed_hosts,
                           const std::function<void(int64_t done, int64_t total)>& progress, const CancelToken& cancel);
@@ -96,15 +109,33 @@ public:
     }
     /// How many tokens the model can take in one request, or 0 when the server does not say. Automatic compaction needs it.
     virtual int context_window() { return 0; }
+    /// The markers the model's chat template writes around a tool call (§3), or none when the server does not say.
+    virtual std::vector<std::pair<std::string, std::string>> template_markers() { return {}; }
 };
 
 struct ModelEndpoint {
     std::string url, model, key;
     bool operator==(const ModelEndpoint& other) const { return url == other.url && model == other.model; }
 };
-/// Mason only talks to models on this computer: http(s) on localhost or a literal loopback address.
-/// Returns the server root, such as "http://127.0.0.1:8080/".
+/// Mason talks to models on this computer (http(s) on localhost or a literal loopback address), and to a server on the
+/// local network the user added explicitly (docs/design/harness-parity.md §15). Returns the server root, such as
+/// "http://127.0.0.1:8080/".
 std::string validated_endpoint(const std::string& text);
+
+/// A model server on another computer of the local network, added by the user, with the API key entered for it.
+struct RemoteServer {
+    std::string url, key;
+};
+/// The remote servers the user added (remote-model-servers.json in Mason's data folder).
+std::vector<RemoteServer> remote_servers(const fs::path& home);
+/// Adds one: a private address (10.x, 172.16–31.x, 192.168.x, fd../fe80 IPv6), a .local or .lan name, or a one-word
+/// host name. Its key is sent to that host only.
+void add_remote_server(const fs::path& home, const std::string& url, const std::string& key = "");
+void remove_remote_server(const fs::path& home, const std::string& url);
+/// Whether a URL is a server on another computer.
+bool is_remote_url(const std::string& url);
+/// /remote [add URL [KEY] | remove URL]: what to print.
+std::string remote_command(const std::string& arguments, const fs::path& home);
 
 /// Assembles a streamed chat completion from server-sent events. Separate from the network so it can be tested with recorded lines.
 class StreamAssembler {
@@ -113,7 +144,10 @@ public:
     /// With a sink, reasoning, tool-call starts and argument sizes are reported as they arrive.
     std::string feed(const std::string& line, const StreamSink* sink = nullptr);
     ModelReply finish();
+    /// Whether the stream said it was over ([DONE] or a finish_reason). One that stopped without it was cut off.
+    bool ended() const { return ended_; }
 private:
+    bool ended_ = false;
     /// Splits content into answer text and <think> reasoning, holding back a tag cut in two by the stream.
     std::string split_thinking(const std::string& piece, std::string& reasoning);
     ModelReply reply_;
@@ -144,6 +178,11 @@ public:
     /// llama.cpp reports the loaded context size at /props. Other servers do not, and then compaction stays manual.
     /// Asked once per client: a client lives for one run, so a run asks the server once.
     int context_window() override;
+    /// From the chat template llama.cpp reports at /props (chat_template), asked once per client.
+    std::vector<std::pair<std::string, std::string>> template_markers() override;
+    /// The model's chat template from wherever the server or the model file says it: llama.cpp's /props, Ollama's
+    /// /api/show, or the GGUF's tokenizer.chat_template. Empty when nothing says.
+    std::string chat_template_text();
     /// Model IDs the server lists, or nothing when it does not answer.
     static std::optional<std::vector<std::string>> models(const std::string& url, const std::string& key = "", double timeout_seconds = 2);
 private:
@@ -152,6 +191,9 @@ private:
     json extra_body_ = json::object();
     bool thinking_for_planning_ = false;
     std::optional<int> window_;
+    /// Set once the server rejected tools[]: tools then go as text (docs/design/agent-loop.md §4).
+    bool tools_rejected_ = false;
+    std::optional<std::vector<std::pair<std::string, std::string>>> markers_;
 };
 
 /// While one lives on this thread, the requests it makes are Mason's planning calls: working out the checks and the
@@ -167,8 +209,55 @@ private:
 };
 bool in_planning_call();
 
+/// While one lives on this thread, Thinking "On for planning only" is decided once for the agent's request instead of
+/// per step (docs/design/harness-speed.md §1): the request's steps all send `think`, so the prompt the server cached
+/// does not change between steps. Mason's own planning calls (PlanningCall) still think.
+class RequestThinking {
+public:
+    explicit RequestThinking(bool think);
+    ~RequestThinking();
+    RequestThinking(const RequestThinking&) = delete;
+    RequestThinking& operator=(const RequestThinking&) = delete;
+private:
+    std::optional<bool> outer_;
+};
+/// The request's decision, when a RequestThinking lives on this thread.
+std::optional<bool> request_thinking();
+
+/// True when something accepts connections on 127.0.0.1:port within `timeout_ms`: the fast check before an HTTP probe,
+/// so ports with nothing on them cost a refused connect instead of a request timeout (docs/design/harness-speed.md §9).
+bool port_listening(int port, int timeout_ms = 150);
+/// For a URL on this computer (127.0.0.1, localhost, ::1): whether its port is listening. Any other URL: true.
+bool local_port_open(const std::string& url);
+
+/// What a model request is for, sent as the X-Mason-Purpose header on every request (docs/design/harness-speed.md §9):
+/// step, digest, plan, measure, review or test. While one lives on this thread its requests carry `purpose`.
+class RequestPurpose {
+public:
+    explicit RequestPurpose(const char* purpose);
+    ~RequestPurpose();
+    RequestPurpose(const RequestPurpose&) = delete;
+    RequestPurpose& operator=(const RequestPurpose&) = delete;
+private:
+    const char* outer_;
+};
+/// The purpose of a request made now on this thread: the innermost RequestPurpose, else "plan" in a PlanningCall, else "step".
+std::string request_purpose();
+
+/// The tools as text, for a server that rejected tools[]: how to write a call as JSON, then each tool.
+std::string text_tools(const std::vector<ToolSpec>& tools);
 /// Some local models write a tool call as text (fenced JSON, or inside <tool_call> tags) instead of using the server's
 /// tool-call channel. When the text names one of the offered tools, that call is recovered so the request can continue.
 std::optional<ToolCall> recover_tool_call(const std::string& text, const std::vector<ToolSpec>& tools);
+/// docs/design/harness-parity.md §3: every call written as text, in the format the model's chat template uses. The
+/// markers come from the template (tool_call_markers) and then the usual ones; bodies may be JSON (one call, several,
+/// or an array) or <function=name><parameter=key>value</parameter> blocks. Arguments that are not valid JSON are kept as
+/// written for the agent to repair. `why`, when given, hears why a call that was there could not be read.
+std::vector<ToolCall> recover_tool_calls(const std::string& text, const std::vector<ToolSpec>& tools,
+                                         const std::vector<std::pair<std::string, std::string>>& template_markers = {}, std::string* why = nullptr);
+/// The opening and closing markers a chat template writes around a tool call (a closer may be empty: it runs to the end).
+std::vector<std::pair<std::string, std::string>> tool_call_markers(const std::string& chat_template);
+/// Whether text carries a tool-call marker: a call was meant, even when it cannot be read.
+bool looks_like_tool_call(const std::string& text, const std::vector<std::pair<std::string, std::string>>& template_markers = {});
 
 }  // namespace mason

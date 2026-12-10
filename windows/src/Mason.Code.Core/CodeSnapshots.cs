@@ -5,8 +5,20 @@ using System.Text.Json;
 
 namespace Mason.Code;
 
-public sealed record SnapshotFile(string Path, long Size, long Written, string Hash);
-public sealed record WorkspaceSnapshot(Guid Id, DateTimeOffset At, SnapshotFile[] Files, bool Truncated);
+public sealed record SnapshotFile(string Path, long Size, long Written, string Hash)
+{
+    /// <summary>In a Git snapshot: HEAD's version of this file (its hash in the snapshot store), null when HEAD has none.</summary>
+    public string? Base { get; init; }
+    /// <summary>In a Git snapshot: the file is gone from the work tree.</summary>
+    public bool Missing { get; init; }
+}
+/// <summary>A snapshot of the workspace. A Git snapshot (agent-loop.md §9) lists only the files that differ from HEAD; any
+/// other file is as HEAD has it. Otherwise every file is listed.</summary>
+public sealed record WorkspaceSnapshot(Guid Id, DateTimeOffset At, SnapshotFile[] Files, bool Truncated)
+{
+    public bool Git { get; init; }
+    public string? Head { get; init; }
+}
 public sealed record SnapshotChange(string Path, string? From, string? To, bool Conflict);
 public sealed record SnapshotRestore(int Restored, int Created, int Deleted, string[] Conflicts);
 
@@ -31,19 +43,30 @@ public static class CodeSnapshots
     /// A file written this close to a capture can be written again without its write time changing (file times move
     /// in clock ticks), so a later capture must read it again rather than trust size and write time.
     /// </summary>
-    static readonly long Settle = TimeSpan.FromSeconds(2).Ticks;
+    internal static readonly long SettleTicks = TimeSpan.FromSeconds(2).Ticks;
+    static long Settle => SettleTicks;
 
-    /// <summary>Records the workspace. Unchanged files (same size and write time as the last capture, written well before it) are not re-read.</summary>
+    /// <summary>Records the workspace. In a Git repository only the files git status lists are read (agent-loop.md §9);
+    /// otherwise the folder is walked. Unchanged files (same size and write time as the last capture, written well before
+    /// it) are not re-read.</summary>
     public static WorkspaceSnapshot Capture(string settingsRoot, string workspace, CancellationToken ct = default)
     {
         long started = DateTime.UtcNow.Ticks;
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         var folder = Folder(settingsRoot, root);
         Directory.CreateDirectory(Path.Combine(folder, "manifests"));
+        if (CodeSnapshotGit.Capture(root, folder, (hash, bytes) => { Store(folder, hash, bytes); return hash; }, hash => hash.Length == 64 && File.Exists(Blob(folder, hash)), ct) is { } fromGit)
+        {
+            WriteJson(Manifest(folder, fromGit.Id), fromGit);
+            Prune(folder);
+            return fromGit;
+        }
         var indexPath = Path.Combine(folder, "index.json");
         var index = ReadJson<Dictionary<string, SnapshotFile>>(indexPath) ?? new(StringComparer.OrdinalIgnoreCase);
         var files = new List<SnapshotFile>(); bool truncated = false;
         var pending = new Stack<string>(); pending.Push(root);
+        // What the project's ignore files hide (build output, dependencies) is not snapshotted (harness-parity §1).
+        var ignore = new CodeIgnore(root);
         while (pending.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
@@ -57,6 +80,7 @@ public static class CodeSnapshots
                 FileAttributes attributes;
                 try { attributes = File.GetAttributes(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
                 if (CodeWorkspace.Forbidden(name) || (attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if (ignore.IgnoredHere(Path.GetRelativePath(root, path), (attributes & FileAttributes.Directory) != 0)) continue;
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
                 if (files.Count >= MaxFiles) { truncated = true; continue; }
                 var info = new FileInfo(path);
@@ -90,17 +114,37 @@ public static class CodeSnapshots
     {
         var a = Read(settingsRoot, workspace, from) ?? throw new FileNotFoundException("The earlier workspace snapshot is no longer available.");
         var b = Read(settingsRoot, workspace, to) ?? throw new FileNotFoundException("The later workspace snapshot is no longer available.");
-        var left = a.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var right = b.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
         var root = Path.GetFullPath(workspace);
+        return Diff(a, b).Select(change =>
+        {
+            var full = Path.Combine(root, change.Path);
+            string? current = File.Exists(full) ? CurrentHash(full) : null;
+            return change with { Conflict = current != change.From && current != change.To };
+        }).ToArray();
+    }
+
+    /// <summary>What differs between two snapshots, by content hash (null: no file). A Git snapshot leaves out files as HEAD has
+    /// them, so a file only the other side lists takes that side's base. When the kinds differ (git init, or .git removed,
+    /// between the two), a file only one side can speak for is taken as unchanged; the same rule as Linux and macOS.</summary>
+    public static SnapshotChange[] Diff(WorkspaceSnapshot a, WorkspaceSnapshot b)
+    {
+        var left = a.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
+        var right = b.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
         var changes = new List<SnapshotChange>();
         foreach (var path in left.Keys.Union(right.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
         {
-            left.TryGetValue(path, out var fromHash); right.TryGetValue(path, out var toHash);
-            if (fromHash == toHash) continue;
-            var full = Path.Combine(root, path);
-            string? current = File.Exists(full) ? CurrentHash(full) : null;
-            changes.Add(new(path, fromHash, toHash, current != fromHash && current != toHash));
+            left.TryGetValue(path, out var x); right.TryGetValue(path, out var y);
+            string? from, to;
+            if (x != null) from = x.Missing ? null : x.Hash;
+            else if (!a.Git) from = null;
+            else if (b.Git) from = y!.Base;
+            else continue;
+            if (y != null) to = y.Missing ? null : y.Hash;
+            else if (!b.Git) to = null;
+            else if (a.Git) to = x!.Base;
+            else continue;
+            if (from == to) continue;
+            changes.Add(new(path, from, to, false));
         }
         return changes.ToArray();
     }
@@ -111,10 +155,13 @@ public static class CodeSnapshots
         var folder = Folder(settingsRoot, workspace);
         var scope = new CodeWorkspace(workspace);
         int restored = 0, created = 0, deleted = 0; var conflicts = new List<string>();
+        var ignore = new CodeIgnore(scope.Root);
         foreach (var change in Plan(settingsRoot, workspace, from, to))
         {
             if (change.Conflict) { conflicts.Add(change.Path); continue; }
             var full = scope.Resolve(change.Path);
+            // A file the ignore rules now hide was never in the later snapshot because of them, not because it was removed.
+            if (change.To == null && ignore.Ignored(change.Path, false)) continue;
             if (change.To == null) { if (File.Exists(full)) { File.Delete(full); deleted++; } continue; }
             var target = Load(folder, change.To);
             bool existed = File.Exists(full);
@@ -164,13 +211,15 @@ public static class CodeSnapshots
         foreach (var old in manifests.Skip(KeepPerWorkspace)) old.Delete();
         var live = new HashSet<string>(StringComparer.Ordinal);
         foreach (var kept in manifests.Take(KeepPerWorkspace))
-            foreach (var file in ReadJson<WorkspaceSnapshot>(kept.FullName)?.Files ?? []) live.Add(file.Hash);
+            foreach (var file in ReadJson<WorkspaceSnapshot>(kept.FullName)?.Files ?? []) { live.Add(file.Hash); if (file.Base != null) live.Add(file.Base); }
         var objects = Path.Combine(folder, "objects");
         if (!Directory.Exists(objects)) return;
         foreach (var blob in Directory.EnumerateFiles(objects, "*.gz", SearchOption.AllDirectories))
             if (!live.Contains(Path.GetFileNameWithoutExtension(blob))) File.Delete(blob);
     }
 
+    internal static T? ReadJsonFile<T>(string path) => ReadJson<T>(path);
+    internal static void WriteJsonFile<T>(string path, T value) => WriteJson(path, value);
     static T? ReadJson<T>(string path)
     {
         try { return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path)) : default; }

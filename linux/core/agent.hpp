@@ -2,6 +2,9 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <algorithm>
+#include <future>
+#include <map>
 #include <set>
 #include "language.hpp"
 #include "desktop.hpp"
@@ -11,6 +14,7 @@
 #include "web.hpp"
 #include "policy.hpp"
 #include "tools.hpp"
+#include "hooks.hpp"
 #include "model.hpp"
 #include "semantic.hpp"
 #include "shell.hpp"
@@ -20,6 +24,11 @@ namespace mason {
 struct ApprovalRequest {
     std::string tool, title, detail;
     std::string subject;  ///< What an always-allow rule would match: the command text or the file path.
+    /// A question with its own answers instead of Allow / Decline, such as the sandbox question (Run outside the
+    /// sandbox, Allow internet for this project, Keep blocked). The app or terminal shows one button per choice,
+    /// stores the chosen index in `chosen` and answers true, or answers false for the last choice. No always-allow rule.
+    std::vector<std::string> choices = {};
+    std::shared_ptr<int> chosen = nullptr;
 };
 
 /// Where a running request stands, for the live strip beside the context counter.
@@ -39,7 +48,8 @@ struct AgentEvent {
     /// "planning", "reviewer", "compaction"), so the next text is a new item. ToolCallStarted: a tool call's name arrived
     /// (`text`), at `index` of the reply, before its arguments. ToolArgs: its arguments so far (`bytes`, `lines`, and
     /// `text`, their first bytes). Check: one of Mason's own checks (`id`, `text` its label, `state` running/completed/failed).
-    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check } kind;
+    /// Steered: a steering message joined the running request (`text`), before its next model call.
+    enum class Kind { Text, ActivityStarted, ActivityFinished, Status, FollowUp, Caught, Progress, Helper, Reasoning, ModelCallStarted, ToolCallStarted, ToolArgs, Check, Plan, Steered } kind;
     std::string text;
     Activity activity;
     /// For FollowUp: the session as the previous request left it; `text` is the follow-up about to run.
@@ -77,11 +87,42 @@ struct UndoResult {
 
 class Agent {
 public:
-    static constexpr int kActionLimit = 64;
+    /// The step limit: 200 model steps by default, settable from 1 to 500 (docs/design/harness-speed.md §8).
+    static constexpr int kActionLimit = 200;
+    static constexpr int kMinActionLimit = 1, kMaxActionLimit = 500;
+    /// The saved choice as a limit: 0 (nothing saved) is the default, anything else is kept within 1–500.
+    static int step_limit(int saved) { return saved <= 0 ? kActionLimit : std::clamp(saved, kMinActionLimit, kMaxActionLimit); }
+    /// How many times one step is asked again when the model server drops it (§2), and the unit of the waits between
+    /// (1, 2, 4, 8, 16 of them). Tests make the unit small.
+    static constexpr int kModelRetries = 5;
+    std::chrono::duration<double> retry_unit = std::chrono::seconds(1);
     /// How many model steps one request may take before it pauses at the step limit. Tests make it small.
     int action_limit = kActionLimit;
-    /// How long one request may run before Mason pauses it, like a stop, at its time limit. Tests make it small.
-    std::chrono::milliseconds time_limit = std::chrono::minutes(30);
+    /// What resumes a request paused at its step or time limit, with a fresh step budget: the Continue button and /continue.
+    static constexpr const char* kContinue = "/continue";
+    /// How long one request may run before Mason pauses it, like a stop, at its time limit (docs/design/agent-loop.md
+    /// §8). Zero, the default, is no limit; Settings can set one. Time spent waiting for the user never counts.
+    std::chrono::milliseconds time_limit = std::chrono::milliseconds(0);
+    /// The saved choice in minutes as a limit: 0 (nothing saved) is no limit, anything else is kept within 1–1440.
+    static std::chrono::milliseconds time_limit_for(int minutes) { return minutes <= 0 ? std::chrono::milliseconds(0) : std::chrono::minutes(std::min(minutes, 1440)); }
+    /// "Prove changes with tests" (docs/design/agent-loop.md §2): the before-and-after test proof, off by default.
+    static constexpr const char* kProveLabel = "Prove changes with tests";
+    bool prove_changes = false;
+    /// Nobody is watching this run (mason exec, a background or scheduled run): a question is answered with
+    /// kNobodyToAsk and the run carries on (docs/design/agent-loop.md §12).
+    bool unattended = false;
+    /// Whether a command line runs a project's tests (pytest, npm test, go test, cargo test, ctest, …).
+    static bool runs_tests(const std::string& command);
+    /// Whether the request, or the session's last three, is about a web page: only then is check_page offered (§5).
+    static bool about_a_page(const std::string& request, const Session& session);
+    /// What enable_tools answers: the group's tools with their definitions as JSON, one a line. The tool list itself never
+    /// changes during a run (docs/design/agent-loop.md §15), so the definitions come back as the call's result.
+    static std::string loaded_text(const std::string& group, const std::vector<ToolSpec>& specs);
+    static constexpr const char* kNobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
+    /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
+    static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
+    /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
+    static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";
     /// One run of an identical call in a row: what it returned, and whether it was a poll that really waited.
     struct StreakEntry {
         std::string result;
@@ -135,7 +176,8 @@ public:
     /// What goes back to the coding model when the judge said no.
     static std::string visual_hand_back(const VisualVerdict& verdict);
     void set_presenter(std::function<void(const std::string& kind, const std::string& path, int line)> present) { present_ = std::move(present); }
-    /// In Auto, Mason works out checks from the request and runs them itself when the model says it is done.
+    /// Acceptance checks run when the project defines them (mason.acceptance.json) or the user asks for them
+    /// (docs/design/agent-loop.md §1). No model call plans them. Tests may turn them off.
     bool derives_checks = true;
     /// What reads and operates the attached window. Left unset, it is this computer's accessibility interface.
     void set_desktop(std::shared_ptr<DesktopAutomation> automation) { desktop_ = std::move(automation); }
@@ -148,8 +190,9 @@ public:
     /// True when no background job from the last request is still held.
     bool jobs_empty() { return jobs_.empty(); }
     static constexpr size_t kFollowUpLimit = 16;
-    /// How many times a request is handed back to the model because verification regressed.
-    static constexpr int kRepairLimit = 2;
+    /// How many times Mason's own checks hand the work back to the model in one request: all of them together, once
+    /// (docs/design/agent-loop.md §2).
+    static constexpr int kRepairLimit = 1;
     /// The name of the workflow in mason.workflows.json that Mason runs to verify a request.
     static constexpr const char* kVerifyWorkflow = "verify";
     /// How many questions delegate_readonly answers in one request.
@@ -160,9 +203,12 @@ public:
     /// A queued follow-up runs only after a request that completed; a steering one runs whatever happened.
     /// The session is saved after every step, so an interruption loses nothing that already happened.
     void run(Session& session, const std::string& request, const CancelToken& cancel = nullptr);
-    /// Adds a message while a request is running; safe to call from another thread. Steering stops the model's
-    /// current step and handles the message next; otherwise the message is queued until the request completes.
+    /// Adds a message while a request is running; safe to call from another thread. A steering message is added before
+    /// the next model call without cancelling what is running (docs/design/agent-loop.md §7); otherwise the message is
+    /// queued until the request completes.
     void send_while_running(const std::string& text, bool steer);
+    /// What the model reads before a steering message.
+    static constexpr const char* kSteerLead = "The user added this while you were working:\n";
 
     /// Puts back every file the latest request changed, whether an edit tool or a command changed it. A file changed
     /// again since is left alone and reported. Returns nothing when there is no such request.
@@ -245,8 +291,26 @@ private:
     Jobs jobs_;
     /// The tool groups this request has loaded with enable_tools.
     std::set<std::string> enabled_groups_;
+    /// Every tool this run may call, loaded group or not (the definitions enable_tools hands back).
+    std::vector<ToolSpec> run_allowed_;
     /// The language servers this request has started, and what the user said about starting each.
-    LanguageSessions languages_;
+    /// This project's language servers, shared across requests (LanguageSessions::for_workspace).
+    std::shared_ptr<LanguageSessions> languages_;
+    LanguageSessions& languages(const Workspace& workspace) {
+        if (!languages_) languages_ = LanguageSessions::for_workspace(workspace.root());
+        return *languages_;
+    }
+    /// A language check of an edit, running while the model is asked for its next step; what it finds goes with the
+    /// next tool result (or back to the model before it finishes).
+    struct PendingCheck {
+        std::string activity_id, server;
+        std::future<std::pair<std::string, bool>> found;  ///< the note, and whether it is a failure to check
+        std::string file = "";                             ///< the checked file (its seen_ key)
+    };
+    std::vector<PendingCheck> pending_checks_;
+    /// Waits for the checks still running and returns what they found, also adding it to each edit's activity.
+    /// A check of a file in `edited_again` is dropped: that file was just edited again, so what was found is stale.
+    std::string collect_checks(Session& session, const std::set<std::string>& edited_again = {});
     std::map<std::string, bool> language_answers_;
     std::set<std::string> language_told_;
     /// What the language's server says about a file this request just wrote, to go back with the edit's result.
@@ -263,7 +327,7 @@ private:
     bool hooks_need_sandbox_ = true;
     /// Runs the project's workflows marked for an event, when the user's policy turns hooks on, and only in Auto.
     /// Returns what failed, or an empty string.
-    std::string run_hooks(const std::string& event, const Workspace& workspace, const Session& session, const CancelToken& cancel);
+    std::string run_hooks(const std::string& event, const Workspace& workspace, Session& session, const CancelToken& cancel);
     /// The relay this request's sandboxed commands may reach hosts through, once one has been needed.
     std::unique_ptr<NetworkRelay> network_;
     NetworkRelay* relay(const Session& session);
@@ -275,7 +339,21 @@ private:
     std::string perform_web(const ToolCall& call, const json& arguments, Session& session, Activity& activity, const CancelToken& cancel, std::string& state);
     std::string network_note(size_t since);
     std::function<void(const std::string&, const std::string&, int)> present_;
-    std::optional<std::string> last_search_;  // this request's latest search_files text, which search_next continues
+    struct Search {
+        std::string query, path = ".", glob;
+        bool regex = false, case_sensitive = false;
+        int context = 0;
+        std::string mode = "lines";
+    };
+    std::vector<hooks::Command> hooks_;  // this request's hooks (§12)
+    std::set<std::string> mcp_hosts_;    // HTTPS MCP hosts the user allowed in this agent's life (§11)
+    std::vector<std::string> pending_images_, pending_image_names_;  // pictures read_file returned this step (§13)
+    bool model_reads_images();
+    bool hook_allows_ = false, hook_denied_ = false;
+    std::string hook_context_;
+    int stop_blocks_ = 0;
+    std::set<std::string> instructions_seen_;  // AGENTS.md / CLAUDE.md files already given this request
+    std::optional<Search> last_search_;  // this request's latest search_files call, which search_next continues
     std::shared_ptr<SemanticModels> semantic_;
     std::shared_ptr<DesktopAutomation> desktop_;
     std::shared_ptr<DesktopVision> vision_;
@@ -291,16 +369,60 @@ private:
     CancelToken turn_cancel_;
     /// Set when the request in progress was stopped because it reached the time limit, not by the user.
     std::atomic<bool> timed_out_{false};
+    /// Milliseconds this request spent waiting for the user (approvals), which the time limit does not count.
+    std::atomic<long long> waited_ms_{0};
+    /// Answers to approvals this run, by tool and subject (agent-loop.md §12).
+    std::map<std::string, bool> run_answers_;
+    /// When the wait for the user in progress began (steady clock, milliseconds), or 0 when nobody is being waited for.
+    std::atomic<long long> waiting_since_ms_{0};
+    /// Adds the steering messages that arrived since the last model call to the conversation.
+    void take_steering(Session& session);
+    /// Set when the model ran tests that passed after its last change, so the test proof has nothing to add.
+    bool tests_passed_since_change_ = false;
     /// Set by perform when the latest tool call failed on a path the project does not allow.
     bool last_invalid_path_ = false;
     /// Set by run_command when the user allowed it to run outside the Auto sandbox (step_out), for its step's receipt.
     bool stepped_out_ = false;
     /// Set by perform when it read a path such as "/workspace/app.js" as the project path it means: "given → relative".
     std::string last_corrected_;
+    /// The text of each file as the model last saw it (from read, write and edit results), by full path. It carries
+    /// across the session's requests and is dropped for a file only when it changed outside the model's own tools
+    /// (docs/design/agent-loop.md §9). An edit or overwrite is refused only when the file changed on disk since then.
+    std::map<std::string, std::string> seen_;
+    /// A helper's files as its prompt gave them, seen from its first step.
+    std::map<std::string, std::string> given_;
+    static std::string seen_key(const Workspace& workspace, const std::string& path);
+    /// The refusal for an edit of a file that changed on disk since the model saw it, with its current text; nothing when it did not.
+    std::optional<std::string> stale(const Workspace& workspace, const std::string& path, const std::string& current, const std::string& old_text);
+    void see(const Workspace& workspace, const std::string& path, const std::string& text);
+    /// Set by perform when the latest call was refused (by the policy or the access level), so the batch stops there.
+    bool last_refused_ = false;
+    /// When a sandboxed command failed because of the sandbox, Mason asks the user (Run outside the sandbox, Allow
+    /// internet for this project, Keep blocked) and returns what came of it; nothing when the sandbox was not the cause.
+    /// `command` is what runs, `shown` what the user reads.
+    std::optional<std::pair<std::string, std::string>> ask_about_sandbox(const std::string& command, const std::string& shown, const std::string& output, Activity& activity,
+                                                                         const Workspace& workspace, Session& session, const CancelToken& cancel, const std::vector<std::string>& refused = {});
+    /// Request start of a resumed request (/continue): the turn and the conversation go on as they are.
+    bool resuming_ = false;
+    bool gate_ran_ = false;  // a beforeVerify hook ran at the latest answer: Mason built or ran something itself
 };
 
 /// Tools the model asks for a group at a time with enable_tools. Everything else is offered from the start, so the
 /// model is not sent every definition with every step.
+/// The project as each recent request found it (the test proof's "before"), kept per session in this process so
+/// /continue, which runs on a new agent, keeps the start the paused request had.
+namespace request_starts {
+void keep(const std::string& session, const snapshot::Map& start, bool complete);
+std::optional<std::pair<snapshot::Map, bool>> find(const std::string& session);
+}  // namespace request_starts
+
+/// What the model has read in each recent session (full path to text), kept in this process so the next request,
+/// even on a new agent, still knows it (docs/design/agent-loop.md §9).
+namespace seen_files {
+void keep(const std::string& session, const std::map<std::string, std::string>& seen);
+std::optional<std::map<std::string, std::string>> find(const std::string& session);
+}  // namespace seen_files
+
 namespace tool_groups {
 struct Group {
     std::string name, summary;

@@ -1,6 +1,7 @@
 #include "network.hpp"
 
 #include "agent.hpp"
+#include "sandbox.hpp"
 #include "shell.hpp"
 
 #include <algorithm>
@@ -112,6 +113,12 @@ int unix_socket(const std::string& path, bool listening) {
 
 namespace network_policy {
 
+std::string destination(const std::string& value, int port) {
+    if (port < 1 || port > 65535) throw Error("A destination needs a port from 1 to 65535.");
+    const std::string name = host(value, 443);
+    return port == 443 ? name : name + ":" + std::to_string(port);
+}
+
 std::string host(const std::string& value, int port) {
     if (port != 443 || value.size() < 3 || value.size() > 253 || value != trim(value) || value.back() == '.' || value.find(':') != std::string::npos) {
         throw Error("Only HTTPS (port 443) to a named host is relayed.");
@@ -165,7 +172,47 @@ std::string mode(const Session& session, const fs::path& home) {
     // "default" is what the access picker saved for web only before 2.19.
     if (session.network == "ask" || session.network == "off" || session.network == "web") return session.network;
     if (session.network == "default") return "web";
-    return home.empty() ? "ask" : mode(home);
+    if (home.empty()) return "ask";
+    const std::string project = project_mode(home, session.project.empty() ? session.workspace : session.project);
+    return project.empty() ? mode(home) : project;
+}
+
+namespace {
+std::string project_key(const std::string& project) {
+    std::error_code ignored;
+    const fs::path resolved = fs::weakly_canonical(project, ignored);
+    return resolved.empty() ? project : resolved.string();
+}
+}  // namespace
+
+std::string project_mode(const fs::path& home, const std::string& project) {
+    if (project.empty()) return "";
+    std::error_code failure;
+    if (!fs::exists(home / "network-projects.json", failure)) return "";
+    try {
+        const json value = json::parse(read_file(home / "network-projects.json"), nullptr, false);
+        const std::string key = project_key(project);
+        if (!value.is_object() || !value.contains(key) || !value[key].is_string()) return "";
+        const std::string word = value[key].get<std::string>();
+        return word == "ask" || word == "web" || word == "off" ? word : "";
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+
+void set_project(const fs::path& home, const std::string& project, const std::string& mode) {
+    if (project.empty()) return;
+    if (!mode.empty() && mode != "ask" && mode != "web" && mode != "off") throw Error("Use ask, web or off.");
+    json value = json::object();
+    try {
+        const json read = json::parse(read_file(home / "network-projects.json"), nullptr, false);
+        if (read.is_object()) value = read;
+    } catch (const std::exception&) {
+    }
+    if (mode.empty()) value.erase(project_key(project));
+    else value[project_key(project)] = mode;
+    fs::create_directories(home);
+    write_file_atomic(home / "network-projects.json", value.dump(2));
 }
 
 const std::array<const char*, 3>& modes() {
@@ -292,7 +339,8 @@ std::string command(const std::string& rest, const fs::path& home) {
 
 }  // namespace network_settings
 
-NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only) : approve_(std::move(approve)), resolve_(resolve ? std::move(resolve) : Resolve(lookup)), public_only_(public_only) {
+NetworkRelay::NetworkRelay(Approve approve, Resolve resolve, bool public_only)
+    : approve_(std::move(approve)), resolve_(resolve ? resolve : Resolve(lookup)), custom_resolve_(static_cast<bool>(resolve)), public_only_(public_only) {
     folder_ = fs::temp_directory_path() / ("mason-relay-" + new_id().substr(0, 12));
     fs::create_directories(folder_);
     ::chmod(folder_.c_str(), 0700);
@@ -327,13 +375,9 @@ void NetworkRelay::record(const std::string& line) {
     if (log_.size() < 128) log_.push_back(line);
 }
 
-std::string NetworkRelay::wrap(const std::string& command) const {
-    std::error_code ignored;
-    const std::string program = fs::read_symlink("/proc/self/exe", ignored).string();
-    const std::string proxy = "http://127.0.0.1:" + std::to_string(kInsidePort);
-    // The forwarder returns once it is listening, so the command never races it.
-    return shell::quote(program) + " net-forward " + shell::quote(socket_path().string()) + " " + std::to_string(kInsidePort) +
-           " || echo 'Mason: the network relay could not be reached from the sandbox.' >&2\nexport HTTPS_PROXY=" + proxy + " https_proxy=" + proxy + " npm_config_https_proxy=" + proxy + " NO_PROXY= no_proxy=\n" + command;
+void NetworkRelay::allow(const std::string& key) {
+    std::lock_guard<std::mutex> guard(lock_);
+    decided_[to_lower(key)] = true;
 }
 
 void NetworkRelay::serve() {
@@ -379,42 +423,75 @@ void NetworkRelay::handle(int client) {
         close(client);
     };
     const std::vector<std::string> words = split(head.substr(0, head.find("\r\n")), ' ', false);
-    const size_t colon = words.size() == 3 ? words[1].rfind(':') : std::string::npos;
-    const std::string digits = colon == std::string::npos ? "" : words[1].substr(colon + 1);
-    if (end == std::string::npos || words.size() != 3 || words[0] != "CONNECT" || digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) {
-        record("refused: a request that was not an HTTPS tunnel");
-        return refuse("405 Method Not Allowed", "Mason relays only HTTPS, through CONNECT to port 443.");
+    if (end == std::string::npos || words.size() != 3 || !starts_with(words[2], "HTTP/")) {
+        record("refused: a request that was not HTTP");
+        return refuse("405 Method Not Allowed", "Mason relays HTTPS through CONNECT and plain HTTP requests with a full http:// address.");
     }
-    std::string name;
+    // CONNECT host:port tunnels; any other method carries one plain HTTP request to http://host[:port]/path.
+    const bool tunnel = words[0] == "CONNECT";
+    std::string authority = words[1], path = "/";
+    if (!tunnel) {
+        if (!starts_with(to_lower(words[1]), "http://")) {
+            record("refused: " + words[0] + " " + utf8_prefix(words[1], 80));
+            return refuse("405 Method Not Allowed", "Mason relays plain HTTP only as a proxy request with a full http:// address.");
+        }
+        authority = words[1].substr(7);
+        const size_t slash = authority.find('/');
+        if (slash != std::string::npos) { path = authority.substr(slash); authority.erase(slash); }
+        if (authority.find('@') != std::string::npos) return refuse("403 Forbidden", "Addresses with a user name are not relayed.");
+        if (authority.find(':') == std::string::npos) authority += ":80";
+    }
+    const size_t colon = authority.rfind(':');
+    const std::string digits = colon == std::string::npos ? "" : authority.substr(colon + 1);
+    if (digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) {
+        record("refused: " + utf8_prefix(authority, 80));
+        return refuse("400 Bad Request", "A destination needs a host and a port.");
+    }
+    const int port = std::stoi(digits);
+    std::string key, name;
     try {
-        name = network_policy::host(words[1].substr(0, colon), std::stoi(digits));
+        key = network_policy::destination(authority.substr(0, colon), port);
+        name = network_policy::host(authority.substr(0, colon), 443);
     } catch (const Error& error) {
-        record("refused: " + words[1]);
+        record("refused: " + utf8_prefix(authority, 80));
         return refuse("403 Forbidden", error.what());
     }
-    if (!allowed(name)) {
-        record("denied by you: " + name);
-        return refuse("403 Forbidden", "The user did not allow " + name + ".");
+    if (!allowed(key)) {
+        record("denied by you: " + key);
+        return refuse("403 Forbidden", "The user did not allow " + key + ".");
     }
     // The name is looked up here, outside the sandbox, and only a public address is connected to.
     int upstream = -1;
-    for (const RelayAddress& target : resolve_(name)) {
+    for (RelayAddress target : resolve_(name)) {
+        if (!custom_resolve_) target.port = port;
         if (public_only_ && !network_policy::is_public(target.bytes)) continue;
         upstream = connected(target);
         break;
     }
     if (upstream < 0) {
-        record("allowed but unreachable: " + name);
-        return refuse("502 Bad Gateway", name + " could not be reached at a public address.");
+        record("allowed but unreachable: " + key);
+        return refuse("502 Bad Gateway", key + " could not be reached at a public address.");
     }
-    send_all(client, "HTTP/1.1 200 Connection established\r\n\r\n");
-    // Anything the client sent after the request's head already belongs to the tunnel.
-    const std::string early = head.substr(end + 4);
+    std::string early = head.substr(end + 4);
+    if (tunnel) {
+        send_all(client, "HTTP/1.1 200 Connection established\r\n\r\n");
+    } else {
+        // The request goes on in origin form, one request per connection, without anything meant for the proxy.
+        std::string forwarded = words[0] + " " + path + " " + words[2] + "\r\n";
+        const std::vector<std::string> lines = split(head.substr(0, end), '\n');
+        for (size_t index = 1; index < lines.size(); index++) {
+            const std::string header = to_lower(trim(lines[index]));
+            if (header.empty() || starts_with(header, "proxy-") || starts_with(header, "connection:") || starts_with(header, "keep-alive:")) continue;
+            forwarded += trim(lines[index]) + "\r\n";
+        }
+        early = forwarded + "Connection: close\r\n\r\n" + early;
+    }
+    // Anything the client sent after the request's head already belongs to the exchange.
     long long moved = static_cast<long long>(early.size());
     if (early.empty() || send_all(upstream, early)) moved = pump(client, upstream, moved, 4LL * 1024 * 1024 * 1024);
     close(upstream);
     close(client);
-    record("allowed: " + name + ", " + std::to_string(moved) + " bytes");
+    record("allowed: " + key + ", " + std::to_string(moved) + " bytes");
 }
 
 namespace network {
@@ -422,6 +499,8 @@ namespace network {
 std::vector<RelayAddress> resolve(const std::string& host) { return lookup(host); }
 
 std::optional<int> maybe_forward(int argc, char** argv) {
+    // The sandbox's first process and the shared network's door are this program too.
+    if (const auto started = sandbox::maybe_exec(argc, argv)) return started;
     if (argc != 4 || std::string(argv[1]) != "net-forward") return std::nullopt;
     const std::string path = argv[2], digits = argv[3];
     if (digits.empty() || digits.size() > 5 || digits.find_first_not_of("0123456789") != std::string::npos) return 2;

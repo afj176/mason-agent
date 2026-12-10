@@ -279,15 +279,36 @@ std::vector<std::string> units(const std::string& request) {
     return found;
 }
 
+bool asks_for_checks(const std::string& request) {
+    static const std::regex asks(
+        R"re(\bacceptance (checks?|tests?|scenarios?)\b|\b(check|verify|test|confirm) (it|this|that|the (page|result|site|app))( works)? (in|with) (a|the) (real )?browser\b|\bverify (it|this|that|the (page|result|site))\b|\bmason,? check\b)re",
+        std::regex::icase);
+    return std::regex_search(prose(request), asks);
+}
+
+bool wanted(const std::string& request, const Workspace& workspace) {
+    if (request.find("```mason.acceptance.json") != std::string::npos) return true;
+    if (acceptance::exists(workspace)) return true;
+    return asks_for_checks(request);
+}
+
 DerivedPlan prepare(const std::string& request, const Workspace& workspace, ChatModel* model, const CancelToken& cancel, bool require_sandbox) {
     DerivedPlan plan;
-    // A contract given with the request belongs to this request: its scenarios are the checks.
+    // A contract given with the request belongs to this request: its scenarios are the checks. Without one, the
+    // project's own mason.acceptance.json is.
     const size_t fence = request.find("```mason.acceptance.json");
-    if (fence != std::string::npos) {
-        const std::string block = trim(request.substr(fence + std::strlen("```mason.acceptance.json")));
-        if (!ends_with(block, "```")) return plan;
+    bool project_file = false;
+    if (fence == std::string::npos) {
         try {
-            const AcceptanceContract contract = acceptance::parse(workspace, block.substr(0, block.size() - 3));
+            project_file = acceptance::exists(workspace);
+        } catch (const std::exception&) {
+        }
+    }
+    if (fence != std::string::npos || project_file) {
+        const std::string block = project_file ? "" : trim(request.substr(fence + std::strlen("```mason.acceptance.json")));
+        if (!project_file && !ends_with(block, "```")) return plan;
+        try {
+            const AcceptanceContract contract = project_file ? acceptance::read(workspace) : acceptance::parse(workspace, block.substr(0, block.size() - 3));
             for (size_t i = 0; i < contract.scenarios.size(); i++) {
                 const AcceptanceScenario& scenario = contract.scenarios[i];
                 plan.units.push_back(scenario.requirement);
@@ -301,6 +322,8 @@ DerivedPlan prepare(const std::string& request, const Workspace& workspace, Chat
         return plan;
     }
     plan.units = units(request);
+    // "Check it in the browser" asks for the checks; it is not a requirement of its own.
+    plan.units.erase(std::remove_if(plan.units.begin(), plan.units.end(), [](const std::string& unit) { return asks_for_checks(unit); }), plan.units.end());
     if (plan.units.size() > 64) plan.units.resize(64);
     // A requirement the project names a test for is checked by that test. A request that is one such requirement as a
     // whole stays whole.

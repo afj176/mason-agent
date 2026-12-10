@@ -100,15 +100,15 @@ internal sealed partial class Interactive
 
     void DeleteSession(string rest)
     {
-        var mine = store.Sessions.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) && (s.Turns.Count > 0 || s == session)).OrderByDescending(s => s.Updated).Take(20).ToList();
+        var mine = store.Summaries.Where(s => s.Workspace.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) && (s.Talked || s.Id == session.Id)).Take(20).ToList();
         if (!int.TryParse(rest.Trim(), out var number) || number < 1 || number > mine.Count) throw new ArgumentException("Use /sessions delete NUMBER from the /sessions list.");
         var doomed = mine[number - 1];
         if (!Confirm("Delete \"" + Term.Clip(doomed.Title, 50) + "\" and its history? This cannot be undone.")) { Term.Line(Term.Paint(Term.Dim, "  Kept.")); return; }
-        bool current = doomed == session;
+        bool current = doomed.Id == session.Id;
         if (!store.Delete(doomed.Id)) throw new InvalidOperationException("That session is already gone.");
         if (current)
         {
-            Switch(Fresh(store, projectScope.Root, store.Sessions.Where(s => s.Workspace.Equals(projectScope.Root, StringComparison.OrdinalIgnoreCase)).ToList()));
+            Switch(Fresh(store, projectScope.Root));
             session.Model = profile?.Id ?? session.Model; store.Save(session);
         }
         Term.Line(Term.Paint(Term.Green, "  ✓ Deleted ") + doomed.Title + (current ? Term.Paint(Term.Dim, "  ·  continuing in a new session") : ""));
@@ -312,10 +312,14 @@ internal sealed partial class Interactive
         }
         if (verb is "allow" or "deny")
         {
+            // /task allow ID [CHOICE]: the sandbox question's choice by number.
+            var parts = argument.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            string? choice = parts.Length == 2 ? parts[1] : null;
+            if (parts.Length > 0) argument = parts[0];
             var id = Find(); var status = tasks.Status(id);
             if (status.Decision is not { } waiting || !status.Active) throw new ArgumentException("Task " + argument + " is not waiting for an approval.");
-            tasks.Decide(id, waiting.Id, verb == "allow");
-            Lines((verb == "allow" ? "Allowed: " : "Denied: ") + waiting.Approval.Tool.Replace('_', ' ') + "  ·  " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 80));
+            var answered = CodeBackground.Answer(tasks, id, waiting, verb == "allow", choice, "/task allow " + argument);
+            Lines(answered + ": " + waiting.Approval.Tool.Replace('_', ' ') + "  ·  " + Term.Clip(waiting.Approval.Description.ReplaceLineEndings(" "), 80));
             return;
         }
         if (verb == "cancel")

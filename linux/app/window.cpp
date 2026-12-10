@@ -159,12 +159,12 @@ namespace {
 
 /// The endings that get a card at the end of the transcript: the ones the user should understand before going on.
 bool has_end_card(const std::string& code) {
-    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_unavailable" || code == "blocked";
+    return code == "model_loop" || code == "model_stuck" || code == "step_limit" || code == "time_limit" || code == "model_dropped" || code == "model_unavailable" || code == "blocked";
 }
 
 /// At the end of a request that a loop, a limit, the model server or the project's checks ended: a calm card in the
 /// ending's tone (warning, or danger only when the model server is gone), never a failure for what the model did.
-Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const std::function<void()>& review) {
+Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const std::function<void()>& review, const std::function<void()>& resume) {
     const RunEnding& ending = *session.ending;
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 12);
     card->add_css_class("ending-card");
@@ -206,6 +206,14 @@ Gtk::Widget* ending_card(const Session& session, const EndingStyle& look, const 
     }
     card->append(*glyph);
     card->append(*text);
+    if (resumable_ending(ending.code)) {
+        // Continue resumes the same request with a fresh step budget (docs/design/harness-speed.md §8).
+        auto* go_on = Gtk::make_managed<Gtk::Button>("Continue");
+        go_on->add_css_class("suggested-action");
+        go_on->set_valign(Gtk::Align::CENTER);
+        go_on->signal_clicked().connect(resume);
+        card->append(*go_on);
+    }
     return card;
 }
 
@@ -497,7 +505,7 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     };
     queue_.set_tooltip_text("Handle this message after the current request completes (Enter)");
     queue_.signal_clicked().connect([follow_up] { follow_up(false); });
-    steer_.set_tooltip_text("Interrupt what Mason is doing and handle this message next");
+    steer_.set_tooltip_text("Add this message before Mason's next step, without stopping what it is doing");
     steer_.signal_clicked().connect([follow_up] { follow_up(true); });
     run_queued_.set_tooltip_text("Run the messages that were waiting when the last request stopped");
     run_queued_.signal_clicked().connect([this] { controller_.run_queued(); });
@@ -543,6 +551,28 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
             Glib::signal_idle().connect_once([this] { open_notes(true); });
         });
         menu->append(*notes);
+        // Attach image: a picture for the next request, the same as @image.png (docs/design/harness-parity.md §13).
+        auto* image = Gtk::make_managed<Gtk::Button>();
+        {
+            auto* content = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+            auto* icon = Gtk::make_managed<Gtk::Image>();
+            icon->set_from_icon_name("image-x-generic-symbolic");
+            icon->set_pixel_size(14);
+            auto* words = Gtk::make_managed<Gtk::Label>("Attach image…");
+            words->set_xalign(0);
+            words->set_hexpand(true);
+            content->append(*icon);
+            content->append(*words);
+            image->set_child(*content);
+        }
+        image->add_css_class("flat");
+        image->add_css_class("plus-row");
+        image->set_tooltip_text("Send pictures with the next request (png, jpg, gif or webp, up to 5)");
+        image->signal_clicked().connect([this] {
+            plus_popover_.popdown();
+            Glib::signal_idle().connect_once([this] { choose_images(); });
+        });
+        menu->append(*image);
         for (Gtk::MenuButton* chip : {&tools_button_, &window_button_}) {
             chip->add_css_class("plus-row");
             chip->set_direction(Gtk::ArrowType::RIGHT);
@@ -635,6 +665,15 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     pill_row->set_margin_start(10);
     pill_row->set_margin_top(8);
     pill_row->append(comments_pill_);
+    images_pill_.add_css_class("comments-pill");
+    images_pill_.set_halign(Gtk::Align::START);
+    images_pill_.set_visible(false);
+    images_pill_.set_tooltip_text("Remove the attached images");
+    images_pill_.signal_clicked().connect([this] {
+        controller_.request_images.clear();
+        refresh_composer();
+    });
+    pill_row->append(images_pill_);
     references_.set_visible(false);
     pill_row->append(references_);
     // While a model loads: the held-message line and Cancel, in a box of their own above the request box
@@ -935,8 +974,18 @@ MainWindow::MainWindow(Gtk::Application& application, Controller& controller) : 
     });
     chips_timer_ = Glib::signal_timeout().connect_seconds([this] {
         refresh_chips(true);
-        // Skills and connectors can change on disk; the Tools count is read again with the other chips.
-        tools_dirty_ = true;
+        // Skills and connectors can change on disk; the Tools count is read again only when their files moved.
+        const Session* session = controller_.session();
+        const fs::path home = controller_.home();
+        std::vector<fs::path> watched = {home / "project-policies", home / "mcp-servers.json", home / "bundles"};
+        if (session && !session->workspace.empty()) {
+            for (const char* folder : {".mason", ".claude/skills", ".agents/skills", ".claude/commands"}) watched.push_back(fs::path(session->workspace) / folder);
+        }
+        const std::string print = disk_print(watched, 3);
+        if (print != tools_disk_print_) {
+            tools_disk_print_ = print;
+            tools_dirty_ = true;
+        }
         refresh_tools(false);
         return true;
     }, 4);
@@ -1210,8 +1259,11 @@ void MainWindow::ask_git(const std::string& text) {
 void MainWindow::refresh_chips(bool force) {
     const Session* session = controller_.session();
     const std::string project = session ? session->workspace : "";
-    // The draft and the tasks are files on disk: read when the project changes and every few seconds, not on every update.
+    // The draft and the tasks are files on disk: read when the project changes, and when those files move.
     if (!force && project == chips_project_) return;
+    const std::string print = project + "|" + disk_print({controller_.home() / "background-tasks", controller_.home() / "deliveries.json"}, 2);
+    if (force && project == chips_project_ && print == chips_disk_print_) return;
+    chips_disk_print_ = print;
     chips_project_ = project;
     std::optional<std::string> pull_request;
     int active = 0;
@@ -1415,12 +1467,23 @@ void MainWindow::refresh_header() {
     }
     std::string branch;
     if (session) {
-        // The branch is read from the repository's HEAD file, so nothing is run to show it.
-        try {
-            const std::string head = trim(read_file(fs::path(session->workspace) / ".git" / "HEAD"));
-            if (starts_with(head, "ref: refs/heads/")) branch = head.substr(16);
-        } catch (const std::exception&) {
+        // The branch is read from the repository's HEAD file, so nothing is run to show it; the file is read again
+        // only when its modification time moves.
+        const fs::path head_file = fs::path(session->workspace) / ".git" / "HEAD";
+        std::error_code failure;
+        const auto modified = fs::last_write_time(head_file, failure);
+        const long long stamp = failure ? -1 : static_cast<long long>(modified.time_since_epoch().count());
+        auto& known = head_cache_[session->workspace];
+        if (known.first != stamp || stamp == -1) {
+            known.first = stamp;
+            known.second.clear();
+            try {
+                const std::string head = trim(read_file(head_file));
+                if (starts_with(head, "ref: refs/heads/")) known.second = head.substr(16);
+            } catch (const std::exception&) {
+            }
         }
+        branch = known.second;
     }
     const std::string print = (session ? session->id + session->title : "") + "|" + std::to_string(files) + "|" + std::to_string(added) + "|" + branch;
     if (print == header_shown_) return;
@@ -1770,13 +1833,8 @@ void MainWindow::refresh_sidebar() {
 }
 
 bool MainWindow::has_review_cached(const Session& item) {
-    // Reading every session's files on each refresh would be slow, so the answer is kept per session and turn count.
-    const std::string key = item.id + "|" + std::to_string(item.turns.size()) + "|" + std::to_string(item.decisions.size()) + "|" + item.state + "|" + (controller_.running ? "run" : "");
-    auto found = review_cache_.find(item.id);
-    if (found != review_cache_.end() && found->second.first == key) return found->second.second;
-    const bool review = controller_.has_review(item);
-    review_cache_[item.id] = {key, review};
-    return review;
+    // Worked out off the main thread and kept per session; the sidebar redraws when an answer arrives.
+    return controller_.review_known(item).value_or(false);
 }
 
 Gtk::Widget* MainWindow::activity_widget(const Activity& activity) {
@@ -1834,6 +1892,23 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
         asked->append(*request);
         asked->append(*request_actions(turn));
         box->append(*asked);
+    }
+    // Messages sent to steer the request while it ran, each its own bubble under the request (agent-loop.md §7).
+    for (const std::string& steered : turn.steering) {
+        auto* column = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 2);
+        column->set_halign(Gtk::Align::END);
+        auto* caption = Gtk::make_managed<Gtk::Label>("Steered while working");
+        caption->add_css_class("caption");
+        caption->add_css_class("dim-label");
+        caption->set_halign(Gtk::Align::END);
+        auto* bubble = text_label(steered);
+        bubble->add_css_class("request-bubble");
+        bubble->set_halign(Gtk::Align::END);
+        bubble->set_max_width_chars(60);
+        bubble->set_xalign(0);
+        column->append(*caption);
+        column->append(*bubble);
+        box->append(*column);
     }
     if (!live) {
         // Right-click a request to start again from before it.
@@ -1915,6 +1990,34 @@ Gtk::Widget* MainWindow::turn_widget(const Turn& turn, const std::vector<Activit
 }
 
 Gtk::Widget* MainWindow::approval_widget(const ApprovalRequest& request) {
+    if (!request.choices.empty()) {
+        // The sandbox question: what happened in one line, then one button per choice (docs/design/harness-speed.md §6).
+        auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
+        card->add_css_class("approval-card");
+        card->set_margin_start(16);
+        card->set_margin_end(16);
+        card->set_margin_top(8);
+        card->set_margin_bottom(4);
+        auto* top = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 14);
+        top->append(*pose_picture(pose::approval, 28, "waiting for your decision"));
+        auto* heading = Gtk::make_managed<Gtk::Label>(request.title);
+        heading->set_xalign(0);
+        heading->set_hexpand(true);
+        heading->set_wrap(true);
+        heading->add_css_class("heading");
+        top->append(*heading);
+        card->append(*top);
+        if (!request.detail.empty()) card->append(*text_label(utf8_prefix(request.detail, 1200)));
+        auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
+        for (size_t i = 0; i < request.choices.size(); i++) {
+            auto* button = Gtk::make_managed<Gtk::Button>(request.choices[i]);
+            if (i == 0) button->add_css_class("suggested-action");
+            button->signal_clicked().connect([this, i] { controller_.answer_choice(i); });
+            buttons->append(*button);
+        }
+        card->append(*buttons);
+        return card;
+    }
     const std::string tool = label_of(request.tool);
     auto* card = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::VERTICAL, 10);
     card->add_css_class("approval-card");
@@ -2026,13 +2129,25 @@ Gtk::Widget* MainWindow::background_approval_widget(const BackgroundTask& task, 
     }
     auto* buttons = Gtk::make_managed<Gtk::Box>(Gtk::Orientation::HORIZONTAL, 8);
     const std::string id = task.id;
-    auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
-    allow->add_css_class("suggested-action");
-    allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
-    auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
-    deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
-    buttons->append(*allow);
-    buttons->append(*deny);
+    if (!asked.choices.empty()) {
+        // The sandbox question: one button per answer, as in the foreground; the last is the no.
+        for (size_t i = 0; i < asked.choices.size(); i++) {
+            auto* choice = Gtk::make_managed<Gtk::Button>(asked.choices[i]);
+            if (i == 0) choice->add_css_class("suggested-action");
+            const bool yes = i + 1 < asked.choices.size();
+            const int picked = static_cast<int>(i);
+            choice->signal_clicked().connect([this, id, yes, picked] { Glib::signal_idle().connect_once([this, id, yes, picked] { controller_.background_answer(id, yes, picked); }); });
+            buttons->append(*choice);
+        }
+    } else {
+        auto* allow = Gtk::make_managed<Gtk::Button>("Allow");
+        allow->add_css_class("suggested-action");
+        allow->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, true); }); });
+        auto* deny = Gtk::make_managed<Gtk::Button>("Deny");
+        deny->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.background_answer(id, false); }); });
+        buttons->append(*allow);
+        buttons->append(*deny);
+    }
     if (!in_view) {
         auto* go = Gtk::make_managed<Gtk::Button>("Go to it");
         go->signal_clicked().connect([this, id] { Glib::signal_idle().connect_once([this, id] { controller_.open_background(id); }); });
@@ -2166,7 +2281,7 @@ void MainWindow::refresh_transcript() {
         tail_shown_ = tail;
         clear(thread_tail_);
         if (!controller_.running && !last_card && look && has_end_card(session->ending->code) && !session->turns.empty()) {
-            thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }));
+            thread_tail_.append(*ending_card(*session, *look, [this] { open_panel("changes"); }, [this] { Glib::signal_idle().connect_once([this] { controller_.send(Agent::kContinue); }); }));
         } else if (!controller_.running && !last_card && !session->turns.empty() && session->state == "Failed" && !session->detail.empty()) {
             thread_tail_.append(*dim_label(check_words::status_line(session->detail)));
         }
@@ -2229,7 +2344,37 @@ void MainWindow::scroll_to_latest() {
     jump_.set_visible(false);
 }
 
+void MainWindow::choose_images() {
+    auto dialog = Gtk::FileDialog::create();
+    dialog->set_title("Attach images");
+    auto filter = Gtk::FileFilter::create();
+    filter->set_name("Images");
+    for (const char* type : {"image/png", "image/jpeg", "image/gif", "image/webp"}) filter->add_mime_type(type);
+    auto filters = Gio::ListStore<Gtk::FileFilter>::create();
+    filters->append(filter);
+    dialog->set_filters(filters);
+    dialog->set_default_filter(filter);
+    auto done = [this, dialog](const Glib::RefPtr<Gio::AsyncResult>& result) {
+        try {
+            for (const Glib::RefPtr<Gio::File>& file : dialog->open_multiple_finish(result)) controller_.attach_image(file->get_path());
+        } catch (const Glib::Error&) {
+            // The dialog was closed without a choice.
+        }
+        refresh_composer();
+    };
+    dialog->open_multiple(*Glib::wrap(GTK_WINDOW(window_)), done);
+}
+
 void MainWindow::refresh_composer() {
+    {
+        const size_t pictures = controller_.request_images.size();
+        images_pill_.set_visible(pictures > 0);
+        if (pictures > 0) {
+            std::vector<std::string> names;
+            for (const auto& image : controller_.request_images) names.push_back(image.first);
+            images_pill_.set_label("🖼 " + join(names, ", ") + "  ✕");
+        }
+    }
     const Session* session = controller_.session();
     const bool was_updating = updating_;
     updating_ = true;

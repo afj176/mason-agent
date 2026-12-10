@@ -54,13 +54,13 @@ final class StepsTests: XCTestCase {
         let output = "exit 2\n" + (1...30).map { "out \($0)" }.joined(separator: "\n") + "\n"
         let calls = [call("run_shell", "/usr/bin/npm test", output)]
         let row = Steps.rows(calls, changes: [])[0]
-        XCTAssertEqual(row.figure, "Failed · exit 2")
+        XCTAssertEqual(row.figure, "Exit 2")
         XCTAssertTrue(row.failed)
         guard case let .command(line, shown, status, failed) = Steps.opened(row, calls, changes: []) else { return XCTFail() }
         XCTAssertEqual(line, "$ npm test")
         XCTAssertEqual(shown.count, Steps.outputLines)
         XCTAssertEqual(shown.last, "out 30")
-        XCTAssertEqual(status, "Failed · exit 2")
+        XCTAssertEqual(status, "Exit 2")
         XCTAssertTrue(failed)
         XCTAssertEqual(Steps.rows([call("run_shell", "npm test", "exit 0\nTests: 4 passed\n")], changes: [])[0].figure, "4 passed")
     }

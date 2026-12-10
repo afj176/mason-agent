@@ -143,7 +143,7 @@ public enum ModelTest {
         })
         agent.timeLimit = timeLimit
         let started = Date()
-        await agent.run(&session, request: request)
+        await ModelPurpose.$current.withValue("test") { await agent.run(&session, request: request) }
         let seconds = Int(Date().timeIntervalSince(started).rounded())
         try Task.checkCancellation()
         let contract = try Acceptance.read(workspace)

@@ -55,7 +55,7 @@ public enum CodeNavigation {
     public static func report(_ result: (hits: [Hit], files: Int, partial: Bool), symbol: String, mode: String) -> String {
         var lines = ["\(result.hits.count) \(mode) of \(symbol) in \(result.files) source files\(result.partial ? " (not the whole project)" : ""). These are whole-word text matches, not a compiler's answer; read the lines before relying on them."]
         lines += result.hits.map { "\($0.path):\($0.line)  [\($0.kind)]  \($0.text)" }
-        if result.hits.isEmpty { lines.append("Nothing matched. Check the spelling, or search with search_text.") }
+        if result.hits.isEmpty { lines.append("Nothing matched. Check the spelling, or search with search_files.") }
         return lines.joined(separator: "\n")
     }
 }

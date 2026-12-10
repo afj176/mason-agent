@@ -64,7 +64,9 @@ public final class WebReader {
         guard components.scheme?.lowercased() == "https" else { throw MasonError("web_fetch reads https:// addresses only.") }
         guard components.user == nil, components.password == nil else { throw MasonError("web_fetch does not send a user name or password.") }
         guard let raw = components.host, !raw.isEmpty else { throw MasonError("\(text) has no host.") }
-        let host = try NetworkPolicy.host(raw, port: components.port ?? 443)
+        // The web tools read HTTPS on its own port only; the command relay may ask about others.
+        guard (components.port ?? 443) == 443 else { throw MasonError("web_fetch reads HTTPS on port 443 only.") }
+        let host = try NetworkPolicy.host(raw, port: 443)
         return (url, host)
     }
 

@@ -40,7 +40,7 @@ final class LiveScreen: @unchecked Sendable {
         lock.lock(); let events = waiting; waiting = []; lock.unlock()
         // Answer rows are printed indented by two, so a row is full two columns early.
         if Term.tty { transcript.width = Term.width - 3 }
-        show(transcript.take(events, now: now), live: liveArea(now: now, extras: extras, draft: draft))
+        show(transcript.take(events, now: now), live: liveArea(now: now, extras: extras, draft: draft), plan: LiveScreen.planLines(events))
     }
 
     /// The run ended: what is still open is printed as it stands and the live area goes.
@@ -48,10 +48,19 @@ final class LiveScreen: @unchecked Sendable {
         lock.lock(); let events = waiting; waiting = []; lock.unlock()
         var out = transcript.take(events, now: now)
         out += transcript.finish(now: now)
-        show(out, live: [])
+        show(out, live: [], plan: LiveScreen.planLines(events))
     }
 
-    private func show(_ outputs: [LiveTranscript.Output], live: [String]) {
+    /// update_plan's list, printed whole each time it changes (harness-parity §10); the latest of these events.
+    static func planLines(_ events: [AgentEvent]) -> [String] {
+        guard let steps = events.reversed().lazy.compactMap({ event -> [PlanStep]? in if case .plan(let steps) = event { return steps } else { return nil } }).first else { return [] }
+        return ["  " + Term.paint(Term.bold, "Plan")] + steps.map { step in
+            let line = "  " + step.mark + " " + step.step
+            return step.status == "in_progress" ? line : Term.paint(Term.dim, line)
+        }
+    }
+
+    private func show(_ outputs: [LiveTranscript.Output], live: [String], plan: [String] = []) {
         var lines: [String] = []
         for output in outputs {
             switch output {
@@ -79,6 +88,11 @@ final class LiveScreen: @unchecked Sendable {
             case .partial:
                 break
             }
+        }
+        if !plan.isEmpty {
+            lines.append("")
+            lines += plan
+            last = .row
         }
         Term.frame(print: lines, live: live)
     }

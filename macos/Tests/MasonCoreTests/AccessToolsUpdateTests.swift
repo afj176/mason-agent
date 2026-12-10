@@ -131,12 +131,12 @@ final class AccessToolsUpdateTests: XCTestCase {
         // The model is told the level by the same name the user sees.
         var asking = Session(workspace: folder.path)
         asking.permission = .reviewEdits
-        let askPrompt = Agent.systemPrompt(asking)
+        let askPrompt = Agent.levelContext(asking)
         XCTAssertTrue(askPrompt.contains("Access level: Ask before changes. " + AccessLevel.ask.detail), askPrompt)
         XCTAssertTrue(askPrompt.contains("ask the user to pick it from the access chip"), askPrompt)
         var planning = Session(workspace: folder.path)
         planning.askOnly = true
-        let planPrompt = Agent.systemPrompt(planning)
+        let planPrompt = Agent.levelContext(planning)
         XCTAssertTrue(planPrompt.contains("Access level: Plan. "), planPrompt)
         XCTAssertTrue(planPrompt.contains("If the request needs changes, call request_access with the reason."), planPrompt)
         XCTAssertFalse(askPrompt.contains("request_access"), askPrompt)

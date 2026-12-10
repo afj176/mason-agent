@@ -488,7 +488,7 @@ public enum Chat {
                     reply = try await model.stream(messages: conversation.messages, tools: [], onDelta: onDelta)
                 }
                 try Task.checkCancellation()
-                if reply.toolCalls.isEmpty, !tooled.isEmpty, let written = ToolCallRecovery.recover(from: reply.text, tools: tooled) { reply.toolCalls = [written] }
+                if reply.toolCalls.isEmpty, !tooled.isEmpty, case let written = ToolCallRecovery.recoverAll(from: reply.text, tools: tooled).calls, !written.isEmpty { reply.toolCalls = written }
                 if let tokens = reply.promptTokens { conversation.promptTokens = tokens }
                 guard let tools, !tooled.isEmpty, !reply.toolCalls.isEmpty else {
                     guard !reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The model returned an empty answer. Try again, or choose another model.") }

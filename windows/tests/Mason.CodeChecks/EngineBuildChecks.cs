@@ -54,8 +54,8 @@ static class EngineBuildChecks
         check(rejected && rejectedUnix, "nothing else absolute is accepted");
         var nested = scope.Create("assets/css/site.css", "body{}");
         check(nested.Path == "assets/css/site.css" && File.Exists(Path.Combine(project, "assets", "css", "site.css")), "create_file creates missing parent folders inside the workspace");
-        bool excluded = false; try { scope.Create("node_modules/x/y.js", "1"); } catch (UnauthorizedAccessException) { excluded = true; }
-        check(excluded && !Directory.Exists(Path.Combine(project, "node_modules")), "creating parents still refuses excluded folders");
+        bool excluded = false; try { scope.Create(".git/x/y.js", "1"); } catch (UnauthorizedAccessException) { excluded = true; }
+        check(excluded && !Directory.Exists(Path.Combine(project, ".git", "x")), "creating parents still refuses Git's internals");
 
         // ── A4 head and tail ─────────────────────────────────────────────────────────────────────────
         var big = new StringBuilder();
@@ -83,8 +83,8 @@ static class EngineBuildChecks
         check(Error(() => scope.Edit("app.js", new string('0', 64), "let b", "let c", (_, _) => { })).Contains("current sha256 is " + app.Sha256, StringComparison.Ordinal),
             "a stale hash message includes the file's current sha256");
         File.WriteAllBytes(Path.Combine(project, "huge.txt"), Encoding.UTF8.GetBytes(new string('a', CodeWorkspace.FileLimit + 10)));
-        check(Error(() => scope.Read("huge.txt")).Contains("read_lines start=1 count=200", StringComparison.Ordinal) && !Error(() => scope.Read("huge.txt")).Contains("editor", StringComparison.Ordinal),
-            "a file too large to read whole points at read_lines with the real next line");
+        check(Error(() => scope.Read("huge.txt")).Contains("read_file offset=1 limit=200", StringComparison.Ordinal) && !Error(() => scope.Read("huge.txt")).Contains("editor", StringComparison.Ordinal),
+            "a file too large to read whole points at read_file offset and limit");
         File.Delete(Path.Combine(project, "huge.txt"));
         var receiptPlan = new CodeAcceptancePlan
         {
@@ -114,7 +114,6 @@ static class EngineBuildChecks
         const string escaped = "<!doctype html>\\n<html>\\n<body>\\n  <h1>Hi</h1>\\n</body>\\n</html>";
         var run = new Steps([
             _ => throw new CodeResponseException("Invalid action JSON: unexpected end.", "{\"version\":1"),
-            _ => Done("All done."),
             _ => Tool("create_file", new { path = "/workspace/deep/er/a.txt", content = "made" }),
             _ => Tool("edit_file", new { path = "deep/er/a.txt", expected_sha256 = new string('0', 64), old_text = "made", new_text = "remade" }),
             _ => Tool("create_file", new { path = "page.html", content = escaped }),
@@ -127,7 +126,8 @@ static class EngineBuildChecks
         await new CodeEngine(store, run, (_, _) => Task.FromResult(true), () => { }).Run(session, "Make the notes.", default);
         var kinds = CodeCaught.LatestRequest(session).Select(c => c.Kind).ToHashSet();
         check(File.ReadAllText(Path.Combine(project, "deep", "er", "a.txt")) == "made", "create_file through /workspace/... creates the file and its parent folders");
-        foreach (var kind in new[] { CodeCaught.Format, CodeCaught.EarlyFinish, CodeCaught.PathFix, CodeCaught.StaleEdit, CodeCaught.EscapedWrite, CodeCaught.RecoveredCall, CodeCaught.Loop })
+        // agent-loop.md §1: an answer without a change is no longer an early finish, so EarlyFinish is never recorded.
+        foreach (var kind in new[] { CodeCaught.Format, CodeCaught.PathFix, CodeCaught.StaleEdit, CodeCaught.EscapedWrite, CodeCaught.RecoveredCall, CodeCaught.Loop })
             check(kinds.Contains(kind), "the ledger records " + kind + " (" + CodeCaught.Label(kind) + ")");
         check(session.Caught.Where(c => c.Kind != CodeCaught.Format && c.Kind != CodeCaught.EarlyFinish).All(c => c.ActivityId is Guid id && session.Activities.Any(a => a.Id == id)) &&
               session.Caught.All(c => c.Detail.Length is > 0 and <= 300),
@@ -136,15 +136,15 @@ static class EngineBuildChecks
               session.Caught.Any(c => c.Kind == CodeCaught.PathFix && c.Detail.StartsWith("Rejected", StringComparison.Ordinal)),
             "a corrected path and a rejected path are both recorded as path");
         check(session.State == "Stopped" && session.Ending?.Code == CodeRunEnding.ModelLoop, "the loop still stops the run");
-        var readReceipt = session.Messages.First(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":\"read_file\"", StringComparison.Ordinal) && m.Content.Contains("n.txt"));
+        var readReceipt = session.Messages.First(m => m.Role == "user" && m.Content.StartsWith("{\"tool_result\":\"read_file\"", StringComparison.Ordinal) && m.Content.Contains("line one"));
         using (var envelope = JsonDocument.Parse(readReceipt.Content))
         {
             var result = envelope.RootElement.GetProperty("result");
-            check(result.ValueKind == JsonValueKind.Object && result.GetProperty("Content").GetString() == noteText,
-                "a read_file receipt carries the result as a JSON object with the exact text");
-            check(readReceipt.Content.Contains("<b>\\\"x\\\"</b>\\nline two", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\u003C", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\\\n", StringComparison.Ordinal),
+            check(result.ValueKind == JsonValueKind.String && result.GetString()!.StartsWith("1\t" + noteText.Replace("\n", "\n2\t"), StringComparison.Ordinal),
+                "a read_file receipt carries the exact text as numbered lines");
+            check(readReceipt.Content.Contains("<b>\\\"x\\\"</b>\\n2\\tline two", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\u003C", StringComparison.Ordinal) && !readReceipt.Content.Contains("\\\\n", StringComparison.Ordinal),
                 "file text in a receipt is escaped once, with < and line breaks as the model would write them");
-            var instructions = result.GetProperty("instructions").GetString()!;
+            var instructions = result.GetString()!;
             check(instructions.Contains("Notes rule.") && !instructions.Contains("Root rule."), "read_file attaches nested AGENTS.md only; the root one is already in the system prompt");
         }
         check(session.Messages.Any(m => m.Role == "assistant" && m.Content.Contains("<!doctype html>\\\\n<html>", StringComparison.Ordinal)),
@@ -171,7 +171,7 @@ static class EngineBuildChecks
             _ => Done(),
             _ => Tool("replace_file", new { path = "status.md", expected_sha256 = Hash(Path.Combine(project, "status.md")), content = "ready" }),
             _ => Done()], (_, _) => [new(1, "Status says ready", "document_text", "status.md", "", "ready")]),
-            (_, _) => Task.FromResult(true), () => { }).Run(handed, "Write status.md saying ready.", default);
+            (_, _) => Task.FromResult(true), () => { }).Run(handed, "Write status.md saying ready. Check it yourself.", default);
         check(handed.State == "Completed" && CodeCaught.LatestRequest(handed).Count(c => c.Kind == CodeCaught.CheckFailed) == 1, "the ledger records check_failed when a failed check is handed back");
 
         // A JavaScript error found when the edited page loads, sent back for repair.
@@ -181,9 +181,9 @@ static class EngineBuildChecks
             _ => Tool("replace_file", new { path = "index.html", expected_sha256 = Hash(Path.Combine(scripted.Workspace, "index.html")), content = "<!doctype html><h1>Bug Shop</h1>" }),
             _ => Done(), _ => Done(), _ => Done()]),
             (_, _) => Task.FromResult(true), () => { }).Run(scripted, "In index.html show a heading named \"Bug Shop\". It feels calm.", default);
-        check(CodeCaught.LatestRequest(scripted).SingleOrDefault(c => c.Kind == CodeCaught.ScriptError) is { } jsError && jsError.Detail.Contains("index.html:2") &&
-              scripted.Activities.Any(a => a.Id == jsError.ActivityId && a.Tool == "browser_load"),
-            "the ledger records script_error with where the error is");
+        // agent-loop.md §9: writing an HTML file does not start a browser check by itself.
+        check(!scripted.Activities.Any(a => a.Tool == "browser_load") && !CodeCaught.LatestRequest(scripted).Any(c => c.Kind == CodeCaught.ScriptError) && scripted.State == "Completed",
+            "writing a page starts no automatic browser check: " + scripted.State + " · " + scripted.Detail);
 
         // ── A4 through the engine: clipped output is not a failure ───────────────────────────────────
         var commands = store.New(project);
@@ -234,7 +234,7 @@ static class EngineBuildChecks
             _ => Tool("replace_file", new { path = "index.html", expected_sha256 = Hash(Path.Combine(visualProject, "index.html")), content = darkPage }),
             _ => Done()], Plan, "test-eyes",
             new CodeVisualVerdict("no", "The page is light, not dark.", "A dark background."), new CodeVisualVerdict("yes", "Dark background with the heading.", ""));
-        await new CodeEngine(store, judge, (_, _) => Task.FromResult(true), () => { }).Run(looked, "In index.html show a heading named \"Moon Shop\". The page uses a dark theme.", default);
+        await new CodeEngine(store, judge, (_, _) => Task.FromResult(true), () => { }).Run(looked, "In index.html show a heading named \"Moon Shop\". The page uses a dark theme. Check it yourself.", default);
         var looks = looked.Activities.Where(a => a.Tool == CodeVisualCheck.Tool).ToArray();
         check(judge.Asked.Count == 2 && judge.Asked[0].SequenceEqual(["The page uses a dark theme"]), "the judge is asked with the requirements still unverified");
         check(looks.Length == 2 && looks[0].State == "Failed" && looks[1].State == "Completed" &&
@@ -249,7 +249,7 @@ static class EngineBuildChecks
 
         var blind = store.New(Directory.CreateDirectory(Path.Combine(area, "blind")).FullName); blind.Mode = "build"; blind.Permission = CodePermission.Auto;
         await new CodeEngine(store, new Judge([_ => Tool("create_file", new { path = "index.html", content = darkPage }), _ => Done()], Plan, null),
-            (_, _) => Task.FromResult(true), () => { }).Run(blind, "In index.html show a heading named \"Moon Shop\". The page uses a dark theme.", default);
+            (_, _) => Task.FromResult(true), () => { }).Run(blind, "In index.html show a heading named \"Moon Shop\". The page uses a dark theme. Check it yourself.", default);
         check(blind.Activities.Single(a => a.Tool == CodeVisualCheck.Tool).Result == "No model that reads images is set, so the page was not looked at." && blind.State == "Completed" &&
               blind.Turns.Last(t => t.Acceptance != null).Acceptance!.Results.Any(r => r.Check.Kind == "unverified" && !r.Passed),
             "with no model that reads images the page is not looked at, it says so, and the requirement stays for you to try");

@@ -42,10 +42,14 @@ public protocol ChatModel {
     func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply
     /// How many tokens the model can take in one request, when the server says. Automatic compaction needs it.
     func contextWindow() async -> Int?
+    /// The markers the model's chat template writes around a tool call, for reading calls written as text
+    /// (harness-parity §3). Empty when the server does not say.
+    func toolCallMarkers() async -> [CallMarkers]
 }
 
 extension ChatModel {
     public func contextWindow() async -> Int? { nil }
+    public func toolCallMarkers() async -> [CallMarkers] { [] }
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
         try await complete(messages: messages, tools: tools, onText: { onDelta(.text($0)) })
     }
@@ -55,21 +59,63 @@ public struct ModelEndpoint: Codable, Equatable {
     public var url: String
     public var model: String
     public var key: String = ""
-    public init(url: String, model: String, key: String = "") { self.url = url; self.model = model; self.key = key }
+    /// The host and port the key was entered for (harness-parity §15): the key is sent there and nowhere else.
+    public var keyHost: String?
+    public init(url: String, model: String, key: String = "") {
+        self.url = url; self.model = model; self.key = key
+        if !key.isEmpty { keyHost = ModelEndpoint.hostPort(url) }
+    }
 
-    /// Mason only talks to models on this computer: http(s) on localhost or a literal loopback address.
-    public static func validated(_ text: String) throws -> URL {
+    /// "192.168.1.4:8080", the part of an address a key is tied to.
+    public static func hostPort(_ text: String) -> String? {
+        guard let parts = URLComponents(string: text.trimmingCharacters(in: .whitespaces)), let host = parts.host?.lowercased() else { return nil }
+        let port = parts.port ?? (parts.scheme == "https" ? 443 : 80)
+        return (host == "localhost" ? "127.0.0.1" : host) + ":\(port)"
+    }
+
+    /// The Authorization header value for a request to `url`: only when it goes to the host the key was entered for.
+    public func bearer(for url: URL?) -> String? {
+        guard !key.isEmpty, let url, let target = ModelEndpoint.hostPort(url.absoluteString),
+              target == (keyHost ?? ModelEndpoint.hostPort(self.url)) else { return nil }
+        return "Bearer " + key
+    }
+
+    /// A server on another computer of the local network, which the user added (harness-parity §15).
+    public var isRemote: Bool { URLComponents(string: url).flatMap(\.host).map { !ModelEndpoint.isLoopback($0) } ?? false }
+
+    static func isLoopback(_ host: String) -> Bool {
+        let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        // A literal loopback address only: a name such as 127.0.0.1.example.com resolves wherever its owner likes.
+        return bare == "localhost" || bare == "::1" || bare.range(of: #"^127(\.\d{1,3}){3}$"#, options: .regularExpression) != nil
+    }
+
+    /// An address on the local network: a private or link-local IPv4 or IPv6 address, a .local name, or a one-word name.
+    public static func isLocalNetwork(_ host: String) -> Bool {
+        let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if let match = Rx.matches(#"^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$"#, in: bare).first, match.count == 3, let a = Int(match[1]), let b = Int(match[2]) {
+            return a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168) || (a == 169 && b == 254)
+        }
+        if bare.contains(":") { return bare.hasPrefix("fd") || bare.hasPrefix("fc") || bare.hasPrefix("fe80:") }
+        return bare.hasSuffix(".local") || (!bare.isEmpty && !bare.contains(".") && bare.range(of: #"^[a-z0-9-]+$"#, options: .regularExpression) != nil)
+    }
+
+    /// Mason talks to models on this computer, and to a server on the local network the user added (Engines ›
+    /// Add server…, or mason --endpoint): http(s) on localhost, a literal loopback address, or an added address.
+    public static func validated(_ text: String, added: [String]? = nil) throws -> URL {
         guard var parts = URLComponents(string: text.trimmingCharacters(in: .whitespaces)), let scheme = parts.scheme, scheme == "http" || scheme == "https",
               let host = parts.host, parts.user == nil, parts.query == nil, parts.fragment == nil else {
             throw MasonError("Use an http URL on this computer, such as http://127.0.0.1:8080.")
         }
         let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        // A literal loopback address only: a name such as 127.0.0.1.example.com resolves wherever its owner likes.
-        guard bare == "localhost" || bare == "::1" || bare.range(of: #"^127(\.\d{1,3}){3}$"#, options: .regularExpression) != nil else {
-            throw MasonError("Local model connections require localhost or a loopback address.")
+        if !isLoopback(bare) {
+            guard isLocalNetwork(bare) else { throw MasonError("Model servers must be on this computer or the local network.") }
+            let known = (added ?? Connections.load()).compactMap { hostPort($0) }
+            guard let here = hostPort(text), known.contains(here) else {
+                throw MasonError("\(host) is on another computer. Add it first (Models › Engines › Add server…, or mason --endpoint) to use it.")
+            }
         }
         guard ["", "/", "/v1", "/v1/"].contains(parts.path) else { throw MasonError("Use the server's root URL or its /v1 base URL.") }
-        if bare == "localhost" { parts.host = "127.0.0.1" }
+        if bare.lowercased() == "localhost" { parts.host = "127.0.0.1" }
         parts.path = "/"
         guard let url = parts.url else { throw MasonError("That URL is not valid.") }
         return url
@@ -86,6 +132,10 @@ public struct StreamAssembler {
     var meters: [Int: ArgumentsMeter] = [:]
     /// Splits `<think>` blocks out of the answer text.
     var thinkTags = ThinkSplitter()
+    /// The stream said it was done: `[DONE]` or a finish reason. A stream that stops without either was cut off.
+    public private(set) var ended = false
+    /// Something arrived at all.
+    public private(set) var received = false
     public init() {}
 
     /// Feeds one line of the event stream. Returns newly received assistant text, if any.
@@ -98,6 +148,8 @@ public struct StreamAssembler {
     public mutating func deltas(line: String) throws -> [ModelDelta] {
         guard line.hasPrefix("data:") else { return [] }
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        received = true
+        if payload == "[DONE]" { ended = true }
         guard payload != "[DONE]", let data = payload.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         if let error = object["error"] as? [String: Any] { throw MasonError("The model server reported: \(error["message"] as? String ?? "an error")") }
@@ -106,7 +158,7 @@ public struct StreamAssembler {
             if let written = usage["completion_tokens"] as? Int { reply.completionTokens = written }
         }
         guard let choice = (object["choices"] as? [[String: Any]])?.first else { return [] }
-        if let finish = choice["finish_reason"] as? String { reply.finishReason = finish }
+        if let finish = choice["finish_reason"] as? String { reply.finishReason = finish; ended = true }
         guard let delta = choice["delta"] as? [String: Any] else { return [] }
         var out: [ModelDelta] = []
         for key in ["reasoning_content", "reasoning"] {
@@ -237,6 +289,18 @@ public struct ThinkSplitter {
     }
 }
 
+/// What a model request is for, sent as the `X-Mason-Purpose` header (step, digest, plan, measure, review, test), and
+/// the limits a kind of request carries. Set around a call with `ModelPurpose.$current.withValue("digest") { … }`; an
+/// agent step is the default.
+public enum ModelPurpose {
+    @TaskLocal public static var current: String = "step"
+    /// An output limit for this call only (the compaction summary's 700).
+    @TaskLocal public static var maxTokens: Int? = nil
+    /// Thinking off for this call only, whatever the model's setting.
+    @TaskLocal public static var thinkingOff: Bool = false
+    public static let header = "X-Mason-Purpose"
+}
+
 /// An OpenAI-compatible chat completions client (llama.cpp, LM Studio, Ollama and others) with streaming and native tool calls.
 public final class OpenAIClient: ChatModel {
     /// Extra fields for the request body, set by a caller that wants an output limit or a reasoning level.
@@ -246,6 +310,42 @@ public final class OpenAIClient: ChatModel {
     public let endpoint: ModelEndpoint
     public var name: String { endpoint.model }
     let base: URL
+    /// Set when this server refused a request because of `tools`: later requests describe the tools in the system
+    /// message and the model answers with JSON calls (agent-loop.md §4). Every server gets `tools[]` until then.
+    public private(set) var toolsRejected = false
+
+    /// Whether an error is the server refusing the `tools` field, not something else wrong with the request.
+    static func rejectsTools(_ error: MasonError) -> Bool {
+        guard let status = error.httpStatus, [400, 422, 500, 501].contains(status) else { return false }
+        let said = error.description.lowercased()
+        return said.contains("tool") || said.contains("function")
+    }
+
+    /// The conversation for a server that does not take `tools`: the tools are described in the system message, the
+    /// model's earlier calls are shown as the JSON it is asked to write, and tool results as user messages.
+    static func jsonToolMessages(_ messages: [ChatMessage], tools: [ToolSpec]) -> [ChatMessage] {
+        func json(_ value: Any) -> String { (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
+        let listed = tools.map { "- \($0.name): \($0.description) Parameters: " + json($0.parameters) }.joined(separator: "\n")
+        let guide = "\n\nThis server does not take tool definitions. To call a tool, reply with only a JSON object {\"name\": \"TOOL\", \"arguments\": {...}}, or a JSON array of such objects for several calls. The tools:\n" + listed
+        var converted: [ChatMessage] = []
+        for message in messages {
+            switch message.role {
+            case "system" where converted.isEmpty:
+                var system = message; system.content += guide; converted.append(system)
+            case "assistant" where !(message.toolCalls ?? []).isEmpty:
+                let calls = (message.toolCalls ?? []).map { call -> [String: Any] in
+                    ["name": call.name, "arguments": (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) ?? [String: Any]()]
+                }
+                converted.append(ChatMessage(role: "assistant", content: (message.content.isEmpty ? "" : message.content + "\n") + json(calls.count == 1 ? calls[0] : calls)))
+            case "tool":
+                converted.append(ChatMessage(role: "user", content: "Result of your call:\n" + message.content))
+            default:
+                converted.append(message)
+            }
+        }
+        if converted.first?.role != "system" { converted.insert(ChatMessage(role: "system", content: String(guide.dropFirst(2))), at: 0) }
+        return converted
+    }
 
     public init(_ endpoint: ModelEndpoint) throws {
         self.endpoint = endpoint
@@ -270,6 +370,39 @@ public final class OpenAIClient: ChatModel {
         let size = await askContextWindow()
         OpenAIClient.windows.withLock { OpenAIClient.knownWindows[key] = (size, Date()) }
         return size
+    }
+
+    private static var knownMarkers: [String: [CallMarkers]] = [:]
+
+    /// The chat template's call markers: llama.cpp's /props (chat_template), else Ollama's /api/show (template).
+    /// Asked once per server and model.
+    public func toolCallMarkers() async -> [CallMarkers] {
+        let key = base.absoluteString + " " + endpoint.model
+        if let known = OpenAIClient.windows.withLock({ OpenAIClient.knownMarkers[key] }) { return known }
+        var template = await fetchJSON(base.appendingPathComponent("props"))?["chat_template"] as? String
+        if template == nil {
+            template = await fetchJSON(base.appendingPathComponent("api/show"), body: ["model": endpoint.model, "name": endpoint.model])?["template"] as? String
+        }
+        let markers = template.map(ToolCallRecovery.markers(fromTemplate:)) ?? []
+        OpenAIClient.windows.withLock { OpenAIClient.knownMarkers[key] = markers }
+        return markers
+    }
+
+    private func fetchJSON(_ url: URL, body: [String: Any]? = nil) async -> [String: Any]? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 3
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
+        let fetched: Data? = await withCheckedContinuation { continuation in
+            URLSession.shared.dataTask(with: request) { data, response, _ in
+                continuation.resume(returning: (response as? HTTPURLResponse)?.statusCode == 200 ? data : nil)
+            }.resume()
+        }
+        return fetched.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     private func askContextWindow() async -> Int? {
@@ -308,11 +441,29 @@ public final class OpenAIClient: ChatModel {
         // What a caller asked for beyond the usual: an output limit, a reasoning level.
         for (name, value) in extraBody { body[name] = value }
         // On for planning only: planning calls think, tool-call steps do not.
-        ModelThinking.apply(thinking, messages: messages, to: &body)
+        ModelThinking.apply(thinking, messages: messages, tools: !tools.isEmpty, to: &body)
+        if let limit = ModelPurpose.maxTokens { body["max_tokens"] = limit }
+        if ModelPurpose.thinkingOff {
+            var kwargs = body["chat_template_kwargs"] as? [String: Any] ?? [:]
+            kwargs["enable_thinking"] = false
+            body["chat_template_kwargs"] = kwargs
+        }
         if !tools.isEmpty {
             body["tools"] = tools.map { ["type": "function", "function": ["name": $0.name, "description": $0.description, "parameters": $0.parameters] as [String: Any]] as [String: Any] }
         }
         return body
+    }
+
+    /// The HTTP request for a chat completion, labelled with what it is for (X-Mason-Purpose).
+    func chatRequest(messages: [ChatMessage], tools: [ToolSpec]) throws -> URLRequest {
+        var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 600
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(ModelPurpose.current, forHTTPHeaderField: ModelPurpose.header)
+        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
+        request.httpBody = try JSONSerialization.data(withJSONObject: requestBody(messages: messages, tools: tools))
+        return request
     }
 
     public func complete(messages: [ChatMessage], tools: [ToolSpec], onText: @escaping (String) -> Void) async throws -> ModelReply {
@@ -320,15 +471,13 @@ public final class OpenAIClient: ChatModel {
     }
 
     public func stream(messages: [ChatMessage], tools: [ToolSpec], onDelta: @escaping (ModelDelta) -> Void) async throws -> ModelReply {
-        let body = requestBody(messages: messages, tools: tools)
-        var request = URLRequest(url: base.appendingPathComponent("v1/chat/completions"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = 600
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        var request = toolsRejected && !tools.isEmpty ? try chatRequest(messages: OpenAIClient.jsonToolMessages(messages, tools: tools), tools: [])
+                                                      : try chatRequest(messages: messages, tools: tools)
         // A server still loading its model answers 503; that is retried for up to two minutes instead of failing.
+        // A dropped connection, a cut-off stream, another 5xx or a 429 retries the same step with backoff
+        // (harness-parity §2): the partial reply is thrown away and the step asked again.
         let started = Date()
+        var retry = 0
         while true {
             do {
                 // One GPU: the request waits for its turn and holds it only while it runs.
@@ -336,10 +485,33 @@ public final class OpenAIClient: ChatModel {
                     let stream = EventStream(onDelta: onDelta)
                     return try await stream.run(request)
                 }
+            } catch let error as MasonError where !toolsRejected && !tools.isEmpty && OpenAIClient.rejectsTools(error) {
+                // The server refused `tools`: from now on the tools go in the system message and calls come back as JSON.
+                toolsRejected = true
+                request = try chatRequest(messages: OpenAIClient.jsonToolMessages(messages, tools: tools), tools: [])
             } catch let error as MasonError where OpenAIClient.isLoading(error) && Date().timeIntervalSince(started) < ModelReadiness.loadingRetry {
                 try await Task.sleep(nanoseconds: OpenAIClient.loadingPause)
+            } catch let error as MasonError where OpenAIClient.isDrop(error) {
+                guard retry < OpenAIClient.backoff.count else {
+                    var exhausted = error
+                    exhausted.dropped = true
+                    throw exhausted
+                }
+                let wait = error.retryAfter.map { min($0, 120) } ?? OpenAIClient.backoff[retry]
+                retry += 1
+                try await Task.sleep(nanoseconds: UInt64(max(0, wait) * 1_000_000_000))
             }
         }
+    }
+
+    /// The waits between tries after a drop: 1, 2, 4, 8 and 16 seconds. Tests shorten them.
+    static var backoff: [TimeInterval] = [1, 2, 4, 8, 16]
+
+    /// A failure worth asking again: the connection dropped or the stream was cut off, a 5xx or a 429.
+    static func isDrop(_ error: MasonError) -> Bool {
+        if error.incomplete { return true }
+        if let status = error.httpStatus { return status == 429 || (500...599).contains(status) }
+        return error.connectionLost
     }
 
     /// The pause between tries while the server loads its model.
@@ -364,6 +536,37 @@ public final class OpenAIClient: ChatModel {
     }
 }
 
+/// The one URLSession model requests share; it hands each task's events to the EventStream that started it.
+final class StreamRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = StreamRouter()
+    private let lock = NSLock()
+    private var streams: [Int: EventStream] = [:]
+    lazy var session: URLSession = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 600
+        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }()
+
+    func register(_ task: URLSessionTask, _ stream: EventStream) { lock.lock(); streams[task.taskIdentifier] = stream; lock.unlock() }
+    private func stream(_ task: URLSessionTask, remove: Bool = false) -> EventStream? {
+        lock.lock(); defer { lock.unlock() }
+        return remove ? streams.removeValue(forKey: task.taskIdentifier) : streams[task.taskIdentifier]
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let stream = stream(dataTask) else { completionHandler(.cancel); return }
+        stream.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+    }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        stream(dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stream(task, remove: true)?.urlSession(session, task: task, didCompleteWithError: error)
+    }
+}
+
 /// One streaming request. A URLSession delegate is used because it behaves the same on macOS and Linux.
 /// URLSession calls the delegate on one serial queue, so the mutable state below is only touched from there;
 /// the continuation and task, shared with the caller, are guarded by the lock.
@@ -373,6 +576,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var buffer = Data()
     var errorBody = Data()
     var status = 0
+    var retryAfter: TimeInterval?
     var failure: Error?
     var continuation: CheckedContinuation<ModelReply, Error>?
     var task: URLSessionDataTask?
@@ -381,8 +585,9 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     init(onDelta: @escaping (ModelDelta) -> Void) { self.onDelta = onDelta }
 
     func run(_ request: URLRequest) async throws -> ModelReply {
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        // One URLSession for every model request (its connection to the server is kept), with each task's events
+        // routed to its own stream (harness-speed.md §9).
+        let session = StreamRouter.shared.session
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ModelReply, Error>) in
                 lock.lock()
@@ -390,6 +595,7 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 let task = session.dataTask(with: request)
                 self.task = task
                 lock.unlock()
+                StreamRouter.shared.register(task, self)
                 if Task.isCancelled { task.cancel() }
                 task.resume()
             }
@@ -401,15 +607,19 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        retryAfter = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap { TimeInterval($0.trimmingCharacters(in: .whitespaces)) }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard status == 200 else { if errorBody.count < 4000 { errorBody.append(data) }; return }
         buffer.append(data)
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            buffer.removeSubrange(buffer.startIndex...newline)
+        // Lines are read with an index and the consumed part removed once, not shifted after every line.
+        var start = buffer.startIndex
+        defer { if start > buffer.startIndex { buffer.removeSubrange(buffer.startIndex..<start) } }
+        while start < buffer.endIndex, let newline = buffer[start...].firstIndex(of: 0x0A) {
+            let line = String(decoding: buffer[start..<newline], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            start = buffer.index(after: newline)
             do { for delta in try assembler.deltas(line: line) { onDelta(delta) } }
             catch { failure = error; dataTask.cancel(); return }
         }
@@ -420,16 +630,28 @@ final class EventStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard let pending else { return }
         if let failure { pending.resume(throwing: failure); return }
         if let error {
-            let cancelled = (error as NSError).code == NSURLErrorCancelled
-            pending.resume(throwing: cancelled ? CancellationError() as Error : MasonError.unavailable("The model server did not answer: \(error.localizedDescription)"))
+            let code = (error as NSError).code
+            if code == NSURLErrorCancelled { pending.resume(throwing: CancellationError()); return }
+            var failed = MasonError.unavailable("The model server did not answer: \(error.localizedDescription)")
+            // A connection that was there and went away, as opposed to no server at all.
+            failed.connectionLost = [NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut].contains(code) || (status == 200 && assembler.received)
+            pending.resume(throwing: failed)
             return
         }
         guard status == 200 else {
             let detail = String(decoding: errorBody, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            pending.resume(throwing: MasonError.http(status, "The model server returned HTTP \(status)." + (detail.isEmpty ? "" : " " + String(detail.prefix(600)))))
+            var failed = MasonError.http(status, "The model server returned HTTP \(status)." + (detail.isEmpty ? "" : " " + String(detail.prefix(600))))
+            failed.retryAfter = retryAfter
+            pending.resume(throwing: failed)
             return
         }
         if !buffer.isEmpty, let last = try? assembler.deltas(line: String(decoding: buffer, as: UTF8.self)) { last.forEach(onDelta) }
+        if assembler.received, !assembler.ended {
+            var cut = MasonError.unavailable("The model server's reply stopped before it ended.")
+            cut.incomplete = true
+            pending.resume(throwing: cut)
+            return
+        }
         assembler.flushDeltas().forEach(onDelta)
         pending.resume(returning: assembler.finish())
     }

@@ -18,10 +18,12 @@ internal sealed partial class Interactive
         ("/tools add [KIND]", "Add a skill, connector, extension or language (KIND), or list them"),
         ("/update [install|on|off]", "Check for a newer Mason release now, install it, or switch the daily check on or off"),
         ("/network [default|ask|off]", CodeNetworkSettings.Help),
+        ("/sandbox [allow|hide|env|remove]", "What this project's commands may write, may not read, and which secret variables they get"),
         ("/mcp", "List your MCP servers and the tools Mason may call"),
         ("/mcp add NAME URL|PROGRAM [ARGS]", "Register a server on this computer, then choose its tools"),
         ("/mcp allow NAME TOOL…|all", "Choose which of a server's tools Mason may call"),
         ("/mcp tools NAME · on|off|remove NAME", "See what a server offers; switch it on or off; remove it"),
+        ("/mcp import", "Register the servers in this project's .mcp.json"),
         ("/policy", "This project's limits: tools switched off, the workflows that may run, and whether its hooks run (see /policy help)"),
         ("/bundle", "Install a folder of skills and documentation for every project to use (see /bundle help)"),
     ];
@@ -262,12 +264,18 @@ internal sealed partial class Interactive
         }
         switch (words.FirstOrDefault()?.ToLowerInvariant())
         {
+            case "import":
+                Term.Line("  " + CodeMcpNative.ImportProject(scope.Root, host));
+                return;
             case null or "list":
+                // A project's .mcp.json is offered for import (docs/design/harness-parity.md §11).
+                if (CodeMcpNative.Importable(scope.Root, host) is { Count: > 0 } importable)
+                    Term.Line(Term.Paint(Term.Dim, "  This project's .mcp.json lists " + string.Join(", ", importable) + ". /mcp import registers them."));
                 if (servers.Count == 0) { Term.Line(Term.Paint(Term.Dim, @"  No MCP servers. Add one with /mcp add NAME http://127.0.0.1:PORT/mcp, or /mcp add NAME C:\full\path\to\program.exe [arguments].")); return; }
                 Term.Line();
                 foreach (var server in servers)
                 {
-                    Term.Line("  " + Term.Paint(server.Enabled ? Term.Accent : Term.Dim, server.Name.PadRight(16)) + " " + Term.Clip(server.Executable ?? server.Endpoint, Math.Max(20, Term.Width - 44)) + Term.Paint(Term.Dim, server.Enabled ? "" : "  off"));
+                    Term.Line("  " + Term.Paint(server.Enabled ? Term.Accent : Term.Dim, server.Name.PadRight(16)) + " " + Term.Clip(server.Transport, Math.Max(20, Term.Width - 44)) + Term.Paint(Term.Dim, server.Enabled ? "" : "  off"));
                     Term.Line(Term.Paint(Term.Dim, "    " + (server.Tools.Length == 0 ? "no tools allowed yet" : "may call: " + string.Join(", ", server.Tools))));
                 }
                 Term.Line(Term.Paint(Term.Dim, "  Every call asks first unless a saved rule allows it. /mcp tools NAME shows what a server offers."));
@@ -324,7 +332,7 @@ internal sealed partial class Interactive
                 return;
             }
             default:
-                throw new ArgumentException("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off or /mcp remove.");
+                throw new ArgumentException("Use /mcp, /mcp add, /mcp tools, /mcp allow, /mcp on, /mcp off, /mcp remove or /mcp import.");
         }
     }
 }

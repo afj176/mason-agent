@@ -83,8 +83,12 @@ Outcome undo_all(Session& session, const fs::path& home);
 Outcome undo_part(Session& session, const fs::path& home, const std::string& path, size_t hunk);
 /// The request-level undo, for one request's card.
 Outcome undo_run(Session& session, const fs::path& home, const std::string& turn_id);
-/// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch).
+/// Commits the files a request changed in the project's Git repository (the "Also commit after each run" switch,
+/// docs/design/agent-loop.md §10): Mason's version of each file the run changed, its commands' changes included, and
+/// never an edit the user made meanwhile. The user's git settings, signing included, apply.
 Outcome commit(const Session& session, const fs::path& home, const Turn& turn);
+/// The commit message: a short summary from the run's answer (or, when it says too little, from the files), then the files.
+std::string commit_message(const std::string& answer, const std::vector<File>& files);
 
 // ---- Changes: This run · Whole session · Not committed (docs/design/steps-and-rewind.md §3) ----
 

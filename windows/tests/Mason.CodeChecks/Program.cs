@@ -13,6 +13,7 @@ if(args.Length>0 && args[0]=="/VERYSILENT"){Environment.ExitCode=UpdatesModelsCh
 if(args.Length==2 && args[0]=="--live-run-checks"){var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);int count=0;await LiveRunChecks.Run(area,(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" live run checks passed.");return;}
 if(args.Length==2 && args[0]=="--models-page-checks"){ModelsPageChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==2 && args[0]=="--updates-models-checks"){await UpdatesModelsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
+if(args.Length==2 && args[0]=="--parity-extensions-checks"){await ParityExtensionsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 if(args.Length==2 && args[0]=="--steps-visuals-checks"){await StepsVisualsChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;});return;}
 
 if(args.Length==3 && args[0]=="--maintenance-oracle"){
@@ -23,6 +24,14 @@ if(args.Length==3 && args[0]=="--maintenance-oracle"){
     Environment.ExitCode=run.ExitCode==0 && !run.Truncated && run.Output.Split('\n').Any(line=>line.TrimEnd('\r')==marker)?0:1;
     return;
 }
+if(args.Length==2 && args[0]=="--shell-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await ShellSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" shell checks ran.");return;}
+if(args.Length==2 && args[0]=="--engine-build-checks"){int count=0;await EngineBuildChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" engine build checks passed.");return;}
+if(args.Length==2 && args[0]=="--agent-run-checks"){int count=0;await AgentRunChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent run checks passed.");return;}
+if(args.Length==2 && args[0]=="--agent-loop-checks"){int count=0;await AgentLoopChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" agent loop checks passed.");return;}
+if(args.Length==2 && args[0]=="--harness-speed-checks"){int count=0;await HarnessSpeedChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness speed checks passed.");return;}
+if(args.Length==2 && args[0]=="--parity-model-checks"){int count=0;await HarnessParityModelChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness parity model checks ran.");return;}
+if(args.Length==2 && args[0]=="--harness-follow-checks"){int count=0;await HarnessFollowChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" harness follow checks passed.");return;}
+if(args.Length==2 && args[0]=="--parity-files-checks"){int count=0;await ParityFilesChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);count++;});Console.WriteLine(count+" parity files checks passed.");return;}
 if(args.Length==2 && args[0]=="--modern-checks"){await ModernHarnessChecks.Run(Path.GetFullPath(args[1]));return;}
 if(args.Length==2 && args[0]=="--model-log-checks"){await ModelLogChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{if(!passed)throw new Exception("FAIL "+name);Console.WriteLine("PASS "+name);});return;}
 if(args.Length==4 && args[0]=="--worker-check"){await ModernHarnessChecks.LiveWorker(args[1],args[2],Path.GetFullPath(args[3]));return;}
@@ -148,6 +157,16 @@ if (args.Length == 4 && args[0] == "--resume-owned-native-flint-python") { await
 if (args.Length == 4 && args[0] == "--resume-owned-native-flint-bash") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,native:true,gitBash:true); return; }
 if (args.Length == 4 && args[0] == "--resume-owned-native-flint") { await SandboxedFlintEvaluation.Run(args[1],args[2],args[3],resume:true,batch:true,native:true); return; }
 if(args.Length==3&&args[0]=="--replay-native-failure"){await CodeNativeChecks.Replay(args[1],args[2]);return;}
+if(args.Length==1&&args[0]=="--git-profile-checks"){int failed=0;await GitUnderProfileChecks.Run((pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+// Runs one command in the Auto sandbox in a fresh folder under <folder> and prints its output (for diagnosing).
+if(args.Length>=3&&args[0]=="--sandbox-run-net"){var ws=Path.Combine(Path.GetFullPath(args[1]),"run-"+Guid.NewGuid().ToString("N")[..6]);Directory.CreateDirectory(ws);var net=new CodeNetworkAccess((_,_)=>Task.FromResult(true));var r=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],ws),args[3..],ws,default,ws,net,timeout:TimeSpan.FromSeconds(300));Console.WriteLine("exit "+r.ExitCode+Environment.NewLine+r.Output+Environment.NewLine+"receipts: "+string.Join(" | ",net.Receipts));return;}
+if(args.Length>=3&&args[0]=="--sandbox-run"){var ws=Path.Combine(Path.GetFullPath(args[1]),"run-"+Guid.NewGuid().ToString("N")[..6]);Directory.CreateDirectory(ws);var r=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],ws),args[3..],ws,default,ws,timeout:TimeSpan.FromSeconds(180));Console.WriteLine("exit "+r.ExitCode+Environment.NewLine+r.Output);return;}
+if(args.Length==2&&args[0]=="--network-proxy-checks"){int failed=0;await NetworkProxyChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+if(args.Length==2&&args[0]=="--snapshot-checks"){int failed=0;await SnapshotChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+if(args.Length==2&&args[0]=="--hidden-path-checks"){int failed=0;await HiddenPathChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+if(args.Length==2&&args[0]=="--sandbox-network-checks"){int failed=0;await SandboxNetworkChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+if(args.Length==2&&args[0]=="--user-programs-checks"){int failed=0;await UserProgramsChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
+if(args.Length==2&&args[0]=="--delete-escape-checks"){int failed=0;await DeleteEscapeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 if(args.Length==2&&args[0]=="--runtime-checks"){await CodingRuntimeChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)throw new Exception(name);});return;}
 if(args.Length==2&&args[0]=="--bash-cancellation-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await BashCancellationChecks.Run(args[1]);return;}
 if(args.Length==2&&args[0]=="--runtime-alias-checks"){if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();await RuntimeAliasChecks.Run(args[1]);return;}
@@ -164,6 +183,9 @@ if(args.Length==1&&args[0]=="--runtime-image-checks"){RuntimeImageChecks.Run((pa
 if(args.Length==2&&args[0]=="--handoff-image-checks"){HandoffImageChecks.Run(args[1]);return;}
 if(args.Length==1&&args[0]=="--handoff-request-checks"){HandoffRequestChecks.Run();return;}
 if(args.Length==1&&args[0]=="--handoff-admission-checks"){HandoffAdmissionChecks.Run();return;}
+if(args.Length==2&&args[0]=="--sandbox-cleanup-checks"){int count=0;SandboxCleanupChecks.Run(Path.GetFullPath(args[1]),(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" sandbox cleanup checks ran.");return;}
+if(args.Length==2&&args[0]=="--coding-sandbox-checks"){int count=0;var area=Path.GetFullPath(args[1]);Directory.CreateDirectory(area);await CodingSandboxChecks.Run(area,(passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" coding sandbox checks ran.");return;}
+if(args.Length==1&&args[0]=="--network-setup-checks"){int count=0;await NetworkSetupChecks.Run((passed,name)=>{Console.WriteLine((passed?"PASS ":"FAIL ")+name);if(!passed)Environment.ExitCode=1;count++;});Console.WriteLine(count+" network setup checks ran.");return;}
 if(args.Length==1&&args[0]=="--thread-census-checks"){ThreadCensusChecks.Run();return;}
 if(args.Length==2&&args[0]=="--native-payload-checks"){NativePayloadChecks.Run(args[1]);return;}
 if(args.Length==2&&args[0]=="--context-preservation-checks"){await ContextPreservationChecks.Run(args[1]);return;}
@@ -255,6 +277,7 @@ try
     await AccessToolsUpdateChecks.Run(root, Check);
     await UpdatesModelsChecks.Run(root, Check);
     await StepsVisualsChecks.Run(root, Check);
+    await ParityExtensionsChecks.Run(root, Check);
     File.WriteAllText(Path.Combine(workspace, "README.md"), "# Catalog API\n\nOffset pagination.\n");
     File.WriteAllText(Path.Combine(workspace, "src", "route.ts"), "const limit = 12;\r\nreturn limit;\r\n", new UTF8Encoding(true));
     File.WriteAllText(Path.Combine(workspace, "AGENTS.md"), "Preserve compatibility.");
@@ -323,8 +346,10 @@ try
     Check(Encoding.UTF8.GetString(site.Read(new Uri(site.Origin,css.Path)).Bytes)==css.Content,"Website resolves local stylesheet assets");
     Reject(()=>site.Read(new Uri(new CodeWebsite(scope).Origin,"index.html")),"website request from another project origin");
     Reject(()=>site.Read(new Uri(site.Origin,".git/config")),"restricted workspace file in website preview");
-    Reject(() => CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1, message=new string('x',1601), tool=new { name="read_file", arguments=new { path="README.md" } } })), "long tool narration is rejected before an operation can execute");
-    Check(CodeSchema.Action(true).GetProperty("properties").GetProperty("message").GetProperty("maxLength").GetInt32()==1600,"Build wire schema bounds public updates rather than streaming unbounded analysis");
+    // harness-parity §5: a reply is never refused for its length; the wire schema still asks for short updates.
+    Check(CodeProtocol.Parse(JsonSerializer.Serialize(new { version=1, message=new string('x',1601), tool=new { name="read_file", arguments=new { path="README.md" } } })).Tool=="read_file", "long tool narration is accepted and the operation still runs");
+    // agent-loop.md §6: the wire schema no longer bounds the text beside a tool call either.
+    Check(!CodeSchema.Action(true).GetProperty("properties").GetProperty("message").TryGetProperty("maxLength",out _),"the wire schema never refuses the model's text for its length");
     var diff = CodeProtocol.Diff("a\nb\nc", "a\nx\nc").ToArray(); Check(diff.Any(d => d.Kind == '-' && d.Text == "b") && diff.Any(d => d.Kind == '+' && d.Text == "x"), "native diff has explicit before/after lines");
     var many = string.Join('\n', Enumerable.Range(0, 35).Select(i => "line " + i));
     var separate = CodeProtocol.Diff(many, many.Replace("line 2\n", "early\n").Replace("line 30\n", "late\n")).ToArray();
@@ -379,13 +404,17 @@ try
             "malformed response recovery stops after two corrections and retains all three failed responses");
         var premature = store.New(workspace);
         await new CodeEngine(store, new ScriptedModel(Done("I will inspect it."), Done("I will start."), Done("Working on it.")), (_, _) => Task.FromResult(false), () => { }).Run(premature, "Implement the change.", default);
-        Check(premature.State == "Failed" && premature.Activities.Count == 2 && premature.Detail.Contains("No work is claimed complete"), "Build rejects repeated completion without any tool evidence");
+        // agent-loop.md §1 and §11: a Build request may end with the model's answer even with no change; the answer is what
+        // the user gets, and no completion gate sends it back.
+        Check(premature.State == "Completed" && premature.Turns.Last().Text == "I will inspect it." && !premature.Activities.Any(a => a.Tool == "completion_check"), "a Build answer without a change ends the run with that answer");
         var plannedOnly = store.New(workspace);
-        await new CodeEngine(store, new ScriptedModel(Tool("read_file", new { path = "README.md" }), Done("Here is my plan."), Done("I will implement it."), Done("Planning complete.")), (_, _) => Task.FromResult(false), () => { }).Run(plannedOnly, "Implement the change.", default);
-        Check(plannedOnly.State == "Failed" && plannedOnly.Changes.Count == 0, "reading and planning cannot complete a Build task");
+        await new CodeEngine(store, new ScriptedModel(Tool("read_file", new { path = "README.md" }), Done("Here is my plan."), Done("I will implement it.")), (_, _) => Task.FromResult(false), () => { }).Run(plannedOnly, "Implement the change.", default);
+        Check(plannedOnly.State == "Completed" && plannedOnly.Changes.Count == 0 && plannedOnly.Turns.Last().Text == "Here is my plan.", "reading then answering ends the run with the model's answer and no change");
         var openedOnly = store.New(workspace); openedOnly.Permission = CodePermission.WorkspaceEdits;
-        await new CodeEngine(store, new ScriptedModel(Tool("open_file", new { path = "README.md" }), Done("Please review the file."), Tool("create_file", new { path = "completion-proof.txt", content = "implemented" }), Done("Implemented.")), (_, _) => Task.FromResult(true), () => { }).Run(openedOnly, "Implement the change and open the README.", default);
-        Check(openedOnly.State == "Completed" && openedOnly.Activities.Any(a => a.Tool == "completion_check" && a.State == "Failed") && File.ReadAllText(Path.Combine(workspace, "completion-proof.txt")) == "implemented" && CodeCheckWords.ResultFor(openedOnly.Turns.Last(t => t.Role == "user").Acceptance, null, null, openedOnly.State, openedOnly.Detail, false, false, (1, 1, 0)) is var openedCard && !openedCard.Headline.Contains("Works") && !openedCard.CountLine.StartsWith("0"), "opening a file cannot prematurely complete a writable Build task; with no check that ran, the card never claims it works");
+        await new CodeEngine(store, new ScriptedModel(Tool("open_file", new { path = "README.md" }), Done("Please review the file.")), (_, _) => Task.FromResult(true), () => { }).Run(openedOnly, "Implement the change and open the README.", default);
+        Check(openedOnly.State == "Completed" && !openedOnly.Activities.Any(a => a.Tool == "completion_check") && openedOnly.Turns.Last().Text == "Please review the file." &&
+            CodeCheckWords.ResultFor(openedOnly.Turns.Last(t => t.Role == "user").Acceptance, null, null, openedOnly.State, openedOnly.Detail, false, false, (0, 0, 0)) is var openedCard && !openedCard.Headline.Contains("Works"),
+            "opening a file and answering ends the run; with no check that ran, the card never claims it works");
         var ask = store.New(workspace); ask.Mode = "ask"; ask.Permission = CodePermission.WorkspaceEdits;
         await new CodeEngine(store, new ScriptedModel(Tool("create_file", new { path = "ask-must-not-write.txt", content = "bad" }), Done("Ask is read-only.")), (_, _) => Task.FromResult(true), () => { }).Run(ask, "Explain the code.", default);
         Check(!File.Exists(Path.Combine(workspace, "ask-must-not-write.txt")) && ask.Activities[0].State == "Denied", "Ask cannot write despite a stored workspace-edit permission");
@@ -412,6 +441,11 @@ try
     Check(reply.Message == "Transport verified." && visible == reply.Message && budget.Contains("context"), "local adapter identity, exact budgeting, SSE and action parsing");
     RuntimeImageChecks.Run(Check);
     await CodeNativeChecks.Run(root,Check);
+    await HarnessSpeedChecks.Run(root,Check);
+    await AgentLoopChecks.Run(root,Check);
+    await HarnessFollowChecks.Run(root,Check);
+    await HarnessParityModelChecks.Run(root,Check);
+    await ParityFilesChecks.Run(root,Check);
     Check(generationProgress.Any(p => p.StartsWith("Waiting for local model")) && generationProgress.Any(p => p.StartsWith("Generating") && p.Contains("characters")), "streaming reports waiting versus generation without claiming uncommitted file writes");
     var digestHandler = new DigestHandler();
     var digestAdapter = new CodeLocalModel(profile, "", "default", _ => { }, () => new LocalAiClient(digestHandler));
@@ -442,7 +476,8 @@ try
         {
             var failure = failureStore.New(workspace); failure.Permission = CodePermission.WorkspaceEdits;
             await new CodeEngine(failureStore, new ScriptedModel(Tool("run_command", new { executable = command, arguments = new[] { "/d", "/c", "exit 7" }, directory = "." }), Done("The command failed.")), (_, _) => Task.FromResult(true), () => { }).Run(failure, "Report command failure.", default);
-            Check(failure.Activities[0].State == "Failed" && failure.Activities[0].Result.Contains("\"ExitCode\":7"), "nonzero command exit is a failed tool receipt");
+            Check(failure.Activities[0].State == "Completed" && failure.Activities[0].ExitCode == 7 && failure.Activities[0].Result.Contains("\"ExitCode\":7") &&
+                failure.Messages.Any(m => m.Content.StartsWith("{\"tool_result\":\"run_command\"", StringComparison.Ordinal) && m.Content.Contains("exit 7")), "a nonzero command exit is a completed step whose result starts with \"exit 7\"");
         }
         using var cancellation = new CancellationTokenSource();
         bool stopped = false;
@@ -540,7 +575,7 @@ try
 
         // Every ending maps to one look, unknown codes fall back, and each way out of a request records its ending.
         Check(CodeRunEnding.Codes.All(c=>CodeRunEnding.Look(c) is {Headline.Length:>0})&&CodeRunEnding.Look("from_the_future")==null&&CodeRunEnding.Look(null)==null&&
-            CodeRunEnding.Codes.Distinct().Count()==11&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
+            CodeRunEnding.Codes.Distinct().Count()==12&&CodeRunEnding.Codes.Where(c=>CodeRunEnding.Look(c)!.Tone==CodeEndingTone.Danger).SequenceEqual([CodeRunEnding.ModelUnavailable,CodeRunEnding.Failed]),
             "the ending table covers every code, keeps red for breakage only, and has no look for an unknown code");
         Check(new CodeRunEnding(CodeRunEnding.ModelLoop,2).KeptText=="2 files kept"&&new CodeRunEnding(CodeRunEnding.Done,2).KeptText==null&&new CodeRunEnding(CodeRunEnding.Stopped,0).KeptText==null&&
             CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable).Contains("/models")&&!CodeRunEnding.Hint(CodeRunEnding.ModelUnavailable,terminal:false).Contains('/'),
@@ -595,6 +630,16 @@ try
     await CodingPanelChecks.Run(root, workspace, Check);
     await CodingShellChecks.Run(root, workspace, Check);
     await CodingSandboxChecks.Run(root, Check);
+    await DeleteEscapeChecks.Run(root, Check);
+    await GitUnderProfileChecks.Run(Check);
+    await UserProgramsChecks.Run(root, Check);
+    await SandboxNetworkChecks.Run(root, Check);
+    await NetworkProxyChecks.Run(root, Check);
+    await HiddenPathChecks.Run(root, Check);
+    await SnapshotChecks.Run(root, Check);
+    await ShellSandboxChecks.Run(root, Check);
+    await NetworkSetupChecks.Run(Check);
+    SandboxCleanupChecks.Run(root, Check);
     await CodingDeputyChecks.Run(root, Check);
     if(OperatingSystem.IsWindows())
     {
@@ -602,7 +647,12 @@ try
         var quotedCommand=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/d","/s","/c","echo quoted-ok>\"quoted file.txt\" & type \"quoted file.txt\""],quotedRoot,default,quotedRoot);
         Check(quotedCommand.ExitCode==0&&File.Exists(Path.Combine(quotedRoot,"quoted file.txt"))&&quotedCommand.Output.Contains("quoted-ok"),"Auto CMD preserves literal quotes and file paths with spaces: "+JsonSerializer.Serialize(quotedCommand));
         File.WriteAllText(Path.Combine(quotedRoot,"tool with spaces.cmd"),"@echo off\r\nif \"%~1\"==\"arg with spaces\" (echo arg-ok&exit /b 0)\r\nexit /b 2\r\n");
-        var quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default,quotedRoot);
+        // Commands get the user's environment (sandbox spec §5); a NoDefaultCurrentDirectoryInExePath set by the shell
+        // running these checks would stop cmd finding the script in the current folder, so this check runs without it.
+        var noCurrentFolder=Environment.GetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath");Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",null);
+        CodeCommandResult quotedTool;
+        try { quotedTool=await CodeCommand.Run(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","call \"tool with spaces.cmd\" \"arg with spaces\""],quotedRoot,default,quotedRoot); }
+        finally { Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath",noCurrentFolder); }
         Check(quotedTool.ExitCode==0&&quotedTool.Output.Trim()=="arg-ok","CMD preserves a quoted script filename and argument while disabling AutoRun");
         Reject(()=>CodeCommand.CommandLine(CodeCommand.ResolveExecutable("cmd.exe",quotedRoot),["/c","echo safe\0ignored"]),"NUL command arguments are rejected rather than silently truncated");
     }
@@ -671,7 +721,8 @@ sealed class ModelHandler(string action, bool? requiresTool = null) : HttpMessag
         var body = path switch
         {
             "/v1/models" => "{\"data\":[{\"id\":\"test-coder\"}]}",
-            "/props" => "{\"build_info\":\"fixture\",\"chat_template\":\"plain\",\"default_generation_settings\":{\"n_ctx\":32768}}",
+            // A server that declares it has no tool calls: the JSON format with a response schema (agent-loop.md §4).
+            "/props" => "{\"build_info\":\"fixture\",\"chat_template\":\"plain\",\"chat_template_caps\":{\"supports_tool_calls\":false},\"default_generation_settings\":{\"n_ctx\":32768}}",
             "/apply-template" => "{\"prompt\":\"fixture prompt\"}",
             "/tokenize" => "{\"tokens\":[1,2,3,4]}",
             "/v1/chat/completions" => "data: " + JsonSerializer.Serialize(new { model = "test-coder", choices = new[] { new { index = 0, delta = new { content = action }, finish_reason = (string?)null } } }) + "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -691,7 +742,7 @@ sealed class DigestHandler(bool alwaysIncomplete = false) : HttpMessageHandler
         string body;
         if (path == "/v1/chat/completions")
         {
-            Calls++; if (Calls == 2 && !input.Contains("150 WORDS")) throw new Exception("Digest retry lacks the stricter summary bound.");
+            Calls++; if (Calls == 2 && !(input.Contains("cut off and discarded") && input.Contains("under the same headings"))) throw new Exception("Digest retry lacks the shorter summary under the same outline.");
             bool incomplete = alwaysIncomplete || Calls == 1;
             string answer = incomplete ? "Discarded incomplete digest" : "Open work: fix the actual test failure.";
             body = "data: " + JsonSerializer.Serialize(new { model = "test-coder", choices = new[] { new { index = 0, delta = new { content = answer }, finish_reason = (string?)null } } }) + "\n\ndata: " + JsonSerializer.Serialize(new { choices = new[] { new { index = 0, delta = new { }, finish_reason = incomplete ? "length" : "stop" } } }) + "\n\ndata: [DONE]\n\n";

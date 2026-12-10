@@ -1,6 +1,8 @@
 // Sessions: the conversation with the model, what the tools did, and what each request changed.
 #pragma once
 #include <mutex>
+#include <map>
+#include <memory>
 
 #include "util.hpp"
 
@@ -98,6 +100,8 @@ struct EndingStyle {
 /// The one table of endings: done, unverified, question, model_loop, model_stuck, step_limit, time_limit, blocked,
 /// stopped, model_unavailable and failed. Nothing for an unknown code, so an old session falls back to its state.
 std::optional<EndingStyle> ending_style(const std::string& code);
+/// Whether Continue resumes a run that ended this way: the step and time limits, and a model server that kept dropping.
+inline bool resumable_ending(const std::string& code) { return code == "step_limit" || code == "time_limit" || code == "model_dropped"; }
 /// The line said after an ending's detail, or empty when the ending has none.
 std::string ending_hint(const std::string& code, bool terminal = true);
 
@@ -116,8 +120,8 @@ struct FileChange {
     bool deleted() const { return after_missing; }
 };
 
-/// A message sent while a request was running. A steering message interrupts the request and is handled next;
-/// a queued one waits until the request completes.
+/// A message sent while a request was running. A steering message joins the running request before its next model
+/// call, without cancelling anything; a queued one waits until the request completes.
 struct FollowUp {
     std::string id = new_id();
     std::string text;
@@ -215,6 +219,8 @@ struct TurnNote {
 struct Turn {
     std::string id = new_id();
     std::string request, answer;
+    /// Messages the user sent to steer this request while it ran, in order (docs/design/agent-loop.md §7).
+    std::vector<std::string> steering;
     std::vector<FileChange> changes;
     bool undone = false;
     size_t first_activity = 0;
@@ -325,6 +331,14 @@ struct Session {
     std::vector<ReviewComment> comments;
     /// The saved plan, if the user made one.
     std::vector<Milestone> milestones;
+    /// The model's working plan from update_plan (docs/design/harness-parity.md §10): steps and their status (pending,
+    /// in_progress, completed). Kept through compaction and Continue.
+    struct PlanStep {
+        std::string step, status;
+    };
+    std::vector<PlanStep> plan_steps;
+    /// Pictures that go with the next request (mason exec -i), as data: addresses. Not saved.
+    std::vector<std::string> pending_images;
     /// The window of another app the user attached, which Mason may read and, with approval, operate.
     std::optional<DesktopWindow> desktop;
     /// Set when the latest request ended because the model repeated a tool call.
@@ -350,6 +364,14 @@ struct Session {
     /// Project files whose contents go with every request, at most six (file_mentions::kReferenceLimit): the files a
     /// request named as @path. Read fresh for each request.
     std::vector<std::string> references = {};
+
+    /// Set on a session read from the session index (SessionStore::listing): everything but its conversation, activities,
+    /// turns, archive and catches is here; SessionStore::load reads the rest. Never saved.
+    bool partial = false;
+    size_t partial_turns = 0;
+    bool partial_untouched = false;
+    /// The number of requests, also for a partial session.
+    size_t turn_count() const { return partial ? partial_turns : turns.size(); }
 };
 
 /// A session nothing has happened in yet: "New session" with no request, activity, follow-up, comment or plan.
@@ -365,17 +387,34 @@ json to_json(const Session& session);
 Session session_from_json(const json& value);
 
 /// Sessions as one JSON file each, written atomically. A session interrupted mid-run is marked so on load; nothing is replayed.
+/// Sessions are written on a background thread, newest first: a save replaces any write of the same session still
+/// waiting. The list is read from home/session-index.json, which holds each session's summary, so opening Mason does
+/// not decode every conversation (docs/design/harness-speed.md §9).
 class SessionStore {
 public:
     explicit SessionStore(fs::path home = data_home());
+    ~SessionStore();
+    SessionStore(const SessionStore&) = delete;
+    SessionStore& operator=(const SessionStore&) = delete;
+    /// Waits until every session saved so far, by any store in this process, is on disk.
+    static void flush();
+    /// Waits like flush(), then says which writes failed and have not succeeded since; empty when all are on disk.
+    static std::string write_errors();
+    /// Why the last background write of this session failed, once; empty when it did not. The app shows it after its
+    /// next save (a save never throws for it, so a run on another thread is not stopped by a full disk).
+    std::string take_write_error(const std::string& id);
+    /// Newest first, as the index has them: a session not opened yet is `partial` (its summary only).
+    const std::vector<Session>& listing() const { return sessions_; }
+    /// The whole session, read from disk when only its summary was loaded.
+    std::optional<Session> load(const std::string& id);
     /// A store that keeps its sessions in memory only, for a helper's private conversation. It reads nothing from disk.
     static std::unique_ptr<SessionStore> in_memory(fs::path home);
     /// Reads one session from disk again (another process may have written it), or adds it when it is new here.
     std::optional<Session> reload(const std::string& id);
     const fs::path& home() const { return home_; }
     const fs::path& folder() const { return folder_; }
-    /// Newest first.
-    const std::vector<Session>& sessions() const { return sessions_; }
+    /// Newest first, every one whole (each partial one is read now).
+    const std::vector<Session>& sessions() const;
     /// The sessions listed under a project: those working in it, and background runs copied from it.
     std::vector<Session> sessions_in(const std::string& workspace) const;
     Session create(const std::string& workspace, Permission permission = Permission::ReviewEdits);
@@ -386,7 +425,12 @@ private:
     SessionStore(fs::path home, bool persist);
     fs::path home_, folder_;
     bool persist_ = true;
-    std::vector<Session> sessions_;
+    mutable std::vector<Session> sessions_;
+    /// The latest saved copy of each session: kept for a store in memory, shared with the writer otherwise.
+    std::map<std::string, std::shared_ptr<const Session>> kept_;
+    mutable std::map<std::string, std::weak_ptr<const Session>> recent_;
+    /// The whole session for `stub`, from the latest save or from disk. Called with lock_ held.
+    std::optional<Session> whole(const Session& stub) const;
     /// The app saves from the engine thread and the main thread; saving, creating and removing take this lock.
     mutable std::mutex lock_;
 };

@@ -65,7 +65,8 @@ public enum ScriptOperations {
     public static var ownProgram: String { (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "mason")).resolvingSymlinksInPath().path }
 
     public static let usage = """
-        mason exec --workspace PATH --endpoint URL --model ID --prompt TEXT [--auto] [--profile PATH] [--resume SESSION_ID]
+        mason exec [--workspace PATH] [--endpoint URL --model ID] [--prompt TEXT | --prompt-file PATH] [--plan | --edits | --auto]
+                   [--output-schema FILE] [-o FILE] [-i IMAGE]… [--profile PATH] [--resume SESSION_ID]
                    [--visual-model ID [--visual-endpoint URL]] [--trace-dir FOLDER]
         mason review --workspace PATH --endpoint URL --model ID --prompt TEXT --path FILE
         mason browse --workspace PATH --endpoint URL --model ID --prompt TEXT [--page index.html]
@@ -81,9 +82,10 @@ public enum ScriptOperations {
         mason task-allow|task-deny --id TASK_ID --request APPROVAL_ID
         mason task-cancel --id TASK_ID
           For scripts: one operation, printed as JSON Lines, then exit. 0 means it completed, 2 that it ran and did not, 1 an error.
-          exec runs at Plan unless you pass --auto, which runs it at Auto: it edits files and runs commands in the sandbox. Nothing is ever asked:
-          an approval it would need is reported and declined. --prompt-file PATH reads the request from a file.
-          Each exec keeps its own journal, or the one in --profile.
+          exec runs at Plan unless you pass --edits (Edit files) or --auto (Auto: it edits files and runs commands in the sandbox). Nothing is
+          ever asked: an approval it would need is reported and declined. Without --endpoint and --model it uses the same model as mason.
+          The request is --prompt, --prompt-file PATH, or stdin. --output-schema FILE makes the final answer JSON that follows the schema;
+          -o FILE writes the final message to a file; -i FILE sends a picture with the request. Each exec keeps its own journal, or the one in --profile.
           review has the model read one file against what it was meant to do; it exits 2 when it finds something.
           browse has the model carry out a task on a project page in a real browser, one step at a time; it exits 2 when the task was not done.
           compare-decision puts one recorded model call (a file from a trace folder) to another model and prints both answers.
@@ -92,6 +94,14 @@ public enum ScriptOperations {
           mason/NAME) unless --here or the project is not a Git repository. Without --auto it waits for task-allow before
           each edit and command; task-show prints the approval it is waiting on.
         """
+
+    /// The model interactive mason would use: the one used last while it answers, else the first local server found.
+    public static func defaultEndpoint() async -> ModelEndpoint? {
+        if let last = Preferences.load().lastEndpoint, PortCheck.mayAnswer(last.url), let listed = await OpenAIClient.models(at: last.url, key: last.key), listed.contains(last.model) { return last }
+        return await LocalServers.detect().first?.endpoint
+    }
+
+    static func readStandardInput() -> String { String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self) }
 
     /// `model` replaces the endpoint in tests. `write` receives each line.
     public static func run(_ arguments: [String], model: ChatModel? = nil, write: @escaping (String) -> Void) async -> Int32 {
@@ -102,10 +112,19 @@ public enum ScriptOperations {
         do {
             guard let operation = arguments.first, names.contains(operation) else { throw MasonError("Unknown operation.") }
             var values: [String: String] = [:], auto = false, index = 1
+            var level: Permission?, images: [String] = []
             while index < arguments.count {
-                let name = arguments[index]; index += 1
-                if name == "--auto" { auto = true; continue }
+                var name = arguments[index]; index += 1
+                if name == "--auto" { auto = true; level = .auto; continue }
+                if name == "--edits" { level = .workspaceEdits; continue }
+                if name == "--plan" { level = .readOnly; continue }
                 if name == "--here" { values["here"] = "1"; continue }
+                if name == "-o" { name = "--output-last-message" }
+                if name == "-i" || name == "--image" {
+                    guard index < arguments.count else { throw MasonError("\(name) needs a file.") }
+                    images.append(URL(fileURLWithPath: arguments[index]).standardizedFileURL.path); index += 1
+                    continue
+                }
                 guard name.hasPrefix("--"), index < arguments.count, values[String(name.dropFirst(2))] == nil else { throw MasonError("Expected unique --option value pairs.") }
                 values[String(name.dropFirst(2))] = arguments[index]; index += 1
             }
@@ -154,6 +173,7 @@ public enum ScriptOperations {
                 }
                 return 0
             }
+            if operation == "exec", values["workspace"] == nil { values["workspace"] = FileManager.default.currentDirectoryPath }
             let workspace = try Workspace(path: try get("workspace"))
             switch operation {
             case "map":
@@ -243,7 +263,19 @@ public enum ScriptOperations {
                 return 0
 
             default:
-                let prompt = try values["prompt-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? get("prompt")
+                // The request: --prompt, --prompt-file, or stdin when neither is given (harness-parity §14).
+                let prompt = try values["prompt-file"].map { try String(contentsOfFile: $0, encoding: .utf8) } ?? values["prompt"].map { $0 == "-" ? readStandardInput() : $0 } ?? {
+                    guard isatty(fileno(stdin)) == 0 else { throw MasonError("--prompt is required (or a prompt on stdin).") }
+                    return readStandardInput()
+                }()
+                guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw MasonError("The request is empty.") }
+                for image in images where !FileManager.default.fileExists(atPath: image) { throw MasonError("\(image) does not exist.") }
+                let schema = try values["output-schema"].map { path -> [String: Any] in
+                    guard let data = FileManager.default.contents(atPath: path), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw MasonError("--output-schema needs a file holding a JSON Schema object.")
+                    }
+                    return object
+                }
                 let profile = values["profile"].map { URL(fileURLWithPath: $0).standardizedFileURL } ?? DataHome.url.appendingPathComponent("cli-runs").appendingPathComponent(UUID().uuidString)
                 // Compared as real paths, so a link (such as /var on macOS) cannot hide a journal inside the project.
                 // The journal may not exist yet: resolve the part of its path that does.
@@ -253,19 +285,29 @@ public enum ScriptOperations {
                 guard !(real + "/").hasPrefix(realPath(workspace.root.path) + "/") else { throw MasonError("Keep the journal outside the project.") }
                 let chosen: ChatModel
                 if let model { chosen = model } else {
-                    chosen = try OpenAIClient(ModelEndpoint(url: try ModelEndpoint.validated(try get("endpoint")).absoluteString, model: try get("model")))
+                    guard (values["endpoint"] == nil) == (values["model"] == nil) else { throw MasonError("Use --endpoint and --model together.") }
+                    if let url = values["endpoint"], let id = values["model"] {
+                        chosen = try OpenAIClient(ModelEndpoint(url: try Connections.explicitlyAdded(url).absoluteString, model: id))
+                    } else {
+                        // The same model as interactive mason: the one used last while it answers, else a running local server.
+                        guard let found = await defaultEndpoint() else { throw MasonError("No model is running. Start one with mason, or pass --endpoint and --model.") }
+                        values["model"] = found.model
+                        chosen = try OpenAIClient(found)
+                    }
                 }
                 let store = try SessionStore(home: profile)
                 var session: Session
                 if let id = values["resume"] {
                     guard let found = store.sessions(in: workspace.root.path).first(where: { $0.id.uuidString.lowercased() == id.lowercased() }) else { throw MasonError("No session \(id) for this project in that journal.") }
                     session = found
-                    session.permission = auto ? .auto : .readOnly
+                    session.permission = level ?? .readOnly
                 } else {
-                    session = try store.create(workspace: workspace.root.path, permission: auto ? .auto : .readOnly)
+                    session = try store.create(workspace: workspace.root.path, permission: level ?? .readOnly)
                 }
-                session.askOnly = !auto
-                event("run.started", ["id": session.id.uuidString, "workspace": workspace.root.path, "profile": profile.path, "model": values["model"] ?? "", "mode": auto ? "build" : "ask"])
+                session.askOnly = (level ?? .readOnly) == .readOnly
+                if !images.isEmpty { session.pendingImages = images }
+                let mode = level == .auto ? "build" : level == .workspaceEdits ? "edits" : "ask"
+                event("run.started", ["id": session.id.uuidString, "workspace": workspace.root.path, "profile": profile.path, "model": values["model"] ?? "", "mode": mode])
                 var working = Roles.implementer(chosen, workspace: workspace)
                 if let folder = values["trace-dir"] {
                     let place = URL(fileURLWithPath: folder).standardizedFileURL
@@ -281,12 +323,28 @@ public enum ScriptOperations {
                         event("tool.result", ["tool": activity.tool, "subject": activity.subject, "state": "\(activity.state)", "result": activity.result])
                     }
                 })
+                // Nobody can answer during `mason exec`: a question gets Asks.nobodyToAsk (agent-loop.md §12).
+                agent.unattended = true
                 if let visual = values["visual-model"] {
                     agent.vision = ModelVision(ModelEndpoint(url: try ModelEndpoint.validated(try values["visual-endpoint"] ?? get("endpoint")).absoluteString, model: visual))
                 }
-                await agent.run(&session, request: prompt)
-                event("run.finished", ["id": session.id.uuidString, "state": session.state, "detail": session.detail, "answer": session.turns.last?.answer ?? ""])
-                return session.state == "Completed" ? 0 : 2
+                await agent.run(&session, request: schema.map { prompt + "\n\n" + ExecOutput.instruction($0) } ?? prompt)
+                var answer = session.turns.last?.answer ?? ""
+                var valid = true
+                if let schema {
+                    // The final answer follows the schema: asked once more, as JSON only, when it does not.
+                    if let json = ExecOutput.extract(answer), ExecOutput.check(json, schema: schema) == nil { answer = json }
+                    else if session.state == "Completed" {
+                        answer = (try? await ExecOutput.ask(chosen, messages: session.messages, schema: schema)) ?? answer
+                    }
+                    if let problem = ExecOutput.check(answer, schema: schema) { valid = false; event("output.invalid", ["message": problem]) }
+                    if !session.turns.isEmpty { session.turns[session.turns.count - 1].answer = answer; try? store.save(session) }
+                }
+                if let path = values["output-last-message"] {
+                    try Data((answer.hasSuffix("\n") ? answer : answer + "\n").utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+                }
+                event("run.finished", ["id": session.id.uuidString, "state": session.state, "detail": session.detail, "answer": answer])
+                return session.state == "Completed" && valid ? 0 : 2
             }
         } catch {
             event("error", ["message": (error as? MasonError)?.description ?? error.localizedDescription])

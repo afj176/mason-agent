@@ -123,6 +123,13 @@ public static partial class CodeBackground
     // ---- the worker's session and the session list -----------------------------------------------------------
 
     static readonly JsonSerializerOptions Read = new() { PropertyNameCaseInsensitive = false };
+    /// <summary>The journal's write time and length when Sync last copied it, per background session.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (DateTime, long)> seen = new();
+    static (DateTime, long)? Stamp(LocalTasks tasks, Guid session, Guid id)
+    {
+        try { var file = new FileInfo(Path.Combine(tasks.Journal(id), "code-sessions", session.ToString("N") + ".json")); return file.Exists ? (file.LastWriteTimeUtc, file.Length) : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
 
     /// <summary>The worker's session as its journal has it now, or null while it cannot be read.</summary>
     public static CodeSession? Journal(LocalTasks tasks, Guid id, LocalTaskStatus? status = null)
@@ -149,11 +156,18 @@ public static partial class CodeBackground
     /// <summary>B3: copies every background run into <paramref name="store"/>'s session list, titled "Background: …" and
     /// listed under its project, while it runs and once more when it ends. After that it is an ordinary session.
     /// Returns the sessions that were added or changed.</summary>
-    public static IReadOnlyList<CodeSession> Sync(CodeStore store, LocalTasks tasks, string? project = null)
+    public static IReadOnlyList<CodeSession> Sync(CodeStore store, LocalTasks tasks, string? project = null) => Apply(store, ReadUpdates(store, tasks, project));
+
+    /// <summary>One background run's newest journal, read by <see cref="ReadUpdates"/> and copied by <see cref="Apply"/>.</summary>
+    public sealed record Update(Guid Task, Guid Session, LocalTaskSpec Spec, LocalTaskStatus Status, CodeSession Journal, (DateTime, long)? Stamp, bool HomeExists);
+
+    /// <summary>The file half of <see cref="Sync"/>: reads the task folders and the journals that changed. Touches no
+    /// session, so the app runs it off the UI thread and applies the result there (harness-speed §9).</summary>
+    public static IReadOnlyList<Update> ReadUpdates(CodeStore store, LocalTasks tasks, string? project = null)
     {
-        var touched = new List<CodeSession>();
+        var found = new List<Update>();
         IEnumerable<Guid> all;
-        try { all = tasks.Everything(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return touched; }
+        try { all = tasks.Everything().ToArray(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return found; }
         foreach (var id in all)
         {
             try
@@ -163,18 +177,41 @@ public static partial class CodeBackground
                 if (project != null && !spec.Home.Equals(new CodeWorkspace(project).Root, StringComparison.OrdinalIgnoreCase)) continue;
                 var status = tasks.Status(id);
                 if (status.Session is not { } sessionId) continue;
-                var mine = store.Sessions.FirstOrDefault(s => s.Id == sessionId);
-                if (mine?.BackgroundSettled == true) continue;
+                // A settled mirror is an ordinary session: its index row says so without reading it.
+                var row = store.IndexRow(sessionId);
+                if (row is { BackgroundSettled: true }) continue;
+                // harness-speed §9: a running worker whose journal file has not changed since the last copy is skipped
+                // without reading it (the file's write time and length, not its contents).
+                var stamp = Stamp(tasks, sessionId, id);
+                if (row != null && status.Active && stamp != null && seen.TryGetValue(sessionId, out var last) && last == stamp) continue;
                 var journal = Journal(tasks, id, status);
                 if (journal == null) continue;
+                found.Add(new(id, sessionId, spec, status, journal, stamp, Directory.Exists(spec.Home) && Directory.Exists(journal.Workspace)));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { }
+        }
+        return found;
+    }
+
+    /// <summary>The session half of <see cref="Sync"/>: copies what <see cref="ReadUpdates"/> found into the store's sessions.
+    /// Returns the sessions that were added or changed.</summary>
+    public static IReadOnlyList<CodeSession> Apply(CodeStore store, IReadOnlyList<Update> updates)
+    {
+        var touched = new List<CodeSession>();
+        foreach (var (id, sessionId, spec, status, journal, stamp, homeExists) in updates)
+        {
+            try
+            {
+                var mine = store.Find(sessionId);
+                if (mine?.BackgroundSettled == true) continue;
                 if (mine == null)
                 {
-                    if (!Directory.Exists(spec.Home) || !Directory.Exists(journal.Workspace)) continue;
+                    if (!homeExists) continue;
                     // A task from before background runs had a project of their own joins only a project still in the list.
                     if (spec.Project == null && store.ProjectForWorkspace(spec.Home) == null) continue;
                     store.AddProject(spec.Home);
                     mine = new CodeSession { Id = sessionId, Shell = journal.Shell, ShellExecutable = journal.ShellExecutable, Network = journal.Network };
-                    store.Sessions.Insert(0, mine);
+                    store.Adopt(mine);
                 }
                 // Nothing new while it runs; once it has ended, the final copy below always happens.
                 else if (status.Active && mine.Updated == journal.Updated && mine.State == journal.State) continue;
@@ -193,6 +230,7 @@ public static partial class CodeBackground
                 }
                 store.Save(mine);
                 touched.Add(mine);
+                if (stamp != null) seen[sessionId] = stamp.Value;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { }
         }
@@ -347,11 +385,29 @@ public static partial class CodeBackground
         "/bg                  This project's background runs, newest first\n" +
         "/bg REQUEST          Run a request in the background, in its own worktree\n" +
         "/bg --same-folder REQUEST   The same, editing the project folder directly\n" +
-        "/bg allow N          Allow what run N is waiting on (deny: /bg deny N)\n" +
+        "/bg allow N [C]      Allow what run N is waiting on, or pick choice C of its question (deny: /bg deny N)\n" +
         "/bg open N           Watch run N, or see what it did\n" +
         "/bg apply N          Review run N's files and apply all or some of them\n" +
         "/bg discard N        Remove run N's worktree and branch\n" +
         "/bg stop N           Stop run N";
+
+    /// <summary>/bg allow, /bg deny and /task allow|deny: answers a waiting approval. A question with choices (the sandbox
+    /// question) needs the choice's number to allow; deny picks its last choice (Keep blocked). Returns what was answered.</summary>
+    public static string Answer(LocalTasks tasks, Guid id, TaskDecision waiting, bool allow, string? choice, string example)
+    {
+        var choices = waiting.Approval.Choices;
+        int chosen = -1;
+        if (choices.Count > 0)
+        {
+            if (!allow) chosen = choices.Count - 1;
+            else if (choice != null && int.TryParse(choice, out var n) && n >= 1 && n <= choices.Count) chosen = n - 1;
+            else throw new ArgumentException((waiting.Approval.Title ?? "This needs your answer.") + " Pick one: " +
+                string.Join("  ", choices.Select((c, i) => (i + 1) + ") " + c)) + ". For example " + example + " 1.");
+            allow = chosen < choices.Count - 1;
+        }
+        tasks.Decide(id, waiting.Id, allow, chosen);
+        return chosen >= 0 ? choices[chosen] : allow ? "Allowed" : "Denied";
+    }
 
     /// <summary>This project's runs, newest first, as /bg numbers them.</summary>
     public static Guid[] List(LocalTasks tasks, string project) => tasks.All(project)

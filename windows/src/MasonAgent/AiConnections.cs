@@ -167,6 +167,9 @@ public sealed record AiEndpointProfile
         }
     }
     [System.Text.Json.Serialization.JsonIgnore] public string DisplayName => Name.Replace(" · managed chat", "", StringComparison.Ordinal);
+    /// <summary>docs/design/harness-parity.md §15: a server on another computer is marked as remote wherever it is listed.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool Remote => Mason.Code.RemoteModelServers.IsRemote(Endpoint);
+    [System.Text.Json.Serialization.JsonIgnore] public string EndpointLabel => Endpoint + (Remote ? "  · remote" : "");
     public override string ToString() => DisplayName;
 }
 
@@ -176,8 +179,22 @@ public sealed partial class LocalAiClient : IDisposable
     const int MaxBytes = 1_048_576;
     readonly HttpClient http;
 
-    public LocalAiClient() : this(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { transport = "network"; }
+    /// <summary>One connection pool for every client: a new handler per call paid a fresh TCP connect each time.</summary>
+    static readonly SocketsHttpHandler Shared = new() { AllowAutoRedirect = false, UseProxy = false, PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30) };
+    public LocalAiClient() { http = new(Shared, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan }; transport = "network"; }
     public LocalAiClient(HttpMessageHandler handler) { http = new(handler) { Timeout = Timeout.InfiniteTimeSpan }; transport = "handler:" + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(handler); }
+    /// <summary>Whether anything listens on the endpoint's loopback port. Windows takes about 2 s to refuse a connect to a
+    /// closed loopback port, so probes read the listener table first (well under a millisecond). True when it can't be read.</summary>
+    public static bool Listening(Uri endpoint)
+    {
+        try
+        {
+            int port = endpoint.Port;
+            return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners()
+                .Any(e => e.Port == port && (IPAddress.IsLoopback(e.Address) || e.Address.Equals(IPAddress.Any) || e.Address.Equals(IPAddress.IPv6Any)));
+        }
+        catch (Exception e) when (e is System.Net.NetworkInformation.NetworkInformationException or PlatformNotSupportedException) { return true; }
+    }
     /// <summary>Which transport answers: measurements are only reused for the same one.</summary>
     readonly string transport;
 
@@ -189,9 +206,11 @@ public sealed partial class LocalAiClient : IDisposable
             throw new ArgumentException("Use an HTTP loopback URL without credentials, query or fragment.");
         // Literal addresses avoid DNS rebinding; localhost is pinned to 127.0.0.1.
         var host = uri.Host.Trim('[', ']');
+        // docs/design/harness-parity.md §15: a server on another computer of the local network only once the user added it.
         if (!host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
-            !(IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address)))
-            throw new ArgumentException("Local AI connections require localhost or a literal loopback address.");
+            !(IPAddress.TryParse(host, out var address) && IPAddress.IsLoopback(address)) &&
+            !Mason.Code.RemoteModelServers.Added(uri.GetLeftPart(UriPartial.Authority) + "/"))
+            throw new ArgumentException("Local AI connections require localhost or a loopback address. A server on another computer of your network can be used once you add it: /remote add " + uri.GetLeftPart(UriPartial.Authority) + "/");
         if (uri.AbsolutePath is not ("/" or "/v1" or "/v1/"))
             throw new ArgumentException("Use the server root URL or its /v1 base URL.");
         return new UriBuilder(uri) { Host = host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ? "127.0.0.1" : host, Path = "/" }.Uri;
@@ -203,6 +222,8 @@ public sealed partial class LocalAiClient : IDisposable
         var endpoint = ValidateEndpoint(profile.Endpoint);
         if (capability != AiCapability.Models && string.IsNullOrWhiteSpace(profile.Model))
             throw new ArgumentException("Choose or enter the exact model ID before testing inference.");
+        // Nothing listening: answer at once instead of waiting out a refused connect.
+        if (transport == "network" && !Listening(endpoint)) return Unreachable(capability);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
         try
@@ -215,6 +236,7 @@ public sealed partial class LocalAiClient : IDisposable
                 _=>new { model=profile.Model,messages=new[]{new{role="user",content="Reply with OK."}},max_tokens=32,stream=false,temperature=0,chat_template_kwargs=new{enable_thinking=false},reasoning_effort="none" }
             };
             using var request = new HttpRequestMessage(capability == AiCapability.Models ? HttpMethod.Get : HttpMethod.Post, new Uri(endpoint, path));
+            key = Mason.Code.RemoteModelServers.KeyFor(endpoint, key); // §15: a key goes only to the host it was entered for
             if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
             if (capability != AiCapability.Models) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -244,10 +266,12 @@ public sealed partial class LocalAiClient : IDisposable
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         { return new(capability, "Timed out", "No completed response within 60 seconds; model load time may contribute.", DateTimeOffset.UtcNow); }
         catch (OperationCanceledException) { throw; }
-        catch (HttpRequestException) { return new(capability, "Unreachable", "Could not complete a connection to the local endpoint. Check its address, TLS and server state.", DateTimeOffset.UtcNow); }
+        catch (HttpRequestException) { return Unreachable(capability); }
         catch (Exception e) when (e is JsonException or InvalidOperationException or KeyNotFoundException or InvalidDataException or FormatException or OverflowException or IndexOutOfRangeException)
         { return new(capability, "Invalid response", "The response did not match the expected capability format, or exceeded the response limit.", DateTimeOffset.UtcNow); }
     }
+
+    static AiCheck Unreachable(AiCapability capability) => new(capability, "Unreachable", "Could not complete a connection to the local endpoint. Check its address, TLS and server state.", DateTimeOffset.UtcNow);
 
     /// <summary>
     /// "Loaded means ready": waits until the server lists <c>profile.Model</c>, then until GET /health answers 200 (503 is
@@ -257,7 +281,8 @@ public sealed partial class LocalAiClient : IDisposable
     /// </summary>
     public async Task<(AiCheck Listing, AiCheck Reply)> WaitUntilReady(AiEndpointProfile profile, AiCapability capability, Func<string?> stopped, Action<ModelStartupPhase>? phase, CancellationToken ct, TimeSpan? poll = null)
     {
-        var wait = poll ?? TimeSpan.FromMilliseconds(750);
+        // Short polls: each phase ends within 100 ms of the server being ready, and a closed port is not dialled (Check).
+        var wait = poll ?? TimeSpan.FromMilliseconds(100);
         var endpoint = ValidateEndpoint(profile.Endpoint);
         void Alive() { ct.ThrowIfCancellationRequested(); if (stopped() is { } reason) throw new ModelLoadException(reason); }
         AiCheck listing;
@@ -373,6 +398,7 @@ public sealed partial class LocalAiClient : IDisposable
     {
         var endpoint = ValidateEndpoint(profile.Endpoint);
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, path)) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") };
+        key = Mason.Code.RemoteModelServers.KeyFor(endpoint, key); // §15
         if (key.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!response.IsSuccessStatusCode) throw new IOException($"{profile.Name} returned HTTP {(int)response.StatusCode} for {path}.");

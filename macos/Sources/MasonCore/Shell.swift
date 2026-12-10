@@ -10,10 +10,53 @@ public struct CommandResult: Equatable {
     public let output: String
     public let truncated: Bool
     public let timedOut: Bool
+    /// What the sandbox refused during the run, read from its violation log (docs/design/sandbox.md §2). Filled only
+    /// for a sandboxed command that failed.
+    public var denials: [SandboxDenial] = []
+    /// Whether the sandbox's violation log was read for this run, so `denials` is the whole story (agent-loop.md §13).
+    public var logged = false
+    /// The port of Mason's relay when the command was given it as its proxy (sandbox.md §7).
+    public var relay: Int? = nil
 }
 
-/// The macOS sandbox profile for Auto: the command may read the system and the project, write only inside
-/// the project and temporary folders, and has no network access.
+/// What one sandboxed run may do (docs/design/sandbox.md): the folders it writes, what it may not read, its network.
+public struct SandboxPolicy {
+    public var workspace: String
+    public var scratch: String
+    /// The per-user temporary folder and the user cache root (§1).
+    public var temporary: String?
+    public var caches: String?
+    /// The project's own writable roots (§1).
+    public var writable: [String] = []
+    /// The project's own hidden paths, besides the credential locations (§4).
+    public var unreadable: [String] = []
+    /// Settings › Block reading outside the project (§4).
+    public var blockHomeReads = false
+    public var home: String = SandboxPaths.home
+    /// Mason's own data folder, hidden from commands except the language servers it installed (§4).
+    public var data: String? = DataHome.url.path
+    /// The port of Mason's network relay: the one remote a command may connect to (§7).
+    public var relay: Int?
+    /// Local servers (§7): commands may listen on this computer and reach each other there.
+    public var localServers = false
+    /// The per-run message the deny rules carry, so the run can read its own refusals from the log (§2).
+    public var tag = "mason-run"
+
+    public init(workspace: String, scratch: String, temporary: String? = nil, caches: String? = nil, relay: Int? = nil, tag: String = "mason-run") {
+        self.workspace = workspace; self.scratch = scratch; self.temporary = temporary; self.caches = caches; self.relay = relay; self.tag = tag
+    }
+
+    /// Every folder the run may write.
+    public var roots: [String] {
+        var all = [workspace, scratch]
+        for extra in [temporary, caches] { if let extra { all.append(extra) } }
+        for root in writable where !all.contains(root) { all.append(root) }
+        return all
+    }
+}
+
+/// The macOS sandbox profile for Auto. Rules are read in order and the last one that matches wins, so each denial
+/// follows the allowance it narrows. Every deny carries the run's tag, so its refusals can be found in the log.
 public enum SandboxProfile {
     public static let tool = "/usr/bin/sandbox-exec"
 
@@ -32,28 +75,124 @@ public enum SandboxProfile {
         #endif
     }
 
-    /// `relay` is the port of Mason's network relay on this computer: the one thing a command may then connect to.
+    /// The user cache root, ~/Library/Caches (§1).
+    public static var userCaches: String? {
+        #if os(macOS)
+        return realPath(NSHomeDirectory() + "/Library/Caches")
+        #else
+        return nil
+        #endif
+    }
+
+    /// The system services a build, a TLS handshake and a user lookup need (§6), after Codex's seatbelt policy and
+    /// Anthropic's sandbox-runtime. Launch Services, Apple Events and launchd are not among them.
+    public static let services = [
+        "com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership", "com.apple.PowerManagement.control",
+        "com.apple.bsd.dirhelper", "com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent",
+        "com.apple.system.logger", "com.apple.logd", "com.apple.system.notification_center", "com.apple.fonts", "com.apple.FontObjectsServer",
+    ]
+    /// The services certificate checks and network configuration need, only when the run may reach the network.
+    public static let networkServices = [
+        "com.apple.trustd.agent", "com.apple.TrustEvaluationAgent", "com.apple.ocspd", "com.apple.networkd",
+        "com.apple.SystemConfiguration.DNSConfiguration", "com.apple.SystemConfiguration.configd",
+    ]
+    /// Programs that hand work to something outside the sandbox: opening apps, Apple Events, launchd.
+    public static let launchers = ["/usr/bin/open", "/usr/bin/osascript", "/usr/bin/osacompile", "/bin/launchctl", "/usr/bin/automator", "/usr/bin/shortcuts"]
+
+    /// The profile from before writable roots and denial tags, for callers that know only the project and scratch.
     public static func profile(workspace: String, scratch: String, temporary: String? = nil, relay: Int? = nil) -> String {
-        let home = NSHomeDirectory()
-        let temporaryRule = temporary.map { " (subpath \(quoted($0)))" } ?? ""
-        let relayRule = relay.map { "\n(allow network-outbound (remote tcp \"localhost:\($0)\"))" } ?? ""
-        // Later rules win, so the denials for credentials follow the general read allowance.
-        return """
-        (version 1)
-        (deny default)
-        (allow process-fork)
-        (allow process-exec)
-        (allow signal (target same-sandbox))
-        (allow sysctl-read)
-        (allow mach-lookup)
-        (allow ipc-posix-shm-read*)
-        (allow file-read*)
-        (deny file-read* (subpath \(quoted(home + "/.ssh"))) (subpath \(quoted(home + "/.aws"))) (subpath \(quoted(home + "/.gnupg"))) (subpath \(quoted(home + "/Library/Keychains"))))
-        (allow file-write* (subpath \(quoted(workspace))) (subpath \(quoted(scratch)))\(temporaryRule))
-        (allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$"))
-        (allow file-ioctl (literal "/dev/null") (literal "/dev/tty"))
-        (deny network*)\(relayRule)
-        """
+        profile(SandboxPolicy(workspace: workspace, scratch: scratch, temporary: temporary, relay: relay))
+    }
+
+    public static func profile(_ policy: SandboxPolicy) -> String {
+        let tag = " (with message \(quoted(policy.tag)))"
+        let home = policy.home
+        func subpaths(_ paths: [String]) -> String { paths.map { "(subpath \(quoted($0)))" }.joined(separator: " ") }
+        let roots = policy.roots
+        var lines = [
+            "(version 1)",
+            "(deny default\(tag))",
+            "(allow process-fork)",
+            "(allow process-exec)",
+            // The user's own programs load their native modules (Python user-site extensions, Node addons, build
+            // scripts' libraries) from wherever they are installed (sandbox.md §1a).
+            "(allow file-map-executable)",
+            "(deny process-exec " + launchers.map { "(literal \(quoted($0)))" }.joined(separator: " ") + tag + ")",
+            "(allow signal (target same-sandbox))",
+            "(allow process-info* (target same-sandbox))",
+            "(allow sysctl-read)",
+            "(allow sysctl-write (sysctl-name \"kern.grade_cputype\"))",
+            "(allow user-preference-read)",
+            "(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))",
+            "(allow ipc-posix-sem)",
+            "(allow ipc-posix-shm)",
+            "(allow mach-lookup " + services.map { "(global-name \(quoted($0)))" }.joined(separator: " ") + ")",
+            "(allow pseudo-tty)",
+            "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))",
+            "(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))",
+            // Reads: everything, then the credential locations, Mason's data and the project's hidden paths (§4).
+            "(allow file-read*)",
+        ]
+        if policy.blockHomeReads {
+            lines.append("(deny file-read* (subpath \(quoted(home)))\(tag))")
+            // The folders on the way to the project stay visible as names, so paths resolve.
+            var above: [String] = []
+            for root in roots where SandboxPaths.within(root, home) {
+                var folder = (root as NSString).deletingLastPathComponent
+                while SandboxPaths.within(folder, home), !above.contains(folder) { above.append(folder); folder = (folder as NSString).deletingLastPathComponent }
+            }
+            if !above.isEmpty { lines.append("(allow file-read-metadata " + above.map { "(literal \(quoted($0)))" }.joined(separator: " ") + ")") }
+        }
+        // The sandbox matches resolved paths, so each hidden path is named as given and as its real path
+        // (/var is /private/var on macOS; a linked home or data folder resolves elsewhere).
+        var hidden: [String] = []
+        for path in SandboxPaths.credentials.map({ home + "/" + $0 }) + policy.unreadable + [policy.data].compactMap({ $0 }) {
+            for spelling in [path, realPath(path)] where !hidden.contains(spelling) { hidden.append(spelling) }
+        }
+        lines.append("(deny file-read* " + subpaths(hidden) + tag + ")")
+        // The project, its worktrees and writable roots are readable even inside a hidden folder (§4).
+        lines.append("(allow file-read* " + subpaths(roots) + ")")
+        // A root may hold a hidden folder (Mason's data inside the temp folder or the caches): hidden again, last match
+        // wins. Only roots that lie inside a hidden folder, and the language servers Mason installed, are let back.
+        lines.append("(deny file-read* " + subpaths(hidden) + tag + ")")
+        var inside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
+        if let data = policy.data { inside += [data, realPath(data)].map { $0 + "/language-servers" } }
+        if !inside.isEmpty { lines.append("(allow file-read* " + subpaths(inside) + ")") }
+        // Writes: the roots and the standard devices (§1), never a hidden folder inside a root except a root itself,
+        // then the protected paths inside the project (§3).
+        lines.append("(allow file-write* " + subpaths(roots) + ")")
+        lines.append("(deny file-write* " + subpaths(hidden) + tag + ")")
+        let writableInside = roots.filter { root in hidden.contains { SandboxPaths.within(root, $0) } }
+        if !writableInside.isEmpty { lines.append("(allow file-write* " + subpaths(writableInside) + ")") }
+        lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/[0-9]+$\"))")
+        let protected = SandboxPaths.protected.map { policy.workspace + "/" + $0 }
+        lines.append("(deny file-write* " + subpaths(protected) + tag + ")")
+        // Renaming the folder above a protected path would carry it away from its rule.
+        lines.append("(deny file-write-unlink (literal \(quoted(policy.workspace + "/.git")))\(tag))")
+        // A hard link to a file outside the roots would let a write inside the project change it (§6); so would one
+        // to a protected or hidden file.
+        lines.append("(deny file-link (require-not (require-any " + subpaths(roots) + "))\(tag))")
+        lines.append("(deny file-link " + subpaths(protected + hidden) + tag + ")")
+        // No opening apps, no Apple Events (§6).
+        lines.append("(deny appleevent-send\(tag))")
+        lines.append("(deny lsopen\(tag))")
+        // Network (§7): nothing, except Unix sockets in the run's own folders, the relay, and local servers if allowed.
+        lines.append("(deny network*\(tag))")
+        lines.append("(allow system-socket (socket-domain AF_UNIX))")
+        let sockets = [policy.scratch] + [policy.temporary].compactMap { $0 }
+        lines.append("(allow network-bind (local unix-socket " + subpaths(sockets) + "))")
+        lines.append("(allow network-outbound (remote unix-socket " + subpaths(sockets) + "))")
+        if policy.relay != nil || policy.localServers {
+            lines.append("(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))")
+            lines.append("(allow mach-lookup " + networkServices.map { "(global-name \(quoted($0)))" }.joined(separator: " ") + ")")
+        }
+        if policy.localServers {
+            lines.append("(allow network-bind (local ip \"*:*\"))")
+            lines.append("(allow network-inbound (local ip \"*:*\"))")
+            lines.append("(allow network-outbound (remote ip \"localhost:*\"))")
+        }
+        if let relay = policy.relay { lines.append("(allow network-outbound (remote tcp \"localhost:\(relay)\"))") }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -84,9 +223,11 @@ public enum Shell {
     /// inherited signal mask. The wrapper also stops the group if Mason itself goes away.
     /// Inside the sandbox the wrapper may not signal Mason, so only "no such process" counts as Mason being gone.
     /// The wrapper silences its own messages (job-control notices) so only the command's output is returned.
+    /// Its fourth argument, when set, is the process-count limit for the whole tree (docs/design/sandbox.md §8).
     static let wrapper = """
         set -m
         exec 3>&1 4>&2 2>/dev/null 5<&0
+        if [ -n "$4" ]; then ulimit -u "$4"; fi
         "$1" -c "$2" <&5 >&3 2>&4 3>&- 4>&- 5<&- &
         child=$!
         exec 5<&-
@@ -101,7 +242,10 @@ public enum Shell {
     /// `input` becomes the command's standard input; without it the command reads nothing. It is closed here once the command has it.
     /// `network`, for a sandboxed command, is the relay it may reach hosts through; without it the sandbox has no network.
     /// `folder`, when given, is where the command starts (a folder inside the project); otherwise the project root.
-    public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, folder: URL? = nil, input: FileHandle? = nil, network: NetworkRelay? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
+    /// `project` is the project whose sandbox choices apply (a worktree's project, say); the workspace's own folder
+    /// otherwise. `home` is Mason's data folder those choices are kept in.
+    public static func run(_ command: String, in workspace: Workspace, sandboxed: Bool, timeout: TimeInterval = 120, folder: URL? = nil, input: FileHandle? = nil, network: NetworkRelay? = nil,
+                           project: String? = nil, home: URL? = nil, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> CommandResult {
         defer { try? input?.close() }
         guard !command.isEmpty, command.utf8.count <= 8000, !command.contains("\0") else { throw MasonError("Use a shell command of 1–8,000 characters.") }
         if sandboxed, !sandboxAvailable { throw MasonError("The macOS sandbox is unavailable, so Auto cannot run commands here. No unrestricted fallback was run.") }
@@ -111,15 +255,24 @@ public enum Shell {
         let runFile = scratch.appendingPathComponent("running")
         _ = FileManager.default.createFile(atPath: runFile.path, contents: nil)
         let bash = FileManager.default.isExecutableFile(atPath: "/bin/bash") ? "/bin/bash" : "/bin/sh"
-        let wrapped = [bash, "-c", wrapper, "mason-command", path, command, runFile.path]
+        let wrapped = [bash, "-c", wrapper, "mason-command", path, command, runFile.path, ProcessLimit.value().map(String.init) ?? ""]
         let process = Process()
+        var log: SandboxLog?
         if sandboxed {
+            let dataHome = home ?? DataHome.url
+            let choices = SandboxSettings.project(home: dataHome, workspace: project ?? workspace.root.path)
+            let tag = "mason-" + UUID().uuidString.prefix(12).lowercased()
+            var policy = SandboxPolicy(workspace: realPath(workspace.root.path), scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder,
+                                       caches: SandboxProfile.userCaches, relay: network?.port, tag: tag)
+            policy.writable = choices.writable.map(SandboxPaths.absolute)
+            policy.unreadable = choices.unreadable.map(SandboxPaths.absolute)
+            policy.localServers = choices.localServers
+            policy.blockHomeReads = SandboxSettings.blockHomeReads(home: dataHome)
+            policy.data = realPath(dataHome.path)
             process.executableURL = URL(fileURLWithPath: SandboxProfile.tool)
-            process.arguments = ["-p", SandboxProfile.profile(workspace: workspace.root.path, scratch: realPath(scratch.path), temporary: SandboxProfile.userTemporaryFolder, relay: network?.port)] + wrapped
-            var environment = ProcessInfo.processInfo.environment
-            environment["TMPDIR"] = scratch.path
-            for (name, value) in network?.environment ?? [:] { environment[name] = value }
-            process.environment = environment
+            process.arguments = ["-p", SandboxProfile.profile(policy)] + wrapped
+            process.environment = environment(passing: choices.environment, scratch: scratch.path, network: network, localServers: choices.localServers)
+            if SandboxLog.available { log = SandboxLog(tag: tag) }
         } else {
             process.executableURL = URL(fileURLWithPath: bash)
             process.arguments = Array(wrapped.dropFirst())
@@ -137,8 +290,13 @@ public enum Shell {
         }
         let finished = AsyncSignal()
         process.terminationHandler = { _ in finished.fire() }
-        do { try process.run() } catch { throw MasonError("The command could not start: \(error.localizedDescription)") }
+        do { try process.run() } catch {
+            _ = await log?.finish(failed: false)
+            throw MasonError("The command could not start: \(error.localizedDescription)")
+        }
         try? input?.close()
+        // Every process the command starts is followed, so one that left the group is still ended (§8).
+        let tree = ProcessTree(root: process.processIdentifier)
 
         let stop: @Sendable () -> Void = { try? FileManager.default.removeItem(at: runFile) }
         let deadline = Task {
@@ -148,13 +306,61 @@ public enum Shell {
         await withTaskCancellationHandler { await finished.wait() } onCancel: { stop() }
         deadline.cancel()
         stop()
+        // Before the rest of the output is read: a leftover process holding the pipe would keep it open.
+        tree.killAll()
         pipe.fileHandleForReading.readabilityHandler = nil
         if let rest = try? pipe.fileHandleForReading.readToEnd(), !rest.isEmpty { collected.append(rest); onOutput?(rest) }
-        try Task.checkCancellation()
         let (text, truncated, timedOut) = collected.snapshot()
+        // Only a failed run's refusals are read: they are what the sandbox question is made from.
+        let denials = await log?.finish(failed: !Task.isCancelled && (process.terminationStatus != 0 || timedOut)) ?? []
+        try Task.checkCancellation()
         // Clipped output is not a failure: only the exit code (and the time limit) says that.
         return CommandResult(exitCode: process.terminationStatus, output: text + (timedOut ? "\n[Stopped: the command exceeded \(Int(timeout)) seconds.]" : ""),
-                             truncated: truncated, timedOut: timedOut)
+                             truncated: truncated, timedOut: timedOut, denials: denials, logged: log?.read ?? false, relay: sandboxed ? network?.port : nil)
+    }
+
+    /// The longest a model may ask a command to run, and what it gets when it does not ask (§8).
+    public static let defaultTimeout: TimeInterval = 120
+    public static let longestTimeout: TimeInterval = 600
+    /// The optional field run_shell and run_command take for a longer limit.
+    public static let timeoutProperty: [String: Any] = ["type": "integer", "minimum": 1, "maximum": Int(longestTimeout),
+                                                        "description": "Optional: seconds before the command is stopped; default 120, at most 600."]
+
+    /// The same limit in milliseconds, accepted beside timeout_seconds (harness-parity §8).
+    public static let timeoutMsProperty: [String: Any] = ["type": "integer", "minimum": 1000, "maximum": Int(longestTimeout) * 1000,
+                                                          "description": "Optional: the same limit in milliseconds."]
+
+    /// A command to run in `directory`, a folder inside the project written relative to it; the command itself when
+    /// there is none or it is the project folder.
+    public static func inDirectory(_ command: String, _ directory: String?, workspace: Workspace) throws -> String {
+        guard let directory = directory?.trimmingCharacters(in: .whitespaces), !directory.isEmpty, directory != "." else { return command }
+        guard !directory.hasPrefix("/"), !directory.split(separator: "/").contains(".."), let folder = try? workspace.resolve(directory),
+              (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw MasonError("directory must be a folder inside the project, written relative to it.")
+        }
+        return "cd -- " + quote(directory) + " || exit 1\n" + command
+    }
+
+    /// The time limit a tool call asked for, kept within 1 s and 10 minutes; 120 s when it did not ask.
+    public static func timeout(_ arguments: [String: Any]) -> TimeInterval {
+        func number(_ value: Any?) -> Double? { (value as? Int).map(Double.init) ?? (value as? Double) ?? (value as? String).flatMap(Double.init) }
+        // timeout_ms is accepted too, the way Codex names it.
+        guard let asked = number(arguments["timeout_seconds"]) ?? number(arguments["timeout_ms"]).map({ $0 / 1000 }), asked.isFinite else { return defaultTimeout }
+        return min(longestTimeout, max(1, asked.rounded()))
+    }
+
+    /// A sandboxed command's environment (§5, §7): the user's without secrets, its own temporary folder, and the relay
+    /// as every program's proxy.
+    static func environment(passing: [String], scratch: String, network: NetworkRelay?, localServers: Bool) -> [String: String] {
+        var environment = SandboxEnvironment.filtered(ProcessInfo.processInfo.environment, passing: passing)
+        environment["TMPDIR"] = scratch
+        for (name, value) in network?.environment ?? [:] { environment[name] = value }
+        if localServers {
+            let local = "localhost,127.0.0.1,::1"
+            environment["NO_PROXY"] = local
+            environment["no_proxy"] = local
+        }
+        return environment
     }
 }
 

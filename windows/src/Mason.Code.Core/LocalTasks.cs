@@ -19,6 +19,9 @@ public sealed record LocalTaskSpec(Guid Id, string Workspace, string Prompt, str
     [System.Text.Json.Serialization.JsonIgnore] public string Name => Title ?? CodeBackground.Title(Prompt);
 }
 public sealed record TaskDecision(Guid Id, CodeApproval Approval);
+/// <summary>A client's answer to a background approval: allow or not, and for a question with choices (the sandbox
+/// question), which one; -1 when none was picked.</summary>
+public sealed record TaskAnswer(bool Allow, int Chosen = -1);
 public sealed record LocalTaskStatus(string State, string Detail, int Pid, long Started, Guid? Session = null, TaskDecision? Decision = null,
     int Step = 0, int Caught = 0, int ChecksPassed = 0, int ChecksTotal = 0, int Files = 0, string? Ending = null, bool GpuWait = false, string? WaitingFor = null)
 {
@@ -138,17 +141,25 @@ public sealed class LocalTasks
             return lease;
         } catch { lease.Dispose(); throw; }
     }
-    public void Decide(Guid task, Guid request, bool allow)
+    public void Decide(Guid task, Guid request, bool allow, int chosen = -1)
     {
         var state=Status(task);
         if (state.State!="Waiting for approval" || state.Decision?.Id!=request) throw new InvalidOperationException("The selected approval is no longer pending.");
-        Write(Path.Combine(Folder(task),"decision-"+request.ToString("N")+".json"),allow,false);
+        var choices=state.Decision.Approval.Choices;
+        if (chosen>=choices.Count || chosen<-1 || chosen>=0 && choices.Count==0) throw new ArgumentException("Choose one of the offered answers.");
+        // The choice decides: only the last choice (Keep blocked) declines.
+        if (chosen>=0) allow=chosen<choices.Count-1;
+        Write(Path.Combine(Folder(task),"decision-"+request.ToString("N")+".json"),new TaskAnswer(allow,chosen),false);
     }
-    public async Task<bool> AwaitDecision(Guid task, Guid request, CancellationToken token)
+    public async Task<bool> AwaitDecision(Guid task, Guid request, CancellationToken token) => (await AwaitAnswer(task, request, token)).Allow;
+    /// <summary>The answer, read from its decision file; a file from an older Mason holds a bare true or false.</summary>
+    public async Task<TaskAnswer> AwaitAnswer(Guid task, Guid request, CancellationToken token)
     {
         var path=Path.Combine(Folder(task),"decision-"+request.ToString("N")+".json");
         while(!File.Exists(path)) await Task.Delay(200,token);
-        token.ThrowIfCancellationRequested(); return Read<bool>(path);
+        token.ThrowIfCancellationRequested();
+        var said=Read<JsonElement>(path);
+        return said.ValueKind is JsonValueKind.True or JsonValueKind.False ? new(said.GetBoolean()) : said.Deserialize<TaskAnswer>() ?? new(false);
     }
     public void SendLine(Guid id,string? line)
     {

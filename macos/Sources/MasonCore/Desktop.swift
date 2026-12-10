@@ -111,9 +111,9 @@ public struct ModelVision: DesktopVision {
         request.httpMethod = "POST"
         request.timeoutInterval = 300
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !endpoint.key.isEmpty { request.setValue("Bearer " + endpoint.key, forHTTPHeaderField: "Authorization") }
+        if let bearer = endpoint.bearer(for: request.url) { request.setValue(bearer, forHTTPHeaderField: "Authorization") }
         let content: [[String: Any]] = [["type": "text", "text": Vision.prompt(task, frame: frame)], ["type": "image_url", "image_url": ["url": "data:image/png;base64," + frame.png.base64EncodedString()]]]
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": endpoint.model, "stream": false, "temperature": 0, "max_tokens": 400, "messages": [["role": "user", "content": content]]] as [String: Any])
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": endpoint.model, "stream": false, "max_tokens": 400, "messages": [["role": "user", "content": content]]] as [String: Any])
         let data: Data
         do { data = try await Net.data(request) } catch { throw MasonError("The model could not look at the picture. It needs a model that takes images: \(error)") }
         let answer = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["choices"] as? [[String: Any]]
@@ -205,7 +205,7 @@ extension Agent {
             if session.askOnly || session.permission == .readOnly { throw MasonError(AccessLevel.needsChanges("Clicking in the attached window") + " The model saw: \(decision.observation)") }
             let what = decision.action == "click" ? "Click at (\(decision.x), \(decision.y))" : "Drag from (\(decision.x), \(decision.y)) to (\(decision.endX), \(decision.endY))"
             let asked = ApprovalRequest(tool: call.name, title: "\(what) in \(window.label)", detail: "The vision model saw: \(decision.observation)\nThis acts on another app's window, outside the project and outside the sandbox.", subject: "window " + window.app)
-            guard await approve(asked) else { return (.denied, "The user declined. Do not retry it; ask what they want instead.") }
+            guard await waitingForUser({ await approve(asked) }) else { return (.denied, "The user declined. Do not retry it; ask what they want instead.") }
             // The point was chosen on one picture; it is only used while the window still shows that picture.
             guard let again = try await desktop.frame(window), again.hash == frame.hash else { return (.failed, "The window changed before the \(decision.action) could be made, so nothing was done. Look again.") }
             try await desktop.pointer(window, action: decision.action, x: decision.x, y: decision.y, endX: decision.endX, endY: decision.endY)
@@ -225,7 +225,7 @@ extension Agent {
             // Acting on another app is outside the project and the sandbox, so it asks every time, in every mode.
             let what = operation == "invoke" ? "Press \(control.role) \(control.name.isEmpty ? id : "“\(control.name)”")" : "Set \(control.role) \(control.name.isEmpty ? id : "“\(control.name)”") to “\(value.prefix(200))”"
             let asked = ApprovalRequest(tool: call.name, title: "\(what) in \(window.label)", detail: "This acts on another app's window, outside the project and outside the sandbox.", subject: "window " + window.app)
-            guard await approve(asked) else { return (.denied, "The user declined. Do not retry it; ask what they want instead.") }
+            guard await waitingForUser({ await approve(asked) }) else { return (.denied, "The user declined. Do not retry it; ask what they want instead.") }
             try desktop.act(window, control: id, operation: operation, value: value)
             try? await Task.sleep(nanoseconds: 400_000_000)
         }
