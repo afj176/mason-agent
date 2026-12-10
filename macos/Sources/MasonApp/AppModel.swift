@@ -254,7 +254,7 @@ final class AppModel: ObservableObject {
         }
         modelWatchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in await self?.watchModelServers() } }
         refreshBackground()
-        backgroundTimer =Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.refreshBackground() } }
     }
 
     // MARK: background runs
