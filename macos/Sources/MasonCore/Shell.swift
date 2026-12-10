@@ -285,7 +285,7 @@ public enum Shell {
 
         let collected = OutputBuffer(limit: outputLimit)
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = handle.availableBytes
             if !data.isEmpty { collected.append(data); onOutput?(data) }
         }
         let finished = AsyncSignal()
@@ -416,3 +416,18 @@ final class AsyncSignal: @unchecked Sendable {
         }
     }
 }
+
+extension FileHandle {
+    /// What can be read now, without blocking. `availableData` raises an Objective-C exception, which ends the app,
+    /// when a readability handler that was already queued runs after its pipe closed; this returns nothing instead.
+    var availableBytes: Data {
+        let descriptor = fileDescriptor
+        guard descriptor >= 0 else { return Data() }
+        var bytes = [UInt8](repeating: 0, count: 65536)
+        let count = bytes.withUnsafeMutableBytes { readNow(descriptor, $0.baseAddress, $0.count) }
+        return count > 0 ? Data(bytes[0..<count]) : Data()
+    }
+}
+
+/// The system's read, named apart from FileHandle's own read methods.
+private func readNow(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer?, _ count: Int) -> Int { read(descriptor, buffer, count) }

@@ -47,6 +47,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "icacls failed on ${folder}: $LASTEXITCODE" }
           }
 
+      # The runner's account is an elevated administrator, so every folder it makes is owned by the Administrators
+      # group. Git refuses such a repository for a sandboxed command ("dubious ownership"), which no user's PC does.
+      # The system-wide Git setting is the one a sandboxed command still reads.
+      - name: Git accepts the runner's folders
+        shell: pwsh
+        run: git config --system --add safe.directory '*'
+
       - uses: actions/checkout@v7
 
       # .NET goes into its own folder, first on PATH. The coding checks snapshot each runtime on PATH for Auto,

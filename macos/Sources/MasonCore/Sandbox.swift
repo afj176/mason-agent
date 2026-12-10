@@ -344,7 +344,7 @@ final class SandboxLog: @unchecked Sendable {
         process.standardInput = FileHandle.nullDevice
         let buffer = collected
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = handle.availableBytes
             if data.isEmpty { handle.readabilityHandler = nil } else { buffer.append(data) }
         }
         running = (try? process.run()) != nil
@@ -378,7 +378,7 @@ final class SandboxLog: @unchecked Sendable {
         show.standardError = FileHandle.nullDevice
         let buffer = OutputBuffer(limit: 256 * 1024)
         pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
+            let data = handle.availableBytes
             if data.isEmpty { handle.readabilityHandler = nil } else { buffer.append(data) }
         }
         let done = AsyncSignal()
