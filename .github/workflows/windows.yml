@@ -49,10 +49,10 @@ jobs:
 
       # The runner's account is an elevated administrator, so every folder it makes is owned by the Administrators
       # group. Git refuses such a repository for a sandboxed command ("dubious ownership"), which no user's PC does.
-      # The system-wide Git setting is the one a sandboxed command still reads.
+      # A sandboxed command reads the user's own Git settings (not the system-wide ones), so the entry goes there.
       - name: Git accepts the runner's folders
         shell: pwsh
-        run: git config --system --add safe.directory '*'
+        run: git config --global --add safe.directory '*'
 
       - uses: actions/checkout@v7
 
