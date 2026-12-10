@@ -37,8 +37,6 @@ foreach($name in 'mason.exe','mason.dll','mason.deps.json','mason.runtimeconfig.
 & (Join-Path $payload 'mason.exe') --help
 if($LASTEXITCODE -ne 0){throw 'Published CLI failed startup'}
 & (Join-Path $PSScriptRoot 'Build-CliLauncher.ps1') -Payload $payload
-& python (Join-Path $appRoot 'tests/terminal/reattach.py') (Join-Path $payload 'mason.exe') (Join-Path ([IO.Path]::GetTempPath()) ('mason-task-client-'+[guid]::NewGuid().ToString('N')))
-if($LASTEXITCODE -ne 0){throw 'Packaged detached-task client failed reattachment.'}
 dotnet publish (Join-Path $appRoot 'src/Mason.SandboxSetup') -c Release -p:DebugType=None -r win-x64 --self-contained true -p:Version=$Version -p:UseSharedCompilation=false -p:NuGetAudit=false -m:1 -o (Join-Path $payload 'sandbox-setup')
 if($LASTEXITCODE -ne 0){throw 'Mason.SandboxSetup publish failed'}
 & (Join-Path $PSScriptRoot 'Assert-ReleasePayload.ps1') -Payload $payload

@@ -78,3 +78,10 @@ jobs:
         env:
           MASON_SKIP_SANDBOX_CHECKS: '1'
         run: ./windows/scripts/Run-Checks.ps1
+
+      # The same script a release runs, without the installer, so a release cannot fail on a step no pull request ran.
+      - name: Package as a release does
+        shell: pwsh
+        run: |
+          $version = ([xml](Get-Content windows/src/MasonAgent/MasonAgent.csproj -Raw)).SelectSingleNode('/Project/PropertyGroup/Version').InnerText
+          ./windows/scripts/Publish.ps1 -Version $version
