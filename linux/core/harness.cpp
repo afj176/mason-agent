@@ -601,14 +601,15 @@ size_t cut(const std::vector<ChatMessage>& messages, size_t keep) {
     return start;
 }
 
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel) {
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel, bool smaller) {
     if (session.messages.size() <= 1 || session.messages.front().role != "system") return false;
     const size_t start = cut(session.messages, keep);
     if (start < 3) return false;  // fewer than two older messages
     // docs/design/harness-parity.md §9: the whole history, in chunks sized to the context, each folded into the summary
     // so far; a fixed outline; up to about 3K tokens.
     const int window = model.context_window();
-    const size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
+    size_t chunk_limit = window > 0 ? std::clamp<size_t>(static_cast<size_t>(window) * 3 / 2, 6000, 200000) : 48000;
+    if (smaller) chunk_limit = std::max<size_t>(3000, chunk_limit / 3);
     std::vector<std::string> chunks(1);
     for (const std::string& piece : transcript_pieces(session.messages, 1, start)) {
         const std::string clipped = utf8_length(piece) > chunk_limit ? utf8_prefix(piece, chunk_limit - 100) : piece;
@@ -626,13 +627,14 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
              std::string(summary.empty() ? "" : "The summary of the session so far:\n" + summary + "\n\nFold the next part into it and reply with the whole updated summary.\n\n") +
                  "Summarise " + part + " for the agent that will continue it, under exactly these headings:\n"
                  "## Request\n## Decisions\n## Files touched\n## Commands and results\n## Errors\n## What's left\n"
-                 "Use exact paths, names and values. Do not invent anything. At most 2,000 words.\n\n" + chunks[index],
+                 "Use exact paths, names and values. Do not invent anything. At most " + std::string(smaller ? "600" : "2,000") + " words.\n\n" + chunks[index],
              {}, ""},
         };
         const ModelReply reply = model.complete(ask, {}, [](const std::string&) {}, cancel);
         const std::string folded = trim(reply.text);
         if (folded.empty()) throw Error("The model returned no summary, so the conversation was left as it is.");
-        summary = utf8_length(folded) > 14000 ? utf8_prefix(folded, 14000) + "\n[…]" : folded;
+        const size_t most = smaller ? 4500 : 14000;
+        summary = utf8_length(folded) > most ? utf8_prefix(folded, most) + "\n[…]" : folded;
     }
     // The files touched and the current plan come back after the summary, as they are.
     const std::vector<std::string> touched = files_touched(session, start);
@@ -657,6 +659,42 @@ bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken&
     session.messages = std::move(kept);
     session.prompt_tokens = 0;
     session.compactions++;
+    return true;
+}
+
+bool keep_newest(Session& session, int window, size_t keep) {
+    if (session.messages.size() <= 2 || session.messages.front().role != "system") return false;
+    // About four characters a token; the kept steps may fill half the context.
+    const size_t budget = window > 0 ? static_cast<size_t>(window) * 2 : 64000;
+    auto size_of = [](const ChatMessage& message) {
+        size_t size = message.content.size() + 16;
+        for (const ToolCall& call : message.tool_calls) size += call.name.size() + call.arguments.size() + 16;
+        return size;
+    };
+    size_t start = session.messages.size();
+    size_t used = 0;
+    while (start > 1) {
+        const size_t size = size_of(session.messages[start - 1]);
+        if (session.messages.size() - start >= keep && used + size > budget) break;
+        used += size;
+        start--;
+    }
+    // A tool result never starts the kept part without the call that asked for it.
+    while (start < session.messages.size() && session.messages[start].role == "tool") start++;
+    if (start <= 1) return false;
+    session.archived.insert(session.archived.end(), session.messages.begin() + 1, session.messages.begin() + static_cast<std::ptrdiff_t>(start));
+    std::vector<ChatMessage> kept = {session.messages.front()};
+    std::vector<ChatMessage> tail(session.messages.begin() + static_cast<std::ptrdiff_t>(start), session.messages.end());
+    if (tail.empty()) {
+        session.pending_note = (session.pending_note.empty() ? "" : session.pending_note + "\n\n") + kKeptNewest;
+    } else if (tail.front().role == "user") {
+        tail.front().content = std::string(kKeptNewest) + "\n\n" + tail.front().content;
+    } else {
+        tail.insert(tail.begin(), ChatMessage{"user", kKeptNewest, {}, ""});
+    }
+    kept.insert(kept.end(), tail.begin(), tail.end());
+    session.messages = std::move(kept);
+    session.prompt_tokens = 0;
     return true;
 }
 

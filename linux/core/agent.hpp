@@ -116,6 +116,8 @@ public:
     /// Whether the request, or the session's last three, is about a web page: only then is check_page offered (§5).
     static bool about_a_page(const std::string& request, const Session& session);
     static constexpr const char* kNobodyToAsk = "No one can answer during this run; decide yourself and say what you assumed.";
+    /// Added to an answer the output limit cut off (docs/design/agent-loop.md §17).
+    static constexpr const char* kSummaryCutShort = "(The closing summary was cut short by the model's output limit. The work above is kept.)";
     /// The result of each call after the one that stopped a batch (refused, unreadable, declined or waiting for the user).
     static constexpr const char* kNotRunInBatch = "Not run: Mason stopped this batch at an earlier call in the same response (it was refused, could not be read, was declined or needs the user). Call it again if it is still needed.";
     /// One run of an identical call in a row: what it returned, and whether it was a poll that really waited.

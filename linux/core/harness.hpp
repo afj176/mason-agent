@@ -134,7 +134,13 @@ std::pair<bool, std::string> auto_text(const std::string& argument, bool current
 /// the assistant message that asked for it.
 size_t cut(const std::vector<ChatMessage>& messages, size_t keep);
 /// Summarises everything before the most recent `keep` messages. Returns false when there was nothing to compact.
-bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr);
+/// `smaller` asks for a shorter summary in smaller pieces: the retry after a failed compaction (agent-loop.md §17).
+bool compact(Session& session, ChatModel& model, size_t keep, const CancelToken& cancel = nullptr, bool smaller = false);
+/// When summarizing failed twice: archives the oldest messages without a summary, keeping the newest that fit in
+/// about half the context (at least the last `keep`), with a note saying so. Returns false when nothing was archived.
+bool keep_newest(Session& session, int window, size_t keep);
+/// The note the kept messages start with after keep_newest.
+constexpr const char* kKeptNewest = "Earlier steps of this conversation were archived without a summary, because summarizing them failed. Read files again if you need them.";
 
 }  // namespace compaction
 

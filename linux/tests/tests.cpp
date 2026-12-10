@@ -120,6 +120,8 @@ struct ScriptedModel : ChatModel {
     std::vector<std::vector<ChatMessage>> seen;
     /// The names of the tools offered with each request.
     std::vector<std::vector<std::string>> seen_tools;
+    /// The whole tool list of each request, as the bytes a server would get.
+    std::vector<std::string> seen_tool_bytes;
     int window = 0;
     int context_window() override { return window; }
     /// Called at the start of each request, with its number, so a test can act while the "model" is busy.
@@ -130,6 +132,9 @@ struct ScriptedModel : ChatModel {
         seen.push_back(messages);
         seen_tools.emplace_back();
         for (const ToolSpec& tool : tools) seen_tools.back().push_back(tool.name);
+        json listed = json::array();
+        for (const ToolSpec& tool : tools) listed.push_back({{"name", tool.name}, {"description", tool.description}, {"parameters", tool.parameters}});
+        seen_tool_bytes.push_back(listed.dump());
         if (on_request) on_request(seen.size());
         for (int waited = 0; waited < delay_ms; waited += 10) {
             check_cancel(cancel);
@@ -1799,6 +1804,26 @@ static void test_extra_tools() {
                 CHECK(inside.output.find("proxy=http://127.0.0.1:3128 http=http://127.0.0.1:3128") != std::string::npos);  // every program gets the proxy
                 const CommandResult offline = shell::run("python3 inside.py", workspace, true, 60);
                 CHECK(offline.output.find("<h1>upstream</h1>") == std::string::npos);  // without the relay the sandbox has no network at all
+                // Real clients find the relay from the proxy settings alone: Python's urllib, pip and npm, where they
+                // are installed. None of them may time out or be refused on the way to it.
+                const CommandResult fetched = shell::run("python3 -c \"import urllib.request;print(urllib.request.urlopen('http://files.example.com/index.html', timeout=20).read().decode())\"", workspace, true, 60, nullptr, nullptr, -1, &relay);
+                CHECK(fetched.exit_code == 0 && fetched.output.find("<h1>upstream</h1>") != std::string::npos);
+                auto reached = [](const CommandResult& result) {
+                    for (const char* sign : {"ProxyError", "ETIMEDOUT", "ECONNREFUSED", "timed out", "Connection refused", "ECONNRESET"}) {
+                        if (result.output.find(sign) != std::string::npos) return false;
+                    }
+                    return true;
+                };
+                if (shell::run("python3 -m pip --version", workspace, false, 30).exit_code == 0) {
+                    const CommandResult pip = shell::run("python3 -m pip download --no-deps --no-cache-dir --retries 0 --timeout 20 -d /tmp/dl --index-url http://files.example.com/simple/ mason-relay-probe", workspace, true, 90, nullptr, nullptr, -1, &relay);
+                    CHECK(reached(pip) && pip.output.find("mason-relay-probe") != std::string::npos);
+                    if (!reached(pip)) std::cerr << "  pip through the relay: " << pip.output << "\n";
+                }
+                if (shell::run("command -v npm", workspace, false, 10).exit_code == 0) {
+                    const CommandResult npm = shell::run("npm_config_cache=/tmp/npm-cache npm view mason-relay-probe --registry http://files.example.com/ --fetch-retries 0 --fetch-timeout 20000", workspace, true, 90, nullptr, nullptr, -1, &relay);
+                    CHECK(reached(npm) && npm.output.find("404") != std::string::npos);
+                    if (!reached(npm) || npm.output.find("404") == std::string::npos) std::cerr << "  npm through the relay: " << npm.output << "\n";
+                }
             }
         }
     }
@@ -9020,7 +9045,8 @@ static void test_sandbox_escapes() {
         sandbox::Policy policy = sandbox::policy_for(root);
         const auto refused = sandbox::refused_paths("mkdir: cannot create directory '" + home + "/.mason-npm-test': Read-only file system\ncp: " + root + "/a: Permission denied\n", policy);
         CHECK(refused == (std::vector<std::string>{home + "/.mason-npm-test"}));
-        const auto blocked = step_out::cause("npm ci", "exit 1", root, refused);
+        // The refusal counts because the failure names it (agent-loop.md §13).
+        const auto blocked = step_out::cause("npm ci", "exit 1\nmkdir: cannot create directory '" + home + "/.mason-npm-test': Read-only file system", root, refused);
         CHECK(blocked && blocked->folder == home + "/.mason-npm-test" &&
               step_out::choices(*blocked, true) == (std::vector<std::string>{"Allow writing to " + home + "/.mason-npm-test for this project", step_out::kRunOutside, step_out::kKeepBlocked}));
     }
@@ -9065,6 +9091,28 @@ static void test_sandbox_escapes() {
         CHECK(ran("rm doomed.txt && mv old.txt new.txt && mkdir -p a/b && mv a c && rm -r c").exit_code == 0 && !fs::exists(box.project / "doomed.txt") && fs::exists(box.project / "new.txt"));
         const std::string cache = sandbox::policy_for(root).cache + "/mason-escape-cache-" + new_id().substr(0, 6);
         CHECK(ran("mkdir -p '" + cache + "' && echo ok > '" + cache + "/f'").exit_code == 0 && fs::exists(cache + "/f"));
+        // Python's private folders (mkdir with mode 0o700) work in every writable root and in /tmp, and pytest's
+        // tmp_path (a 0o700 folder under /tmp/pytest-of-USER that must belong to the user) works where pytest is.
+        if (shell::run("command -v python3", workspace, false, 10).exit_code == 0) {
+            const std::string allowed = home + "/.mason-escape-private-" + new_id().substr(0, 6);
+            fs::create_directories(allowed);
+            sandbox::allow_write(box.home, root, allowed);
+            const std::string script = "import os,sys,stat\nfor base in sys.argv[1:]:\n    p=os.path.join(base,'private-'+str(os.getpid()))\n    os.mkdir(p, 0o700)\n"
+                                       "    st=os.stat(p)\n    assert stat.S_IMODE(st.st_mode)==0o700 and st.st_uid==os.getuid(), (p, oct(st.st_mode), st.st_uid)\n    os.rmdir(p)\nprint('private ok')\n";
+            box.write("private.py", script);
+            const CommandResult made = ran("python3 private.py " + shell::quote(root) + " " + shell::quote(sandbox::policy_for(root).cache) + " " + shell::quote(allowed) + " /tmp");
+            CHECK(made.exit_code == 0 && made.output.find("private ok") != std::string::npos);
+            if (made.exit_code != 0) std::cerr << "  mkdir 0o700 in the sandbox: " << made.output << "\n";
+            sandbox::forget_write(box.home, root, allowed);
+            std::error_code gone;
+            fs::remove_all(allowed, gone);
+            if (shell::run("python3 -c 'import pytest'", workspace, false, 30).exit_code == 0) {
+                box.write("test_tmp_path.py", "def test_tmp(tmp_path):\n    (tmp_path / 'f.txt').write_text('x')\n    assert (tmp_path / 'f.txt').read_text() == 'x'\n");
+                const CommandResult pytest = ran("python3 -m pytest -q -p no:cacheprovider test_tmp_path.py", 120);
+                CHECK(pytest.exit_code == 0 && pytest.output.find("1 passed") != std::string::npos);
+                if (pytest.exit_code != 0) std::cerr << "  pytest tmp_path in the sandbox: " << pytest.output << "\n";
+            }
+        }
         std::error_code ignored;
         fs::remove_all(cache, ignored);
         fs::remove(outside, ignored);
@@ -10155,6 +10203,101 @@ static void test_agent_loop() {
             const bool python = shell::run("command -v python3", Workspace(box.project.string()), false, 10).exit_code == 0;
             CHECK(session.activities[1].result.find("git version") != std::string::npos && (!python || session.activities[1].result.find("True") != std::string::npos));
         }
+    }
+
+    // §15 The tool list is the same bytes on every step of a run, though the project gains folders and files meanwhile.
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        model.replies = {call("write_file", {{"path", "src/app/main.py"}, {"content", "print(1)\n"}}), call("write_file", {{"path", "docs/notes.md"}, {"content", "x\n"}}),
+                         call("list_files", {{"path", "src"}}), say("Added the files.")};
+        Agent agent(store, model, yes, quiet);
+        agent.derives_checks = false;
+        agent.run(session, "Add src/app/main.py and docs/notes.md");
+        CHECK(model.seen_tool_bytes.size() == 4 && !model.seen_tool_bytes[0].empty());
+        for (const std::string& bytes : model.seen_tool_bytes) CHECK(bytes == model.seen_tool_bytes.front());
+        CHECK(model.seen_tool_bytes.front().find("\"const\"") == std::string::npos);  // no schema field pinned to the project's state
+    }
+
+    // §16 The model's reasoning is shown and kept, never sent back on later steps.
+    {
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        ScriptedModel model;
+        ModelReply thought = call("read_file", {{"path", "calc.py"}});
+        thought.reasoning = "MASON-REASONING-MARKER: the add function subtracts.";
+        ModelReply answer = say("add subtracts.");
+        answer.reasoning = "MASON-REASONING-MARKER again";
+        model.replies = {thought, answer, say("Still subtracts.")};
+        Agent agent(store, model, yes, quiet);
+        agent.derives_checks = false;
+        agent.run(session, "What does add do?");
+        agent.run(session, "And now?");
+        CHECK(model.seen.size() == 3);
+        for (const std::vector<ChatMessage>& sent : model.seen) {
+            for (const ChatMessage& message : sent) CHECK(message.content.find("MASON-REASONING-MARKER") == std::string::npos);
+        }
+        bool kept = false;
+        for (const Turn& turn : session.turns) {
+            for (const TurnNote& item : turn.notes) kept = kept || (item.kind == "thinking" && item.text.find("MASON-REASONING-MARKER") != std::string::npos);
+        }
+        CHECK(kept);  // still shown in the thread
+    }
+
+    // §17 A compaction that fails is tried smaller, then the newest steps are kept and the run goes on to the model's
+    // own answer; a closing summary the output limit cut off keeps the work and does not fail the run.
+    {
+        struct NoDigest : ScriptedModel {
+            int digests = 0;
+            ModelReply complete(const std::vector<ChatMessage>& messages, const std::vector<ToolSpec>& tools, const std::function<void(const std::string&)>& on_text, const CancelToken& cancel) override {
+                if (tools.empty()) {
+                    digests++;
+                    throw Error("The model server returned HTTP 400. The request exceeds the available context size.");
+                }
+                return ScriptedModel::complete(messages, tools, on_text, cancel);
+            }
+        };
+        Sandbox box;
+        SessionStore store(box.home);
+        Session session = store.create(box.project.string(), Permission::WorkspaceEdits);
+        NoDigest model;
+        model.window = 1000;
+        for (int index = 0; index < 6; index++) {
+            ModelReply step = call("write_file", {{"path", "part" + std::to_string(index) + ".txt"}, {"content", std::string(300, 'x')}});
+            step.prompt_tokens = 950;
+            model.replies.push_back(step);
+        }
+        ModelReply closing = say("Wrote six parts and");
+        closing.finish_reason = "length";
+        model.replies.push_back(closing);
+        Agent agent(store, model, yes, quiet);
+        agent.derives_checks = false;
+        agent.run(session, "Write six parts");
+        CHECK(session.state == "Completed" && model.digests >= 2 && fs::exists(box.project / "part5.txt"));
+        bool noted = false;
+        for (const ChatMessage& message : session.messages) noted = noted || message.content.find(compaction::kKeptNewest) != std::string::npos;
+        CHECK(noted && !session.archived.empty());
+        CHECK(session.turns.back().answer == std::string("Wrote six parts and\n\n") + Agent::kSummaryCutShort);
+    }
+
+    // §13 The sandbox's refusal is the cause only when the failure names it; Mason's own folders and a program's
+    // background writes are not. Timeouts and refusals on the way to Mason's relay are network signs.
+    {
+        const std::string home = home_dir();
+        const std::string project = "/work/project";
+        const std::vector<std::string> background = {home + "/.cache/fontconfig/probe.cache"};
+        CHECK(!step_out::cause("pytest", "exit 1\nE   AssertionError: assert 2 == 3", project, background));
+        const auto named = step_out::cause("tool", "exit 1\nerror: could not save " + home + "/.toolrc", project, {home + "/.toolrc"});
+        CHECK(named && !named->internet && named->title == step_out::kBlockedTitle);
+        CHECK(!step_out::cause("tool", "exit 1\nwrote " + data_home().string() + "/x", project, {(data_home() / "x").string()}));
+        const auto npm = step_out::cause("npm install", "exit 1\nnpm ERR! code ECONNREFUSED\nnpm ERR! request to https://registry.npmjs.org/left-pad failed, reason: connect ECONNREFUSED 127.0.0.1:3128", project);
+        CHECK(npm && npm->internet && npm->host == "registry.npmjs.org");
+        const auto pip = step_out::cause("pip install requests", "exit 1\nWARNING: Retrying after connection broken by 'ProxyError('Cannot connect to proxy.', TimeoutError('timed out'))': /simple/requests/", project);
+        CHECK(pip && pip->internet);
+        CHECK(!step_out::cause("pytest", "exit 1\npsycopg.OperationalError: connection to server at \"localhost\" (127.0.0.1), port 5432 failed: Connection refused", project));
     }
 }
 

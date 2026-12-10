@@ -66,6 +66,12 @@ std::string host_in(const std::string& output) {
     return "";
 }
 
+bool under(const std::string& path, const std::string& folder) {
+    std::string base = folder;
+    while (base.size() > 1 && base.back() == '/') base.pop_back();
+    return !base.empty() && (path == base || starts_with(path, base == "/" ? base : base + "/"));
+}
+
 std::string first_words(const std::string& command) {
     const std::string line = trim(command.substr(0, command.find('\n')));
     return utf8_length(line) > 80 ? utf8_prefix(line, 79) + "…" : line;
@@ -74,8 +80,27 @@ std::string first_words(const std::string& command) {
 
 std::optional<Cause> cause(const std::string& command, const std::string& output, const std::string& workspace, const std::vector<std::string>& refused) {
     const std::string home = home_dir();
-    // What the sandbox itself reported comes first: the exact paths it refused.
-    if (!refused.empty()) {
+    // What the sandbox itself reported comes first: the exact paths it refused. A refusal counts only when the
+    // failure can be tied to it, the output naming the path (agent-loop.md §13); a write a program made in the
+    // background (a font cache, a settings probe) while failing for its own reasons is not the cause. Mason's own
+    // folders are never the cause either.
+    std::string said;
+    for (const std::string& line : split(output, '\n')) {
+        if (!starts_with(line, "[Sandbox: writes outside")) said += line + "\n";
+    }
+    const std::string own_data = fs::path(data_home()).lexically_normal().string(), own_settings = sandbox::settings_home().lexically_normal().string();
+    std::vector<std::string> tied;
+    for (const std::string& path : refused) {
+        if (under(path, own_data) || under(path, own_settings)) continue;
+        bool named = said.find(path) != std::string::npos;
+        if (!named && under(path, home) && path != home) {
+            const std::string relative = path.substr(home.size() + 1);
+            named = said.find("~/" + relative) != std::string::npos || said.find(fs::path(path).parent_path().string() + "/") != std::string::npos;
+        }
+        if (named) tied.push_back(path);
+    }
+    if (!tied.empty()) {
+        const std::vector<std::string>& refused = tied;
         Cause found;
         found.title = kBlockedTitle;
         for (const std::string& path : refused) {
@@ -87,8 +112,17 @@ std::optional<Cause> cause(const std::string& command, const std::string& output
     }
     static const char* const network[] = {"Unable to load the service index", "ENOTFOUND", "EAI_AGAIN", "Failed to establish a new connection", "Could not resolve host",
                                           "Temporary failure in name resolution", "No such host is known", "Network is unreachable", "Name or service not known", "Could not resolve hostname"};
-    for (const char* sign : network) {
-        if (!contains_ci(output, sign)) continue;
+    // A timeout or a refused connection to Mason's relay (the proxy every sandboxed program is given) is a network
+    // sign too: npm's ETIMEDOUT or ECONNREFUSED to 127.0.0.1:3128, pip's ProxyError.
+    bool through_proxy = false;
+    for (const std::string& line : split(said, '\n')) {
+        const bool proxy = line.find("127.0.0.1:3128") != std::string::npos || contains_ci(line, "proxy");
+        const bool failed = contains_ci(line, "timed out") || contains_ci(line, "timeout") || contains_ci(line, "ETIMEDOUT") || contains_ci(line, "ECONNREFUSED") ||
+                            contains_ci(line, "Connection refused") || contains_ci(line, "ProxyError") || contains_ci(line, "ECONNRESET");
+        if (proxy && failed) through_proxy = true;
+    }
+    const bool unreachable = through_proxy || std::any_of(std::begin(network), std::end(network), [&](const char* sign) { return contains_ci(said, sign); });
+    if (unreachable) {
         Cause found;
         found.internet = true;
         found.title = kInternetTitle;

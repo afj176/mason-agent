@@ -1632,9 +1632,29 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
                 emit_({AgentEvent::Kind::Status, "Compacting the conversation", {}});
                 emit_({AgentEvent::Kind::ModelCallStarted, "compaction", {}});
                 const std::string compacting = begin_check("Compacting the conversation");
-                const bool compacted = compaction::compact(session, model_, 6, cancel);
-                end_check(&session, compacting, "Compacted the conversation", "completed");
-                if (compacted) {
+                // agent-loop.md §17: a failed compaction never ends the run. It is tried once more with a smaller
+                // summary; if that fails too, the newest steps that fit are kept and the run goes on.
+                bool compacted = false;
+                bool kept_newest = false;
+                try {
+                    compacted = compaction::compact(session, model_, 6, cancel);
+                } catch (const Cancelled&) {
+                    throw;
+                } catch (const std::exception&) {
+                    try {
+                        compacted = compaction::compact(session, model_, 6, cancel, true);
+                    } catch (const Cancelled&) {
+                        throw;
+                    } catch (const std::exception&) {
+                        kept_newest = compaction::keep_newest(session, window, 6);
+                    }
+                }
+                end_check(&session, compacting, kept_newest ? "Kept the newest steps" : "Compacted the conversation", "completed");
+                if (kept_newest) {
+                    note(session, "compaction", "Summarizing failed twice, so the oldest steps were archived and the newest kept.");
+                    store_.save(session);
+                    unchanged_reads.clear();
+                } else if (compacted) {
                     session.turns.back().compactions++;
                     note(session, "compaction", "The conversation was summarized to make room.");
                     store_.save(session);
@@ -1692,6 +1712,18 @@ void Agent::run_turn(Session& session, const std::string& request, const CancelT
             session.messages.push_back({"assistant", reply.text, reply.tool_calls, ""});
             if (reply.tool_calls.empty()) {
                 session.turns.back().answer = reply.text;
+                // agent-loop.md §17: a closing summary the output limit cut off keeps the work and the last complete
+                // answer, says it was cut short, and does not fail the run.
+                if (reply.finish_reason == "length") {
+                    Turn& turn = session.turns.back();
+                    if (trim(turn.answer).empty()) {
+                        for (auto it = turn.notes.rbegin(); it != turn.notes.rend(); ++it) {
+                            if (it->kind == "text" && !trim(it->text).empty()) { turn.answer = it->text; break; }
+                        }
+                    }
+                    turn.answer += std::string(trim(turn.answer).empty() ? "" : "\n\n") + kSummaryCutShort;
+                    note(session, "format", "The model's closing summary reached the output limit and was cut short.");
+                }
                 // A Stop hook may send the model back to work, with its reason (at most three times a request).
                 if (!hooks_.empty() && stop_blocks_ < 3) {
                     const hooks::Outcome stop = hooks::run(hooks_, "Stop", "", {{"stop_hook_active", stop_blocks_ > 0}, {"last_assistant_message", reply.text}}, workspace->root(), session.id);
