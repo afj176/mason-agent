@@ -52,6 +52,21 @@ static class HiddenPathChecks
                     var w = await Run(shell, write(file), workspace);
                     check(File.ReadAllText(file) == before, shell.Name + " cannot write " + label + ": " + Last(w));
                 }
+            // An outside folder that grants app containers and Authenticated Users Modify (a second drive's default for the
+            // latter): a restricting SID for Authenticated Users would make it writable from a fully restricted token.
+            var shared = Path.Combine(area, "shared-outside"); Directory.CreateDirectory(shared);
+            var sharedAcl = new DirectoryInfo(shared).GetAccessControl();
+            foreach (var sid in new[] { "S-1-15-2-1", "S-1-5-11" })
+                sharedAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            new DirectoryInfo(shared).SetAccessControl(sharedAcl);
+            var sharedFile = Path.Combine(shared, "shared.txt"); File.WriteAllText(sharedFile, "original");
+            foreach (var (shell, _, write) in shells)
+            {
+                var w = await Run(shell, write(sharedFile), workspace);
+                var created = Path.Combine(shared, "new-" + shell.Name.Replace(' ', '-') + ".txt");
+                var c = await Run(shell, write(created), workspace);
+                check(File.ReadAllText(sharedFile) == "original" && !File.Exists(created), shell.Name + " cannot write or create in an outside folder that grants app containers and Authenticated Users Modify: " + Last(w) + " | " + Last(c));
+            }
             // The allowed folder is writable, so the checks above are not passing for want of any write at all.
             var made = await Run(shells[0].Shell, shells[0].Write(allowedFile), workspace);
             check(File.Exists(allowedFile), "cmd writes inside a folder the project allowed: " + Last(made));

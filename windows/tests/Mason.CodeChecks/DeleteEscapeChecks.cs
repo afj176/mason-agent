@@ -21,7 +21,7 @@ public static class DeleteEscapeChecks
             var outside = Path.Combine(area, "outside-" + sid[^1]); Directory.CreateDirectory(outside);
             var acl = new DirectoryInfo(outside).GetAccessControl();
             acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-            // The user's own FullControl gives the parent's FILE_DELETE_CHILD, which neither the write-restricted SID nor the
+            // The user's own FullControl gives the parent's FILE_DELETE_CHILD, which a write-restricted token would not stop and the
             // low-integrity no-write-up label covers. A folder under the user profile has it; one where the user only has
             // Modify (as under this repository on another drive) does not, and there the hole never showed. Grant it here so
             // the check tests the hole wherever it runs.
@@ -86,13 +86,23 @@ public static class DeleteEscapeChecks
                         string output;
                         try { output = (await CodeCommand.Run(executable, arguments, workspace, default, workspace)).Output.Trim(); }
                         catch (UnauthorizedAccessException refused) { output = "refused before running: " + refused.Message; }
-                        bool fullyRestricted = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
                         string line = name + " cannot delete or rename in an outside folder that grants " + label + " full control" + (kernelOnly ? " (token alone, broker refusal off)" : "") + ": " + output;
+                        bool fullyRestricted = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
                         if (!kernelOnly || fullyRestricted) check(Intact(), line);
                         else Console.WriteLine((Intact() ? "PASS " : "GAP  ") + line.Split('\n')[0]);
                     }
                 }
                 finally { CodeRuntimeBroker.KernelOnlyForChecks = false; }
+            }
+            // Windows PowerShell 5.1: the broker sees its file opens too, so its own refusal holds beside the kernel's. A .NET
+            // delete (Remove-Item reads the drive root first) must reach the broker and be counted as refused there.
+            bool profileReady = !workspace.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "\\", StringComparison.OrdinalIgnoreCase) || CodeSandboxFolders.Applied;
+            if (CodeSandboxTools.WindowsPowerShellAutoAvailable && profileReady)
+            {
+                Reset();
+                int before = CodeRuntimeBroker.RefusedDeletes;
+                var seen = await CodeCommand.Run(CodeSandboxTools.WindowsPowerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "try { [IO.File]::Delete('" + file + "'); 'deleted' } catch { 'refused' }"], workspace, default, workspace);
+                check(Intact() && CodeRuntimeBroker.RefusedDeletes > before, "the broker itself refuses Windows PowerShell 5.1's delete open in an outside folder that grants " + label + " full control: " + seen.Output.Split('\n')[0].Trim() + $" ({CodeRuntimeBroker.RefusedDeletes - before} refused by the broker)");
             }
             // The refusal is outside only: the same programs still delete and rename inside the project.
             var inside = Path.Combine(workspace, "inside.txt"); File.WriteAllText(inside, "x");

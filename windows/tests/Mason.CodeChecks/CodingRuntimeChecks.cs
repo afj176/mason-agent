@@ -48,9 +48,12 @@ static class CodingRuntimeChecks
             try
             {
                 var pidFile=Path.Combine(workspace,"cancel-child.pid");var ready=System.Diagnostics.Stopwatch.StartNew();
-                while(!File.Exists(pidFile)&&!running.IsCompleted&&ready.Elapsed<TimeSpan.FromSeconds(45))await Task.Delay(25);
-                if(!File.Exists(pidFile))throw new Exception("Node cancellation fixture did not reach its live-child readiness witness.");
-                using var child=System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(pidFile)));
+                // The file appears before Node has written (and closed) it: wait for a whole process id.
+                int? Witness(){try{using var reader=new StreamReader(new FileStream(pidFile,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete));return int.TryParse(reader.ReadToEnd(),out var id)?id:null;}catch(IOException){return null;}}
+                int? pid=null;
+                while((pid=Witness())==null&&!running.IsCompleted&&ready.Elapsed<TimeSpan.FromSeconds(45))await Task.Delay(25);
+                if(pid==null)throw new Exception("Node cancellation fixture did not reach its live-child readiness witness.");
+                using var child=System.Diagnostics.Process.GetProcessById(pid.Value);
                 if(child.HasExited)throw new Exception("Node child exited before cancellation was requested.");
                 cancelled.Cancel();try{await running;}catch(OperationCanceledException){stopped=true;}
                 childGone=child.WaitForExit(3000);

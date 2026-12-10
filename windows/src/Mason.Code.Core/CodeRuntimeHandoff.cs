@@ -273,8 +273,11 @@ internal sealed partial class CodeRuntimeBroker
                 ulong attribute=BitConverter.ToUInt64(original,offset),size=BitConverter.ToUInt64(original,offset+8);if(!seen.Add(attribute))throw new InvalidDataException("Duplicate native creation attribute.");
                 // Closed set. Parent/token/debug-port/job/child-policy and
                 // explicit memory reservations are intentionally unsupported.
-                if(attribute is not (0x20005 or 0x10003 or 0x10004 or 6 or 0x20008 or 0x2000a or 0x2000b or 0x20010 or 0x2001b or 0x6001a))throw new InvalidDataException("Unadmitted native creation attribute "+attribute.ToString("x"));
+                if(attribute is not (0x20005 or 0x10003 or 0x10004 or 6 or 0x20008 or 0x20009 or 0x2000a or 0x2000b or 0x20010 or 0x2001b or 0x6001a))throw new InvalidDataException("Unadmitted native creation attribute "+attribute.ToString("x"));
                 if(size is 0 or >8192)throw new InvalidDataException("Native attribute size exceeded its bound.");
+                // PsAttributeErrorMode: the child's hard-error mode (SetErrorMode), one ULONG. .NET Framework passes it when it
+                // starts a child whose output it captures (Windows PowerShell 5.1). Passed through unchanged.
+                if(attribute==0x20009&&size!=4)throw new InvalidDataException("Invalid native error mode.");
                 // Windows supplies TRUE here even for an ordinary x64 image.
                 // Preserve its original scalar boolean. Actual OS, host and
                 // child image architecture are independently required x64.

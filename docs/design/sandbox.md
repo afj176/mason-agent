@@ -51,8 +51,9 @@ Commands get the user's environment minus secrets: any variable with a name part
 - Windows: one stable AppContainer identity per project, granted once and checked again only where files changed; links in the project are allowed and access is checked where they lead; a crash never leaves grants behind beyond that identity.
   - The AppContainer is a plain one, not a less-privileged (LPAC) one, so programs can create sockets. Its token carries no network capability, so what leaves still goes only through Mason's relay (§7).
   - The token is write-restricted: a write also needs a grant to the project's write SID, so writes land only where Mason granted it. Files only the user may read, such as SSH keys, have no entry for app containers and stay unreadable.
-  - Windows PowerShell 5.1 runs under a fully restricted token instead: every access, reads and deletes included, also needs a grant to the write SID, Mason's reader SID or one of Windows' broad groups (Everyone, Users, Authenticated Users, Interactive, RESTRICTED). Its .NET Framework runtime cannot start under the write-restricted token, and the kernel then also refuses its deletes outside the writable roots. MSYS programs (Git Bash, git's hooks and aliases) cannot start under that token, so it is not the default.
   - Deletes and renames outside the writable roots are refused by the runtime broker. A write-restricted token does not cover them: the parent folder's delete-child right is not a write right.
+  - Windows PowerShell 5.1 runs under a fully restricted token instead, which its .NET Framework runtime needs to start: every access also needs a grant to the write SID, Mason's reader SID or one of Everyone, Users and RESTRICTED (Windows' own folders grant Users read). The kernel then refuses its deletes outside the writable roots too. A restricting SID matches write grants as well, so Authenticated Users and Interactive are left out: a second drive grants Authenticated Users Modify by default. The fully restricted token is not used for every command for the same reason: it is only as tight as those groups' write grants. The broker sees its file opens like any other program's, so it refuses those deletes too. Its `Remove-Item` reads the drive root first: the one-time setup lets the sandbox read the attributes of every fixed drive's root (this folder only), as it does for the folders above the user profile.
+  - MSYS programs (Git Bash, git's hooks and aliases) make their shared object directory inside the sandbox's own object namespace: Mason's runtime layer redirects it there under either token.
 
 ## 7. Network
 
@@ -65,6 +66,11 @@ Every command has a timeout (default 120 s, the model may ask for longer up to 1
 ## 9. Speed
 
 Starting a sandboxed command costs well under 100 ms on every platform once the project's sandbox is set up. No per-command walk of the whole project.
+
+On Windows, Git Bash runs from a per-project copy of Git: MSYS keeps writable state in a shared section of `msys-2.0.dll`, and Windows keeps one image per file, so programs cannot be shared through hard links. The copies, and the runtimes copied before the one-time setup, are kept small and tidy:
+- They are stored compressed the way Windows compresses its own files (about half the size; programs load as before).
+- Each Mason process holds a lease on the copies it uses. Windows refuses to rename a folder with an open file, so another Mason build (the app beside the CLI) can neither take a copy over nor remove it while it is in use. A copy nobody holds is taken over by a newer build instead of copying Git again.
+- Once per process, copies nobody holds are removed when unused for 14 days, or when replaced by a newer copy and unused for a day.
 
 ## 10. Tests
 

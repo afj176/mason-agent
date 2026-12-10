@@ -128,8 +128,11 @@ public sealed class CodeNetworkProxy : IDisposable
         return stream.WriteAsync(Encoding.ASCII.GetBytes(text).Concat(body).ToArray(), ct).AsTask();
     }
 
+    int disposed;
+    /// <summary>Stops the proxy. Safe to call again: the command closes it early, before reading its log, and again on exit.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         lifetime.Cancel(); listener.Stop();
         try { accepting.GetAwaiter().GetResult(); Task[] tasks; lock (clients) tasks = clients.ToArray(); Task.WhenAll(tasks).Wait(TimeSpan.FromSeconds(5)); } catch (AggregateException) { }
         lifetime.Dispose(); slots.Dispose();

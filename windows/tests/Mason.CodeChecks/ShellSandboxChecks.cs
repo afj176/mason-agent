@@ -97,6 +97,14 @@ static class ShellSandboxChecks
         {
             check(ps5Result?.ExitCode == 0 && File.Exists(Path.Combine(ps5Project, "a.txt")), "Windows PowerShell 5.1 runs in Auto after the sandbox setup: " + Clip(ps5Result?.Output ?? ps5Refusal ?? ""));
             table.AppendLine($"  {"PowerShell 5.1",-18} runs in Auto (fully restricted token)");
+            // It captures other programs' output (anonymous pipes under its token) and deletes inside the project; its
+            // Remove-Item first reads the drive root, which the folders setup grants (a second drive's root included).
+            var capture = await CodeCommand.Run(ps5, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                "$o = cmd /d /c echo captured-cmd; 'o=' + $o; $y = python -c 'print(6*7)'; 'y=' + $y; cmd /d /c echo piped | ForEach-Object { 'p=' + $_ }; Set-Content b.txt x; Remove-Item b.txt; 'removed=' + (-not (Test-Path b.txt))"], ps5Project, default, ps5Project);
+            check(capture.Output.Contains("o=captured-cmd") && capture.Output.Contains("y=42") && capture.Output.Contains("p=piped"), "Windows PowerShell 5.1 captures another program's output and pipes it into a cmdlet: " + Clip(capture.Output));
+            var driveRoot = Path.GetPathRoot(Path.GetFullPath(ps5Project))!;
+            if (CodeSandboxFolders.Granted(driveRoot)) check(capture.Output.Contains("removed=True"), "Windows PowerShell 5.1 Remove-Item deletes a file inside the project on " + driveRoot + ": " + Clip(capture.Output));
+            else Console.WriteLine("NOTE Windows PowerShell 5.1 Remove-Item on " + driveRoot + " needs the sandbox setup to grant that drive's root (mason sandbox-setup): " + (capture.Output.Contains("removed=True") ? "it worked anyway" : "refused"));
         }
         else
         {

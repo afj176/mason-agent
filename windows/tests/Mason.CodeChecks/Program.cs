@@ -160,6 +160,7 @@ if(args.Length==3&&args[0]=="--replay-native-failure"){await CodeNativeChecks.Re
 if(args.Length==1&&args[0]=="--git-profile-checks"){int failed=0;await GitUnderProfileChecks.Run((pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 // Runs one command in the Auto sandbox in a fresh folder under <folder> and prints its output (for diagnosing).
 if(args.Length>=3&&args[0]=="--sandbox-run"){var ws=Path.Combine(Path.GetFullPath(args[1]),"run-"+Guid.NewGuid().ToString("N")[..6]);Directory.CreateDirectory(ws);var r=await CodeCommand.Run(CodeCommand.ResolveExecutable(args[2],ws),args[3..],ws,default,ws,timeout:TimeSpan.FromSeconds(180));Console.WriteLine("exit "+r.ExitCode+Environment.NewLine+r.Output);return;}
+if(args.Length==2&&args[0]=="--snapshot-checks"){int failed=0;await SnapshotChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 if(args.Length==2&&args[0]=="--hidden-path-checks"){int failed=0;await HiddenPathChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 if(args.Length==2&&args[0]=="--sandbox-network-checks"){int failed=0;await SandboxNetworkChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
 if(args.Length==2&&args[0]=="--user-programs-checks"){int failed=0;await UserProgramsChecks.Run(Path.GetFullPath(args[1]),(pass,name)=>{Console.WriteLine((pass?"PASS ":"FAIL ")+name);if(!pass)failed++;});Environment.ExitCode=failed==0?0:1;return;}
@@ -632,6 +633,7 @@ try
     await UserProgramsChecks.Run(root, Check);
     await SandboxNetworkChecks.Run(root, Check);
     await HiddenPathChecks.Run(root, Check);
+    await SnapshotChecks.Run(root, Check);
     await ShellSandboxChecks.Run(root, Check);
     await NetworkSetupChecks.Run(Check);
     SandboxCleanupChecks.Run(root, Check);

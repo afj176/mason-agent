@@ -12,7 +12,7 @@ if(args[0]=="status")
     var rules=CodeSandboxNetwork.Rules();
     Console.WriteLine("Network: "+CodeSandboxNetwork.State()+" ("+CodeSandboxFirewall.InstalledFilters(rules.Count)+" of "+rules.Count+" filters)");
     var missing=CodeSandboxFolders.Missing();
-    Console.WriteLine("Folders above the profile: "+(missing.Count==0?"Current ("+string.Join(", ",CodeSandboxFolders.Folders())+")":"Missing on "+string.Join(", ",missing)));
+    Console.WriteLine("Folders: "+(missing.Count==0?"Current ("+string.Join(", ",CodeSandboxFolders.Folders().Concat(CodeSandboxFolders.DriveRoots()))+")":"Missing on "+string.Join(", ",missing)));
     return;
 }
 using var identity=WindowsIdentity.GetCurrent();

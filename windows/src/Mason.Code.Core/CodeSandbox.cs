@@ -44,7 +44,10 @@ public sealed partial class CodeSandbox : IDisposable
     /// <summary>Everyone, Users, Authenticated Users, Interactive and RESTRICTED: the groups Windows grants read on its own
     /// folders, Program Files and HKCU. A folder that grants one of these delete as well as app containers full control
     /// still passes both checks; the broker's refusal (CodeRuntimeRefusals) stays as the second layer for that.</summary>
-    internal static readonly string[] BroadReaders=["S-1-1-0","S-1-5-32-545","S-1-5-11","S-1-5-4","S-1-5-12"];
+    /// <summary>The broad groups a fully restricted token keeps for reading Windows (System32, .NET, Program Files grant
+    /// Users read). Not Authenticated Users or Interactive: a second drive grants Authenticated Users Modify by default, and a
+    /// restricting SID matches write grants as well, so with it a folder that also grants app containers became writable.</summary>
+    internal static readonly string[] BroadReaders=["S-1-1-0","S-1-5-32-545","S-1-5-12"];
     readonly List<IntPtr> restrictingSids=[],ownedRestrictingSids=[];
     /// <summary>Whether this command's token is fully restricted (Windows PowerShell 5.1) rather than write-restricted.</summary>
     internal bool FullyRestricted { get; private set; }
@@ -109,14 +112,12 @@ public sealed partial class CodeSandbox : IDisposable
             finally { LocalFree(groups);LocalFree(capabilities); }
             if(!OpenProcessToken(GetCurrentProcess(),0x008b,out var currentToken))throw new Win32Exception();
 
-            // Every command: a write-restricted token, so writes need the project's write SID (docs/design/sandbox.md §6).
-            // Windows PowerShell 5.1: a fully restricted token instead, where every access, reads and deletes included, also
-            // needs one of these SIDs. Its .NET Framework runtime cannot start under a write-restricted token (its private
-            // namespace is refused), and deletes outside the project are then refused by the kernel as well. It is not the
-            // default because MSYS programs (Git Bash, git's hooks and aliases) cannot start under it: msys-2.0 is refused
-            // its shared object directory. Windows' broad read groups keep system and Program Files readable; Mason's own
-            // grants name the write SID or the reader SID (programs, runtime snapshots). App-package and capability SIDs
-            // cannot be restricting SIDs (CreateProcessAsUser fails with "The parameter is incorrect").
+            // Every command: a write-restricted token, so a write also needs the project's write SID (docs/design/sandbox.md
+            // §6); deletes outside the writable areas are refused by the runtime broker. Windows PowerShell 5.1: a fully
+            // restricted token, which its .NET runtime needs to start; the kernel then refuses its outside deletes as well.
+            // A fully restricted token is not used for every command: its broad SIDs match write grants too, so it is only as
+            // tight as those groups' write grants (BroadReaders). The write SID stays first in either token: the runtime
+            // compatibility layer takes the first restricting SID as it (CodeCompat.c).
             FullyRestricted=Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell,StringComparison.OrdinalIgnoreCase);
             restrictingSids.Add(WriteSid);
             if(FullyRestricted)foreach(var value in BroadReaders.Append(CodeSandboxPrograms.ReaderSid)){var id=new SecurityIdentifier(value);var b=new byte[id.BinaryLength];id.GetBinaryForm(b,0);var m=Marshal.AllocHGlobal(b.Length);Marshal.Copy(b,0,m,b.Length);ownedRestrictingSids.Add(m);restrictingSids.Add(m);}
@@ -455,6 +456,8 @@ public sealed partial class CodeSandbox : IDisposable
             {
                 if(!GetTokenInformationBuffer(token,11,data,required,out _))throw new Win32Exception();
                 VerifyExactSids(data,restrictingSids,"Sandbox restriction was not preserved; Auto was stopped before execution.");
+                // The runtime compatibility layer takes the first restricting SID as the write SID (CodeCompat.c current_context).
+                if(!EqualSid(Marshal.ReadIntPtr(data,8),WriteSid))throw new UnauthorizedAccessException("Sandbox restriction order was not preserved; Auto was stopped before execution.");
             }
             finally { Marshal.FreeHGlobal(data); }
             VerifyPermanentPolicy(token);

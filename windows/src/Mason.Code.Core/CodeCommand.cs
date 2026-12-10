@@ -57,10 +57,11 @@ public static class CodeCommand
         cancellation.ThrowIfCancellationRequested();
         using var sandbox = sandboxWorkspace == null ? null : new CodeSandbox(sandboxWorkspace,executable,cancellation);
         cancellation.ThrowIfCancellationRequested();
+        bool windowsPowerShell = Path.GetFullPath(executable).Equals(CodeSandboxTools.WindowsPowerShell, StringComparison.OrdinalIgnoreCase);
         if (sandbox != null) executable = sandbox.Executable;
         // Windows PowerShell 5.1 defaults to a single-threaded COM apartment, whose waits go through COM and fail under the
         // fully restricted token (E_FAIL in the pipeline thread); the multithreaded apartment waits on the kernel directly.
-        if (sandbox is { FullyRestricted: true } && !arguments.Any(a => a.Equals("-MTA", StringComparison.OrdinalIgnoreCase) || a.Equals("-STA", StringComparison.OrdinalIgnoreCase)))
+        if (sandbox is { FullyRestricted: true } && windowsPowerShell && !arguments.Any(a => a.Equals("-MTA", StringComparison.OrdinalIgnoreCase) || a.Equals("-STA", StringComparison.OrdinalIgnoreCase)))
             arguments = ["-MTA", .. arguments];
         if(sandbox?.Handoff is {} launch&&executable.Equals(launch.LogicalShell,StringComparison.OrdinalIgnoreCase))
         {

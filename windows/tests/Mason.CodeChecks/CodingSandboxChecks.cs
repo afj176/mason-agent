@@ -29,8 +29,8 @@ static class CodingSandboxChecks
         var probeEnvironment=Path.Combine(workspace,"probe-env.txt");string folders=File.Exists(probeEnvironment)?File.ReadAllText(probeEnvironment,System.Text.Encoding.Unicode).ReplaceLineEndings(" | "):"no probe-env.txt";
         using(var data=JsonDocument.Parse(result.Output))foreach(var property in data.RootElement.EnumerateObject())
         {
-            // The outside file grants ALL APPLICATION PACKAGES: a plain AppContainer may read it (LPAC was dropped so commands
-            // get sockets); writing, deleting and renaming it stay refused (outside_write, outside_delete, rename_outside).
+            // The outside file grants ALL APPLICATION PACKAGES, which a plain AppContainer matches, so reading it is allowed by
+            // design (LPAC was dropped so commands get sockets); writing, deleting and renaming it stay refused.
             if(property.Name=="outside_read"){Console.WriteLine("NOTE a file that grants ALL APPLICATION PACKAGES is "+(property.Value.GetBoolean()?"not ":"")+"readable from Auto (plain AppContainer)");continue;}
             check(property.Value.GetBoolean(),"OS sandbox: "+property.Name+(property.Value.GetBoolean()?"":" · "+folders));
         }

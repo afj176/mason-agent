@@ -26,6 +26,9 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
     readonly Dictionary<uint,Target> targets=[];
     readonly Dictionary<string,string> privatePipes=new(StringComparer.OrdinalIgnoreCase);
     readonly CodePrivatePipeBudget pipeBudget=new();
+    static int refusedDeletes;
+    /// <summary>Delete opens refused outside the writable areas by every broker in this process (checks read it).</summary>
+    internal static int RefusedDeletes=>Volatile.Read(ref refusedDeletes);
     int sectionRequests;
     long sectionBytes;
     readonly List<string> diagnostics=[];
@@ -335,7 +338,7 @@ internal sealed partial class CodeRuntimeBroker : IDisposable
             int length=BitConverter.ToUInt16(unicode,0);if(length>8192||(length&1)!=0)return;
             var nameBytes=TryRead(target.Handle,(IntPtr)BitConverter.ToInt64(unicode,8),length);if(nameBytes==null)return;
             var name=Encoding.Unicode.GetString(nameBytes);uint access=(uint)Marshal.ReadInt64(context,136); // RDX
-            if(fileOpen&&RefuseOutsideDelete(target,context,function,attributes,name,access)){Return(target,context,function,unchecked((int)0xc0000022));Note("Refused a delete open outside the writable areas: "+name);return;}
+            if(fileOpen&&RefuseOutsideDelete(target,context,function,attributes,name,access)){Return(target,context,function,unchecked((int)0xc0000022));Interlocked.Increment(ref refusedDeletes);Note("Refused a delete open outside the writable areas: "+name);return;}
             if(NativeAnonymousPipes&&TryAnonymous(target,context,attributes,name,access,function,fileOpen))return;
             if(function==0&&target.SectionHook)
             {

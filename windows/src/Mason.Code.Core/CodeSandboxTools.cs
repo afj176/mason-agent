@@ -8,7 +8,7 @@ namespace Mason.Code;
 
 /// <summary>Read-only, broker-owned installed-runtime snapshots. Auto never inherits the host PATH/startup files.</summary>
 [SupportedOSPlatform("windows")]
-public static class CodeSandboxTools
+public static partial class CodeSandboxTools
 {
     public static bool PowerShellAutoAvailable=>CodePowerShellLogging.AutoAllowed;
     /// <summary>Windows PowerShell, part of Windows like cmd.exe: it runs from System32 without a runtime snapshot.</summary>
@@ -105,6 +105,10 @@ public static class CodeSandboxTools
                 // under this folder, and Python inside the sandbox fails to start once its folder nears the 260-character
                 // limit, so a long data folder plus the whole 64-character key was enough to break it.
                 var target=Path.Combine(CacheRoot,kind+"-"+key[..16]);
+                // Another Mason build (the app beside the CLI, or one mid-upgrade) may take a snapshot over or prune it, but
+                // only while no process holds its lease (Lease): one that went away before this process leased it is made again.
+                for(int attempt=0;;attempt++)
+                {
                 if(!Directory.Exists(target))
                 {
                     Directory.CreateDirectory(CacheRoot);var stage=target+".staging-"+Guid.NewGuid().ToString("N");
@@ -142,10 +146,10 @@ public static class CodeSandboxTools
                         {
                             cancellation.ThrowIfCancellationRequested();var runtimeRelative=Path.GetRelativePath(source,file);var copied=Path.Combine(stage,runtimeRelative);
                             CodeRuntimeImage.Prepared? prepared;
-                            try{prepared=CodeRuntimeImage.PrepareMsysDependency(File.ReadAllBytes(copied));}
+                            try{prepared=CodeRuntimeImage.PrepareMsysDependency(Scanned(()=>File.ReadAllBytes(copied)));}
                             catch(InvalidDataException error){throw new InvalidDataException("Unsupported installed runtime image: "+runtimeRelative,error);}
                             if(prepared==null)continue;
-                            if(prepared.AslrOptIn)File.WriteAllBytes(copied,prepared.Image);
+                            if(prepared.AslrOptIn)Scanned(()=>{File.WriteAllBytes(copied,prepared.Image);return 0;});
                             dependentImages.Add(new{path=runtimeRelative,preparation=prepared});
                         }
                         Directory.CreateDirectory(Path.Combine(stage,"etc"));File.WriteAllText(Path.Combine(stage,"etc","fstab"),"none / cygdrive binary,posix=0,noacl,user 0 0\nnone /tmp usertemp binary,posix=0,noacl 0 0\n");
@@ -155,16 +159,17 @@ public static class CodeSandboxTools
                         File.WriteAllText(Path.Combine(stage,"etc","group"),$"None:{prefix}-513:197121:\nUsers:S-1-5-32-545:545:\n");
                     }
                     File.WriteAllText(Path.Combine(stage,"snapshot.json"),JsonSerializer.Serialize(new{source,kind,key,workspaceBinding,inventory,files=files.Length,msysAslr=transformation,msysImports=imports,dependentImages}));
+                    CodeSnapshotCompression.Compress(stage,cancellation);
                     // Slow inventory/copy/validation touches only this host's private
                     // staging folder. Serialize the atomic publication, not that work:
                     // another profile must still be able to update/clean its ACLs.
                     using(var coordination=CodeHostCoordination.Acquire(cancellation))
                     {
                         // A scanner may still hold a just-copied program open: the rename is retried briefly before it fails.
-                        for(int attempt=0;!Directory.Exists(target);attempt++)
+                        for(int publish=0;!Directory.Exists(target);publish++)
                         {
                             try{Directory.Move(stage,target);}
-                            catch(Exception e)when(e is IOException or UnauthorizedAccessException&&attempt<20&&!Directory.Exists(target)){Thread.Sleep(250);}
+                            catch(Exception e)when(e is IOException or UnauthorizedAccessException&&publish<20&&!Directory.Exists(target)){Thread.Sleep(250);}
                         }
                     }
                     // A peer may have published the same validated cache first.
@@ -178,6 +183,9 @@ public static class CodeSandboxTools
                         throw;
                     }
                 }
+                if(Lease(target))break;
+                if(attempt>=2)throw new IOException("The Auto runtime snapshot kept being moved away while it was prepared: "+kind);
+                }
                 if(!File.Exists(Path.Combine(target,relative)))throw new IOException("Incomplete Auto runtime snapshot: "+kind);
                 roots.Add(target);
                 if(kind=="git"){paths.Add(Path.Combine(target,"usr","bin"));paths.Add(Path.Combine(target,"ucrt64","bin"));paths.Add(Path.Combine(target,"mingw64","bin"));}
@@ -189,7 +197,124 @@ public static class CodeSandboxTools
                 if(kind=="git"&&HandoffCandidate)handoff=CodeHandoffPlan.Load(target,Path.Combine(target,relative));
             }
         }
+        PruneOnce();
         return new(selected,roots.ToArray(),paths.Where(Directory.Exists).ToArray()){Handoff=handoff};
+    }
+    const string LeaseName=".in-use";
+    static readonly Dictionary<string,(FileStream Lease,DateTime Touched)> leases=new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Holds a snapshot for the rest of this process: an open handle to its lease file. Windows refuses to rename
+    /// a folder while a file in it is open, so no other Mason process can take the snapshot over (TakeOverGitSnapshot) or
+    /// prune it (Prune) while this one may still run commands from it. The lease file's time records the last use (at
+    /// most hourly). Only this user can open it, so a sandboxed command cannot hold it to block another project. False when
+    /// the snapshot went away before it was leased. Called under the gate.</summary>
+    static bool Lease(string target)
+    {
+        var path=Path.Combine(target,LeaseName);
+        if(leases.TryGetValue(target,out var held))
+        {
+            if(DateTime.UtcNow-held.Touched>TimeSpan.FromHours(1)){try{File.SetLastWriteTimeUtc(held.Lease.SafeFileHandle,DateTime.UtcNow);}catch(IOException){}leases[target]=(held.Lease,DateTime.UtcNow);}
+            return true;
+        }
+        try
+        {
+            var security=new System.Security.AccessControl.FileSecurity();security.SetAccessRuleProtection(true,false);
+            using(var user=System.Security.Principal.WindowsIdentity.GetCurrent())security.AddAccessRule(new(user.User!,System.Security.AccessControl.FileSystemRights.FullControl,System.Security.AccessControl.AccessControlType.Allow));
+            var lease=new FileInfo(path).Create(FileMode.OpenOrCreate,System.Security.AccessControl.FileSystemRights.Read|System.Security.AccessControl.FileSystemRights.Write|System.Security.AccessControl.FileSystemRights.Synchronize,FileShare.ReadWrite,1,FileOptions.None,security);
+            try{File.SetLastWriteTimeUtc(lease.SafeFileHandle,DateTime.UtcNow);}catch(IOException){}
+            leases[target]=(lease,DateTime.UtcNow);
+            return true;
+        }
+        catch(Exception error) when(error is DirectoryNotFoundException or FileNotFoundException){return false;}
+    }
+    /// <summary>Checks only: lets go of this process's leases, as if it had exited.</summary>
+    internal static void ReleaseLeasesForChecks(){lock(gate){foreach(var held in leases.Values)held.Lease.Dispose();leases.Clear();}}
+    static int pruned;
+    /// <summary>Once per process, in the background, after this process leased what it uses.</summary>
+    static void PruneOnce()
+    {
+        if(Interlocked.Exchange(ref pruned,1)!=0||Environment.GetEnvironmentVariable("MASON_SANDBOX_CLEANUP")=="0")return;
+        _=Task.Run(()=>{try{Prune(TimeSpan.FromDays(14),TimeSpan.FromDays(1));}catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException){}});
+    }
+    [System.Text.RegularExpressions.GeneratedRegex("^(python|node|git|dotnet|pwsh)-[0-9a-f]{16,64}$")] private static partial System.Text.RegularExpressions.Regex SnapshotName();
+    /// <summary>Removes runtime snapshots nobody uses: one not used for <paramref name="unused"/>, and one replaced by a
+    /// newer snapshot of the same runtime (and, for Git, the same project) and not used for <paramref name="replaced"/>.
+    /// Also stages a preparation left behind a day ago, and what an earlier prune could not finish. A snapshot is first
+    /// renamed out of the way, which Windows refuses while any file in it is open (a lease, a running program), so one in
+    /// use is never removed; a process that finds its snapshot gone makes it again. Returns the snapshots removed.</summary>
+    internal static IReadOnlyList<string> Prune(TimeSpan unused,TimeSpan replaced)
+    {
+        var root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(CacheRoot));var removed=new List<string>();
+        if(!Directory.Exists(root))return removed;
+        var snapshots=new List<(string Path,string Group,DateTime Used)>();
+        foreach(var folder in Directory.EnumerateDirectories(root))
+        {
+            var name=Path.GetFileName(folder);
+            if((File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)continue;
+            if(name.StartsWith("retired-",StringComparison.Ordinal)){RemoveTree(folder);continue;}
+            if(name.Contains(".staging-",StringComparison.Ordinal)){if(DateTime.UtcNow-Directory.GetLastWriteTimeUtc(folder)>TimeSpan.FromDays(1))Retire(folder);continue;}
+            if(!SnapshotName().IsMatch(name))continue;
+            lock(gate)if(leases.ContainsKey(folder))continue;
+            string group=name[..name.IndexOf('-')];DateTime used=Directory.GetLastWriteTimeUtc(folder);
+            try
+            {
+                var record=Path.Combine(folder,"snapshot.json");
+                using var document=JsonDocument.Parse(File.ReadAllText(record));var r=document.RootElement;
+                group=r.GetProperty("kind").GetString()+"|"+r.GetProperty("source").GetString()+"|"+(r.TryGetProperty("workspaceBinding",out var binding)?binding.ToString():"");
+                used=File.GetLastWriteTimeUtc(record);
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException){}
+            var lease=Path.Combine(folder,LeaseName);
+            if(File.Exists(lease)){var touched=File.GetLastWriteTimeUtc(lease);if(touched>used)used=touched;}
+            snapshots.Add((folder,group,used));
+        }
+        foreach(var group in snapshots.GroupBy(s=>s.Group,StringComparer.OrdinalIgnoreCase))
+        {
+            var newest=group.Max(s=>s.Used);
+            foreach(var snapshot in group)
+            {
+                var idle=DateTime.UtcNow-snapshot.Used;
+                if((idle>unused||snapshot.Used<newest&&idle>replaced)&&Retire(snapshot.Path))removed.Add(snapshot.Path);
+            }
+        }
+        return removed;
+    }
+    /// <summary>Renames a folder directly under the snapshot cache out of the way, then deletes it. False when it is in use.</summary>
+    static bool Retire(string folder)
+    {
+        var root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(CacheRoot));var full=Path.GetFullPath(folder);
+        if(!string.Equals(Path.GetDirectoryName(full),root,StringComparison.OrdinalIgnoreCase))return false;
+        var retired=Path.Combine(root,"retired-"+Guid.NewGuid().ToString("N"));
+        try{Directory.Move(full,retired);}catch(Exception error) when(error is IOException or UnauthorizedAccessException){return false;}
+        RemoveTree(retired);
+        return true;
+    }
+    /// <summary>Deletes a retired folder under the snapshot cache: read-only copies included, links removed, never followed.
+    /// What a scanner still holds is left for the next prune.</summary>
+    static void RemoveTree(string folder)
+    {
+        var root=Path.TrimEndingDirectorySeparator(Path.GetFullPath(CacheRoot));
+        if(!Path.GetFullPath(folder).StartsWith(root+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))return;
+        try
+        {
+            foreach(var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+            {
+                if((entry.Attributes&FileAttributes.ReadOnly)!=0)entry.Attributes&=~FileAttributes.ReadOnly;
+                if(entry is DirectoryInfo directory&&(directory.Attributes&FileAttributes.ReparsePoint)==0)RemoveTree(directory.FullName);
+                else entry.Delete();
+            }
+            Directory.Delete(folder);
+        }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException){}
+    }
+    /// <summary>A malware scanner reads every file just copied into a snapshot and may hold it for a moment: a sharing
+    /// violation is retried for up to 5 seconds before it fails the preparation.</summary>
+    static T Scanned<T>(Func<T> action)
+    {
+        for(int attempt=0;;attempt++)
+        {
+            try{return action();}
+            catch(IOException e)when(attempt<20&&(e.HResult&0xFFFF) is 32 or 33){Thread.Sleep(250);}
+        }
     }
     const string MsysImage=@"usr\bin\msys-2.0.dll";
     /// <summary>Moves this project's snapshot of the same Git install, made by another Mason build, to the stage, and

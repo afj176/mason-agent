@@ -339,19 +339,25 @@ public static class CodeChangeDecisions
     /// changed and the user has not undone, in Mason's versions, so edits the user made meanwhile stay out of it. The commit
     /// is made with a private index holding HEAD plus those files, and with the user's own Git settings (signing included).
     /// Returns a plain sentence, or null when there was nothing to commit.</summary>
-    public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct)
+    public static async Task<string?> CommitRun(CodeSession session, CodeTurn request, CancellationToken ct, string? settingsRoot = null, IReadOnlyDictionary<string, (string? From, string? To)>? commandFiles = null)
     {
         var scope = new CodeWorkspace(session.Workspace);
-        var paths = request.Edits.Select(e => e.Path).Concat(session.Changes.Where(c => !c.Restored).Select(c => c.Path))
+        var edited = request.Edits.Select(e => e.Path)
             .Distinct(StringComparer.OrdinalIgnoreCase).Where(p => session.Changes.Any(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
+        // Files the run's commands changed (agent-loop.md §10), in the version the last command left, beyond the files Mason's
+        // own tools edited. A file the user edited meanwhile, outside any command, is not among them.
+        var byCommands = settingsRoot == null || commandFiles == null ? [] : commandFiles
+            .Where(f => f.Value.From != f.Value.To && !edited.Contains(f.Key, StringComparer.OrdinalIgnoreCase))
+            .Select(f => new SnapshotChange(f.Key, f.Value.From, f.Value.To, false)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
+        var paths = edited.Concat(byCommands.Select(d => d.Path)).ToArray();
         if (paths.Length == 0) return null;
         try { await CodeExperiment.Git(scope, ["rev-parse", "--is-inside-work-tree"], ct); }
         catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return "Not committed: this project isn't a Git repository."; }
-        var latest = paths.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
+        var latest = edited.Select(p => session.Changes.Last(c => !c.Restored && c.Path.Equals(p, StringComparison.OrdinalIgnoreCase))).ToArray();
         int requestAt = session.Turns.IndexOf(request);
         var answer = session.Turns.Skip(requestAt + 1).LastOrDefault(t => t.Role == "assistant" && t.Text.Trim().Length > 0)?.Text ?? "";
         var added = latest.Where(c => session.Changes.First(f => f.Path.Equals(c.Path, StringComparison.OrdinalIgnoreCase) && !f.Restored).Before == null).Select(c => c.Path).ToArray();
-        string message = CommitMessage(answer, latest.Select(c => c.Path).ToArray(), added);
+        string message = CommitMessage(answer, paths, added.Concat(byCommands.Where(d => d.From == null).Select(d => d.Path)).ToArray());
         bool hasHead;
         try { await CodeExperiment.Git(scope, ["rev-parse", "--verify", "--quiet", "HEAD"], ct, snapshotIdentity: false); hasHead = true; }
         catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException) { hasHead = false; }
@@ -370,13 +376,31 @@ public static class CodeChangeDecisions
                 var blob = (await CodeExperiment.Git(scope, ["hash-object", "-w", "--stdin", "--path=" + change.Path], ct, change.After, snapshotIdentity: false)).Trim();
                 await CodeExperiment.Git(scope, ["update-index", "--add", "--cacheinfo", "100644," + blob + "," + change.Path], ct, index: index, snapshotIdentity: false);
             }
+            foreach (var change in byCommands)
+            {
+                if (change.To == null) { await CodeExperiment.Git(scope, ["rm", "--cached", "--quiet", "--ignore-unmatch", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
+                var full = scope.Resolve(change.Path);
+                bool same;
+                try { same = File.Exists(full) && CodeProtocol.Hash(File.ReadAllBytes(full)) == change.To; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { same = false; }
+                if (same) { await CodeExperiment.Git(scope, ["add", "--", change.Path], ct, index: index, snapshotIdentity: false); continue; }
+                // Changed again since the run ended: the run's version is committed, the newer one stays in the work tree.
+                var copy = Path.Combine(Path.GetTempPath(), "mason-commit-" + Guid.NewGuid().ToString("N"));
+                try
+                {
+                    File.WriteAllBytes(copy, CodeSnapshots.Content(settingsRoot!, session.Workspace, change.To));
+                    var blob = (await CodeExperiment.Git(scope, ["hash-object", "-w", "--path=" + change.Path, "--", copy], ct, snapshotIdentity: false)).Trim();
+                    await CodeExperiment.Git(scope, ["update-index", "--add", "--cacheinfo", "100644," + blob + "," + change.Path], ct, index: index, snapshotIdentity: false);
+                }
+                finally { if (File.Exists(copy)) File.Delete(copy); }
+            }
             if (hasHead && (await CodeExperiment.Git(scope, ["diff", "--cached", "--name-only", "HEAD"], ct, index: index, snapshotIdentity: false)).Trim().Length == 0)
                 return "Nothing to commit: the files already match the last commit.";
             await CodeExperiment.Git(scope, ["commit", "--quiet", "-m", message], ct, index: index, snapshotIdentity: false);
         }
         finally { foreach (var file in new[] { index, index + ".lock" }) if (File.Exists(file)) File.Delete(file); }
         // The real index follows the new commit for these files only; anything else the user staged stays staged.
-        await CodeExperiment.Git(scope, ["reset", "--quiet", "--", .. latest.Select(c => c.Path)], ct, snapshotIdentity: false);
+        await CodeExperiment.Git(scope, ["reset", "--quiet", "--", .. paths], ct, snapshotIdentity: false);
         foreach (var change in session.Changes.Where(c => !c.Restored && c.Decision == null)) change.Decision = Kept;
         return paths.Length == 1 ? "Committed 1 file." : $"Committed {paths.Length} files.";
     }

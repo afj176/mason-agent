@@ -10,6 +10,8 @@ namespace Mason.Code;
 /// but the folders above the user profile (C:\Users and C:\) belong to the system: an app container cannot read them,
 /// and only an administrator can let it. The one-time setup adds one entry to each of those folders for Mason's folder
 /// capability: read attributes, traverse and synchronize, this folder only. It lists nothing and opens nothing below.
+/// The roots of the other fixed drives get the same entry: a project on D: is walked from D:\ just the same, and an app
+/// container cannot read a second drive's root (Windows PowerShell 5.1's Remove-Item reads it before every delete).
 /// Every sandboxed command carries the capability once the entries are there. The same setup lets Mason's programs
 /// capability read the PATH program folders an app container cannot read and the user cannot change (Program Files
 /// installs such as Node, C:\Python314, Chocolatey), so the user's own programs run in place (§1a). The folders' own ACLs are the record:
@@ -35,6 +37,20 @@ public static class CodeSandboxFolders
         return folders;
     }
 
+    /// <summary>The roots of the fixed drives other than the profile's (C:\ is already among Folders). A drive added later
+    /// makes the setup outdated, so it is offered again.</summary>
+    public static IReadOnlyList<string> DriveRoots()
+    {
+        var above = Folders();
+        try
+        {
+            return DriveInfo.GetDrives().Where(drive => drive.DriveType == DriveType.Fixed && drive.IsReady).Select(drive => drive.RootDirectory.FullName)
+                .Where(root => !above.Contains(root, StringComparer.OrdinalIgnoreCase)).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return []; }
+    }
+    static IEnumerable<string> Targets() => Folders().Concat(DriveRoots());
+
     /// <summary>Whether a folder already lets the capability read its attributes (an explicit, this-folder entry).</summary>
     public static bool Granted(string folder, string? sid = null)
     {
@@ -47,14 +63,15 @@ public static class CodeSandboxFolders
         catch (Exception error) when (error is UnauthorizedAccessException or IOException) { return false; }
     }
 
-    /// <summary>The folders still missing an entry: those above the profile, then PATH program folders app containers
-    /// cannot read (CodeSandboxPrograms). Empty when the setup is current; a newly installed toolchain makes it outdated.</summary>
-    public static IReadOnlyList<string> Missing() => Folders().Where(folder => !Granted(folder)).Concat(CodeSandboxPrograms.Unreadable()).ToArray();
+    /// <summary>The folders still missing an entry: those above the profile and the other drives' roots, then PATH program
+    /// folders app containers cannot read (CodeSandboxPrograms). Empty when the setup is current; a newly installed
+    /// toolchain or drive makes it outdated.</summary>
+    public static IReadOnlyList<string> Missing() => Targets().Where(folder => !Granted(folder)).Concat(CodeSandboxPrograms.Unreadable()).ToArray();
 
-    /// <summary>Whether the folders above the profile carry the entry, so commands may hold the capability (checked at
-    /// most once a minute).</summary>
     /// <summary>Checks only: carry the capability whether or not the entries are there (proves the token takes it).</summary>
     internal static bool ForceCapability;
+    /// <summary>Whether the folders above the profile carry the entry, so commands may hold the capability (checked at
+    /// most once a minute). The drive roots are not required for it: without theirs, only that drive's root stays unreadable.</summary>
     public static bool Applied
     {
         get
@@ -75,7 +92,7 @@ public static class CodeSandboxFolders
     {
         var changed = new List<string>(); var capability = new SecurityIdentifier(CapabilitySid);
         foreach (var folder in CodeSandboxPrograms.Unreadable()) if (CodeSandboxPrograms.Grant(folder)) changed.Add(folder);
-        foreach (var folder in Folders().Where(folder => !Granted(folder)))
+        foreach (var folder in Targets().Where(folder => !Granted(folder)))
         {
             var info = new DirectoryInfo(folder); var acl = info.GetAccessControl(AccessControlSections.Access);
             acl.AddAccessRule(new FileSystemAccessRule(capability, Rights, InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
@@ -92,7 +109,7 @@ public static class CodeSandboxFolders
     {
         var changed = new List<string>(); var capability = new SecurityIdentifier(CapabilitySid);
         changed.AddRange(CodeSandboxPrograms.Revoke());
-        foreach (var folder in Folders())
+        foreach (var folder in Targets())
         {
             var info = new DirectoryInfo(folder); var acl = info.GetAccessControl(AccessControlSections.Access);
             if (acl.GetAccessRules(true, false, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>().Any(rule => rule.IdentityReference.Equals(capability)))

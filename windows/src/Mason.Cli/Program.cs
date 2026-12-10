@@ -145,13 +145,13 @@ try{
     return session.State=="Completed"&&follows?0:2;
 }catch(Exception e){Event("error",new{message=e.Message});return 1;}
 
-// The one-time administrator setup (network rules and the folders above the user profile), the same helper the app runs.
+// The one-time administrator setup (network rules, the folders above the user profile and the drive roots), the same helper the app runs.
 static async Task<int> SandboxSetup(bool statusOnly)
 {
     var helper=Path.Combine(AppContext.BaseDirectory,"sandbox-setup","Mason.SandboxSetup.exe");
     var folders=Mason.Code.CodeSandboxFolders.Missing();var network=Mason.Code.CodeSandboxNetwork.State();
     Console.WriteLine("Network: "+network+(network==Mason.Code.CodeSandboxNetwork.SetupState.Current?"":" (only Node, Python and .NET reach the internet)"));
-    Console.WriteLine("Folders: "+(folders.Count==0?"Current":"Missing on "+string.Join(", ",folders)+" (Git in projects under your user folder, and programs installed there, cannot run in Auto)"));
+    Console.WriteLine("Folders: "+(folders.Count==0?"Current":"Missing on "+string.Join(", ",folders)+" (Auto cannot read these: Git fails in projects under them, their programs cannot run, and Windows PowerShell cannot delete files on that drive)"));
     bool powerShell=Mason.Code.CodePowerShellLogging.Provisioned;
     Console.WriteLine("Windows PowerShell: "+(powerShell?"Current":"Not set up (Windows PowerShell 5.1 cannot start in Auto)"));
     if(statusOnly)return 0;

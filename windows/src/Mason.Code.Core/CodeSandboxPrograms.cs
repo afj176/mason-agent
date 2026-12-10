@@ -34,8 +34,9 @@ public static partial class CodeSandboxPrograms
         var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(name));
         return $"S-1-5-21-{BitConverter.ToUInt32(hash, 0)}-{BitConverter.ToUInt32(hash, 4)}-{BitConverter.ToUInt32(hash, 8)}-{BitConverter.ToUInt32(hash, 12)}";
     }
-    /// <summary>Everyone, Users, Authenticated Users, Interactive, RESTRICTED: what the restricted check already accepts.</summary>
-    static readonly string[] BroadReaders = ["S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-4", "S-1-5-12"];
+    /// <summary>Everyone, Users, RESTRICTED: what the restricted check already accepts (the same groups as
+    /// CodeSandbox.BroadReaders; this file is also compiled into the setup program, without it).</summary>
+    static readonly string[] BroadReaders = ["S-1-1-0", "S-1-5-32-545", "S-1-5-12"];
     static void AddRead(DirectorySecurity acl)
     {
         acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(CapabilitySid), Read, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));

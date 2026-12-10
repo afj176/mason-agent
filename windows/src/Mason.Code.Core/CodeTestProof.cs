@@ -98,10 +98,10 @@ public static class CodeTestProof
         var start = CodeSnapshots.Read(c.SettingsRoot, c.Root, c.StartSnapshot);
         if (start == null) return null;
         var after = CodeSnapshots.Capture(c.SettingsRoot, c.Root, ct);
-        var startFiles = start.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var afterFiles = after.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
-        var changed = startFiles.Keys.Union(afterFiles.Keys, StringComparer.OrdinalIgnoreCase)
-            .Where(p => startFiles.GetValueOrDefault(p) != afterFiles.GetValueOrDefault(p)).Order(StringComparer.OrdinalIgnoreCase).ToList();
+        // A Git snapshot lists only files that differ from HEAD (agent-loop.md §9); Diff accounts for that.
+        var diff = CodeSnapshots.Diff(start, after).ToDictionary(d => d.Path, StringComparer.OrdinalIgnoreCase);
+        var afterFiles = after.Files.ToDictionary(f => f.Path, f => f.Missing ? null : f.Hash, StringComparer.OrdinalIgnoreCase);
+        var changed = diff.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
         if (changed.Count == 0) return null;
         var suites = CodeTestFrameworks.Detect(c.Root, changed, c.HasWorkflow);
         if (suites.Count == 0) return null;
@@ -138,7 +138,6 @@ public static class CodeTestProof
                     catch (Exception e) when (e is InvalidDataException or IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { made = false; }
                     if (made)
                     {
-                        var original = start.Files.ToDictionary(f => f.Path, f => f.Hash, StringComparer.OrdinalIgnoreCase);
                         void Put(string path, byte[]? data)
                         {
                             var full = Path.GetFullPath(Path.Combine(tree, path));
@@ -150,10 +149,10 @@ public static class CodeTestProof
                         // they are now and were at the start), then the start version of each source file the request changed.
                         var dirty = (await CodeGit.FullStatus(c.Root, ct)).Files.Select(f => f.Path).Where(p => !changed.Contains(p, StringComparer.OrdinalIgnoreCase));
                         foreach (var path in dirty)
-                            if (afterFiles.TryGetValue(path, out var now)) Put(path, CodeSnapshots.Content(c.SettingsRoot, c.Root, now));
-                        foreach (var path in sourceFiles) Put(path, original.TryGetValue(path, out var hash) ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
+                            if (afterFiles.TryGetValue(path, out var now)) Put(path, now == null ? null : CodeSnapshots.Content(c.SettingsRoot, c.Root, now));
+                        foreach (var path in sourceFiles) Put(path, diff[path].From is { } hash ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
                         // The current tests, so a new test runs against the old code.
-                        foreach (var path in testFiles) Put(path, afterFiles.TryGetValue(path, out var hash) ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
+                        foreach (var path in testFiles) Put(path, diff[path].To is { } hash ? CodeSnapshots.Content(c.SettingsRoot, c.Root, hash) : null);
                         comparedBefore = true;
                         foreach (var suite in suites.Where(s => afterRuns[s].Usable))
                         {
@@ -207,7 +206,7 @@ public static class CodeTestProof
             foreach (var suite in suites)
             {
                 var (tests, still, uncompared) = Judge(suite, afterRuns[suite], beforeRuns.GetValueOrDefault(suite), confirmRuns.GetValueOrDefault(suite),
-                    testFiles, sourceFiles, c.Root, id => records.IsFlaky(suite.Framework.Key, id), t => IsNew(c, suite, start, testFiles, t));
+                    testFiles, sourceFiles, c.Root, id => records.IsFlaky(suite.Framework.Key, id), t => IsNew(c, suite, diff, testFiles, t));
                 result.Tests.AddRange(tests);
                 var before = beforeRuns.GetValueOrDefault(suite);
                 result.Suites.Add(new(suite.Framework.Key, suite.Framework.Name, suite.Relative, Command(suite, "{report}", "{reportDir}"), suite.Framework.Reader)
@@ -306,14 +305,13 @@ public static class CodeTestProof
     }
 
     /// <summary>A test is new with the change when its file is new, or its name is not in the file's original version.</summary>
-    static bool IsNew(TestProofContext c, TestSuite suite, WorkspaceSnapshot start, ISet<string> testFiles, TestOutcome test)
+    static bool IsNew(TestProofContext c, TestSuite suite, IReadOnlyDictionary<string, SnapshotChange> diff, ISet<string> testFiles, TestOutcome test)
     {
         var file = RootRelative(c.Root, suite, test.File);
         if (file == null || testFiles.FirstOrDefault(p => p.Equals(file, StringComparison.OrdinalIgnoreCase)) is not { } changed) return false;
-        var original = start.Files.FirstOrDefault(f => f.Path.Equals(changed, StringComparison.OrdinalIgnoreCase));
-        if (original == null) return true;
+        if (!diff.TryGetValue(changed, out var change) || change.From is not { } originalHash) return true;
         string text;
-        try { text = Encoding.UTF8.GetString(CodeSnapshots.Content(c.SettingsRoot, c.Root, original.Hash)); }
+        try { text = Encoding.UTF8.GetString(CodeSnapshots.Content(c.SettingsRoot, c.Root, originalHash)); }
         catch (Exception e) when (e is IOException or InvalidDataException) { return false; }
         return !Mentions(text, test.Id);
     }

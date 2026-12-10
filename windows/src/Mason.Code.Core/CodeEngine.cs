@@ -125,6 +125,14 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
     }
     /// <summary>The snapshot taken before the current request, the "before" of the test proof.</summary>
     Guid? requestStart;
+    /// <summary>Files the current request's commands changed (agent-loop.md §10): first version before a command, last after one.
+    /// Known only in a Git repository, where a snapshot is a git status and cheap.</summary>
+    readonly Dictionary<string, (string? From, string? To)> commandFiles = new(StringComparer.OrdinalIgnoreCase);
+    WorkspaceSnapshot? CommandSnapshot(CodeSession session)
+    {
+        try { return CodeSnapshots.Capture(store.SettingsRoot, session.Workspace); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { diagnostic?.Invoke(e); return null; }
+    }
     public void SendWhileRunning(CodeSession session,string text,bool steer,bool includeReview = false)
     {
         if(activeSession!=session || activeTurn==null)throw new InvalidOperationException("No active turn in this session.");
@@ -406,6 +414,9 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             bool handedBack = false;
             // Prove changes with tests is skipped when the model already ran passing tests after its last edit.
             bool testsPassedSinceEdit = false;
+            // In a Git repository each command is bracketed by a git-status snapshot, so the files it changed go into the commit (agent-loop.md §10).
+            commandFiles.Clear();
+            bool gitRequest = requestStart is { } startedAt && CodeSnapshots.Read(store.SettingsRoot, session.Workspace, startedAt)?.Git == true;
             bool proves = ProveChanges ?? CodeLoopSettings.Read(store.SettingsRoot).ProveChanges;
             TestProofResult? lastProof = null;
             bool? browserApproved = null;
@@ -801,7 +812,11 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
                     var seenBefore = action.Tool is "run_command" or "run_shell" or "run_workflow" or "delegate_task" or "write_file" or "edit_file" or "apply_edits" or "apply_patch" or "create_file" or "replace_file" ? SeenStamps() : null;
                     var clock = System.Diagnostics.Stopwatch.StartNew();
                     hookNote = await hookRun.Before(action.Tool, action.Arguments, cancellation);
+                    var commandBefore = gitRequest && action.Tool is "run_command" or "run_shell" or "run_workflow" ? await Task.Run(() => CommandSnapshot(session)) : null;
                     result = await Execute(scope, session, action, activity, services, cancellation);
+                    if (commandBefore != null && await Task.Run(() => CommandSnapshot(session)) is { } commandAfter)
+                        foreach (var made in CodeSnapshots.Diff(commandBefore, commandAfter))
+                            commandFiles[made.Path] = (commandFiles.TryGetValue(made.Path, out var earlier) ? earlier.From : made.From, made.To);
                     hookNote = CodeHookRun.Join(hookNote, await hookRun.After(action.Tool, action.Arguments, result.Content, cancellation));
                     waited = action.Tool is "poll_job" or "terminal_status" && clock.Elapsed >= TimeSpan.FromSeconds(1);
                     // Commands can create files even when they exit with an error.
@@ -987,13 +1002,19 @@ public sealed partial class CodeEngine(CodeStore store, ICodeModel model,
             {
                 session.Ending = new(endCode ?? CodeRunEnding.FromState(session.State), changedFiles.Count);
                 try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-                // "Also commit after each run" (thread-first.md §5): a finished run's files become one local commit.
-                if (session.State == "Completed" && session.Mode == "build" && changedFiles.Count > 0 && session.BackgroundTask == null &&
+                // "Also commit after each run" (agent-loop.md §10): a finished run's files, its commands' included, become one local commit.
+                if (session.State == "Completed" && session.Mode == "build" && (changedFiles.Count > 0 || commandFiles.Count > 0) && session.BackgroundTask == null &&
                     CodeChangesSettings.CommitOf(session, store.SettingsRoot))
                 {
                     var commit = new CodeActivity { Tool = "commit_run", State = "Running" };
                     session.Activities.Add(commit);
-                    try { commit.Result = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None) ?? "Nothing to commit."; commit.State = "Completed"; }
+                    try
+                    {
+                        var said = await CodeChangeDecisions.CommitRun(session, user, CancellationToken.None, store.SettingsRoot, commandFiles);
+                        // A run that changed nothing, by tool or command, has nothing to say about a commit.
+                        if (said == null) session.Activities.Remove(commit);
+                        commit.Result = said ?? "Nothing to commit."; commit.State = "Completed";
+                    }
                     catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException)
                     { commit.State = "Failed"; commit.Result = "Not committed: " + e.Message; }
                     try { Save(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }

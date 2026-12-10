@@ -203,6 +203,44 @@ static class AgentLoopChecks
         check(committed.StartsWith("Uppercased a.txt and added c.txt\n\nChanged by Mason:\n", StringComparison.Ordinal) && committed.Contains("- a.txt") && committed.Contains("- c.txt") && !committed.Contains("b.txt") &&
             Git(repo.Workspace, "status", "--porcelain").Trim() == "M b.txt", "§10 the commit holds only the run's files, with the message from its answer; the user's edit stays uncommitted: " + committed.ReplaceLineEndings(" | ") + " · " + repo.Activities.LastOrDefault()?.Result);
 
+        // §10: a file a command changed is part of the commit; the user's edit made outside any command still is not.
+        var cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        await new CodeEngine(store, new StepModel((_, step) => step switch
+        {
+            0 => Tool("run_command", new { executable = cmdExe, arguments = new[] { "/d", "/c", "echo generated>made.txt" }, directory = "." }),
+            _ => Done("Generated made.txt with a command.")
+        }), (_, _) => Task.FromResult(true), () => { }).Run(repo, "Generate made.txt with a command.", default);
+        var byCommand = Git(repo.Workspace, "show", "--name-only", "--format=%B", "HEAD").ReplaceLineEndings("\n");
+        check(byCommand.StartsWith("Generated made.txt with a command\n", StringComparison.Ordinal) && byCommand.Contains("- made.txt") && !byCommand.Contains("b.txt") &&
+            Git(repo.Workspace, "status", "--porcelain").Trim() == "M b.txt",
+            "§10 a file a command made is committed with the run; the user's edit stays out: " + byCommand.ReplaceLineEndings(" | ") + " · " + repo.Activities.LastOrDefault()?.Result);
+
+        // §9: in a Git repository a snapshot is git status plus HEAD's version of each listed file, not a walk of the tree.
+        var big = Fresh("snapshots", Enumerable.Range(0, 300).ToDictionary(i => "src/file" + i + ".txt", i => "line " + i + "\n"));
+        File.WriteAllText(Path.Combine(big.Workspace, ".gitignore"), "build/\n");
+        Git(big.Workspace, "init", "-q"); Git(big.Workspace, "config", "user.name", "Check"); Git(big.Workspace, "config", "user.email", "check@localhost");
+        Git(big.Workspace, "config", "commit.gpgsign", "false"); Git(big.Workspace, "config", "core.autocrlf", "false"); Git(big.Workspace, "add", "-A"); Git(big.Workspace, "commit", "-qm", "start");
+        File.WriteAllText(Path.Combine(big.Workspace, "src", "file1.txt"), "user edit\n");
+        Directory.CreateDirectory(Path.Combine(big.Workspace, "build")); File.WriteAllText(Path.Combine(big.Workspace, "build", "out.txt"), "ignored");
+        var gitFirst = CodeSnapshots.Capture(store.SettingsRoot, big.Workspace);
+        check(gitFirst.Git && gitFirst.Files.Select(f => f.Path).SequenceEqual(["src/file1.txt"]) && gitFirst.Files[0].Base != null,
+            "§9 a Git snapshot lists only what git status lists, with HEAD's version beside it: " + string.Join(", ", gitFirst.Files.Select(f => f.Path)));
+        File.WriteAllText(Path.Combine(big.Workspace, "src", "file2.txt"), "run edit\n");
+        File.Delete(Path.Combine(big.Workspace, "src", "file3.txt"));
+        File.WriteAllText(Path.Combine(big.Workspace, "src", "new.txt"), "new\n");
+        var gitSecond = CodeSnapshots.Capture(store.SettingsRoot, big.Workspace);
+        var gitPlan = CodeSnapshots.Plan(store.SettingsRoot, big.Workspace, gitSecond.Id, gitFirst.Id);
+        check(gitPlan.Select(c => c.Path).SequenceEqual(["src/file2.txt", "src/file3.txt", "src/new.txt"]) && gitPlan.All(c => !c.Conflict),
+            "§9 undo between two Git snapshots finds a changed, a deleted and a new file, and leaves the user's earlier edit alone: " + string.Join(", ", gitPlan.Select(c => c.Path)));
+        var undone = CodeSnapshots.Restore(store.SettingsRoot, big.Workspace, gitSecond.Id, gitFirst.Id);
+        check(undone.Restored == 1 && undone.Created == 1 && undone.Deleted == 1 &&
+            File.ReadAllText(Path.Combine(big.Workspace, "src", "file2.txt")) == "line 2\n" && File.ReadAllText(Path.Combine(big.Workspace, "src", "file3.txt")) == "line 3\n" &&
+            !File.Exists(Path.Combine(big.Workspace, "src", "new.txt")) && File.ReadAllText(Path.Combine(big.Workspace, "src", "file1.txt")) == "user edit\n",
+            "§9 undo puts back HEAD's versions from the Git snapshot and removes the new file");
+        var plainFolder = Fresh("snapshots-plain", new() { ["one.txt"] = "1", ["two.txt"] = "2" });
+        var walked = CodeSnapshots.Capture(store.SettingsRoot, plainFolder.Workspace);
+        check(!walked.Git && walked.Files.Length == 2, "§9 outside a repository the folder is still walked");
+
         // §4: a server that declares nothing about tool calls gets tools[]; when it rejects them, the JSON format is used.
         var rejecting = new RejectingTools();
         var adapter = new CodeLocalModel(new AiEndpointProfile { Model = "plain-server", Endpoint = "http://127.0.0.1:18141" }, "", "default", _ => { }, () => new LocalAiClient(rejecting));

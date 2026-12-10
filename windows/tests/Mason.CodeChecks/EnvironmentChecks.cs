@@ -23,8 +23,10 @@ static class EnvironmentChecks
             if(python!=null)
             {
                 var prepared=CodeSandboxTools.Prepare(python,Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"mason-cache-root-workspace")).FullName);
-                var folder=Path.GetFileName(prepared.Roots.Single(r=>Path.GetFileName(r).StartsWith("python-",StringComparison.Ordinal)));
-                check(folder.Length=="python-".Length+16,"a runtime's cache folder name stays short, so a long data folder leaves room under the path limit: "+folder);
+                // After the folders setup Python may run in place, with no copy to name.
+                var copy=prepared.Roots.FirstOrDefault(r=>Path.GetFileName(r).StartsWith("python-",StringComparison.Ordinal));
+                if(copy==null)Console.WriteLine("NOTE "+python+" runs in place (sandbox setup applied); no runtime cache folder to measure");
+                else check(Path.GetFileName(copy).Length=="python-".Length+16,"a runtime's cache folder name stays short, so a long data folder leaves room under the path limit: "+Path.GetFileName(copy));
             }
         }
         static bool Denied(Action action){try{action();return false;}catch(InvalidDataException){return true;}}
