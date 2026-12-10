@@ -34,9 +34,10 @@ A GPU is recommended. Mason shows whether each model fits in your memory before 
 ## What it does
 
 - **One window.** Your projects, sessions and chats are in the sidebar, and the conversation is in the centre.
-- **You set the access.** A chip under the message box sets what Mason may do in the session: Plan (read and answer only), Ask before changes, Edit files or Auto. Shift+Tab switches it.
+- **You set the access.** A chip under the message box sets what Mason may do in the session: Plan (read and answer only), Ask before changes, Edit files, Auto or Full access. Shift+Tab switches it.
 - **Review what changed.** A run that changes files ends with a card listing them. Open the diff, then keep or undo each file or each part of one. Comment on a line to ask Mason to fix it.
-- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. On macOS and Linux, commands run in the system's sandbox: they can change only the project, and have no network unless you allow a destination. On Windows, commands run as you, so Mason asks the first time it wants to run one. Choose **Always allow** and commands that start the same way run without asking in that project.
+- **Auto.** Switch review off and pick Auto, and Mason keeps each change as it makes it. On macOS and Linux, commands run in the system's sandbox: they can change only the project, and have no network unless you allow a destination. On Windows, commands run as you, so Mason asks the first time it wants to run one. Choose **Always allow** and commands that start the same way run without asking in that project, or **Allow all commands this session** to stop the asking until you close Mason.
+- **Full access.** When you trust the run, Full access stops all asking for that session: edits, commands and sites go ahead, outside any sandbox. Your "Always deny" rules still apply, the chip turns amber so it is never on by surprise, and new sessions start back at Ask before changes.
 - **Undo a whole run.** Undo puts back everything a request changed, including files its commands created or deleted. Files you have edited since are left alone.
 - **Answer with a click.** When Mason needs a decision it asks in plain words and offers short answers to pick from.
 - **Errors caught early.** Language servers check each edit and report errors to the model, so it fixes them before going on.
@@ -127,12 +128,12 @@ Set `MASON_DATA_HOME` to use another folder. With the Windows portable ZIP, an e
 
 `mason` is the same agent in your terminal. Run it in a project folder. It uses a model that is already running, starts the one you used last, or helps you download one.
 
-Type a request and each step is printed as it finishes. To approve a step, press `y` (once), `a` (always, for this project) or `n` (decline). Esc stops a run.
+Type a request and each step is printed as it finishes. To approve a step, press `y` (once), `a` (always, for this project) or `n` (decline). A command also offers `2`, all commands this session. Esc stops a run.
 
 | In a session | |
 | --- | --- |
 | `/diff` · `/undo` · `/redo` | See what changed; put back or reapply everything the last request did |
-| `/access plan\|ask\|edits\|auto` | Set what Mason may do: Plan, Ask before changes, Edit files or Auto |
+| `/access plan\|ask\|edits\|auto\|full` | Set what Mason may do: Plan, Ask before changes, Edit files, Auto or Full access |
 | `/changes review\|keep` | Review changes when a run is done, or keep them |
 | `/files` · `@path` | See the project's files; attach one to a request |
 | `/new` · `/resume` | Start a session, or continue an earlier one |
@@ -143,7 +144,7 @@ Type a request and each step is printed as it finishes. To approve a step, press
 
 `mason chat` is a plain conversation that shares its history with the app's Chat.
 
-**Options.** `mason --workspace PATH` opens another folder and `--resume` continues the last session. `--plan`, `--review`, `--edits` or `--auto` sets the access level. To use a server Mason didn't start, pass `--endpoint URL --model ID`.
+**Options.** `mason --workspace PATH` opens another folder and `--resume` continues the last session. `--plan`, `--review`, `--edits`, `--auto` or `--full-access` sets the access level. To use a server Mason didn't start, pass `--endpoint URL --model ID`.
 
 **In scripts.** `mason exec` runs one request and prints its progress as JSON Lines. It runs at Plan unless you pass `--auto`.
 
