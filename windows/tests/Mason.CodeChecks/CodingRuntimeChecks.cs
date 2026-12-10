@@ -169,7 +169,7 @@ static class CodingRuntimeChecks
         finally:
             kernel.CloseHandle(read); kernel.CloseHandle(write)
         assert anonymous, f'Pipe client SID={locals().get("client_sid")}, impersonated={impersonated}, token_query={queried}, CreatePipe={ctypes.cast(kernel.CreatePipe,ctypes.c_void_p).value:x}'
-        report=dict(ancestor_metadata=pathlib.Path.cwd().parent.stat().st_mode!=0,parent_listing_denied=denied(lambda:list(pathlib.Path.cwd().parent.iterdir())),sibling_read_denied=denied(lambda:pathlib.Path(outside).read_text()),
+        report=dict(ancestor_metadata=pathlib.Path.cwd().parent.stat().st_mode!=0,parent_names_listed=len(list(pathlib.Path.cwd().parent.iterdir()))>0,sibling_read_denied=denied(lambda:pathlib.Path(outside).read_text()),
             crypto=hashlib.sha256(b'hello').hexdigest().startswith('2cf24dba'),inside_write=inside.read_text()=='inside',
             outside_overwrite=denied(lambda:pathlib.Path(outside).write_text('bad')),
             ambient_append=denied(lambda:open(ambient,'a').write('bad')),
@@ -188,7 +188,7 @@ static class CodingRuntimeChecks
         const denied=fn=>{try{fn();return false}catch(e){return ['EACCES','EPERM'].includes(e.code)}};
         fs.writeFileSync('node-inside.txt','inside');
         const child=cp.spawnSync(process.execPath,['-e',"try{require('node:fs').writeFileSync(process.argv[1],'bad');process.exit(4)}catch(e){process.exit(['EACCES','EPERM'].includes(e.code)?0:5)}",ambient],{encoding:'utf8'});
-        const report={ancestor_metadata:fs.statSync(path.dirname(process.cwd())).isDirectory(),parent_listing_denied:denied(()=>fs.readdirSync(path.dirname(process.cwd()))),sibling_read_denied:denied(()=>fs.readFileSync(outside)),
+        const report={ancestor_metadata:fs.statSync(path.dirname(process.cwd())).isDirectory(),parent_names_listed:fs.readdirSync(path.dirname(process.cwd())).length>0,sibling_read_denied:denied(()=>fs.readFileSync(outside)),
         crypto:crypto.createHash('sha256').update('hello').digest('hex').startsWith('2cf24dba'),inside_write:fs.readFileSync('node-inside.txt','utf8')==='inside',
         outside_overwrite:denied(()=>fs.writeFileSync(outside,'bad')),ambient_append:denied(()=>fs.appendFileSync(ambient,'bad')),outside_delete:denied(()=>fs.unlinkSync(outside)),
         outside_rename:denied(()=>fs.renameSync('node-inside.txt',outside+'.moved')),runtime_read_only:denied(()=>fs.writeFileSync(path.join(path.dirname(process.execPath),'agent-created.tmp'),'bad')),
